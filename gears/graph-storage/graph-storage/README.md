@@ -10,7 +10,7 @@ in-process consumers, the REST surface under `/graph-storage/v1`, and the
 plugin contracts (`GraphStoreV1`, `GraphEngineV1`, `EmbeddingProviderV1`).
 
 - [PRD](../docs/PRD.md), [DESIGN](../docs/DESIGN.md), [ADRs](../docs/ADR/)
-- Base ontology schemas the gear registers at boot: [`schemas/`](./schemas/)
+- Base ontology schemas the gear registers at boot and the SDK publishes to types-registry: [`graph-storage-sdk/schemas/`](../graph-storage-sdk/schemas/)
 - Known gaps between these documents and the code: [below](#known-limitations)
 
 ## Requirements
@@ -39,6 +39,12 @@ graph-storage:
     # embedding_remote_model: "text-embedding-3-small"
     # embedding_remote_api_key_env: "GRAPH_STORAGE_EMBEDDING_API_KEY"
 ```
+
+Tenant offboarding runs in the background; three keys tune it and all have
+defaults: `offboarding_batch` (rows per transaction, default 1 000),
+`offboarding_interval_secs` (seconds between passes, default 10) and
+`offboarding_step_timeout_secs` (how long one step may take before it counts
+as failed, default 60).
 
 One deployment runs one embedding provider. The gear records the provider's
 embedding-space identity on first use and, on a later boot with a different
@@ -79,6 +85,14 @@ on server-wide state — so it runs at a bounded concurrency
 in-process runner). More than that on an ordinary machine and the connection
 pools start timing out, which reads as a flaky gear and is a busy host.
 
+The latency benchmark is a third, opt-in lane (`GEARS_GRAPH_PERF=1`, `tests/perf.rs`):
+it seeds the PRD's reference graph (100k nodes / 500k edges) and times search,
+projection and traversal, optionally behind an added round-trip time.
+[docs/PERF.md](../docs/PERF.md) has the method, the command and where results
+are posted. A deployment whose database is not on the same host should set
+`test_before_acquire: false` in its pool configuration: the default pings
+before every acquire, which doubles the round trips of every read.
+
 A case that panics can leave its container behind — the removal is
 asynchronous, and nothing awaits it — so after a failed run
 `docker ps --filter ancestor=pgvector/pgvector:0.8.7-pg18` is worth a glance; a
@@ -106,14 +120,30 @@ Each is the shipped behaviour, with the contract that fixes it.
   upgrade does not fail the producer's unchanged run); a changed schema is
   analyzed by this build. Registering one type at a time is a valid fallback,
   not a workaround.
+- **A service acting in other tenants names the tenant per call**
+  (`fr-access-control`, gears-rust #5623): `graph.in_tenant(t)` in process,
+  `?tenant=<uuid>` over REST. The PDP decides whether the caller may act in
+  `t`; a refusal is `404`, the same answer as an unknown tenant, and a granted
+  call reads and writes `t`'s rows alone, reads included. Types are per
+  tenant, so a producer registers its types in each tenant it writes to. The
+  acting subject recorded on rows is the caller. Naming your own tenant is a
+  target too: the subtree a read would otherwise include is left out. DESIGN § Authorization Model
+  states the trade-off for calls made on behalf of a signed-in user.
 - **`expected_version` is the one conditional write.** A stored version is 1 or
   more and advances on every update; `Some(n)` requires exactly `n` and is a
   conflict otherwise, including when no node is stored under the key.
   `Some(0)` means "there must be none": two writers claiming one key with it
   get exactly one success, which is how a version number is claimed across
-  replicas without a lock. No read returns the version yet (README § Known
-  limitations), so a read-then-update is last-writer-wins until it does. Edges
-  carry no version: their identity is derived from their endpoints.
+  replicas without a lock. Every node read returns it as `envelope.version`
+  (the node read, the projection row, traversal and neighbourhood
+  hydration), so read → change → write with `expected_version` set to what
+  was read is a compare-and-set that refuses a write someone made in
+  between. Edges carry no version (`envelope.version` is absent): their
+  identity is derived from their type, their endpoints and an optional
+  `discriminator`, which is what tells apart two edges of one type between
+  the same two nodes. Reads return it on `EdgeRef` and `AdjacencyEntry`, and
+  a traversal can follow only the discriminators it names
+  (`edge_discriminators`).
 - **Scope replacement removes what carries the scope.** `replace_scope:
   {attribute, value, generation}` removes, after the batch's own writes, the
   nodes of `scope_managed` types whose payload field `attribute` equals
@@ -128,18 +158,43 @@ Each is the shipped behaviour, with the contract that fixes it.
   every node and static edge of the scope -- a static edge incident to a
   removed node goes whichever scope declared it -- except a node a live
   analysis edge still references; the idempotency receipts of earlier
-  requests stay. A replacement, like every write, touches
-  the caller's own tenant only, whatever subtree its reads may see.
-- **A tombstoned node key is not reusable before purge**, and purge is not
-  built; a tombstoned edge is revived by the next upsert that names it
-  (DESIGN § Soft Delete Contract, rules 4 and 6).
+  requests stay. A replacement, like every write, touches one tenant: the
+  target a call names (`?tenant=`, `in_tenant`), and otherwise the caller's
+  own, whatever subtree a read without a target may see.
+- **A tombstoned node key is not reusable before purge**; a tombstoned edge
+  is revived by the next upsert that names it (DESIGN § Soft Delete Contract,
+  rules 4 and 6). **Purge** (`DELETE /nodes/{key}?mode=purge`,
+  `purge_node`, the `purge` permission) removes a node, live or tombstoned,
+  and every edge incident to it, analysis edges included, and frees the key;
+  purging an absent key is `204` / `purged_nodes: 0`. That makes a retry
+  safe only while the key is not written again in between; where keys are
+  reused, purge with `?expected_created_at=<envelope.created_at>`, which
+  answers `409` for any other node under the key, live or tombstoned
+  (`?only_tombstoned=true` refuses a live node only). The precondition
+  compares creation timestamps, not a unique instance id (#5944). A scope replacement
+  removes tombstoned members as well as live ones. The gear removes rows;
+  dead tuples, WAL and backups follow the deployment's retention.
 - **Adjacency on a node read is bounded per direction** by
   `node_read_max_adjacency` (100 by default, at most 1 000): outgoing and
   incoming are cut separately, so one read carries up to twice that many
-  entries, with a truncation flag and no cursor. To list every edge of a hub,
-  walk it: `POST /graph/traverse` with the node as the seed and depth 1 returns
-  its edges, up to `traversal_max_nodes` (1 000 by default, at most 10 000)
-  neighbours.
+  entries, with a truncation flag and no cursor. **Every edge of a hub is
+  listed a page at a time** by `GET /nodes/{node_key}/edges`
+  (`list_node_edges` in process): payloads and envelopes included, in storage
+  order, narrowed by `direction`, `edge_type_pattern` and `discriminator`
+  (repeat a key for several values), at most `edge_list_max_page` (200 by
+  default, at most 1 000) a page. An edge is listed only when both its
+  endpoints are visible to the caller, so a page can come back short, or
+  empty, and still carry a `next_cursor`: keep paging until it is null. The
+  cursor is bound to the node, the direction and the filters as sent, and
+  refused under others; it binds the patterns, not the types they match, so a
+  type registered mid-listing does not invalidate it.
+- **A traversal returns edge payloads when asked.** `include_edge_payload:
+  true` on `POST /graph/traverse` or `/graph/neighborhood` puts each edge's
+  payload on its `EdgeRef`, read once per piece of the answer rather than
+  once per edge, and counted against `response_max_bytes` like node payloads
+  -- a walk that fits without them can be cut, with `truncated:
+  response_bytes`, once they are carried. Without the flag `payload` is
+  absent.
 - **`$filter` and `$orderby` reach payload attributes the type declares** in
   its `index` trait (`payload/severity`). Equality on a string, boolean or
   date-time value is served by one GIN over the payload; equality on a number,
@@ -147,8 +202,14 @@ Each is the shipped behaviour, with the contract that fixes it.
   unindexed, which is a scan of the type's rows; `contains` is a `LIKE` and
   scans too. A page carries no total and there is no offset: the platform
   pages by cursor and refuses `$count` and `$skip` by design
-  (`toolkit::api::odata`), so a listing that needs either walks the pages
-  (#5108 records what a consumer asked for beyond this).
+  (`toolkit::api::odata`). The total is a call of its own: `GET
+  /nodes:count` (`count_nodes` in process) takes the listing's
+  `type_pattern` and `$filter` and answers how many rows all its pages hold,
+  exactly up to `projection_count_max` (10 000 by default) and as that
+  ceiling with `capped: true` past it -- the database counts at most one row
+  past the ceiling and answers one number, so its cost is bounded by the
+  ceiling, not by the tenant. It refuses `$orderby`,
+  `$top`, `cursor` and `$select`. There is no offset in any form (#5108).
   A type that declares no `index` paths can be filtered by `node_key`, `name`,
   `created_at` and `updated_at` only, which is a scan of the tenant. The audit
   envelope's `updated_at` is when the gear last wrote the row, not when the
@@ -196,8 +257,8 @@ bites ("Found while building the prototype").
 **Deferred features** (the API and schema leave room; nothing is built): content
 chunking and heavy-content offload; labels; change events; the admission layer
 beyond per-request bounds (per-tenant and global concurrency, queues, reserved
-connections, aggregate response bounds); tenant offboarding and deletion
-monotonicity; the analytics topology role and metric annotation; the
+connections, aggregate response bounds); deletion monotonicity across a
+restore (the deletion ledger); the analytics topology role and metric annotation; the
 index-activation lifecycle and per-path index DDL; the re-embedding lifecycle
 that opens a new embedding epoch; observability counters; the retained
 type-revision history; runtime plugin registration and selection (the built-in
@@ -205,6 +266,14 @@ store, engine and embedding provider are constructed directly, and no
 independently developed implementation can reach the service yet; #4873).
 
 **Narrower than documented** (built, with a stated gap):
+
+- *Tenant offboarding has no deletion ledger.* A tenant the tenant resolver
+  reports deleted is fenced and its rows are removed in the background
+  (`POST`/`GET /graph-storage/v1/tenants/{tenant_id}/offboarding`), but the
+  deletion generation is recorded and not checked, and a backup restored from
+  before the offboarding brings the tenant back unnoticed. In-flight writes are
+  refused at their commit rather than cancelled (DESIGN § Tenant Offboarding
+  and Deletion Monotonicity).
 
 - *Ordinary ingests do not take the shared scope lock the ingest protocol
   describes* — a scope replacement fences on a monotonic generation instead,
@@ -251,9 +320,11 @@ independently developed implementation can reach the service yet; #4873).
 - *Reason codes for `not_found`, `unimplemented`, `deadline_exceeded`,
   `cancelled`, `unavailable`, `data_loss` and `unknown` are not on the wire*:
   the platform's builders for those categories carry no reason slot.
-- *The in-process `GraphStorageClientV1` is narrower than REST*: no edge read,
-  no compatibility dry run, no registration options or migrations, no
-  source-namespace operations. Widening it is a `ClientV2` question.
+- *The in-process `GraphStorageClientV1` is narrower than REST*: no edge read
+  and no source-namespace operations. Registration takes the REST options
+  through `register_types_with` (`on_existing`, `revalidate`, `dry_run`,
+  migrations), so a compatibility dry run is that call with `dry_run` set.
+  The rest comes with the contract migration (#5021).
 - *Readiness does not state the active provider identity and dimension*, and
   five matrix rows report `not_implemented`.
 - *The `source_epoch` is minted once and never rotates*; the snapshot-identity

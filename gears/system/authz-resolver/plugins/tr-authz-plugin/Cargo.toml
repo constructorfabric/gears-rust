@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-tr-authz-plugin"
-version = "0.1.21"
+version = "0.1.31"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -19,10 +19,11 @@ workspace = true
 
 [dependencies]
 # Local dependencies
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.5.2", path = "../../authz-resolver-sdk" }
-tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.5", path = "../../../tenant-resolver/tenant-resolver-sdk" }
-types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.3.9", path = "../../../types-registry/types-registry-sdk" }
-types-registry = { workspace = true }
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../authz-resolver-sdk" }
+tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.16", path = "../../../tenant-resolver/tenant-resolver-sdk" }
+# Publishes through the consumed platform API (local or resolving REST client).
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
+# `deps = [tenant_resolver]`: its `init` takes the `TenantResolverClient` that gear registers.
 tenant-resolver = { workspace = true }
 
 # ToolKit dependencies
@@ -51,4 +52,6 @@ tracing = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+toolkit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
+tokio-util = { workspace = true }

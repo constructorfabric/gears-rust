@@ -1126,26 +1126,7 @@ mod tests {
 
         let json = serde_json::to_vec(&payload).unwrap();
         let deserialized: ThreadSummaryTaskPayload = serde_json::from_slice(&json).unwrap();
-        assert_eq!(payload.tenant_id, deserialized.tenant_id);
-        assert_eq!(payload.chat_id, deserialized.chat_id);
-        assert_eq!(payload.system_request_id, deserialized.system_request_id);
-        assert_eq!(payload.system_task_type, deserialized.system_task_type);
-        assert_eq!(
-            payload.base_frontier_created_at,
-            deserialized.base_frontier_created_at
-        );
-        assert_eq!(
-            payload.base_frontier_message_id,
-            deserialized.base_frontier_message_id
-        );
-        assert_eq!(
-            payload.frozen_target_created_at,
-            deserialized.frozen_target_created_at
-        );
-        assert_eq!(
-            payload.frozen_target_message_id,
-            deserialized.frozen_target_message_id
-        );
+        assert_eq!(payload, deserialized);
     }
 
     #[tokio::test]

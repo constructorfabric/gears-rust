@@ -31,6 +31,9 @@
 //! | `GEARS_TEST_MARIADB_TAG` | [`MARIADB_TAG`] |
 //! | `GEARS_TEST_CLICKHOUSE_TAG` | [`CLICKHOUSE_TAG`] |
 //! | `GEARS_TEST_REDIS_TAG` | [`REDIS_TAG`] |
+//! | `GEARS_TEST_KAFKA_TAG` | [`KAFKA_TAG`] |
+//! | `GEARS_TEST_VAULT_IMAGE` | [`VAULT_IMAGE`] |
+//! | `GEARS_TEST_VAULT_TAG` | [`VAULT_TAG`] |
 //!
 //! An unset *or empty* variable means "use the constant".
 //!
@@ -62,20 +65,26 @@
 //! # }
 //! ```
 
-use testcontainers::{ContainerRequest, GenericImage, ImageExt};
-use testcontainers_modules::{mysql::Mysql, postgres::Postgres, redis::Redis};
+use std::time::Duration;
+
+use testcontainers::{ContainerRequest, GenericImage, ImageExt, core::Mount};
+use testcontainers_modules::{
+    kafka::apache::Kafka, mysql::Mysql, postgres::Postgres, redis::Redis,
+};
+
+/// A `PostgreSQL` request with its data directory on a tmpfs: a test database
+/// needs no durability (the module already sets `fsync=off`), and initdb and
+/// every write then skip the runner's disk. `/var/lib/postgresql` covers both
+/// the pre-18 `data` directory and 18's versioned `PGDATA`.
+fn postgres_in_memory(request: ContainerRequest<Postgres>) -> ContainerRequest<Postgres> {
+    request.with_mount(Mount::tmpfs_mount("/var/lib/postgresql"))
+}
 
 /// Tag of the official `postgres` image. The workspace floor.
 pub const POSTGRES_TAG: &str = "18-alpine";
 
-/// Tag of the `postgres` image for the future graph-storage gear, which needs
-/// `SQL/PGQ` (`GRAPH_TABLE`) — `PostgreSQL` 19 only.
-///
-/// Reserved: nothing consumes this yet. Pre-`GA`, so it names a beta build;
-/// replace it with `19-alpine` once `PostgreSQL` 19 ships (expected
-/// September/October 2026, see `docs/arch/secure-orm/ADR/0002`). Beta tags are
-/// routinely withdrawn from Docker Hub after `GA`, which is why
-/// [`graph_lane_required()`] defaults to `false`.
+/// Tag of the `postgres` image for `toolkit-db`'s `SQL/PGQ` suite. A beta on
+/// purpose: 19 GA ships without `SQL/PGQ` (gears-rust #5343).
 pub const POSTGRES_GRAPH_TAG: &str = "19beta3-alpine";
 
 /// Tag of the official `mysql` image.
@@ -119,7 +128,41 @@ pub const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server";
 pub const CLICKHOUSE_TAG: &str = "25.6";
 
 /// Tag of the official `redis` image.
-pub const REDIS_TAG: &str = "8-alpine";
+///
+/// Pinned to a minor: `8-alpine` moved to 8.12, which made
+/// `cluster-bus-port-protected-mode` default to `yes` and broke the
+/// redis-cluster-plugin Cluster fixture. That fixture now passes the option,
+/// which Redis before 8.12 rejects at startup.
+pub const REDIS_TAG: &str = "8.12-alpine";
+
+/// Tag of the official `apache/kafka` (JVM) image, run as a single `KRaft`
+/// node. Its `Kafka Server started` log line is what the image module waits
+/// on.
+pub const KAFKA_TAG: &str = "4.3.1";
+
+/// Repository of the `netshoot` image: `tc` for the benchmarks that add
+/// round-trip time to a database container (`netem`, run with `NET_ADMIN`
+/// in that container's network namespace).
+pub const NETSHOOT_IMAGE: &str = "nicolaka/netshoot";
+
+/// Tag of the `netshoot` image, with its digest.
+///
+/// A third-party image run with `NET_ADMIN`, so it is pinned to the content
+/// and not only the name: `latest` would change both the code given network
+/// rights and the `tc` build two compared runs were shaped with. `v0.16` is
+/// the image the graph-storage runs on gears-rust #5517 used.
+pub const NETSHOOT_TAG: &str =
+    "v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70";
+
+/// Repository of the `HashiCorp` `Vault` server image.
+pub const VAULT_IMAGE: &str = "hashicorp/vault";
+
+/// Tag of the `Vault` server image.
+///
+/// Used by the `Docker` suites of the `CredStore` `Vault` plugin, which the CI
+/// lane `credstore-vault` runs on this tag; no `E2E` sidecar pins it, so there
+/// is no second copy to keep in sync.
+pub const VAULT_TAG: &str = "2.1.1";
 
 /// Environment variable overriding [`POSTGRES_TAG`].
 pub const ENV_POSTGRES_TAG: &str = "GEARS_TEST_PG_TAG";
@@ -135,6 +178,14 @@ pub const ENV_MARIADB_TAG: &str = "GEARS_TEST_MARIADB_TAG";
 pub const ENV_CLICKHOUSE_TAG: &str = "GEARS_TEST_CLICKHOUSE_TAG";
 /// Environment variable overriding [`REDIS_TAG`].
 pub const ENV_REDIS_TAG: &str = "GEARS_TEST_REDIS_TAG";
+/// Environment variable overriding [`KAFKA_TAG`].
+pub const ENV_KAFKA_TAG: &str = "GEARS_TEST_KAFKA_TAG";
+/// Environment variable overriding [`NETSHOOT_TAG`].
+pub const ENV_NETSHOOT_TAG: &str = "GEARS_TEST_NETSHOOT_TAG";
+/// Environment variable overriding [`VAULT_IMAGE`].
+pub const ENV_VAULT_IMAGE: &str = "GEARS_TEST_VAULT_IMAGE";
+/// Environment variable overriding [`VAULT_TAG`].
+pub const ENV_VAULT_TAG: &str = "GEARS_TEST_VAULT_TAG";
 
 /// Environment variable turning an unavailable `PostgreSQL` 19 image into a
 /// failure instead of a skip. See [`graph_lane_required()`].
@@ -211,12 +262,43 @@ pub fn redis_tag() -> String {
     tag_from(env_override(ENV_REDIS_TAG), REDIS_TAG)
 }
 
+/// Kafka tag in effect, honoring `GEARS_TEST_KAFKA_TAG`.
+#[must_use]
+pub fn kafka_tag() -> String {
+    tag_from(env_override(ENV_KAFKA_TAG), KAFKA_TAG)
+}
+
+/// `netshoot` image reference in effect (`repository:tag`), honoring
+/// `GEARS_TEST_NETSHOOT_TAG`. A reference rather than a request: the image is
+/// run by `docker run` beside a container, not started by `testcontainers`.
+#[must_use]
+pub fn netshoot_image() -> String {
+    format!(
+        "{NETSHOOT_IMAGE}:{}",
+        tag_from(env_override(ENV_NETSHOOT_TAG), NETSHOOT_TAG)
+    )
+}
+
+/// `Vault` image repository in effect, honoring `GEARS_TEST_VAULT_IMAGE`
+/// (for example `openbao/openbao`).
+#[must_use]
+pub fn vault_image() -> String {
+    tag_from(env_override(ENV_VAULT_IMAGE), VAULT_IMAGE)
+}
+
+/// `Vault` tag in effect, honoring `GEARS_TEST_VAULT_TAG`.
+#[must_use]
+pub fn vault_tag() -> String {
+    tag_from(env_override(ENV_VAULT_TAG), VAULT_TAG)
+}
+
 /// A `PostgreSQL` container request on the pinned tag.
 ///
 /// Chain `ImageExt` methods (`with_env_var`, `with_mount`, …) onto the result
-/// exactly as you would onto `Postgres::default()`.
+/// exactly as you would onto `Postgres::default()`; the data directory is
+/// already a tmpfs.
 pub fn postgres() -> ContainerRequest<Postgres> {
-    ContainerRequest::from(Postgres::default()).with_tag(postgres_tag())
+    postgres_in_memory(ContainerRequest::from(Postgres::default()).with_tag(postgres_tag()))
 }
 
 /// A `PostgreSQL` container request on the pinned tag, with a non-default
@@ -227,7 +309,9 @@ pub fn postgres() -> ContainerRequest<Postgres> {
 /// `ContainerRequest` — which is why this exists rather than callers chaining
 /// `with_db_name` onto [`postgres()`].
 pub fn postgres_named(db_name: &str) -> ContainerRequest<Postgres> {
-    ContainerRequest::from(Postgres::default().with_db_name(db_name)).with_tag(postgres_tag())
+    postgres_in_memory(
+        ContainerRequest::from(Postgres::default().with_db_name(db_name)).with_tag(postgres_tag()),
+    )
 }
 
 /// A `PostgreSQL` container request for a suite whose migrations need a higher
@@ -245,18 +329,48 @@ pub fn postgres_named(db_name: &str) -> ContainerRequest<Postgres> {
 /// that silently opts out of the override.
 pub fn postgres_tagged(fallback: &str) -> ContainerRequest<Postgres> {
     let tag = tag_from(env_override(ENV_POSTGRES_TAG), fallback);
-    ContainerRequest::from(Postgres::default()).with_tag(tag)
+    postgres_in_memory(ContainerRequest::from(Postgres::default()).with_tag(tag))
 }
 
-/// A `PostgreSQL` 19 container request, for the graph-storage gear's `SQL/PGQ`
-/// suite. Reserved — nothing consumes it yet; see [`POSTGRES_GRAPH_TAG`].
+/// A `PostgreSQL` 19 beta container request; see [`POSTGRES_GRAPH_TAG`].
 pub fn postgres_graph() -> ContainerRequest<Postgres> {
-    ContainerRequest::from(Postgres::default()).with_tag(postgres_graph_tag())
+    postgres_in_memory(ContainerRequest::from(Postgres::default()).with_tag(postgres_graph_tag()))
 }
 
 /// A `MySQL` container request on the pinned tag.
+///
+/// The data directory is a tmpfs and `InnoDB` does not flush on commit: a test
+/// database needs no durability, and `MySQL`'s first-boot initialisation is
+/// otherwise bound by the runner's disk. `fsync` is the flush method because
+/// tmpfs has no `O_DIRECT`, the default since 8.4.
 pub fn mysql() -> ContainerRequest<Mysql> {
-    ContainerRequest::from(Mysql::default()).with_tag(mysql_tag())
+    ContainerRequest::from(Mysql::default())
+        .with_tag(mysql_tag())
+        .with_mount(Mount::tmpfs_mount("/var/lib/mysql"))
+        .with_cmd([
+            "--innodb-flush-method=fsync",
+            "--innodb-flush-log-at-trx-commit=0",
+            "--skip-log-bin",
+        ])
+        .with_startup_timeout(Duration::from_secs(180))
+}
+
+/// A single-node `KRaft` Kafka container request on the pinned tag, its
+/// plaintext listener on `testcontainers_modules::kafka::apache::KAFKA_PORT`.
+///
+/// Set up for tests that own their topics: topics are never auto-created, the
+/// broker checks retention every second, and the transaction state log and
+/// offsets topic need one replica, so transactional producers and consumer
+/// groups work on one broker.
+pub fn kafka() -> ContainerRequest<Kafka> {
+    ContainerRequest::from(Kafka::default().with_jvm_image())
+        .with_tag(kafka_tag())
+        .with_env_var("KAFKA_NODE_ID", "1")
+        .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
+        .with_env_var("KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS", "1000")
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
+        .with_env_var("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
 }
 
 /// A `Redis` container request on the pinned tag.
@@ -289,13 +403,24 @@ pub fn clickhouse() -> GenericImage {
     GenericImage::new(CLICKHOUSE_IMAGE.to_owned(), clickhouse_tag())
 }
 
-/// Whether an unavailable `PostgreSQL` 19 image must fail the run rather than
-/// skip it.
+/// A `Vault` server image on the pinned tag. Same caveat as [`timescaledb()`]:
+/// the caller supplies the exposed port, wait strategy, environment and command
+/// (`server -dev` for a throwaway dev server).
 ///
-/// Defaults to `false` while the image is pre-`GA`: the tag can disappear from
-/// Docker Hub at `GA`, and no lane should go red for that. `CI` sets
-/// `GEARS_TEST_PG_GRAPH_REQUIRED=1` once the lane is meant to be mandatory —
-/// the same shape as `RG_PG_REQUIRE_DOCKER` in resource-group's smoke test.
+/// The `Docker` suites of the `Vault` plugin start it, and the CI lane
+/// `credstore-vault` runs them on the pinned image. `GEARS_TEST_VAULT_IMAGE`
+/// and `GEARS_TEST_VAULT_TAG` let a person qualify another `Vault` release or
+/// `OpenBao` (`GEARS_TEST_VAULT_IMAGE=openbao/openbao`) by hand.
+pub fn vault() -> GenericImage {
+    GenericImage::new(vault_image(), vault_tag())
+}
+
+/// Whether an unavailable `PostgreSQL` 19 beta image must fail the run rather
+/// than skip it.
+///
+/// Off by default: the beta tags can disappear from Docker Hub, and `CI` does
+/// not set it (gears-rust #5343). Set `GEARS_TEST_PG_GRAPH_REQUIRED=1` for a
+/// run that must exercise the `SQL/PGQ` suite.
 #[must_use]
 pub fn graph_lane_required() -> bool {
     flag_from(env_override(ENV_GRAPH_LANE_REQUIRED))
@@ -372,7 +497,15 @@ mod tests {
         assert_eq!(MARIADB_TAG, "11.8");
         assert_eq!(CLICKHOUSE_IMAGE, "clickhouse/clickhouse-server");
         assert_eq!(CLICKHOUSE_TAG, "25.6");
-        assert_eq!(REDIS_TAG, "8-alpine");
+        assert_eq!(REDIS_TAG, "8.12-alpine");
+        assert_eq!(KAFKA_TAG, "4.3.1");
+        assert_eq!(NETSHOOT_IMAGE, "nicolaka/netshoot");
+        assert_eq!(
+            NETSHOOT_TAG,
+            "v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70"
+        );
+        assert_eq!(VAULT_IMAGE, "hashicorp/vault");
+        assert_eq!(VAULT_TAG, "2.1.1");
     }
 
     /// Known floating-alias words. Checked per component (split on `-`/`_`),
@@ -397,6 +530,9 @@ mod tests {
             MARIADB_TAG,
             CLICKHOUSE_TAG,
             REDIS_TAG,
+            KAFKA_TAG,
+            NETSHOOT_TAG,
+            VAULT_TAG,
         ] {
             assert!(
                 !is_floating_alias(tag),
@@ -424,6 +560,7 @@ mod tests {
             "11.8",
             "25.6",
             "8-alpine",
+            "2.1.1",
             "stablefoo",
         ] {
             assert!(!is_floating_alias(tag), "{tag} should not be flagged");
@@ -442,6 +579,9 @@ mod tests {
         assert_eq!(ENV_MARIADB_TAG, "GEARS_TEST_MARIADB_TAG");
         assert_eq!(ENV_CLICKHOUSE_TAG, "GEARS_TEST_CLICKHOUSE_TAG");
         assert_eq!(ENV_REDIS_TAG, "GEARS_TEST_REDIS_TAG");
+        assert_eq!(ENV_KAFKA_TAG, "GEARS_TEST_KAFKA_TAG");
+        assert_eq!(ENV_VAULT_IMAGE, "GEARS_TEST_VAULT_IMAGE");
+        assert_eq!(ENV_VAULT_TAG, "GEARS_TEST_VAULT_TAG");
         assert_eq!(ENV_GRAPH_LANE_REQUIRED, "GEARS_TEST_PG_GRAPH_REQUIRED");
     }
 
@@ -453,7 +593,7 @@ mod tests {
         /// (environment variable, accessor it must reach, constant it falls back to)
         type AccessorCase = (&'static str, fn() -> String, &'static str);
 
-        let cases: [AccessorCase; 7] = [
+        let cases: [AccessorCase; 10] = [
             (ENV_POSTGRES_TAG, postgres_tag, POSTGRES_TAG),
             (
                 ENV_POSTGRES_GRAPH_TAG,
@@ -465,6 +605,9 @@ mod tests {
             (ENV_MARIADB_TAG, mariadb_tag, MARIADB_TAG),
             (ENV_CLICKHOUSE_TAG, clickhouse_tag, CLICKHOUSE_TAG),
             (ENV_REDIS_TAG, redis_tag, REDIS_TAG),
+            (ENV_KAFKA_TAG, kafka_tag, KAFKA_TAG),
+            (ENV_VAULT_IMAGE, vault_image, VAULT_IMAGE),
+            (ENV_VAULT_TAG, vault_tag, VAULT_TAG),
         ];
         for (var, accessor, default) in cases {
             temp_env::with_var(var, Some("sentinel-value"), || {
@@ -497,6 +640,10 @@ mod tests {
         assert_eq!(mysql().descriptor(), format!("mysql:{}", mysql_tag()));
         assert_eq!(redis().descriptor(), format!("redis:{}", redis_tag()));
         assert_eq!(
+            kafka().descriptor(),
+            format!("apache/kafka:{}", kafka_tag())
+        );
+        assert_eq!(
             postgres_named("cluster_test").descriptor(),
             format!("postgres:{}", postgres_tag())
         );
@@ -518,6 +665,23 @@ mod tests {
         temp_env::with_var(ENV_REDIS_TAG, Some("tag-under-test"), || {
             assert_eq!(redis().descriptor(), "redis:tag-under-test");
         });
+        temp_env::with_var(ENV_KAFKA_TAG, Some("tag-under-test"), || {
+            assert_eq!(kafka().descriptor(), "apache/kafka:tag-under-test");
+        });
+    }
+
+    /// The pin is by digest, not only by tag, and an override replaces both.
+    #[test]
+    #[serial]
+    fn netshoot_is_pinned_by_digest_and_overridable() {
+        temp_env::with_var(ENV_NETSHOOT_TAG, None::<&str>, || {
+            let image = netshoot_image();
+            assert!(image.starts_with("nicolaka/netshoot:v"), "{image}");
+            assert!(image.contains("@sha256:"), "{image}");
+        });
+        temp_env::with_var(ENV_NETSHOOT_TAG, Some("tag-under-test"), || {
+            assert_eq!(netshoot_image(), "nicolaka/netshoot:tag-under-test");
+        });
     }
 
     #[test]
@@ -529,6 +693,45 @@ mod tests {
         assert_eq!(mariadb().tag(), mariadb_tag());
         assert_eq!(clickhouse().name(), CLICKHOUSE_IMAGE);
         assert_eq!(clickhouse().tag(), clickhouse_tag());
+        assert_eq!(vault().name(), vault_image());
+        assert_eq!(vault().tag(), vault_tag());
+    }
+
+    /// The broker settings the event-broker Kafka tests rely on: a topic a
+    /// test did not create must not appear, retention must act within
+    /// seconds, and one broker must host the transaction state log.
+    #[test]
+    fn kafka_is_configured_for_tests_that_own_their_topics() {
+        let request = kafka();
+        let env: std::collections::BTreeMap<String, String> = request
+            .env_vars()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .filter(|(name, _)| {
+                [
+                    "KAFKA_NODE_ID",
+                    "KAFKA_AUTO_CREATE_TOPICS_ENABLE",
+                    "KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS",
+                    "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR",
+                    "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR",
+                    "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR",
+                ]
+                .contains(&name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
+                ("KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS", "1000"),
+                ("KAFKA_NODE_ID", "1"),
+                ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1"),
+                ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
+                ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+        );
     }
 
     /// `postgres_tagged` exists so a higher local floor does not cost the
@@ -632,6 +835,22 @@ mod tests {
                 ("TIMESCALEDB_IMAGE", TIMESCALEDB_IMAGE),
                 ("TIMESCALEDB_TAG", TIMESCALEDB_TAG),
                 ("ENV_TIMESCALEDB_TAG", ENV_TIMESCALEDB_TAG),
+            ],
+            "PostgreSQL majors",
+        );
+    }
+
+    /// Same contract for the plain `PostgreSQL` image the Rust integration
+    /// suites run (`postgres()`): a self-managed `PostgreSQL` E2E
+    /// lane must exercise the same major, or its migrations and role grants are
+    /// validated against one server and run against another.
+    #[test]
+    fn e2e_sidecar_pins_the_same_postgres_image() {
+        assert_sidecar_pins(
+            &[
+                ("POSTGRES_IMAGE", "postgres"),
+                ("POSTGRES_TAG", POSTGRES_TAG),
+                ("ENV_POSTGRES_TAG", ENV_POSTGRES_TAG),
             ],
             "PostgreSQL majors",
         );

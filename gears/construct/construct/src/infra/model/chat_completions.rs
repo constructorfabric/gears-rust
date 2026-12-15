@@ -181,7 +181,7 @@ async fn read_capped(body: Body) -> Result<Vec<u8>, ModelError> {
 fn gateway_error(error: &ServiceGatewayError) -> ModelError {
     let refused = |variant: &str| ModelError::Refused(format!("OAGW {variant}"));
     match error {
-        ServiceGatewayError::Timeout => ModelError::Timeout,
+        ServiceGatewayError::Timeout { .. } => ModelError::Timeout,
         ServiceGatewayError::RateLimited { .. } => {
             ModelError::Unavailable("OAGW RateLimited".to_owned())
         }
@@ -192,6 +192,7 @@ fn gateway_error(error: &ServiceGatewayError) -> ModelError {
         ServiceGatewayError::PermissionDenied { .. } => refused("PermissionDenied"),
         ServiceGatewayError::PayloadTooLarge { .. } => refused("PayloadTooLarge"),
         ServiceGatewayError::InvalidTargetHost { .. } => refused("InvalidTargetHost"),
+        ServiceGatewayError::InvalidSecretRef { .. } => refused("InvalidSecretRef"),
         ServiceGatewayError::Validation { .. } => refused("Validation"),
         ServiceGatewayError::NotFound { .. } => refused("NotFound"),
         ServiceGatewayError::AlreadyExists { .. } => refused("AlreadyExists"),
@@ -214,6 +215,7 @@ fn request_body(model: &str, request: &ModelRequest) -> Value {
     let mut body = json!({
         "model": model,
         "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+        "user": request.subject_id.to_string(),
     });
     if !request.tools.is_empty() {
         body["tools"] = request.tools.iter().map(tool_json).collect();

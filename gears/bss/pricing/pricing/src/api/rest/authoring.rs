@@ -32,7 +32,9 @@ use dto::{
     PricingSettingsDto, PricingSettingsPut,
 };
 use std::sync::Arc;
-use support::{authz_failure, etag, header, require_authenticated, response, transaction};
+use support::{
+    authz_failure, etag, header, require_authenticated, response, transaction, transaction_read,
+};
 
 /// The approve and submit grants behind `caller_can_approve` (D-471). The two PDP questions are
 /// independent, so they are asked together: a unit list or card waits for one PDP round trip,
@@ -83,12 +85,17 @@ pub struct AuthoringState {
 }
 /// The running outbox processor: the broker SDK's producer, or the holding one.
 enum Pipeline {
-    Broker(Box<event_broker_sdk::ProducerOutboxHandle>),
+    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
     Interim(toolkit_db::outbox::OutboxHandle),
 }
 impl AuthoringState {
+    /// The day the plan reads are evaluated on: the date of this state's clock, the one the REST
+    /// list reads `selling` and the revision in effect on.
+    pub(crate) fn today(&self) -> time::Date {
+        self.clock.now().date()
+    }
     /// Attach the durable event queue to the runtime database. With an `EventBrokerApi` in
-    /// the hub its processor is the broker SDK's `DbProducer`; without one it holds every
+    /// the hub its processor is the broker SDK's `OutboxSetup` producer; without one it holds every
     /// envelope and reports nothing delivered.
     /// # Errors
     /// Fails initialization if a present broker refuses the producer or the queue cannot start.
@@ -170,6 +177,21 @@ impl AuthoringState {
     #[must_use]
     pub fn currency_scales(&self) -> &crate::domain::currency::CurrencyScales {
         &self.currency_scales
+    }
+    /// Waits until the outbox's cold reconciler has finished the pass the start gives it. A test
+    /// that asserts a row nobody woke for stays put waits for this first.
+    ///
+    /// Test scaffolding, compiled only with `test-support`: kept out of coverage, since the
+    /// suites start the broker pipeline only and the other arms would read as untested product
+    /// code.
+    #[cfg(feature = "test-support")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub async fn first_reconcile_pass(&self) {
+        match &*self.pipeline.lock().await {
+            Some(Pipeline::Broker(handle)) => handle.first_reconcile_pass().await,
+            Some(Pipeline::Interim(handle)) => handle.first_reconcile_pass().await,
+            None => {}
+        }
     }
     pub(crate) async fn stop(&self) {
         match self.pipeline.lock().await.take() {
@@ -371,7 +393,8 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              deployment's currency_scales config adds (iso false). The list is sorted by code and \
              is the same for every tenant; the settings' currencies limit only which currency a \
              new book can use (D-438, D-529, D-537). A saved price keeps the scale it was saved \
-             with (D-531). A caller without config read gets 403.",
+             with (D-531). Any authenticated caller reads the table: it holds no tenant data, so no \
+             permission is asked.",
         )
         .tag("Pricing")
         .authenticated()
@@ -457,7 +480,8 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              `actual_quantity_full_thresholds` (D-513). An unknown value is still refused. \
              Refusals: \
              400 MISSING_RATING_POLICY, UNEXPECTED_RATING_POLICY, METER_POLICY_MISMATCH, \
-             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH \
+             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH and MODEL_NEEDS_SKU_UNIT, which is \
+             per_unit on a recurring or one-time SKU without a unit (D-565) \
              (judged at the door and again after the reservation), ENTRY_PERIOD_INVALID, \
              DIM_NOT_DECLARED, or FIELD_TOO_LONG on an override over its cap; 409 ENTRY_KEY_TAKEN \
              (the SKU, charge kind, normalized period, model and policy digest are taken in the book), SKU_DRAFT, \
@@ -809,7 +833,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              receipt's revision says when it was submitted and approved (D-461) and, while it is \
              pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 \
              characters, judged before anything is read, and BODY_UNEXPECTED for any other key; \
-             400 REVISION_CHECKS_RED with the red checks; 409 REVISION_NOT_DRAFT or \
+             400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) among \
+             them; 409 REVISION_NOT_DRAFT or \
              ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' \
              SKU reads.",
         )
@@ -1393,7 +1418,7 @@ async fn list_publish_changes(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move { approvals::publish_list(tx, &scope, tenant, id).await })
     })
@@ -1491,7 +1516,7 @@ async fn list_approval_units(
         submit_scope,
     };
     let caller = ctx.clone();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx, request) = (scope.clone(), caller.clone(), request.clone());
         Box::pin(async move { approvals::read_unit_page(tx, &scope, &ctx, &request).await })
     })
@@ -1694,7 +1719,7 @@ async fn get_approval_unit(
         approval_flag_scopes(&enforcer, &ctx),
     )?;
     let caller = ctx.clone();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), caller.clone());
         let (approve_scope, submit_scope) = (approve_scope.clone(), submit_scope.clone());
         Box::pin(async move {
@@ -1856,7 +1881,7 @@ async fn get_effective_policy(
         .await
         .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         Box::pin(async move { approvals::effective_quorum(tx, tenant, kind).await })
     })
     .await
@@ -1877,7 +1902,7 @@ async fn get_approval_policy(
     )
     .await
     .map_err(authz_failure)?;
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move { approvals::get_policy(tx, &scope, ctx.subject_tenant_id()).await })
     })
@@ -2070,6 +2095,7 @@ async fn create_price(
         digest,
         input,
         state.currency_scales.clone(),
+        state.clock.clone(),
     )
     .await
 }
@@ -2106,6 +2132,7 @@ async fn patch_price(
         version,
         input,
         state.currency_scales.clone(),
+        state.clock.clone(),
     )
     .await
 }
@@ -2192,7 +2219,7 @@ async fn get_book(
     let backend = state.db.db().backend();
     let today = time::OffsetDateTime::now_utc().date();
     let tx_ctx = ctx.clone();
-    let read = transaction(&state.db.db(), move |tx| {
+    let read = transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), tx_ctx.clone());
         Box::pin(async move {
             let tenant = ctx.subject_tenant_id();
@@ -2478,7 +2505,7 @@ async fn unarchive_book(
     let tenant = ctx.subject_tenant_id();
     // The unarchive has committed: a failed read of the entries still released does not make it an
     // error. The answer says it does not know them (null) rather than invent a list.
-    let released_entries = match transaction(&state.db.db(), move |tx| {
+    let released_entries = match transaction_read(&state.db.db(), move |tx| {
         Box::pin(async move { books::released_entries(tx, tenant, id).await })
     })
     .await
@@ -2519,7 +2546,7 @@ async fn export_book(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move { books::export(tx, &scope, tenant, id).await })
     })
@@ -2544,7 +2571,7 @@ async fn get_settings(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
+    let (body, version) = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move {
             let body = configuration::settings(tx, &scope, tenant).await?;
@@ -2595,22 +2622,12 @@ async fn put_settings(
 }
 async fn list_currencies(
     Extension(state): Extension<Arc<AuthoringState>>,
-    Extension(enforcer): Extension<PolicyEnforcer>,
     ctx: Option<Extension<SecurityContext>>,
 ) -> Result<Response, CanonicalError> {
-    let ctx = require_authenticated(ctx)?;
-    // D-537: the table belongs to the deployment, not to a tenant, so only the permission is
-    // checked.
-    authz::access_scope(
-        &enforcer,
-        &ctx,
-        &resource_types::CONFIG,
-        actions::READ,
-        None,
-        None,
-    )
-    .await
-    .map_err(authz_failure)?;
+    // D-537: the table belongs to the deployment and holds no tenant data (the ISO 4217 codes
+    // and the deployment's config), so an authenticated caller reads it without a permission:
+    // the PDP is not asked, and a price author without config read still learns a scale.
+    require_authenticated(ctx)?;
     let items = state.currency_scales.known().iter().map(Into::into);
     let body = PricingCurrencyTable {
         items: items.collect(),
@@ -2633,7 +2650,7 @@ async fn get_dimensions(
     )
     .await
     .map_err(authz_failure)?;
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move {
             let tenant = ctx.subject_tenant_id();
@@ -2729,7 +2746,7 @@ async fn list_sku_entries(
     let books = money_scope(&enforcer, &ctx).await?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, books, query) = (scope.clone(), books.clone(), query.clone());
         Box::pin(async move {
             match &query {
@@ -2805,7 +2822,7 @@ async fn get_entry(
     let books = money_scope(&enforcer, &ctx).await?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
+    let (body, version) = transaction_read(&state.db.db(), move |tx| {
         let (scope, books) = (scope.clone(), books.clone());
         Box::pin(async move {
             let m = price_book_entries::find(tx, &scope, tenant, id).await?;
@@ -2897,7 +2914,7 @@ async fn list_entry_prices(
     let wanted = wanted_statuses(&uri)?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, books, wanted) = (scope.clone(), books.clone(), wanted.clone());
         Box::pin(async move {
             price_book_entries::prices(
@@ -3001,7 +3018,7 @@ async fn list_reference_ops(
     if !(1..=1000).contains(&limit) {
         return Err(support::invalid("limit", "LIMIT_INVALID"));
     }
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move {
             let mut items = crate::infra::storage::repo::reference_op_repo::page(

@@ -52,6 +52,7 @@ debug = true
 members = [
     "apps/cf-gears-example-server",
     "apps/cf-gears-flight-control",
+    "testing/e2e/test-flight-control",
     "tools/gts-analyze",
     "tools/xtask",
     "libs/toolkit",
@@ -67,6 +68,7 @@ members = [
     "libs/toolkit-gts",
     "libs/toolkit-gts-macros",
     "libs/toolkit-http",
+    "libs/toolkit-http-proxy",
     "libs/toolkit-trace-context",
     "libs/toolkit-http-middleware",
     "libs/toolkit-gateway",
@@ -80,6 +82,7 @@ members = [
     "libs/toolkit-stable-hash",
     "libs/toolkit-transport-grpc",
     "libs/toolkit-taskward",
+    "libs/toolkit-resilience",
     "libs/toolkit-durable-execution",
     "libs/toolkit-utils",
     "libs/ai/toolkit-onnx-runtime",
@@ -95,6 +98,8 @@ members = [
     "gears/credstore/credstore",
     "gears/credstore/v2/credstore-sdk",
     "gears/credstore/v2/credstore",
+    "gears/credstore/v2/plugins/static-credstore-plugin",
+    "gears/credstore/v2/plugins/vault-credstore-plugin",
     "gears/credstore/plugins/static-credstore-plugin",
     "gears/graph-storage/graph-storage-sdk",
     "gears/graph-storage/graph-storage",
@@ -150,6 +155,7 @@ members = [
     "gears/system/authn-resolver/authn-resolver-sdk",
     "gears/system/authn-resolver/authn-resolver",
     "gears/system/authn-resolver/plugins/static-authn-plugin",
+    "gears/system/authn-resolver/plugins/firebase-authn-plugin",
     "gears/system/authn-resolver/plugins/oidc-authn-plugin",
     "gears/system/authz-resolver/authz-resolver-sdk",
     "gears/system/authz-resolver/authz-resolver",
@@ -162,6 +168,8 @@ members = [
     "gears/system/usage-collector/plugins/noop-usage-collector-plugin",
     "gears/system/usage-collector/plugins/timescaledb-usage-collector-plugin",
     "gears/system/usage-collector/plugins/clickhouse-usage-collector-plugin",
+    "gears/system/quota-resolver/quota-resolver-sdk",
+    "gears/system/quota-resolver/quota-resolver",
     "gears/system/quota-enforcement/quota-enforcement-sdk",
     "gears/system/quota-enforcement/quota-enforcement",
     "gears/system/quota-enforcement/plugins/quota-enforcement-storage-plugin",
@@ -172,9 +180,16 @@ members = [
     "examples/toolkit/api-contracts/api-contracts-sdk",
     "examples/toolkit/api-contracts/api-contracts",
     "examples/toolkit/api-contracts/api-contracts-consumer",
+    "examples/toolkit/api-contracts/api-contracts-grpc-consumer",
+    "examples/event-broker-expense-reports/reports/reports-sdk",
+    "examples/event-broker-expense-reports/platform/expense-pdp",
+    "examples/event-broker-expense-reports/reports/reports",
+    "examples/event-broker-expense-reports/testing/test-idp",
+    "examples/event-broker-expense-reports/testing/process-tests",
     "gears/chat-engine/chat-engine-sdk",
     "gears/chat-engine/chat-engine",
     "gears/model-registry/model-registry-sdk",
+    "gears/model-registry/model-registry",
     "gears/llm-gateway/llm-gateway-sdk",
     "gears/bss/ledger/ledger",
     "gears/bss/ledger/ledger-sdk",
@@ -182,6 +197,10 @@ members = [
     "gears/bss/pricing/pricing-sdk",
     "gears/bss/products/products",
     "gears/bss/products/products-sdk",
+    "gears/bss/orders/orders",
+    "gears/bss/orders/orders-capability-tests",
+    "gears/bss/orders/orders-sdk",
+    "gears/bss/orders/test-authz-plugin",
     "gears/bss/approvals/approvals",
     "gears/bss/approvals/approvals-sdk",
     "gears/bss/rate-provider/rate-provider-sdk",
@@ -193,11 +212,23 @@ members = [
     "gears/bss/libs/rest",
     "gears/bss/libs/money",
     "gears/system/event-broker/event-broker-sdk",
+    "gears/system/event-broker/plugins/memory-event-broker-plugin",
+    "gears/system/event-broker/plugins/event-broker-backend-conformance",
+    "gears/system/event-broker/plugins/event-broker-backend-bench",
+    "gears/system/event-broker/plugins/postgres-event-broker-plugin",
+    "gears/system/event-broker/plugins/sqlite-event-broker-plugin",
+    "gears/system/event-broker/plugins/mysql-event-broker-plugin",
+    "gears/system/event-broker/plugins/kafka-event-broker-plugin",
     "gears/system/event-broker/event-broker",
+    "gears/system/event-broker/event-broker-server",
+    "gears/system/event-broker/event-broker-cli",
     "gears/system/license-resolver/license-resolver-sdk",
     "gears/system/license-resolver/license-resolver",
     "gears/system/license-resolver/plugins/static-license-plugin",
-    "gears/system/event-broker/plugins/sqlite-event-broker-plugin",
+    "gears/system/license-enforcement/license-enforcement-sdk",
+    "gears/system/license-enforcement/license-enforcement",
+    "gears/system/license-enforcement/plugins/default-evaluator",
+    "gears/system/license-enforcement/plugins/issue-admission-plugin",
     "gears/system/admission-control/admission-control-sdk",
     "gears/system/admission-control/admission-control",
     "gears/system/policy-engine/policy-engine-sdk",
@@ -335,44 +366,45 @@ verbose_file_reads = "deny"
 
 [workspace.dependencies]
 cel-core = "=0.5.1"
-quota-enforcement-engine-cel = { package = "cf-gears-quota-enforcement-engine-cel", version = "0.1.0", path = "gears/system/quota-enforcement/plugins/quota-enforcement-engine-cel" }
-apalis = { version = "=1.0.0-rc.10", default-features = false, features = ["tracing", "limit"] }
-apalis-core = "=1.0.0-rc.10"
+quota-enforcement-engine-cel = { package = "cf-gears-quota-enforcement-engine-cel", version = "0.1.9", path = "gears/system/quota-enforcement/plugins/quota-enforcement-engine-cel" }
+apalis = { version = "=1.0.0", default-features = false, features = ["tracing", "limit"] }
+apalis-core = "=1.0.0"
 # Keep SQLx runtime/TLS settings in the workspace. The adapter's default
 # tokio-comp feature enables rustls/ring alongside our aws-lc-rs provider.
-apalis-postgres = { version = "=1.0.0-rc.9", default-features = false, features = ["migrate"] }
+apalis-postgres = { version = "=1.0.0", default-features = false, features = ["migrate"] }
 # libs
-toolkit = { package = "cf-gears-toolkit", version = "0.10.0", path = "libs/toolkit" }
-toolkit-http = { package = "cf-gears-toolkit-http", version = "0.6.18", path = "libs/toolkit-http" }
-toolkit-trace-context = { package = "cf-gears-toolkit-trace-context", version = "0.1.0", path = "libs/toolkit-trace-context" }
-toolkit-http-middleware = { package = "cf-gears-toolkit-http-middleware", version = "0.3.2", path = "libs/toolkit-http-middleware" }
-toolkit-gateway = { package = "cf-gears-toolkit-gateway", version = "0.2.8", path = "libs/toolkit-gateway" }
-toolkit-k8s-auth = { package = "cf-gears-toolkit-k8s-auth", version = "0.3.0", path = "libs/toolkit-k8s-auth" }
-toolkit-auth = { package = "cf-gears-toolkit-auth", version = "0.8.0", path = "libs/toolkit-auth" }
-toolkit-canonical-errors = { package = "cf-gears-toolkit-canonical-errors", version = "0.9.5", path = "libs/toolkit-canonical-errors" }
-toolkit-canonical-errors-macro = { package = "cf-gears-toolkit-canonical-errors-macro", version = "0.6.4", path = "libs/toolkit-canonical-errors-macro" }
-toolkit-db = { package = "cf-gears-toolkit-db", version = "0.16.2", path = "libs/toolkit-db" }
-toolkit-db-macros = { package = "cf-gears-toolkit-db-macros", version = "0.6.6", path = "libs/toolkit-db-macros" }
-toolkit-gts = { package = "cf-gears-toolkit-gts", version = "0.1.6", path = "libs/toolkit-gts" }
+toolkit = { package = "cf-gears-toolkit", version = "0.16.1", path = "libs/toolkit" }
+toolkit-http = { package = "cf-gears-toolkit-http", version = "0.9.4", path = "libs/toolkit-http" }
+toolkit-http-proxy = { package = "cf-gears-toolkit-http-proxy", version = "0.2.1", path = "libs/toolkit-http-proxy" }
+toolkit-trace-context = { package = "cf-gears-toolkit-trace-context", version = "0.3.2", path = "libs/toolkit-trace-context" }
+toolkit-http-middleware = { package = "cf-gears-toolkit-http-middleware", version = "0.3.10", path = "libs/toolkit-http-middleware" }
+toolkit-gateway = { package = "cf-gears-toolkit-gateway", version = "0.3.2", path = "libs/toolkit-gateway" }
+toolkit-k8s-auth = { package = "cf-gears-toolkit-k8s-auth", version = "0.4.1", path = "libs/toolkit-k8s-auth" }
+toolkit-auth = { package = "cf-gears-toolkit-auth", version = "0.10.1", path = "libs/toolkit-auth" }
+toolkit-canonical-errors = { package = "cf-gears-toolkit-canonical-errors", version = "0.11.1", path = "libs/toolkit-canonical-errors" }
+toolkit-canonical-errors-macro = { package = "cf-gears-toolkit-canonical-errors-macro", version = "0.7.0", path = "libs/toolkit-canonical-errors-macro" }
+toolkit-db = { package = "cf-gears-toolkit-db", version = "0.19.2", path = "libs/toolkit-db" }
+toolkit-db-macros = { package = "cf-gears-toolkit-db-macros", version = "0.8.0", path = "libs/toolkit-db-macros" }
+toolkit-gts = { package = "cf-gears-toolkit-gts", version = "0.3.2", path = "libs/toolkit-gts" }
 # SQL/PGQ AST + renderer (docs/arch/secure-orm/ADR/0002). Security-agnostic:
 # toolkit-db owns the scope injection, this crate only knows the syntax.
-toolkit-sea-orm-pgq = { package = "cf-gears-toolkit-sea-orm-pgq", version = "0.1.0", path = "libs/toolkit-sea-orm-pgq" }
-toolkit-gts-macros = { package = "cf-gears-toolkit-gts-macros", version = "0.1.5", path = "libs/toolkit-gts-macros" }
-toolkit-macros = { package = "cf-gears-toolkit-macros", version = "0.6.6", path = "libs/toolkit-macros" }
-toolkit-node-info = { package = "cf-gears-toolkit-node-info", version = "0.6.6", path = "libs/toolkit-node-info" }
-toolkit-odata = { package = "cf-gears-toolkit-odata", version = "0.9.7", path = "libs/toolkit-odata" }
-toolkit-odata-macros = { package = "cf-gears-toolkit-odata-macros", version = "0.6.13", path = "libs/toolkit-odata-macros" }
+toolkit-sea-orm-pgq = { package = "cf-gears-toolkit-sea-orm-pgq", version = "0.2.0", path = "libs/toolkit-sea-orm-pgq" }
+toolkit-gts-macros = { package = "cf-gears-toolkit-gts-macros", version = "0.3.1", path = "libs/toolkit-gts-macros" }
+toolkit-macros = { package = "cf-gears-toolkit-macros", version = "0.8.0", path = "libs/toolkit-macros" }
+toolkit-node-info = { package = "cf-gears-toolkit-node-info", version = "0.7.0", path = "libs/toolkit-node-info" }
+toolkit-odata = { package = "cf-gears-toolkit-odata", version = "0.10.7", path = "libs/toolkit-odata" }
+toolkit-odata-macros = { package = "cf-gears-toolkit-odata-macros", version = "0.7.1", path = "libs/toolkit-odata-macros" }
 toolkit-policy-evaluation = { package = "cf-gears-toolkit-policy-evaluation", version = "0.1.0", path = "libs/toolkit-policy-evaluation" }
-toolkit-sdk = { package = "cf-gears-toolkit-sdk", version = "0.7.13", path = "libs/toolkit-sdk" }
-toolkit-security = { package = "cf-gears-toolkit-security", version = "0.11.0", path = "libs/toolkit-security" }
-toolkit-stable-hash = { package = "cf-gears-toolkit-stable-hash", version = "0.1.0", path = "libs/toolkit-stable-hash" }
-toolkit-transport-grpc = { package = "cf-gears-toolkit-transport-grpc", version = "0.9.0", path = "libs/toolkit-transport-grpc" }
-toolkit-taskward = { package = "cf-gears-toolkit-taskward", version = "0.1.0", path = "libs/toolkit-taskward" }
-toolkit-durable-execution = { package = "cf-gears-toolkit-durable-execution", version = "0.1.0", path = "libs/toolkit-durable-execution" }
-toolkit-utils = { package = "cf-gears-toolkit-utils", version = "0.7.2", path = "libs/toolkit-utils" }
-toolkit-onnx-runtime = { package = "cf-gears-toolkit-onnx-runtime", version = "0.1.0", path = "libs/ai/toolkit-onnx-runtime" }
-rustls-corecrypto-provider = { package = "cf-gears-rustls-corecrypto-provider", version = "0.1.3", path = "libs/rustls-corecrypto-provider" }
-rustls-fips-shim = { package = "cf-gears-rustls-fips-shim", version = "0.1.2", path = "libs/rustls-fips-shim" }
+toolkit-sdk = { package = "cf-gears-toolkit-sdk", version = "0.7.21", path = "libs/toolkit-sdk" }
+toolkit-security = { package = "cf-gears-toolkit-security", version = "0.17.0", path = "libs/toolkit-security" }
+toolkit-stable-hash = { package = "cf-gears-toolkit-stable-hash", version = "0.2.0", path = "libs/toolkit-stable-hash" }
+toolkit-transport-grpc = { package = "cf-gears-toolkit-transport-grpc", version = "0.10.1", path = "libs/toolkit-transport-grpc" }
+toolkit-taskward = { package = "cf-gears-toolkit-taskward", version = "0.1.2", path = "libs/toolkit-taskward" }
+toolkit-resilience = { package = "cf-gears-toolkit-resilience", version = "0.1.1", path = "libs/toolkit-resilience" }
+toolkit-utils = { package = "cf-gears-toolkit-utils", version = "0.7.3", path = "libs/toolkit-utils" }
+toolkit-onnx-runtime = { package = "cf-gears-toolkit-onnx-runtime", version = "0.2.0", path = "libs/ai/toolkit-onnx-runtime" }
+rustls-corecrypto-provider = { package = "cf-gears-rustls-corecrypto-provider", version = "0.2.0", path = "libs/rustls-corecrypto-provider" }
+rustls-fips-shim = { package = "cf-gears-rustls-fips-shim", version = "0.1.3", path = "libs/rustls-fips-shim" }
 # Windows CNG-backed rustls CryptoProvider (Windows-only FIPS path). Caret-pinned to 0.1.x;
 # re-evaluate per release. See docs/security/fips/adrs/0003-windows-fips-via-rustls-cng-crypto.md.
 rustls-cng-crypto = { version = "0.1", default-features = false, features = ["fips"] }
@@ -387,51 +419,61 @@ rustls-cng-crypto = { version = "0.1", default-features = false, features = ["fi
 pkcs8 = "0.11"
 sec1 = { version = "0.8", default-features = false, features = ["alloc", "der"] }
 
-toolkit-contract = { package = "cf-gears-toolkit-contract", version = "0.4.0", path = "libs/toolkit-contract" }
-toolkit-contract-macros = { package = "cf-gears-toolkit-contract-macros", version = "0.1.6", path = "libs/toolkit-contract-macros" }
-toolkit-contract-protogen = { package = "cf-gears-toolkit-contract-protogen", version = "0.1.9", path = "libs/toolkit-contract-protogen" }
+toolkit-contract = { package = "cf-gears-toolkit-contract", version = "0.5.4", path = "libs/toolkit-contract" }
+toolkit-contract-macros = { package = "cf-gears-toolkit-contract-macros", version = "0.3.0", path = "libs/toolkit-contract-macros" }
+toolkit-contract-protogen = { package = "cf-gears-toolkit-contract-protogen", version = "0.1.19", path = "libs/toolkit-contract-protogen" }
 
-cf-gears-system-sdks = { version = "0.1.49", path = "libs/system-sdks" }
-cf-gears-system-sdk-directory = { version = "0.2.1", path = "libs/system-sdks/sdks/directory" }
+cf-gears-system-sdks = { version = "0.1.57", path = "libs/system-sdks" }
+cf-gears-system-sdk-directory = { version = "0.5.2", path = "libs/system-sdks/sdks/directory" }
 
 # System gears
-types-registry = { package = "cf-gears-types-registry", version = "0.4.0", path = "gears/system/types-registry/types-registry" }
-authn-resolver = { package = "cf-gears-authn-resolver", version = "0.2.37", path = "gears/system/authn-resolver/authn-resolver" }
-authz-resolver = { package = "cf-gears-authz-resolver", version = "0.2.5", path = "gears/system/authz-resolver/authz-resolver" }
-tenant-resolver = { package = "cf-gears-tenant-resolver", version = "0.1.41", path = "gears/system/tenant-resolver/tenant-resolver" }
-resource-group = { package = "cf-gears-resource-group", version = "0.4.5", path = "gears/system/resource-group/resource-group" }
-credstore = { package = "cf-gears-credstore", version = "0.5.2", path = "gears/credstore/credstore" }
-oagw = { package = "cf-gears-oagw", version = "0.5.5", path = "gears/system/oagw/oagw" }
-account-management = { package = "cf-gears-account-management", version = "0.10.0", path = "gears/system/account-management/account-management" }
-usage-collector = { package = "cf-gears-usage-collector", version = "0.4.0", path = "gears/system/usage-collector/usage-collector" }
-quota-enforcement = { package = "cf-gears-quota-enforcement", version = "0.1.0", path = "gears/system/quota-enforcement/quota-enforcement" }
-quota-enforcement-storage-plugin = { package = "cf-gears-quota-enforcement-storage-plugin", version = "0.1.0", path = "gears/system/quota-enforcement/plugins/quota-enforcement-storage-plugin" }
-cluster = { package = "cf-gears-cluster", version = "0.2.9", path = "gears/system/cluster/cluster" }
-api-gateway = { package = "cf-gears-api-gateway", version = "0.5.2", path = "gears/system/api-gateway" }
+service-discovery = { package = "cf-gears-service-discovery", version = "0.4.6", path = "gears/system/service-discovery" }
+types-registry = { package = "cf-gears-types-registry", version = "0.9.1", path = "gears/system/types-registry/types-registry" }
+authn-resolver = { package = "cf-gears-authn-resolver", version = "0.3.6", path = "gears/system/authn-resolver/authn-resolver" }
+authz-resolver = { package = "cf-gears-authz-resolver", version = "0.6.1", path = "gears/system/authz-resolver/authz-resolver" }
+tenant-resolver = { package = "cf-gears-tenant-resolver", version = "0.2.7", path = "gears/system/tenant-resolver/tenant-resolver" }
+resource-group = { package = "cf-gears-resource-group", version = "0.7.1", path = "gears/system/resource-group/resource-group" }
+credstore = { package = "cf-gears-credstore", version = "0.9.1", path = "gears/credstore/credstore" }
+oagw = { package = "cf-gears-oagw", version = "0.10.2", path = "gears/system/oagw/oagw" }
+account-management = { package = "cf-gears-account-management", version = "0.16.1", path = "gears/system/account-management/account-management" }
+usage-collector = { package = "cf-gears-usage-collector", version = "0.7.2", path = "gears/system/usage-collector/usage-collector" }
+quota-enforcement = { package = "cf-gears-quota-enforcement", version = "0.6.3", path = "gears/system/quota-enforcement/quota-enforcement" }
+quota-enforcement-storage-plugin = { package = "cf-gears-quota-enforcement-storage-plugin", version = "0.4.6", path = "gears/system/quota-enforcement/plugins/quota-enforcement-storage-plugin" }
+cluster = { package = "cf-gears-cluster", version = "0.4.8", path = "gears/system/cluster/cluster" }
+api-gateway = { package = "cf-gears-api-gateway", version = "0.7.8", path = "gears/system/api-gateway" }
 # Concrete plugins needed to link a standalone-mode binary.
-static-authn-plugin = { package = "cf-gears-static-authn-plugin", version = "0.3.18", path = "gears/system/authn-resolver/plugins/static-authn-plugin" }
-static-authz-plugin = { package = "cf-gears-static-authz-plugin", version = "0.1.38", path = "gears/system/authz-resolver/plugins/static-authz-plugin" }
-standalone-cluster-plugin = { package = "cf-gears-standalone-cluster-plugin", version = "0.2.8", path = "gears/system/cluster/plugins/standalone-cluster-plugin" }
+static-authn-plugin = { package = "cf-gears-static-authn-plugin", version = "0.4.5", path = "gears/system/authn-resolver/plugins/static-authn-plugin" }
+static-authz-plugin = { package = "cf-gears-static-authz-plugin", version = "0.2.5", path = "gears/system/authz-resolver/plugins/static-authz-plugin" }
+static-tr-plugin = { package = "cf-gears-static-tr-plugin", version = "0.2.5", path = "gears/system/tenant-resolver/plugins/static-tr-plugin" }
+tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", version = "0.1.31", path = "gears/system/authz-resolver/plugins/tr-authz-plugin" }
+standalone-cluster-plugin = { package = "cf-gears-standalone-cluster-plugin", version = "0.2.18", path = "gears/system/cluster/plugins/standalone-cluster-plugin" }
 
-cf-gears-cluster-sdk = { version = "0.2.8", path = "gears/system/cluster/cluster-sdk" }
-cf-gears-cluster-conformance = { version = "0.3.8", path = "gears/system/cluster/cluster-conformance" }
+cf-gears-cluster-sdk = { version = "0.3.10", path = "gears/system/cluster/cluster-sdk" }
+cf-gears-cluster-conformance = { version = "0.3.18", path = "gears/system/cluster/cluster-conformance" }
 
 # System gears SDKs
-account-management-sdk = { package = "cf-gears-account-management-sdk", version = "0.7.5", path = "gears/system/account-management/account-management-sdk" }
-cluster-sdk = { package = "cf-gears-cluster-sdk", version = "0.2.8", path = "gears/system/cluster/cluster-sdk" }
-types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.3.9", path = "gears/system/types-registry/types-registry-sdk" }
-tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.5", path = "gears/system/tenant-resolver/tenant-resolver-sdk" }
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.5.2", path = "gears/system/authz-resolver/authz-resolver-sdk" }
-resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.3.5", path = "gears/system/resource-group/resource-group-sdk" }
-oagw-sdk = { package = "cf-gears-oagw-sdk", version = "0.5.15", path = "gears/system/oagw/oagw-sdk" }
-usage-collector-sdk = { package = "cf-gears-usage-collector-sdk", version = "0.3.14", path = "gears/system/usage-collector/usage-collector-sdk" }
-quota-enforcement-engine-most-restrictive = { package = "cf-gears-quota-enforcement-engine-most-restrictive", version = "0.1.0", path = "gears/system/quota-enforcement/plugins/quota-enforcement-engine-most-restrictive" }
-quota-enforcement-sdk = { package = "cf-gears-quota-enforcement-sdk", version = "0.1.0", path = "gears/system/quota-enforcement/quota-enforcement-sdk" }
-event-broker-sdk = { package = "cf-gears-event-broker-sdk", version = "0.2.6", path = "gears/system/event-broker/event-broker-sdk" }
-sqlite-event-broker-plugin = { package = "cf-gears-sqlite-event-broker-plugin", version = "0.1.0", path = "gears/system/event-broker/plugins/sqlite-event-broker-plugin" }
+account-management-sdk = { package = "cf-gears-account-management-sdk", version = "0.10.3", path = "gears/system/account-management/account-management-sdk" }
+cluster-sdk = { package = "cf-gears-cluster-sdk", version = "0.3.10", path = "gears/system/cluster/cluster-sdk" }
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "gears/system/types-registry/types-registry-sdk" }
+tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.16", path = "gears/system/tenant-resolver/tenant-resolver-sdk" }
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "gears/system/authz-resolver/authz-resolver-sdk" }
+resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.4.2", path = "gears/system/resource-group/resource-group-sdk" }
+oagw-sdk = { package = "cf-gears-oagw-sdk", version = "0.8.1", path = "gears/system/oagw/oagw-sdk" }
+usage-collector-sdk = { package = "cf-gears-usage-collector-sdk", version = "0.3.24", path = "gears/system/usage-collector/usage-collector-sdk" }
+quota-enforcement-engine-most-restrictive = { package = "cf-gears-quota-enforcement-engine-most-restrictive", version = "0.1.9", path = "gears/system/quota-enforcement/plugins/quota-enforcement-engine-most-restrictive" }
+quota-enforcement-sdk = { package = "cf-gears-quota-enforcement-sdk", version = "0.5.6", path = "gears/system/quota-enforcement/quota-enforcement-sdk" }
+quota-resolver-sdk = { package = "cf-gears-quota-resolver-sdk", version = "0.1.1", path = "gears/system/quota-resolver/quota-resolver-sdk" }
+quota-resolver = { package = "cf-gears-quota-resolver", version = "0.1.1", path = "gears/system/quota-resolver/quota-resolver" }
+event-broker-sdk = { package = "cf-gears-event-broker-sdk", version = "0.7.3", path = "gears/system/event-broker/event-broker-sdk" }
+event-broker = { package = "cf-gears-event-broker", path = "gears/system/event-broker/event-broker" }
+memory-event-broker-plugin = { package = "cf-gears-memory-event-broker-plugin", version = "0.1.8", path = "gears/system/event-broker/plugins/memory-event-broker-plugin" }
+postgres-event-broker-plugin = { package = "cf-gears-postgres-event-broker-plugin", version = "0.1.8", path = "gears/system/event-broker/plugins/postgres-event-broker-plugin" }
+sqlite-event-broker-plugin = { package = "cf-gears-sqlite-event-broker-plugin", version = "0.2.8", path = "gears/system/event-broker/plugins/sqlite-event-broker-plugin" }
+mysql-event-broker-plugin = { package = "cf-gears-mysql-event-broker-plugin", version = "0.1.8", path = "gears/system/event-broker/plugins/mysql-event-broker-plugin" }
+kafka-event-broker-plugin = { package = "cf-gears-kafka-event-broker-plugin", version = "0.1.8", path = "gears/system/event-broker/plugins/kafka-event-broker-plugin" }
 
 # BSS gears (ported from vhp-core)
-bss-ledger-sdk = { package = "cf-gears-bss-ledger-sdk", version = "0.1.8", path = "gears/bss/ledger/ledger-sdk" }
+bss-ledger-sdk = { package = "cf-gears-bss-ledger-sdk", version = "0.2.7", path = "gears/bss/ledger/ledger-sdk" }
 # No `version` here, unlike the ledger and rate-provider SDKs around it, because
 # `cf-gears-bss-pricing-sdk/Cargo.toml` declares none either — the crate is not a release
 # target yet. `tools/scripts/check_packaging_metadata.py` agrees rather than
@@ -451,50 +493,49 @@ bss-pricing = { package = "cf-gears-bss-pricing", path = "gears/bss/pricing/pric
 # because neither crate is a release artifact and the gear that consumes it is
 # not published either.
 bss-products-sdk = { package = "cf-gears-bss-products-sdk", path = "gears/bss/products/products-sdk" }
+bss-orders-sdk = { package = "cf-gears-bss-orders-sdk", path = "gears/bss/orders/orders-sdk" }
+bss-orders-test-authz-plugin = { package = "cf-gears-bss-orders-test-authz-plugin", version = "0.1.0", path = "gears/bss/orders/test-authz-plugin" }
 # The approvals inbox. Same WIP posture as pricing: no `version`, because neither
 # crate is a release artifact yet.
 bss-approvals-sdk = { package = "cf-gears-bss-approvals-sdk", path = "gears/bss/approvals/approvals-sdk" }
 bss-approvals = { package = "cf-gears-bss-approvals", path = "gears/bss/approvals/approvals" }
-# NFKC for the products registry's `normalized(name)`, the operand of its
-# uniqueness index. Already in the tree transitively; taken as a direct
-# dependency because the normalization must be identical on both engines and
-# std offers neither NFKC nor full casefold.
-unicode-normalization = "0.1"
-bss-rate-provider-sdk = { package = "cf-gears-bss-rate-provider-sdk", version = "0.1.10", path = "gears/bss/rate-provider/rate-provider-sdk" }
+bss-rate-provider-sdk = { package = "cf-gears-bss-rate-provider-sdk", version = "0.3.0", path = "gears/bss/rate-provider/rate-provider-sdk" }
 coord = { package = "cf-gears-bss-coord", path = "gears/bss/libs/coord" }
 bss-approval = { package = "cf-gears-bss-approval", path = "gears/bss/libs/approval" }
 # Weak ETag and If-None-Match for the BSS list and reference reads.
 bss-rest = { package = "cf-gears-bss-rest", path = "gears/bss/libs/rest" }
 # Validated decimal money in major units, exact arithmetic and canonical decimal text.
-bss-money = { package = "cf-gears-bss-money", version = "0.1.0", path = "gears/bss/libs/money" }
-# FIPS-validated SHA-256 for the ledger idempotency payload fingerprint.
+bss-money = { package = "cf-gears-bss-money", version = "0.2.1", path = "gears/bss/libs/money" }
+# Ordinary P-256 key generation and independent test oracles for toolkit-security.
+# FIPS primitives route through the facade's OS provider.
 aws-lc-rs = "1.17"
 
 # settings-service
-settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.2.0", path = "gears/settings-service/settings-service-sdk" }
-settings-service = { package = "cf-gears-settings-service", version = "0.1.6", path = "gears/settings-service/settings-service" }
+settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.2.8", path = "gears/settings-service/settings-service-sdk" }
+settings-service = { package = "cf-gears-settings-service", version = "0.4.7", path = "gears/settings-service/settings-service" }
 
 # credstore
-credstore-sdk = { package = "cf-gears-credstore-sdk", version = "0.2.17", path = "gears/credstore/credstore-sdk" }
+credstore-sdk = { package = "cf-gears-credstore-sdk", version = "0.2.28", path = "gears/credstore/credstore-sdk" }
 
 # graph-storage
-graph-storage = { package = "cf-gears-graph-storage", version = "0.1.4", path = "gears/graph-storage/graph-storage" }
-graph-storage-sdk = { package = "cf-gears-graph-storage-sdk", version = "0.1.1", path = "gears/graph-storage/graph-storage-sdk" }
-onnx-embedding-plugin = { package = "cf-gears-graph-storage-onnx-embedding-plugin", version = "0.1.0", path = "gears/graph-storage/onnx-embedding-plugin" }
-remote-embedding-plugin = { package = "cf-gears-graph-storage-remote-embedding-plugin", version = "0.1.0", path = "gears/graph-storage/remote-embedding-plugin" }
+graph-storage = { package = "cf-gears-graph-storage", version = "0.4.3", path = "gears/graph-storage/graph-storage" }
+graph-storage-sdk = { package = "cf-gears-graph-storage-sdk", version = "0.4.3", path = "gears/graph-storage/graph-storage-sdk" }
+onnx-embedding-plugin = { package = "cf-gears-graph-storage-onnx-embedding-plugin", version = "0.1.8", path = "gears/graph-storage/onnx-embedding-plugin" }
+remote-embedding-plugin = { package = "cf-gears-graph-storage-remote-embedding-plugin", version = "0.1.8", path = "gears/graph-storage/remote-embedding-plugin" }
 
 # mini-chat
-mini-chat-sdk = { package = "cf-gears-mini-chat-sdk", version = "0.10.26", path = "gears/mini-chat/mini-chat-sdk" }
+mini-chat-sdk = { package = "cf-gears-mini-chat-sdk", version = "0.10.35", path = "gears/mini-chat/mini-chat-sdk" }
 
 # api-contracts (example: toolkit-contract macros showcased on a Payment API)
 api-contracts-sdk = { package = "cf-api-contracts-sdk", version = "0.1.0", path = "examples/toolkit/api-contracts/api-contracts-sdk" }
 
 # System gears
-grpc_hub = { package = "cf-gears-grpc-hub", version = "0.3.2", path = "gears/system/grpc-hub" }
+grpc_hub = { package = "cf-gears-grpc-hub", version = "0.5.6", path = "gears/system/grpc-hub" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
+serde_ignored = "0.1"
 # `toolkit-contract-protogen`'s major; pricing's golden runner inherits it.
 toml = "0.8"
 serde-saphyr = "1.3.0"
@@ -512,10 +553,7 @@ anyhow = "1.0"
 thiserror = "2.0"
 
 # Async runtime
-# <1.54: tokio 1.54 panics on a zero-capacity BufStream (tokio-rs/tokio#8494) and every
-# released pingora-core (<= 0.9.0) builds one per connection - oagw and event-broker
-# fail every proxied request. Lift once pingora ships cloudflare/pingora#1060.
-tokio = { version = ">=1.47, <1.54", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
 # Default features include the `rand`-backed `strategy::jitter` helper used by
@@ -542,12 +580,12 @@ tracing-subscriber = { version = "0.3", features = [
     "local-time",
 ] }
 tracing-log = "0.2"
-tracing-opentelemetry = "0.33"
+tracing-opentelemetry = "0.34"
 tracing-appender = "0.2"
 tracing-test = "0.2"
-opentelemetry = { version = "0.32", features = ["trace", "metrics"] }
-opentelemetry_sdk = { version = "0.32", features = ["trace", "rt-tokio", "metrics"] }
-opentelemetry-otlp = { version = "0.32", features = [
+opentelemetry = { version = "0.33", features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace", "rt-tokio", "metrics"] }
+opentelemetry-otlp = { version = "0.33", features = [
     "grpc-tonic",
     "http-proto",
 ] }
@@ -555,7 +593,7 @@ opentelemetry-otlp = { version = "0.32", features = [
 # Web framework (only for api-gateway)
 axum = "0.8"
 tower = "0.5"
-tower-http = { version = "0.6", features = [
+tower-http = { version = "0.7", features = [
     "trace",
     "request-id",
     "cors",
@@ -580,8 +618,9 @@ utoipa = { version = "5.5", features = [
 ] }
 
 # HTTP stack dependencies
-hyper = "1.10.1"
-hyper-util = "0.1"
+hyper = "1.12.0"
+# 0.1.21: the CONNECT reply parsing `toolkit-http` relies on.
+hyper-util = "0.1.21"
 hyper-rustls = { version = "0.27", default-features = false, features = [
     "aws-lc-rs",
     "http1",
@@ -597,6 +636,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 http-body-util = "0.1"
 http-body = "1"
+# HTTP/2 (toolkit-http-proxy drives it directly). The floor is a security
+# floor: 0.4.20 rejects conflicting `content-length` values and responses
+# without `:status`; 0.4.17 caps the HPACK encoder table a peer can enlarge
+# via SETTINGS; 0.4.16 fixes RUSTSEC-2026-0258 (empty DATA flood); MadeYouReset
+# (0.4.11) and the CONTINUATION flood (0.4.4) are included.
+h2 = "0.4.20"
 
 # HTTP client (default-tls = rustls + aws-lc-rs in 0.13)
 reqwest = { version = "0.13", features = ["stream"] }
@@ -609,7 +654,7 @@ rusty-s3 = { version = "0.10", default-features = false }
 # RUSTSEC-2026-0195 (DoS) are fixed only as of this release.
 quick-xml = "0.42"
 
-# Synchronous locks for better performance
+# Synchronous locks
 parking_lot = "0.12"
 
 # Property / model-based testing (cluster conformance suite reference model)
@@ -659,8 +704,15 @@ sea-orm-migration = { version = "2.0", default-features = false, features = [
 # point for the DB stack -- sea-orm/sea-orm-migration intentionally use runtime-tokio
 # (not runtime-tokio-rustls) to avoid pulling in ring.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
-# Demo-only: cf-evctl's shared group-id store (bundled = self-contained, no system libsqlite3).
-rusqlite = { version = "0.37", features = ["bundled"] }
+
+# Kafka client, used only by the event-broker Kafka backend plugin. `cmake-build`
+# compiles the vendored librdkafka, so no system library is needed; the `libz`
+# default stays off until a producer needs compression.
+rdkafka = { version = "0.38", default-features = false, features = ["cmake-build", "tokio"] }
+# Pinned below 4.10: its librdkafka 2.12.1 tests `#ifdef WITH_OAUTHBEARER_OIDC`
+# against a `#cmakedefine01` macro, so a build without curl still includes
+# <curl/curl.h> and fails. rdkafka 0.39 requires 4.10, hence rdkafka 0.38.
+rdkafka-sys = { version = "=4.9.0", default-features = false }
 
 # Redis/Valkey client, used only by the Redis cluster plugin
 # (gears/system/cluster/plugins/redis-cluster-plugin, see its docs/DESIGN.md §3.1).
@@ -736,7 +788,7 @@ file-rotate = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
 
 # Enum helpers (variant iteration)
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 
 # Kubernetes client (optional, for k8s feature gate)
 kube = { version = "4.2", default-features = false }
@@ -751,6 +803,7 @@ humantime = "2.3.0"
 
 # URL parsing
 url = "2.5"
+unicode-normalization = "0.1.26"
 urlencoding = "2.1"
 # RFC 3986 percent-encoding. Already in the tree via `toolkit-contract`,
 # which uses it to build path segments; promoted to a workspace dep so
@@ -783,12 +836,13 @@ ureq = "3.3"
 # Time handling
 time = { version = "0.3.47", features = ["serde", "formatting", "parsing"] }
 
-# Cryptographic utilities
-sha2 = "0.10"
+# Hexadecimal encoding
 hex = "0.4"
 
 # JWT and authentication
 jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+# Test-only: signs fixture tokens. RUSTSEC-2023-0071 has no fix; see deny.toml.
+rsa = "0.9.10"
 
 # Configuration management
 figment = { version = "0.10", features = ["yaml", "env"] }
@@ -796,6 +850,7 @@ inventory = "0.3"
 
 # File system utilities
 tempfile = "3"
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 dirs = "7"
 
 # Decimal handling
@@ -849,7 +904,7 @@ trybuild = "1"
 serial_test = { version = "4", features = ["file_locks"] }
 criterion = { version = "0.8", default-features = false }
 testcontainers = { version = "0.27", default-features = false, features = ["aws-lc-rs"] }
-testcontainers-modules = { version = "0.15", default-features = false, features = ["aws-lc-rs", "postgres", "mysql", "redis"] }
+testcontainers-modules = { version = "0.15", default-features = false, features = ["aws-lc-rs", "postgres", "mysql", "redis", "kafka"] }
 httpmock = "0.8"
 flate2 = "1"
 
@@ -857,6 +912,9 @@ flate2 = "1"
 futures-core = "0.3"
 futures-util = "0.3"
 pin-project-lite = "0.2"
+sync_wrapper = "1.0"
+# Fast seeded hasher for maps keyed by configuration (not attacker input).
+foldhash = "0.2"
 
 # HTTP types and web utilities
 http = "1.3"
@@ -869,10 +927,20 @@ bytes = "1.11"
 mime = "0.3"
 
 # Document parsing libraries
-docx-rust = "0.1.11"
-# `bundled-pdfium` downloads a prebuilt libpdfium at build time rather than vendoring one;
-# Cargo.lock does not pin it. The version lives in .cargo/config.toml as PDFIUM_VERSION.
-kreuzberg = { version = "=4.9.8", features = ["html", "excel", "office", "pdf", "bundled-pdfium"] }
+# Read-only OOXML containers (DOCX, PPTX) in file-parser: inflate only, no
+# encryption, no other codecs. Must stay >= 9 (RUSTSEC-2026-0367/0368/0369/0429,
+# 0545–0548 affect zip < 9).
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# OLE compound files: file-parser reads the Workbook stream of legacy .xls.
+cfb = "0.17"
+# Legacy code pages (BIFF5 workbooks) and declared HTML charsets in file-parser.
+encoding_rs = "0.8"
+# PDF text through libpdfium, which file-parser's build.rs downloads (pinned build,
+# SHA-256 verified) and embeds. The `pdfium_NNNN` feature must be the highest one not
+# above that build: default features select a newer API and fail to bind.
+pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdfium_7881", "thread_safe"] }
+# Build-time only: unpacking the pdfium archive in file-parser's build.rs.
+tar = { version = "0.4", default-features = false }
 # Content-based file type detection (ONNX model, embedded weights). Used
 # only by file-parser's optional `magika` feature.
 magika = "1.1"
@@ -899,21 +967,25 @@ temp-env = { version = "0.3", features = ["async_closure"] }
 wiremock = "0.6"
 
 # Additional utilities
-nanoid = "0.4"
+nanoid = "0.5"
 fnv = "1.0"
 
 # GTS dependencies
-jsonschema = { version = "0.40", default-features = false }
+jsonschema = { version = "0.60", default-features = false }
+email_address = { version = "0.2.9", default-features = false }
 walkdir = "2.5"
 
-# GTS library — published on crates.io.
-gts-id = "0.16.1"
-gts = "0.16.1"
-gts-macros = "0.16.1"
+# GTS library
+gts-id = "0.17.2"
+gts = "0.17.2"
+gts-macros = "0.17.2"
 
-license-resolver-sdk = { package = "cf-gears-license-resolver-sdk", version = "0.1.4", path = "gears/system/license-resolver/license-resolver-sdk" }
-license-resolver = { package = "cf-gears-license-resolver", version = "0.1.5", path = "gears/system/license-resolver/license-resolver" }
-static-license-plugin = { package = "cf-gears-static-license-plugin", version = "0.1.5", path = "gears/system/license-resolver/plugins/static-license-plugin" }
+license-resolver-sdk = { package = "cf-gears-license-resolver-sdk", version = "0.3.3", path = "gears/system/license-resolver/license-resolver-sdk" }
+license-resolver = { package = "cf-gears-license-resolver", version = "0.3.3", path = "gears/system/license-resolver/license-resolver" }
+static-license-plugin = { package = "cf-gears-static-license-plugin", version = "0.2.3", path = "gears/system/license-resolver/plugins/static-license-plugin" }
+license-enforcement-sdk = { package = "cf-gears-license-enforcement-sdk", version = "0.3.4", path = "gears/system/license-enforcement/license-enforcement-sdk" }
+le-default-evaluator = { package = "cf-gears-le-default-evaluator", version = "0.2.3", path = "gears/system/license-enforcement/plugins/default-evaluator" }
+le-issue-admission-plugin = { package = "cf-gears-le-issue-admission-plugin", version = "0.1.7", path = "gears/system/license-enforcement/plugins/issue-admission-plugin" }
 
 # Admission control + policy engine
 admission-control-sdk = { package = "cf-gears-admission-control-sdk", version = "0.1.0", path = "gears/system/admission-control/admission-control-sdk" }
@@ -940,4 +1012,8 @@ ignored = [
     "resource-group",
     "tenant-resolver",
     "types-registry",
+    "usage-collector",
 ]
+
+[workspace.metadata.dylint]
+libraries = [{ git = "https://github.com/constructorfabric/cargo-gears", tag = "cargo-gears-v0.0.10", pattern = "crates/cargo-gears-lints" }]

@@ -393,10 +393,9 @@ pub async fn try_acquire_buffer_slot(service: &mut BufferedService) -> Result<()
 }
 
 // The in-crate tests below rely on `httpmock` (plaintext HTTP only) and on
-// constructing clients that accept `http://` URLs. Under `--features fips`
-// the default `HttpClientConfig.transport` is `TlsOnly` and
-// `HttpClientBuilder::build()` rejects `AllowInsecureHttp` outright (see
-// issue #1934), so the whole gear cannot compile/run there. The FIPS-mode
+// constructing clients that accept `http://` URLs. Most of them use
+// `HttpClientBuilder::new()`, whose transport is `TlsOnly` under
+// `--features fips`, so the module is compiled out there. The FIPS-mode
 // contract is covered by the integration test in
 // `tests/fips_default_transport.rs` and by `tests/no_crypto_provider_fips.rs`.
 //
@@ -643,6 +642,76 @@ mod tests {
             let resp = handle.await.unwrap().unwrap();
             assert_eq!(resp.status(), hyper::StatusCode::OK);
         }
+    }
+
+    /// `x-request-id` set by an inbound middleware's `with_request_id` scope is
+    /// forwarded on the outbound request, so a downstream gear sees the edge id.
+    #[tokio::test]
+    async fn test_request_id_forwarded_when_in_scope() {
+        let server = MockServer::start();
+        let _m = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/test")
+                .header("x-request-id", "req-42");
+            then.status(200);
+        });
+
+        let client = test_client();
+        let url = format!("{}/test", server.base_url());
+
+        let resp = toolkit_trace_context::with_request_id(
+            Some("req-42".to_owned()),
+            client.get(&url).send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+    }
+
+    /// An explicit `x-request-id` header set by the caller wins over the
+    /// scoped id — the carrier must never overwrite a deliberate choice.
+    #[tokio::test]
+    async fn test_request_id_explicit_header_wins_over_scope() {
+        let server = MockServer::start();
+        let _m = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/test")
+                .header("x-request-id", "explicit-id");
+            then.status(200);
+        });
+
+        let client = test_client();
+        let url = format!("{}/test", server.base_url());
+
+        let resp = toolkit_trace_context::with_request_id(
+            Some("scoped-id".to_owned()),
+            client
+                .get(&url)
+                .header("x-request-id", "explicit-id")
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+    }
+
+    /// Outside a request scope nothing is minted: the header stays absent, so
+    /// background/startup calls don't invent request ids.
+    #[tokio::test]
+    async fn test_request_id_absent_outside_scope() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/test")
+                .header_missing("x-request-id");
+            then.status(200);
+        });
+
+        let client = test_client();
+        let url = format!("{}/test", server.base_url());
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+        mock.assert_async().await;
     }
 
     /// Test small buffer capacity with fail-fast behavior

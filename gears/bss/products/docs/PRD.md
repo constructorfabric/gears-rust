@@ -219,7 +219,10 @@ A usage SKU shall declare the meter reference and unit needed by consumers befor
 - The reference must resolve through the pluggable usage-type catalog port (`USAGE_TYPE_UNRESOLVED` when it
   cannot resolve); the catalog integration remains in force. The catalog is read as the caller: a catalog
   that refuses the caller is 403 `USAGE_TYPE_FORBIDDEN` at submit and approve, never an outage (P-D-207).
-- Metering fields are usage-only; in particular, a bundle rejects them (`BUNDLE_HAS_NO_METER`).
+- The meter reference is usage-only. A recurring or one-time SKU may name the unit it counts (a seat, a piece, a
+  licence), which a price per unit needs, and every read serves it. Once published, the unit is never renamed or removed
+  (`SKU_UNIT_IMMUTABLE`); a published SKU without one takes it through a change (P-D-286). A bundle rejects both fields
+  (`BUNDLE_HAS_NO_METER`).
 - Submit validates the proposed content and apply revalidates it before publication or change.
 
 **Rationale**: spec §4 (usage rule), §6 (subject validation), §15 (usage-type catalog design retained).

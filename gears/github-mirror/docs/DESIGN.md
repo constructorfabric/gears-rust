@@ -154,11 +154,15 @@ Unlike repotap, raw bodies are kept only as the HTTP cache. Reads are answered f
 
 The gear is started and stopped by the framework. `stop()` cancels the pool and waits for running syncs, then for the in-process syncs `LocalClient` started; when the framework's hard-stop deadline fires first, the pool task is aborted. A job cut short gives its claim back through a drop guard, and its session is closed out as `interrupted` by the next start-up sweep.
 
-#### One GitHub Token
+#### GitHub Credentials
 
 - [x] `p1` - **ID**: `cpt-cf-github-mirror-constraint-one-token`
 
-The gear is configured with one token: `github_token_secret` names its secret in the credential store, read on the gear's first request to GitHub and kept until a restart. All tenants' syncs share its rate limit, so a backoff pauses every request made with it. A token per tenant is future work. Unknown keys in the gear's config are refused at start-up, so the `github_token` key of earlier builds fails loudly instead of leaving the gear unauthenticated.
+The gear has no token of its own: a sync that names no credential, of a repository no credential is bound to, reads GitHub without a token (public repositories only, at GitHub's anonymous rate limit). Unknown keys in the gear's config are refused at start-up, so the `github_token` and `github_token_secret` keys of earlier builds fail loudly instead of leaving the gear unauthenticated.
+
+A sync names its credential (gears-rust#5970): a credential-store reference, the caller's tenant and a key. The secret is read when the sync is requested, as the caller, so the credential store's access rules decide who may use it, and it is read again for every sync, so a rotated token reaches the next one. A reference to another tenant is refused before the store is asked. A secret whose sharing mode is `Private` is refused with `400`: the mirrored rows are visible to the whole tenant and a resume may be asked by another user, so a sync needs a secret the tenant shares. The sync reads GitHub with that token only: when GitHub does not show it the repository, the sync fails with GitHub's answer (`404` not found, or access refused) and no other token is tried. A sync whose Discovery read the repository binds the repository to the credential its request named (`gm_repo_sync_status.credential_key`); a sync that took its credential from the binding writes nothing, so a run that started before a newer binding cannot put the older one back; a later sync or resume that names no credential reads with the bound one, so a repository a tenant bound to its own credential is never read without it. A repository never bound syncs without a token. Rows stay tenant-scoped, so each tenant reads only what its own syncs wrote. A gear without the credential store refuses a sync that names a credential.
+
+Each token has its own GitHub client and `RateLimitController` (ADR-0003), kept in a bounded map keyed by the token's SHA-256 (`max_credential_clients`; past it the client used longest ago is dropped), so two references to one token share one budget. All clients share the one `max_concurrent_requests` ceiling. Whichever client fetched them, a public repository's responses are cached in the shared public-repository partition and a private repository's in the tenant's own.
 
 #### Tenant Isolation in Storage
 
@@ -272,10 +276,10 @@ Response store with compression and a content hash, in `gm_http_cache` or, with 
 
 | Method and path | What it does |
 |---|---|
-| `POST /repos/{owner}/{name}/sync` | Queue a sync. Query: `force`, `force_full`, `include`, `actions_scope`, `reactions_scope`, `timeline_scope`, `since`. `202` with the session id; a repeat on the same terms joins the running sync; other terms get `409` |
+| `POST /repos/{owner}/{name}/sync` | Queue a sync. Query: `force`, `force_full`, `include`, `actions_scope`, `reactions_scope`, `timeline_scope`, `since`, `credential_key` and `credential_tenant_id` (the credential to read GitHub with, see [GitHub Credentials](#github-credentials); the tenant defaults to the caller's). `202` with the session id; a repeat on the same terms, credential included, joins the running sync; other terms get `409`; a credential the caller cannot read gets `400` before anything is queued |
 | `POST /sync/resume` | Re-queue repositories still `in_progress` (optionally one, `?repo=owner/name`) |
 | `GET /sessions`, `GET /sessions/{id}` | Session list and one session: status, progress, error, summary |
-| `GET /sync-status` | Per-repository run status; filter `status=in_progress\|complete` |
+| `GET /sync-status` | Per-repository run status and the key of the credential the repository is bound to; filter `status=in_progress\|complete` |
 | `DELETE /cache` | Clear the caller's cached responses for `?owner=` or `?repo=owner/name`; shared public-repository entries stay, and a sync with `force=true` re-fetches them |
 | `GET /repos` | Mirrored repositories |
 | `GET /repos/{owner}/{name}/commits/{sha}/files`, `GET /repos/{owner}/{name}/pulls/{number}/threads` | Data GitHub's REST paths do not serve in this shape |
@@ -283,19 +287,22 @@ Response store with compression and a content hash, in `gm_http_cache` or, with 
 
 Errors use the platform's canonical problem body; a validation error names the parameter in `context.field_violations`.
 
+With `rest.enabled: false` the gear registers none of these routes and none of the GitHub-compatible ones below, and serves only in process, through the SDK and the `Service` in the client hub.
+
 #### GitHub-Compatible API (root)
 
 `/user`, `/user/repos`, and under `/repos/{owner}/{name}`: the repository, issues (with comments, events, reactions, timeline), pull requests (with reviews, review comments, files, commits), commits (with comments, statuses, check runs), branches, tags, releases, labels, milestones, contributors, deployments, workflow runs and their jobs. Responses use GitHub's field names, paging (`page`, `per_page` up to 100) and error body.
 
 #### SDK
 
-`GithubMirrorClientV1` in `github-mirror-sdk`: `status`, `list_repos`, `sync_repository`. `LocalClient` serves it in process; `sync_repository` runs a sync on a task of its own, waits for it and returns its `SyncSummary` (see [In-Process Sync](#in-process-sync)).
+`GithubMirrorClientV1` in `github-mirror-sdk`: `status`, `list_repos`, `sync_repository`, and `sync_repository_with(ctx, owner, name, SyncOptions { credential })`, which names the `CredentialRef` (tenant and key) the sync reads GitHub with. `LocalClient` serves it in process; a sync runs on a task of its own, and the call waits for it and returns its `SyncSummary` (see [In-Process Sync](#in-process-sync)). The trait's default `sync_repository_with` refuses a named credential, so an implementation that cannot honour one never syncs with another token.
 
 #### Ports
 
 | Port | Used for |
 |---|---|
 | `GithubPort` | Every GitHub read the engine makes: listings, details, actions, the cache clear |
+| `GithubCredentials` | The `GithubPort` of a credential a sync names, read from the credential store as the caller (`infra/github/credentials.rs`) |
 | `SyncWriter` | Every write a sync makes, one transaction per call |
 | `*Repository` traits | Reads for the API and the few reads the engine needs (for example `open_head_shas`) |
 
@@ -356,7 +363,7 @@ A second request for the same repository while the first is queued or running ge
 
 - [x] `p1` - **ID**: `cpt-cf-github-mirror-seq-resume`
 
-`POST /sync/resume` lists repositories whose run status is `in_progress` and queues each with the configured scope. A repository that cannot be queued (another run on different terms, or a full queue) is listed in the answer's `failed` with its error; with `?repo=owner/name` that one repository's error is returned instead. The repository status stays `in_progress` after a failed or interrupted run on purpose; only a completed run moves it to `complete`.
+`POST /sync/resume` lists repositories whose run status is `in_progress` and queues each with the scope its interrupted sync was started with (`include`, `actions_scope` and the rest, kept in the run status's `scope_json`). A sync started without a scope stores the configured scope it ran with, so a resume after a configuration change and a restart still uses the scope the interrupted sync ran with, not the new configuration. A row with no stored scope (written before `scope_json` existed) or an unreadable one (logged as a warning) resumes with the current configured scope. A repository that cannot be queued (another run on different terms, or a full queue) is listed in the answer's `failed` with its error; with `?repo=owner/name` that one repository's error is returned instead. The repository status stays `in_progress` after a failed or interrupted run on purpose; only a completed run moves it to `complete`.
 
 #### Cache-Before-Network Request
 
@@ -406,6 +413,8 @@ Transitions: `queued` → `in_progress` when a worker (or `sync_now`) starts the
 | `status` | `in_progress` or `complete` |
 | `last_session_id` | The session that last touched it; used to tell whether its holder is still alive |
 | `last_synced_at` | When a run last completed |
+| `credential_key` | Credential-store key, in the row's tenant, of the credential that last read the repository; `NULL` when no credential read it. Later syncs naming no credential read with it |
+| `credential_key_pending` | The candidate: credential-store key a sync named, written when the sync is accepted and `NULL` for a sync that names none. Discovery moves it into `credential_key` and clears it in one update, only while it is still the candidate, so one another sync bound or replaced meanwhile stays. A resume reads with it before `credential_key`, so a sync stopped before Discovery resumes with the credential it named, a switch to a new one included (gears-rust#6210); any other sync naming no credential never reads it, so a secret GitHub refused is not tried again |
 
 #### Table: gm_active_syncs
 
@@ -413,7 +422,7 @@ Transitions: `queued` → `in_progress` when a worker (or `sync_now`) starts the
 |---|---|
 | `tenant_id`, `repo_full_name` | Primary key: at most one queued or running sync per repository, across every process |
 | `session_id` | The session holding the repository |
-| `scope_json`, `since` | The terms it runs on; a request on the same terms joins it, others get `409` |
+| `scope_json`, `since`, `credential_key` | The terms it runs on, the credential among them; a request on the same terms joins it, others get `409` |
 | `owner_id`, `updated_at` | The process that holds it, which refreshes `updated_at` every minute |
 
 #### Table: gm_http_cache
@@ -459,13 +468,13 @@ Derived after every completed sync whose scope has issues or pull requests (`dom
 
 #### Mirrored Entity Tables
 
-`gm_repositories`, `gm_issues`, `gm_pull_requests`, `gm_commits`, `gm_comments`, `gm_review_comments`, `gm_reviews`, `gm_review_threads`, `gm_labels`, `gm_milestones`, `gm_releases`, `gm_branches`, `gm_tags`, `gm_contributors`, `gm_workflow_runs`, `gm_workflow_jobs`, `gm_pull_request_files`, `gm_pull_request_commits`, `gm_commit_files`, `gm_commit_comments`, `gm_commit_statuses`, `gm_check_runs`, `gm_issue_events`, `gm_issue_reactions`, `gm_issue_timeline`, `gm_deployments`. Each has `tenant_id` in its key and an `extracted_at` stamp written by every upsert. `gm_contributors` is written once per run, after every task has finished, while the run holds its repository's [gm_active_syncs](#table-gm_active_syncs) row, so two writers never merge the same contributor at the same time.
+`gm_repositories`, `gm_issues`, `gm_pull_requests`, `gm_commits`, `gm_comments`, `gm_review_comments`, `gm_reviews`, `gm_review_threads`, `gm_labels`, `gm_milestones`, `gm_releases`, `gm_branches`, `gm_tags`, `gm_contributors`, `gm_workflow_runs`, `gm_workflow_jobs`, `gm_pull_request_files`, `gm_pull_request_commits`, `gm_commit_files`, `gm_commit_comments`, `gm_commit_statuses`, `gm_check_runs`, `gm_issue_events`, `gm_issue_reactions`, `gm_issue_timeline`, `gm_deployments`, `gm_workflows`, `gm_artifacts`. Each has `tenant_id` in its key and an `extracted_at` stamp written by every upsert. `gm_contributors` is written once per run, after every task has finished, while the run holds its repository's [gm_active_syncs](#table-gm_active_syncs) row, so two writers never merge the same contributor at the same time.
 
 Tasks have no table: the queue is in memory.
 
 #### Migrations
 
-One migration, `m0001_initial`, creates every `gm_*` table and index; its SQL is in `migrations/m0001_initial/` (`postgres.sql`, `mysql.sql`, `sqlite.sql`), and `down()` drops the tables. The gear was never published, so the 48 migrations of its development were folded into this one; a database created by an earlier build must be dropped and recreated. From here on a change to a table that already holds rows is additive, and every migration has a `down()` (see the PRD's schema-change rule). A new migration takes the next number.
+The first migration, `m0001_initial`, creates the original `gm_*` tables and indexes; its SQL is in `migrations/m0001_initial/` (`postgres.sql`, `mysql.sql`, `sqlite.sql`), and `down()` drops the tables. The gear was never published, so the 48 migrations of its development were folded into this one; a database created by an earlier build must be dropped and recreated. The second, `m0002_artifacts`, adds `gm_artifacts` and `gm_workflows`, the `(tenant_id, repo_id, created_at)` and `(tenant_id, repo_id, updated_at)` indexes on `gm_comments`, and the `html_url` column on `gm_commits` and `gm_pull_request_commits`; its SQL is in `migrations/m0002_artifacts/`, with the `down()` SQL in the `down_*.sql` files beside it. From here on a change to a table that already holds rows is additive, and every migration has a `down()` (see the PRD's schema-change rule). The third, `m0003_credential_binding`, adds the nullable `credential_key` column to `gm_repo_sync_status` and `gm_active_syncs`; existing rows keep `NULL`, no credential. Its DDL is in the migration itself, and each column is added only when it is missing: SQLite and MySQL do not run the two `ALTER TABLE`s in one transaction, so a retry after a run that stopped between them carries on. The fourth, `m0004_credential_key_pending`, adds the nullable `credential_key_pending` column to `gm_repo_sync_status`; existing rows keep `NULL`. A new migration takes the next number.
 
 ### 3.8 Core Algorithms
 
@@ -500,7 +509,7 @@ One in-memory `TaskQueue` per run. Discovery runs alone; indexing, change detect
 
 #### 3.8.5 Verification
 
-For every pull request the declared commit and file counts are compared with what was stored. A shortfall seeds a repair pass (`Verify`, priority `HIGH`) that fetches the pull again. After three passes, or when a pass does not shrink the gap, the gap is accepted: logged as a warning and recorded in the summary's `accepted_drift`, and the session still ends `complete`.
+For every pull request the declared commit and file counts are compared with what was stored. A shortfall seeds a repair pass (`Verify`, priority `HIGH`) that fetches the pull again. After three passes, or when a pass does not shrink the gap, the gap is accepted: logged as a warning and recorded in the summary's `accepted_drift`, and the session still ends `complete`. A shortfall at GitHub's own listing limit, 250 commits or 3,000 files of a pull request, is accepted at once: a repair would read the same rows again.
 
 #### 3.8.6 Collection Scopes
 
@@ -530,7 +539,7 @@ A run races `sync_deadline_minutes`. When the deadline wins, the run's own cance
 
 | Behaviour | Value |
 |---|---|
-| Requests in flight | `max_concurrent_requests` (default 8), one semaphore for all syncs |
+| Requests in flight | `max_concurrent_requests` (default 8), one semaphore for all syncs and every token |
 | Rate limit | every request is admitted by the token's `RateLimitController` (ADR-0003) before it takes a shared permit: it waits while a backoff runs, while the core budget is down to its reserve (10% of the limit, at most 50), or while the in-flight count is at the soft cap. A `429` or `Retry-After` halves the soft cap and sets the backoff, and a later deadline is never shortened by an earlier one or by a healthy answer; healthy answers grow the cap back toward `max_concurrent_requests`. A GraphQL answer refused with `RATE_LIMITED` holds GraphQL calls only, since its point budget is separate from REST's. A rate-limited request is retried up to 30 times, each wait at most 5 minutes, enough to ride out an hourly window (the reference retries 4 times) |
 | Server errors and send failures | 3 retries, backing off from 2 seconds |
 | Timeouts | 10 s to connect, 60 s per request |
@@ -567,7 +576,7 @@ Each task commits on its own, so a reader can see a repository part way through 
 
 ### Security
 
-Every read and write passes the policy enforcer for its resource type and is scoped to the caller's tenant in storage. A read the caller may not make answers `404`, so it does not confirm that a repository exists. The token is kept as a secret, never logged, and never sent over plain HTTP except to loopback. Logged text is redacted, and the bodies of GitHub's GraphQL errors are logged rather than stored in a session's `error`.
+Every read and write passes the policy enforcer for its resource type and is scoped to the caller's tenant in storage. A read the caller may not make answers `404`, so it does not confirm that a repository exists. Every token a sync names is kept as a secret, never logged, and never sent over plain HTTP except to loopback; the client map holds a token's SHA-256, not the token, and errors about a credential name its key, never its value. Logged text is redacted, and the bodies of GitHub's GraphQL errors are logged rather than stored in a session's `error`.
 
 ### Operations
 
@@ -576,7 +585,8 @@ Configuration (`config` of the gear):
 | Setting | Default |
 |---|---|
 | `api_base_url` | `https://api.github.com` |
-| `github_token_secret` | none (`tenant_id` and `key` of the token's secret in the credential store) |
+| `max_credential_clients` | 64; GitHub clients kept for credentials syncs name, one per token |
+| `rest.enabled` | `true`; `false` registers no REST route and leaves the SDK |
 | `scope` | every family except security; actions and reactions `open`, timeline `none` |
 | `cache_compression` | `gzip` |
 | `max_concurrent_syncs` | 4 |
@@ -612,7 +622,8 @@ Configuration is one TOML file (`--config`, default `./github-mirror.toml`) merg
 
 ### Future Work
 
-- A token per tenant, with its own rate-limit budget; shared public-repository entries would then need the token in the key, since GitHub's `permissions` field differs per token.
+- One stored copy of a repository several tenants sync, with access still decided per tenant credential; until then each tenant keeps its own rows.
+- Rate-limit state per credential through `rate_limit` and the host's meter; `rate_limit` reports the one credential it is asked about.
 - An "as of" marker on read endpoints for readers that must not see a repository mid-sync.
 - Python bindings and write-back described in the PRD.
 

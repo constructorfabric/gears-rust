@@ -181,7 +181,7 @@ A book has a tenant-unique code, name, immutable currency and optional valid_fro
 
 **Phase:** 2. **Source:** spec §2.2, §5–§7, §12–§13; phase 2 plan for delivery details.
 
-Inside a book there is one entry per (sku_id, charge_kind, period, model, usage_policy_digest), with null period normalized for uniqueness. Charge kind is derived from SKU type: recurring uses month or year, usage and one_time have no period. The entry's model is required at its create and fixed for its life: usage takes per_unit, graduated, volume or package, and recurring and one_time take flat or per_unit; an unknown model is MODEL_INVALID and one the charge kind does not allow is MODEL_KIND_CHARGEKIND_MISMATCH, both 400 (D-427). Another model for the same SKU, charge kind and period is another entry of the book. A bundle is never priced. An entry can override invoice-line text and change dimension_key only while no price carries a value. New entries require a published, unfenced SKU, with type re-read after reservation. The reads of one entry and of a book's entries carry the entry's usage: its prices by state (approved, pending, draft; a rejected price is not counted), the distinct plans whose draft, pending, scheduled or published revisions name it, and the distinct plans that name it only through superseded revisions (D-428).
+Inside a book there is one entry per (sku_id, charge_kind, period, model, usage_policy_digest), with null period normalized for uniqueness. Charge kind is derived from SKU type: recurring uses month or year, usage and one_time have no period. The entry's model is required at its create and fixed for its life: usage takes per_unit, graduated, volume or package, and recurring and one_time take flat or per_unit; an unknown model is MODEL_INVALID and one the charge kind does not allow is MODEL_KIND_CHARGEKIND_MISMATCH, both 400 (D-427). A per_unit price of a recurring or one-time SKU counts the SKU's unit, so per_unit on such a SKU without a unit is MODEL_NEEDS_SKU_UNIT, 400 (D-565). Another model for the same SKU, charge kind and period is another entry of the book. A bundle is never priced. An entry can override invoice-line text and change dimension_key only while no price carries a value. New entries require a published, unfenced SKU, with type re-read after reservation. The reads of one entry and of a book's entries carry the entry's usage: its prices by state (approved, pending, draft; a rejected price is not counted), the distinct plans whose draft, pending, scheduled or published revisions name it, and the distinct plans that name it only through superseded revisions (D-428).
 
 D-503 validates a usage entry's policy at price and plan-revision submit and final apply.
 Products and meter reads happen outside Pricing transactions, as the acting caller. The subjects
@@ -387,7 +387,7 @@ Persist PricesPublished and ApprovalUnitDecided with state and audit in the tool
 
 **Phase:** 3. **Source:** spec §2.2, §5–§7, §12–§13; phase 2 plan for delivery details.
 
-A plan has immutable published revisions; each revision binds one book and contains items, availability, minimal Grants and optional sold-as bundle SKU; an item is a SKU and its entry in the plan's book, with no treatment, included quantity or minimum quantity (D-467). Enforce an entry for every item (ITEM_ENTRY_MISSING), one recurring frequency (FREQUENCY_MIXED), no duplicate usage meter (METER_DUPLICATE), no bundle item, no deprecated SKU newly added, while one carried over from the same plan's published revision stays, and one that revision carries may be added again (ITEM_SKU_DEPRECATED, D-408, D-465), and entries only from its book (ITEM_BOOK_FOREIGN). Sale-date coverage is per dimension value with an open tail or default (ITEM_UNCOVERED); book validity is PLAN_BOOK_VALIDITY. Checks compute blocked_by pending price units, and each check row names the items that turn it red and the pending prices behind blocked_by (D-466). A new plan's code, on create and on clone, is 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent with no trim or case folding (PLAN_CODE_INVALID); a code stored before the rule keeps reading and is never judged again (D-468). Clone produces a draft; retirement requires migration. An approved revision whose sale date is after the day of its approval is scheduled: it takes effect on that date, and until then the plan keeps selling its published revision (D-446, D-449, D-450). Grants and the sold-as bundle SKU are deferred (D-411), and so is retirement (D-410).
+A plan has immutable published revisions; each revision binds one book and contains items, availability, minimal Grants and optional sold-as bundle SKU; an item is a SKU and its entry in the plan's book, with no treatment, included quantity or minimum quantity (D-467). Enforce an entry for every item (ITEM_ENTRY_MISSING), one recurring frequency (FREQUENCY_MIXED), no duplicate usage meter (METER_DUPLICATE), a unit on the SKU of every recurring or one-time item priced per_unit (ITEM_SKU_UNIT_MISSING, D-565), no bundle item, no deprecated SKU newly added, while one carried over from the same plan's published revision stays, and one that revision carries may be added again (ITEM_SKU_DEPRECATED, D-408, D-465), and entries only from its book (ITEM_BOOK_FOREIGN). Sale-date coverage is per dimension value with an open tail or default (ITEM_UNCOVERED); book validity is PLAN_BOOK_VALIDITY. Checks compute blocked_by pending price units, and each check row names the items that turn it red and the pending prices behind blocked_by (D-466). A new plan's code, on create and on clone, is 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent with no trim or case folding (PLAN_CODE_INVALID); a code stored before the rule keeps reading and is never judged again (D-468). Clone produces a draft; retirement requires migration. An approved revision whose sale date is after the day of its approval is scheduled: it takes effect on that date, and until then the plan keeps selling its published revision (D-446, D-449, D-450). Grants and the sold-as bundle SKU are deferred (D-411), and so is retirement (D-410).
 
 #### `fr-promotions`
 
@@ -446,7 +446,7 @@ Not built (D-415): the owner dropped quote and the Studio wiring; consumers read
 
 **Phase:** 2. **Source:** spec §2.2, §5–§7, §12–§13; phase 2 plan for delivery details.
 
-Every door authenticates and enforces deny-by-default pricing:read, author, submit, approve or settings through PolicyEnforcer. Resource labels cover books, entries, prices, approval units, config and, from phase 3, plans (read, author and submit, D-418); the four route censuses carry positive, denial and precondition probes. Combined grants never bypass author separation.
+Every door authenticates, and every door but the currency table (D-537: deployment data with no tenant in it, read by any authenticated caller) enforces deny-by-default pricing:read, author, submit, approve or settings through PolicyEnforcer. Resource labels cover books, entries, prices, approval units, config and, from phase 3, plans (read, author and submit, D-418); the four route censuses carry positive, denial and precondition probes. Combined grants never bypass author separation.
 
 #### `nfr-audit`
 
@@ -517,8 +517,8 @@ D-504 defines the pure new-sale profile, narrower than the readable catalog:
 | Recurring | Flat or PerUnit; month/year equal to BillingTerms | UnsupportedModel / BillingCycleMismatch |
 | One-time | Flat or PerUnit; no recurring period or usage policy | UnsupportedModel / UnsupportedTerms |
 | Usage BillingCycle | PerUnit, Volume or Graduated; period null; immutable explicit policy | MissingRatingPolicy / MeterPolicyMismatch |
-| Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; no minimum fee, including zero | UnsupportedTerms |
-| BillingCycle minimum fee | SubscriptionLine only; any Resource-scoped floor is refused | UnsupportedTerms |
+| Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; a non-negative minimum fee is supported (D-525) | UnsupportedTerms for a window or zone outside this set |
+| Price book window | The revision's book sells on the acceptance day and on the start day (D-524) | NotSellable |
 | FX / cross-currency sale | Currency must equal the selected price currency | CURRENCY_MISMATCH |
 | Package, promotions, phases, allowances, quarter | Not part of new-sale terms; historical catalog reads remain intact | UnsupportedModel / UnsupportedTerms |
 
@@ -534,7 +534,9 @@ item, with no duplicate/foreign selection, and agree on requested dimensions and
 identity. Every price currency must equal the market currency; a region dimension must equal the
 market region, including when the price came via the default chain. Invoice inputs require dated SKU
 identity/version/code/name, the unit for PerUnit/usage, nonempty template/GL/tax and HalfEven; the
-line posts at the price's stored scale (D-533). The price's currency spec, its money and its minimum
+line posts at the price's stored scale (D-533). The unit is asked of the author first, at the entry
+and in the plan checks; the sale still asks it, for a plan published before that rule and for a SKU
+version dated before its unit (D-565). The price's currency spec, its money and its minimum
 fee follow the pricing profile at that scale (D-527, D-531); this slice adds no FX. Tier validation
 delegates to `domain::money::validate_tiers`. BillingTerms, policy, money and template digests are recomputed;
 policy unit must equal the dated binding unit. No second tier interpreter is introduced.
@@ -545,9 +547,10 @@ VM 2 vCPU / 4 GB, VM·hour, PerUnit 0.047, no floor, VM_REVENUE, cloud-services,
 scale 2 and HalfEven. Supported test variants recertify altered content digests; integrity tests
 intentionally retain a stale digest. Exact threshold 10 exercises the existing half-open arithmetic.
 
-Pure SaleObservation is the specified five booleans, derived from verified live reads. Non-current or
-unavailable revisions and inactive/unsellable SKUs return NotSellable; missing coverage returns
-ResolutionChanged. That shape intentionally does not distinguish retired from deprecated or off-sale.
+Pure SaleObservation is the specified six booleans, derived from verified live reads. Non-current or
+unavailable revisions, a book outside its window (D-524) and inactive/unsellable SKUs return
+NotSellable; missing coverage returns ResolutionChanged. That shape intentionally does not distinguish
+retired from deprecated or off-sale.
 Provider failures are not observations of commercial ineligibility: missing E1 remains 400
 UNCONFIGURED_DEPENDENCY naming UsageMeterSemanticsV1, configured outage remains 503 and denial 403.
 E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (derived meters, provided by Products since P-D-233).
@@ -702,11 +705,12 @@ SellabilityV1::check issues the immutable receipt, PricingAcceptanceV1::acceptan
 the first eligible activation, and check_fulfilment rechecks current eligibility. Orders must retain the
 receipt; Subscriptions retains accepted entry/policy/price, dated descriptors and BillingTerms. Existing
 recurring/one-time Flat/PerUnit and usage PerUnit/Volume/Graduated support remains exactly the D-504
-matrix above. No Package sale, allowance, FX, promotional phase, cross-line pooling or hourly minimum fee
-is admitted. Approval submit and final apply revalidate authoritative meter evidence and local entry
-identity. Different plan items may use different entry-owned windows; a book change must match the
-policy digest and dimension key as well as SKU/kind/period/model, retaining an unmatched old entry for
-explicit repair. Legacy policy-less reads remain valid while new usage sales fail closed.
+matrix above. No Package sale, allowance, FX, promotional phase or cross-line pooling is admitted; a
+minimum fee is admitted on every window and scope (D-525). Approval submit and final apply revalidate
+authoritative meter evidence and local entry identity. Different plan items may use different
+entry-owned windows; a book change must match the policy digest and dimension key as well as
+SKU/kind/period/model, retaining an unmatched old entry for explicit repair. Legacy policy-less reads
+remain valid while new usage sales fail closed.
 
 **External production obligations remain open.** E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (derived meters, provided by Products since P-D-233). E1a (raw meters): Types Registry owns immutable
 declarations, Usage Collector the authorized exact-version semantic adapter, and source/IRM owners

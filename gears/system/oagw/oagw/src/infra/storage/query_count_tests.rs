@@ -17,14 +17,14 @@ use super::registry_row_db_repo::DbRegistryRowRepo;
 use super::route_db_repo::DbRouteRepo;
 use super::testing::recorded_sqlite;
 use super::upstream_db_repo::DbUpstreamRepo;
-use crate::domain::gts_helpers::{HTTP_PROTOCOL_ID, TIMEOUT_GUARD_PLUGIN_ID};
+use crate::domain::gts_helpers::{HTTP_PROTOCOL_ID, REQUIRED_HEADERS_GUARD_PLUGIN_ID};
 use crate::domain::model::{
     CreateUpstreamRequest, Endpoint, HttpMatch, HttpMethod, ListQuery, ManagedBy, MatchRules,
-    PathSuffixMode, PluginBinding, PluginsConfig, Route, Scheme, Server, SharingMode,
+    PathSuffixMode, PluginBinding, PluginsConfig, ProxyTarget, Route, Scheme, Server, SharingMode,
     UpdateUpstreamRequest, Upstream,
 };
 use crate::domain::repo::{
-    RegistryRowRepository, RepositoryError, RouteRepository, Tags, UpstreamRepository,
+    RegistryRowRepository, RepositoryError, RouteRepository, RowKey, Tags, UpstreamRepository,
 };
 use crate::domain::services::ControlPlaneService;
 use crate::domain::services::management::{ControlPlaneServiceImpl, RegistryProvisionerImpl};
@@ -106,6 +106,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         headers: None,
         plugins: Some(plugins()),
         rate_limit: None,
+        circuit_breaker: None,
         cors: None,
         tags: vec!["a".into(), "b".into()],
         managed_by: ManagedBy::Api,
@@ -116,8 +117,11 @@ fn plugins() -> PluginsConfig {
     PluginsConfig {
         sharing: SharingMode::Private,
         items: vec![PluginBinding {
-            plugin_ref: TIMEOUT_GUARD_PLUGIN_ID.into(),
-            config: HashMap::from([("timeout_ms".to_owned(), "500".to_owned())]),
+            plugin_ref: REQUIRED_HEADERS_GUARD_PLUGIN_ID.into(),
+            config: HashMap::from([(
+                "required_request_headers".to_owned(),
+                "x-request-id".to_owned(),
+            )]),
         }],
     }
 }
@@ -230,6 +234,49 @@ async fn resolution_with_tags_is_five_selects_at_any_depth() {
     assert_eq!((depth_1, depth_5), (5, 5));
 }
 
+/// The proxy configuration cache's route load (ADR-0020) for `count`
+/// upstreams in as many tenants, each with two routes that bind a plugin and
+/// allow two methods: its `SELECT` count. Outside any transaction.
+async fn proxy_routes_selects(count: usize) -> usize {
+    let r = repos().await;
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        let tenant = Uuid::new_v4();
+        let up = r.upstreams.create(upstream(tenant, "api")).await.unwrap();
+        for path in ["/v1", "/v2"] {
+            r.routes.create(route(tenant, up.id, path)).await.unwrap();
+        }
+        keys.push(RowKey {
+            tenant_id: tenant,
+            id: up.id,
+        });
+    }
+    r.recorder.clear();
+
+    let loaded = r.routes.list_proxy_routes(&keys).await.unwrap();
+    assert_eq!(loaded.len(), count);
+    assert!(
+        loaded.iter().all(|(_, routes)| routes.len() == 2
+            && routes.iter().all(|route| route.plugins == Some(plugins()))),
+        "{loaded:?}"
+    );
+    assert!(
+        r.recorder.events().iter().all(|e| !e.in_tx),
+        "{}",
+        r.recorder.dump()
+    );
+    take_selects(&r.recorder)
+}
+
+/// One `SELECT` loads the routes of any number of upstreams, with their
+/// methods and plugins joined in.
+#[tokio::test]
+async fn proxy_route_load_is_one_select_for_any_number_of_upstreams() {
+    let one = proxy_routes_selects(1).await;
+    let many = proxy_routes_selects(20).await;
+    assert_eq!((one, many), (1, 1));
+}
+
 /// `resolve_proxy_target` through the Control Plane for one tenant: its
 /// `SELECT` count, its tag-table reads, and the effective upstream's and the
 /// route's tags.
@@ -247,6 +294,7 @@ async fn service_resolution(tags: Tags) -> (usize, usize, Vec<String>, Vec<Strin
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
+        None,
     );
     let ctx = SecurityContext::builder()
         .subject_tenant_id(tenant)
@@ -255,8 +303,18 @@ async fn service_resolution(tags: Tags) -> (usize, usize, Vec<String>, Vec<Strin
         .expect("security context");
     r.recorder.clear();
 
-    let (effective, route) = cp
-        .resolve_proxy_target(&ctx, "api", "POST", "/v1/chat", tags)
+    let ProxyTarget {
+        upstream: effective,
+        route,
+        ..
+    } = cp
+        .resolve_proxy_target(
+            &crate::domain::services::ProxyGrant::for_tests(ctx.clone()),
+            "api",
+            "POST",
+            "/v1/chat",
+            tags,
+        )
         .await
         .unwrap();
     let tag_reads = r
@@ -539,6 +597,7 @@ async fn delete_upstream_is_one_statement() {
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
+        None,
     );
     let ctx = SecurityContext::builder()
         .subject_tenant_id(tenant)
@@ -591,6 +650,7 @@ async fn create_and_update_upstream_selects(ancestors: usize) -> (usize, usize) 
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
+        None,
     );
     let request = CreateUpstreamRequest {
         id: None,
@@ -607,6 +667,7 @@ async fn create_and_update_upstream_selects(ancestors: usize) -> (usize, usize) 
         headers: None,
         plugins: None,
         rate_limit: None,
+        circuit_breaker: None,
         cors: None,
         tags: vec![],
         enabled: true,
@@ -648,6 +709,7 @@ async fn create_and_update_upstream_selects(ancestors: usize) -> (usize, usize) 
         headers: leaf.headers.clone(),
         plugins: leaf.plugins.clone(),
         rate_limit: leaf.rate_limit.clone(),
+        circuit_breaker: leaf.circuit_breaker.clone(),
         cors: leaf.cors.clone(),
         tags: vec!["updated".into()],
         enabled: leaf.enabled,
@@ -684,6 +746,7 @@ fn registry_cp(r: &Repos) -> (Arc<ControlPlaneServiceImpl>, RegistryProvisionerI
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
+        None,
     ));
     let provisioner = RegistryProvisionerImpl::new(cp.clone(), r.registry_rows.clone());
     (cp, provisioner)

@@ -61,35 +61,36 @@ There is no consumer archetype that genuinely lacks a durable store. A broker-ma
 ```
 POST /v1/subscriptions/{id}:seek
 {
-  "partition_positions": {
-    "<topic>:<partition>": "at:2026-06-14T10:00:00Z"
+  "topology_version": 3,
+  "positions": {
+    "<topic>": [{ "partition": 0, "value": "at:2026-06-14T10:00:00Z" }]
   }
 }
 ```
 
-The broker resolves the timestamp to the offset of the first event whose `occurred_at ≥ timestamp` and sets the cursor in one step. The response returns the resolved integer offset per partition, which the consumer may persist for future re-seeks. No separate endpoint is introduced.
+The broker resolves the timestamp to the offset of the first event whose `sequence_time ≥ timestamp` - when the broker stored it, never the producer's `occurred_at`, which is untrusted and unordered within a partition - and sets the cursor in one step. The response returns the resolved integer offset per partition, which the consumer may persist for future re-seeks. No separate endpoint is introduced.
 
 ### Consequences
 
 **Removed:**
 - `POST /v1/subscriptions/{id}/ack` endpoint (and all associated broker-side cursor durability logic)
-- `cursor.acked` position (renamed to `cursor.offset` — the ephemeral session cursor set by SEEK)
+- `cursor.acked` position (renamed to `cursor.offset`: the group's cursor per topic and partition, set only by SEEK)
 - `PartitionNotAssigned` error type (was only raised by ACK)
 - `acknowledge()` method from `DeliveryService`
 
 **Added:**
-- `"at:<ISO-8601>"` sentinel on `POST /v1/subscriptions/{id}:seek` — resolves to the offset of the first event whose `occurred_at ≥ timestamp`. Boundary behaviour:
+- `"at:<ISO-8601>"` sentinel on `POST /v1/subscriptions/{id}:seek` — resolves to the offset of the first event whose `sequence_time ≥ timestamp` (storage time, never `occurred_at`). Boundary behaviour:
   - `timestamp` before retention floor → retention floor offset (first available event)
   - `timestamp` beyond current HWM → HWM (consumer streams only future events, equivalent to `"latest"`)
   - Response returns the resolved integer offset per partition; consumer may persist it for future re-seeks
   - Malformed timestamp → `400 InvalidTimestamp`
 
 **Unchanged:**
-- `cursor` inside the broker is still tracked during an active subscription session (ephemeral, cache-only), seeded by `POST /v1/subscriptions/{id}:seek` (SEEK). The SEEK position is the broker's reference for "emit from here" during the stream. It is NOT persisted across sessions — on reconnect, the consumer re-SEEKs from its own store.
+- `cursor` inside the broker is still tracked per consumer group, topic and partition (ephemeral, cache-only), set only by `POST /v1/subscriptions/{id}:seek` (SEEK); delivery does not move it. The SEEK position is the broker's reference for "emit from here" when a stream opens; the stream then advances its read position in the session only. The cursor outlives the session (a later stream opens from it), and the SDK consumer still re-SEEKs from its own offset store after every JOIN and re-JOIN, since the consumer's store is the authority for durable progress.
 - The `"earliest"` and `"latest"` sentinels on the SEEK endpoint are unchanged.
 
 **Consumer contract:**
-Every consumer is responsible for persisting the last offset it has successfully processed, using whatever storage is natural for its deployment context. The broker makes this easy: `offset` appears on every delivered event; persisting it is a single field write.
+Every consumer is responsible for persisting the last offset it has successfully processed, using whatever storage is natural for its deployment context. The broker makes this easy: the event's `sequence` (its offset in the partition) appears on every delivered event; persisting it is a single field write.
 
 **Trade-off acknowledged:**
 Consumers that are stateless by design (one-shot scripts, fire-and-forget readers) can use `"latest"` SEEK and simply accept reprocessing on restart — the at-least-once guarantee is preserved by the consumer's own idempotency, not by the broker's cursor.

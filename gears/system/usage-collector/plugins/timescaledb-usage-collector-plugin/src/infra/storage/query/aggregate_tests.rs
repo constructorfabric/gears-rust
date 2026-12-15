@@ -78,8 +78,9 @@ fn metadata_dimension_binds_the_key_and_emits_json_extract() {
     let expr = dimension_select_expr(&dim, &mut ctx);
     assert_eq!(expr, "metadata ->> $1");
     assert_eq!(ctx.binds.len(), 1, "exactly one bind is pushed");
-    assert!(
-        matches!(&ctx.binds[0], SqlBind::Str(s) if s == "region"),
+    assert_eq!(
+        ctx.binds[0],
+        SqlBind::Str("region".into()),
         "the caller-derived key is bound verbatim as text, got {:?}",
         ctx.binds[0]
     );

@@ -25,17 +25,17 @@ use github_mirror::domain::repo::{
 use github_mirror::domain::service::{Service, ServiceConfig, SyncJob};
 use github_mirror::infra::storage::migrations::Migrator;
 use github_mirror::infra::storage::sea_orm_repo::{
-    SeaOrmActiveSyncRepository, SeaOrmBranchRepository, SeaOrmCheckRunRepository,
-    SeaOrmCommentRepository, SeaOrmCommitCommentRepository, SeaOrmCommitFileRepository,
-    SeaOrmCommitRepository, SeaOrmCommitStatusRepository, SeaOrmContributorRepository,
-    SeaOrmConversationRepository, SeaOrmDeploymentRepository, SeaOrmEntityFingerprintRepository,
-    SeaOrmIssueEventRepository, SeaOrmIssueReactionRepository, SeaOrmIssueRepository,
-    SeaOrmIssueTimelineRepository, SeaOrmLabelRepository, SeaOrmMilestoneRepository,
-    SeaOrmPullRequestCommitRepository, SeaOrmPullRequestFileRepository,
+    SeaOrmActiveSyncRepository, SeaOrmArtifactRepository, SeaOrmBranchRepository,
+    SeaOrmCheckRunRepository, SeaOrmCommentRepository, SeaOrmCommitCommentRepository,
+    SeaOrmCommitFileRepository, SeaOrmCommitRepository, SeaOrmCommitStatusRepository,
+    SeaOrmContributorRepository, SeaOrmConversationRepository, SeaOrmDeploymentRepository,
+    SeaOrmEntityFingerprintRepository, SeaOrmIssueEventRepository, SeaOrmIssueReactionRepository,
+    SeaOrmIssueRepository, SeaOrmIssueTimelineRepository, SeaOrmLabelRepository,
+    SeaOrmMilestoneRepository, SeaOrmPullRequestCommitRepository, SeaOrmPullRequestFileRepository,
     SeaOrmPullRequestRepository, SeaOrmReleaseRepository, SeaOrmRepoRepository,
     SeaOrmRepoSyncStatusRepository, SeaOrmReviewCommentRepository, SeaOrmReviewRepository,
     SeaOrmReviewThreadRepository, SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository,
-    SeaOrmSyncWriter, SeaOrmTagRepository, SeaOrmWorkflowJobRepository,
+    SeaOrmSyncWriter, SeaOrmTagRepository, SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository,
     SeaOrmWorkflowRunRepository,
 };
 use toolkit::api::canonical_prelude::CanonicalError;
@@ -85,6 +85,14 @@ impl AuthZResolverApi for MockAuthZResolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// PDP fake that denies everything: for exercising the deny path.
@@ -101,6 +109,14 @@ impl AuthZResolverApi for DenyAllAuthZResolver {
             decision: false,
             context: EvaluationResponseContext::default(),
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -385,8 +401,10 @@ impl GithubPort for FakeGithub {
     ) -> Result<ActionsListing, DomainError> {
         let f = self.fixture()?;
         Ok(ActionsListing {
+            workflows: Vec::new(),
             workflow_runs: f.workflow_runs.clone(),
             deployments: f.deployments.clone(),
+            artifacts: Vec::new(),
         })
     }
 
@@ -535,8 +553,25 @@ pub fn service_with_deadline(
     policy_enforcer: PolicyEnforcer,
     sync_deadline: std::time::Duration,
 ) -> Arc<ConcreteService> {
+    Arc::new(build_service(
+        db,
+        api_base_url,
+        github,
+        policy_enforcer,
+        sync_deadline,
+    ))
+}
+
+/// The service before it is shared, for a test that adds to it.
+pub fn build_service(
+    db: Db,
+    api_base_url: &str,
+    github: Arc<dyn GithubPort>,
+    policy_enforcer: PolicyEnforcer,
+    sync_deadline: std::time::Duration,
+) -> Service {
     let db = Arc::new(DBProvider::new(db));
-    Arc::new(Service::new(
+    Service::new(
         Arc::clone(&db),
         Arc::new(SeaOrmRepoRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmIssueRepository::new(Arc::clone(&db))),
@@ -559,6 +594,8 @@ pub fn service_with_deadline(
         Arc::new(SeaOrmCommitCommentRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmIssueEventRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmDeploymentRepository::new(Arc::clone(&db))),
+        Arc::new(SeaOrmArtifactRepository::new(Arc::clone(&db))),
+        Arc::new(SeaOrmWorkflowRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmPullRequestCommitRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmCommitStatusRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmWorkflowJobRepository::new(Arc::clone(&db))),
@@ -587,7 +624,7 @@ pub fn service_with_deadline(
             github_mirror::infra::telemetry_sink::JsonlTelemetrySink::start()
                 .expect("telemetry writer starts"),
         ),
-    ))
+    )
 }
 
 pub fn service_over(db: Db, api_base_url: &str) -> Arc<ConcreteService> {
@@ -660,6 +697,16 @@ impl SyncPump {
             ran += 1;
         }
         ran
+    }
+
+    /// Drop every queued job before it starts, as the pool does at shutdown.
+    pub async fn interrupt(&mut self, service: &ConcreteService) -> usize {
+        let mut dropped = 0;
+        while let Ok(job) = self.rx.try_recv() {
+            service.interrupt_unstarted_job(job).await;
+            dropped += 1;
+        }
+        dropped
     }
 
     /// Run every queued job under `cancel`, so a test can interrupt a sync.
@@ -776,6 +823,7 @@ pub fn fetched_repository() -> FetchedRepository {
                 committed_at: Some("2026-08-19T00:00:00Z".to_owned()),
                 additions: 0,
                 deletions: 0,
+                html_url: None,
             },
             CommitRecord {
                 repo_id: 42,
@@ -787,6 +835,7 @@ pub fn fetched_repository() -> FetchedRepository {
                 committed_at: Some("2026-08-20T00:00:00Z".to_owned()),
                 additions: 0,
                 deletions: 0,
+                html_url: None,
             },
         ],
         comments: vec![CommentRecord {
@@ -991,6 +1040,7 @@ pub fn fetched_repository() -> FetchedRepository {
             committer_login: Some("ivan".to_owned()),
             authored_at: Some("2026-08-20T00:00:00Z".to_owned()),
             committed_at: Some("2026-08-20T00:00:00Z".to_owned()),
+            html_url: None,
         }],
         commit_statuses: vec![CommitStatusRecord {
             id: 121,

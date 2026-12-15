@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-clickhouse-usage-collector-plugin"
 description = "ClickHouse Usage Collector storage backend plugin"
-version = "0.1.0"
+version = "0.2.3"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -22,8 +22,9 @@ clickhouse = []
 
 [dependencies]
 usage-collector-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The published instance's id type. `rest-client` lets the runtime publish to a
+# remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -78,6 +79,13 @@ uuid = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+# `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
+toolkit = { workspace = true, features = ["test-support"] }
+toolkit-security = { workspace = true }
+# `test-util` adds the crate's in-process mock server (`clickhouse::test::Mock`),
+# which the Docker-free unit tests of the startup DDL, migrations and
+# `Gear::init` run against. It only changes clients built with a mock URL.
+clickhouse = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true }
 uuid = { workspace = true }
 # Unconditional: [dev-dependencies] can't be optional; usage is #![cfg(feature="clickhouse")]-gated.

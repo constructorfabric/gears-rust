@@ -34,9 +34,10 @@ use api_contracts_sdk::models::{ChargeRequest, PaymentStatus};
 use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl};
 use toolkit::config::ConfigProvider;
 use toolkit::contracts::{ApiGatewayCapability, Gear, RestApiCapability, RunnableCapability};
+use toolkit::directory::test_support::ManagerDirectoryClient;
 use toolkit::registry::RegistryBuilder;
 use toolkit::runtime::HostRuntime;
-use toolkit::{ClientHub, DbOptions, DirectoryClient, GearCtx, GearManager, LocalDirectoryClient};
+use toolkit::{ClientHub, DbOptions, DirectoryClient, GearCtx, GearManager};
 use toolkit_security::SecurityContext;
 
 use cf_api_contracts::ApiContracts;
@@ -236,7 +237,7 @@ async fn consumer_resolves_provider_local_impl_through_the_hub() {
     // A directory must be in the hub for the proxy-wiring phase to replay the
     // consumer registration (which then short-circuits on the local impl).
     let gear_mgr = Arc::new(GearManager::new());
-    let dir: Arc<dyn DirectoryClient> = Arc::new(LocalDirectoryClient::new(gear_mgr));
+    let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(gear_mgr));
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn DirectoryClient>(dir);
     hub.register::<dyn cluster_sdk::ClusterClient>(Arc::new(NoCluster));
@@ -268,7 +269,8 @@ async fn consumer_resolves_provider_local_impl_through_the_hub() {
 
     // The consumer's own code (ChargeProxyService) resolves `PaymentApi` from the
     // shared hub and forwards a charge — in-process, local-wins.
-    let proxy = ChargeProxyService::new(Arc::clone(&hub));
+    // The consumer gear's own view: a proxy wired by its `#[consumes]` is its own.
+    let proxy = ChargeProxyService::new(hub.for_gear("api-contracts-consumer"));
     let resp = proxy
         .place_charge(SecurityContext::anonymous(), charge_req())
         .await
@@ -347,7 +349,7 @@ async fn consumer_resolves_provider_via_generated_rest_client() {
     let registry = builder.build_topo_sorted().expect("registry build");
 
     let gear_mgr = Arc::new(GearManager::new());
-    let dir: Arc<dyn DirectoryClient> = Arc::new(LocalDirectoryClient::new(gear_mgr));
+    let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(gear_mgr));
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn DirectoryClient>(dir);
     hub.register::<dyn cluster_sdk::ClusterClient>(Arc::new(NoCluster));
@@ -368,7 +370,8 @@ async fn consumer_resolves_provider_via_generated_rest_client() {
     // `PaymentApiRestResolvingClient`. directory-register (after the gateway
     // binds) advertises the provider; the resolving client then reaches it over
     // real HTTP. Poll the consumer's charge until eventual readiness converges.
-    let proxy = ChargeProxyService::new(Arc::clone(&hub));
+    // The consumer gear's own view: a proxy wired by its `#[consumes]` is its own.
+    let proxy = ChargeProxyService::new(hub.for_gear("api-contracts-consumer"));
     let deadline = Instant::now() + Duration::from_secs(15);
     let resp = loop {
         assert!(

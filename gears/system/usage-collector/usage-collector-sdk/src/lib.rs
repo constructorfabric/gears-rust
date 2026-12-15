@@ -18,6 +18,10 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// usage-collector publishes these declarations (`gts_publication(crates = [...])`):
+// a registry in another process gets them only that way.
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod error;
 pub mod gts;
@@ -26,6 +30,18 @@ pub mod models;
 pub mod plugin_api;
 pub mod reason;
 pub mod serde_helpers;
+
+/// Generation 2 of the contract — the reworked metering surface. See
+/// [`v2`]'s own module documentation. The items re-exported at this crate's
+/// root remain generation 1, unchanged, for existing consumers.
+pub mod v2;
+
+/// The `bigdecimal` this crate's contract surfaces are typed against,
+/// re-exported so a plugin filling [`v2::QuantitySummary::Accrued`] need not
+/// declare the dependency and keep its version in step by hand. A version
+/// that drifts does not fail to resolve — it compiles two distinct
+/// `BigDecimal` types and fails at the call site.
+pub use bigdecimal;
 
 pub use api::UsageCollectorClientV1;
 pub use error::{UsageCollectorError, UsageCollectorPluginError};

@@ -6,6 +6,7 @@
 //! `published_rev`; descriptors and reference columns are never fingerprinted content (D-408).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 mod plan_support;
+use bss_pricing::infra::events::PLAN_SUBJECT_TYPE;
 use bss_pricing::infra::storage::repo::{
     approval_repo, plan_item_repo, price_book_entry_repo, price_repo,
 };
@@ -252,6 +253,7 @@ async fn a_green_revision_submits_under_its_key_and_quorum_zero_publishes_it_at_
     assert_eq!((s, &replay), (201, &receipt), "the key replays its answer");
     let published = outbox_events(&f.dsn, PUBLISHED).await;
     assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0]["subject_type"], PLAN_SUBJECT_TYPE);
     let data = &published[0]["data"];
     assert_eq!(data["tenantId"], f.ctx.subject_tenant_id().to_string());
     assert_eq!(data["planId"], g.plan.to_string());
@@ -809,15 +811,13 @@ async fn descriptors_and_reference_columns_never_refresh_a_pending_unit() {
 
 #[test]
 fn plan_revision_published_is_a_typed_event_about_the_plan() {
-    use bss_pricing::infra::events::{PLAN_SUBJECT_TYPE, PlanRevisionPublished};
-    use event_broker_sdk::TypedEvent;
+    use bss_pricing::infra::events::{
+        BrokerEvent, PLAN_SUBJECT_TYPE, PlanRevisionPublished, SOURCE,
+    };
+    use toolkit_gts::GtsSchema;
     assert_eq!(PlanRevisionPublished::TYPE_ID, PUBLISHED);
-    assert_eq!(
-        PLAN_SUBJECT_TYPE,
-        "gts.cf.core.events.subject.v1~cf.bss.pricing.plan.v1~"
-    );
-    assert_eq!(PlanRevisionPublished::SUBJECT_TYPE, PLAN_SUBJECT_TYPE);
-    assert_eq!(PlanRevisionPublished::SOURCE, "bss-pricing");
+    assert_eq!(PLAN_SUBJECT_TYPE, "gts.cf.bss.pricing.plan.v1~");
+    assert_eq!(SOURCE, "bss-pricing");
     let plan = Uuid::new_v4();
     let event = PlanRevisionPublished {
         tenant_id: Uuid::new_v4(),
@@ -971,6 +971,63 @@ async fn a_second_recurring_period_or_a_foreign_entry_blocks_submit_and_the_vali
     let (s, b) = submit(&f, &f.ctx, rev, "valid").await;
     assert_eq!(s, 201, "the valid set passes: {b}");
     assert_eq!(b["revision"]["state"], "published", "{b}");
+}
+
+/// D-565: an entry written before the rule may price a recurring or one-time SKU per unit while the
+/// SKU has no unit. Its sale would be refused, so the revision that names it is red
+/// (`ITEM_SKU_UNIT_MISSING`) at the checks door, at submit and at apply, and turns green when the
+/// SKU gets a unit.
+#[tokio::test]
+async fn a_per_unit_item_is_red_until_its_sku_has_a_unit() {
+    for (kind, charge_kind, period) in [
+        (SkuType::Recurring, "recurring", Some("month")),
+        (SkuType::OneTime, "one_time", None),
+    ] {
+        let (f, catalog) = setup().await;
+        let eur = book(&f, "eur").await;
+        let (seats, rev) = plan(&f, "seats", eur).await;
+        policy(&f, 1).await;
+        let seat = catalog.sku(kind);
+        let priced = entry(&f, eur, seat, charge_kind, period).await;
+        approved(&f, priced, "2020-01-01").await;
+        item(&f, rev, seat, Some(priced), "paid").await;
+
+        // The checks door and submit.
+        catalog.unit(seat, None);
+        let read = checks(&f, rev).await;
+        assert_eq!(red_codes(&read), ["ITEM_SKU_UNIT_MISSING"], "{read}");
+        let row = &checks_red_rows(&read)[0];
+        assert_eq!(
+            row["subjects"][0]["price_book_entry_id"],
+            priced.to_string()
+        );
+        assert!(text(row).contains("has no unit"), "{row}");
+        let (s, b) = submit(&f, &f.ctx, rev, "red").await;
+        assert_eq!(s, 400, "{b}");
+        assert_eq!(refused_codes(&b), ["ITEM_SKU_UNIT_MISSING"], "{b}");
+        assert!(units(&f).await.is_empty(), "no unit is written");
+
+        // The SKU gets its unit: green, and the revision is submitted.
+        catalog.unit(seat, Some("seat"));
+        assert!(red_codes(&checks(&f, rev).await).is_empty());
+        let (s, receipt) = submit(&f, &f.ctx, rev, "green").await;
+        assert_eq!(s, 201, "{receipt}");
+        let unit = &receipt["unit"]["id"];
+
+        // The apply reads the SKU again.
+        catalog.unit(seat, Some(" "));
+        let approve = json!({"generation": 1});
+        let (s, b) = vote(&f, &f.user(), unit, "approve", approve.clone(), "lost").await;
+        assert_eq!(s, 409, "{b}");
+        assert!(text(&b).contains("APPLY_REFUSED"), "{b}");
+        assert!(text(&b).contains("ITEM_SKU_UNIT_MISSING"), "{b}");
+        assert_eq!(revision(&f, rev).await["state"], "pending");
+        catalog.unit(seat, Some("seat"));
+        let (s, b) = vote(&f, &f.user(), unit, "approve", approve, "again").await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(revision(&f, rev).await["state"], "published");
+        assert_eq!(plan_of(&f, id_of(&seats["id"])).await["published_rev"], 1);
+    }
 }
 
 /// The `plan-revision-unit` definition of done (AC #15): an approved repricing reaches the

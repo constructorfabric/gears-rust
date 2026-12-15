@@ -9,8 +9,8 @@
 
 use gts::GtsTypeId;
 use quota_enforcement_sdk::{
-    CapPatch, EnforcementMode, PageRequest, PeriodType, Quota, QuotaFilter, QuotaId, QuotaPatch,
-    QuotaSource, QuotaSpec, QuotaStatus, QuotaType, SubjectRef, TenantId, ValidityWindow,
+    CapPatch, EnforcementMode, PageRequest, PeriodType, Quota, QuotaFilter, QuotaId, QuotaSource,
+    QuotaSpec, QuotaStatus, QuotaType, QuotaUpdate, SubjectRef, TenantId, ValidityWindow,
     ValidityWindowPatch,
 };
 use serde_json::{Map, Value};
@@ -83,8 +83,8 @@ pub struct CreateQuotaRequest {
     pub validity_window: Option<ValidityWindow>,
     /// Informational fail-open hint.
     pub fail_open_hint: bool,
-    /// Metadata to validate against the owner's constraint contract; absent
-    /// means an empty object.
+    /// The Quota's conditions, checked against the metric type; absent means
+    /// an empty object.
     pub metadata: Option<Map<String, Value>>,
     /// Who imposes the Quota. Closed by the SDK enum.
     pub source: QuotaSource,
@@ -140,16 +140,10 @@ pub struct UpdateQuotaRequest {
     pub fail_open_hint: Option<bool>,
 }
 
-impl TryFrom<QuotaPatch> for UpdateQuotaRequest {
+impl TryFrom<QuotaUpdate> for UpdateQuotaRequest {
     type Error = DomainError;
 
-    fn try_from(patch: QuotaPatch) -> Result<Self, Self::Error> {
-        if patch.constraint_contract.is_some() {
-            return Err(DomainError::InvalidArgument {
-                field: "constraint_contract",
-                reason: tokens::CONSTRAINT_CONTRACT_NOT_CALLER_SUPPLIED,
-            });
-        }
+    fn try_from(patch: QuotaUpdate) -> Result<Self, Self::Error> {
         let cap = match patch.cap {
             None => Presence::Absent,
             Some(CapPatch::Unbounded) => Presence::Null,
@@ -181,9 +175,9 @@ impl TryFrom<QuotaPatch> for UpdateQuotaRequest {
 pub struct ListQuotasRequest {
     /// Owning tenant; the caller's own tenant when absent.
     pub tenant_id: Option<TenantId>,
-    /// Subject projection type; must come with `subject_id`.
-    pub projection_type: Option<GtsTypeId>,
-    /// Subject identifier; must come with `projection_type`.
+    /// Subject type; must come with `subject_id`.
+    pub subject_type: Option<GtsTypeId>,
+    /// Subject identifier; must come with `subject_type`.
     pub subject_id: Option<String>,
     /// Metric as written.
     pub metric: Option<String>,
@@ -199,13 +193,13 @@ pub struct ListQuotasRequest {
 
 impl From<(QuotaFilter, PageRequest)> for ListQuotasRequest {
     fn from((filter, page): (QuotaFilter, PageRequest)) -> Self {
-        let (projection_type, subject_id) = match filter.subject {
-            Some(subject) => (Some(subject.projection_type), Some(subject.subject_id)),
+        let (subject_type, subject_id) = match filter.subject {
+            Some(subject) => (Some(subject.subject_type), Some(subject.subject_id)),
             None => (None, None),
         };
         Self {
             tenant_id: filter.tenant_id,
-            projection_type,
+            subject_type,
             subject_id,
             metric: filter.metric.map(|m| m.as_str().to_owned()),
             status: filter.status,

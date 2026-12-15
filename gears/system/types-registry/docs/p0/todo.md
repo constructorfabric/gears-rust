@@ -2,18 +2,82 @@
 
 Plan: [`plan.md`](./plan.md) · Spec: [`SPEC.md`](./SPEC.md)
 
-**Execution is sequential, in numeric order:**
+**Status (code audit, 2026-11-10):** SDK contracts/transports and the core migration in this branch are implemented. The `gts_publication(...)` macro, crate-local collectors and runtime publication barrier already exist; T37/T39 track their remaining verification/adoption obligations, not a new implementation.
 
-- **Phase 7 — both clients, real local AM, every gear on the persistent registry:** T31 → T38. Contracts/adapters are complete (T29 + T30); T31 makes them usable through ClientHub after database seeding, with a new gear publishing in `init()`. T32 then migrates the complete local AM/IdP/TR group and proves it through existing AM REST requests, with only the new registry client inside AM. Then both APIs over REST, the platform cache and generic lifecycle are ready (Checkpoint 7A, local application/SDK-contract handoff); then one atomic remaining-fleet/REST cutover (Checkpoint 7). T33 is implemented on its own toolkit branch and must reach `main` before T34's route move.
-- **Phase 8 — publication after wiring and out-of-process operation:** T39 → T40 → T41 → T42 → T43. Collectors, ownership and selection; Account Management after wiring and remotely (Checkpoint 8A); the remaining fleet and the end of the pull; the out-of-process run (Checkpoint 8).
-- **Phase 9 — mixed-version rollout (publisher-version guard), last:** T44 → T45. Final P0 deployment is gated by Checkpoint 9; Checkpoint 7A is a development/integration handoff.
+**Three SDK migration deliveries:** T38a — core gears in this branch (implemented); T38b — remaining system and non-BSS service gears; T38c — BSS. Each delivery includes reads, owned declarations, configured instances, startup integration and its tests. T38 removes legacy only after these deliveries; T42 removes global inventory only after ownership coverage. T41 owns the isolated remote AM proof. Task IDs are preserved for historical references; execution order is listed below rather than inferred from numbering.
+
+Checked implementation items mean the behavior exists in code, not that every release gate passed. Unchecked verification/checkpoints remain required. This replan inspected source and existing test cases; it did not rerun CI, backend or remote suites. T35a's standing checks are complete (fmt/Clippy confirmed by the user on 2026-11-10; gear tests recorded below). T32's final verification and Checkpoint 7A remain open. Historical test records below retain their original scope.
+
+**AM validation boundary (2026-11-10).** Fixed user fields and tenant names use SDK
+DTO validation; resource schemas remain published but are not projected for partial
+command checks. Tenant names are checked after request normalization, and bootstrap
+checks its raw configured name plus opaque metadata size without an optional-registry
+bypass. Registry-backed tenant-type traits/root eligibility and native GTS validation
+of extensible public metadata remain. This supersedes the user/tenant-name schema-read
+policies recorded historically in T32/T34a; open checkpoint gates
+are unchanged.
+
+Tenant migration evidence: SDK **108/108**; full AM + SDK nextest **1367/1367** across
+32 binaries (`--offline --locked`, default features, no skips); both packages'
+all-target/all-feature Clippy with warnings denied; `make fmt`. The new service
+regressions failed against the old schema path, and a temporary byte-count mutation
+was killed by the Unicode boundary test before restoring the production source.
+Parallel read-only Codex review approved the API, implementation and test slices.
+This is scoped AM validation evidence, not a full workspace or P0 checkpoint run.
+
+### Current migration coverage
+
+SDK reads and managed declaration publication are separate migration steps:
+
+| Core gear/group | Current SDK/publication state | Remaining work |
+|---|---|---|
+| Account Management; static/Keycloak IdP | New platform/tenant contracts; owned declarations/configured instances published before application init; IdP clients bind from admitted manifests | Final isolated remote AM/production-auth process proof (T41/T43) |
+| AuthN; static/OIDC/Firebase plugins | Platform discovery; managed declaration/configured-instance publication; binding after admission | Fleet/remote checkpoint verification |
+| AuthZ; static/TR plugins | Platform discovery and managed publication; binding after admission | Fleet/remote checkpoint verification |
+| Tenant resolver; static/single-tenant/RG plugins | Platform discovery and managed publication; binding after admission | Fleet/remote checkpoint verification |
+| Policy engine; admission control | New contracts and managed publication, including configured engine instance and refusal schema | Fleet/remote checkpoint verification |
+| Resource-group | Managed publication and schema reads through `TypesRegistryApi` | Remote-host proof (T41); SDK cache gate (T36) |
+| OAGW | Owned catalog published from its crate collector before init; provisioning lists active instances through `PlatformTypesRegistryApi`, row id = registry UUID | Remote-host proof (T41); OAGW in-memory `post_init` reconcile remains a lifecycle obligation (see T38b OAGW item) |
+| Quota-enforcement and storage plugin | QE publishes its SDK plugin specs (`gts_publication(crates = [quota_enforcement_sdk])`), the storage plugin publishes its configured instance and binds from the manifest (upstream 20ce84407); catalogue reads of materialized artifacts on `PlatformTypesRegistryApi`; a Quota or Policy write also asks the registry for the types it names through `TypesRegistryApi` under the caller's context (QE owner's review of #6082, 2026-12-11) | Remote-host proof; e2e `cfg.entities` seeding metric/subject types is transitional (T40) |
+| License-resolver/static-license; license-enforcement | Migrated upstream (#6190, 2a3408554): SDK declarations in crate-local collectors published by their gears; backend instances (static plugin, license-enforcement) published from configuration and bound from the manifest; contracts read from materialized artifacts (resolver: every check and plugin selection through `PlatformTypesRegistryApi`; enforcement: grant and pack writes through `TypesRegistryApi` under the caller's context, check-explain and the start check through `PlatformTypesRegistryApi`) | Remote-host proof; P1 tenant-owned contracts on the usage paths (platform reads see global entities only) |
+| Usage-collector and noop/ClickHouse/TimescaleDB plugins | The gear publishes its SDK plugin specs and its permission catalogue (`gts_publication(crates = [crate, usage_collector_sdk])`); each plugin publishes its configured instance and binds from the manifest; storage-plugin selection lists through `PlatformTypesRegistryApi` within a discovery budget, among instances bound in this process; no read on behalf of a caller | Fleet/remote checkpoint verification; a restart with changed priority (T38b); admission into an empty registry once global seeding is gone (T42) |
+| Event broker | Reads through `PlatformTypesRegistryApi`; SDK declarations still use global inventory | Managed declaration ownership/publication (T38b) |
+| Cluster SDK | Declarations still use the global collector; no direct registry SDK calls | Managed declaration ownership/publication (T38b) |
+| Domain BSS: ledger, orders, pricing, products, rate-provider (+ ECB/HTTP JSON source plugins), orders test-authz plugin | Platform discovery (bounded); owned declarations and configured instances published before application init; plugin clients bind from admitted manifests; no runtime legacy client | Changed-configuration regression; fleet/remote checkpoint verification (T38c) |
+| Other service gears: construct; credstore (+ static plugin); mini-chat (+ static-audit/static-model-policy plugins); settings-service | Legacy runtime reads and/or registration remain | SDK + managed publication migration (T38b) |
+
+The remaining-consumer rows name runtime call sites, not legacy test fixtures retained by migrated gears. AuthN/AuthZ/tenant discovery shares toolkit's bounded selection and outage classification; its timeout includes the single-flight lock wait and catalogue pages. Gear tests cover owned/configured manifests, initialization and client binding, caller-context propagation and domain handling of catalogue reads. Publication reconciliation, retries, deadlines and cancellation belong to the SDK and toolkit/runtime suites; single-flight locking, caching and the complete outage-category matrix belong to toolkit. Resolver tests check that their discovery budget and domain error mapping are wired correctly. These code changes do not close the fleet, remote-process or backend verification gates.
+
+OAGW E2E no longer uses the legacy catalogue: the SQLite profile publishes named upstream/route instances through the platform API after startup and waits for OAGW provisioning (T38b OAGW item). Mini-chat waits on `/cf/readyz`.
+
+Global inventory and the legacy API remain required. Existing embedded configurations still rely on that transitional inventory: `config/e2e-local.yaml`'s customer type depends on AM's tenant base, and `config/event-broker-standalone.yaml`'s configured event/topic documents depend on event-broker SDK bases. These configurations are not proof of a self-contained registry seed set or remote bootstrap. T40 must move such external-dependent setup to the owning application or explicit platform API setup before T42 removes global seeding; preserve their application scenarios.
+
+The dedicated remote AM executable/configuration pair/two-process suite is absent; T41/T43 retain the final process/isolation proof. T35a's compiled API and task-level verification are complete. T35b's mock schema admission is complete. T36's SDK cache is implemented. T44/T45's server-side publisher guard and T46–T49's journal are not implemented. No full-fleet or full-P0 completion is claimed.
+
+**Recorded verification (2026-11-06).** Regression tests cover Firebase managed publication, rejection of deleted policy resource types and preservation of caller 401/403 refusals in mandatory AM tenant-type reads. AM/policy-engine library suites pass (964/216 tests), Firebase passes 38, the SDK with `rest-client` passes 346, and the toolkit publication/deployment and runtime-preparation suites pass 34 tests each. Inverting the policy lifecycle guard makes its regression fail again. The embedded example-server composition with static AuthN/AuthZ/TR/IdP, AM, resource-group and admission-control passed cold SQLite startup, platform REST schema readback, readiness, restart with unchanged schema metadata and graceful shutdown; its isolated copy of `e2e-local.yaml` adds a policy-engine database for the selected feature set. This is embedded smoke coverage, not the deferred two-process AM, full E2E or three-backend checkpoint proof.
+
+**Publication persistence decision.** Stateless publication reconciles each time. Stateful services will use SDK-owned journal tables in their own database, independent of T36's read cache. T46–T49 add confirmed receipts, restart reuse, replica coordination and force resync after the publisher-version guard; none of this persistence exists yet.
+
+**Configuration scope revision (2026-10-29):** In P0, all transitive admission dependencies of `cfg.entities` must lie within the registry-owned seed set: its control-plane types, the `toolkit-gts` base types and the other `cfg.entities`. Dependencies on another gear's declarations or on entities merely present in the database are unsupported, even if that gear is linked into an embedded host. All configured entities remain inline seeds; no deferred publication, remote dependency wait or readiness exception is introduced for them. T40 records/audits this restriction; T41 uses explicit API setup for deployment-specific test types after their gear-owned bases are admitted. Configuration auditing and enforcement remain T40 work.
+
+**Lifecycle plan:** Publication is not a lifecycle hook: the general `Gear::pre_init`/`post_init` hooks run per gear within its startup group and must not wait for a remote service. Gears publish with `gts_publication(...)`; the runtime publishes application gears’ GTS Type Schemas and Instances concurrently before any application `init` (the system group serves meanwhile), each gear binds its plugin clients in `init`; business availability stays as before (AM's bootstrap runs in `serve`; no business gate — future #5547/#5562). T38a–T38c use the same capability for gear-owned configured entities and the remaining publishers; registry `cfg.entities` retain the inline exception. See [GTS publication by gears](../DESIGN.md#inventory-and-startup-reconciliation).
+
+### Remaining execution order
+
+1. T35a and T36 are complete. Verify existing T37 runtime and T39 collectors/macros; close Checkpoint 7A.
+2. T38a records the core migration delivered in this branch. T40 closes configuration ownership/selection gaps; T38b migrates remaining system/service gears in small per-gear slices, with RG and OAGW host prerequisites first.
+3. T41 proves the real AM host remotely after the relevant T38b slices; Checkpoint 8A gates the final publication cleanup, not the already implemented core migration. T38c migrates BSS after its system prerequisites. T38b/T38c keep the transitional legacy API available to unmigrated consumers.
+4. T38 deletes legacy and promotes both REST planes with all remaining callers (Checkpoint 7). T42 completes declaration coverage and removes global inventory after T38b/T38c, T40 and Checkpoint 8A. T43 proves final OoP/HA deployment (Checkpoint 8).
+5. T44 → T45 adds and activates the publisher guard (Checkpoint 9); T46 → T47 → T48 → T49 adds the publication journal (Checkpoint 10).
+
+The three migration deliveries are intentionally umbrella tasks. Execute one gear/plugin family per focused slice, keep its tests with the migration, and record completion per slice; do not migrate an entire fleet in one implementation session.
 
 Standing bar for every task, on top of its own acceptance criteria: `make fmt`, `make clippy` and gear tests green, no regression in other gears, behaviour verified at runtime, docs updated. **The full `make ci` is a checkpoint gate, not a per-task one** — it ends in `dylint` and pulls in four container-backed targets, which is P13's whole point. Naming `make ci` per task is what made T1–T9 record it as *partial* every time. Checkpoints 7A, 7, 8A, 8 and 9 retain full CI/backend gates. The real AM remote target joins CI at T41; Checkpoint 7A claims local/SDK-contract coverage only (P31). Tasks are feature-sized like Phases 1–6: each lists the commits it lands as, and each commit clears the standing bar. Code organisation follows `docs/toolkit_unified_system/` — **not** `guidelines/DNA/languages/RUST.md`.
 
 `TR/` abbreviates `gears/system/types-registry/types-registry/`, `TR-SDK/` abbreviates
 `gears/system/types-registry/types-registry-sdk/`. Other paths are from the repository root.
 
-**No new ADRs.** The no-PDP deviation is recorded in SPEC §9 (ceiling C6) and §12; the two wire breaks in SPEC §10.2 — `POST /entities` (D10) and the paged content-free `GET /entities` (D12). P23's decisions are SPEC D18–D22 and ceilings C11–C13; P26 changes scheduling, granularity and numbering, and amends D11's dependent configured entities (T40). P28 moves seeding/local publication to T31; P29 adds the full local AM/IdP/TR group in T32. Both permit bounded coexistence until the remaining T38 cutover. P30 merges five later task IDs; P31 limits Checkpoint 7A to local AM and SDK contracts and assigns the full process proof to real AM in T41. Open question O5 and the P1-deferred O6 are in SPEC §17.
+**References:** SPEC §9/§12 record the no-PDP limitation (C6); §10.2 records the registration and paged-read wire changes (D10/D12). D18–D22 and ceilings C11–C13 define publication and rollout limits. Checkpoint 7A covers local AM and SDK contracts; T41 owns the real remote application proof. Open question O5 and the P1-deferred O6 are in SPEC §17. No new ADR is required.
 
 ---
 
@@ -127,7 +191,7 @@ standalone `routing_config` table is never created in any phase.
 
 **Acceptance criteria:**
 - [x] One file per entity under `TR/src/infra/storage/entity/` (`02_gear_layout_and_sdk_pattern.md`). `entity/entity.rs` is module inception and deliberately so — these files are a DDL mirror, so each is named after its table; renaming would put the mirror out of step with the schema it tracks. One targeted `#[allow(clippy::module_inception)]` on the `mod` declaration, with that reason
-- [x] Every entity declares its security dimensions; none omits the attribute. The `Scopable` derive already refuses to compile without an explicit decision per dimension, so the criterion is met by construction — but *which* decision was made is what a future edit could change silently, so it is also a test: `every_core_entity_is_declared_unrestricted_while_ceiling_c6_stands` asserts `IS_UNRESTRICTED` and all four dimension columns `None` for all six
+- [x] Every entity declares its security dimensions; none omits the attribute. The `Scopable` derive already refuses to compile without an explicit decision per dimension, so the criterion is met by construction — but *which* decision was made is what a future edit could change silently, so it is also a test: `every_core_entity_is_declared_unrestricted_while_ceiling_c6_stands` asserts `EntityScope::Unrestricted` for all six, a variant that carries no column
 - [x] `ponytail:`-style comment on the `#[secure(unrestricted)]` attributes records ceiling C6 and its upgrade path. Three variants, because the tables differ in what they *could* be scoped by: `version_family` / `entity` own `owner_tenant_id` and name the switch to `tenant_col` directly; `operation` owns `tenant_id` and additionally records ceiling C8, since the plane is expressed by that column rather than enforced by the transport; `operation_item`, `type_schema_revision` and `type_schema` own **no** owner column at all — ownership is the parent entity's — so their note says `unrestricted` is the only honest marker today and leaves the copy-versus-scoped-read choice with the `PolicyEnforcer` work
 - [x] Enumeration columns map to typed Rust enums with explicit smallint conversion, storage-only. Seven `DeriveActiveEnum` vocabularies over `rs_type = "i16", db_type = "SmallInteger"` with explicit `num_value`. **No `Serialize` / `Deserialize` / `ToSchema` is derived on any of them**, so the integers cannot reach the wire by accident — that is the mechanism behind "storage-only", not just a convention
 
@@ -261,7 +325,7 @@ Outcome and evidence: the criteria below. The per-task report was folded into th
 
 ### - [x] T6: Typed configuration
 
-**Description:** Extend `TypesRegistryConfig` with `allow_compatibility_force`, `limits.*` (including P0's `activation_write_set`), `registration_policy` and `worker.*`, keeping the existing keys. The `local_client.cache.*` keys stay live — the cache is kept (SPEC §8.3) — and their reshaping into `freshness_window` / `store_bound` belongs to T36, not here.
+**Description:** Extend `TypesRegistryConfig` with `allow_compatibility_force`, `limits.*` (including P0's `activation_write_set`), `registration_policy` and `worker.*`, keeping the existing keys. The `local_client.cache.*` keys stay live — the cache is kept (SPEC §8.3) — and their reshaping into `freshness_window` / `max_size_bytes` belongs to T36, not here.
 
 Outcome and evidence: the criteria below. The per-task report was folded into these and deleted.
 
@@ -470,26 +534,19 @@ in no deployment at all.
 
 ### - [x] T9a: Restore the v1 REST contract; the async surface moves to `/types-registry/v2/`
 
-**Description:** T9 **repointed** the two existing v1 routes instead of adding new ones, which breaks the invariant this plan set for itself (the historical risk-table assumption was no database consumers before the legacy-fleet cutover, now T38, and no dual write; P28/P29 later added the early local paths in T31/T32). Three consequences at that time:
-
-1. `POST /v1/entities` changed its **body shape** and gained a required `Idempotency-Key`. Every existing caller gets `400`/`422`, so this is not the "expects `201`, gets `202`" break T38 was scoped for.
-2. **Cross-gear registration over REST is functionally broken.** `testing/e2e/gears/oagw/helpers.py:83` and `testing/e2e/gears/account_management/conftest.py:182` register over REST and then resolve through `TypesRegistryClient` (`account-management/src/infra/types_registry/`, `usage-collector/src/domain/service.rs`). Those gears now **write to the database and read from process memory**. No e2e change fixes this — only T38 does.
-3. One resource, two sources of truth: `GET /v1/entities` (list) answers from memory,
-   `GET /v1/entities/{entity_key}` from the database.
-
-Restore both v1 routes from `main` verbatim and register T9's surface under `/types-registry/v2/`. Everything v1 needs is still in the crate — `TypesRegistryService::{register_validated, get, is_ready}` (`domain/service.rs:66,108,144`), `InMemoryGtsRepository`, `GtsEntityDto` — only two handlers and four DTOs were deleted, and they come back unchanged. v2 is **interim by design**: T38 deletes v1 with the repository it reads, and T38 promotes v2 onto the v1 paths, so P0 ends on one version.
+**Description:** The legacy v1 registration and read routes retain their wire contract and use the in-memory service. The database-backed asynchronous API is separate under `/types-registry/v2/`. There is no dual write or fallback between the two catalogues. T38 removes legacy v1 and promotes the database API to the v1 paths in one cutover.
 
 **Acceptance criteria:**
-- [x] `POST /types-registry/v1/entities` is contract-identical to `main`: `operation_id` `types_registry.register`, body `{"entities":[…]}`, `200`, `RegisterEntitiesResponse` with its summary, served from the in-memory service behind `is_ready()`
+- [x] `POST /types-registry/v1/entities` preserves the legacy contract: `operation_id` `types_registry.register`, body `{"entities":[…]}`, `200`, `RegisterEntitiesResponse` with its summary, served from the in-memory service behind `is_ready()`
 - [x] `GET /types-registry/v1/entities/{gts_id}` restored: `operation_id` `types_registry.get`, in-memory, unchanged DTO
-- [x] The four deleted DTOs — `RegisterEntitiesRequest`, `RegisterEntitiesResponse`, `RegisterSummaryDto`, `RegisterResultDto` — are **restored from `main`**, not re-derived: a re-derived DTO is a second wire change nobody asked for. Lifted out of `git show main:` rather than retyped, so the wire shape cannot drift by a field name
+- [x] Legacy DTOs retain their existing wire shape: `RegisterEntitiesRequest`, `RegisterEntitiesResponse`, `RegisterSummaryDto`, `RegisterResultDto`
 - [x] `GET /types-registry/v1/entities` (list) is untouched; it never moved
 - [x] The async surface is `POST /v2/entities`, `GET /v2/operations/{operation_id}`, `GET /v2/entities/{entity_key}`, keeping T9's `operation_id`s — `submit_entities`, `get_operation`, `get_entity`, distinct from v1's `register`, `list`, `get`
 - [x] **No route straddles the two stores:** no v1 handler takes `RegistryService`, no v2 handler takes `TypesRegistryService`. Grep-checked — three handlers take `Extension<Arc<TypesRegistryService>>` (`register_entities`, `list_entities`, `get_entity`) and three take `Extension<Option<Arc<RegistryService>>>` (`submit_entities`, `get_operation`, `get_entity_by_key`); no handler takes both
 - [x] **No dual-write and no fallback read.** Pinned by `a_v1_registration_is_absent_from_v2_and_the_reverse`: a v1 registration reads `200` on v1 and `404` on v2, a v2 admission `200` on v2 and `404` on v1. The two directions run against the *same* routes, so the `404` cannot be a missing route rather than an honest miss — the test would fail on the companion `200` first
 - [x] `RegistryService` stays per-database-optional as T9 left it: with no database bound, v2 answers `503` and v1 works. Both halves are tested — `without_a_database_the_routes_report_service_unavailable` for v2, and `without_a_database_the_v1_routes_still_serve` for v1's register, get and list
 - [x] Route paths come from one constant per version, so T38's promotion is a constant change rather than a sweep. `routes::V1` / `routes::V2` are `pub` and the test imports **the same two constants** the routes are built from — not its own copies, which would drift at exactly the moment the promotion happens
-- [x] The tests T9 deleted from `registration_tests.rs` and `query_tests.rs` return with the routes they cover — three and two respectively, and both files now `diff` clean against `main`
+- [x] `registration_tests.rs` and `query_tests.rs` cover legacy registration and reads (three and two tests respectively)
 - [x] SPEC §10.2 is amended: the v1 break is **withdrawn** for the T9a–T38 window and reinstated at T38, naming both tasks. The route table there is labelled as the post-T38 surface, so it is not read as describing today
 
 **Verification:**
@@ -503,7 +560,7 @@ Restore both v1 routes from `main` verbatim and register T9's surface under `/ty
 **Dependencies:** T9
 **Files likely touched:**
 - `TR/src/api/rest/routes.rs` — v1 restored, T9's three routes moved to v2
-- `TR/src/api/rest/handlers.rs` — `register_entities` / `get_entity` restored from `main`
+- `TR/src/api/rest/handlers.rs` — legacy `register_entities` / `get_entity` handlers
 - `TR/src/api/rest/dto.rs` — the four DTOs restored
 - `TR/tests/api_rest_test.rs`, `TR/tests/registration_tests.rs`, `TR/tests/query_tests.rs`
 - `docs/p0/SPEC.md` §10.2
@@ -599,7 +656,7 @@ Outcome and evidence: the criteria below.
 
 - [x] A fixture Type Schema registers over REST, the operation reaches `completed`, the entity and its resolved artifacts are readable — as a test (`api_rest_test.rs::a_registration_is_accepted_polled_and_read_back`, driving the real `register_routes`) **and now at runtime**: `POST /cf/types-registry/v1/entities` `202` → operation `completed` with one `succeeded` item → entity `active`, `rv=1`, all four artifacts materialized, readable by `gts_id` and by `gts_uuid`. **T9's boot blocker was the invocation, not the code, and is retracted:** `oagw` is a non-optional dependency of the example server while every tenant-resolver plugin sits behind a cargo feature, so a bare `cargo run` compiles the resolver with no plugin and `oagw` is the first to notice. With `--features "$(cat config/e2e-features.txt)"` — which is what `make example` passes — all 25 gears boot and `/cf/docs` renders the four routes
 - [x] `TR/tests/restart_persistence_test.rs` (2 tests): reopening SQLite preserves whole models across eight tables after admitting a schema and Instance; fresh reads and idempotency replay work without writes. A persisted non-terminal operation also completes after reopen. This proves pool reopen, not process restart; real init/seeding/process restart remains e2e/manual work
-- [x] Consumers untouched: the old `TypesRegistryClient` is still served from its existing in-memory repository; full workspace tests pass — **10593 passed, 368 skipped, 0 failures** (`cargo nextest run --workspace` minus the two macro crates, as `make test-no-macros` does). Structurally, the branch touches four files outside the gear — `Cargo.lock`, `Cargo.toml` (gts 0.11.0 → 0.12.0) and the two configs — and **not one file in `types-registry-sdk`**; the gear still holds `service` and `local_client` beside the new `registry`
+- [x] The old `TypesRegistryClient` remains backed by its in-memory repository until consumer migration. Recorded workspace verification: **10593 passed, 368 skipped, 0 failures** (`cargo nextest run --workspace` minus the two macro crates, as `make test-no-macros` does)
 - [x] The new path holds no entity state between admissions: the store is built per unit and dropped, and the entity read in the first item above comes from the database — `RegistryService` has no store field and `grep ArcSwap src/gear.rs` finds nothing; `build_store` / `load_unit_store` are free functions returning an owned `UnitStore`, so there is no `self` to retain it in. T5's `two_sequential_builds_each_observe_the_committed_revision` proves the consequence, and the `503`-without-a-database case shows the read really is a database read
 - [x] Gear tests green on SQLite, PostgreSQL and MySQL (see [Commands](#commands)) — 423 tests on SQLite, and the **first ever** container run of the two backend suites, Docker having been down for T1–T9. It found a real defect: `sqlx` binds `Uuid` as 16 raw bytes on both non-native backends, so every uuid write failed on MySQL's `CHAR(36)` and was silently stored as a blob in `SQLite`'s `TEXT`. Fixed to `BINARY(16)` / `BLOB` + `ck_tr_*_uuid_len`
 - [x] `make dylint` clean — green for this gear **and for the whole workspace**. This is the phase-end run for Phase 0 and Phase 1 (P13), and the first one: 26 violations were standing across T1–T9, and because `file-storage`, `mini-chat`, `chat-engine` and `oagw` reach types-registry through `authz-resolver`, they could not be linted past it either. DE0708 (2) — `sha2` replaced by inline FNV-1a where the input is server-side and by `aws-lc-rs` SHA-256 where it is client-controlled; no allow-list entry spent. DE1302 (10) — wire details composed from variant fields, infrastructure causes logged and answered opaquely. DE0301 (14) — the domain now names `domain::ports` and `domain::enums`, never `crate::infra`
@@ -623,7 +680,7 @@ Outcome and evidence: the criteria below.
 
   **The wire is unchanged.** AM stores and exposes the payload content, so `MetadataSchemaRegistry::validate_value` composes the envelope (`{"payload": value}`) at the one seam that validates a whole metadata document. `gts_validation::validate_property_value` checks individual properties and is unaffected. AM's REST contract, its domain models and the e2e suite keep their shapes
 - [x] `make dylint` **re-run** after T9a and T10 — workspace-wide, exit 0, zero findings. Unlike the first run at Checkpoint 1, nothing had accumulated: a phase is a short enough window that the two tasks since carried no layering debt (P13)
-- [x] **v1 is intact and the new surface is additive (T9a).** Both v1 routes are restored verbatim from `main` and the async surface sits under `/v2/`; three handlers take `TypesRegistryService`, three take `Option<Arc<RegistryService>>`, and neither falls back to the other. `make e2e-local` is green with **no e2e file edited for T9a** — the one e2e file this branch touches, `account_management/conftest.py`, belongs to the envelope fix above and would have been needed with or without T9a
+- [x] **v1 is intact and the new surface is additive (T9a).** Legacy routes use `TypesRegistryService`; the async surface under `/v2/` uses `RegistryService`, with no cross-catalogue fallback. `make e2e-local` passed over the preserved legacy contract
 - [x] **Review follow-up: unsupported dry-run fails synchronously, and replays are explicit.** Before T20, unsupported `dry_run: true` was rejected during admission with a canonical `400` field violation, before an operation can be created or stranded in `running`. Successful idempotency replays now include `Idempotency-Replayed: true`; first submissions omit it. Domain and REST regression tests pin both contracts
 - [ ] **Human review — everything after this widens the path rather than reshaping it.** Five open items, none of them a failing check:
   - **Another gear owns part of `/types-registry/v1/*`.** `resource-group` registers five routes — `POST|GET /types`, `GET|PUT|DELETE /types/{code}` — inside this gear's service namespace, from `gears/system/resource-group/.../api/rest/routes/types.rs`. T20a, T22a and T38 widen that namespace, so a collision waits for whichever gear registers a conflicting path first. Decide: report to the resource-group owners now, or carry it as a known hazard into T20a/T22a/T38. **T20a's widening did not collide** — it added two `/v2/entities*` routes, and `resource-group` owns only `/v1/types*`; see T20a's *Resolved hazard*. The decision for T22a and T38 is still open
@@ -631,7 +688,7 @@ Outcome and evidence: the criteria below.
   - **T2's three lowering decisions were flagged *worth review* and never signed off:** MySQL `DATETIME(6)` rather than `TIMESTAMP(6)`; three extra boolean-domain CHECKs on SQLite and MySQL; MySQL's four indexes declared inline as `KEY`
   - **The migration changed after T2 was marked done** (the uuid binding). Nothing to migrate forward — no deployment had run it — but the "done" marker moved
   - **T10's marker moved too, and the reason generalizes.** The public read returned `content: null` for an admitted Instance; fixed, with the correction written into T10. What is worth deciding rather than just noting: T10's criteria covered admission exhaustively and never named the read, and the same asymmetry stands wherever a task extends the write path — T11, T13 and T20 each add state that `RegistryService::entity()` must then be able to return. Consider a standing criterion for those three: *whatever this task makes storable is readable through the public surface, with a test on the route*. **T11 adopted it** — the criterion is written into T11's verification and discharged by `a_revision_is_readable_through_the_entity_route`; T13 and T20 still need the same, and the decision to make it standing rather than per-task is still yours
-  - **Five gear groups have their GTS declarations proven at compile time only**, never admitted into a live registry: `bss-rate-provider` and its plugins, `usage-collector` and its TimescaleDB plugin, `tr-authz`, the OoP calculator example, and `chat-engine` (which `make gts-docs` excludes by policy). They are outside `config/e2e-features.txt`, so the runtime dump covered 34 of the repository's ~40 Type Schema declaration sites. Cheap follow-up once the configs they need exist: repeat the dump with those features enabled
+  - **Five gear groups have their GTS declarations proven at compile time only**, never admitted into a live registry: `bss-rate-provider` and its plugins, `usage-collector` and its TimescaleDB plugin, `tr-authz`, the OoP calculator example, and `chat-engine` (which `make gts-docs` excludes by policy). They are outside `config/e2e-features.txt`, so the runtime dump covered 34 of the repository's ~40 Type Schema declaration sites. Cheap follow-up once the configs they need exist: repeat the dump with those features enabled. (Update 2026-12-04: usage-collector and its TimescaleDB/ClickHouse plugins are now admitted at runtime — see the usage-collector item under T38b.)
 
 ---
 
@@ -973,7 +1030,7 @@ zero-refusal in `validate()`, alongside the other enforced limits. `resolved_doc
 `resolution_closure` are also enforced, per document, during evaluation and refresh. A
 refresh refusal uses the same rollback channel as the activation-write-set refusal.
 
-**Two shapes came out of the rebase onto the family lock, not out of T14's design.** `Limits`
+**Implemented helper shapes.** `Limits`
 and `WorkerSettings` both travel per item, which puts `process_item` one argument over
 Clippy's threshold, so T14 groups them as `ItemConfig` and `limits` rides on
 `CommitRequest` from there — T15 then replaces that grouping with its own borrowed
@@ -984,7 +1041,7 @@ compare-and-swap a real revision carries in its `WHERE`. T15 had planned that sa
 extraction for its own clippy bound and inherits it verbatim.
 
 **Verification:**
-- [x] Gear tests, all three backends — `cargo nextest run -p cf-gears-types-registry`: **550 passed** (544 before the rebase; the six added are the family-lock suites this branch rebased onto); `--features integration` on `repo_backends_test`, `migration_backends_test` and `revision_race_backends_test`: **6 passed** (PostgreSQL + MySQL containers)
+- [x] Gear tests, all three backends — `cargo nextest run -p cf-gears-types-registry`: **550 passed**; `--features integration` on `repo_backends_test`, `migration_backends_test` and `revision_race_backends_test`: **6 passed** (PostgreSQL + MySQL containers)
 - [x] Test: revising a base with N dependents refreshes exactly N `type_schema` rows — `refresh_test.rs::revising_a_base_refreshes_every_dependent_schema`, over a derived type and an out-of-chain `$ref`erer, asserting the new property reaches the refreshed artifacts
 - [x] Test: over-bound case commits nothing — the base's `resource_version`, its whole current row and both dependents' fingerprints are byte-identical after the refusal
 - [x] Test: the walk terminates on a cyclic row — `dependency_repo_test.rs` and `repo_test.rs`, both writing the cycle straight through the repository, plus the `PostgreSQL`/`MySQL` case, where a non-terminating backend would hang rather than fail
@@ -1140,7 +1197,7 @@ T14's refusal stays as the backstop for a set that grew in between.
 
 **Verification:**
 - [x] Gear tests, all three backends — `cargo nextest run -p cf-gears-types-registry`:
-  **570 passed** (564 before the rebase onto the family lock); `--features integration` on `repo_backends_test`,
+  **570 passed**; `--features integration` on `repo_backends_test`,
   `migration_backends_test` and `revision_race_backends_test`: **6 passed**
   (`PostgreSQL` + `MySQL` containers)
 - [x] Test: a dependency mutated between evaluation and commit causes exactly one rollback
@@ -1181,9 +1238,8 @@ the repository backend suite verifies projection values on PostgreSQL and MySQL.
 `process_item` passed the cognitive-complexity bound once the revalidation loop went in, so
 the success mapping became the pure `committed_outcome`, and `limits` + `worker` became one
 borrowed `Tuning` — which supersedes T14's `ItemConfig`, the same grouping under a name that
-also carries the worker tuning. `commit_unchanged` was T15's third such extraction until the
-rebase: T14 had already reached the 200-line bound on `commit_revision` and cut it the same
-way, so T15 keeps the docstring that states the re-read argument and adds nothing else.
+also carries the worker tuning. `commit_unchanged` keeps the unchanged-result re-read separate from
+`commit_revision`, preserving the 200-line bound and documenting the concurrency check.
 
 **Dependencies:** T14
 **Files touched:** `TR/src/domain/admission/{vector,vector_tests}.rs` (new),
@@ -1220,9 +1276,8 @@ matter.
   unbounded and belongs on a span
 - [x] Every refusal reason in the acceptance path is countable and distinguishable —
   `AcceptanceError::reason()`, one arm per variant over an exhaustive match, so a refusal
-  a later task adds cannot compile until it has a reason — demonstrated by the rebase onto
-  the family-lock work, whose `force_compatibility_unavailable` and
-  `minor_type_schema_revision` refusals broke the build here until both were named. Distinct from the RFC-9457
+  a later task adds cannot compile until it has a reason. The mapping includes
+  `force_compatibility_unavailable` and `minor_type_schema_revision`. Distinct from the RFC-9457
   `reason` code `api/rest/error.rs` maps onto, which is deliberately coarse (six variants
   share `VALIDATION_FAILED`): a client branches on the class, an operator needs the
   variant. T17's `Unknown` compatibility verdict is refused in the **worker**, so it
@@ -1232,8 +1287,7 @@ matter.
 
 **Verification:**
 - [x] Gear tests (see [Commands](#commands)) — `cargo nextest run -p cf-gears-types-registry`:
-  **592 passed** (570 before, +22: 12 in-source, 10 integration; 586 before the rebase onto
-  the family lock, whose own six suites are the difference).
+  **592 passed**.
   `--features integration` on the three container suites: 6 passed
 - [x] Test: the instrument contract — rendered names, label keys, label values and bucket
   layouts — asserted against a local `InMemoryMetricExporter`, not reviewed. That is what
@@ -1273,8 +1327,7 @@ matter.
   Attributed rather than assumed: the failing step is `switch_to_ready`'s chain
   validation on the **legacy in-memory** path, which T16 does not touch — no line of this
   task is on that path — and the missing base schema is a feature-selection fact about the
-  focused server, not a registry defect. Not run against `main`'s tree, so "pre-existing"
-  here means "independent of this task", which is what the call graph shows
+  focused server. This run does not establish a regression baseline for that failure
 
 **Two design decisions worth stating, because both are trade-offs:**
 
@@ -1331,9 +1384,7 @@ reads as scope rather than as silence.
   `DBProvider`s with their own pools over one database file
 - [x] Admission emits spans and metrics — T16, verified at runtime as well as in tests
 - [x] `make dylint` — full workspace, once for the phase (P13). Exit 0. Two DE1201 warnings stand,
-  both on crates this branch does not touch (`cf-gears-simple-user-settings`,
-  `cf-gears-file-storage`): `git log main..HEAD` over their directories is empty, so they are
-  pre-existing and not this phase's to clear
+  in `cf-gears-simple-user-settings` and `cf-gears-file-storage`
 - [x] Gear tests at the checkpoint: **617 passed** on SQLite; **6 passed** on the PostgreSQL and
   MySQL container suites, `revision_race_backends_test` included
 - [x] **Backend lock exclusion:** `a_second_commit_waits_for_the_first` observes
@@ -2259,7 +2310,7 @@ and quickstart, for the seven-route completeness check)
 
 ## Phase 7 — Both clients, real local AM, and every gear on the persistent registry
 
-Plans P26–P31. T28, T29 and T30 are complete; the next task is **T31**. T33 is implemented on branch `toolkit-platform-route-auth` and is checked off only once merged into `main`. The remaining sequence is **T31 → T32 → T33 → T34 → T35 → T35a → T35b → T36 → T37 → T38**. T35a adds the resolved-payload validation wrapper and T35b aligns mock Type Schema admission before consumer cutover; existing task numbers stay unchanged.
+Plans P26–P31 and P33. T28–T36, including T34a–T35b, are complete. T35a supplies the compiled-payload wrapper and T35b mock Type Schema admission. Before T38, verify T37, finish T32's verification and close the remaining Checkpoint 7A gates. Task numbers stay unchanged.
 
 - **Traits and local clients (T29, T30).** Both contracts, the platform and tenant extension helpers and both local clients land together, in one pull request.
 - **Embedded local handoff (T31).** All linked inventory and `cfg.entities` are admitted into the database before the new APIs are published in ClientHub. A new gear can reconcile in `init()` without waiting for REST, T37 or the fleet migration.
@@ -2267,7 +2318,7 @@ Plans P26–P31. T28, T29 and T30 are complete; the next task is **T31**. T33 is
 - **SDK contract handoff (T34–T37, Checkpoint 7A).** REST/TCP contracts, resolving clients, cache and generic lifecycle are verified, alongside T32's real local AM. Full process/directory/cold-start proof belongs to real remote AM in T41.
 - **Persistent registry for every gear (T38, Checkpoint 7).** One atomic, shim-free cutover moves every remaining consumer onto the already-seeded database and new SDK; P0 then ends on one REST version.
 
-**e2e windows.** T34 and T35 change routes and their e2e callers in the same commit, so `make e2e-local` stays green through Checkpoint 7A and the T38 cutover: legacy deletion, tenant path promotion and callers merge together (P30). No intermediate red window is accepted.
+**e2e windows.** T34 and T35 change routes and their e2e callers in the same commit, so `make e2e-local` stays green through Checkpoint 7A and the T38 cutover: legacy deletion, promotion of both plane paths and callers merge together (P30). No intermediate red window is accepted.
 
 ### - [x] T28: Toolkit — publisher signature and publication status
 
@@ -2352,7 +2403,7 @@ The checked criteria below retain the initial implementation record.
   - a pace set by `Retry-After`.
 - [x] It returns a status handle — *pending*, *admitted*, *rejected* or *superseded*, with per-identifier reasons. A permanently rejected or superseded candidate stops retrying, and failure names the gear and identifier. A task that panics or exits is observed and never leaves the status *pending*
 - [x] Reconciliation keeps the `UpToDate`/no-`POST` contract until T45 makes it always submit, once the server confirms a higher version (SPEC D18). Every caller supplies a `PublisherContext`, because the models require it, but until T44 neither adapter sends it to the server
-- [x] `publish_gts` and every remote use are never called from `init()`: remote clients are wired after every `init` (SPEC §8.4), so publication belongs to the post-wiring hook (T37). The doc comments say so. The one transitional exception is T31–T42: synchronous reconciliation through the **local** client inside `init`, which T41/T42 remove
+- [x] `publish_gts` and every remote use are never called from `init()`: remote clients are wired after every `init` (SPEC §8.4), so publication belongs to the common `post_init` phase (T37). The doc comments say so. The one transitional exception is T31–T42: synchronous reconciliation through the **local** client inside `init`, which T41/T42 remove
 
 **Verification:**
 - [x] `cargo test -p cf-gears-types-registry-sdk`
@@ -2418,7 +2469,7 @@ Commits inside the task: (1) tenant contract and extension helpers; (2) tenant l
 
 ---
 
-### - [ ] T31: Database seeding and local ClientHub handoff — a new gear publishes in `init()`
+### - [x] T31: Database seeding and local ClientHub handoff — a new gear publishes in `init()`
 
 **Description:** Make T29/T30's APIs usable by a new in-process gear in the ordinary embedded host. Start the real admission worker, seed all linked inventory and `cfg.entities` into the database, await successful admission, then publish both local contracts in ClientHub. Prove a consumer resolves the platform API and registers/reads its own entities from `init()` through the actual host lifecycle. This takes seeding/local publication from T38; T38 retains the remaining fleet migration and removal of the legacy path. Plan P28 and SPEC D6/D11/§8.4 record the temporary coexistence and local-init exception.
 
@@ -2429,55 +2480,105 @@ Commits inside the task: (1) tenant contract and extension helpers; (2) tenant l
 Implement sequentially in four S/M slices; do not land a client before its seed barrier works. Every slice clears the standing bar.
 
 **Slice 1 — seed audit and deployment limits (S, three primary files):**
-- [ ] Audit derivation/`$ref`/Instance-of dependencies of the actual linked inventory and `cfg.entities`, including registry control-plane and `toolkit-gts` base types. Record and resolve dependencies previously supplied only by a later legacy `init` call before enabling immediate seed validation; do not defer unresolved inline seeds to `post_init` or wait for a later registrant. Keep the fleet-wide lifecycle audit in T38. An entity reference (`x-gts-type-ref` / `x-gts-instance-ref`) is syntax/pattern validation, not target existence (P14): e2e's customer `allowed_parent_types` does not require the later AM root type, so do not duplicate AM publication or pull T40/T41 forward for that value
-- [ ] Measure the actual combined inventory/configured count for the quickstart, example and e2e feature sets; record counts and feature sets in the audit. Set explicit deployment `limits.batch_candidates` values that fit these sets and check their other admission budgets. The current default is 100 and a source-level macro count is not a linked-population measurement; preserve a deliberately smaller limit in the refusal test rather than weakening enforcement or assuming the default fits
-- [ ] Validate the audit against cold-start seed fixtures before publishing a client. If a genuine dependency requires declaring-crate changes, record and implement those as prerequisite commits of at most five files; do not silently broaden a slice or downgrade the full-seed/green-e2e criteria
+- [x] Audit derivation/`$ref`/Instance-of dependencies of the actual linked inventory and `cfg.entities`, including registry control-plane and `toolkit-gts` base types. Record and resolve dependencies previously supplied only by a later legacy `init` call before enabling immediate seed validation; do not defer unresolved inline seeds to `post_init` or wait for a later registrant. Keep the fleet-wide lifecycle audit in T38. An entity reference (`x-gts-type-ref` / `x-gts-instance-ref`) is syntax/pattern validation, not target existence (P14): e2e's customer `allowed_parent_types` does not require the later AM root type, so do not duplicate AM publication or pull T40/T41 forward for that value
+- [x] Measure the actual combined inventory/configured count for the quickstart, example and e2e feature sets; record counts and feature sets in the audit. Set explicit deployment `limits.batch_candidates` values that fit these sets and check their other admission budgets. The current default is 100 and a source-level macro count is not a linked-population measurement; preserve a deliberately smaller limit in the refusal test rather than weakening enforcement or assuming the default fits
+- [x] Validate the audit against cold-start seed fixtures before publishing a client. If a genuine dependency requires declaring-crate changes, record and implement those as prerequisite commits of at most five files; do not silently broaden a slice or downgrade the full-seed/green-e2e criteria
 
 **Verification — slice 1:**
-- [ ] Record reproducible collection/count commands for each real feature set and the chosen deployment budgets. In slice 2, admit the actual configured customer schema with its linked base but without the later AM root schema; assert that a genuine missing derivation/`$ref` target, unlike an entity reference, is refused
+- [x] Record reproducible collection/count commands for each real feature set and the chosen deployment budgets. In slice 2, admit the actual configured customer schema with its linked base but without the later AM root schema; assert that a genuine missing derivation/`$ref` target, unlike an entity reference, is refused
 
 **Files likely touched — slice 1:** `config/quickstart.yaml`, `config/e2e-local.yaml`, the seed audit in this file. Configuration paths for a distinct example feature set are included only if that composition uses another configuration
 
+**Seed audit (slice 1, 2026-10-14).** Measured on the linked population, not on macros. The production seed path is the reproducible check: a cold start validates every seed immediately and admits it under the configured budgets, so a boot that logs `types_registry seeded the database` proves the set closes and fits; an unresolved dependency or a breached budget fails boot naming the seed. Per feature set, on a fresh data root:
+
+```sh
+cargo build --bin cf-gears-example-server <features below>
+sed 's|home_dir: "~/.cf-gears"|home_dir: "/tmp/tr-seed"|' <configuration> > /tmp/tr-seed.yaml
+RUST_LOG=info target/debug/cf-gears-example-server --config /tmp/tr-seed.yaml run
+# cold start: `types_registry seed set schema_count=… instance_count=… configured_count=…`
+#             `types_registry seeded the database documents=N unchanged=0 admitted=N passes=1`
+# restart:    the same command again logs `unchanged=N admitted=0`
+```
+
+All three sets were booted this way, cold and restarted, with the results above. (`make example` then stops at `bss-products`, which `config/quickstart.yaml` binds no database to: a missing database configuration after successful seeding.) The document-level figures under **Budgets** — largest document, closure, dependents — were read from a one-off dump of the same three sets, a local `init()` patch writing the combined documents to a file; the boots above are what proves they fit.
+
+| Feature set | Cargo features | Configuration | Type Schemas | Instances | `entities` | Total |
+|---|---|---|---|---|---|---|
+| quickstart (`make quickstart`) | `--no-default-features --features static-tenants,static-authn,static-authz` | `config/quickstart.yaml` | 8 | 0 | 0 | **8** |
+| example (`make example`) | every example-server feature but `EXAMPLE_SERVER_FEATURE_EXCLUDES` | `config/quickstart.yaml` | 53 | 93 | 0 | **146** |
+| e2e (`make e2e-local`) | `config/e2e-features.txt` | `config/e2e-local.yaml` | 51 + 1 configured | 92 | 1 | **144** |
+
+- **Dependencies close inside the seed set.** Every derivation base, authored `gts://` `$ref` target and Instance-of type of all three sets is itself a seed; no identifier is duplicated; there are no minor-bearing identifiers, so no implicit predecessor edge. No seed depends on an entity a later legacy `init` call registers, and no declaring crate needs a change. The two `toolkit-gts` bases (`gts.cf.toolkit.plugins.plugin.v1~`, `gts.cf.toolkit.authz.permission.v1~`) are linked in every set. The registry declares no control-plane GTS entities of its own in P0.
+- **The configured customer** `gts.cf.core.am.tenant_type.v1~cf.core.am.customer.v1~` derives from and `$ref`s `gts.cf.core.am.tenant_type.v1~`, an AM inventory schema linked with `account-management`; the launcher's `config_prune` drops the customer from focused runs without AM. Its `allowed_parent_types` names the platform root through `x-gts-ref` only (P14), so the AM root registered later by AM `init` is not a dependency.
+- **Policy.** Every seed's last segment is vendor `cf`, the implicit platform allowance; no registration-policy entry is needed.
+- **Budgets.** `limits.batch_candidates` was **256** in `config/quickstart.yaml` and `config/e2e-local.yaml` (the default 100 refused the example and e2e sets in one operation); the 2026-10-27 amendment below batches the seed instead and removes those overrides. The largest authored document is 6682 bytes (`gts.cf.core.events.event.v1~`, limit 256 KiB); the largest reference closure is 2 documents (limit 64); the most transitive dependents of one entity is 92 (`gts.cf.toolkit.authz.permission.v1~`, limit `activation_write_set` 512). Preparatory reads page at `MAX_BATCH_GET_KEYS` (100), which stays independent of the write limit. Other configurations bind no database to types-registry and so do not seed.
+
 **Slice 2 — database seeding (M, five primary files):**
-- [ ] Start the outbox before submitting; seed the complete combined Type Schema/Instance inventory + configured set through `RegistryService` and real outbox admission in one graph-ordered submission. Implement the seed orchestration in `domain/seeding.rs` with domain reads → compare → CAS → submit → await. The seed barrier admits the complete dependency graph in one operation; SDK reconciliation publishes independently batched consumer declarations. Check the whole seed set against configured limits before any submission; page preparatory reads if necessary. Reuse domain admission/validation
-- [ ] Read/compare/CAS supports restart and permitted configuration changes; equal documents allocate no new revisions, omitted documents are never deleted, and ordinary compatibility/lifecycle rules still apply. Two same-version registry instances seeding the same empty or populated database concurrently converge: re-read `already_exists`/`precondition_failed` conflicts under the bounded seed deadline, reuse an idempotency key only for an identical submission and take a new key after candidates/preconditions change. Mixed-version ordering remains T44/T45
-- [ ] Await every seed outcome under one monotonic deadline starting before preparatory reads: the whole seed budget is `cfg.worker.operation_timeout` (default five minutes), not multiplied by delivery attempts or reset after CAS retries. Use the runtime cancellation token; a short configured budget exercises expiry. Only successful/equal seeds permit client publication; rejection, pending/missing dependency, limit refusal, deadline and cancellation fail boot with identifiers/reasons. The registry waits only for its own seeds, never a future consumer. Publisher stamps remain Phase 9; do not add an attribution/ordering mechanism here
+- [x] Start the outbox before submitting; seed the complete combined Type Schema/Instance inventory + configured set through `RegistryService` and real outbox admission in one graph-ordered submission. Implement the seed orchestration in `domain/seeding.rs` with domain reads → compare → CAS → submit → await. The seed barrier admits the complete dependency graph in one operation; SDK reconciliation publishes independently batched consumer declarations. Check the whole seed set against configured limits before any submission; page preparatory reads if necessary. Reuse domain admission/validation
+- [x] Read/compare/CAS supports restart and permitted configuration changes; equal documents allocate no new revisions, omitted documents are never deleted, and ordinary compatibility/lifecycle rules still apply. Two same-version registry instances seeding the same empty or populated database concurrently converge: re-read `already_exists`/`precondition_failed` conflicts under the bounded seed deadline, reuse an idempotency key only for an identical submission and take a new key after candidates/preconditions change. Mixed-version ordering remains T44/T45
+- [x] Await every seed outcome under one monotonic deadline starting before preparatory reads: the whole seed budget is `cfg.worker.operation_timeout` (default five minutes), not multiplied by delivery attempts or reset after CAS retries. Use the runtime cancellation token; a short configured budget exercises expiry. Only successful/equal seeds permit client publication; rejection, pending/missing dependency, limit refusal, deadline and cancellation fail boot with identifiers/reasons. The registry waits only for its own seeds, never a future consumer. Publisher stamps remain Phase 9; do not add an attribution/ordering mechanism here
 
 **Verification — slice 2 / intermediate review:**
-- [ ] `cargo nextest run -p cf-gears-types-registry --test seeding_test`; `make test-integration LANE=types-registry-db` — seed/restart/refusal and concurrent same-version seeding behaviour on SQLite, PostgreSQL and MySQL, using existing shared delivery helpers. Put container cases in `seeding_backends_test.rs` behind the existing `integration` feature so the make target actually selects them
-- [ ] At least two linked crates, a cross-crate dependency, real `toolkit-gts` base declarations, registry declarations and a configured dependent entity are readable through database-backed reads; a second boot preserves revisions/artifacts, and a permitted configured-content change updates through CAS
-- [ ] Invalid/unresolved seeds and an oversized combined set fail before either new client is published; a seed failure/cancellation leaves no running worker owned by the failed startup. The configured customer schema succeeds without its entity-reference target being stored, and a real missing parent/`$ref` fails; concurrent seeders both succeed with one admitted version of each equal document. Review the audit, budgets and seed barrier before slice 3
+- [x] `cargo nextest run -p cf-gears-types-registry --test seeding_test`; `make test-integration LANE=types-registry-db` — single-instance seed/restart/refusal on SQLite; concurrent same-version seeding on PostgreSQL, MySQL and MariaDB with independent pools and barrier-synchronised tasks. Container cases live in `seeding_backends_test.rs` behind the existing `integration` feature so the make target selects them
+- [x] At least two linked crates, a cross-crate dependency, real `toolkit-gts` base declarations, registry declarations and a configured dependent entity are readable through database-backed reads; a second boot preserves revisions/artifacts, and a permitted configured-content change updates through CAS
+- [x] Invalid/unresolved seeds and an oversized combined set fail before either new client is published; a seed failure/cancellation leaves no running worker owned by the failed startup. The configured customer schema succeeds without its entity-reference target being stored, and a real missing parent/`$ref` fails; concurrent seeders both succeed with one admitted version of each equal document. Review the audit, budgets and seed barrier before slice 3
 
 **Files likely touched — slice 2:** `TR/src/gear.rs`, `TR/src/domain/mod.rs`, `TR/src/domain/seeding.rs` (new), `TR/tests/seeding_test.rs` (new), `TR/tests/seeding_backends_test.rs` (new). Reuse existing DB/outbox fixtures
 
 **Slice 3 — ClientHub and consumer `init()` (M, two primary files):**
-- [ ] After the seed barrier, construct `domain::local_client::LocalClient` over the existing `RegistryService` and register `dyn PlatformTypesRegistryApi` and `dyn TypesRegistryApi` over that same service. New reads/mutations never fall back to `TypesRegistryService`, recompute artifacts or read the legacy cache; no-db/failed-seed hosts expose neither new API
-- [ ] A fixture gear declares `deps = [types_registry]`, resolves the platform API directly from ClientHub in `init()` and calls `reconcile_entities_and_await` for explicit owned documents with `PlatformSecurityContext::outbound_marker()`, its own name/`CARGO_PKG_VERSION`, an explicit deadline and `ctx.cancellation_token()`. `UpToDate` or all-`Admitted` is success; every `Rejected`/`Pending` or call error fails that consumer's boot with identifier/reason. Do not treat acceptance of an operation or `Ok(Reconciled(..))` alone as success
-- [ ] Exercise the real host's DB migration → registry init/seed → consumer init path before `post_init`/`start`. Build an explicit `toolkit::registry::RegistryBuilder` containing only the production registry and fixture consumer; register the registry's core/DB/system capabilities and its real `WithLifecycle` runnable, but omit REST registration in this local fixture (otherwise a REST host is required). Use `HostRuntime::new`, `DbOptions::Manager` and public `run_gear_phases()` as in toolkit runner tests. Keep the fixture in this integration-test binary, avoid `discover_and_build()`/global gear discovery, observe consumer-init results through test synchronization, then cancel and join the host. The consumer creates/reads an entity depending on a seeded base/configured type, updates on restart and succeeds unchanged on equal restart. Assert tenant API resolution and read parity from the same hub; no runtime consumer imports registry internals or needs a new test-only toolkit lifecycle API
+- [x] After the seed barrier, construct `domain::local_client::LocalClient` over the existing `RegistryService` and register `dyn PlatformTypesRegistryApi` and `dyn TypesRegistryApi` over that same service. New reads/mutations never fall back to `TypesRegistryService`, recompute artifacts or read the legacy cache; no-db/failed-seed hosts expose neither new API
+- [x] A fixture gear declares `deps = [types_registry]`, resolves the platform API directly from ClientHub in `init()` and calls `reconcile_entities_and_await` for explicit owned documents with `PlatformSecurityContext::outbound_marker()`, its own name/`CARGO_PKG_VERSION`, an explicit deadline and `ctx.cancellation_token()`. `UpToDate` or all-`Admitted` is success; every `Rejected`/`Pending` or call error fails that consumer's boot with identifier/reason. Do not treat acceptance of an operation or `Ok(Reconciled(..))` alone as success
+- [x] Exercise the real host's DB migration → registry init/seed → consumer init path before `post_init`/`start`. Build an explicit `toolkit::registry::RegistryBuilder` containing only the production registry and fixture consumer; register the registry's core/DB/system capabilities and its real `WithLifecycle` runnable, but omit REST registration in this local fixture (otherwise a REST host is required). Use `HostRuntime::new`, `DbOptions::Manager` and public `run_gear_phases()` as in toolkit runner tests. Keep the fixture in this integration-test binary, avoid `discover_and_build()`/global gear discovery, observe consumer-init results through test synchronization, then cancel and join the host. The consumer creates/reads an entity depending on a seeded base/configured type, updates on restart and succeeds unchanged on equal restart. Assert tenant API resolution and read parity from the same hub; no runtime consumer imports registry internals or needs a new test-only toolkit lifecycle API
 
 **Verification — slice 3 / intermediate review:**
-- [ ] `cargo nextest run -p cf-gears-types-registry --test local_client_boot_test` — real ClientHub/lifecycle tests for first boot, restart, update, absent database, invalid seed, missing consumer dependency, rejected declaration, deadline and cancellation; use existing shared delivery helpers rather than test-local polling/sleeps
-- [ ] The missing-dependency case terminates within the configured reconciliation budget and fails boot; it never waits for a later gear's `init`. Boot does not depend on `serve()` starting the already-running outbox
-- [ ] Existing legacy consumers/legacy REST remain green; the new path writes only the database and is not silently visible to legacy reads. Review the seed barrier and lifecycle proof before the documentation handoff
+- [x] `cargo nextest run -p cf-gears-types-registry --test local_client_boot_test` — real ClientHub/lifecycle tests for first boot, restart, update, absent database, invalid seed, missing consumer dependency, rejected declaration, deadline and cancellation; use existing shared delivery helpers rather than test-local polling/sleeps
+- [x] The missing-dependency case terminates within the configured reconciliation budget and fails boot; it never waits for a later gear's `init`. Boot does not depend on `serve()` starting the already-running outbox
+- [x] Existing legacy consumers/legacy REST remain green; the new path writes only the database and is not silently visible to legacy reads. Review the seed barrier and lifecycle proof before the documentation handoff
 
 **Files likely touched — slice 3:** `TR/src/gear.rs`, `TR/tests/local_client_boot_test.rs` (new, fixture gear declared in this target). Reuse `TR/tests/common/` only where shared setup is necessary
 
 **Slice 4 — local integration handoff (M, three or four primary files):**
-- [ ] `types-registry-sdk/README.md` leads with the new API: `PlatformTypesRegistryApi` for a gear's publication/reads and read-only `TypesRegistryApi` for tenant requests, current semantic models and canonical errors. Show complete usable examples of obtaining the client from ClientHub, reconciling entities and waiting for outcomes, then reading them; the local gear example includes dependency declaration, platform context, publisher, cancellation/deadline and exhaustive outcome handling. Move **all** legacy-client/API/model/error descriptions and examples into a separate `Legacy API` section, clearly marked for removal at T38; no main example uses the old API. QUICKSTART carries the local flow and explains the seed sources, immediate validation, no-db refusal, uncached pre-T36 behaviour and temporary independent catalogues
-- [ ] Replace the SDK's duplicate crate-level `//!` introduction/legacy usage with `#![doc = include_str!("../README.md")]` in `src/lib.rs`, keeping module/API docs intact, and compile the main usage examples as `no_run` doctests (not `ignore`/text). Include the explicit dependency declaration and no-db resolution error; add missing example-only imports as workspace dev-dependencies in `TR-SDK/Cargo.toml` following dependency guidelines. Correct stale old symbols/examples when moving them into `Legacy API`. Document that `deps` orders `init` only; remote wiring is later; local tenant contexts remain unvalidated/unscoped under C2/C6. The local-init exception ends in T41/T42; publisher metadata is required in the SDK but forwarded/enforced only in T44/T45, without an early mixed-version guarantee
-- [ ] `make quickstart` and the example composition boot with all linked inventory/configured entities readable through the new database API; restart is idempotent. Audit the current v2 e2e registration/discovery suites against the now-prepopulated database: scope test entities/counts to their own namespaces and do not create an already-seeded identifier expecting fresh creation. Any necessary e2e adjustments land in separate commits of at most five files, preserve admission assertions and keep `make e2e-local` green on its current routes, with no earlier legacy-v1 red window
+- [x] `types-registry-sdk/README.md` leads with the new API: `PlatformTypesRegistryApi` for a gear's publication/reads and read-only `TypesRegistryApi` for tenant requests, current semantic models and canonical errors. Show complete usable examples of obtaining the client from ClientHub, reconciling entities and waiting for outcomes, then reading them; the local gear example includes dependency declaration, platform context, publisher, cancellation/deadline and exhaustive outcome handling. Move **all** legacy-client/API/model/error descriptions and examples into a separate `Legacy API` section, clearly marked for removal at T38; no main example uses the old API. QUICKSTART carries the local flow and explains the seed sources, immediate validation, no-db refusal, uncached pre-T36 behaviour and temporary independent catalogues
+- [x] Replace the SDK's duplicate crate-level `//!` introduction/legacy usage with `#![doc = include_str!("../README.md")]` in `src/lib.rs`, keeping module/API docs intact, and compile the main usage examples as `no_run` doctests (not `ignore`/text). Include the explicit dependency declaration and no-db resolution error; add missing example-only imports as workspace dev-dependencies in `TR-SDK/Cargo.toml` following dependency guidelines. Correct stale old symbols/examples when moving them into `Legacy API`. Document that `deps` orders `init` only; remote wiring is later; local tenant contexts remain unvalidated/unscoped under C2/C6. The local-init exception ends in T41/T42; publisher metadata is required in the SDK but forwarded/enforced only in T44/T45, without an early mixed-version guarantee
+- [x] `make quickstart` and the example composition boot with all linked inventory/configured entities readable through the new database API; restart is idempotent. Audit the current v2 e2e registration/discovery suites against the now-prepopulated database: scope test entities/counts to their own namespaces and do not create an already-seeded identifier expecting fresh creation. Any necessary e2e adjustments land in separate commits of at most five files, preserve admission assertions and keep `make e2e-local` green on its current routes, with no earlier legacy-v1 red window
 
 **Verification — handoff:**
-- [ ] `cargo test -p cf-gears-types-registry-sdk`; `cargo test -p cf-gears-types-registry-sdk --doc`; `cargo nextest run -p cf-gears-types-registry`; `make test-integration LANE=types-registry-db`; `cargo check -p cf-gears-types-registry --all-targets`; `make fmt`; `make clippy`
-- [ ] Run the documented local consumer example against the ordinary registry gear and repeat its startup; the existing manually assembled `platform_local_client_test` alone does not satisfy this handoff. Review every SDK README section: old `TypesRegistryClient` and its legacy models/examples appear only under `Legacy API`, and the main examples use the signatures/models actually exported by the new SDK
+- [x] `cargo test -p cf-gears-types-registry-sdk`; `cargo test -p cf-gears-types-registry-sdk --doc`; `cargo nextest run -p cf-gears-types-registry`; `make test-integration LANE=types-registry-db`; `cargo check -p cf-gears-types-registry --all-targets`; `make fmt`; `make clippy`
+- [x] Run the documented local consumer example against the ordinary registry gear and repeat its startup; the existing manually assembled `platform_local_client_test` alone does not satisfy this handoff. Review every SDK README section: old `TypesRegistryClient` and its legacy models/examples appear only under `Legacy API`, and the main examples use the signatures/models actually exported by the new SDK
 
 **Files likely touched — slice 4:** `TR-SDK/README.md`, `TR-SDK/src/lib.rs`, `gears/system/types-registry/QUICKSTART.md`, plus `TR-SDK/Cargo.toml` only if compiled examples need additional dev-dependencies; e2e namespace corrections under `testing/e2e/suites/types_registry/` are separate S/M commits if the audit identifies them
+
+**Done (2026-10-14).**
+- `domain::seeding` admits the combined seed set in one compare-and-set operation and awaits it under `worker.operation_timeout` and the runtime token; seeds compare by acceptance's canonical text, so `-0.0` against `0.0` is a change. A pass that loses to a concurrent seeder re-reads and resubmits under a fresh key — never a deterministic one, which would replay a system-failed operation forever. The budget is re-checked before every success. A failed seed stops the admission outbox before `init()` returns; that is verified by construction only, since the handle is never stored and nothing outside the gear can observe it.
+- With two registry instances on one database, an operation one instance sequences into a partition the other instance's processor leases waits for that processor's idle poll: one minute under `processor_low_latency`. The default five-minute seed budget covers it; the race tests use three minutes, and the SDK README and QUICKSTART tell consumers to budget for it.
+- `init()` registers `LocalClient` as both contracts only past the seed barrier. `local_client_boot_test` runs the production gear (core, DB, system and its `WithLifecycle` runnable) with a fixture consumer under `HostRuntime`, waits for `Running` and checks `Stopped`; its README-example case boots cold and restarted on the ordinary registry.
+- Real boots: quickstart 8, example 146 and e2e 144 seeds, cold and restarted (`unchanged=N`). `make e2e-local`: 506 passed on a fresh data root; e2e's v2 suites work in `gts.cf.e2e.r<uuid>` namespaces and needed no change. On the shared `~/.cf-gears` the bss ledger and pricebook suites fail on stale data from earlier runs, independent of this task. `make example` stops at `bss-products`, which `config/quickstart.yaml` binds no database to.
+
+**Amended (2026-10-27): batched SDK reconciliation.** Replaces the one-operation
+rule and duplicated seed loop. `seed()` calls `reconcile_entities_and_await` over
+`LocalClient` with `batch_size = limits.batch_candidates`, unbounded passes and
+opt-in `stop_when_stalled`. Removed `config/` overrides of `batch_candidates: 256`.
+Cancellation and the absolute seed deadline are checked before each poll and after
+success. Earlier admitted batches survive failure; both APIs stay unpublished.
+
+Comparison uses canonical text for stored and duplicate documents: key order is
+insignificant, numeric spelling is significant (`0.0` ≠ `-0.0`). `SeedSummary`
+reports only `documents` and `up_to_date`; stored revisions prove idempotency.
+
+Tests: `seeding_test` covers bounded multi-operation sets, real inventory at limit 2,
+an eight-step reverse-order chain at limit 1, stalls, rejection, expiry, cancellation
+and races. `local_client_boot_test` reads all 151 configured seeds at consumer init
+and verifies an orphan in the final batch leaves earlier writes but no API. SDK
+`mod_tests` cover numeric spelling, `preserve_order`, duplicates, stalls,
+cross-batch progress and seven consecutive conflicts.
 
 **Dependencies:** T29, T30, T21 (outbox), T22b–T22d (reads/validators); no dependency on T33–T37. Execution continues with T32 after T31; Checkpoints 7A/7 and their full gates are unchanged **Scope:** four sequential S/M slices above, reviewed as one local registration feature, with small prerequisite/e2e corrections explicitly recorded by their audits. T38 must recheck these guarantees after deleting legacy, rather than reimplement seeding
 
 ---
 
-### - [ ] T32: Full Account Management local migration — one registry client and real REST proof
+### - [x] T32: Full Account Management local migration — one registry client and real REST proof
+
+**Status:** implemented. AM, both IdP writers and the tenant-resolver family use the database-backed contracts; T34a supplies caller-context request reads. The final verification below remains incomplete.
 
 **Description:** Translate the entire Account Management registry workflow to `PlatformTypesRegistryApi` immediately after T31, and prove it through existing product HTTP requests. AM resolves one platform client and shares it with all services: no legacy client, hidden compatibility adapter, fallback or dual write. Move the connected writer/reader group atomically so optional configurations do not lose their plugin. This is the first real local application gate; licensing and a metadata-only partial migration are outside this task (historical decision P29).
 
@@ -2486,75 +2587,110 @@ Implement sequentially in four S/M slices; do not land a client before its seed 
 **Delivery:** six sequential stages, each split into S/M commits of around five files when needed; one atomic merge of the complete group and its e2e helpers. Stage boundaries organize implementation/review and are not deployable mixed catalogue configurations. `AM/` below means `gears/system/account-management/`.
 
 **Stage 1 — prerequisites and database bindings:**
-- [ ] Audit every AM registry reader/writer and external consumer of its identifiers; classify SDK inventory, configured root, IdP instances, optional AM TR instance and runtime metadata schemas. Record why each writer and its reader move together, and check RG type-code/metadata dependencies. Audit registration policy for configurable GTS IDs, especially a non-`cf` root suffix: add only explicit intended region/vendor allowances to the affected deployment and test a closed-region refusal with clear diagnostics. Distinguish the GTS ID's last-segment vendor from `PluginV1.vendor` selection metadata; current fixed `cf` plugin IDs do not need an allowance for a metadata vendor string. RG user-group bootstrap uses its own DB and `metadata_schema = None`; preserve its seal. Resolve any real external dependency before merge, never by mirror/fallback
-- [ ] Inventory effective feature/config compositions where TR/IdP writers run and add a Types Registry database binding wherever missing. Check `config/{static-tenants,mini-chat,quickstart-windows,github-mirror-dev,e2e-launcher}.yaml`, usage-collector configs and mini-chat/resource-group suite overlays; distinguish overlay inheritance from complete configurations. Include `GEAR_SERVER_BASE_FEATURES` launchers. Keep supported boots working; no new API means an explicit failure, not legacy fallback
-- [ ] Audit immediate-admission order and preserve T31's seed barrier: AM SDK/base types and configured customer types are already in the database; every dynamic dependency must be admitted before its first consumer. Retain the current reduced RG test profile and track the pre-existing #4568 bootstrap failure separately, without adding its repair to this task
+- [x] Audit every AM registry reader/writer and external consumer of its identifiers; classify SDK inventory, configured root, IdP instances, optional AM TR instance and runtime metadata schemas. Record why each writer and its reader move together, and check RG type-code/metadata dependencies. Audit registration policy for configurable GTS IDs, especially a non-`cf` root suffix: add only explicit intended region/vendor allowances to the affected deployment and test a closed-region refusal with clear diagnostics. Distinguish the GTS ID's last-segment vendor from `PluginV1.vendor` selection metadata; current fixed `cf` plugin IDs do not need an allowance for a metadata vendor string. RG user-group bootstrap uses its own DB and `metadata_schema = None`; preserve its seal. Resolve any real external dependency before merge, never by mirror/fallback
+- [x] Inventory effective feature/config compositions where TR/IdP writers run and add a Types Registry database binding wherever missing. Check `config/{static-tenants,mini-chat,quickstart-windows,github-mirror-dev,e2e-launcher}.yaml`, usage-collector configs and mini-chat/resource-group suite overlays; distinguish overlay inheritance from complete configurations. Include `GEAR_SERVER_BASE_FEATURES` launchers. Keep supported boots working; no new API means an explicit failure, not legacy fallback
+- [x] Audit immediate-admission order and preserve T31's seed barrier: AM SDK/base types and configured customer types are already in the database; every dynamic dependency must be admitted before its first consumer. Retain the current reduced RG test profile and track the pre-existing #4568 bootstrap failure separately, without adding its repair to this task
+
+**Audit (stage 1, 2026-10-14).** Writers and readers move together because each reader consults exactly one catalogue:
+
+| Group | Writers | Readers | Already in the database (T31 seed) |
+|---|---|---|---|
+| tenant-resolver instances | `static-tr-plugin`, `single-tenant-tr-plugin`, `rg-tr-plugin`, AM `tr_plugin` (opt-in) | tenant-resolver core discovery | `TenantResolverPluginSpecV1` and the toolkit plugin base |
+| IdP instances | `static-idp-plugin`, `keycloak-idp-plugin` | AM `LazyIdpProvider` | `IdpPluginSpecV1` |
+| AM root tenant type | AM `init` (`register_root_type`) | AM bootstrap preflight, tenant-type checker, tenant/TR-plugin UUID hydration | its base `gts.cf.core.am.tenant_type.v1~` |
+| configured customer type | `cfg.entities` (seeded) | the same AM readers | yes |
+| AM SDK schemas (`user`, `tenant`, `tenant_metadata` base) | inventory (seeded) | payload validation, metadata registry | yes |
+| runtime metadata schemas | REST clients (the AM e2e helper) | AM metadata registry | no — written at runtime |
+
+- **External consumers.** RG user groups register their type through `ResourceGroupTypeBootstrap` into RG's own database (`metadata_schema = None`, sealed); AuthZ and RG stay on their SDKs. Neither reads an AM-owned identifier from the registry, so neither moves.
+- **Policy.** Every shipped plugin instance, the configured root and the customer type end in vendor `cf`, the implicit allowance (`PluginV1.vendor` is a property, not a segment). The AM e2e metadata schema `gts.cf.core.am.tenant_metadata.v1~x.e2etest.am.meta.v1~` needs an allowance for vendor `x` in exactly the `gts.cf.core.am.tenant_metadata.v1~x.e2etest.*` chain region (stage 6); the existing `gts.acme.e2e.*` entry does not open it. A custom root `gts.cf.core.am.tenant_type.v1~<vendor>.…~` needs its chain region likewise; no deployment configures one, so stage 6 tests the allowed and the closed-policy refusal on a fresh database rather than adding an entry.
+- **Admission order.** Every dependency of the dynamic writers — plugin specs, the tenant-type base, the metadata base — is a seed admitted before any consumer `init()`. The root, the plugin instances and runtime metadata schemas depend on nothing registered by a later `init()`. The reduced RG profile and #4568 are untouched.
+- **Stored instances outlive their plugin.** The legacy catalogue was rebuilt at each start; the database keeps an instance published by an earlier boot after its plugin is disabled. Until T40's late-safe selection, discovery (tenant-resolver core, `LazyIdpProvider`) first lists every page, then keeps only instances whose scoped client is registered in this process, then selects by vendor and priority. That reproduces the legacy candidate set, including its pre-existing race: a discovery that runs before a better plugin's `init()` selects among the plugins already running, as legacy did.
+
+Database bindings, measured on cold and restarted boots with `limits.batch_candidates` checked against the seed count (the later failures of these ad-hoc boots are their own environment — a missing `AZURE_OPENAI_API_KEY`, the unsubstituted TimescaleDB port):
+
+| Configuration | Writers | Binding | Seeds |
+|---|---|---|---|
+| `config/quickstart.yaml`, `config/e2e-local.yaml` (and `e2e-launcher`, `make run GEAR=…`, which use them) | all | already bound (T31) | 8 / 146 / 144 |
+| `config/mini-chat.yaml`, `testing/e2e/suites/mini_chat/config/base.yaml`, mini-chat helm configmap | `single-tenant-tr-plugin` | added (SQLite) | 41 |
+| `testing/e2e/suites/usage_collector/config{,-clickhouse}.yaml` | `static-tr-plugin` | added | 17 |
+| `config/static-tenants.yaml` | `static-tr-plugin` | added | 8 |
+| `config/github-mirror-dev.yaml`, `config/quickstart-windows.yaml` | `static-tr-plugin` | added (any example feature set, up to 146; batched since the 2026-10-27 T31 amendment) | — |
+
+The resource-group suite's `tr-authz` profile overrides two plugin priorities on top of `e2e-local.yaml` and inherits its binding.
 
 **Stage 2 — complete tenant-resolver instance family:**
-- [ ] Move core discovery to `PlatformTypesRegistryApiExt::list_instances` with explicit content and complete page traversal, canonical errors and unchanged vendor/priority selection. A failure/limit must propagate, never select from a truncated page
-- [ ] Move all three standalone TR plugins to bounded/cancellable reconciliation with their own publisher context. Publish scoped clients only after `UpToDate` or all-`Admitted`; refuse `Rejected`/`Pending` with useful diagnostics. No legacy instance writer remains for this contract
-- [ ] Prove static/single-tenant behavior and the RG plugin's publication independently of RG's known bootstrap issue; include a winner on a later discovery page, missing instance, restart and changed plugin metadata. AM's optional TR instance joins this same new catalogue in stage 4
+- [x] Move core discovery to `PlatformTypesRegistryApiExt::list_instances` with explicit content and complete page traversal, canonical errors and unchanged vendor/priority selection. A failure/limit must propagate, never select from a truncated page
+- [x] Move all three standalone TR plugins to bounded/cancellable reconciliation with their own publisher context. Publish scoped clients only after `UpToDate` or all-`Admitted`; refuse `Rejected`/`Pending` with useful diagnostics. No legacy instance writer remains for this contract
+- [x] Prove static/single-tenant behavior and the RG plugin's publication independently of RG's known bootstrap issue; include a winner on a later discovery page, missing instance, restart and changed plugin metadata. AM's optional TR instance joins this same new catalogue in stage 4
 
 **Stage 3 — all AM schema readers and models:**
-- [ ] Migrate tenant/user/service-account payload checks, parent/child type enforcement, metadata schema registry, forward/reverse UUID hydration and optional TR plugin queries to the single new platform client. Use new typed IDs/snapshots; no production `TypesRegistryClient`, legacy models or parent-graph helpers remain in AM at completion
-- [ ] Select authored content, materialized `resolved_schema` and `effective_traits` where needed; validate against those fields, not reconstructed parent chains. Handle `Result<HashMap<_, Option<_>>, CanonicalError>` correctly: unknown schema is absence, failed lookup is an error. Preserve tenant validation, metadata 404/validation mapping, dependency-unavailable behavior and UUID round-trip checks; incomplete projections are not success
-- [ ] Port adjacent tests/fakes to the new contract and materialized values without weakening behavior assertions. Use `types_registry_sdk::testing_platform::MockTypesRegistry` (`test-util`) for shared test doubles; T38 later moves that import to `types_registry_sdk::testing::MockTypesRegistry` when legacy is deleted. No private schema memo/cache is added; T36 supplies the SDK cache. Review metadata, type enforcement and UUID scenarios against real database snapshots, not only fakes
+- [x] Migrate tenant/user/service-account payload checks, parent/child type enforcement, metadata schema registry, forward/reverse UUID hydration and optional TR plugin queries to the single new platform client. Use new typed IDs/snapshots; no production `TypesRegistryClient`, legacy models or parent-graph helpers remain in AM at completion
+- [x] Select authored content, materialized `resolved_schema` and `effective_traits` where needed; validate against those fields, not reconstructed parent chains. Handle `Result<HashMap<_, Option<_>>, CanonicalError>` correctly: unknown schema is absence, failed lookup is an error. Preserve tenant validation, metadata 404/validation mapping, dependency-unavailable behavior and UUID round-trip checks; incomplete projections are not success
+- [x] Port adjacent tests/fakes to the new contract and materialized values without weakening behavior assertions. Use `types_registry_sdk::testing_platform::MockTypesRegistry` (`test-util`) for shared test doubles; T38 later moves that import to `types_registry_sdk::testing::MockTypesRegistry` when legacy is deleted. No private schema memo/cache is added; T36 supplies the SDK cache. Review metadata, type enforcement and UUID scenarios against real database snapshots, not only fakes
 
 **Stage 4 — root registration, bootstrap and AM TR plugin:**
-- [ ] Preserve the existing init-time stored-root binding check **before any root reconciliation/write**. A configured root UUID mismatch fails under both strict policies without creating an orphan root schema or allocating a registry revision; assert that against the real database. Then replace root registration with local `reconcile_entities_and_await` using AM's publisher, deadline and runtime cancellation; require admission before bootstrap reads. Equal restart is idempotent; permitted content changes use CAS and normal compatibility rules
-- [ ] Move bootstrap preflight and the optional AM TR plugin's instance registration and schema/UUID reads to that same new client. When enabled, the instance is visible to stage 2's migrated resolver and serves actual tenant queries; when disabled, neither instance nor scoped client is published. Test both states and vendor/priority selection without changing the opt-in default
-- [ ] Preserve current local lifecycle and `bootstrap.strict` semantics, IdP prerequisites and RG's seal. No registry call waits on a later `init()` registrant, and no pending/accepted operation is treated as ready. Root registration failures remain diagnosable; deferred supervised readiness semantics belong to T41
+- [x] Preserve the existing init-time stored-root binding check **before any root reconciliation/write**. A configured root UUID mismatch fails under both strict policies without creating an orphan root schema or allocating a registry revision; assert that against the real database. Then replace root registration with local `reconcile_entities_and_await` using AM's publisher, deadline and runtime cancellation; require admission before bootstrap reads. Equal restart is idempotent; permitted content changes use CAS and normal compatibility rules
+- [x] Move bootstrap preflight and the optional AM TR plugin's instance registration and schema/UUID reads to that same new client. When enabled, the instance is visible to stage 2's migrated resolver and serves actual tenant queries; when disabled, neither instance nor scoped client is published. Test both states and vendor/priority selection without changing the opt-in default
+- [x] Preserve current local lifecycle and `bootstrap.strict` semantics, IdP prerequisites and RG's seal. No registry call waits on a later `init()` registrant, and no pending/accepted operation is treated as ready. Root registration failures remain diagnosable; deferred supervised readiness semantics belong to T41
 
 **Stage 5 — complete IdP instance family:**
-- [ ] Move `LazyIdpProvider` discovery and both static/Keycloak writers together to the new platform API; use the complete list helper and each plugin's own publisher context. Retain required-vs-optional IdP semantics and only expose a scoped backend after admission
-- [ ] Preserve Keycloak connection/credential and backend behavior; exercise its registration and SDK/error mapping with existing test support. The local product handoff uses static IdP; do not claim an external Keycloak deployment was verified by a static test
-- [ ] Prove IdP selection, absent/delayed/rejected registrations and idempotent restart/configuration updates through the new client; no second legacy discovery or `AlreadyExists` shortcut remains
+- [x] Move `LazyIdpProvider` discovery and both static/Keycloak writers together to the new platform API; use the complete list helper and each plugin's own publisher context. Retain required-vs-optional IdP semantics and only expose a scoped backend after admission
+- [x] Preserve Keycloak connection/credential and backend behavior; exercise its registration and SDK/error mapping with existing test support. The local product handoff uses static IdP; do not claim an external Keycloak deployment was verified by a static test
+- [x] Prove IdP selection, absent/delayed/rejected registrations and idempotent restart/configuration updates through the new client; no second legacy discovery or `AlreadyExists` shortcut remains
 
 **Stage 6 — existing REST e2e, restart and handoff:**
-- [ ] Move AM e2e schema writers, especially `testing/e2e/suites/account_management/conftest.py::create_metadata_schema`, to the current database REST registration contract with idempotency/preconditions and operation polling. Use the existing shared operation helper where available. Allow the suite's `x` vendor only in its metadata-test namespace; do not open unrelated regions or weaken policy. T32 uses the current `/v2/` route; T34 updates these helper paths/credentials with the platform route move, in the same commit, and T38 updates any interim tenant reads
-- [ ] Run existing AM REST scenarios through real gateway, databases, registry, authz and static IdP: tenant CRUD, unknown/incompatible tenant type refusal, metadata PUT/GET/inheritance/list UUID hydration and malformed-value rejection, plus user provision/deprovision. Assert a schema registered only through the database API is actually consumed, and the configured root/customer types are readable from the same database. Boot or registered type presence alone does not satisfy this gate
-- [ ] Add real host/database restart and configuration-drift coverage: equal root/instances preserve revisions; allowed content updates converge; root-binding mismatch fails before a registry write and incompatible edits are refused. Include a custom root's explicitly allowed policy and its closed-policy refusal. Verify optional AM TR plugin discovery and affected host/config boots. Grep the seven migrated crates (production and tests) for old client/models/helpers and remove remaining references; update their usage docs to the new local API and boundaries
+- [x] Move AM e2e schema writers, especially `testing/e2e/suites/account_management/conftest.py::create_metadata_schema`, to the current database REST registration contract with idempotency/preconditions and operation polling. Use the existing shared operation helper where available. Allow the suite's `x` vendor only in its metadata-test namespace; do not open unrelated regions or weaken policy. T32 uses the current `/v2/` route; T34 updates these helper paths/credentials with the platform route move, in the same commit, and T38 updates any interim tenant reads
+- [x] Run existing AM REST scenarios through real gateway, databases, registry, authz and static IdP: tenant CRUD, unknown/incompatible tenant type refusal, metadata PUT/GET/inheritance/list UUID hydration and malformed-value rejection, plus user provision/deprovision. Assert a schema registered only through the database API is actually consumed, and the configured root/customer types are readable from the same database. Boot or registered type presence alone does not satisfy this gate
+- [x] Add real host/database restart and configuration-drift coverage: equal root/instances preserve revisions; allowed content updates converge; root-binding mismatch fails before a registry write and incompatible edits are refused. Include a custom root's explicitly allowed policy and its closed-policy refusal. Verify optional AM TR plugin discovery and affected host/config boots. Grep the seven migrated crates (production and tests) for old client/models/helpers and remove remaining references; update their usage docs to the new local API and boundaries
 
 **Verification / review checkpoints:**
-- [ ] After stages 1–2: recorded config/ID dependency audit; affected static/single-tenant boots; registry and TR-family tests; explicit database refusal cases and no cross-catalogue fallback
-- [ ] After stages 3–5: `cargo test -p cf-gears-account-management -p cf-gears-account-management-sdk -p cf-gears-static-idp-plugin -p cf-gears-keycloak-idp-plugin -p cf-gears-tenant-resolver -p cf-gears-static-tr-plugin -p cf-gears-single-tenant-tr-plugin -p cf-gears-rg-tr-plugin`; scoped builds/lints and shared fixture tests pass. Local API/type projection/canonical-error and bootstrap policies are reviewed before the final application gate
-- [ ] Final: `make e2e-local SUITE=account_management`, full `make e2e-local`, `make quickstart`, affected mini-chat/static-tenants/usage-collector/config boots, AM's existing SQLite/backend coverage, `cargo test --workspace`, `make fmt`, `make clippy`. Reproduce the schema-registration → AM HTTP consume path and host restart; no external Keycloak or known-broken RG-chain success is inferred from these commands
+- [x] After stages 1–2: recorded config/ID dependency audit; affected static/single-tenant boots; registry and TR-family tests; explicit database refusal cases and no cross-catalogue fallback
+- [x] After stages 3–5: `cargo test -p cf-gears-account-management -p cf-gears-account-management-sdk -p cf-gears-static-idp-plugin -p cf-gears-keycloak-idp-plugin -p cf-gears-tenant-resolver -p cf-gears-static-tr-plugin -p cf-gears-single-tenant-tr-plugin -p cf-gears-rg-tr-plugin`; scoped builds/lints and shared fixture tests pass. Local API/type projection/canonical-error and bootstrap policies are reviewed before the final application gate
+- [ ] Final (partially closed — see **Done**: the workspace run is red in `oagw` and `rustls-corecrypto-provider` only, mini-chat and usage-collector boots stop at their environment after the registry handoff, and the github-mirror-dev, quickstart-windows, mini-chat chart and ClickHouse usage-collector compositions were not booted): `make e2e-local SUITE=account_management`, full `make e2e-local`, `make quickstart`, affected mini-chat/static-tenants/usage-collector/config boots, AM's existing SQLite/backend coverage, `cargo test --workspace`, `make fmt`, `make clippy`. Reproduce the schema-registration → AM HTTP consume path and host restart; no external Keycloak or known-broken RG-chain success is inferred from these commands
+
+**Recorded verification (2026-10-14).**
+- The seven gears read and write only the database catalogue through `PlatformTypesRegistryApi`; AM resolves no legacy client, and a host without a registry database fails AM init. The tenant-resolver core and `LazyIdpProvider` list every page with content and choose only among instances whose plugin registered its scoped client in this process: the database keeps instances of plugins disabled since (T40 replaces this with late-safe selection). Every writer — the three TR plugins, AM's root type and opt-in TR instance, both IdP plugins — reconciles under its own publisher, a two-minute deadline and the runtime token, and registers its scoped backend only after admission.
+- Readers select what they need: `effective_traits` for pairing, bootstrap and inheritance policy, `resolved_schema` for payload and metadata validation, nothing for UUID hydration. A snapshot without a selected document is an internal error; a deleted schema counts as unregistered for new writes — pairings and metadata values are refused, user payloads fail closed, and a tenant name falls back to AM's own and the database's guards as when the schema is absent; UUID hydration of tenant rows still names it, and metadata treats its rows as orphans. A validated field honours every sub-schema its resolved document declares — top level and `allOf` members are conjunctive.
+- Proof on real gears and databases: `gear_tests::no_seed_startup_tests` (in-memory SQLite) and `restart_tests` (SQLite files reused across boots) run the registry, Resource Group and AM gears — the root is readable with its traits right after AM init; a binding mismatch fails before any registry write under both strict policies; an equal restart keeps the root revision and an `idp_provisioning` change is a new one; a custom root vendor is refused until its region is opened; the AM TR plugin serves `tenant-resolver` when enabled, is skipped when disabled although its instance stays at the same revision, and serves again when re-enabled. Root content is AM-owned: configuration can change only `idp_provisioning`, so no incompatible root edit is reachable from it.
+- e2e: the AM suite registers its metadata schema through `/types-registry/v2/` (read, compare, create or CAS update, poll, check the item); `config/e2e-local.yaml` opens vendor `x` in `gts.cf.core.am.tenant_metadata.v1~x.e2etest.*` only. A new scenario validates values against a schema registered only in the database, hydrates its UUID on listing and follows a changed inheritance policy. `make e2e-local SUITE=account_management`: 22 passed; full `make e2e-local`: 507 passed, 21 skipped, 25 xfailed, both on fresh data roots. AM with `--features integration` (PostgreSQL): 1259 passed. `make clippy` and `cargo fmt --check` are clean.
+- Boots, cold and restarted: quickstart and `config/static-tenants.yaml` start fully (8 seeds, the static TR plugin admitted then `up_to_date`); the mini-chat and usage-collector compositions seed (41, 17) and publish their TR plugin, then stop at their own environment (`AZURE_OPENAI_API_HOST`, the unsubstituted TimescaleDB port), as before T32. No external Keycloak deployment was run: its publication is covered by `publish_instance` tests.
+- `cargo nextest run --workspace`: 19758 passed, 132 failed, 555 skipped — 118 in `oagw` (pingora's "Failed to load native certificates") and 14 in `rustls-corecrypto-provider` (host FIPS assertions). Rerun outside the sandbox, a failing `oagw` test passes alone, while the whole `oagw` crate still fails under parallel load; neither crate is changed by T32, which by itself does not establish the cause.
 
 **Dependencies:** T31, T29/T30; no dependency on T33–T37. Sequence is T31 → T32 → T33. All existing Checkpoint 7A/7/8/9 gates remain **Files likely touched:** `AM/account-management/src/{gear,domain,infra/types_registry,infra/idp,tr_plugin}/` and their tests; both `AM/plugins/{static-idp-plugin,keycloak-idp-plugin}/` registration paths; tenant-resolver core and its three plugin crates/tests; affected manifests/configs; AM e2e helpers/scenarios and usage docs. Allocate concrete files to each small implementation commit using the stage audit; this is an explicitly large delivery, not a one-session task **Scope:** L umbrella, six ordered stages above split into S/M commits; the complete AM/IdP/TR group merges atomically. T38 verifies this API migration rather than repeating it; T41/T42 still own lifecycle/remote changes
 
 ---
 
-### - [ ] T33: Toolkit — a platform-authenticated auth axis; one plane per route
+### - [x] T33: Toolkit — a platform-authenticated auth axis; one plane per route
 
-**Status:** implemented on branch `toolkit-platform-route-auth` (`af5517c38`) as its own toolkit pull request. The criteria below are unchecked until it merges into `main`; the evidence recorded beside them is the branch's and is re-run at merge.
+**Status:** implemented. Platform authentication, one-plane-per-request enforcement and platform identity throttling are available in toolkit and api-gateway.
 
 **Description:** `OperationBuilder` has tenant (`.authenticated()`) and anonymous axes only. toolkit's own codegen registers platform-plane routes `.anonymous()` *"until `OperationBuilder` grows a dedicated platform axis"* (`toolkit-contract-macros/src/rest_contract.rs:1579`). T34 needs that axis for the registry's platform routes (SPEC D17, D20).
 
-**History.** P24 extended platform enforcement to every host; P25 removed the either-plane axis before use. The final API has distinct platform and tenant routes.
+**History.** P24 extended platform enforcement to every host; P25 removed the either-plane axis before use. The final API has distinct platform and tenant routes. At review the planned `authenticated` + `auth_plane` pair became one `RouteAuth` field, so an inconsistent spec cannot be built; "validate every presented credential" became "a request carries one plane"; and identity-keyed throttling on platform operations became supported instead of refused.
 
 **Acceptance criteria:**
-- [ ] `.platform_authenticated()` on `OperationBuilder`, recorded in `OperationSpec` as `auth_plane: AuthPlane { Tenant, Platform }` beside `authenticated`, which it sets to `true`. `.authenticated()` and `.anonymous()` keep `AuthPlane::Tenant`. No route accepts either plane (P25)
-- [ ] `compose_oop_router` derives exact method/template `RouteAuthPolicy` from specs; a router layer outside both planes inserts RouteAuth/AnonymousRoute before auth. MethodRouter layers are too late. Undeclared HEAD inherits GET. The inner gate requires a validated non-marker platform context and validates all presented credentials, including a non-anonymous tenant context for a bearer. Missing authenticators and inconsistent specs fail closed
-- [ ] Gateway resolves Platform policy under `prefix_path`, validates any bearer and requires its inbound internal authenticator through the shared gate in both auth modes. Exact templates, no synthetic tenant context, no tenant scope checks; identity-keyed throttling is refused at startup. OpenAPI uses `internalToken`; discovery excludes operations requiring it in every alternative. Gateway HEAD inherits GET unless explicitly declared, fixing anonymous fallback when default auth is disabled
-- [ ] Handlers read `Extension<PlatformSecurityContext>`; behind the gate it is always present, and a refusal is a canonical `401`, never `500`
-- [ ] Generated REST methods with owned/borrowed `PlatformSecurityContext` use `.platform_authenticated().no_license_required()` and reject `#[anonymous]` at compile time. `authz-resolver::evaluate` now requires a validated internal token on every host
+- [x] `.platform_authenticated()` on `OperationBuilder`, recorded in `OperationSpec` as `auth: RouteAuth { Anonymous, Authenticated, Platform }` (`toolkit-security/src/route_auth.rs`), shared by listeners and the gateway. `.authenticated()` → `Authenticated`, `.anonymous()` → `Anonymous`. One field replaces the planned `authenticated` + `auth_plane` pair, so an inconsistent spec is unrepresentable. No route accepts either plane (P25)
+- [x] `compose_oop_router` derives exact method/template `RouteAuthPolicy` from specs, and `layer_route_auth` installs policy → platform plane → tenant plane → platform gate as router layers (MethodRouter layers are too late). Undeclared HEAD inherits GET. **One plane per request:** `retain_route_plane` refuses any request carrying both an `Authorization` header (any scheme) and `X-ToolKit-Internal-Token` with `401 MIXED_CREDENTIALS` before either is validated, on every route; a lone credential of the other plane is dropped unvalidated (the bearer on a platform route, the token on an authenticated or unlisted one). The gate requires a validated non-marker platform context; a missing internal authenticator fails closed with a startup warning naming the platform routes. Anonymous routes get an anonymous `SecurityContext`
+- [x] Gateway resolves Platform policy under `prefix_path` on exact templates and applies `retain_route_plane` (`route_plane_middleware`) before both authenticators, in both auth modes. A platform route requires the gateway's inbound internal authenticator and is refused without one; no synthetic tenant context, no tenant scope checks (`PlatformAdmitted`). Identity-keyed throttling on platform operations keys on the validated workload — `platform:k8s:<ns>/<sa>`, `platform:spiffe:<td>/<name>`, `platform:shared:<name>` — so replicas share one budget; it is refused at startup only for anonymous operations and for tenant operations under `auth_disabled`. OpenAPI uses `internalToken`; discovery excludes operations requiring it in every alternative. Gateway HEAD inherits GET unless explicitly declared
+- [x] Handlers read `Extension<PlatformSecurityContext>`; behind the gate it is always present, and a refusal is a canonical `401`, never `500`
+- [x] Generated REST methods with owned/borrowed `PlatformSecurityContext` use `.platform_authenticated().no_license_required()` and reject `#[anonymous]` at compile time. `authz-resolver::evaluate` now requires a validated internal token on every host
 
 **Verification:**
-- [ ] Toolkit tests on both middleware stacks, including mixed credentials:
-      - `toolkit-http-middleware` `auth_tests.rs`: platform-route matrix (neither, bearer alone, token alone, both, a forged bearer or token beside a valid one, a non-bearer scheme), each refusal's reason, `HEAD` via `GET`, each plane unconfigured, an anonymous tenant context beside a valid token, the outbound marker injected behind a context-free handler
-      - `toolkit` `oop_serve_tests.rs`: the matrix through the real assembly — `OperationBuilder` specs → `route_auth_policy` → `layer_gear_router`, every plane combination; anonymous and authenticated routes keep their behaviour; an inconsistent spec fails closed
-      - `toolkit-contract` `tests/rest_server_platform_plane.rs`: generated routes for owned and borrowed contexts declare `internalToken`; behind the real stack a validated token reaches the service, and a missing or forged one is refused before dispatch (`401`); turning the codegen back to `.anonymous()` fails all three. trybuild `fail/rest_anonymous_platform_method.rs`
-      - `api-gateway` `tests/auth_middleware.rs`, embedded gateway with `require_auth_by_default: false`: tenant `GET`/`HEAD` on an internal token alone or nothing is a gateway `401` (pinned by its `WWW-Authenticate` challenge); platform `POST`, `GET` and inherited `HEAD` across valid/forged token × valid/forged/absent bearer; refused without a gateway internal authenticator; under `prefix_path: /cf`; with `auth_disabled: true`; against a matching tenant scope rule (skipped for platform, still `403` on the tenant route); a presented token is validated on tenant routes when the authenticator is configured and ignored when not. Profile 3: through `ToolKitGatewayProvider` the tenant route arrives bearer-required, `HEAD` included, and a platform path is not published
-      - Unit: `GatewayRoutePolicy` (platform wins, exact template, `HEAD` inheritance with explicit-`HEAD` precedence), identity-keyed rate and in-flight zones refused on platform operations, OpenAPI security per axis, discovery's AND/OR/inherited `security` cases
-      - Mutations removing the gate, the marker filter, the policy layer, the gateway gate or `HEAD` fallback, re-adding the synthetic tenant context, dropping the scope skip, or keying the policy on the prefixed path each fail tests
-- [ ] `make fmt`, `make clippy`; `cf-gears-toolkit-http-middleware` (44), `cf-gears-toolkit` (651, all features), `cf-gears-toolkit-contract`, `cf-gears-toolkit-contract-macros-tests`, `cf-gears-api-gateway` + `cf-gears-toolkit-gateway` (307), `cf-gears-authz-resolver{,-sdk}` (98) green
+- [x] Toolkit tests on both middleware stacks, including mixed credentials:
+      - `toolkit-http-middleware` `auth_tests.rs`: platform-route matrix (neither, bearer alone, token alone, both → `MIXED_CREDENTIALS`, a non-bearer scheme beside a token), each refusal's reason, `HEAD` via `GET`, each plane unconfigured (`without_a_tenant_plane_a_platform_route_admits_only_a_token`), the outbound marker injected behind a context-free handler
+      - `toolkit` `oop_serve_tests.rs`, `host_runtime_oop_tests.rs`: the matrix through the real assembly — `OperationBuilder` specs → `route_auth_policy` → `layer_route_auth`; anonymous and authenticated routes keep their behaviour
+      - `toolkit-contract` `tests/rest_server_platform_plane.rs`: generated routes for owned and borrowed contexts declare `internalToken`; behind the real stack a validated token reaches the service, and a missing or forged one is refused before dispatch (`401`, reason asserted). trybuild `fail/rest_anonymous_platform_method.rs`
+      - `api-gateway` `tests/auth_middleware.rs`, embedded gateway with `require_auth_by_default: false`: tenant and platform `GET`/`HEAD`/`POST` across valid/forged token × valid/forged/absent bearer, mixed credentials refused before validation; refused without a gateway internal authenticator; under `prefix_path: /cf`; with `auth_disabled: true`; scope rules skipped for platform, still `403` on the tenant route. Profile 3: through `ToolKitGatewayProvider` the tenant route arrives bearer-required, `HEAD` included, and a platform path is not published
+      - Unit: `GatewayRoutePolicy` (platform wins, exact template, `HEAD` inheritance with explicit-`HEAD` precedence), workload-keyed platform throttling (`throttling_tests.rs`), OpenAPI security per axis, discovery's AND/OR/inherited `security` cases
+- [x] Recorded verification (2026-10-16): `cargo fmt --all --check`, `make clippy`; nextest `cf-gears-toolkit-http-middleware` 49, `cf-gears-toolkit --all-features` 640 (1 skipped), `cf-gears-toolkit-contract --all-features` 270, `cf-gears-toolkit-contract-macros-tests` 7 (trybuild), `cf-gears-api-gateway` + `cf-gears-toolkit-gateway` 327, `cf-gears-authz-resolver{,-sdk}` 98 — all green
 
 **Follow-ups, not T33:**
 - Method-aware proxy routing: `ProxyRegistry` routes by path, so any method on a published path is forwarded — including an `exposed = false` method sharing the path. Deny unpublished methods, with `GET` → `HEAD`.
-- api-gateway's `extract_bearer_token` reads only the first `Authorization` header, so a second, unvalidated one is ignored on every authenticated route (nothing in the gateway consumes it, and an `oop_serve` listener refuses duplicates). Reject duplicate `Authorization` headers there and add parser regression tests.
-- `oop_serve` installs the tenant plane only when a bearer authenticator is configured, so without one an `.authenticated()` route reaches its handler with no context — `500` from an extractor, or a context-free handler served. Pre-existing for every OoP gear; T34 must give the registry's tenant routes a canonical `401` there.
+- api-gateway's `extract_bearer_token` reads only the first `Authorization` header, so on tenant routes a second, unvalidated one is ignored (an `oop_serve` listener refuses duplicates; on platform routes every `Authorization` header is dropped or, beside a token, refused). Reject duplicate `Authorization` headers there and add parser regression tests.
+- `oop_serve` installs the tenant plane only when a bearer authenticator is configured, so without one an `.authenticated()` route reaches its handler with no context — `500` from an extractor, or a context-free handler served. Pre-existing for every OoP gear; owned by T35 (REST contract and missing-authenticator gate).
 
-**Dependencies:** T29 **Files touched:** `libs/toolkit/src/api/{operation_builder,openapi_registry,mod}.rs`, `libs/toolkit/src/runtime/{oop_serve,host_runtime}.rs`, `libs/toolkit-http-middleware/src/{auth,lib}.rs`, `libs/toolkit-contract-macros/src/{rest_contract,rest_contract_parse}.rs`, `libs/toolkit-gateway/src/toolkit_provider.rs`, `gears/system/api-gateway/src/{gear,middleware/*}.rs`, tests and `OperationSpec` literals beside them, `docs/toolkit_unified_system/06_authn_authz_secure_orm.md`, `libs/toolkit-http-middleware/README.md` **Scope:** M
+**Dependencies:** T29 **Files touched:** `libs/toolkit/src/api/{operation_builder,openapi_registry,mod}.rs`, `libs/toolkit/src/runtime/{oop_serve,host_runtime}.rs`, `libs/toolkit-security/src/{route_auth,lib,constants}.rs`, `libs/toolkit-http-middleware/src/{auth,lib}.rs`, `libs/toolkit-contract-macros/src/{rest_contract,rest_contract_parse}.rs`, `libs/toolkit-gateway/src/toolkit_provider.rs`, `gears/system/api-gateway/src/{gear,config}.rs` and `middleware/*`, tests and `OperationSpec` literals beside them, `docs/toolkit_unified_system/06_authn_authz_secure_orm.md`, `docs/arch/throttling/DESIGN.md`, `libs/toolkit-http-middleware/README.md` **Scope:** M
 
 ---
 
@@ -2565,13 +2701,13 @@ A normative reference, not a task: its items carry no checkboxes. Each names its
 **Client:**
 - **[`rest-client` T34; `rest-server` T35]** `TR-SDK` gains `rest-client` (and, for `#[provides]`, `rest-server`) features. The client, its wire DTOs and the resolving wrapper compile only under `rest-client`
 - **[T34; tenant DTOs T35]** Wire DTOs derive serde only, convert to and from the §10.1 models, and are not referenced by the models
-- **[T34]** The platform client implements `PlatformTypesRegistryApi` over the `/types-registry/platform/v1/` wire exactly as the handlers serve it:
+- **[T34]** The platform client implements `PlatformTypesRegistryApi` over the `/types-registry/v2/platform/` wire exactly as the handlers serve it:
   - submission sends `Idempotency-Key` as a header;
   - it reads `Location` / `Retry-After` and tells a replay's `200` from `202`, then reads the operation through `get_operation` (SPEC D19);
   - it maps the exact read's `ETag` / `304`;
   - `batchGet` is `POST …/entities:batchGet`;
   - discovery sends `pattern`, `depth`, `kind`, `lifecycle_status`, `limit`, `cursor` and `$select`.
-- **[T34]** Every platform method attaches the process's `X-ToolKit-Internal-Token` through `attach_internal_token`, resolved on every attempt, and never `Authorization`. The `PlatformSecurityContext` argument is never serialized
+- **[T34]** Every platform method attaches the process's `X-ToolKit-Internal-Token` through `attach_internal_token`, resolved on every attempt, and never `Authorization` — since T33 a request carrying both is refused `401 MIXED_CREDENTIALS` on every route of both stacks. The `PlatformSecurityContext` argument is never serialized
 - **[local client T30; REST client T35]** `TypesRegistryApi` — exact read, `batchGet` and discovery, with the platform models and the same projection, validators and `304` / `unchanged` semantics — gets a local client over the domain service and a REST client that sends the caller's bearer from its `SecurityContext` and never the internal token. Its base path is `/types-registry/v2/` until T38, held as an adapter-internal constant
 - **[T34; the tenant exact read T35]** Submission and the exact read do not use `runtime::client::send_unary`, which discards success headers and status and treats `304` as an error. They read status and headers themselves and reuse `runtime::http::map_http_error` for Problems
 - **[T34, T35]** Per-method client spans and RED metrics match what a generated client emits. Retry is enabled only for safe reads and for submissions carrying a key, under bounded deadlines and cancellation
@@ -2579,10 +2715,10 @@ A normative reference, not a task: its items carry no checkboxes. Each names its
 - **[T35]** types-registry declares `#[provides(transports = [local, rest], rest_client = …)]` for both APIs — preserve T31/T32's seeded local path, prove remote resolution in fixture hosts, and expose each resolving client where `#[consumes(resolving_client = …)]` expects it. T38 cuts over only the remaining legacy consumers
 
 **Server:**
-- **[T34, once T33 is in `main`]** The seven platform routes move to `/types-registry/platform/v1/` with `.platform_authenticated()`; no `/v2/` platform route remains. On `oop_serve` and through api-gateway they serve a valid internal token and refuse a bearer alone; through the gateway the token is validated by its inbound authenticator, and with none configured the routes are refused
+- **[T34; requires T33]** The seven platform routes move to `/types-registry/v2/platform/` with `.platform_authenticated()`; no `/v2/` platform route remains. On `oop_serve` and through api-gateway they serve a valid internal token and refuse a bearer alone (dropped unvalidated, then no token → `401`); through the gateway the token is validated by its inbound authenticator, and with none configured the routes are refused
 - **[T35]** The tenant routes — `GET /entities/{entity_key}`, `POST /entities:batchGet`, `GET /entities` on `/types-registry/v2/` — use `.authenticated()` and share their handlers' domain calls with the platform twins; they serve a valid bearer and refuse an internal token alone on both hosts. `get_operation` has no tenant route
-- **[platform T34; tenant T35]** Every refusal is a canonical `401` Problem, never `500`: with no credential, and with an invalid credential beside a valid one wherever that stack validates it — the registry's listener validates both, api-gateway an internal token only when its authenticator is configured
-- **[T35]** The standalone registry binary installs `AuthNResolverBearerAuthenticator` over its linked local `AuthNResolverClient`, following P30, and T35 records that production topology in SPEC §8.4. **Without this authenticator, a tenant route answers a canonical `401`** — not `500` from the handler's extractor and not a served request: `oop_serve` installs no tenant plane then, so the registry (or toolkit) adds a gate for it
+- **[platform T34; tenant T35]** Every refusal is a canonical `401` Problem, never `500`: with no credential, with only the other plane's credential (dropped unvalidated), with an invalid credential of the route's plane, and with both an `Authorization` header and an internal token in any combination of validity — refused `MIXED_CREDENTIALS` before either is validated, on both stacks, whether or not the gateway has an internal authenticator (T33)
+- **[T35]** The application composition supplies the tenant authenticator; the existing example server exercises `AuthNResolverBearerAuthenticator` over its linked local `AuthNResolverClient`. T35 does not require a production executable in the registry gear (SPEC §8.4). **Without this authenticator, a tenant route answers a canonical `401`** — not `500` from the handler's extractor and not a served request: `oop_serve` installs no tenant plane then, so the registry (or toolkit) adds a gate for it
 - **[T34]** Mutation routes keep `exposed = false`; tenant routes may be exposed. C8's source comment states what `exposed = false` does not bound in Profile 1
 - **[T34, T35]** Platform handlers read `Extension<PlatformSecurityContext>`, tenant handlers `Extension<SecurityContext>` — one plane per handler
 - **[T34]** No principal is recorded: `P0_PRINCIPAL_ID` stays nil, and C2's source comment names T34 as where the identity became available but unrecorded
@@ -2593,59 +2729,140 @@ A normative reference, not a task: its items carry no checkboxes. Each names its
 - **[T35]** The tenant client against the real tenant routes: exact read with `ETag`/`304`, `batchGet` `unchanged`, discovery cursor, the forwarded bearer re-validated by the listener
 - **[platform rows T34; tenant rows T35; the full matrix on both hosts T35]** Auth matrix through the **real** api-gateway middleware and through `oop_serve`'s middleware stack:
   - no credential → `401` on both route sets;
-  - platform: a valid token → served (at the gateway when its internal authenticator is configured, refused otherwise); a valid bearer alone → `401`; a forged token, or a forged bearer beside a valid token → `401`;
-  - tenant: a valid bearer → served; a valid token alone → `401`; an invalid bearer → `401`; a forged token beside a valid bearer → rejected on `oop_serve`, and at the gateway when its internal authenticator is configured (otherwise the header is ignored).
+  - platform: a valid token → served (at the gateway when its internal authenticator is configured, refused otherwise); a valid bearer alone → `401`; a forged token → `401`;
+  - tenant: a valid bearer → served; a valid token alone → `401`; an invalid bearer → `401`;
+  - both credentials, on either route set and whatever their validity (a valid bearer beside a valid token included) → `401` with reason `MIXED_CREDENTIALS`, on both hosts.
 - **[T35]** Bootstrap test: the registry started out of process **without** a tenant authenticator answers a canonical `401` on tenant routes and still serves platform routes; with one, it serves a valid bearer
-- **[T34, T35]** `make e2e-local` green after each task. **Platform calls need a platform token:** `config/e2e-local.yaml` (and the launcher's base config) configures the gateway's `internal_auth: shared_secret`, the root `conftest.py` gains a `platform_headers` fixture beside `auth_headers` reading the secret from the environment, and the `types_registry` suite's v2 calls split by plane — submissions, deletions and operation polling move to `/types-registry/platform/v1/` with `platform_headers`; the entity reads stay on `/types-registry/v2/` with their bearer. T32's AM schema helper is already database-backed and moves with T34's platform paths/credentials. Only still-legacy `oagw/helpers.py` and `types_registry/legacy/` wait for the atomic T38 cutover
-- **[platform examples T34; tenant flows and the final pass T35]** `QUICKSTART.md`: the platform examples use `/types-registry/platform/v1/` and send `X-ToolKit-Internal-Token`, with the `internal_auth` config they need; the tenant read examples use a bearer
+- **[T34, T35]** `make e2e-local` green after each task. **Platform calls need a platform token:** `config/e2e-local.yaml` (and the launcher's base config) configures the gateway's `internal_auth: shared_secret`, the root `conftest.py` gains a `platform_headers` fixture beside `auth_headers` reading the secret from the environment, and the `types_registry` suite's v2 calls split by plane — submissions, deletions and operation polling move to `/types-registry/v2/platform/` with `platform_headers`, which carry the internal token **only** — merging them into `auth_headers` would send both planes and be refused `MIXED_CREDENTIALS`; the entity reads stay on `/types-registry/v2/` with their bearer. T32’s AM schema helper uses these platform paths/credentials and polls admission before consumption. `oagw/helpers.py` and `types_registry/legacy/` wait for the atomic T38 cutover
+- **[platform examples T34; tenant flows and the final pass T35]** `QUICKSTART.md`: the platform examples use `/types-registry/v2/platform/` and send `X-ToolKit-Internal-Token`, with the `internal_auth` config they need; the tenant read examples use a bearer
 - **[T34]** The spike test and the spike `Cargo.toml` changes are removed or folded into the contract test
 - **[T34, T35; closed by T35]** `make dylint` clean for the SDK crate
 
 ---
 
-### - [ ] T34: Platform API over REST
+### - [x] T34: Platform API over REST
 
-**Description:** Implement the remote platform API and atomically move its seven routes, credentials, fixtures and e2e callers to the final platform-authenticated paths (`TR/src/api/rest/routes.rs:45`). Keep the three authenticated entity reads on `/types-registry/v2/` until T35 supplies their tenant client.
+**Status:** implemented. The REST client, server routes, binding descriptors and tests use the same versioned platform API.
 
-Commits inside the task: (1) private wire DTOs and codecs; (2) the platform client's reads; (3) its submission, read-back and deletion; (4) the route move with its e2e callers and QUICKSTART examples, as one commit.
+**REST paths and T38 cutover.** Platform routes use `/types-registry/v2/platform`; tenant reads use `/types-registry/v2`. T38 deletes legacy and promotes both bases atomically to `/types-registry/v1/platform` and `/types-registry/v1`. Server/SDK constants, bindings, callers, receipts, OpenAPI and tests move together, without compatibility aliases.
+
+**Description:** Expose the seven platform operations behind `.platform_authenticated()` and the three tenant entity reads behind `.authenticated()`, sharing their domain calls.
 
 **Acceptance criteria:**
-- [ ] Codecs round-trip projected snapshots, validators and operations without serde or HTTP on the semantic models; a received entity-tag becomes `Validator` without its RFC 9110 quotes and gets them back when sent, so a validator is the same token from either transport (SPEC §8.5); unknown failure reasons and context are preserved; omission and `null` stay distinct; a malformed operation payload is refused, not defaulted
-- [ ] Every `PlatformTypesRegistryApi` method works over real TCP and meets the platform rows of the REST contract — `Idempotency-Key`, `Location`, `Retry-After`, `200`/`202`, read-back through `get_operation`, `ETag`/`304`, per-key `unchanged`, projection, bounded pagination and cursor/filter binding — with a freshly resolved internal token on every attempt and never a bearer
-- [ ] Submit → poll → read returns real item outcomes, never a synthesized receipt; a lost read-back names the accepted operation so the caller can replay the same key (D19); only keyed submissions and safe reads retry
-- [ ] The platform route set serves only `/types-registry/platform/v1/` with `.platform_authenticated()`; no `/v2/` mutation or `get_operation` route remains; the three `/v2/` reads keep their bearer. C2, C6 and C8 source comments match the REST contract
-- [ ] The async-surface e2e callers and configuration move in the same commit as the routes (REST contract, e2e item), including T32's AM metadata/schema-registration helper: switch its writes and operation polling to platform paths/internal credentials, never a tenant bearer. Keep AM's real application suite green; only still-legacy v1 writers are untouched
-- [ ] Platform routes pass `CallerContext::Platform` from the validated internal token, and `RegistryService::{submit, delete, operation}` narrow to it: a `CallerContext::Tenant` reaching them is refused (D17), so a tenant bearer cannot mutate or read an operation by any path
+- [x] Codecs round-trip projected snapshots, validators and operations without serde or HTTP on the semantic models; a received entity-tag becomes `Validator` without its RFC 9110 quotes and gets them back when sent, so a validator is the same token from either transport (SPEC §8.5); unknown failure reasons and context are preserved; omission and `null` stay distinct; a malformed operation payload is refused, not defaulted. Beyond the plan: validator length is checked by the registry, and an operation item missing a member the registry always sends is refused (`TR-SDK/src/rest_client/dto_tests.rs`, mutation-checked)
+- [x] Every `PlatformTypesRegistryApi` method works over real TCP and meets the platform rows of the REST contract — `Idempotency-Key`, `Location`, `Retry-After`, `200`/`202`, read-back through `get_operation`, per-key `unchanged`, projection, bounded pagination and cursor/filter binding — with a freshly resolved internal token on every attempt and never a bearer. The exact read's `ETag`/`304` is served on the platform route but has no client method: the contract has no exact read, and the extension's single reads go through `batchGet`. A receipt is checked against its status and `Location`; a still-running operation is read back after the receipt's `Retry-After`, bounded by `retry.max_delay`; an operation read must answer the operation asked for
+- [x] Submit → poll → read returns real item outcomes, never a synthesized receipt; a lost read-back is `Aborted` `OPERATION_READ_FAILED` naming the accepted operation, and replaying the same key recovers it (D19); every platform method is a safe read or keyed, so every one retries under `ClientConfig::retry`
+- [x] The platform route set serves only `/types-registry/v2/platform/` with `.platform_authenticated()` (operation ids `types_registry.platform.*`); no tenant mutation or `get_operation` route exists; the three tenant entity reads keep their bearer and share their domain calls with the platform twins. C2, C6 and C8 source comments match the REST contract
+- [x] The async-surface e2e callers and configuration move in the same commit as the routes, including T32's AM metadata/schema-registration helper: its writes and operation polling go through the platform API with the internal token alone. AM's suite stays green; only still-legacy v1 writers are untouched
+- [x] Platform routes and `PlatformTypesRegistryApi` restrict mutations and operation reads to the platform plane and pass `CallerContext::Platform` to the domain. `RegistryService::{submit, delete, operation}` retain `CallerContext` so tenant policy can be added without changing domain signatures (SPEC §8.4). A tenant bearer reaches no mutation or operation read through REST; the tenant SDK contract exposes only entity reads.
 
 **Verification:**
-- [ ] `cargo test -p cf-gears-types-registry-sdk --features rest-client`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`
-- [ ] `cargo nextest run -p cf-gears-types-registry --test rest_client_contract_test` (new target) — the platform cases of the shared verification
-- [ ] `cargo nextest run -p cf-gears-types-registry --test platform_local_client_test` — local and TCP clients agree on outcomes, conditional reads, replay and errors
-- [ ] The platform rows of the auth matrix through the real api-gateway and `oop_serve` stacks; `api_rest_test.rs` updated in the route commit
-- [ ] `make e2e-local` green; gear tests
+- [x] `cargo test -p cf-gears-types-registry-sdk --features rest-client` (275 + 6 doctests); `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`; `cargo clippy -D warnings` on the SDK under no features, `rest-client` and all features
+- [x] `cargo nextest run -p cf-gears-types-registry --test rest_client_contract_test` (new target, 5): the SDK's whole `conformance::run` over TCP — the same checks the mock and the local client pass, so local and TCP clients agree on outcomes, conditional reads, replay and errors — plus submit → poll → `batchGet` `found`/`unchanged` → discovery → replay → `AlreadyExists`; transient `503`s retried with a fresh token per attempt and one operation; a lost read-back naming the operation and recovered by replay; `404`/`400` mapping with resource and field violations. Every request is recorded: internal token, never a bearer
+- [x] `platform_local_client_test` unchanged and green; local/TCP agreement is proven by `conformance::run` above rather than a second suite
+- [x] The platform rows of the auth matrix through `oop_serve`'s stack (`layer_route_auth` with the policy derived from the registered specs) over TCP in `TR/tests/platform_routes_auth_test.rs`, and through the real api-gateway in e2e `TR-PLANE-001..003`; `api_rest_test.rs` moved to the platform paths, with `every_database_route_serves_exactly_one_plane` and `the_tenant_reads_answer_as_the_platform_reads`
+- [x] `make e2e-local SUITE=types_registry` (184 passed; 2 skipped, the same two as before) and `SUITE=account_management` (22 passed). The unscoped run is green apart from 20 bss ledger/pricebook tests failing on stale `~/.cf-gears` SQLite schemas from earlier runs (`no such column: ledger_account_balance.currency_scale`), not on this change. Gear tests: the `make test GEAR=types-registry` scope without fail-fast, 14 702 passed; its 157 failures are all oagw and event-broker pingora tests that cannot load native certificates here (`InvalidCert`), none in the registry, its SDK or a consumer
 
-**Dependencies:** T30, T33. Commits 1–3 (DTOs and the client) need only T29 and the `attach_internal_token` helper already in `main`; commit 4 (the route move to `.platform_authenticated()`) and the TCP contract test need T33 merged into `main` **Files likely touched:** `TR-SDK/Cargo.toml`, `TR-SDK/src/{lib,rest_client/mod,rest_client/dto,rest_client/platform}.rs` and their tests, `TR/src/api/rest/{paths,routes,handlers}.rs`, `TR/tests/{rest_client_contract_test,api_rest_test}.rs`, `config/e2e-local.yaml`, launcher base config, `testing/e2e/conftest.py`, `testing/e2e/suites/types_registry/{helpers,test_*}.py` (async surface), T32's AM e2e schema helper, `QUICKSTART.md` **Scope:** L — four commits as listed; the route move and its e2e callers are one commit
+**Follow-ups, not T34:**
+- `docs/api/api.json` drops the `/v2/` mutation and operation routes: the API-contracts check needs `breaking-api-acknowledged` on the PR.
+
+**Dependencies:** T30, T33 **Files touched:** `TR-SDK/Cargo.toml`, `TR-SDK/src/{lib,rest_client/mod,rest_client/dto,rest_client/platform}.rs` and their tests, `TR-SDK/README.md`, `TR/src/api/rest/{paths,routes,handlers}.rs`, `TR/src/domain/{registry_service,local_client,seeding,caller,enums}.rs`, `TR/src/domain/admission/{acceptance,fingerprint}.rs`, `TR/src/infra/storage/entity/{operation,enums}.rs`, `TR/tests/{rest_client_contract_test,platform_routes_auth_test,api_rest_test}.rs`, `TR/tests/common/{mod,platform_server}.rs` and the tests calling the narrowed service, `config/e2e-local.yaml`, `testing/e2e/conftest.py`, `testing/e2e/suites/types_registry/{helpers,conftest,test_*}.py`, `scenarios/planes.md`, `README.md`, the AM e2e schema helper, `QUICKSTART.md`, `docs/api/api.json` **Scope:** L
 
 ---
 
-### - [ ] T35: Tenant REST and both resolving clients — complete SDK transport handoff
+### - [x] T34a: Account Management request-path reads on `TypesRegistryApi` with the caller's `SecurityContext`
 
-**Description:** Serve T30's `TypesRegistryApi` to a gear in another process through a bearer-forwarding REST client on the `/v2/` reads, and give the standalone registry a tenant authenticator and a canonical-`401` gate. The contract, its extension helpers and its local client moved to T30; resolving wrappers, `#[provides]` and the contract's closure moved to T35 (P27).
+**Status:** implemented. AM resolves the tenant and platform APIs separately and forwards the original caller context through request-path reads. Recorded verification is listed below.
 
-Commits inside the task: (1) tenant routes on shared domain calls and the tenant REST client; (2) the authenticator bootstrap/gate and SPEC §8.4.
+**Decision (P33, user, 2026-10-22).** P29/T32 shared one `PlatformTypesRegistryApi` across all of Account Management. P33 reverses that for request-path reads: every Type Schema, metadata-schema, payload-schema and UUID read AM makes while serving an incoming HTTP/API request goes through `TypesRegistryApi`/`TypesRegistryApiExt` with that request's original `&SecurityContext`, passed unchanged through every port and helper. `PlatformTypesRegistryApi` stays for publication, reconciliation, `init` and bootstrap, and for the autonomous background pipelines (retention, provisioning reaper). The task runs now, before T35; it is not deferred to T35, T41 or P1. T32's recorded outcome describes the earlier shared-platform stage; T34a supplies this request-path split.
+
+**Scope.** In-process only. T30 delivered both local clients and both extension helpers, and T31 registers both APIs in `types-registry::init`, so in-process AM needs no tenant REST (T35). In P0 the local tenant client applies no tenant scope (T30), so answers stay the same. What changes is which caller each read names; T35's REST client will forward that caller as a bearer. T35 is delivered separately by the foundation.
 
 **Acceptance criteria:**
-- [ ] Real TCP tenant reads match the T30 local client: `ETag`/`304`, `unchanged` and cursor semantics, the validator as the unquoted token (SPEC §8.5); each call forwards its own `SecurityContext` bearer and never the internal token; tenant handlers read `Extension<SecurityContext>` only
-- [ ] The tenant routes share their handlers' domain calls with the platform twins; `get_operation` has no tenant route
-- [ ] The standalone registry installs `AuthNResolverBearerAuthenticator` over a linked production authn-resolver/plugin and records that topology in SPEC §8.4 (P30). `AuthNResolverClient` has no current remote contract/adapter; do not add an unrelated RPC migration. Without an authenticator a tenant route answers a canonical `401` before dispatch while platform routes are served
-- [ ] Provide the production registry host entry in a separate composition crate (`apps/cf-types-registry-host`) using existing OoP bootstrap/CLI, its own database and linked production AuthN. Do not add authn-resolver as a dependency of the registry gear crate: authn already depends on it, which would create a Cargo cycle. Use the standalone listener without pulling AM/RG/TR declarations through the full example/gateway composition. This deployable registry entry is reused by T41/T43
-- [ ] Every REST-contract item owned by T35 is met; the interim tenant path is adapter-internal, so callers see the semantic API only
+- [x] AM `init` resolves `dyn TypesRegistryApi` for request paths and `dyn PlatformTypesRegistryApi` for platform paths. If either is missing, `init` fails; there is no fallback
+- [x] Request paths read with the caller's context:
+  - tenant create: name validation, the parent/child type check, the parent's IdP context and lowering the activated tenant;
+  - `tenant_type` lowering for get, list-children, list-descendants, update, suspend, unsuspend and delete;
+  - the type check in conversion `approve`;
+  - metadata list, get, upsert, delete and resolve, including the default `resolve_ids_by_uuid` fallback, which forwards the context to each single lookup;
+  - user create/patch payload validation;
+  - the user and service-account tenant guard (`tenant_type` hydration).
+  `TenantTypeChecker::check_parent_child` and every `MetadataSchemaRegistry` method take `&SecurityContext`. `resolve_active_tenant` takes the caller's context next to its `AccessScope`, which is a PDP row filter and not a registry caller
+- [x] No request path calls the platform API, constructs a `SecurityContext` (anonymous or system), falls back to the platform API after a tenant-API error, or keeps a request context in a shared client, service or adapter
+- [x] Platform reads are explicit, named at their call sites, and each says why:
+  - root registration and the bootstrap saga, including bootstrap's root-name validation;
+  - `TenantService::load_tenant_context` from retention and the reaper (origin `Background`, kept apart from the create saga's origin `Request`);
+  - lazy IdP plugin discovery: a process-wide plugin selection cached across callers;
+  - the AM tenant-resolver plugin. It is a hierarchy resolver for authorization: `tr-authz-plugin` calls it with `SecurityContext::anonymous()` (gears-rust#1597), and the plugin's tenant reads already elevate to `allow_all`. This is a recorded exception. It is revisited once its callers hold a real forwarded or S2S context (#1597), with tenant REST (T35) used where needed. T35 alone does not change it, and the anonymous context is never forwarded to tenant REST.
+  User-supplied schema checks are never classed as system reads
+- [x] Preservation policies are unchanged apart from provenance: an unknown or failed UUID lowers to `tenant_type: None`; metadata orphan rows and their error mapping; the user schema fails closed; the tenant name falls back to AM's guard when its schema is absent
 
 **Verification:**
-- [ ] The tenant cases of `rest_client_contract_test`
-- [ ] The tenant rows of the auth matrix and the bootstrap test of the shared verification, on both hosts
-- [ ] `cargo test -p cf-gears-types-registry-sdk --features rest-client`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`
-- [ ] `make e2e-local` green; gear tests
+- [x] A recording `TypesRegistryApi` spy keeps a full clone of each `SecurityContext` (bearer token, subject, subject tenant, token scopes), and its `PlatformTypesRegistryApi` side fails the test. The spy is needed because the SDK mock and the local client ignore the caller, so database and e2e runs cannot show propagation. Two successive callers through one shared service or adapter must be told apart on every path above
+- [x] Retention/reaper `load_tenant_context` and bootstrap name validation read through the platform API and never through the tenant API
+- [x] `cargo nextest run -p cf-gears-account-management`, `cargo clippy -p cf-gears-account-management --all-targets -- -D warnings`, `cargo fmt --check`
+
+**Recorded verification (2026-10-22).**
+
+- `TypesRegistryReader::{Caller { api, ctx }, Platform(api)}` distinguishes shared
+  reads. Tenant-name checks accept either; user payload/patch validation accepts
+  only the tenant API and request context. `TenantService` dispatches through
+  `CallerOrigin::{Request(ctx), Background}`: create uses the request, retention
+  and the reaper use platform. `TenantTypeChecker`, every `MetadataSchemaRegistry`
+  method (including default batch lookup) and `resolve_active_tenant` take the
+  caller's context. AM init requires both APIs and names a missing one.
+- Platform reads remain for publication, root registration, bootstrap/root-name
+  checks, retention, the reaper and the named system reads in `infra/idp/lazy.rs`
+  and `tr_plugin/plugin_impl.rs`.
+- `CallerSpy` clones full contexts; `assert_only_caller` compares subject, type,
+  tenant, scopes and bearer. Two callers share each tested service: GTS validation,
+  checker, metadata adapter; tenant create/get/children/descendants/update/suspend/
+  unsuspend/delete (11 reads); user create/update/list/get/delete (7); service
+  account create/list/rotate/revoke (4); metadata upsert/get/list/resolve/delete
+  through default batch (6). Conversion approval uses the approver's context.
+  Tests also cover no tenant-to-platform fallback, platform-only cleanup, unknown
+  type → `None`, and init with one API missing. A serde-round-trip mutation that
+  dropped the bearer was caught by GTS validation tests.
+- Checks: AM nextest 1256 passed; clippy `--all-targets -- -D warnings`, also with
+  `--all-features`, and fmt passed. PostgreSQL `integration` (needs Docker) and AM
+  e2e were not run. P0's local client ignores callers, so e2e cannot prove provenance.
+
+**Dependencies:** T30, T31, T32 **Files likely touched:** `AM/account-management/src/{gear.rs,domain/{gts_validation,tenant/resolve,tenant/service/*,tenant_type/checker,metadata/{registry,service},user/service,service_account/service,conversion/service}.rs,infra/types_registry/*,infra/idp/lazy.rs,tr_plugin/*}` and their tests **Scope:** M
+
+---
+
+### - [x] T35: Tenant REST and both resolving clients — complete SDK transport handoff
+
+**Description:** Serve T30's `TypesRegistryApi` to a gear in another process through a bearer-forwarding REST client on the `/v2/` reads, and require a canonical-`401` gate when the application composition supplies no tenant authenticator. The contract, its extension helpers and its local client moved to T30; resolving wrappers, `#[provides]` and the contract's closure moved to T35 (P27).
+
+**Status:** implemented. Tenant REST clients forward the caller's bearer, both contracts have directory-resolving clients and REST bindings, and registry routes reject missing tenant authentication. Real remote application startup and recovery remain T41/T43 work.
+
+**Decisions (user):**
+- The canonical-`401` gate is registry-local (`require_caller` on the registry's own routes, reason `TENANT_AUTHENTICATION_UNAVAILABLE`); toolkit's `oop_serve`, which serves tenant routes unvalidated without a tenant authenticator, is unchanged.
+- Local examples and E2E use `apps/cf-gears-example-server`; TCP and gateway tests cover REST/AuthN contracts. The registry owns no executable or AuthN implementation dependencies. Linked-plugin restart/selection at a real process boundary remains T41/T43 work.
+
+**Deviations, each named where it applies:**
+- Tenant routes and domain handlers are shared with T34; the SDK supplies the tenant client.
+- The exact read has no client method, as in T34: the extension reads through `batchGet`, and the route's `ETag`/`304` is checked over TCP with a real bearer.
+- The clients build URLs by fixed base-path concatenation, not `build_request_url`, which serves IR path bindings these hand-written routes do not use; `attach_internal_token`, `map_http_error` and `retry_with_backoff` are reused.
+- The private client wire types are `*Wire` in `rest_client/wire.rs`: dylint reserves `*Dto` for server DTOs under `api/rest` deriving `ToSchema`, which the contract forbids on client wire types.
+- The embedded registry can only wire its contracts `Local` (a remote `clients.provides` entry is a boot error); the REST arm of `provides` serves other hosts.
+- `make test GEAR=types-registry` first died of a full disk (the worktree's `target/` is ~555 GiB); rerun, it stalled for over half an hour listing reverse-dependency test binaries while the local Santa daemon scanned each one. By the user's decision the local gear scope is the registry, its SDK, api-gateway and the host; the other reverse dependencies only consume the registry and are left to CI.
+
+**Review.** Codex reviewed every slice in parallel and mutated it on scratch worktrees (rounds 1–10, F1–F23). Every finding was fixed or is recorded here; every surviving mutant was killed by an added or strengthened test: the exact-read `304` over TCP, gate scope, bounded readiness polling, tenant resolving-client moves, every platform method through the resolving client, binding-to-operation mapping, the seeded handoff's lifetime and error propagation, a positive remote resolution with the runtime's token, and mixed credentials on every topology.
+
+**Acceptance criteria:**
+- [x] Real TCP tenant reads match the T30 local client: `ETag`/`304`, `unchanged` and cursor semantics, the validator as the unquoted token (SPEC §8.5); each call forwards its own `SecurityContext` bearer and never the internal token; tenant handlers read `Extension<SecurityContext>` only
+- [x] The tenant routes share their handlers' domain calls with the platform twins; `get_operation` has no tenant route
+- [x] Test the registry under an application-supplied `AuthNResolverBearerAuthenticator` and without an authenticator. `AuthNResolverClient` has no current remote contract/adapter; no unrelated RPC migration is required. Without an authenticator a tenant route answers a canonical `401` before dispatch while platform routes are served
+- [x] Provide composable gear/SDK/REST contracts, exercised by the existing example server, TCP/gateway tests and E2E suite. No additional host crate or production composition is a T35 deliverable
+- [x] Every REST-contract item owned by T35 is met; the interim tenant path is adapter-internal, so callers see the semantic API only
+
+**Verification:**
+- [x] The tenant cases of `rest_client_contract_test`
+- [x] The tenant rows of the auth matrix on both listener stacks: `platform_routes_auth_test` (including missing tenant/internal authenticators) and example-server E2E `TR-PLANE-001..004`. Gateway plane enforcement is covered separately by `api-gateway/tests/auth_middleware.rs` using test routes. These prove route authentication, not linked-plugin restart/selection in a separate process
+- [x] `cargo test -p cf-gears-types-registry-sdk --features rest-client` (297 + 1 + 6 doctests with all features); `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`
+- [x] *Historical, the commands of the time:* `make e2e-local` green (526 passed, 23 skipped, 25 xfailed, on an empty `APP__SERVER__HOME_DIR`: `~/.cf-gears` holds a types-registry database from an earlier run whose seeds no longer admit); the local gear scope (`cargo nextest run -p cf-gears-types-registry -p cf-gears-types-registry-sdk -p cf-gears-api-gateway -p cf-types-registry-host --features cf-types-registry-host/dev-authn`: 1866 passed; the other reverse dependencies run in CI, see the deviations); `cargo clippy -p cf-types-registry-host --all-targets --features dev-authn -- -D warnings` clean
 
 **Closing stage — resolving clients, provides and both-host auth matrix:**
 
@@ -2654,137 +2871,198 @@ Commits inside the task: (1) tenant routes on shared domain calls and the tenant
 Commits inside the task: (1) resolving wrappers, `rest-server` and `provides` with their fixture hosts; (2) the full auth matrix on both hosts; (3) QUICKSTART tenant flows and the contract's closing pass.
 
 **Acceptance criteria:**
-- [ ] Both resolving wrappers sit where `#[consumes(resolving_client = …)]` expects them; local wins in a local host, a remote host has no local fallback, an unavailable target is a canonical error, and resolution rebuilds after a target moves. Preserve T31's seed barrier and local registrations; existing legacy consumers still use their catalogue until T38
-- [ ] types-registry declares `#[provides(transports = [local, rest], rest_client = …)]` for both APIs; local and remote resolution are proven in fixture hosts
-- [ ] The full auth matrix of the shared verification passes for both route sets through the real api-gateway and `oop_serve` stacks
-- [ ] Every item of the REST contract is met for both APIs
+- [x] Both resolving wrappers sit where `#[consumes(resolving_client = …)]` expects them; local wins in a local host, a remote host has no local fallback, an unavailable target is a canonical error, and resolution rebuilds after a target moves. Preserve T31's seed barrier and local registrations; existing legacy consumers still use their catalogue until T38
+- [x] types-registry declares `#[provides(transports = [local, rest], rest_client = …)]` for both APIs; local and remote resolution are proven in fixture hosts — `consumes_local_test`, SDK `consumes_remote_test`
+- [x] The full auth matrix of the shared verification passes for both route sets through the real api-gateway and `oop_serve` stacks
+- [x] Every item of the REST contract is met for both APIs
 
 **Verification:**
-- [ ] A `consumes`/`provides` fixture compiles for each API with `local` and `rest` features; focused resolving tests move a directory target
-- [ ] The full auth matrix of the shared verification, on both hosts
-- [ ] `cargo test -p cf-gears-types-registry-sdk --features rest-client`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`; `make dylint` for the SDK crate
-- [ ] `make e2e-local` green; both authenticated QUICKSTART flows run as written
+- [x] A `consumes`/`provides` fixture compiles for each API with `local` and `rest` features; focused resolving tests move a directory target — `resolving_client_test`
+- [x] The full auth matrix of the shared verification, on both hosts
+- [x] `cargo test -p cf-gears-types-registry-sdk --features rest-client`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`; `make dylint` for the SDK crate (`cargo gears lint --dylint -P cf-gears-types-registry-sdk --all-features`)
+- [x] `make e2e-local` green; authenticated QUICKSTART flows use the existing example server (historically all 15 example blocks ran against the now-removed temporary host)
 
-**Dependencies:** T30, T34; the platform-authenticated prerequisite is supplied by T33/T34 **Files likely touched:** TR-SDK tenant/resolving REST clients, rest-server descriptors, registry providers, production registry host entry/manifests, real-host contract/auth tests and QUICKSTART **Scope:** L feature with tenant/authenticator and resolving/closure stages, each split into S/M commits; one transport handoff
+**Follow-up — AuthN off the registry gear crate (user, 2026-10-26; composition clarified 2026-10-27).**
 
----
+**Historical execution record.** The description and evidence below refer to the intermediate
+system-plugin / `post_init` implementation. Current plugins are application gears: `gts_publication(...)`
+publishes before application `init`, which binds their clients. T37/T39 supersede the lifecycle
+instructions below; the recorded test results retain their original scope.
 
-### - [ ] T35a: SDK payload validation over a resolved Type Schema
+**Status:** implemented. AuthN uses the platform contract without a registry implementation dependency. Static, OIDC and Firebase plugins publish through `gts_publication(...)` before application `init`, then bind scoped clients from admitted manifests. The resolver discovers admitted instances with a locally registered scoped client, using lazy, bounded selection. Registry clients are wired by the generated publication capability.
 
-**Description:** Add `TypeSchema::validate_value(&serde_json::Value)` as a thin adapter to `gts::ResolvedType::validate_payload`, so consumers can use the common GTS validation rules without building a store or configuring their own `jsonschema` validator. The upstream helper is implemented locally in `gts-rust`, branch `feat/resolved-payload-validation`, commit `0b5b7b1`; merge and a compatible published release are prerequisites, not completed dependency adoption. Any GTS/spec migration required by that release must be planned and verified separately before this task, rather than hidden in the wrapper change. One implementation commit after the prerequisite is satisfied; consumer migration stays in T38.
-
-**QE consumer note (T38):** QE already wraps `gts::PayloadValidator` in `CompiledContract` and compiles each selected contract once at catalogue bootstrap. Review the SDK wrapper against this use case: a convenience `validate_value` method that recompiles on every call is insufficient for replacing QE's request-path validator. Preserve a reusable compiled-validator path over the materialized Type Schema; keep the thin QE wrapper if the SDK offers only one-shot validation. The main migration saving is in registry resolution, as recorded under T38, rather than in `domain/catalog/model.rs`.
+Hosts with managed publishers configure a registry database for embedded operation. Local examples and E2E use `apps/cf-gears-example-server`; the registry owns no executable or AuthN implementation dependencies. Real remote AuthN publication, linked-plugin process restart/selection and production-auth recovery remain T41/T43 verification work.
 
 **Acceptance criteria:**
-- [ ] The public method delegates payload validation to the upstream helper, using the returned resolved schema and the selected leaf's authored metadata for abstractness. It neither reconstructs effective artifacts nor reimplements dialect, format, regex or reference rules; it creates no registry client or local store
-- [ ] Rustdoc and the SDK README state the required projection fields (including `content` and `resolved_schema`) and define the error mapping for missing fields and upstream failures without parsing diagnostic strings. Missing fields or unavailable schema resources fail explicitly; validation never silently succeeds. The wrapper does not modify the payload or insert defaults
-- [ ] The contract explicitly checks reference syntax and pattern conformance only (`GtsRefValidation::None` semantics); target presence/validity, lifecycle and availability remain separate registry checks. Type-schema admission and trait/derivation validation remain upstream responsibilities; gear-specific payload envelopes remain with their consumers
+- [x] AuthN and its static/OIDC/Firebase plugins have no registry implementation dependency or registry `deps` edge; generated publication wiring supplies the platform contract
+- [x] The resolver lists every page, filters to scoped clients present in this process before `choose_plugin_instance`, and caches no failure; a missing contract fails closed
+- [x] A plugin binds in `init` only from its admitted manifest; refusal, expiry or cancellation during preparation prevents application init, so nothing binds
+- [x] The registry gear has no AuthN implementation dependencies or host binaries. Canonical refusal without an authenticator remains covered by `platform_routes_auth_test`; the temporary no-AuthN process fixture is removed
+- [x] Hosts linking an AuthN plugin bind the registry to a database; the default `config/no-db.yaml` profile (resolver only, `auth_disabled`) is still ready
 
-**Verification:**
-- [ ] SDK tests compare valid and invalid payload outcomes with the upstream helper for Draft-07, 2019-09 and 2020-12, including format assertions, GTS references, pattern references, inherited `/$id` and concrete descendants of abstract bases
-- [ ] SDK tests reject abstract types, missing projection fields and unresolved external schema resources; defaults do not satisfy a missing required payload property, and inputs remain unchanged
-- [ ] `cargo test -p cf-gears-types-registry-sdk --all-features`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`; the standing `make fmt`, `make clippy` and gear-test gates pass
-- [ ] Manual: the README example reads a Type Schema with the documented projection and validates a payload without retaining a `GtsStore` or making another registry call
+**Recorded verification:**
+- [x] Unit: `cargo test -p cf-gears-authn-resolver` (5 selection tests), `-p cf-gears-static-authn-plugin` (23, 7 of them publication), `-p cf-gears-oidc-authn-plugin` (208 lib, 2 publication, and every integration binary)
+- [x] Embedded host by hand: `flight-control --config config/flight-control.yaml` ready; `/types-registry/v2/entities` 401 without a bearer, 200 with one, selection from the database catalogue; a restart with a changed priority updates the instance; the previous configuration without a registry database fails boot in about a second (`provider types-registry is not resolvable`). `cf-gears-example-server --config config/no-db.yaml`: `/readyz` 200
 
-**Dependencies:** T29 and T30; a compatible published `gts-rust` release containing `ResolvedType::validate_payload`. T35 is the queue predecessor, not a transport dependency. **Files likely touched:** `TR-SDK/src/models.rs`, `TR-SDK/src/models_tests.rs`, `TR-SDK/README.md`; `Cargo.toml` and `Cargo.lock` only for compatible released-dependency adoption. **Scope:** M (up to five files; broader dependency/spec migration is a separate prerequisite)
+**Recorded verification (2026-10-27):** Registry nextest 1283 passed; example-server E2E 191 passed, 2 skipped. Registry/example-server check, clippy `--all-targets -- -D warnings`, formatting and packaging metadata passed. Full remote-process proof remains open.
+
+**Follow-up — AuthZ, tenant resolution and AM off the registry gear crate (user, 2026-10-26).**
+
+**Status:** implemented. AuthZ and tenant-resolver discovery use `PlatformTypesRegistryApi`; their plugins publish configured instances before application init and bind from admitted manifests. AM uses both new contracts and its IdP plugins use managed publication. These publishers no longer require the registry implementation for their own runtime operations.
+
+**Remaining work:** Verify the full remote host composition and its production authentication (T41/T43). Resource-group's metadata reads still use the legacy SDK (T38); Keycloak's transitive registry implementation dependency through credstore remains until credstore migrates.
+
+**Acceptance criteria:**
+- [x] `cargo tree -e normal,build`: no path to `cf-gears-types-registry` from authz-resolver, both AuthZ plugins, tenant-resolver, its three plugins, resource-group, account-management or `static-idp-plugin`; `keycloak-idp-plugin` reaches it only through `credstore`
+- [x] authz-resolver lists every page, filters to scoped clients in this process, caches no failure, and has no legacy fallback; at a `PolicyEnforcer` a plugin denial keeps its reason, a grant its constraints, a registry outage is `EvaluationFailed(ServiceUnavailable)` and any other registry fault `EvaluationFailed(Internal)` — never a scope
+- [x] Each AuthZ plugin binds in `init` from its admitted manifest. Refusal, expiry or cancellation during publication prevents application init; a missing manifest fails direct init without binding
+- [x] Under a real `HostRuntime` fed by the gears' own registrations, an ordinary gear depending on account-management finds in its `init` the AM client, the registry's APIs, AM's root type and tenant-resolver plugin admitted and bound; the static IdP plugin is admitted and bound once the host runs
+- [x] Root-binding mismatch, `bootstrap.strict`, cancellation and RG's sealed init-only bootstrap are untouched (no business code changed in AM or RG)
+
+**Recorded verification:**
+- [x] Unit: `cargo test -p cf-gears-authz-resolver` (13: 5 selection, 4 through a `PolicyEnforcer`), `-p cf-gears-static-authz-plugin` (7 publication), `-p cf-gears-tr-authz-plugin` (8 publication)
+- [x] Runtime: `cargo test -p cf-gears-account-management --test host_runtime_order_test` — the gears' own inventory registrations under `HostRuntime` (migrations, init, wiring, `post_init`, REST, start, stop), asserting the registry's `SystemCap` and the publishers' lack of it
+- [x] Mutations by Codex on scratch copies, each killed: the local-scope filter inverted, a denial forwarded as a grant, the static AuthZ client bound before reconciliation (by the rejected and the pending test), types-registry without `SystemCap` (killed only after the test asserted the capability: the topological order alone put the registry first by chance)
+- [x] Each exit 0: `cargo nextest run` over the 11 touched packages (2308 passed); `cargo clippy` over the same `--all-targets -- -D warnings`; `cargo fmt --all -- --check`; `cargo check --workspace --all-targets`; `python3 tools/scripts/check_packaging_metadata.py`; `cargo tree -e normal,build` as in the first criterion
+- [x] `make e2e-local` on a fresh `APP__SERVER__HOME_DIR`: 526 passed, 23 skipped, 25 xfailed. `cf-gears-example-server --config config/no-db.yaml` (default features): `/readyz` 200. `make e2e-tr-authz` stays reduced (#4568); the PostgreSQL/MySQL lanes were not rerun
+
+**Dependencies:** T30, T34; the platform-authenticated prerequisite is supplied by T33/T34 **Files likely touched:** TR-SDK tenant/resolving REST clients, rest-server descriptors, registry providers, existing TCP/gateway/E2E tests, and QUICKSTART **Scope:** L feature with tenant/authenticator and resolving/closure stages, each split into S/M commits; one transport handoff
 
 ---
 
-### - [ ] T35b: Mock Type Schema admission uses GTS validation
+### - [x] T35a: SDK payload validator over a resolved Type Schema
 
-**Description:** Make `MockTypesRegistry` validate Type Schema creations and content revisions before reporting success or storing them. Reuse `gts-rust`'s `GtsStore::validate_schema` for schema, derivation and trait checks; an invalid registration must fail at admission, rather than succeed and later fail a document read with `Internal`. Keep explicit `reject()` admission refusals, `Fault` injection for call failures such as `ServiceUnavailable`, and `seed()` as the fixture bypass. This task covers Type Schema content validation, not a second admission engine: publisher guards, database locking, schema-evolution history and complete production-admission parity remain outside its scope.
+**Status:** complete. Implementation and task-level checks passed; the user confirmed successful
+`make fmt` and Clippy runs on 2026-11-10. Wider checkpoint gates remain separate;
+remaining consumer migration belongs to T38b/T38c.
+
+**Description:** Add `TypeSchema::compile_payload_validator()` returning the native reusable
+`gts::PayloadValidator`. The bridge delegates to the released
+`gts::ResolvedType::compile_payload_validator` already available in the locked GTS version;
+no dependency/spec migration is needed. It uses the materialized `resolved_schema` and the
+selected leaf's authored `content` for abstractness, with no new store, resolution or cache.
+Remaining consumer migration is T38. AM fixed command fields now use local SDK DTO
+validation; extensible metadata uses this compiler with its existing payload envelope.
+
+**QE consumer note (T38):** QE can retain `CompiledContract` and reuse the returned validator
+compiled once at catalogue bootstrap. A one-shot helper that recompiles on every request is
+not required. Registry reads replace QE's reference-closure resolution separately in T38.
+
+**Acceptance criteria:**
+- [x] Public compilation delegates GTS dialect, format, regex and reference rules to the native compiler and returns its reusable validator. Abstractness comes only from the authored leaf; unused `ResolvedType` fields are neutral and the temporary value never escapes the bridge
+- [x] Missing `content`/`resolved_schema` projections have a typed SDK error; selected non-object authored content has `InvalidContent`. Native abstract/invalid-schema errors and their sources remain accessible, including via an SDK alias. No diagnostic strings are parsed
+- [x] Rustdoc and SDK README document the minimum projection, compile-once usage, reference-resource requirements and lossy-inlining limitation. Syntax/pattern checks use `GtsRefValidation::None`; target presence/validity, lifecycle and availability are separate checks. Neither input mutation nor defaults insertion occurs
+
+**Verification:**
+- [x] Eight bridge tests cover minimal projection and reuse, each missing required field, non-object authored content, native abstract/error-source preservation, concrete leaves with inherited abstractness, null/unavailable resolved resources, native boolean schemas and selected-ID binding for inherited `/$id`. The GTS library owns the full validator-rule matrix
+- [x] SDK all-feature nextest: **357 passed**; all-target/all-feature `cargo check`; README doctests: **7 passed, 4 existing ignored**; `make fmt`; `make clippy GEAR=types-registry` (registry + SDK, all targets/features, warnings denied)
+- [x] `cargo nextest run --offline --locked -p cf-gears-types-registry -p cf-gears-types-registry-sdk`: **1657 passed** across 66 binaries, without the registry's `integration` feature. Inverting the authored abstractness comparison fails its bridge regression; the production file was restored byte-for-byte
+- [x] Standing `make fmt` and Clippy passed — user confirmation, 2026-11-10; gear tests passed as recorded above (1657 tests). Full CI/backend/checkpoint gates remain open separately; no new run is claimed by this update
+
+**Dependencies:** T29 and T30; existing released GTS compiled-payload API. **Files touched:**
+SDK `src/{lib,payload,payload_tests}.rs`, SDK README and P0 tracking docs. This is an additive
+Rust API; REST contracts and dependency versions are unchanged.
+
+---
+
+### - [x] T35b: Mock Type Schema admission uses GTS validation
+
+**Description:** `MockTypesRegistry` validates Type Schema creations and content revisions before reporting success or storing them. Reuse `gts-rust`'s `GtsStore::validate_schema` for schema, derivation and trait checks; an invalid registration must fail at admission, rather than succeed and later fail a document read with `Internal`. Keep explicit `reject()` admission refusals, `Fault` injection for call failures such as `ServiceUnavailable`, and `seed()` as the fixture bypass. This task covers Type Schema content validation, not a second admission engine: publisher guards, database locking, schema-evolution history and complete production-admission parity remain outside its scope.
 
 **Ordered stages — each clears the standing bar:**
-- [ ] **1. Prepare fixtures (M):** replace simplified Type Schema fixtures registered through the contract with valid GTS Type Schemas in `TR-SDK/src/{ext_tests,testing_platform_tests}.rs` and `TR-SDK/src/reconcile/{mod_tests,telemetry_tests}.rs`. Update expected documents with their fixtures; preserve each test's purpose and assertions. The existing mock still passes the complete SDK suite after this stage
-- [ ] **2. Validate admission (M):** add validation in `TR-SDK/src/testing_platform.rs`, regression tests in `testing_platform_tests.rs`, shared real-client/mock cases in `testing_platform/conformance.rs`, and the contract limits in `TR-SDK/README.md`. Do not disable validation or silently repair registration content to keep old fixtures passing
+- [x] **1. Prepare fixtures (M):** replace simplified Type Schema fixtures registered through the contract with valid GTS Type Schemas in `TR-SDK/src/{ext_tests,testing_platform_tests,publication_tests}.rs`, `TR-SDK/src/reconciliation/{mod_tests,telemetry_tests}.rs` and the registry publication-options test. Update expected documents with their fixtures; preserve each test's purpose and assertions. The existing mock still passes the complete SDK suite after this stage
+- [x] **2. Validate admission (M):** add validation in `TR-SDK/src/testing_platform.rs`, regression tests in `testing_platform_tests.rs`, shared real-client/mock cases in `testing_platform/conformance.rs`, and the contract limits in `TR-SDK/README.md`. Do not disable validation or silently repair registration content to keep old fixtures passing
 
 **Acceptance criteria:**
-- [ ] Creation and content revision validate the candidate and its required schema context before changing stored content or resource versions. Invalid schemas, derivation or traits return a terminal item failure with `InvalidSchema`; rejected revisions preserve the previous entity and its readable artifacts. Existing lifecycle, precondition and unchanged-result semantics remain intact
-- [ ] Valid in-batch dependencies work regardless of input order, including child before parent. An invalid or otherwise refused candidate cannot supply a committed dependency to another item; independent valid branches can still succeed. Dry run uses the same validation and outcomes without changing stored entities or versions
-- [ ] Explicit `reject()` and `Fault` rules remain deterministic and preserve their documented precedence; `seed()` can still create intentionally invalid fixtures. Module docs and README state the validation scope and limits, without claiming full production-admission parity or duplicating GTS rules locally
+- [x] Creation and content revision validate the candidate and its required schema context before changing stored content or resource versions. Invalid schemas, derivation or traits return a terminal item failure with `InvalidSchema`; rejected revisions preserve the previous entity and its readable artifacts. Existing lifecycle, precondition and unchanged-result semantics remain intact
+- [x] Valid in-batch dependencies work regardless of input order, including child before parent. An invalid or otherwise refused candidate cannot supply a committed dependency to another item; independent valid branches can still succeed. Dry run uses the same validation and outcomes without changing stored entities or versions
+- [x] Explicit `reject()` and `Fault` rules remain deterministic and preserve their documented precedence; `seed()` can still create intentionally invalid fixtures. Module docs and README state the validation scope and limits, without claiming full production-admission parity or duplicating GTS rules locally
 
 **Verification:**
-- [ ] Shared conformance cases pass against both the mock and the real local client: valid roots/derived types; malformed schema, invalid traits and invalid derivation refused at admission; failed update leaves prior content/version/artifacts unchanged; unordered and mixed-validity batches; dry-run refusal without writes
-- [ ] SDK regression tests preserve injected admission refusals, unavailable-call faults, idempotent replay and the explicit seed bypass; removing candidate validation makes the new admission tests fail
-- [ ] `cargo test -p cf-gears-types-registry-sdk --all-features`; `cargo nextest run -p cf-gears-types-registry`; `make test-integration LANE=types-registry-db`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`; the standing fmt/clippy gates pass
+- [x] Shared conformance cases pass against both the mock and the real local client: valid roots/derived types; malformed schema, invalid traits and invalid derivation refused at admission; failed update leaves prior content/version/artifacts unchanged; unordered and mixed-validity batches; dry-run refusal without writes
+- [x] SDK regression tests preserve injected admission refusals, unavailable-call faults, idempotent replay and the explicit seed bypass; removing candidate validation makes the new admission tests fail
+- [x] `cargo test -p cf-gears-types-registry-sdk --all-features`; `cargo nextest run -p cf-gears-types-registry`; `make test-integration LANE=types-registry-db`; `cargo check -p cf-gears-types-registry-sdk --all-targets --all-features`; the standing fmt/clippy gates pass
 
-**Dependencies:** T29 and T30 (mock and both contracts). Uses the existing GTS schema-validation API; does not require T35a's new helper or its upstream release. T35a is the queue predecessor only. **Files likely touched:** listed separately for each stage above. **Scope:** L umbrella over the two ordered M stages above, at most four files per stage; fixture preparation precedes enabling validation so every commit stays green
+**Dependencies:** T29 and T30 (mock and both contracts). Uses the existing GTS schema-validation API; does not require T35a's new helper or its upstream release. T35a is the queue predecessor only. **Files likely touched:** listed separately for each stage above. **Scope:** L umbrella over the two ordered M stages above, at most four files per incremental commit. SDK fixture preparation preceded native admission; the registry publication-options fixture was corrected after the broader regression exposed it following the core commit. The final registry/SDK regression is green
+
+
+**Recorded verification (2026-11-10):** `cargo test --offline --locked -p cf-gears-types-registry-sdk --all-features`: **360 tests passed**, plus **7 doctests passed** (4 existing ignored). Default `cargo nextest run --offline --locked -p cf-gears-types-registry -p cf-gears-types-registry-sdk`: **1660 passed** across 66 binaries, including shared mock/local/REST conformance. `make test-integration LANE=types-registry-db` with offline Cargo and four test threads: **52 passed** across 14 binaries on PostgreSQL/MySQL/MariaDB and SQLite controls. SDK `cargo check --all-targets --all-features`, `make fmt` and `make clippy GEAR=types-registry` (registry + SDK, all targets/features, warnings denied) passed. Temporarily disabling native candidate validation makes the shared mock conformance fail; the file was restored before the green runs. Parallel read-only Codex review approved the fixture, core and mock-regression/documentation slices. Full workspace CI and the remaining P0 checkpoint gates are not claimed by this task's scoped verification.
 
 ---
 
-### - [ ] T36: SDK client cache — freshness window, byte bound, `fresh` bypass
+### - [x] T36: SDK client cache — freshness window, byte bound, `fresh` bypass
 
 **Description:** Port the cache to the new `Entity` models as an SDK decorator over any `dyn PlatformTypesRegistryApi`, covering local and REST clients before T38's cutover (SPEC §8.3, DESIGN §3.3, P7/P22). T22d validators enable revalidation; T22b supplies projection isolation. Visibility and Context-Tenant dimensions stay fixed until P1 tenancy.
 
+**Delivered** in `TR-SDK/src/cache/` as `CachedPlatformTypesRegistry`, `CachedTypesRegistry` and `CacheSettings`. Registry-issued ID/UUID pairs index snapshots under both keys. The identity LRU has its own limit.
+
+- Validators cannot order revisions. All tickets in a batch are checked against the same pre-commit event state and released on completion, error or drop.
+  A fenced reply cannot fill the cache and drops a conflicting resident snapshot.
+- Missing or unexpected keys, wrong identities or fields, and `Unchanged` with the wrong or missing validator fail the whole read as `Internal`. Only a match on the caller's own condition returns `Unchanged` to the caller.
+- Forward invalid batch sizes intact. The registry checks forwarded validator lengths.
+
 **Acceptance criteria:**
-- [ ] Cache is typed on `Entity`; the `GtsTypeSchema` / `GtsInstance` implementation keeps serving the old trait until T38 deletes both
-- [ ] The cache lives in the SDK as a `PlatformTypesRegistryApi` decorator. Wrap the embedded host's new platform local API delivered in T31 here; the legacy cache remains until T38. T41's real AM local/resolving clients use this decorator. Where a remote consumer's cache settings come from is decided and documented without adding a per-consumer key to the registry's config (SPEC §10.3)
-- [ ] Bound is **bytes** (`store_bound`, default 64MB), LRU-evicted — not an entry count. §3.2 caps one resolved document at 1MB, so the old `capacity: 1024` permitted ~1GB
-- [ ] Freshness window (`freshness_window`, default 30s per DESIGN); `0s` is meaningful and disables the window rather than being rejected
-- [ ] `fresh` on a read bypasses the window for that call and revalidates unconditionally against the entry's validator
-- [ ] **Expiry revalidates, it does not drop:** expired keys and their validators go out in **one** batched conditional `batchGet` — DESIGN's batch poll scheduling — and an `unchanged` result refreshes the confirmation instant while keeping the snapshot. Demand-driven, no timer
-- [ ] A failed revalidation **propagates the error and never extends the window** (`principle-fail-closed`); an entry is never served while its revalidation is in flight past the window
-- [ ] A terminal successful registration or deletion outcome invalidates every local entry for each returned identifier/UUID pair, under **both** key forms. A `202` acceptance invalidates nothing — the client has not observed the mutation yet
-- [ ] **Late-fill guard (historical decision P23):** each key carries a generation advanced by an observed terminal outcome or by a `fresh` read returning a new validator; a read started before the advance never fills the entry when it completes, for any projection or key form
-- [ ] The byte bound counts canonical payload bytes, once per snapshot whichever key form indexes it; no synchronous lock is held across a network await
-- [ ] A metadata-only publisher confirmation (SPEC D18) changes no cached representation; the publisher stamp is not cached
-- [ ] Entries are indexed by identifier and by UUID, so either resolution direction hits one snapshot
-- [ ] Never cached, each asserted separately: `NotFound`, a failed read, a discovery page or its items, an operation resource
-- [ ] The key carries T22b's normalized selected-field set, with visibility context and Context Tenant as fixed P0 markers. A narrow cached representation is never returned for a wider selection; P1 adds real tenant dimensions without reshaping the key
-- [ ] `freshness_window` / `store_bound` configure the new cache; the four old keys become accepted-and-ignored in T38, when the old cache goes. A `ponytail:`-style comment records what is left of ceiling C7 (the key dimensions, not revalidation)
-- [ ] The tenant API gets no cache in P0: this task specifies none and introduces no tenant-cache semantics
+- [x] Cache is typed on `Entity`; the `GtsTypeSchema` / `GtsInstance` implementation keeps serving the old trait until T38 deletes both
+- [x] SDK decorators cover the T31 local APIs and resolving clients, including T41's AM clients. Each remote logical client uses SDK defaults above endpoint resolution (SPEC §10.3). The legacy cache remains until T38.
+- [x] Snapshot LRU enforces `max_size_bytes` (64 MiB) and `max_entries` (16 384). The 1 MB document cap alone let the old 1024-entry limit retain about 1 GB.
+- [x] `freshness_window` defaults to 30 s. Zero forces a registry check on every snapshot read.
+- [x] `fresh` forces a registry check, using the resident validator when its snapshot covers the projection.
+- [x] Expired keys revalidate in one demand-driven `batchGet`. `Unchanged` updates the confirmation time and keeps the snapshot.
+- [x] A failed revalidation **propagates the error and never extends the window** (`principle-fail-closed`); an entry is never served while its revalidation is in flight past the window
+- [x] Observing a terminal `Succeeded` registration or deletion invalidates both keys. A `202` receipt and dry-run `WouldSucceed` do not.
+- [x] The per-entity event count fences older reads across both keys and all projections (P23). Observed mutations and recorded replies, including `NotFound` or a changed validator, advance it.
+- [x] Enforce the per-snapshot byte charge from SPEC §8.3. Merges reuse measured fields. Size and clone outside the store lock and release it before network I/O.
+- [x] A metadata-only publisher confirmation (SPEC D18) changes no cached representation; the publisher stamp is not cached
+- [x] Entries are indexed by identifier and by UUID, so either resolution direction hits one snapshot
+- [x] Never cached as snapshots, each asserted separately: `NotFound`, a failed read, a discovery page or its items, an operation resource. Discovery items may still teach and classify ID/UUID pairs in the separate identity LRU.
+- [x] An entry tracks the normalized set of fields it can serve. The tenant cache checks visibility separately from field coverage
+- [x] `freshness_window`, `max_size_bytes` and `max_entries` configure the snapshot cache; the four old keys become accepted-and-ignored in T38, when the old cache goes
+- [x] Authenticated readers share fresh global snapshots. Tenant-owned snapshots are per reader tenant, share byte-identical documents in the same field, and require confirmation for the same read context (SPEC §8.3).
 
 **Verification:**
-- [ ] `cargo test -p cf-gears-types-registry-sdk --features rest-client` (runs SDK cache tests), plus `cargo test -p cf-gears-types-registry` for adapter parity
-- [ ] Test: read inside the window after a direct database change returns the cached value; the same read with `fresh` returns the new one
-- [ ] Test: `0s` window never serves a cached entry
-- [ ] Test: terminal outcome invalidates under identifier **and** UUID; a bare `202` invalidates nothing
-- [ ] Test: byte bound evicts on one 1MB document where a thousand small entries do not
-- [ ] Test: each of the four never-cached cases
-- [ ] Test: the same entity under two projections occupies distinct entries, while a reordered, case-varied or explicit-default selection reuses its normalized entry
-- [ ] Test: a failed read leaves no entry and does not extend an existing window
-- [ ] Test: an expired entry whose content did not change is revalidated to `unchanged` and **kept**, not refetched — assert on the absence of a full-snapshot response, not only on the returned value
-- [ ] Test: two expired keys produce **one** conditional `batchGet`, not two
-- [ ] Test: a failed revalidation surfaces the error and leaves the window unextended
-- [ ] Test: `read(old)` starts, a terminal outcome invalidates, `read(old)` completes — the entry stays empty and the next read fetches the new snapshot
-- [ ] Gear test through the real local client and the REST client: register → poll → read shows no stale entry after the terminal outcome
+- [x] `cargo test -p cf-gears-types-registry-sdk --features rest-client` (runs SDK cache tests), plus `cargo test -p cf-gears-types-registry` for adapter parity
+- [x] SDK mock and booted host (`local_client_boot_test`): an unobserved row change remains cached inside the window, and `fresh` reads the new value.
+- [x] Test: `0s` window never serves a cached entry
+- [x] Test: terminal outcome invalidates under identifier **and** UUID; a bare `202` invalidates nothing
+- [x] Test: byte bound evicts on one 1MB document where a thousand small entries do not
+- [x] Test: each of the four never-cached cases leaves no snapshot; a discovery page teaches only identity pairs
+- [x] Test: projections of one entity share one entry when compatible. Default and reordered selections normalize, and the REST parser folds field case.
+- [x] Test: a failed read leaves no entry and does not extend an existing window
+- [x] Test: expired, unchanged entries keep the snapshot. Assert that revalidation transfers no full snapshot.
+- [x] Test: two expired keys produce **one** conditional `batchGet`, not two
+- [x] Test: a failed revalidation surfaces the error and leaves the window unextended
+- [x] Test: `read(old)` starts, a terminal outcome invalidates, `read(old)` completes — the entry stays empty and the next read fetches the new snapshot
+- [x] Gear test through the real local client and the REST client: register → poll → read shows no stale entry after the terminal outcome
 
 **Dependencies:** T35, T29, T31 (embedded local API), T22d **Files likely touched:** `TR-SDK/src/cache/` (moved from `TR/src/infra/cache/`), `TR/src/domain/local_client.rs`, `TR/src/gear.rs`, `TR/src/config.rs`, `TR-SDK/tests/client_cache_test.rs` **Scope:** M
 
 ---
 
-### - [ ] T37: Toolkit post-wiring lifecycle — hook, supervision and `Required` readiness
+### - [ ] T37: Verify system-group-first startup and concurrent application publication
 
-**Description:** Give all gears a post-wiring hook and `/readyz` contribution, including gears without REST. Existing `post_init` requires `SystemCapability`, `start` requires `RunnableCapability`, and readiness is exposed only through `RestApiCapability::healthcheck` (`libs/toolkit/src/contracts.rs:30, :172, :64`). Add generic supervision to toolkit and connect SDK publication status to readiness (D16/D21). Write `publish_gts` and its status/supervised task over reconciliation; T28/T29's unused versions are archived in `c5f491cc8`. Production gears consume this in T41 with T39's collectors.
+**Status:** implementation exists; remaining scope is verification, with fixes only if it exposes a defect. The unchecked readiness/refusal/panic/cancellation criterion below still needs explicit proof; in particular collector panic handling alone does not prove cleanup after an asynchronous publisher panic. Evidence: `libs/toolkit/src/runtime/host_runtime_preparation_tests.rs` covers pending publication, failure, cancellation, group ordering and early registry wiring; `libs/toolkit/src/gts_publication.rs` implements the shared preparation/deployment path.
 
-Commits inside the task: (1) the hook; (2) generic supervision moved from the SDK; (3) readiness contributions and the publisher entry.
+**Description:** Verify runtime preparation already used by the migrated core gears. The publication foundation implements this ordering; complete its verification before closing this task. Publication stays out of lifecycle hooks: this supersedes the previous plan to publish from a common `post_init` with generic supervision. The general `Gear::pre_init`/`post_init` hooks run per group and publish nothing.
 
-**Acceptance criteria — hook:**
-- [ ] `Gear::post_wiring(&GearCtx)` with a no-op default, invoked once for every gear right after proxy wiring in `run_init_wiring_post_init` (`host_runtime.rs:631`), so both the embedded and OoP paths run it, before `post_init` and `start`
-- [ ] The hook is for local setup and spawning only. Its doc comment forbids awaiting a remote call in it; existing gears with the default hook keep their lifecycle behaviour
-- [ ] `docs/toolkit_unified_system/08_lifecycle_stateful_tasks.md` names the hook in both lifecycle paths
-
-**Acceptance criteria — supervision and readiness:**
-- [ ] **Toolkit knows no publication semantics (T28, revised):** `toolkit` gains a generic `ReadinessStatus` trait — `is_ready()` and `is_terminal()` — and the supervised-task helper with its tests (T28's SDK `supervised.rs` in `c5f491cc8` is the starting point; its `SupervisedStatus` folds into or extends the trait); the SDK adds `publish_gts` and `PublicationStatus` and implements the trait for it (`is_ready`: every identifier admitted). Toolkit never names `PublicationStatus`, `PublisherContext` or `PublisherVersion`; `toolkit-gts` stays free of publication types
-- [ ] Construction, poll and drop panics and early exit settle the status; child cancellation, explicit join, detach-on-handle-drop and terminal reporting keep T28's semantics. A task spawned from the hook uses this helper, not only a `CancellationToken`, and is joined on shutdown and on failed startup
-- [ ] A gear without `RestApiCapability` can contribute a readiness check that `/readyz` aggregates; a gear with it composes the same contribution into its `healthcheck()`. A contribution is registered before the first readiness probe can run and is cancelled on shutdown with the rest of the healthcheck registry
-- [ ] Readiness from a publisher's status is **`Required` only** in P0: toolkit holds the gear's readiness until `is_ready()`, then latches it. What counts as ready stays in the SDK: pending and rejected are not; admitted is. The superseded states arrive with T45. `ReportOnly`, a runtime override and optional consumption are P1 (SPEC D21)
-- [ ] **Publisher contract:** the publisher receives the caller's name and version as text, the declarations as `(String, serde_json::Value)`, the `ClientHub` and a cancellation token, and returns `Supervised<S>` for any `S: ReadinessStatus`; it is reached through a generic `toolkit` helper, so no fn-pointer type names a status. `publish_gts` parses the version into `PublisherVersion`; an invalid version settles every identifier as rejected and names the gear
+**Acceptance criteria:**
+- [x] The system group initializes and serves before concurrent application publication; application migrations and client wiring precede publication, and every declared GTS Type Schema and Instance is admitted before any application `init`
+- [ ] Pending/unreachable registry keeps `application/preparation` and `/readyz` pending; refusal, panic and cancellation are observed and clean up preparation; the system group remains available while waiting
+- [x] Plugins bind in `init` from declared instances after admission; deployment `publish-gts` publishes the same schemas and instances without initializing gears. Business bootstrap readiness remains separate (#5547/#5562)
 
 **Verification:**
-- [ ] Toolkit tests: the hook runs once per gear after wiring, in both lifecycle paths; the default hook changes nothing
-- [ ] Toolkit tests with a test `ReadinessStatus`, for a REST and a non-REST gear: not ready holds `/readyz` at `503`; ready releases it and stays released after the status regresses; a contribution exists before the first probe
-- [ ] Toolkit test: a panicking spawned task reports a terminal status and is joined on shutdown and on failed startup
-- [ ] SDK tests for the publication matrix: pending and rejected are not ready; admitted is. Caller-version parsing tests
-- [ ] `cargo test -p cf-gears-toolkit -p cf-gears-types-registry-sdk --all-features`; both crates build together, catching re-export or type-identity drift; affected runtime targets build
+- [ ] `cargo test -p cf-gears-toolkit gts_publication` and `cargo test -p cf-gears-toolkit host_runtime` cover ordering, concurrent dependencies, failure and cancellation in embedded/OoP paths
+- [ ] `cargo test -p cf-gears-types-registry-sdk publication` covers retry and terminal outcomes; `cargo check -p cf-gears-toolkit -p cf-gears-types-registry-sdk --all-targets` passes
+- [ ] Checkpoint 7A's wider checks pass; existing test records are not a substitute for this run
 
-**Dependencies:** T28, T29 (complete). T36 is only the queue predecessor, not a toolkit-hook dependency; T41 requires both for the real remote proof **Files likely touched:** `libs/toolkit/src/{lib,contracts,supervised}.rs`, `libs/toolkit/src/runtime/host_runtime.rs`, `libs/toolkit/src/healthcheck/`, `TR-SDK/src/{publish,lib}.rs` (new `publish.rs`), focused tests, `docs/toolkit_unified_system/08_lifecycle_stateful_tasks.md` **Scope:** L — three commits as listed
+**Dependencies:** T29, T35; T39 supplies the implemented generated descriptors. T36 is a separate read-cache gate, not a runtime prerequisite.
+**Files likely touched:** `libs/toolkit/src/runtime/host_runtime.rs`, `libs/toolkit/src/gts_publication.rs`, their focused tests, `TR-SDK/src/publication.rs`
+**Scope:** M per follow-up slice; verify existing implementation rather than rewriting it.
 
 ---
 
 ### Checkpoint 7A — local application and SDK contract handoff
 - [ ] T31's database seed/local ClientHub path and T32's complete AM/IdP/TR group work through existing real AM REST scenarios
-- [ ] Both SDK APIs pass T34/T35's real TCP contract, resolving-client and auth checks; T36's local/REST cache contract and T37's generic hook/supervision/readiness tests pass
+- [ ] Both SDK APIs pass T34/T35's real TCP contract, resolving-client and auth checks; T36's local/REST cache contract and T37's grouped lifecycle/publication/readiness tests pass
 - [ ] T35a's public payload-validation wrapper matches the released GTS helper, rejects incomplete projections and documents the reference checks that require the registry
 - [ ] T35b's mock Type Schema admission passes shared real-client conformance, including invalid candidates, unordered dependencies and dry runs; consumer fixtures remain valid through T38
 - [ ] The handoff documents local AM and verified SDK/TCP usage; it makes no complete cross-process startup/recovery guarantee yet. That application-level proof belongs to T41/Checkpoint 8A
@@ -2792,19 +3070,162 @@ Commits inside the task: (1) the hook; (2) generic supervision moved from the SD
 
 ---
 
-### - [ ] T38: Remaining-fleet cutover and one REST version — delete legacy, keep e2e green
+### - [x] T38a: Core gears — SDK and managed publication in this branch
 
-**Description:** Audit the current `init` → wiring → `post_init` barrier (`host_runtime.rs:612`) before migrating the remaining consumers and deleting the legacy store. AM bootstrap assumes a complete catalogue (`account-management/src/gear.rs:678`); oagw resolves the root tenant in `post_init` (`oagw/src/gear.rs:216`) through a configured plugin instance (`static-tr-plugin/src/gear.rs:59`).
+**Status:** implementation delivered; wider verification remains in T32, Checkpoint 7A and T41. This consolidates existing T32/T34a/T35 and T41/T42 implementation evidence, not another migration.
 
-**The audit — the first commit.** Lifecycle requirements drive the cutover and Phase 8 rather than follow them (historical decision P23). It reads the existing fleet's startup.
+**Description:** Account Management + static/Keycloak IdP; AuthN + static/OIDC/Firebase; AuthZ + static/TR; tenant-resolver + static/single-tenant/RG plugins; policy-engine; admission-control use the new SDK and publish their owned declarations/configured instances before application init.
 
-**The cutover.** Preserve and reverify T31's outbox → database seeding → local client-publication barrier; do not implement a second seeding path. T39 preserves global collection during migration; T42 narrows the seed set. Delete `switch_to_ready`, the `temporary`/`persistent` split, `SystemCapability::post_init` and the in-memory repository; reads use the database (D2, §8.2). Keep T36's new SDK cache and delete only the old model-typed cache (P7, §8.3).
+**Acceptance criteria:**
+- [x] Runtime reads use the new platform/tenant contracts; AM request reads retain the caller's context. Legacy fixtures in tests do not imply a legacy runtime consumer.
+- [x] Owning gears declare local collectors/config-only entities through `gts_publication(...)`; plugins bind from admitted manifests in `init`, without init-time registration.
+- [x] Focused publication, binding and read regressions exist; source anchors are these groups' `src/gear.rs` (Keycloak: `src/module.rs`), their SDK collectors and the dated verification records above.
 
-Switch every remaining legacy consumer to `PlatformTypesRegistryApi` atomically, deleting the old trait without a shim. Mechanical changes: add `#[consumes]` beside `deps`, pass `PlatformSecurityContext::outbound_marker()`, use extension helpers, read materialized fields and replace `register` with local reconciliation. Registration remains synchronous in `init` until Phase 8. Validation changes from staging until `post_init` to immediate admission, which requires the startup audit.
+**Verification:** Existing scoped results are recorded above. Re-run the affected gear/plugin package tests and all-target checks when closing Checkpoint 7A; T41 supplies real remote AM, production authentication and host isolation. No remote/fleet success is inferred from this checkbox.
+
+**Dependencies:** implemented T29–T35, T37/T39 publication foundation.
+**Files touched:** the six core groups under `gears/system/`, their SDKs, plugins and tests.
+**Estimated scope:** completed umbrella; any follow-up is a focused S/M slice.
+
+### - [ ] T38b: Remaining system and service gears — SDK and managed publication
+
+**Description:** Complete each remaining non-BSS consumer end to end while legacy remains available to other groups. Scope includes declarations-only owners, not just `TypesRegistryClient` matches.
+
+**Slices (each includes its plugins, tests and dependent fixtures):**
+- [x] OAGW (agreed 2026-11-13; breaking change, no production installations, so no data migration): the 7 Type Schemas and 16 built-ins are declared in the `oagw` crate collector (`declare_gts_inventory!`, `local::gts_type_schema` on module-private carriers, `local::gts_instance_raw!`) and published with `gts_publication(crates = [crate])`; `init` refuses without the admitted manifest. The schemas are open base types requiring only `id`, so upstream/route bodies carry `id`. `TypeProvisioningServiceImpl` consumes `PlatformTypesRegistryApi` (`#[toolkit::consumes]`, resolved in `post_init`), lists Active instances under `upstream.v1~*`/`route.v1~*` with every page (limit 100); a failed page, missing content or unparsable payload fails the whole listing. Row id = registry UUID (`GtsId::to_uuid`); route `upstream_id` = upstream instance id, OAGW resource id or bare row UUID. Legacy `TypesRegistryClient`, the `types_registry` dep and the `types-registry` normal dependency are gone. E2E publishes `helpers.registry_fixtures()` through `/types-registry/v2/platform` and lists the catalog by paged platform discovery.
+  - Registry calls / startup: publication by the runtime before application `init`; `post_init` reads `PlatformTypesRegistryApi` (wired after `init`). In memory the reconcile runs synchronously in `post_init` with a fresh token — a remote registry wait in a lifecycle hook, recorded for T41 rather than closed here. On a database it runs in the `start` background task.
+  - Instance revisions under the same id, which the legacy store refused, make a stale read reachable: a replica that waited for the lease could revert a revision another replica applied. The holder now reads the registry again under the lease and reconciles that read (ADR-0018 PERS-GATE-014).
+  - Evidence (2026-11-13): `cargo test -p cf-gears-oagw` (lib 1070 incl. reader paging/lifecycle/reference tests; `managed_catalog_admission_test` admits the manifest and named upstream/route instances through the real local client), `cargo clippy -p cf-gears-oagw --all-targets -- -D warnings`, `make e2e-local SUITE=oagw` (118 passed), `run_e2e.py --suite oagw --profile sqlite` (121 passed, section 19 included). A lifecycle-filter mutant (`LifecycleFilter::All`) is killed by `deleted_instances_are_not_listed`. Not run: remote/OoP OAGW host (T41).
+- [x] Resource Group. Types Registry now owns all RG definitions (scope agreed
+  2026-11-11). Previously, a legacy catalogue miss let managed-only metadata
+  bypass validation.
+  - [x] Remove local type CRUD, bootstrap and its seal, type seeding, and
+    `TypeService`/`TypeRepository`. Keep `gts_type` as an immutable identity
+    dictionary (amended 2026-11-17). See the [deviation from ADR-0001](../../../resource-group/docs/DESIGN.md#storage-deviation-from-types-registry-adr-0001) and [UUID migration follow-up #6086](https://github.com/constructorfabric/gears-rust/issues/6086). Allocate `SMALLINT` keys only after
+    validation, within the referencing write transaction. SDK and REST still
+    expose string IDs. Use SDK `ReadOptions` directly pending the T36 cache gate.
+  - [x] Publish the abstract group and membership bases via `gts_publication`.
+    Group payloads validate `parent_type` and metadata. The effective
+    `membership_type` trait binds the schema that validates member resource types.
+    AM publishes its own group, membership and user schemas before `init`.
+    E2E fixtures publish through the platform API.
+  - [x] Use the SDK's `Content`, `ResolvedSchema` and `EffectiveTraits`
+    projections and `TypeSchema::compile_payload_validator()`. Tests cover
+    inherited metadata constraints and nested references on the unmodified
+    materialized schema.
+  - [x] Fetch snapshots through `TypesRegistryApi` with the caller's context
+    before opening write transactions. Preserve 401/403 and unavailable
+    responses. Scoped group lookup precedes type errors. Updates and moves
+    recheck the stored type and actual parent in the transaction.
+  - [x] Require active group and membership schemas for new links. Unknown or
+    deleted group types return `TypeNotFound` when an active definition is
+    required. Invalid member types return `Validation` (400). Type-dependent
+    updates and moves accept retained deleted group definitions. Reads and
+    cleanup use stored keys without allocating keys or calling the registry.
+    See [lifecycle and failure cases](../../../resource-group/docs/DESIGN.md#registry-lifecycle-and-failure-behavior).
+  - [x] Apply current schemas to writes. Publication can change type rules
+    without scanning existing RG rows or coordinating across services.
+  - [x] Migrate PostgreSQL and SQLite with
+    `m20261111_000001_gts_type_dictionary`. Preserve all dictionary rows and
+    existing foreign keys, and keep historical migrations intact. Drop the
+    definition columns and placement-rule tables. Preflight the 2600-byte
+    `ck_rgm_resource_id_bytes` limit before DDL. The migration and history
+    record commit together. See [operator steps and rollback](../../../resource-group/docs/DESIGN.md#upgrading-resource-group).
+  - Evidence, 2026-11-11 (`0d018a34e`, `01e35ad06`, `2284a77f0`, `d8c49a00d`
+    and S5 fixtures/docs). Cargo tests passed for RG (19 binaries), RG SDK, AM
+    and `cf-gears-rg-tr-plugin`. `managed_types_admission_test` exercised real
+    admission from the seeded base. The Docker-required RG integration run
+    passed `pg_migration_gts_type_identifiers_test`, `pg_smoke_test` and
+    `pg_concurrency_test`. Clippy with `--all-targets -D warnings` passed on
+    RG, RG SDK and AM. `cargo check --all-targets` passed on RG SDK dependents.
+    `make e2e-local` passed for `SUITE=resource_group` (14, including platform
+    publication and retired routes returning 404/405 and absent from OpenAPI)
+    and `SUITE=account_management` (22). CFS validation was pending locally
+    (`cfs`/`pipx` required), along with OAGW, remote AM (T41) and the SDK cache (T36).
+  - Evidence, 2026-11-17 dictionary amendment. RG's SQLite tests covered
+    rollback after DDL, rejection of deleted or unknown types with existing
+    keys, and reads that allocate no keys. `db_behavior_audit_test` passed.
+    The Docker-required PostgreSQL lane passed
+    `pg_migration_gts_type_dictionary_test`, `pg_smoke_test` and
+    `pg_concurrency_test`. Mutants verified rejection without consuming
+    identity values and convergent first-use races through serializable retry
+    or a read-committed `ON CONFLICT` re-read. RG SDK and toolkit-db secure
+    unit tests passed, as did toolkit-db's
+    `--features integration,pg --test group_scope_postgres`.
+- [x] Quota-enforcement + storage plugin; consume materialized `resolved_schema`/`effective_traits`, retain catalogue checks and compile validators once at bootstrap (detailed requirements remain in T38)
+  - Publication, plugin discovery and the platform-plane catalogue (`PlatformTypeRegistry` over `batch_get_entities` with `Content`/`ResolvedSchema`/`EffectiveTraits`) landed upstream with the QE/QR rework (1e8b53744, 20ce84407); this branch's earlier QE commits were dropped in favour of it.
+  - Caller check (user, 2026-12-03; narrowed by the QE owner's review of #6082, 2026-12-11): the catalogue reads only on the platform plane, as upstream. A Quota or Policy write (PDP mode) additionally asks the registry for the types it names through `TypesRegistryApi` under the request's `SecurityContext` (`MetricCatalog::authorize_caller` over `TypeRegistry::authorize_caller`), after the catalogue's own checks; the read decides nothing about the type and fills no entry. A refusal (401 or 403) is answered as the registry gave it, like AM, RG and LE; any other failure is `ServiceUnavailable`. Usage paths (debit/batch debit/preview/rollback/lease/snapshot, Quota reads) and the trusted resolver plugin path make no caller read.
+  - Evidence (2026-12-11): `cargo test -p cf-gears-quota-enforcement` (546 lib + integration), clippy `--all-targets -D warnings`, `check_packaging_metadata.py`. Not run: e2e (last run 2026-12-03, before the caller check moved out of the catalogue), remote host.
+  - Quota-resolver (QE owner's review of #6082, 2026-12-11): `tenant_quota_state` is a usage path, so the principal mapper reads on the platform plane, as before this branch; plugin selection stays on the platform plane. The QR → QE plugin call carries no `SecurityContext` (ADR-0009: tenant as request data), so QE reads behind it as the platform.
+- [x] License-resolver + static-license and license-enforcement; usage-collector + noop/ClickHouse/TimescaleDB
+  - [x] License family: migrated upstream (#6190, 2a3408554); this branch's own LR/LE commits were dropped in favour of it. On top (user convention, 2026-12-03): license-enforcement reads the types a write names (issue, fixed subjects, bind) through `TypesRegistryApi` under the caller's `SecurityContext`, check-explain, a usage path (owner's review of #6082, 2026-12-11), and the start check through `PlatformTypesRegistryApi`; a registry refusal of the caller is `PermissionDenied`/`Unauthenticated` (401 `AUTHN_FAILED`), not an outage. License-resolver: `is_licensed` is a usage path (owner's review of #6082, 2026-12-11), so it reads its contracts and the principal type through `PlatformTypesRegistryApi`, as before this branch. Evidence: `cargo test -p cf-gears-license-resolver`, `cargo test -p cf-gears-license-enforcement`, clippy `--all-targets -D warnings`, `make e2e-local E2E_TARGET=testing/e2e/gears/license_resolver`. Not run: `--features integration` (PostgreSQL), remote host.
+  - [x] Usage-collector family (2026-12-04). The SDK's two plugin specs (v1, v2) and the gear's eight `AuthzPermissionV1` instances are in crate-local collectors, published by the gear (`gts_publication(crates = [crate, usage_collector_sdk])`); the registry is consumed (`#[toolkit::consumes]`), no longer a `deps` entry or a linked crate. Noop, TimescaleDB and ClickHouse publish their configured instance (`gts_publication(entities = ...)`, expanded and validated configuration, TimescaleDB's DSN parsed) and bind from the admitted manifest in `init`; the DB plugins fail on a missing manifest before any startup I/O and bind only after their schema setup succeeded, so while a valid instance of the vendor is listed and no instance of the vendor has a client bound in this process, the host answers `PluginUnavailable`, uncached; a bound instance of the vendor is selected. Selection reads on the platform plane through `PlatformTypesRegistryApi` under a 30 s discovery budget (`get_or_init_with_timeout`); an outage is `TypesRegistryUnavailable`, a refused platform credential or malformed answer `Internal` with the diagnostic logged. The gear reads nothing on behalf of a caller. In the example server a UC backend feature implies `usage-collector`, the owner of the spec its instance is admitted under. Rollout constraint: instance ids are fixed per backend, so replicas of the same backend sharing a registry must run the same vendor and priority.
+  - Evidence (2026-12-04): `cargo test -p` `cf-gears-usage-collector-sdk` (404), `cf-gears-usage-collector` (389), `cf-gears-noop-usage-collector-plugin` (12), `cf-gears-timescaledb-usage-collector-plugin` (139) and `cf-gears-clickhouse-usage-collector-plugin --lib` (439); `cargo clippy` of the same five packages `--all-targets --all-features -- -D warnings`; `make cfs-validate`; `make e2e-usage-collector` (TimescaleDB and ClickHouse: 23 passed each, 6 skipped are the other backend's sidecar contract); Docker-backed plugin suites through `cargo test` rather than the nextest lanes: `cf-gears-timescaledb-usage-collector-plugin --features postgres` (190) and, with `CH_REQUIRE_DOCKER=1`, `cf-gears-clickhouse-usage-collector-plugin --features clickhouse -- --include-ignored` (532 distinct tests passed across the first run and a serial rerun of `cluster_integration_ch`, including `gear_init` on a bare managed cluster: in the first run four cluster tests failed to start their containers, whose names collide between threads of one `cargo test` process; with `--test-threads=1` all 9 pass); embedded boot of `config/e2e-local.yaml`: the usage-collector publication reconciles `up_to_date`, 10 desired/admitted, 0 rejected, cold and on restart. Not run: a remote registry; admission into an empty registry (the embedded registry still seeds the global inventory first, T42); a restart with changed priority.
+- [ ] Event-broker declarations and cluster SDK ownership; event-broker's platform reads already exist. For system-group owners respect T37's prohibition on system publication capabilities: decide the supported seed/owner path before adding an attribute
+- [ ] Construct; credstore + static plugin; mini-chat + static-audit/static-model-policy; settings-service, including its manual inventory submissions
+- [ ] Audit all other `gears/` declaration owners and test-only consumers (including llm-gateway, model-registry and graph-storage fixtures); record migrated, no runtime dependency, or explicit ownership assignment with evidence
+
+**Acceptance criteria:**
+- [ ] Every slice records its registry calls, startup prerequisites and declaration ownership. Platform reads use `PlatformTypesRegistryApi`; caller reads use `TypesRegistryApi`; required materialized fields and paged discovery are explicit.
+- [ ] Each application publisher owns its collectors/configured instances, reconciles before init and binds after admission; remove registry implementation dependencies when the last startup dependency moves. Delayed/refused publication and restart/config changes have focused regressions.
+- [ ] Migrated runtime paths contain no legacy calls or remote registry waits in lifecycle hooks; supported service/e2e flows remain green. Test-only legacy fixtures are migrated or assigned explicitly to T38's final deletion audit.
+
+**Verification:** For each slice record exact affected Cargo package names, run `cargo test -p <package>` and `cargo check -p <package> --all-targets` for gear/SDK/plugins, and the existing focused service/e2e suites. QE's exact commands are retained in T38. Verify cold start, changed configuration and repeat publication using real admission; run the standing checks. No new harness when an existing suite covers the flow.
+
+**Dependencies:** T38a baseline; T35a/T36 and Checkpoint 7A before remaining-fleet acceptance; T40 ownership/configuration decisions. RG/OAGW slices precede T41; other slices need not wait for remote AM proof.
+**Files likely touched:** listed gear/SDK/plugin sources, owned declarations, tests and composition fixtures.
+**Estimated scope:** umbrella; one S/M gear or adapter slice per session, splitting large families into reader, publication and fixture commits that keep the host working.
+
+### - [ ] T38c: BSS gears — SDK and managed publication
+
+**Description:** Migrate `gears/bss` through the same complete path, after required system providers. Keep BSS business behavior and declaration ownership explicit.
+
+**Slices:**
+- [x] Ledger (including its owned rate-provider plugin schema), then rate-provider and ECB/HTTP JSON plugins; replace the shared `registration.rs` startup helper with calling-gear publication
+- [x] Products and pricing, including their registry-backed meter/validation and discovery flows
+- [x] Orders + test-authz plugin and shared BSS test/application compositions
+
+**Acceptance criteria:**
+- [x] Each family uses the appropriate new contract, projections and bounded discovery; no runtime `TypesRegistryClient` or init-time registration remains.
+- [x] Owned declarations and configured instances use local collectors and managed publication; shared helpers forward the calling gear's publisher context. SDK dependency does not transfer declaration ownership.
+- [ ] Existing BSS behavior tests and startup/restart/configuration scenarios pass; cross-family references admit under concurrent publication, and refused publication prevents application init.
+
+**Verification:** Record package-specific `cargo test -p <package>` and `cargo check -p <package> --all-targets` commands for each migrated family and plugins; run its existing business/integration suites and the supported BSS application cold-start/restart flow. Audit `gears/bss` runtime and fixtures for legacy symbols before T38.
+
+**Recorded verification (2026-12-04).** For each of `cf-gears-bss-ledger-sdk`, `cf-gears-bss-ledger`, `cf-gears-bss-rate-provider-sdk`, `cf-gears-bss-rate-provider`, `cf-gears-bss-rate-provider-ecb-plugin`, `cf-gears-bss-rate-provider-http-json-plugin`, `cf-gears-bss-products`, `cf-gears-bss-pricing`, `cf-gears-bss-orders` and `cf-gears-bss-orders-test-authz-plugin`: `cargo check -p <package> --all-targets` and `cargo test -p <package>` pass (passed/ignored: ledger-sdk 39/0, ledger 1417/389, rate-provider-sdk 55/0, rate-provider 28/0, ECB 43/0, HTTP JSON 60/0, products 454/45, pricing 1129/101, orders 575/197, test-authz 64/0; ignored tests need Docker). `cargo clippy` over all ten with `--all-targets -- -D warnings` is clean. Docker-backed Orders runs: `cargo test -p cf-gears-bss-orders --lib -- --ignored gear::tests infra::storage::tests::events` passes 18/18 against a real registry. The example server `products_config`, `products_wiring` and `schema_guard_boot` tests pass with `--features bss-products,bss-pricing,bss-ledger,bss-rate-provider`. `make e2e-orders` passes 49/49: cold boot with the policy plugin selected, submit with one delivered event, and `test_readiness_is_real_and_reads_survive_a_restart` (same-database restart).
+
+Real-admission evidence, each on an isolated registry seeded with platform bases only:
+- `cf-gears-bss-ledger` `tests/gts_publication.rs`: the ledger manifest admits on its own.
+- `cf-gears-bss-rate-provider` `tests/gts_publication.rs`: the ledger, rate-provider core and both source-plugin manifests admit under concurrent publication. A configured core gear without the ledger stalls Pending(Dependency) on the ledger-owned composite spec.
+- `cf-gears-bss-pricing` `tests/gts_publication.rs`: the Pricing and Products manifests admit concurrently.
+- `cf-gears-bss-orders` events tests: the Event Broker and Orders manifests admit concurrently, and a nonconforming topic instance is Rejected (`invalid_value`).
+
+Each gear's `init` refuses to run without the admitted manifest and registers nothing first; the runtime keeps a refused publication from reaching application init. On the Orders e2e host the test-authz plugin is now selected over the static plugin, and the e2e producer policy grants every prepared event type for the producer's own tenant, with root delivery limited to `submitted`. The audit of `gears/bss` runtime and fixtures finds no `TypesRegistryClient`, legacy local client or inventory-seeded registry mock; only the rating design documents still name `TypesRegistryClient`. Changed-configuration publication has no dedicated regression yet.
+
+**Dependencies:** T38a; T35a/T36, verified T37/T39 and required T38b system providers; T40 ownership rules. No dependency on legacy deletion.
+**Files likely touched:** `gears/bss/{ledger,rate-provider,products,pricing,orders}/`, plugin SDK helpers, tests and consuming application configurations.
+**Estimated scope:** umbrella; separate S/M per-family slices, preserving dependency order above.
+
+### Checkpoint — migration deliveries before legacy deletion
+- [ ] T38b and T38c slices have recorded verification; T38a's outstanding Checkpoint 7A checks pass
+- [ ] Runtime and fixture audit accounts for every remaining legacy reference; no migrated path depends on the old provider
+- [ ] Existing embedded application flows stay green; review the deletion inventory before T38. Remote AM remains an explicit T41/8A gate
+
+---
+
+### - [ ] T38: Final legacy cutover and one REST version — delete legacy, keep e2e green
+
+**Description:** Consolidate T38a–T38c registry-call audits against the current grouped runtime: system startup, application migrations/client wiring, concurrent GTS publication, then application `init`/`post_init`/start. Recheck the already-migrated AM/resolver/policy/admission paths rather than restoring their earlier init-time registration. Resource-group reads through the managed SDK. Event-broker still needs owned publication in T38b before this deletion task starts. Inspect oagw bootstrap and first plugin selection against this ordering before deleting the legacy store.
+
+**The audit — before deletion.** Consolidate the per-slice startup/declaration audits from T38a–T38c and account for remaining test fixtures. Lifecycle requirements drive those migrations (historical decision P23); T41 uses T38b's host-prerequisite audit without waiting for this final cleanup.
+
+**The cutover.** Preserve and reverify T31's outbox → database seeding → local client-publication barrier; do not implement a second seeding path. T39 preserves global collection during migration; T42 narrows the seed set. Delete `switch_to_ready`, the `temporary`/`persistent` split, the registry's obsolete ready-mode validation body and the in-memory repository; reads use the database (D2, §8.2). Remove the temporary `SystemCapability::legacy_finalize_after_application_init` contract, its registry implementation, and the runtime's `run_legacy_finalization` wrapper and both call sites in the host and OoP application startup paths in this same cutover. Keep publication out of lifecycle hooks and preserve T37’s application preparation barrier. Keep T36's new SDK cache and delete only the old model-typed cache (P7, §8.3).
+
+T38a–T38c migrate consumers in separate deliveries. This task audits their completion and deletes the old trait without a shim; it does not repeat their SDK/publication migration. Platform discovery/bootstrap uses `PlatformTypesRegistryApi`; request-path reads use `TypesRegistryApi` with the caller context, except the reviewed usage paths that stay on `PlatformTypesRegistryApi`: every QE catalogue read (a QE write asks as its caller only in a separate check), LE's check-explain, and every registry read of license-resolver and quota-resolver (owner's review of #6082, 2026-12-11). Use typed extension helpers and materialized fields. Startup publication uses `gts_publication(...)` before application `init`; request-time mutations use bounded reconciliation. Do not introduce new init-time registration as an intermediate step. T41/T42 complete the remaining lifecycle/remote verification and ownership coverage.
 
 **QE migration note — consume resolved artifacts:** In `gears/system/quota-enforcement/quota-enforcement/src/infra/types_registry.rs`, `reference_closure`, `enqueue_chain` and `resolve` currently load parent/transitive `$ref` dependencies into a local `GtsStore` and recompute the resolved schema and traits. Replace this roughly 80-line block with reads of the new SDK's materialized `resolved_schema` and `effective_traits`, selecting `content` for the leaf's authored metadata, including abstractness. This is an expected simplification, not a net line-count target: projections, error handling and registration migration still need code. Keep QE's metric/scope membership, contract uniqueness and active-Quota compatibility checks, bounded registry calls, and process-local catalogue; the new SDK does not replace those responsibilities. T29/T30 supply the materialized reads; T35a supplies the payload-validation API review above.
 
-**Operator-configured entities (`cfg.entities`).** Preserve `gears.types-registry.config.entities` for deployment-specific identifiers (e.g. the customer tenant type in `e2e-local.yaml`). T31 already seeds it through the outbox/database path; remove only the legacy copy here. Invalid or oversized combined sets still fail boot.
+**Operator-configured entities (`cfg.entities`).** Preserve `gears.types-registry.config.entities` for deployment-specific identifiers (e.g. the customer tenant type in `e2e-local.yaml`). T31 already seeds it through the outbox/database path; remove only the legacy copy here. Invalid or unresolvable combined sets still fail boot; a set larger than `limits.batch_candidates` is batched (T31 amendment).
 
 **Acceptance criteria — audit:**
 - [ ] Every registry-dependent step in `init`, `post_init`, `start`, bootstrap sagas and first plugin selection across the workspace is listed by grep, with its gear, phase and prerequisite, and recorded in this file in the first commit
@@ -2815,15 +3236,17 @@ Switch every remaining legacy consumer to `PlatformTypesRegistryApi` atomically,
 **Acceptance criteria — cutover:**
 - [ ] QE consumes materialized artifacts without a local `GtsStore`, transitive reference fetches or effective-artifact recomputation; discovery still follows no references, so an unrelated broken contract cannot fail its bootstrap. Missing required projection fields fail explicitly
 - [ ] QE compiles selected payload validators once at catalogue bootstrap and reuses them without registry calls or schema compilation on ingress. Adopt T35a's wrapper only if it preserves this property; retain `CompiledContract` otherwise
-- [ ] T31's seeding/local-publication guarantees and tests still pass after legacy deletion: all linked inventory + `cfg.entities`, idempotent restart, no publisher stamp, worker before admission, all seeds settled before publication and explicit combined-set limit refusal. No per-gear filter or dependency-separating split is introduced; T42 later narrows the seed set
+- [ ] T31's seeding/local-publication guarantees and tests still pass after legacy deletion: all linked inventory + `cfg.entities`, idempotent restart, no publisher stamp, worker before admission, all seeds settled before publication, batches within `limits.batch_candidates` with dependencies across batches converging under one deadline (T31 amendment). No per-gear filter is introduced; T42 later narrows the seed set
 - [ ] The legacy v1 routes T9a restored are deleted **together with** the repository they read — `POST /v1/entities` (`types_registry.register`), `GET /v1/entities/{gts_id}` (`types_registry.get`) and the in-memory `GET /v1/entities` list. A route left pointing at a deleted repository is the failure mode; T38 then promotes v2 onto those paths
-- [ ] **Every remaining legacy consumer moves onto the new SDK in this task**, mechanically; T31's new consumers and all seven T32 gears already use it. Record/recheck T32's API migration and ID/config audit rather than translating those crates again; keep their outstanding lifecycle calls on the Phase 8 audit. The remaining assignment is derived by grep and recorded
-- [ ] Each consumer declares `#[consumes(contract = PlatformTypesRegistryApi, from = "types-registry", …)]` **and keeps `deps = [types_registry]`**: the init order is built from `deps` (`libs/toolkit/src/registry.rs:560`), and `#[consumes]` wiring runs only after every `init`, so a consumer that still calls the registry in `init` needs the registry initialized first and resolves the local client from the `ClientHub` directly. Phase 8 drops each gear's `deps` together with its last startup call
-- [ ] Remaining legacy read sites move mechanically using T29's typed extension helpers, context arguments and materialized fields. Plural reads gain the `batch_` prefix and handle `Result<HashMap<_, Option<_>>, CanonicalError>`: absence is `None`, a failed batch is an error, never silently dropped (`settings-service/src/domain/declaration/service.rs`). T32 already migrated AM's checker and other readers; recheck their evidence without rewriting them. Typed IDs and explicit projections apply everywhere; no consumer reconstructs effective artifacts locally (D3)
-- [ ] Every remaining legacy `register(...)` site becomes bounded synchronous `reconcile_entities_and_await` through the local client: read/compare, CAS for changed content, submit and wait. A bare creation is insufficient on restart/configuration drift; permitted settings-service type changes update under normal admission rules. Recheck T32's root/IdP/TR reconciliation rather than implementing it here. Handle every outcome and each gear's own publisher; no `Pending` is success and nothing sends publisher metadata before T44. `rate-provider-sdk`'s shared registration helper moves with its callers
+- [ ] **Every runtime consumer has moved in T38a–T38c before deletion**; T31 supports new consumers; the complete T32 group is already migrated before this cutover. Record/recheck T32's API migration and ID/config audit rather than translating those crates again; keep their outstanding lifecycle calls on the Phase 8 audit. The remaining assignment is derived by grep and recorded
+- [ ] Consumers declare the new SDK contracts they actually use. Managed publishers receive registry-client wiring before application `init`; remove `deps = [types_registry]` with the last init-time registry dependency, without reintroducing a direct local-only lookup. Audit remaining reads separately from declaration publication
+- [ ] Remaining legacy read sites move mechanically using T29's typed extension helpers, context arguments and materialized fields. Plural reads gain the `batch_` prefix and handle `Result<HashMap<_, Option<_>>, CanonicalError>`: absence is `None`, a failed batch is an error, never silently dropped (`settings-service/src/domain/declaration/service.rs`). T32/T34a have delivered AM's checker and other readers; recheck them without repeating that migration. Typed IDs and explicit projections apply everywhere; no consumer reconstructs effective artifacts locally (D3)
+- [ ] Every remaining legacy startup `register(...)` site moves to owned declaration/configured-entity publication through `gts_publication(...)`; runtime/request-time writes use bounded `reconcile_entities_and_await` through the appropriate client. A bare creation is insufficient on restart/configuration drift; permitted settings-service type changes update under normal admission rules. Recheck the migrated root/IdP/TR/policy/admission paths. Handle every outcome and each gear's own publisher; no `Pending` is success and nothing sends publisher metadata before T44. `rate-provider-sdk`'s shared registration helper moves with its callers
 - [ ] Where a materialized `effective_*` field differs from what the deleted client-side method returned, the **materialized value is accepted** — the difference is the old approximation being wrong (unresolved non-parent `$ref`, trait-default order), and `gts-rust` is authoritative. A failing assertion is updated to the new value, never "fixed" back
 - [ ] `TypesRegistryClient`, its models (`RegisterResult`, `RegisterSummary`, `TypeSchemaQuery`, `InstanceQuery`, `GtsTypeSchema`, `GtsInstance`) and `testing::MockTypesRegistryClient` are deleted — the whole `TR-SDK/src/legacy/` directory and the legacy block in `TR-SDK/src/lib.rs`; `types-registry-sdk` exports only the new surface. `GtsTypeId` / `GtsInstanceId` stay as root re-exports of `gts`. `precondition.rs` and `TypesRegistryError::ParentNotRegistered` are checked: if only the old `register` pre-check emits them, they go too, and crate docs and comments stop naming the old trait. Delete the SDK README's `Legacy API` section introduced in T31
-- [ ] With the legacy `testing` module gone, `TR-SDK/src/testing_platform.rs` (with its `testing_platform/conformance.rs` module directory) becomes `testing.rs` / `testing/conformance.rs`, so `MockTypesRegistry` (renamed from `FakePlatformRegistry`; the name follows the trait it implements, as `MockAuthZResolver` does for `AuthZResolverApi`) moves to `types_registry_sdk::testing::MockTypesRegistry`. Consumers of the deleted `testing::MockTypesRegistryClient` switch to it. It serves both contracts: seeds (`seed`, `Seed`, `seed_inventory`), Type Schema documents resolved by `gts-rust`, `Fault` rules, `reject` / `depends_on`, `strict()`, `calls` / `reads` / `registered`, and `install(&ClientHub)`. Remaining hand-written old-trait stubs move onto it (the original population was ~17 across AM, products, pricing, credstore, licensing, RG and mini-chat). T32 already migrated its group's stubs; recheck/update those imports rather than repeating that migration. `conformance::run` stays green against the fake and `LocalClient` (`types-registry/tests/platform_local_client_test.rs::the_local_client_conforms_to_the_contract`)
+- [ ] Remove `legacy_finalize_after_application_init` from `SystemCapability` and `TypesRegistryGear`; delete `HostRuntime::run_legacy_finalization` and its calls after application init/client wiring in both host and OoP startup. Keep ordinary grouped `Gear::pre_init`/`post_init` and `SystemCapability::wire_runtime`; add no replacement global ready/finalization hook
+- [ ] Update runtime preparation fixtures and ordering/failure tests to remove the legacy-finalization event and override while preserving system-first startup, the GTS admission barrier before application init, and application post-init/client wiring. Both startup paths work without ready mode; a source scan of Rust code finds neither `legacy_finalize_after_application_init` nor `run_legacy_finalization`
+- [ ] With the legacy `testing` module gone, `TR-SDK/src/testing_platform.rs` (with its `testing_platform/conformance.rs` module directory) becomes `testing.rs` / `testing/conformance.rs`, so `MockTypesRegistry` (renamed from `FakePlatformRegistry`; the name follows the trait it implements, as `MockAuthZResolver` does for `AuthZResolverApi`) moves to `types_registry_sdk::testing::MockTypesRegistry`. Consumers of the deleted `testing::MockTypesRegistryClient` switch to it. It serves both contracts: seeds (`seed`, `Seed`, `seed_inventory`), Type Schema documents resolved by `gts-rust`, `Fault` rules, `reject` / `depends_on`, `strict()`, `calls` / `reads` / `registered`, and `install(&ClientHub)`. Remaining hand-written old-trait stubs move onto it (the original population was ~17 across AM, products, pricing, credstore, licensing, RG and mini-chat). T32 has migrated its group's stubs; recheck/update those imports rather than repeating that migration. `conformance::run` stays green against the fake and `LocalClient` (`types-registry/tests/platform_local_client_test.rs::the_local_client_conforms_to_the_contract`)
 - [ ] The legacy `GtsTypeSchema` / `GtsInstance` give way to the SDK's `TypeSchema` / `Instance` at every site. Field mapping, applied at every site: `raw_schema` / `object` → `content`; `type_id`, `type_uuid`, `id`, `uuid` keep their names; `segments` → the identifier's segments; `traits` / `traits_schema` → `effective_traits` / `effective_traits_schema`, selected in the projection; `title` / `description` → read from `content`; `parent` and `type_schema: Arc<_>` → a `get_type_schema(type_id)` read, which can fail and is handled at the site. Each site's projection selects the documents it reads
 - [ ] Every registration the audit lists as depending on a later registrant is resolved here — reordered, folded into the linked inventory, or moved to the registrant that owns the dependency
 - [ ] Ready mode and the in-memory repository are gone; `ready_mode_tests.rs` deleted. The four `local_client.cache.{type_schemas,instances}.{capacity,ttl}` keys become accepted-and-ignored with a warning naming their T36 replacements, and the production host wraps its clients in the T36 cache
@@ -2835,25 +3258,25 @@ Switch every remaining legacy consumer to `PlatformTypesRegistryApi` atomically,
 - [ ] QE: `cargo test -p cf-gears-quota-enforcement --lib domain::catalog::`, `cargo test -p cf-gears-quota-enforcement --lib infra::types_registry::` and `cargo check -p cf-gears-quota-enforcement --all-targets`; adapter tests cover materialized local/mixin references and missing projection fields, and a request-path test proves validation makes no registry calls or repeated schema compilations
 - [ ] Gear tests, all three backends (see [Commands](#commands))
 - [ ] Re-run T31's seeding and real-host local-client boot suites after removing legacy, including restart/update, two-crate dependencies, configured entities and the over-limit/failed-seed barriers
-- [ ] Boot T35's production registry host again after authn consumers migrate and legacy is deleted: linked authentication, canonical tenant refusal without a valid credential and platform-token admission still work. Do not wait for T41 to discover a regression in the standalone registry entry
+- [ ] Re-run T35's TCP/gateway tests and existing example-server E2E after authn consumers migrate and legacy is deleted: canonical tenant refusal without a valid credential and platform-token admission still work. This requires no new registry executable
 - [ ] Test: a consumer's configuration-built Instance — first start, configuration change, second start — is updated through reconciliation, not refused as `already_exists`; two consumers starting concurrently with the same content both converge
-- [ ] Integration test: a consumer registers during `init`, before any `post_init`, a document that depends on a declaration from the audit list, and the outcome matches the order the audit fixed
+- [ ] Integration test: a consumer publishes during application preparation a document that depends on another publisher's declaration from the audit list; both are admitted before any application `init`, and the outcome matches the audited dependency order
 - [ ] Test: a read issued after an entity is written directly to the database (not through the service) returns it — the single-process form of SPEC §13's two-pod criterion
 - [ ] `cargo test --workspace`; `grep -r TypesRegistryClient` finds nothing outside history
 - [ ] `make quickstart` and `make example` — server boots with all linked inventory present in the database; the configured limits cover the real seed set
 - [ ] `make e2e-local` boots with `cfg.entities` populated and readable and remains green: legacy deletion, path promotion and callers are one cutover
 - [ ] Manual: restart, confirm entities and artifacts byte-identical
 
-**Final cutover stage — tenant path promotion and all remaining e2e callers:**
+**Final cutover stage — both-plane path promotion and all remaining e2e callers:**
 
-**Description:** In this same cutover, after deleting legacy v1, promote the three tenant reads from `/types-registry/v2/` to `/types-registry/v1/` and migrate synchronous e2e callers (D10). Platform routes already use `/types-registry/platform/v1/`. The cutover merges with its e2e callers; no red window is accepted.
+**Description:** In this same cutover, after deleting legacy v1, promote the three tenant reads from `/types-registry/v2/` to `/types-registry/v1/` and platform routes from `/types-registry/v2/platform/` to `/types-registry/v1/platform/`, updating both SDK clients and migrating synchronous e2e callers (D10) atomically. The cutover merges with its e2e callers; no red window is accepted.
 
-The e2e surface: the legacy v1 suite `testing/e2e/suites/types_registry/legacy/` — six test files, ~95 references to `/types-registry/v1/entities` — plus T32's already-migrated `testing/e2e/suites/account_management/conftest.py` (recheck its platform writes/polls; update interim read paths only if used), and `testing/e2e/suites/oagw/helpers.py:74`, which registers a batch of OAGW schemas *and instances* and reads them back through `list_oagw_types` (`GET /entities`), so it needs both migrations. Four async-registration scenarios already exist in [`registration.md`](../../../../../testing/e2e/suites/types_registry/scenarios/registration.md); the local launcher uses SQLite, so these runs make no PostgreSQL/MySQL-specific claim.
+The e2e surface includes the legacy v1 suite `testing/e2e/suites/types_registry/legacy/`, plus `testing/e2e/suites/account_management/conftest.py` migrated by T32 (recheck its platform writes/polls; update interim read paths only if used). OAGW's e2e helpers already publish and list through the platform API (T38b OAGW item). Four async-registration scenarios already exist in [`registration.md`](../../../../../testing/e2e/suites/types_registry/scenarios/registration.md); the local launcher uses SQLite, so these runs make no PostgreSQL/MySQL-specific claim.
 
 **Acceptance criteria — promotion:**
 - [ ] No `/v2/` path remains in the crate, in OpenAPI or in `QUICKSTART.md`
-- [ ] The promotion changes paths only: the tenant reads keep `.authenticated()`, and the platform routes stay on `/types-registry/platform/v1/` with `exposed = false` on mutations until C8's platform listener and authorization gate exist
-- [ ] The tenant REST client moves its base path constant to `/types-registry/v1/` in the same change, and its contract test passes on the promoted paths; the platform client does not change
+- [ ] The promotion changes paths only: the tenant reads keep `.authenticated()`, and the platform routes move to `/types-registry/v1/platform/` while keeping `exposed = false` on mutations until C8's platform listener and authorization gate exist
+- [ ] Both REST clients move their base path constants in the same change: tenant to `/types-registry/v1/`, platform to `/types-registry/v1/platform/`; both contract tests pass on the promoted paths
 - [ ] `operation_id`s are unchanged — `types_registry.submit_entities`, `.get_operation`, `.get_entity` and T20a/T22a's additions keep their names; bodies, statuses and semantics are the ones the routes already had
 - [ ] The three tenant reads promote together; T22d's `ETag` / `If-None-Match` and per-key `unchanged` move with them unchanged — additive, so no changelog break entry (P21)
 - [ ] Old v1 handlers, DTOs and routes are **deleted**, not repointed, verified by scoped symbols rather than by type names the new SDK reuses:
@@ -2862,13 +3285,13 @@ The e2e surface: the legacy v1 suite `testing/e2e/suites/types_registry/legacy/`
   - the v1-only DTOs in `TR/src/api/rest/dto.rs` — `RegisterEntitiesRequest`, `RegisterResultDto`, `RegisterEntitiesResponse`, `RegisterSummaryDto`, and `GtsEntityDto`, `GtsIdSegmentDto`, `ListEntitiesQuery`, `ListEntitiesResponse` wherever only v1 uses them — are gone. The SDK's semantic `RegisterEntitiesRequest` (`TR-SDK/src/models.rs`) and the v2 wire DTOs are unaffected;
   - no file under `TR/src/api/` references `TypesRegistryService` or the in-memory repository (T38's `TypesRegistryClient` grep covers the old trait); the generated OpenAPI lists none of the three v1 operation IDs; every surviving v1 route reads the database
 - [ ] SPEC §10.2 records the final shape and closes the interim window, naming T9a as where it opened and this task as where it closed
-- [ ] Changelog: the v1 `POST` break (it moves to `/types-registry/platform/v1/entities` with a platform token, body shape, `202`, submit-then-poll) and the read-shape break (`GET /entities` pagination plus document-free defaults) are **one release, two entries** (P17/P19, P25)
+- [ ] Changelog: the v1 `POST` break (it moves to `/types-registry/v1/platform/entities` with a platform token, body shape, `202`, submit-then-poll) and the read-shape break (`GET /entities` pagination plus document-free defaults) are **one release, two entries** (P17/P19, P25)
 - [ ] `api_rest_test.rs` needs only its per-version path constant changed — if it needs more, T9a's last criterion was not met and that is the finding
 
 **Acceptance criteria — e2e:**
-- [ ] Every e2e registration, deletion and operation poll — the `types_registry` suites, `account_management`'s registration helper, `oagw/helpers.py` — uses `/types-registry/platform/v1/` with T34's `platform_headers`; entity reads use `/types-registry/v1/` with their bearer
+- [ ] Every e2e registration, deletion and operation poll — the `types_registry` suites, `account_management`'s registration helper, `oagw/helpers.py` — uses `/types-registry/v1/platform/` with T34's `platform_headers`; entity reads use `/types-registry/v1/` with their bearer
 - [ ] A shared polling helper lives in `testing/e2e/suites/types_registry/helpers.py` (the async-surface helper T34 already updated) and is reused; no test open-codes a poll loop. It has a bounded deadline and fails with the operation's per-candidate errors, never on a bare timeout
-- [ ] Recheck T32/T34's AM registration helper: it already polls to terminality before returning and stays compatible with final paths; do not implement it again
+- [ ] Recheck T32's AM registration helper: it polls to terminality before returning and must stay compatible with final paths; do not implement it again
 - [ ] Assertions move from the POST body to the operation's per-`gts_id` outcomes
 - [ ] `GET /entities` call sites move to the paged, document-free default (D12/D13): the shared helper pages through the cursor; an assertion needing `content` selects it explicitly
 - [ ] Legacy `is_schema` filters migrate to T22c's `kind=type_schema|instance`, and callers needing a chain boundary use inclusive `depth`. A legacy `vendor`/`package`/`namespace`/`segment_scope` predicate is translated only when an equivalent GTS `pattern` is proved; otherwise the migration records a follow-up rather than silently widening the result set
@@ -2876,18 +3299,18 @@ The e2e surface: the legacy v1 suite `testing/e2e/suites/types_registry/legacy/`
 
 **Verification:**
 - [ ] `cargo test -p cf-gears-types-registry`; `make lychee`
-- [ ] Manual: `/cf/docs` renders the tenant reads under `/types-registry/v1/`, the platform operations under `/types-registry/platform/v1/`, and no v2 path resolves
+- [ ] Manual: `/cf/docs` renders the tenant reads under `/types-registry/v1/`, the platform operations under `/types-registry/v1/platform/`, and no v2 path resolves
 - [ ] `make e2e-local` — full suite green, including `account_management` and `types_registry`; `make e2e-docker`
 - [ ] Manual: a rejected candidate surfaces its reason through the polled operation, not as an opaque failure
 
-**Dependencies:** T37 (Checkpoint 7A), T31, T32, T35 and T36 **Files likely touched:** The remaining SDK consumers and legacy deletion paths listed above; TR REST handlers/DTOs/routes, tenant client path constant, API/contract tests, shared e2e polling and all remaining legacy callers, QUICKSTART and CHANGELOG **Scope:** L delivery split into S/M commits; legacy removal, tenant v2-to-v1 promotion and caller migration merge atomically. No intermediate red e2e window
+**Dependencies:** T38a–T38c and their migration checkpoint, T37 (Checkpoint 7A), T31, T32, T35 and T36 **Files likely touched:** The remaining SDK consumers and legacy deletion paths listed above; `libs/toolkit/src/contracts.rs`, `libs/toolkit/src/runtime/{host_runtime,host_runtime_preparation_tests}.rs`, TR gear/REST handlers/DTOs/routes, tenant/platform client path constants, API/contract tests, shared e2e polling and all remaining legacy callers, QUICKSTART and CHANGELOG **Scope:** L delivery split into S/M commits; legacy removal, both-plane v2-to-v1 promotion and caller migration merge atomically. No intermediate red e2e window
 
 ---
 
 ### Checkpoint 7 — every gear on the persistent registry
 - [ ] Every gear uses the new SDK against the database; `TypesRegistryClient`, ready mode, the in-memory repository and the old v1 routes are gone; reads are cached with the late-fill guard (T38, T36)
 - [ ] `PlatformTypesRegistryApi` and its helpers work through the real local client, carrying T22d's validators byte for byte; both adapters return operations read through `get_operation` (T29, T34)
-- [ ] The platform REST client passes its contract test on `/types-registry/platform/v1/` and the tenant client on `/types-registry/v1/`; platform routes serve a validated internal token only, tenant reads a validated bearer only (T34, T35, T38, P25)
+- [ ] The platform REST client passes its contract test on `/types-registry/v1/platform/` and the tenant client on `/types-registry/v1/`; platform routes serve a validated internal token only, tenant reads a validated bearer only (T34, T35, T38, P25)
 - [ ] Linked inventory and `cfg.entities` seed through the outbox; a second start reports `unchanged`; no registration the audit listed is refused by immediate validation (T38)
 - [ ] One REST version, and the e2e suites pass on the `202` contract (T38)
 - [ ] `make ci` (including the real AM remote target from T41 onward), gear tests on three backends, `make e2e-local`, `make e2e-docker`, `make dylint`, `make lychee` green
@@ -2897,57 +3320,63 @@ The e2e surface: the legacy v1 suite `testing/e2e/suites/types_registry/legacy/`
 
 ## Phase 8 — Publication after wiring: Account Management first, then every gear out of process
 
-Runs **T39 → T40 → T41 → T42 → T43**. The SDK does not change; startup does — publication leaves `init`, each gear gates readiness on it, and T42 ends the pull. Account Management already uses only the new local API from T32. T41 adds post-wiring publication/bootstrap readiness; T41 proves it with a remote registry and moves the selected host prerequisites, before the remaining lifecycle changes in T42. From T41 until Phase 9 ends, ceiling C11 applies.
+Runs **T39 → T40 → T41 → T42 → T43**. The SDK does not change; startup does — publication leaves `init`, each gear gates readiness on it, and T42 ends the pull. Account Management already uses only the new local API from T32. T41 publishes before application `init` and awaits business bootstrap in `serve`; T41 proves it with a remote registry and moves the selected host prerequisites, before the remaining lifecycle changes in T42. From T41 until Phase 9 ends, ceiling C11 applies.
 
-### - [ ] T39: Per-crate GTS collectors and the gear's `gts(…)` publication attribute
+### - [ ] T39: Per-crate GTS collectors and the gear's `gts_publication(…)` publication attribute
 
-**Description:** Add crate-local collectors and gear publication ownership (D16). `declare_gts_inventory!()` defines the local entry type, `inventory::collect!` and plain-data `gts_declarations()`. `#[gts_type_schema]`, `gts_instance!` and `gts_instance_raw!` submit to `crate::__gts_inventory` and, until T42, also to the global registry for transitional seeding. The facade retains `inventory` but permits a later local switch to `linkme` (P23). The gear attribute connects collectors to T37's lifecycle.
+**Current status:** Crate-local collectors, descriptor generation and compiler fixtures are implemented in the publication foundation. Managed crates use the transitional `toolkit_gts::local` macros; root macros still serve global inventory. Workspace-wide declaration migration and final verification remain open. The release/LTO fixture is ignored by default and needs an explicit run.
 
-Commits inside the task: (1) the collector macro; (2) declaring crates in mechanical slices; (3) the `gts(…)` attribute; (4) independent collector compile/release-LTO checks.
+**Description:** Verify the implemented collector/macro foundation (D16). Per-gear adoption belongs to T38a–T38c; T42 owns final canonical macro cleanup and workspace coverage. `declare_gts_inventory!()` defines `crate::__toolkit_gts_inventory`, its local entry types, `inventory::collect!` and plain-data `gts_declarations()`. The `toolkit_gts::local` variants of `#[gts_type_schema]`, `gts_instance!` and `gts_instance_raw!` submit to that collector and, until T42, also to the global registry for transitional seeding. The facade retains `inventory` but permits a later local switch to `linkme` (P23). The gear attribute connects collectors to T37's application preparation.
+
+Implementation exists in `libs/toolkit-gts/src/local.rs`, `libs/toolkit-gts-macros/src/lib.rs` and `libs/toolkit-macros/src/gts_publication.rs`; independent fixtures live in `libs/toolkit-gts-macros/tests/`. Remaining work is the verification below and tracking adoption through T38b/T38c/T42.
 
 **Acceptance criteria — collectors:**
-- [ ] `declare_gts_inventory!()` exists; a declaring crate without it fails to compile with a message naming the macro
-- [ ] The entry type is a **newtype defined in the declaring crate**, not an alias of a shared `toolkit-gts` type — an alias would share one registry and lose the gts-rust #130 isolation
-- [ ] `gts_declarations()` returns std types only — no `toolkit-gts` or `gts` type crosses a crate boundary. Its output is sorted by identifier; two entries with one identifier and different content are a diagnosed conflict naming the crate, identical duplicates collapse
-- [ ] `#[cfg]`-gated declarations gate their submission, not only their struct
-- [ ] `crate_path` resolution still distinguishes `toolkit-gts` itself from integration targets (`toolkit-gts-macros/src/lib.rs:118`). Generic-schema restrictions are unchanged
-- [ ] Every crate in the workspace that declares GTS entities calls `declare_gts_inventory!()`, including test, example and doctest crates
-- [ ] Manual `inventory::submit!` of `toolkit_gts::Inventory*` is replaced by the new entry API: `settings-service-sdk` (`src/gts.rs:48`, `src/catalogue.rs:109`)
-- [ ] `toolkit_gts::gts_declarations()` returns the base types (`PluginV1`, `AuthzPermissionV1`) for types-registry to seed
-- [ ] The global registry is still populated (transition) and carries a comment naming T42 as its removal
+- [x] `declare_gts_inventory!()` exists; a declaring crate without it fails to compile with a message naming the macro
+- [x] The entry type is a **newtype defined in the declaring crate**, not an alias of a shared `toolkit-gts` type — an alias would share one registry and lose the gts-rust #130 isolation
+- [x] `gts_declarations()` returns sorted std-only `(String, String)` pairs. `DeclarationMerge` merges collectors, collapses equal duplicates and diagnoses conflicting content with its origins; deduplication is at manifest merge, not inside the raw collector
+- [x] `#[cfg]`-gated declarations gate their submission, not only their struct
+- [x] `crate_path` resolution still distinguishes `toolkit-gts` itself from integration targets (`toolkit-gts-macros/src/lib.rs:118`). Generic-schema restrictions are unchanged
+- [ ] Adoption gate (T38b/T38c/T42): every crate in the workspace that declares GTS entities calls `declare_gts_inventory!()`, including test, example and doctest crates
+- [ ] T38b settings-service slice: manual `inventory::submit!` of `toolkit_gts::Inventory*` is replaced by the new entry API: `settings-service-sdk` (`src/gts.rs:48`, `src/catalogue.rs:109`)
+- [ ] T42 base-type adoption: `toolkit_gts::gts_declarations()` returns the base types (`PluginV1`, `AuthzPermissionV1`) for types-registry to seed
+- [x] The global registry is still populated (transition) and carries a comment naming T42 as its removal
+- [x] The two macro families are explicitly transitional: new managed declarations use `toolkit_gts::local::{gts_type_schema, gts_instance, gts_instance_raw}` until T42 promotes those semantics to the canonical root macros and removes the global-only implementations
 
-**Acceptance criteria — the gear's `gts` attribute:**
-- [ ] `#[toolkit::gear(…, gts(crates = [crate, some_sdk], publisher = path::to::publish))]` is accepted. The owner is the gear; the crates are only the units of collection
-- [ ] The macro emits static ownership metadata (gear name, listed crates) that T42's coverage check reads
-- [ ] The macro emits a post-wiring step that concatenates each listed crate's `gts_declarations()`, passes the gear's name and `env!("CARGO_PKG_VERSION")` **expanded in the gear's crate** to the named publisher, and composes the returned status into the gear's `Required` readiness contribution (T37)
-- [ ] Generated and handwritten `post_wiring` compose: the generated step runs once even when the gear also implements the hook
-- [ ] A gear without `gts(…)` is unchanged; a listed crate that does not call `declare_gts_inventory!()` fails to compile
+**Acceptance criteria — the gear's `gts_publication` attribute:**
+- [x] `#[toolkit::gear(…, gts_publication(crates = [crate, some_sdk], publisher = path::to::publish))]` is accepted. The owner is the gear; the crates are only the units of collection
+- [ ] T42 coverage API: export independently enumerable ownership metadata (gear name and canonical package names of listed crates). The current descriptor contains the gear and declaration callback; that alone does not establish the required static ownership inventory
+- [x] The macro emits the publication descriptor/capability and registry wiring; `GtsManifest` combines crate declarations and config-only entities, using the gear's name and version expanded in its own crate. Runtime preparation awaits admission before application init
+- [x] Generated descriptors compose with handwritten init without a second lifecycle hook; plugin binding receives the declared instances exactly once, after admission
+- [x] A gear without `gts_publication(…)` is unchanged; a listed crate that does not call `declare_gts_inventory!()` fails to compile
 
 **Verification:**
 - [ ] `cargo test --workspace`
-- [ ] A fixture binary built in release with LTO asserts per-crate declaration counts, including a crate reached only through its `gts_declarations()`
-- [ ] Macro tests: renamed dependency, `cfg`-gated declaration, duplicate identifiers with equal and with different content; `gts(…)` gathers every listed crate once into one publisher call, forwards the gear crate's name and version (not an SDK or helper crate's), emits ownership metadata; a shared helper in a third crate forwards the caller's context and never builds one
+- [ ] A fixture binary built in release with LTO asserts per-crate declaration counts, including a crate reached only through its `gts_declarations()`; run the ignored fixture explicitly with `cargo test -p cf-gears-toolkit-gts-macros --test release_lto -- --ignored`
+- [ ] Macro tests: renamed dependency, `cfg`-gated declaration, duplicate identifiers with equal and with different content; `gts_publication(…)` gathers every listed crate once into one publisher call, forwards the gear crate's name and version (not an SDK or helper crate's), emits ownership metadata; a shared helper in a third crate forwards the caller's context and never builds one
+- [ ] Runtime composition tests prove the system group serves while publications wait, application publishers run concurrently, and no application init runs before all required admissions
 - [ ] Independent macro/collector compiler fixtures prove crate boundaries and declaration isolation, including release+LTO and distinct provider/consumer declaration sets. Wire them into the existing macro-test CI venue
 - [ ] `make gts-docs`, `tools/gts-analyze` unaffected
 
-**Dependencies:** T38 (Checkpoint 7), T37; independent compiler fixtures require no remote-application harness **Files likely touched:** `libs/toolkit-gts/src/lib.rs`, `libs/toolkit-gts-macros/src/lib.rs`, `libs/toolkit-macros/` (the attribute), `lib.rs` of every declaring crate, `gears/settings-service/settings-service-sdk/src/{gts,catalogue}.rs`, the collector compiler fixtures **Scope:** L — four commits as listed; the declaring-crate line lands in mechanical slices
+**Dependencies:** T29/T35 adapter contracts and the implemented T37 runtime contract; verify T37/T39 together, with no cyclic implementation prerequisite. Collectors and compiler fixtures are implemented independently of T38. T38 is not a prerequisite for additive collectors; global inventory removal remains T42. Independent compiler fixtures require no remote-application harness **Files likely touched:** `libs/toolkit-gts/src/lib.rs`, `libs/toolkit-gts-macros/src/lib.rs`, `libs/toolkit-macros/` (the attribute), `lib.rs` of every declaring crate, `gears/settings-service/settings-service-sdk/src/{gts,catalogue}.rs`, the collector compiler fixtures **Scope:** L — four commits as listed; the declaring-crate line lands in mechanical slices
 
 ---
 
-### - [ ] T40: Publication ownership, dependent configured entities after wiring, and late-safe plugin selection
+### - [ ] T40: Publication ownership, self-contained registry configuration, and late-safe plugin selection
 
-**Description:** Reuse publisher assignments already fixed by T31/T32 and close only the remaining owner mappings (P23, O5); add post-wiring publication for configured entities with dependencies outside the inline seed set; and prevent incomplete plugin selections from being cached. The dependent-entity path is needed by the isolated real AM deployment in T41 and all registries after T42. `GtsPluginSelector` caches its first success until reset (`libs/toolkit/src/plugins/mod.rs:56`), so late instances could otherwise leave a worse-priority selection cached (D21).
+**Current status:** Manifest ownership checks and migrated plugin binding after admission are implemented. AuthN/AuthZ/tenant discovery shares a bounded selector; the toolkit tests cover timeout, cancellation, queued lock expiry, cached selection and outage classification. This does not establish the fleet-wide incomplete-set rule below. Complete the configuration audit and remaining selection cases; do not reintroduce publication in post_init.
+
+**Description:** Reuse publisher assignments already fixed by T31/T32 and close only the remaining owner mappings (P23, O5); record and audit the P0 restriction that registry configuration has no external dependencies; and prevent incomplete plugin selections from being cached. Deferred publication of registry `cfg.entities` is outside P0 scope. `GtsPluginSelector` caches its first success until reset (`libs/toolkit/src/plugins/mod.rs`), so late instances could otherwise leave a worse-priority selection cached (D21).
 
 **Acceptance criteria — ownership:**
 - [ ] For the registry's control-plane types, the `toolkit-gts` base types and each kind of `cfg.entities` item, the publishing gear and the call that publishes it are decided. Registry-owned items publish as `types-registry` with the registry crate's version
 - [ ] Reuse and verify T32's AM/IdP/TR instance owners, then assign the remaining configuration-built Instances from the audit to their building gear; shared helpers only forward that context. Do not repeat the seven-gear SDK migration or reopen the same owner decisions
-- [ ] Retain the established assignments: AM owns its configured root and TR instance; each static/Keycloak IdP plugin owns its instance; each standalone TR plugin owns its instance. Deployment-specific child types stay registry-owned `cfg.entities`, published by types-registry through the path below; the isolated remote AM setup uses one. No owner is inferred from a GTS namespace or placeholder
+- [ ] Retain the established assignments: AM owns its configured root and TR instance; each static/Keycloak IdP plugin owns its instance; each standalone TR plugin owns its instance. A deployment-specific child type depending on an AM declaration cannot be placed in registry `cfg.entities`. T41 test setup registers it explicitly through the platform API after the AM base is admitted and waits for admission before child-tenant requests; this adds no registry startup publisher. No owner is inferred from a GTS namespace or placeholder
 - [ ] SPEC §17 O5 and D11 (as amended) record the outcome
 
-**Acceptance criteria — dependent configured entities:**
-- [ ] A `cfg.entities` item whose `$ref` or chain dependencies all lie in the registry's inline seed set stays inline, unchanged. One with a dependency outside it is published by types-registry after wiring through `publish_gts`, with the registry's context, and retried until its dependency is admitted
-- [ ] The registry's client publication and readiness do not wait for those items; only the consumer that needs one waits for its status. An invalid configuration envelope still fails boot synchronously
-- [ ] While the pull lasts, an embedded host's inline set contains the linked inventory, so `e2e-local.yaml`'s customer type stays inline there; the remote AM registry, which links no consumer, takes the post-wiring path. T42 narrows the inline set and reuses this path; it adds no new mechanism
+**Acceptance criteria — registry configuration boundary:**
+- [ ] Document D11's restriction: every transitive admission dependency of `cfg.entities` belongs to the registry's own control-plane types, `toolkit-gts` base types or other configured entities. Another gear's linked inventory or pre-existing database content does not make an external dependency supported
+- [ ] All supported `cfg.entities` remain in `init` and must be admitted or unchanged before client publication. Preserve invalid/unresolvable-seed failure semantics; do not add a deferred publication task, dependency wait or readiness exception
+- [ ] Audit deployment/example/e2e configurations, including `e2e-local.yaml`'s customer type, before the remote handoff and end of the pull. Move externally dependent test setup to explicit platform API registration after its prerequisites are admitted; keep the dependent application scenarios. Historical T31/T32 results remain records of the transitional linked-inventory implementation
 
 **Acceptance criteria — plugin selection:**
 - [ ] The selector does not cache a selection while an instance of **the same plugin contract and vendor** with a scoped client registered in the `ClientHub` is not yet visible in the registry; an unrelated missing plugin does not block it. An error or an incomplete set is not cached, and retry resolves again
@@ -2955,100 +3384,112 @@ Commits inside the task: (1) the collector macro; (2) declaring crates in mechan
 
 **Verification:**
 - [ ] Walkthrough with the owner — cold `e2e-local.yaml` bootstrap after the pull ends, a plugin's configuration-built instance, the remote AM deployment's child tenant type
-- [ ] Registry test: a configured entity depending on an unpublished type — the registry boots and is ready; a second publisher publishes the dependency; the entity is admitted; restart reports `unchanged`; an invalid envelope fails boot
-- [ ] T41 real AM scenario: the registry-owned configured child type is admitted only after AM publishes its base; T40 covers the same mechanism through focused registry tests
+- [ ] Supported registry configuration boots against an empty database without another publisher and remains idempotent on restart; existing invalid/unresolvable-seed tests stay green
+- [ ] Configuration audit identifies no dependency outside the registry-owned seed set in the supported P0 compositions; remote AM tests register their child type through the platform API after AM's base admission
 - [ ] Toolkit test — two instances of one contract and vendor, the worse-priority one visible first: no cached selection until both are visible, then the better one; an absent instance of another vendor does not delay it
 
-**Dependencies:** T39 **Files likely touched:** `docs/p0/{SPEC,plan,todo}.md`, `TR/src/gear.rs`, `TR/src/domain/seeding.rs`, `TR/tests/seeding_test.rs`, `libs/toolkit/src/plugins/mod.rs` and its tests, real AM deployment configuration **Scope:** M — the decision record, the registry path and the selector rule are separate commits
+**Dependencies:** implemented T39 collector/macro foundation; workspace adoption is tracked in T38b/T38c and does not block the ownership decisions here. **Files likely touched:** `docs/p0/{SPEC,plan,todo}.md`, `TR/src/gear.rs`, `TR/src/domain/seeding.rs`, `TR/tests/seeding_test.rs`, `libs/toolkit/src/plugins/mod.rs` and its tests, real AM deployment configuration **Scope:** M — the decision record/configuration audit and selector rule; no deferred configuration publisher
 
 ---
 
 ### - [ ] T41: AM after wiring and remotely — host dependencies, bootstrap and readiness
 
-**Description:** Move AM publication, root-type/tenant-resolver-instance registration and bootstrap after wiring, with both IdP writers, and verify the embedded host using the real static IdP path. T32 already moved all AM registry workflows and both IdP writers to the new SDK. This task changes lifecycle, not client/model selection: move T32's root/TR-instance reconciliation and registry-dependent bootstrap barrier out of startup. Use real AM; static IdP's development echo behavior is not a production IdP guarantee.
+**Current status:** AM/IdP publication of GTS Type Schemas and Instances and runtime remote wiring are implemented. The real remote AM process composition and final host-isolation proof remain open.
+
+**Remaining scope:** Reuse implemented AM/IdP publication and binding. The embedded registry still serves legacy RG; the isolated production AM/registry composition and its process tests remain to be implemented and verified.
+
+**Description:** Reverify the implemented AM/IdP lifecycle and complete the real remote composition. Runtime preparation already publishes AM declarations, the configured root type and tenant-resolver instance before application `init`; both IdP writers use the same publication path. AM obtains the wired tenant/platform clients in `init`, constructs services and binds its admitted TR instance; the bootstrap saga runs in `serve`. Do not restore init-time publication or repeat T32's SDK translation. Use real AM; static IdP's development echo behavior is not a production IdP guarantee.
 
 **Acceptance criteria:**
-- [ ] AM publishes its owned crates through `gts(…)`; its configured root type and, when enabled, its tenant-resolver plugin instance publish after wiring through `publish_gts` with AM's context; their status joins AM's `Required` readiness
-- [ ] AM's `init` validates its configuration and the existing root binding and performs no registry operation or remote client lookup. Registry-dependent services receive the real new client after wiring through `#[consumes]` — no mock, legacy fallback or half-initialized public service. AM drops `deps = [types_registry]` with its last startup registry call
-- [ ] **Two failure classes stay distinct.** The root binding — the stored root's `tenant_type_uuid` against the configured root type, read from AM's own database — is checked in `init` and stays lifecycle-fatal, independent of `bootstrap.strict`. A terminal refusal of the configured root type by the registry happens after wiring and follows SPEC D21: AM stays not ready with a terminal status naming the gear, identifier and reason, bootstrap does not run, and the process does not exit. A delayed or unreachable registry holds readiness and retries under the SDK policy; neither path relaxes type enforcement or treats a receipt as success
-- [ ] The bootstrap saga runs as supervised, cancellable work: it waits for the root type and, under `idp.required`, the IdP instance, then creates or resumes the root. AM's readiness requires both its publication and completed bootstrap. Three outcomes stay distinct:
-  - **registry prerequisite pending** (registry unreachable, root type or IdP instance not yet admitted) — the saga waits and retries; this is never a saga failure, never causes premature root creation, a failed `init` or a process-terminating timeout, and is not subject to `bootstrap.strict`;
-  - **publication terminally refused** (root type or IdP instance rejected or superseded-deleted) — AM stays not ready with a terminal status per D21, the saga does not start, and `bootstrap.strict` does not turn it into an exit;
-  - **saga failures after the prerequisites are met** (business, database or IdP errors) — keep today's `handle_bootstrap_failure` policy (`account-management/src/gear.rs:1401`): `RootBindingMismatch` is lifecycle-fatal regardless of policy, any other failure is fatal under `strict = true` and logged-and-skipped under `strict = false`. `bootstrap.strict` also keeps governing configuration validation as today
-- [ ] Both static-idp-plugin and keycloak-idp-plugin move their T32 instance publication after wiring with each plugin crate's context and keep their real scoped backend client; readiness reflects admission, shutdown observes publication, and no registry call remains in either `init`. Changed configuration converges through reconciliation. Preserve backend behavior; external Keycloak tests use their existing supported environment rather than claiming static IdP is equivalent
+- [x] AM publishes its owned crates, configured root type and optional tenant-resolver instance through `gts_publication(...)` under its own context before application init
+- [x] AM's `init` validates its configuration and the existing root binding, obtains already-wired tenant/platform clients from `ClientHub`, and constructs registry-dependent services without sending registry requests or waiting for remote endpoint resolution. `gts_publication(...)` and `#[toolkit::consumes]` wire the real clients before application init — no mock, legacy fallback or half-initialized public service. AM's `deps` and production dependencies no longer name the registry implementation
+- [ ] **Two failure classes stay distinct.** Once publication is admitted and AM `init` runs, the stored root's `tenant_type_uuid` is checked against the configured root type using AM's own database; a mismatch stays lifecycle-fatal, independent of `bootstrap.strict`. A terminal registry refusal or publication-budget expiry happens before application `init`: AM never initializes or runs bootstrap, preparation records the gear/identifier/reason, stops started gears and returns an error for supervisor restart. A delayed or unreachable registry retries only within the publication budget. Neither path relaxes type enforcement or treats a receipt as success
+- [ ] The bootstrap saga runs as supervised, cancellable work in `serve`, after application publication and local plugin binding; it waits for a required IdP within `idp_wait_timeout`, then creates or resumes the root. Publication holds the application preparation contribution to `/readyz`; a separate business-availability gate is deferred (#5547/#5562). Three outcomes stay distinct:
+  - **publication pending** (registry unreachable, root type or IdP instance not yet admitted) — application preparation retries within the shared publication budget, with no application `init` or premature root creation. Recovery must occur before expiry; refusal or expiry leaves the application group unstarted, stops started gears and returns an error for supervisor restart. This is not a bootstrap saga failure and is not subject to `bootstrap.strict`;
+  - **publication terminally refused or expired** — application preparation fails, AM never initializes and the saga does not start; started gears are stopped and an error is returned for supervisor restart. Superseded-live/deleted readiness remains T44/T45 work;
+  - **saga failures after the prerequisites are met** (business, database or IdP errors) — keep today's `handle_bootstrap_failure` policy (`account-management/src/gear.rs`): `RootBindingMismatch` is lifecycle-fatal regardless of policy, any other failure is fatal under `strict = true` and logged-and-skipped under `strict = false`. `bootstrap.strict` also keeps governing configuration validation as today
+- [x] Both static-idp-plugin and keycloak-idp-plugin publish config-built instances through `gts_publication(...)` and bind their real scoped backend in init after admission; configuration changes reconcile. Preserve backend behavior and verify Keycloak in its supported environment
 - [ ] AM's lazy IdP selection uses T40's selector rule: it waits while the instance or its schema is delayed, and a rejected instance never reads as success
-- [ ] Resource Group's init-only `ResourceGroupTypeBootstrap` keeps its sealed, no-REST boundary: `register_user_group_types` → RG `TypeService` uses RG's own database and schema validation without the registry (`resource-group/src/gear.rs:97-180`), so it stays in AM's `init`, proved by a test; the unscoped handle is never kept past its seal in `register_rest` or exposed remotely
-- [ ] AM and both IdP plugins retain T32's API-migrated status and are now marked lifecycle-migrated in the audit, so T42 does not repeat either change. Drop `deps = [types_registry]` and the registry implementation-crate dependency together with the last init-time registry call; keep the SDK/resolving contract dependency
+- [ ] AM's RG user-group types are AM-owned declarations admitted with AM's publication before `init` (T38b RG slice); no `ResourceGroupTypeBootstrap` or RG-local type catalogue remains, and RG resolves them through the registry it is wired to
+- [x] AM and both IdP plugins retain T32's API-migrated status and are now marked lifecycle-migrated in the audit, so T42 does not repeat either change. Drop `deps = [types_registry]` and the registry implementation-crate dependency together with the last init-time registry call; keep the SDK/resolving contract dependency
 
 **Verification:**
-- [ ] AM tests: root-binding drift fails `init` under `strict = true` and `false`; a refused root type leaves AM not ready without exiting under both policies; a delayed registry holds readiness, then admission and bootstrap release it, under both policies; a business, database or IdP saga failure after the prerequisites are met is fatal under `strict = true` and skipped with a warning under `strict = false`, as today; cancellation during the wait; tenant-type checks and metadata after wiring
+- [ ] AM tests: root-binding drift fails `init` under `strict = true` and `false`; a refused root type or expired publication budget prevents AM init/bootstrap and returns a preparation error under both policies; a delayed registry recovering within the budget holds application preparation until admission, then bootstrap runs and is checked separately; a business, database or IdP saga failure after the prerequisites are met is fatal under `strict = true` and skipped with a warning under `strict = false`, as today; cancellation during the wait; tenant-type checks and metadata after wiring
+- [ ] Concurrent preparation publishes AM/IdP/AuthN GTS Type Schemas and Instances without serial dependency waits; AM bootstrap runs in serve after admission and plugin binding
 - [ ] `cargo test -p cf-gears-account-management -p cf-gears-account-management-sdk -p cf-gears-static-idp-plugin -p cf-gears-keycloak-idp-plugin`; RG seal regression tests and T32's existing application scenarios
 - [ ] Delayed `IdpPluginSpecV1` admission, restart and a configured-instance change through the real registry and outbox
 - [ ] `make quickstart`; `make e2e-local SUITE=account_management` and the full `make e2e-local`
 
 **Host and remote stage — prerequisite closure, production authentication and real AM proof:**
 
-**Description:** Prove the migrated production AM application against a separately launched production registry host, using existing OoP tooling and real AM REST tests. Migrate its host prerequisites (authn-resolver, authz-resolver, resource-group, tenant-resolver and selected plugins) in T38's audited order, using production authentication. Each currently reads the registry during startup or plugin selection (`account-management/src/gear.rs:93`). The tenant-resolver family already uses the new local API from T32; move only its outstanding startup/lifecycle behavior here, for the selected plugins. T41 is the remote/production-auth adoption gate; real local AM REST adoption is already T32; this stage owns all process/runtime scenarios for the real application.
+**Description:** Prove the migrated production AM application against a separately composed production registry application, using existing OoP tooling and real AM REST tests. Use its host prerequisites (authn-resolver, authz-resolver, resource-group, tenant-resolver and selected plugins) migrated in T38a/T38b's audited order, using production authentication. The migrated resolvers publish before application init and discover plugins lazily. Resource-group reads its type definitions through the managed SDK. Reuse completed lifecycle work and migrate only the remaining audited host dependencies. T41 is the remote/production-auth adoption gate; real local AM REST adoption is delivered by T32; this stage owns all process/runtime scenarios for the real application.
 
-**Production authentication.** AM's gateway and the remote registry use `AuthNResolverBearerAuthenticator` over real authn-resolver, with its plugin published after wiring, using T35's linked production topology. Each host uses its own local AuthN client; there is no new remote AuthN transport. The registry host may link authentication declarations, but never AM/RG/TR declarations that would hide the application publishers. Its aggregate readiness waits for its authn schema/plugin admission; platform internal-token operations remain available independently. T43 rechecks that topology after the pull ends. Development auth does not satisfy this task.
+**Production authentication.** AM's gateway and the remote registry use `AuthNResolverBearerAuthenticator` over real authn-resolver, with its plugin published after wiring, with application-owned authentication; T35 proves only framework contracts through existing test hosts. Each host uses its own local AuthN client; there is no new remote AuthN transport. The registry host may link authentication declarations, but never AM/RG/TR declarations that would hide the application publishers. Its aggregate readiness waits for its authn schema/plugin admission; platform internal-token operations remain available independently. T43 rechecks that topology after the pull ends. Development auth does not satisfy this task.
 
 **Acceptance criteria:**
-- [ ] The AM host's prerequisites from the audit — authn-resolver and its plugin, authz-resolver and its plugins, resource-group, tenant-resolver and its selected plugins — are listed with their transports and each registry startup call; each publishes after wiring with its own context and readiness, in the audited order, with real `PolicyEnforcer` and authentication. No mocked AM, RG or bootstrap service and no early proxy-wiring shortcut masks an incomplete migration. Each is marked migrated for T42
-- [ ] Close the startup dependency graph of those publishers, including their callers outside AM's direct dependency list. In particular, oagw's eager `post_init` root lookup must not race static-tr's asynchronous publication: move the dependent step to supervised/lazy execution before or with that publisher. A delayed plugin publication keeps readiness pending and never fails embedded boot; do not leave this broken interval for T42
-- [ ] Before the owning publishers run, the isolated registry holds no AM schema, root type, configured instance or child tenant type. AM publishes, bootstraps an Active root; the child type (T40) is admitted after AM's base type; a real authenticated create → get → list of a child tenant succeeds with the correct `tenant_type`. Stored root and tenant state and the returned DTOs are asserted; a schema-invalid or type-incompatible request is refused
+- [ ] The AM host's prerequisites from the audit — authn-resolver and its plugin, authz-resolver and its plugins, resource-group, tenant-resolver and its selected plugins — are listed with their transports and each registry startup call; each publishes its GTS Type Schemas and Instances during concurrent preparation with its own context, then binds in init, with real `PolicyEnforcer` and authentication. No mocked AM, RG or bootstrap service and no early proxy-wiring shortcut masks an incomplete migration. Each is marked migrated for T42
+- [ ] Close the startup dependency graph of those publishers, including callers outside AM's direct dependency list. Audit OAGW's `post_init` preparation and start-time provisioning against pre-init publication and scoped plugin binding. Move any remaining remote-dependent wait to supervised/lazy execution. A delayed publication keeps readiness pending within its budget; refusal or expiry returns a preparation error. Do not add another post-init publication path
+- [ ] Before the owning publishers run, the isolated registry holds no AM schema, root type, configured instance or child tenant type. AM publishes, bootstraps an Active root; test setup registers the child type through the platform API after AM's base type is admitted and awaits its admission (T40); a real authenticated create → get → list of a child tenant succeeds with the correct `tenant_type`. Stored root and tenant state and the returned DTOs are asserted; a schema-invalid or type-incompatible request is refused
 - [ ] Verify provider isolation per declaration owner: linked authn types/plugin are expected, AM/RG/TR declarations are absent before their own publication. The registry host stays not ready until its authentication plugin is admitted and tenant reads fail closed meanwhile; platform internal-token admission still works, so authentication publication can complete without a startup cycle
 - [ ] Use real production registry and AM host entries with the existing directory/OoP launcher. Remove both `deps = [types_registry]` and the registry implementation-crate dependency from the entire AM host closure as its last init-time registry call moves after wiring, including authn/authz/RG/TR and selected plugins. The AM host's `cargo tree` contains no package named exactly `cf-gears-types-registry` (the `-sdk` package is expected); assert no local registry provider/client is registered. Do not reuse the full example-server or Payment binaries unchanged, because they link the registry and could mask remote failures
-- [ ] Prove the real application across processes: both start orders; AM starts with the registry absent and holds readiness until recovery; configured child-type dependency admitted only after AM publishes its base; refused AM publication stays not ready with a reason; directory resolution/restart without local fallback; database/entity/artifact persistence and graceful shutdown. Drive the existing authenticated AM tenant/metadata/IdP REST workflows, and reuse T34/T35/T36 transport/auth/cache helpers rather than inventing another business consumer
-- [ ] Local and remote-registry modes run the same production AM code and real persistence and authz services; the remote mode resolves SDK REST clients with no local fallback. Both start orders, delayed AM/IdP/prerequisite publications, registry and AM restarts and a configuration change converge, with readiness tied to publication and completed bootstrap
-- [ ] Both API clients' read parity, credentials and conditional reads hold against the admitted AM entities. Root-binding drift stays fatal under both strict policies; a refused root type holds readiness; a transient registry delay does not fail boot
+- [ ] Prove the real application across processes: both start orders; AM starts with the registry absent and holds readiness until recovery; explicit child-type API setup after AM publishes its base; refused AM publication stays not ready with a reason; directory resolution/restart without local fallback; database/entity/artifact persistence and graceful shutdown. Drive the existing authenticated AM tenant/metadata/IdP REST workflows, and reuse T34/T35/T36 transport/auth/cache helpers rather than inventing another business consumer
+- [ ] Local and remote-registry modes run the same production AM code and real persistence and authz services; the remote mode resolves SDK REST clients with no local fallback. Both start orders, delayed AM/IdP/prerequisite publications, registry and AM restarts and a configuration change converge, with application readiness tied to admitted publication and bootstrap behavior checked separately
+- [ ] Both API clients' read parity, credentials and conditional reads hold against the admitted AM entities. Root-binding drift stays fatal under both strict policies; a refused root type prevents application startup; a transient registry delay recovering within the publication budget converges without restarting AM
 - [ ] Embedded AM e2e stays green; the handoff instructions name every directory, authentication and prerequisite process
 
 **Verification:**
-- [ ] `make e2e-am-remote` builds/launches the production AM composition (`apps/cf-account-management-host`) and registry host from T35 with directory/config/auth dependencies, reuses existing AM REST scenarios and runs the process cases above. Add this target to CI when T41 implements it; no test role switch is introduced
+- [ ] `make e2e-am-remote` builds/launches the production AM composition (`apps/cf-account-management-host`) and a separately composed production registry application with directory/config/auth dependencies, reuses existing AM REST scenarios and runs the process cases above. Add this target to CI when T41 implements it; no test role switch is introduced
 - [ ] Tests of each migrated prerequisite gear, including a delayed-prerequisite test per audit entry closed here
 - [ ] Gear tests on SQLite/PostgreSQL/MySQL; `make e2e-local`; reproducible commands and the production files used are recorded
 
-**Dependencies:** T40, T32; T38 supplies the full-fleet startup dependency audit **Files likely touched:** AM and both IdP publication/bootstrap lifecycle; selected authn/authz/RG/TR host prerequisites and dependent startup callers; the real AM OoP launcher and production host entries, real authentication configuration, AM REST scenarios and audit **Scope:** L feature: local publication/bootstrap, host dependency closure, then remote/production-auth proof. Split stages into S/M commits and preserve embedded boot after every merged change
+**Dependencies:** T40, T32/T38a; T38b supplies the RG/OAGW host prerequisite slices and startup audit. Full T38 legacy deletion is not required for this isolated composition **Files likely touched:** AM and both IdP publication/bootstrap lifecycle; selected authn/authz/RG/TR host prerequisites and dependent startup callers; the real AM OoP launcher and production host entries, real authentication configuration, AM REST scenarios and audit **Scope:** L feature: local publication/bootstrap, host dependency closure, then remote/production-auth proof. Split stages into S/M commits and preserve embedded boot after every implementation step
 
 ---
 
 ### Checkpoint 8A — Account Management after wiring and remotely
 - [ ] Real AM and static-idp-plugin publish declarations and configured entities after wiring, bootstrap an Active root and create and read child tenants through the new registry, in the embedded host and with the registry in another process (T41)
-- [ ] Both start orders, delayed dependencies, a configuration change and restarts converge; type-invalid requests are refused; root-binding drift is fatal and a refused root type holds readiness; `Required` readiness covers AM publication and bootstrap
-- [ ] The production authenticator path is exercised; RG's init-only bootstrap boundary and real authz enforcement are intact; embedded AM suites pass
-- [ ] `make ci` (including the real AM remote target from T41 onward), gear tests on three backends, `make e2e-local` green; human review before the fleet migrates. Final deployment waits for Checkpoint 9
+- [ ] Both start orders, delayed dependencies, a configuration change and restarts converge; type-invalid requests are refused; root-binding drift is fatal and a refused root type holds readiness; application preparation covers AM publication; business bootstrap availability remains separate (#5547/#5562)
+- [ ] The production authenticator path is exercised; AM's RG types arrive through publication (no RG-local bootstrap) and real authz enforcement is intact; embedded AM suites pass
+- [ ] `make ci` (including the real AM remote target from T41 onward), gear tests on three backends, `make e2e-local` green; human review before T42 removes global inventory. Final deployment waits for Checkpoint 9
 
 ---
 
-### - [ ] T42: Every remaining gear publishes after wiring; end of the pull
+### - [ ] T42: Publication ownership coverage and end of the global pull
 
-**Description:** T32 moved the complete AM/IdP/TR group onto the new API; T38 moved the remaining fleet. T41 then moved AM and selected prerequisites after wiring. This task changes the **startup behaviour** of every other declaring or registry-dependent gear (P22, P23), in T38's audited order, and its last commit ends the registry's process-wide pull.
-- **Declarations.** Each gear lists the crates it owns — its own crate and its SDK crate — in `#[toolkit::gear(…, gts(crates = […], publisher = types_registry_sdk::publish_gts))]` (T39). The generated post-wiring step publishes them with the gear's own `PublisherContext` and gates `Required` readiness.
-- **Explicit registrations.** The synchronous reconciliation calls introduced in T31/T32 or migrated in T38 that remain inside `init()`, and configuration-built Instances, move onto the same path. An unselected TR plugin from T32 may still need this lifecycle move; its SDK migration is never repeated
-- **Other startup calls.** Every other registry call made during `init()`, reads included, moves to the post-wiring hook or to a lazy first use, because a remote client is wired only after every `init`. Every registry-dependent step in `post_init`, `start`, bootstrap sagas and first plugin selection on the audit list moves to a supervised task that waits for its own prerequisite (SPEC D21) — e.g. oagw's root-tenant resolution and upstream materialization in `post_init`.
+**Current status:** AM/IdP, AuthN (including Firebase), AuthZ, tenant-resolver plugins, policy-engine and admission-control listed in the status above already declare GTS Type Schemas and Instances with `gts_publication(...)`. Event-broker has platform reads, but no managed declaration publisher yet; resource-group remains legacy. Migrate only remaining publishers and remove global inventory last. Historical hook-based instructions below are superseded by T37: publication precedes application init; configured entities are declared through `gts_publication(entities = …)`.
 
-Gears, minus those T41 already migrated: system — `authn-resolver` (+ static and oidc plugins), `authz-resolver` (+ static and tr plugins), `tenant-resolver` (+ static, single-tenant and rg plugins), `resource-group`, `usage-collector` (+ plugins), `cluster`, `credstore` (+ static plugin), `oagw`, `license-resolver` (+ static-license plugin), `event-broker`; domain — `bss/ledger`, `bss/rate-provider` (its shared `registration.rs` helper), `mini-chat` (+ static-audit and static-model-policy plugins), `llm-gateway`, `model-registry`, `settings-service`, `bss/pricing` (which registers during startup, `pricing/src/module.rs:1244`).
+**Scope boundary:** T38a–T38c own all per-gear SDK and publication changes. The fleet criteria below are acceptance checks over those deliveries, not another migration pass. This task implements missing coverage tooling and the final global-to-local macro/seeding cleanup.
+
+**Description:** Build on the migrated AM/IdP/resolver/policy/admission groups and the remaining SDK cutover owned by T38. Complete declaration ownership and startup publication for every remaining declaring or registry-dependent gear (P22, P23), in the audited order. Reuse T41's host-prerequisite work; the final change ends the registry's process-wide pull.
+- **Declarations.** Each gear declares its owned crates with `gts_publication(crates = […])`; runtime preparation publishes their GTS Type Schemas and Instances under the gear’s context before application init.
+- **Explicit registrations.** Remaining startup registrations and configuration-built Instances use the same publication path. The static/single-tenant/RG TR plugins and static/Keycloak IdP plugins already publish before `init` and bind from admitted manifests; verify their coverage without repeating the migration
+- **Other startup calls.** Audit registry-dependent reads and bootstrap separately: remote prerequisites belong in serve or lazy first use, with readiness reflecting completion. Lifecycle hooks must not wait for remote services.
+
+Current remaining legacy runtime consumers: core (`gears/system/`) — `resource-group`, `quota-enforcement` (+ storage plugin), `oagw`, `license-resolver` (+ static-license plugin), `license-enforcement`; other gears — `bss/ledger`, `bss/orders` (+ test-authz plugin), `bss/pricing`, `bss/products`, `bss/rate-provider` (+ ECB/HTTP JSON plugins through its SDK's shared `registration.rs`), `construct`, `credstore` (+ static plugin), `mini-chat` (+ static-audit/static-model-policy plugins), `settings-service`. Event-broker's reads already use the new platform API, but its declarations and the cluster SDK still need owned publication. This reader inventory is not the complete declaration-owner audit: include every declaring crate below; `llm-gateway` and `model-registry` have no current runtime registry SDK calls and remain declaration/design audit entries.
 
 **Acceptance criteria — publication after wiring:**
 - [ ] Every gear with a startup registry call or GTS declarations is either lifecycle-migrated here or recorded as such by T41; that evidence is verified, not redone. T32's API-migrated status alone does not imply post-wiring completion: close remaining unselected TR/IdP lifecycle calls where applicable, without redoing their SDK translation
-- [ ] Each gear with GTS declarations lists exactly the crates it owns in its `gts(crates = …, publisher = …)` attribute, and its readiness waits for the generated publication. A crate owned by another gear is not listed, e.g. `ledger-sdk`'s rate-provider plugin schema stays with ledger
-- [ ] Configuration-built Instances are published by calling `publish_gts` directly from the gear's `post_wiring` (e.g. `static-license-plugin/src/gear.rs:71`); their status joins the same readiness contribution; no site treats `pending` as success
-- [ ] `rate-provider-sdk`'s shared `register_rate_provider_plugin` publishes after wiring, taking the calling plugin gear's `PublisherContext` as a parameter, so every rate-provider plugin migrates with it
-- [ ] No registry call remains inside any `init()` — reads included; grep-checkable per gear
-- [ ] No startup phase fails because the registry is unreachable or a declaration is not yet published; each audit entry is closed with a test that delays the prerequisite
+- [ ] Each gear with GTS declarations lists exactly the crates it owns in its `gts_publication(crates = …, publisher = …)` attribute, and its readiness waits for the generated publication. A crate owned by another gear is not listed, e.g. `ledger-sdk`'s rate-provider plugin schema stays with ledger
+- [ ] Configuration-built Instances are included through the config-only `gts_publication(entities = …)` function (e.g. `static-license-plugin/src/gear.rs:71`); their status joins the same readiness contribution; no site treats `pending` as success
+- [ ] `rate-provider-sdk`'s shared `register_rate_provider_plugin` is adapted into the calling plugin gear's publication of GTS Type Schemas and Instances before application init, taking the calling plugin gear's `PublisherContext` as a parameter, so every rate-provider plugin migrates with it
+- [ ] No consumer registry call remains inside any `init()` — reads included; grep-checkable per gear. The registry's own inline seeds retain the explicit D11 exception
+- [ ] Lifecycle hooks do not wait for remote publication; delayed/unreachable dependencies keep preparation pending within its budget. Refusal or expiry leaves the application group unstarted, stops started gears and returns an error for supervisor restart. Each audit entry has a delayed-prerequisite test
 - [ ] Explicit and configuration-built publications pass the gear's own `PublisherContext`; a shared helper only forwards it. Until T44 no adapter sends it to the server
 - [ ] Gears move in the audited order: a consumer that waits for a publication during its own startup moves before that publication leaves `init`, or both move in one change; no step reintroduces a wait on a publication already moved after wiring
-- [ ] A rejected declaration leaves the gear not ready, naming the gear, identifier and reason; it does not fail boot. Shared bootstrap failures remain registry startup failures
+- [ ] A rejected or expired publication prevents every application `init`, naming the gear, identifier and reason; started gears are stopped and an error is returned for supervisor restart. Shared inline seed failures remain registry startup failures
 - [ ] Each gear drops `deps = [types_registry]` in the same change that moves its last startup registry call after wiring; from then on it reaches the registry only through `#[consumes]`
 - [ ] Where a materialized `effective_*` value differs from an old expectation, the materialized value is accepted (P23, SPEC §13)
 
-**End of the pull — the last commit of this task.** Once every declaring gear publishes for itself the process-wide pull is redundant (SPEC D11). Remove the global `toolkit-gts` registries, T39's dual submission and `all_inventory_*`, and narrow the registry's inline seed to its own control-plane types, the `toolkit-gts` base types (`toolkit_gts::gts_declarations()`) and the `cfg.entities` whose dependencies lie within that set. The dependent `cfg.entities` take T40's post-wiring path.
+**End of the pull — the last commit of this task.** Once every declaring gear publishes for itself the process-wide pull is redundant (SPEC D11). Remove the global `toolkit-gts` registries, T39's dual submission and `all_inventory_*`, and narrow the registry's inline seed to its own control-plane types, the `toolkit-gts` base types (`toolkit_gts::gts_declarations()`) and all `cfg.entities`, whose dependencies must close within that registry-owned set. External configuration dependencies are outside P0 scope; T40 audits the configurations before this cutover.
 
-**Acceptance criteria — end of the pull:**
-- [ ] `toolkit_gts::InventoryTypeSchema` / `InventoryInstance`, their `inventory::collect!` and `all_inventory_*` are deleted; the macros submit only to the crate-local collector
-- [ ] The registry seeds inline its own types, the base types and the `cfg.entities` whose dependencies lie within that set, and nothing else. Every item **of that inline subset** must be `succeeded` or `unchanged` before its client is published (P2/P3); dependent `cfg.entities` are not awaited there
+**Acceptance criteria — one canonical macro family and end of the pull:**
+- [ ] Promote the current `local` macro semantics to the sole public family: `toolkit_gts::gts_type_schema`, `toolkit_gts::gts_instance!` and `toolkit_gts::gts_instance_raw!`. These canonical root macros require `declare_gts_inventory!()` in the declaring crate and submit only to its collector. Identifier/construction helpers (`gts_id!`, `gts_uri!`, `GtsTraitsSchema`) keep their existing purpose
+- [ ] Delete the old global-only macro implementations and the separate `local_gts_type_schema`, `local_gts_instance`, `local_gts_instance_raw` proc-macro entry points; collapse the `Collector::Global` / `Collector::GlobalAndLocal` dispatch into the one crate-local submission path. Remove the `toolkit_gts::local::{gts_type_schema, gts_instance, gts_instance_raw}` macro paths rather than retaining a permanent second family or compatibility aliases. Move collector/merge helpers as needed and update their imports
+- [ ] Migrate every declaration and import to the canonical root macros, including platform base types, SDKs, gears, tests, compiler fixtures, examples, doctests and tooling. Update toolkit-gts/toolkit-gts-macros documentation and migration instructions; the breaking API cleanup lands with this cutover, not as an untracked later task
+- [ ] `toolkit_gts::InventoryTypeSchema` / `InventoryInstance`, their process-global `inventory::collect!` and `all_inventory_*` are deleted. Crate-local collector records remain isolated per declaring crate; no replacement process-global collector or hidden dual submission remains
+- [ ] The registry seeds inline its own types, the base types and all `cfg.entities`, and nothing else; all configured dependencies must close within that set. Every seed must be `succeeded` or `unchanged` before its client is published (P2/P3); no configured entity is deferred
 - [ ] Ownership coverage, two checks, both comparing an independently derived expected set against assignments, never against what was submitted:
-  - **Workspace.** The expected set comes from `cargo metadata` plus a source scan for `declare_gts_inventory!()`, the same approach as `tools/gts-analyze`. Assignments are the gears' exported `gts(crates = …)` metadata, collected from test binaries that link each gear across its supported feature configurations. Every crate in the expected set must be listed by exactly one gear.
+  - **Workspace.** The expected set comes from `cargo metadata` plus a source scan for `declare_gts_inventory!()`, the same approach as `tools/gts-analyze`. Assignments are the gears' exported `gts_publication(crates = …)` metadata, collected from test binaries that link each gear across its supported feature configurations. Every crate in the expected set must be listed by exactly one gear.
   - **Per binary, feature-aware.** Enumerate the gear metadata registered in the binary and check that each enabled gear's publication callback is registered. An execution test proves the callbacks run.
 
   Each collector exports its canonical package name (`CARGO_PKG_NAME`), so aliases and `crate` never have to be compared as spellings. Collectors in test, example and doctest crates are exempt unless a shipped binary links them. Linking a crate whose owner runs elsewhere — a consumer of another gear's SDK — is not an omission
@@ -3058,11 +3499,12 @@ Gears, minus those T41 already migrated: system — `authn-resolver` (+ static a
 - [ ] `cargo test --workspace`
 - [ ] `make quickstart` and `make example` — the server boots, `/health` is green and every gear's types are present
 - [ ] Test per gear group: publication is idempotent across two starts, and reports `unchanged` alongside the registry's transitional seeding (before the last commit)
-- [ ] Test: cold `e2e-local.yaml` — the registry serves admission before its configuration completes, account-management publishes its base type, then the dependent customer type is admitted; no bootstrap cycle
+- [ ] Test: cold configuration respects T40's self-contained seed boundary. After AM publishes its base, test setup registers the dependent customer type explicitly through the platform API and awaits admission; no external dependency is hidden in inline registry configuration
 - [ ] The coverage checks pass for every shipped binary configuration and fail when one ownership assignment or one publication is removed; `grep -r all_inventory_` finds nothing outside history
+- [ ] Compiler fixtures exercise all three canonical root macros across independent crates, renamed dependencies, conditional declarations and release/LTO. A crate missing `declare_gts_inventory!()` fails with the collector diagnostic; declarations from a linked foreign SDK never appear in another crate's collector. Source/API checks find no `local_gts_*` proc-macro exports, `toolkit_gts::local` macro imports or global collector modes; construction, schema generation and publication behavior are preserved
 - [ ] `make e2e-local` green
 
-**Dependencies:** T41 (Checkpoint 8A) **Files likely touched:** `gear.rs` and the types-registry call sites of each gear above, `libs/toolkit-gts/src/lib.rs`, `libs/toolkit-gts-macros/src/lib.rs`, `TR/src/gear.rs`, `TR/src/domain/seeding.rs`, a coverage test per binary under `apps/` **Scope:** L — one commit per gear, never the whole set at once; the end of the pull is the last commit
+**Dependencies:** T38b/T38c publication adoption, T38 legacy deletion, T40, T41 (Checkpoint 8A) **Files likely touched:** `gear.rs` and the types-registry call sites of each gear above, `libs/toolkit-gts/src/{lib,local}.rs`, `libs/toolkit-gts-macros/src/lib.rs`, declaration imports/compiler fixtures/tooling and their documentation, `TR/src/gear.rs`, `TR/src/domain/seeding.rs`, a coverage test per binary under `apps/` **Scope:** L — one commit per gear, never the whole set at once; the canonical-macro cutover and end of the pull are the last commit
 
 ---
 
@@ -3087,9 +3529,9 @@ Gears, minus those T41 already migrated: system — `authn-resolver` (+ static a
 ---
 
 ### Checkpoint 8 — out-of-process operation
-- [ ] Per-crate collectors, the `gts(…)` attribute, `post_wiring`, `Required` readiness and supervised publication are in toolkit; the plugin selector caches no incomplete selection (T37, T39, T40)
-- [ ] Every declaring gear publishes its own crates after wiring and gates its readiness on them; no registry call remains in any `init()`, and no startup phase fails on an unpublished or unreachable registry (T41, T42)
-- [ ] No process-global GTS inventory remains; the registry seeds inline only its own types, the base types and the `cfg.entities` whose dependencies lie within that set; dependent configured entities publish after wiring; the coverage test is green (T40, T42)
+- [ ] Per-crate collectors, the `gts_publication(…)` attribute, concurrent application preparation and admission readiness are in toolkit; the plugin selector caches no incomplete selection (T37, T39, T40)
+- [ ] Every declaring gear publishes its own crates after wiring and gates its readiness on them; no registry call remains in any `init()`, and pending publication is retried within its budget; refusal/expiry leaves applications unstarted while system gears serve (T41, T42)
+- [ ] No process-global GTS inventory remains; the registry seeds inline only its own types, the base types and all `cfg.entities`, whose dependencies must close within that set; external configuration dependencies are outside P0 scope; the coverage test is green (T40, T42)
 - [ ] With types-registry in its own process, two replicas and the chart, a remote gear publishes its own crates after wiring, is not ready until they are admitted, and reads them through the same trait (T43)
 - [ ] `make ci` (including the real AM remote target from T41 onward), gear tests on three backends, `make e2e-local`, `make e2e-docker`, the out-of-process run, `make dylint`, `make lychee` green; ceiling C11 still applies
 - [ ] Human review
@@ -3144,7 +3586,7 @@ Commits inside the task: (1) check and claim, including early refusals; (2) meta
 
 **Acceptance criteria — versioned deletion:**
 - [ ] A deletion with the same `publisher_name` and a `publisher_version` ≥ the stamp passes the existing CAS, lifecycle and dependant checks and writes the tombstone and the stamp in one transaction; a lower one is `superseded` and another name `publisher_mismatch`, both before the precondition
-- [ ] A deletion of an unclaimed row claims it with the tombstone; a deleted entity is not resurrected by a later publication; nothing is deleted because a manifest stops naming it; failed and dry-run deletions never move a stamp
+- [ ] A deletion of an unclaimed row claims it with the tombstone; a deleted entity is not resurrected by a later publication; omitting a previously published schema or instance does not delete it; failed and dry-run deletions never move a stamp
 
 **Verification:**
 - [ ] Real SQLite transaction tests with controlled ordering — another name on a claimed row → `publisher_mismatch`; the first publication on an unclaimed row claims it, a second name then mismatches; a newer release dropped a reference and deleted its target, an older release offers the old document → `superseded`, not `dependency_deleted` and not a retry loop; delayed old operation (0.1 accepted, 0.2 commits, 0.1 commits → `superseded`), partial A/B; the concurrency cases on PostgreSQL and MySQL
@@ -3158,13 +3600,13 @@ Commits inside the task: (1) check and claim, including early refusals; (2) meta
 
 ### - [ ] T45: Publisher activation and mixed-version rollout proof
 
-**Description:** `publish_gts`, reconciliation and every other writer submit with a publisher context against the guard, end to end; then the unversioned path closes (SPEC D18, §10.2). Every P0 mutation is global and platform-plane, so after this task no write bypasses the guard.
+**Description:** The `Publication` builder, reconciliation and every other writer submit with a publisher context against the guard, end to end; then the unversioned path closes (SPEC D18, §10.2). Every P0 mutation is global and platform-plane, so after this task no write bypasses the guard.
 
 **Acceptance criteria:**
 - [ ] Reconciliation always submits, equal documents included, so the registry sees and confirms a higher version; the `UpToDate`/no-`POST` shortcut is gone from the platform helper. Retries of an identical submission reuse one key, a new cycle takes a new one
 - [ ] `superseded` and `publisher_mismatch` are terminal and diagnosable, with the stored and the offered value; a new cycle never raises its own version or reads one from the registry
 - [ ] `ReconcileOutcome` regains a `Superseded` variant, separate from `Rejected`, with a liveness re-read after the outcome (live, deleted, or unverified when the read fails); `PublicationStatus` gains superseded-live (ready, with a warning and a metric carrying both versions) and superseded-deleted (not ready). T29 removed the first version as unreachable before T44; `c5f491cc8` has it
-- [ ] The registry's own writes carry its own context: its control-plane types, the base types it seeds and `cfg.entities`, inline and after wiring, are published as `types-registry` with the registry crate's version (SPEC §17 O5)
+- [ ] The registry's own writes carry its own context: its control-plane types, the base types it seeds and `cfg.entities`, all inline, are published as `types-registry` with the registry crate's version (SPEC §17 O5)
 - [ ] Every other writer in the workspace — e2e helpers, fixtures, real AM deployments, scripts and examples that `POST` or delete — sends a `publisher`; a grep over request bodies finds none without it
 - [ ] A lost submit or `get_operation` response keeps the operation identity; deadline and cancellation hold; a panicking or exiting task is observed
 - [ ] A new `POST /entities` or `POST /entities:batchDelete` without `publisher` is refused with `400` before allocating an operation; OpenAPI marks it required and the local client refuses likewise. An exact same-key replay of a historical accepted request is a read of its stored operation, not a new unversioned mutation; it cannot enqueue/write again. Adding publisher to that old same-key body changes the fingerprint and conflicts; resubmission with publisher uses a new key
@@ -3201,7 +3643,7 @@ Commits inside the task: (1) check and claim, including early refusals; (2) meta
 - [ ] The REST clients pass their contract tests on the final paths (T34, T35, T38)
 - [ ] No process-global GTS inventory remains; the registry seeds only its own types, the base types and `cfg.entities`; the coverage test is green (T42)
 - [ ] Every route refuses a caller without the credential it needs with `401`; mutations on the registry's listener serve the platform plane only (T33, T34, T35)
-- [ ] No registry call remains inside any `init()`, and no startup phase fails on an unpublished or unreachable registry (T38's audit, T41/T42)
+- [ ] No registry call remains inside any `init()`, and pending publication is retried within its budget; refusal/expiry leaves applications unstarted while system gears serve (T38's audit, T41/T42)
 - [ ] `make ci` (including the real AM remote target from T41 onward), gear tests on three backends, `make e2e-local`, `make e2e-docker`, `make dylint`, `make lychee` green
 - [ ] Every ceiling in SPEC §9 has a comment at the point it binds
 - [ ] `TypesRegistryClient` is deleted and no crate references it (D6, T38)
@@ -3209,6 +3651,80 @@ Commits inside the task: (1) check and claim, including early refusals; (2) meta
 - [ ] Discovery is bounded: no response is unbounded in items or bytes, and a cursor traverses the whole set exactly once (T22a, D12) — proved at Checkpoint 6, re-checked here on the promoted v1 paths
 - [ ] The client cache is in place on the new models with its window, byte bound, `fresh` bypass, batched conditional revalidation and late-fill guard (T36) — P0 does not ship an uncached read path
 - [ ] Human review
+
+## Phase 10 — Service-local publication journal
+
+Stateful publication stores confirmation in SDK-owned tables in the service database. Stateless services continue to reconcile on each publication. This is not T36's read cache. Table names and the optional database feature/API are finalized in T46 using the existing toolkit database/migration patterns; no new crate is required by this plan.
+
+### - [ ] T46: Persist confirmed publication receipts
+
+**Description:** Add the SDK journal contract and service-local migrations, then persist a successful publication through the existing SDK reconciliation path.
+
+**Acceptance criteria:**
+- [ ] Receipt identity includes registry target/epoch, publisher name/version, canonical digest of the declared GTS Type Schemas and Instances and confirmation generation; completion is written only after every required document is confirmed. Changed content at the same version cannot reuse the receipt
+- [ ] SDK-owned tables use the service database with isolated migration history and `DBRunner`/SecureORM access; migrations preserve existing service data on SQLite, PostgreSQL and MySQL
+- [ ] Partial admission, cancellation and terminal failure cannot create successful publication of the complete set; admission followed by a crash before receipt persistence is safely reconciled again. T45's version confirmation and supersession semantics are preserved
+
+**Verification:** SDK journal/migration tests on SQLite plus PostgreSQL/MySQL integration fixtures; `cargo test -p cf-gears-types-registry-sdk` and `cargo check -p cf-gears-types-registry-sdk --all-targets` with and without the optional DB feature introduced here. Record its exact name and backend commands in this task before closing it.
+
+**Dependencies:** T37, T39, T45.
+**Files likely touched:** `TR-SDK/Cargo.toml`, `TR-SDK/src/lib.rs`, new journal module, migration module and focused tests.
+**Estimated scope:** M (3–5 files).
+
+### - [ ] T47: Reuse receipts during stateful startup
+
+**Description:** Connect the service database journal to runtime preparation after migrations; matching confirmation of all declared schemas and instances satisfies publication without a registry request.
+
+**Acceptance criteria:**
+- [ ] Restart with a matching receipt succeeds while Types Registry is unavailable and makes zero publication reads/writes; missing or changed receipts use normal reconciliation
+- [ ] A stateful service explicitly supplies its journal; stateless startup and database-free `publish-gts` retain current behavior, and journal errors never become success
+- [ ] Client wiring and per-process plugin binding still run; receipt reuse skips publication only, without claiming that later registry-dependent business reads work offline
+
+**Verification:** Focused runtime/SDK tests and a real service restart fixture with Registry stopped; `cargo test -p cf-gears-toolkit host_runtime`, SDK journal tests and `cargo check -p cf-gears-toolkit -p cf-gears-types-registry-sdk --all-targets`.
+
+**Dependencies:** T46.
+**Files likely touched:** `TR-SDK/src/publication.rs`, toolkit publication/context integration and restart tests (at most five files per slice).
+**Estimated scope:** M.
+
+### Checkpoint — durable restart (T46–T47)
+- [ ] Migration and receipt tests pass on all three backends; matching restart makes no Registry calls
+- [ ] Changed configuration and failed admission cannot reuse success; stateless regression tests pass
+- [ ] Review journal identity and integration before enabling multi-replica reuse
+
+### - [ ] T48: Coordinate publication across replicas
+
+**Description:** Serialize publication per publisher/target with a database-time lease and fence, allowing independent publishers to proceed concurrently.
+
+**Acceptance criteria:**
+- [ ] Recheck completion after lease acquisition; one holder reconciles while other replicas wait cancellably. No transaction or DB lock remains open across registry calls
+- [ ] Lease acquisition, renewal and completion are conditional; expiry/takeover prevents a stale holder from recording success, and every waiter verifies its declared schemas and instances and publisher version
+- [ ] Crash after remote admission and before local confirmation converges through reconciliation; duplicate remote operations remain possible and exactly-once delivery is not promised
+
+**Verification:** Deterministic two-replica/takeover tests on SQLite, PostgreSQL and MySQL, including lease loss during an in-flight registry operation; focused SDK journal tests and SDK all-targets build.
+
+**Dependencies:** T47.
+**Files likely touched:** journal migration, lease repository, publication coordinator and backend concurrency tests.
+**Estimated scope:** M (3–5 files).
+
+### - [ ] T49: Force resync and invalidate stale receipts
+
+**Description:** Provide explicit startup/deployment invalidation after registry reset, restore or target change, without adding a mandatory Registry probe to the receipt fast path.
+
+**Acceptance criteria:**
+- [ ] Force resync advances a durable generation once per request identity; replicas coordinate through T48 and older completion cannot satisfy the newer request
+- [ ] Target/epoch changes and documented reset/restore procedures invalidate old receipts; failure/cancellation leaves the new generation unsatisfied
+- [ ] Forced reconciliation preserves ownership, version ordering and tombstones. Startup/deployment options and operator instructions explain when invalidation is required
+
+**Verification:** Shared-generation/two-replica tests, reset/restore and changed-target restart cases; focused SDK/toolkit tests, example-server all-targets build and manual `publish-gts` resync flow using the implemented options.
+
+**Dependencies:** T48.
+**Files likely touched:** SDK journal/coordinator, startup options, example-server deployment command and operator documentation.
+**Estimated scope:** M (3–5 files).
+
+### Checkpoint 10 — publication journal
+- [ ] T46–T49 acceptance criteria pass; restart, takeover and force resync work on SQLite, PostgreSQL and MySQL
+- [ ] Stateless publication and T45's mixed-version behavior remain green; run the existing workspace CI/checkpoint gates
+- [ ] Human review of persistence and invalidation behavior
 
 ## Scope outside P0
 

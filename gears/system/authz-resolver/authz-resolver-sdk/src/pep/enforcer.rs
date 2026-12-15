@@ -22,45 +22,163 @@ use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
 
 use crate::api::AuthZResolverApi;
+use crate::batch::{
+    EvaluationBatchItem, EvaluationBatchOptions, EvaluationBatchRequest, EvaluationsSemantic,
+};
 use crate::models::{
-    Action, BarrierMode, Capability, EvaluationRequest, EvaluationRequestContext, Resource,
-    Subject, TenantContext, TenantMode,
+    Action, BarrierMode, Capability, EvaluationRequest, EvaluationRequestContext,
+    EvaluationResponse, Resource, Subject, TenantContext, TenantMode,
 };
 use crate::pep::compiler::{
     ConstraintCompileError, compile_to_access_scope_with_negotiated_capabilities,
 };
 
 /// Error from the PEP enforcement flow.
+///
+/// Each variant is an outcome class: access was refused, the PDP could not be
+/// evaluated, or its constraints could not be compiled. Reasons for a refusal
+/// are open-ended and live in [`AccessDenial`]; every future refusal reason
+/// stays inside [`EnforcerError::AccessDenied`].
+///
+/// Marked `#[non_exhaustive]`: a new outcome class may be added. Handle the
+/// classes that need distinct treatment, then fall back to an internal failure
+/// for the rest, an unknown class included: stop the operation, report a
+/// generic internal error (HTTP 500) without the error's details, and never
+/// map an unknown class to an access denial, to PDP unavailability, or to a
+/// skipped item.
+///
+/// ```
+/// use authz_resolver_sdk::EnforcerError;
+///
+/// fn classify(err: &EnforcerError) -> &'static str {
+///     match err {
+///         EnforcerError::AccessDenied(_) => "denied",
+///         EnforcerError::EvaluationFailed(_) => "evaluation failed",
+///         EnforcerError::CompileFailed(_) => "compile failed",
+///         // An unknown outcome class is an internal failure.
+///         _ => "internal",
+///     }
+/// }
+/// # let _ = classify;
+/// ```
+///
+/// A match on the known classes alone does not compile outside this crate:
+///
+/// ```compile_fail,E0004
+/// use authz_resolver_sdk::EnforcerError;
+///
+/// fn classify(err: &EnforcerError) -> &'static str {
+///     match err {
+///         EnforcerError::AccessDenied(_) => "denied",
+///         EnforcerError::EvaluationFailed(_) => "evaluation failed",
+///         EnforcerError::CompileFailed(_) => "compile failed",
+///     }
+/// }
+/// # let _ = classify;
+/// ```
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EnforcerError {
-    /// The PDP explicitly denied access.
-    #[error("access denied by PDP")]
-    Denied {
-        /// Optional deny reason from the PDP.
-        deny_reason: Option<crate::models::DenyReason>,
-    },
+    /// Access is refused. [`AccessDenial`] says whether the PDP decided it or
+    /// the PEP refused a permitted scope; map every reason as an access denial.
+    #[error(transparent)]
+    AccessDenied(AccessDenial),
 
     /// The `AuthZ` evaluation RPC failed (transport/infrastructure error).
     #[error("authorization evaluation failed: {0}")]
     EvaluationFailed(#[from] CanonicalError),
 
     /// Constraint compilation failed (missing or unsupported constraints).
+    ///
+    /// Build this from a [`ConstraintCompileError`] with `From`, which turns
+    /// [`ConstraintCompileError::ScopeMatchesNothing`] into
+    /// [`AccessDenial::ScopeMatchesNothing`]; the enforcer never returns that
+    /// variant here.
     #[error("constraint compilation failed: {0}")]
-    CompileFailed(#[from] ConstraintCompileError),
+    CompileFailed(#[source] ConstraintCompileError),
 }
 
-/// Per-request evaluation parameters for advanced authorization scenarios.
+/// Classified by [`AccessCheckError`]: an empty permitted scope is a refusal,
+/// every other compile error stays a compile failure.
+impl From<ConstraintCompileError> for EnforcerError {
+    fn from(err: ConstraintCompileError) -> Self {
+        AccessCheckError::from(err).into()
+    }
+}
+
+impl EnforcerError {
+    /// Whether the PDP could not be reached or did not answer in time.
+    ///
+    /// True only for [`EnforcerError::EvaluationFailed`] carrying
+    /// [`CanonicalError::ServiceUnavailable`] or
+    /// [`CanonicalError::DeadlineExceeded`]. The enforcer's own evaluation
+    /// deadline surfaces as `ServiceUnavailable`. Any other evaluation failure
+    /// (`Internal` among them), a refusal and a compile failure are false.
+    ///
+    /// It describes the cause, not whether a retry is safe: that depends on
+    /// the operation and its idempotency. Recommended mapping for new or
+    /// updated handlers (existing consumers may keep legacy mappings):
+    ///
+    /// ```
+    /// use authz_resolver_sdk::EnforcerError;
+    ///
+    /// fn http_status(err: &EnforcerError) -> u16 {
+    ///     match err {
+    ///         EnforcerError::AccessDenied(_) => 403,
+    ///         EnforcerError::EvaluationFailed(_) if err.is_pdp_unavailable() => 503,
+    ///         // Other evaluation failures, compile failures and unknown
+    ///         // outcome classes: internal, without details on the wire.
+    ///         _ => 500,
+    ///     }
+    /// }
+    /// # let _ = http_status;
+    /// ```
+    #[must_use]
+    pub fn is_pdp_unavailable(&self) -> bool {
+        match self {
+            Self::EvaluationFailed(err) => matches!(
+                err,
+                CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. }
+            ),
+            Self::AccessDenied(_) | Self::CompileFailed(_) => false,
+        }
+    }
+}
+
+/// Why access was refused ([`EnforcerError::AccessDenied`]).
 ///
-/// Used with [`PolicyEnforcer::access_scope_with()`] when the simple
-/// [`PolicyEnforcer::access_scope()`] defaults don't suffice (ABAC resource
-/// properties, custom tenant mode, barrier bypass, etc.).
+/// Marked `#[non_exhaustive]`: new refusal reasons may be added without a new
+/// outcome class. A wildcard arm must treat an unknown reason as a refusal
+/// that carries no PDP deny reason.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AccessDenial {
+    /// The PDP explicitly denied access (`decision: false`).
+    #[error("access denied by PDP")]
+    Pdp {
+        /// Optional deny reason from the PDP. Never synthesized by the PEP.
+        reason: Option<crate::models::DenyReason>,
+    },
+
+    /// A permitted scope [`matches nothing`](AccessScope::matches_nothing) and
+    /// [`AccessRequest::allow_empty_scope`] is false. This PEP-local refusal
+    /// follows successful compilation and carries no PDP deny reason.
+    #[error("access denied: the permitted scope matches nothing")]
+    ScopeMatchesNothing,
+}
+
+/// Per-call options for [`PolicyEnforcer::access_scope_with()`]: ABAC properties,
+/// tenant context, optional constraints, and empty-scope handling.
 ///
-/// All fields default to "not overridden" - only set what you need.
+/// Only [`Self::allow_empty_scope`] is PEP-local; other options shape the PDP
+/// request. Defaults apply unless overridden.
 ///
 /// # Examples
 ///
 /// ```ignore
 /// use authz_resolver_sdk::pep::{AccessRequest, PolicyEnforcer, ResourceType};
+/// use authz_resolver_sdk::{BarrierMode, TenantMode};
+/// use toolkit_security::pep_properties;
 ///
 /// // CREATE with target tenant + resource properties (constrained scope)
 /// let scope = enforcer.access_scope_with(
@@ -71,10 +189,12 @@ pub enum EnforcerError {
 ///         .resource_property(pep_properties::OWNER_TENANT_ID, target_tenant_id),
 /// ).await?;
 ///
-/// // Billing - ignore barriers (constrained scope)
+/// // Billing LIST: ignore barriers and apply even an empty scope to the query.
 /// let scope = enforcer.access_scope_with(
 ///     &ctx, &RESOURCE, "list", None,
-///     &AccessRequest::new().barrier_mode(BarrierMode::Ignore),
+///     &AccessRequest::new()
+///         .barrier_mode(BarrierMode::Ignore)
+///         .allow_empty_scope(true),
 /// ).await?;
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -82,6 +202,8 @@ pub struct AccessRequest {
     resource_properties: HashMap<String, serde_json::Value>,
     tenant_context: Option<TenantContext>,
     require_constraints: Option<bool>,
+    /// PEP-local response handling; never sent to the PDP.
+    allow_empty_scope: bool,
 }
 
 impl AccessRequest {
@@ -91,7 +213,10 @@ impl AccessRequest {
         Self::default()
     }
 
-    /// Add a single resource property for ABAC evaluation.
+    /// Request an equality condition on the target resource.
+    ///
+    /// The SDK forwards this value. It does not yet verify that every
+    /// returned branch contains the requested equality.
     #[must_use]
     pub fn resource_property(
         mut self,
@@ -110,7 +235,7 @@ impl AccessRequest {
         self
     }
 
-    /// Override the context tenant ID (default: subject's tenant).
+    /// Set the context tenant ID. If omitted, the PDP determines the context.
     #[must_use]
     pub fn context_tenant_id(mut self, id: Uuid) -> Self {
         self.tenant_context.get_or_insert_default().root_id = Some(id);
@@ -152,14 +277,29 @@ impl AccessRequest {
     /// `allow_all()` (no row-level filtering). If the PDP still returns
     /// constraints, they are compiled normally.
     ///
-    /// Primary use cases:
-    /// - **GET with prefetch**: if scope is unconstrained, return the
-    ///   prefetched entity directly; otherwise do a scoped re-read.
-    /// - **CREATE**: if scope is unconstrained, skip insert validation;
-    ///   otherwise validate the insert against the scope.
+    /// Keep the default for resource operations. Apply the scope to a GET
+    /// query and validate proposed CREATE values against it. Use `false` only
+    /// for a standalone decision-only gate. If the PDP supplies constraints,
+    /// the gate must enforce them or refuse the operation.
     #[must_use]
     pub fn require_constraints(mut self, require: bool) -> Self {
         self.require_constraints = Some(require);
+        self
+    }
+
+    /// Return permitted statically empty scopes when enabled (default: false).
+    ///
+    /// Keep false for point operations and permission gates; refusal is
+    /// [`AccessDenial::ScopeMatchesNothing`]. Scoped queries may opt in and
+    /// execute over empty input; catalog gates must return an empty catalog.
+    ///
+    /// PEP-local, never sent to the PDP. Predicate validation, PDP denials and
+    /// [`Self::require_constraints`] are unaffected. Returned scopes are
+    /// normalized and retain [`AccessScope::original_constraints`]. The
+    /// low-level compiler uses [`CompileOptions::allow_empty_scope`](crate::pep::CompileOptions::allow_empty_scope).
+    #[must_use]
+    pub fn allow_empty_scope(mut self, allow: bool) -> Self {
+        self.allow_empty_scope = allow;
         self
     }
 }
@@ -254,6 +394,16 @@ impl ResourceType {
     }
 }
 
+/// Default PEP-side deadline for a single PDP `evaluate` call.
+///
+/// `evaluate` sits on the request-gating hot path and, out-of-process, is a
+/// network round-trip. This bounds it independently of the generic REST client
+/// default so a hung/unresponsive `authz-resolver` cannot stall consumers
+/// indefinitely. The default is intentionally generous — it is a hang guard,
+/// not a latency SLO; set a tighter value on latency-sensitive gating paths
+/// with [`PolicyEnforcer::with_deadline`].
+pub const DEFAULT_EVAL_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Policy Enforcement Point.
 ///
 /// Holds the `AuthZ` client and optional PEP capabilities.
@@ -265,6 +415,7 @@ impl ResourceType {
 ///
 /// ```ignore
 /// use authz_resolver_sdk::pep::{PolicyEnforcer, ResourceType};
+/// use toolkit_gts::gts_id;
 /// use toolkit_security::pep_properties;
 ///
 /// const USER: ResourceType = ResourceType::from_static(
@@ -274,20 +425,10 @@ impl ResourceType {
 ///
 /// let enforcer = PolicyEnforcer::new(authz.clone());
 ///
-/// // All CRUD operations return AccessScope (PDP always returns constraints)
+/// // Resource operations require constraints on a permit.
 /// let scope = enforcer.access_scope(&ctx, &USER, "get", Some(id)).await?;
 /// let scope = enforcer.access_scope(&ctx, &USER, "create", None).await?;
 /// ```
-/// Default PEP-side deadline for a single PDP `evaluate` call.
-///
-/// `evaluate` sits on the request-gating hot path and, out-of-process, is a
-/// network round-trip. This bounds it independently of the generic REST client
-/// default so a hung/unresponsive `authz-resolver` cannot stall consumers
-/// indefinitely. The default is intentionally generous — it is a hang guard,
-/// not a latency SLO; set a tighter value on latency-sensitive gating paths
-/// with [`PolicyEnforcer::with_deadline`].
-pub const DEFAULT_EVAL_DEADLINE: Duration = Duration::from_secs(30);
-
 #[derive(Clone)]
 pub struct PolicyEnforcer {
     authz: AuthzSource,
@@ -385,8 +526,8 @@ impl PolicyEnforcer {
 
     // ── Low-level: build request only ────────────────────────────────
 
-    /// Build an evaluation request using the subject's tenant as context tenant
-    /// and default settings.
+    /// Build an evaluation request with the caller's tenant in the subject
+    /// properties. The tenant context is omitted so the PDP can resolve it.
     #[must_use]
     pub fn build_request(
         &self,
@@ -507,13 +648,19 @@ impl PolicyEnforcer {
     /// Execute the full PEP flow with constraints: build request → evaluate
     /// → compile constraints to `AccessScope`.
     ///
-    /// Always sets `require_constraints=true`. PDP returns constraints for
-    /// all CRUD operations (GET, LIST, UPDATE, DELETE, CREATE).
+    /// Always requests constraints. A permit with absent or empty outer
+    /// constraints fails compilation.
+    ///
+    /// Refuses empty scopes. Use [`Self::access_scope_with`] and
+    /// [`AccessRequest::allow_empty_scope`] for queries that preserve them.
     ///
     /// # Errors
     ///
+    /// - [`EnforcerError::AccessDenied`] with [`AccessDenial::Pdp`] if the PDP denies
+    /// - [`EnforcerError::AccessDenied`] with [`AccessDenial::ScopeMatchesNothing`]
+    ///   if every OR branch of the permitted scope matches nothing
     /// - [`EnforcerError::EvaluationFailed`] if the PDP call fails
-    /// - [`EnforcerError::CompileFailed`] if constraint compilation fails (denied, missing, etc.)
+    /// - [`EnforcerError::CompileFailed`] if constraint compilation fails (missing, unsupported, etc.)
     pub async fn access_scope(
         &self,
         ctx: &SecurityContext,
@@ -537,10 +684,23 @@ impl PolicyEnforcer {
     /// When `false`, the PDP may return no constraints; the resulting scope
     /// is `allow_all()`. When `true`, empty constraints trigger a compile error.
     ///
+    /// [`AccessRequest::allow_empty_scope`] controls all-empty scopes after
+    /// validation: refuse with [`AccessDenial::ScopeMatchesNothing`] by default,
+    /// or return them for queries/catalog gates. The returned scope is always
+    /// normalized: [`AccessScope::constraints`] holds only live branches.
+    ///
+    /// A decision-only gate that cannot enforce row predicates must check
+    /// that the returned scope is unconstrained. Resource access must apply
+    /// the scope to the operation.
+    ///
     /// # Errors
     ///
+    /// - [`EnforcerError::AccessDenied`] with [`AccessDenial::Pdp`] if the PDP denies
+    /// - [`EnforcerError::AccessDenied`] with [`AccessDenial::ScopeMatchesNothing`]
+    ///   if, unless `allow_empty_scope` is set, every OR branch of the
+    ///   permitted scope matches nothing
     /// - [`EnforcerError::EvaluationFailed`] if the PDP call fails
-    /// - [`EnforcerError::CompileFailed`] if constraint compilation fails (denied, missing, etc.)
+    /// - [`EnforcerError::CompileFailed`] if constraint compilation fails (missing, unsupported, etc.)
     pub async fn access_scope_with(
         &self,
         ctx: &SecurityContext,
@@ -549,20 +709,15 @@ impl PolicyEnforcer {
         resource_id: Option<Uuid>,
         request: &AccessRequest,
     ) -> Result<AccessScope, EnforcerError> {
-        let require = request.require_constraints.unwrap_or(true);
-        let eval_request =
-            self.build_request_with(ctx, resource, action, resource_id, require, request);
-        // Preserve the exact post-filter capability set sent to the PDP. The
-        // response compiler rejects native predicates that were not negotiated,
-        // preventing missing-table errors or stronger hierarchy predicates than
-        // the querying service advertised.
-        let negotiated_capabilities = eval_request.context.capabilities.clone();
-        // `build_request_with` retained GroupMembership only after validating
-        // the resource opt-in, canonical GTS type and `id` support. Reuse that
-        // decision instead of parsing the GTS name again after the PDP call.
-        let group_membership_type = negotiated_capabilities
-            .contains(&Capability::GroupMembership)
-            .then_some(resource.name());
+        let eval_request = self.build_request_with(
+            ctx,
+            resource,
+            action,
+            resource_id,
+            request.require_constraints.unwrap_or(true),
+            request,
+        );
+        let context = eval_request.context.clone();
         let authz = self.resolve_authz()?;
         // `evaluate` is a platform-plane method: the transport attaches this
         // gear's service-identity credential below the contract layer to
@@ -570,43 +725,307 @@ impl PolicyEnforcer {
         // `PlatformSecurityContext` (it is a tenant-plane actor), so it passes a
         // credential-free plane marker; the caller identity (`ctx`) is conveyed
         // to the PDP as `req.subject`, built above (`cpt-cf-adr-two-plane-auth`).
-        // Bound the PDP call: `evaluate` gates every request and is a network
-        // round-trip out-of-process, so a slow/unresponsive PDP must fail fast
-        // (retryable) rather than cascade into blocked consumers.
-        let response = match tokio::time::timeout(
-            self.deadline,
-            authz.evaluate(PlatformSecurityContext::outbound_marker(), eval_request),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_elapsed) => {
-                return Err(EnforcerError::EvaluationFailed(
-                    CanonicalError::service_unavailable()
-                        .with_detail(format!(
-                            "authz-resolver did not respond within {:?}",
-                            self.deadline
-                        ))
-                        .create(),
-                ));
-            }
-        };
+        let response = self
+            .within_deadline(
+                authz.evaluate(PlatformSecurityContext::outbound_marker(), eval_request),
+            )
+            .await?;
+        Self::finish(resource, action, request, &context, response).map_err(EnforcerError::from)
+    }
 
+    // ── Batch: many checks for one subject in one PDP call ──────────
+
+    /// Batch evaluation with the `execute_all` semantic: evaluate every check
+    /// for one [`SecurityContext`] in one PDP call. Use it for per-row answers,
+    /// for example edit and delete flags for the rows of a page.
+    ///
+    /// Returns one result per check, in order. Each result matches what
+    /// [`Self::access_scope_with`] returns for the same check and the same PDP
+    /// decision: an [`AccessScope`], or an [`AccessCheckError`] that converts
+    /// into the same [`EnforcerError`]. An empty `checks` slice returns an
+    /// empty result without calling the PDP.
+    ///
+    /// The subject is sent once as the batch default; `action` and `context`
+    /// are sent once when every check has the same value, and otherwise per
+    /// check. `resource` is always per check.
+    ///
+    /// Batch evaluation answers explicit point checks; it does not replace a
+    /// LIST, which sends one evaluation and applies the returned constraints to
+    /// the query.
+    ///
+    /// # Errors
+    ///
+    /// The whole call fails when the PDP call fails, the deadline expires, or
+    /// the response does not have the shape the request allows. No check is
+    /// answered then. `?` converts the error into
+    /// [`EnforcerError::EvaluationFailed`].
+    pub async fn access_scope_execute_all(
+        &self,
+        ctx: &SecurityContext,
+        checks: &[AccessCheck<'_>],
+    ) -> Result<Vec<Result<AccessScope, AccessCheckError>>, CanonicalError> {
+        // `into_results` guarantees one result per check under `execute_all`.
+        self.evaluate_checks(ctx, checks, EvaluationsSemantic::ExecuteAll)
+            .await
+    }
+
+    /// Batch evaluation with the `deny_on_first_deny` semantic: may the
+    /// subject do all of these? Use it to gate a bulk operation.
+    ///
+    /// The PDP evaluates the checks in order and stops after the first denial.
+    /// Returns one scope per check, in order, when every check is permitted
+    /// and compiles; apply each scope to the affected rows. An empty `checks`
+    /// slice returns an empty result without calling the PDP.
+    ///
+    /// Requests are assembled as for [`Self::access_scope_execute_all`].
+    ///
+    /// # Errors
+    ///
+    /// The first denial or compile failure, in check order, or a failure of
+    /// the whole call ([`EnforcerError::EvaluationFailed`]). Either way the
+    /// operation is refused.
+    pub async fn access_scope_deny_on_first_deny(
+        &self,
+        ctx: &SecurityContext,
+        checks: &[AccessCheck<'_>],
+    ) -> Result<Vec<AccessScope>, EnforcerError> {
+        let scopes = self
+            .evaluate_checks(ctx, checks, EvaluationsSemantic::DenyOnFirstDeny)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        // `into_results` accepts a short prefix only when it ends in a denial,
+        // which `collect` has already returned as the error.
+        debug_assert_eq!(scopes.len(), checks.len());
+        Ok(scopes)
+    }
+
+    /// One batch call for `checks`; returns the compiled results for the
+    /// evaluated prefix, in order (all of them for `execute_all`).
+    async fn evaluate_checks(
+        &self,
+        ctx: &SecurityContext,
+        checks: &[AccessCheck<'_>],
+        semantic: EvaluationsSemantic,
+    ) -> Result<Vec<Result<AccessScope, AccessCheckError>>, CanonicalError> {
+        if checks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requests: Vec<EvaluationRequest> = checks
+            .iter()
+            .map(|check| {
+                self.build_request_with(
+                    ctx,
+                    check.resource,
+                    check.action,
+                    check.resource_id,
+                    check.request.require_constraints.unwrap_or(true),
+                    &check.request,
+                )
+            })
+            .collect();
+        let contexts: Vec<EvaluationRequestContext> =
+            requests.iter().map(|r| r.context.clone()).collect();
+        let batch = assemble_batch(requests, semantic);
+        let authz = self.resolve_authz()?;
+        let response = self
+            .within_deadline(
+                authz.evaluate_batch(PlatformSecurityContext::outbound_marker(), batch),
+            )
+            .await?;
+        let results = response.into_results(checks.len(), semantic)?;
+        Ok(checks
+            .iter()
+            .zip(&contexts)
+            .zip(results)
+            .map(|((check, context), response)| {
+                Self::finish(
+                    check.resource,
+                    check.action,
+                    &check.request,
+                    context,
+                    response,
+                )
+            })
+            .collect())
+    }
+
+    // ── Shared steps of the single and batch flows ──────────────────
+
+    /// Bound a PDP call: it gates requests and is a network round-trip
+    /// out-of-process, so a hung PDP must not block consumers indefinitely.
+    /// `self.deadline` is a hang guard (see `DEFAULT_EVAL_DEADLINE`); on expiry
+    /// the call fails with `ServiceUnavailable`.
+    async fn within_deadline<T>(
+        &self,
+        call: impl Future<Output = Result<T, CanonicalError>>,
+    ) -> Result<T, CanonicalError> {
+        tokio::time::timeout(self.deadline, call)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(CanonicalError::service_unavailable()
+                    .with_detail(format!(
+                        "authz-resolver did not respond within {:?}",
+                        self.deadline
+                    ))
+                    .create())
+            })
+    }
+
+    /// Turn one PDP decision into the PEP outcome: a denial, or the scope
+    /// compiled against `context`, the request context sent to the PDP.
+    fn finish(
+        resource: &ResourceType,
+        action: &str,
+        request: &AccessRequest,
+        context: &EvaluationRequestContext,
+        response: EvaluationResponse,
+    ) -> Result<AccessScope, AccessCheckError> {
         // Check decision first: if denied, return error immediately
         // without attempting constraint compilation.
         if !response.decision {
-            return Err(EnforcerError::Denied {
-                deny_reason: response.context.deny_reason,
-            });
+            return Err(AccessCheckError::AccessDenied(AccessDenial::Pdp {
+                reason: response.context.deny_reason,
+            }));
         }
 
-        Ok(compile_to_access_scope_with_negotiated_capabilities(
+        // `build_request_with` retained GroupMembership only after validating
+        // the resource opt-in, canonical GTS type and `id` support. Reuse that
+        // decision instead of parsing the GTS name again after the PDP call.
+        let group_membership_type = context
+            .capabilities
+            .contains(&Capability::GroupMembership)
+            .then_some(resource.name());
+        // Compile against the exact post-filter capability set sent to the
+        // PDP. The compiler rejects native predicates that were not
+        // negotiated, preventing missing-table errors or stronger hierarchy
+        // predicates than the querying service advertised.
+        compile_to_access_scope_with_negotiated_capabilities(
             &response,
-            require,
+            context.require_constraints,
             resource.supported_properties,
             group_membership_type,
-            &negotiated_capabilities,
-        )?)
+            &context.capabilities,
+            request.allow_empty_scope,
+        )
+        .map_err(|err| {
+            let err = AccessCheckError::from(err);
+            if matches!(
+                err,
+                AccessCheckError::AccessDenied(AccessDenial::ScopeMatchesNothing)
+            ) {
+                tracing::debug!(
+                    resource = resource.name(),
+                    action,
+                    "PEP refused a permitted authorization scope statically known to match no resources"
+                );
+            }
+            err
+        })
+    }
+}
+
+/// Assemble the wire batch for requests built from one [`SecurityContext`].
+///
+/// The subject is the same for every request (one `SecurityContext`), so it is
+/// sent once as the default. `action` and `context` are sent once when every
+/// request has the same value. Contexts built from one `SecurityContext` carry
+/// the same `bearer_token`, which is not serialized, so comparing serialized
+/// contexts decides equality; the first context (with its token) becomes the
+/// default.
+fn assemble_batch(
+    requests: Vec<EvaluationRequest>,
+    semantic: EvaluationsSemantic,
+) -> EvaluationBatchRequest {
+    let shared_action = requests
+        .split_first()
+        .filter(|(first, rest)| rest.iter().all(|r| r.action.name == first.action.name))
+        .map(|(first, _)| first.action.clone());
+    let shared_context = requests.split_first().and_then(|(first, rest)| {
+        let first_wire = serde_json::to_value(&first.context).ok()?;
+        rest.iter()
+            .all(|r| serde_json::to_value(&r.context).ok().as_ref() == Some(&first_wire))
+            .then(|| first.context.clone())
+    });
+    let subject = requests.first().map(|r| r.subject.clone());
+    let evaluations = requests
+        .into_iter()
+        .map(|r| EvaluationBatchItem {
+            subject: None,
+            action: shared_action.is_none().then_some(r.action),
+            resource: Some(r.resource),
+            context: shared_context.is_none().then_some(r.context),
+        })
+        .collect();
+    EvaluationBatchRequest {
+        subject,
+        action: shared_action,
+        resource: None,
+        context: shared_context,
+        evaluations,
+        options: EvaluationBatchOptions::default().with_semantic(semantic),
+    }
+}
+
+/// One check of a batch call ([`PolicyEnforcer::access_scope_execute_all`],
+/// [`PolicyEnforcer::access_scope_deny_on_first_deny`]): the arguments of one
+/// [`PolicyEnforcer::access_scope_with`] call.
+#[derive(Debug, Clone)]
+pub struct AccessCheck<'a> {
+    /// The resource type descriptor.
+    pub resource: &'a ResourceType,
+    /// The action name.
+    pub action: &'a str,
+    /// The resource ID, for point operations.
+    pub resource_id: Option<Uuid>,
+    /// Per-check overrides.
+    pub request: AccessRequest,
+}
+
+/// Why one check of [`PolicyEnforcer::access_scope_execute_all`] was not
+/// granted.
+///
+/// Only per-check outcomes: a failed PDP call fails the whole batch call and
+/// is never an entry. Converts into the [`EnforcerError`] that
+/// [`PolicyEnforcer::access_scope_with`] returns for the same check, so
+/// existing error mappings apply.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AccessCheckError {
+    /// The PDP denied the check, or the PEP refused a permitted scope that
+    /// matches nothing. Map it as an access denial.
+    #[error(transparent)]
+    AccessDenied(AccessDenial),
+
+    /// The returned constraints could not be compiled: a technical fault, not
+    /// a denial.
+    #[error("constraint compilation failed: {0}")]
+    CompileFailed(#[source] ConstraintCompileError),
+}
+
+/// Classifies a compile result once for every caller of `?` and the enforcer:
+/// an empty permitted scope is a refusal, every other compile error stays a
+/// compile failure. The match is exhaustive so a new compiler variant must be
+/// classified here.
+impl From<ConstraintCompileError> for AccessCheckError {
+    fn from(err: ConstraintCompileError) -> Self {
+        match err {
+            ConstraintCompileError::ScopeMatchesNothing => {
+                Self::AccessDenied(AccessDenial::ScopeMatchesNothing)
+            }
+            err @ (ConstraintCompileError::ConstraintsRequiredButAbsent
+            | ConstraintCompileError::AllConstraintsFailed { .. }
+            | ConstraintCompileError::UnadvertisedCapabilities { .. }) => Self::CompileFailed(err),
+        }
+    }
+}
+
+impl From<AccessCheckError> for EnforcerError {
+    fn from(err: AccessCheckError) -> Self {
+        match err {
+            AccessCheckError::AccessDenied(denial) => Self::AccessDenied(denial),
+            AccessCheckError::CompileFailed(err) => Self::CompileFailed(err),
+        }
     }
 }
 
@@ -621,3 +1040,7 @@ impl std::fmt::Debug for PolicyEnforcer {
 #[cfg(test)]
 #[path = "enforcer_tests.rs"]
 mod enforcer_tests;
+
+#[cfg(test)]
+#[path = "enforcer_batch_tests.rs"]
+mod enforcer_batch_tests;

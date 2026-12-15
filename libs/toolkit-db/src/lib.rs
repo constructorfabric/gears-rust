@@ -1,4 +1,6 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+// Every top-level transaction begins in `tx_begin::begin`; see this crate's clippy.toml.
+#![deny(clippy::disallowed_methods)]
 //! `ToolKit` Database abstraction crate.
 //!
 //! This crate provides a unified interface for working with different databases
@@ -104,6 +106,13 @@ mod db_provider;
 mod pool_opts;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+#[cfg(all(test, feature = "sqlite"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod sqlite_memory_pool_tests;
+mod tx_begin;
+#[cfg(all(test, feature = "integration", any(feature = "pg", feature = "mysql")))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tx_begin_live_tests;
 
 // Re-export important types from new gears
 pub use config::{DbConnConfig, GlobalDatabaseConfig, PoolCfg};
@@ -145,12 +154,13 @@ pub async fn build_db(cfg: DbConnConfig, global: Option<&GlobalDatabaseConfig>) 
 /// `SeaORM` captures the callback by value at connect time, so it can't be
 /// attached later. Lets suites like `QueryRecorder` observe every statement.
 ///
-/// Gated behind the `test-support` feature; never used by production code.
+/// Available in this crate's unit tests or with the `test-support` feature
+/// for external test suites; never used by production code.
 ///
 /// # Errors
 ///
 /// Returns `DbError` under the same conditions as [`connect_db`].
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub async fn connect_db_with_metric_callback<F>(
     dsn: &str,
     opts: ConnectOpts,
@@ -358,6 +368,9 @@ pub(crate) struct DbHandle {
     dsn: String,
     sea: DatabaseConnection,
     locks: advisory_locks::LockManager,
+    /// `SQLite` `transaction_mode=immediate`: [`Db`]'s transactions that may write begin with
+    /// `BEGIN IMMEDIATE` (see `tx_begin`). Always `false` on other engines.
+    sqlite_begin_immediate: bool,
 }
 
 #[cfg(feature = "sqlite")]
@@ -414,6 +427,7 @@ impl DbHandle {
                     dsn: dsn.to_owned(),
                     sea,
                     locks,
+                    sqlite_begin_immediate: false,
                 })
             }
             #[cfg(not(feature = "pg"))]
@@ -434,6 +448,7 @@ impl DbHandle {
                     dsn: dsn.to_owned(),
                     sea,
                     locks,
+                    sqlite_begin_immediate: false,
                 })
             }
             #[cfg(not(feature = "mysql"))]
@@ -445,12 +460,17 @@ impl DbHandle {
                 // Extract SQLite PRAGMA parameters from DSN
                 let (clean_dsn, pairs) = extract_sqlite_pragmas(&dsn);
                 let pragmas = Pragmas::from_pairs(&pairs);
-
-                // Build pool options with shared trait
-                let o = SqlitePoolOptions::new().apply(&opts);
+                // Strict, as in a gear's `params`: a typo must not silently leave writers deferred.
+                let transaction_mode = options::sqlite_pragma::transaction_mode(&pairs)?;
 
                 // Apply SQLite pragmas using typed `sqlx` connect options (no raw SQL).
                 let is_memory = is_memory_dsn(&clean_dsn);
+
+                // Build pool options with shared trait
+                let mut o = SqlitePoolOptions::new().apply(&opts);
+                if is_memory {
+                    o = sqlite::keep_memory_connections(o);
+                }
                 let mut conn_opts = sqlx::sqlite::SqliteConnectOptions::from_str(&clean_dsn)?;
 
                 let journal_mode = if let Some(mode) = &pragmas.journal_mode {
@@ -516,6 +536,8 @@ impl DbHandle {
                     dsn: clean_dsn,
                     sea,
                     locks,
+                    sqlite_begin_immediate: transaction_mode
+                        == sqlite::pragmas::TransactionMode::Immediate,
                 })
             }
             #[cfg(not(feature = "sqlite"))]
@@ -570,6 +592,16 @@ impl DbHandle {
         &self.sea
     }
 
+    /// How [`Db`]'s `SQLite` transactions begin: `BEGIN IMMEDIATE` for those that may write when
+    /// the database is configured with `transaction_mode=immediate`.
+    pub(crate) fn sqlite_begin_mode(&self) -> tx_begin::SqliteBeginMode {
+        if self.sqlite_begin_immediate {
+            tx_begin::SqliteBeginMode::Immediate
+        } else {
+            tx_begin::SqliteBeginMode::Deferred
+        }
+    }
+
     // --- Advisory locks ---
 
     /// Acquire an advisory lock with the given key and gear namespace.
@@ -614,7 +646,7 @@ impl DbHandle {
     /// **Test-only**: attach a `SeaORM` metric callback to the underlying
     /// connection. See [`connect_db_with_metric_callback`] for why this must
     /// run before the handle is wrapped into `Db`.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_metric_callback_for_testing<F>(&mut self, callback: F)
     where
         F: Fn(&sea_orm::metric::Info<'_>) + Send + Sync + 'static,

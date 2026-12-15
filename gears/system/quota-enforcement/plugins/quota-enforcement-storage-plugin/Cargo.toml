@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-quota-enforcement-storage-plugin"
-version = "0.1.0"
+version = "0.4.6"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -22,6 +22,9 @@ workspace = true
 # Gates the PostgreSQL-backed concurrency suite (`tests/quota_store_integration_pg.rs`,
 # Docker required). Everything else runs on SQLite.
 postgres = ["toolkit-db/pg"]
+# The undelivered outbox starter (no handler) the store and PostgreSQL suites inspect
+# enqueued rows with. Never enabled by production builds.
+test-util = []
 
 [dependencies]
 quota-enforcement-sdk = { workspace = true }
@@ -33,12 +36,17 @@ toolkit-db = { workspace = true, features = ["sqlite"] }
 toolkit-db-macros = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
+# The published instance's id type. `rest-client` lets the runtime publish to a
+# remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 time = { workspace = true }
 
 anyhow = { workspace = true }
+# Lock-free reads of the configuration snapshot.
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 gts = { workspace = true }
@@ -47,11 +55,20 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
+# The contention budget's backoff between refused-lock retries (I8).
+tokio = { workspace = true, features = ["time"] }
 
 # Required by the toolkit::gear macro.
 inventory = { workspace = true }
 
 [dev-dependencies]
+# `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
+toolkit = { workspace = true, features = ["test-support"] }
+# The SQL recorder that proves a warm acquisition reads no configuration table.
+toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
+# Cargo unifies this edge with the lib under test into one `test-util = on`
+# build, so the integration suites reach the test-only outbox starter.
+cf-gears-quota-enforcement-storage-plugin = { path = ".", features = ["test-util"] }
 quota-enforcement-sdk = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util = { workspace = true }

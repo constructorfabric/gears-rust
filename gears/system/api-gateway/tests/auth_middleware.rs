@@ -199,6 +199,108 @@ impl RestApiCapability for TestAuthGear {
     }
 }
 
+/// An enabled reverse proxy whose kube `internal_auth` has no `present` block
+/// could never authenticate its `DirectoryService` polls. It must fail `init`,
+/// before the gateway reports ready, rather than start with the proxy off.
+#[tokio::test]
+async fn init_rejects_enabled_proxy_without_outbound_credential() {
+    let config = json!({
+        "api-gateway": {
+            "config": {
+                "bind_addr": "0.0.0.0:8080",
+                "auth_disabled": true,
+                "gateway_proxy": {
+                    "enabled": true,
+                    "directory_endpoint": "http://127.0.0.1:50051"
+                },
+                "internal_auth": {
+                    "provider": "kube",
+                    "verify": { "audiences": ["toolkit-internal"] }
+                }
+            }
+        }
+    });
+
+    let err = api_gateway::ApiGateway::default()
+        .init(&create_api_gateway_ctx(config))
+        .await
+        .expect_err("init must refuse a proxy with no outbound credential");
+    assert!(
+        err.to_string().contains("present.token_path"),
+        "the error must point at the missing block: {err:#}"
+    );
+}
+
+/// An empty `present.token_path` can never be read, so the proxy's credential
+/// could never be built and its connect loop would retry until shutdown. It
+/// must fail `init` like a missing `present` block.
+#[tokio::test]
+async fn init_rejects_enabled_proxy_with_empty_token_path() {
+    let config = json!({
+        "api-gateway": {
+            "config": {
+                "bind_addr": "0.0.0.0:8080",
+                "auth_disabled": true,
+                "gateway_proxy": {
+                    "enabled": true,
+                    "directory_endpoint": "http://127.0.0.1:50051"
+                },
+                "internal_auth": {
+                    "provider": "kube",
+                    "verify": { "audiences": ["toolkit-internal"] },
+                    "present": { "token_path": "" }
+                }
+            }
+        }
+    });
+
+    let err = api_gateway::ApiGateway::default()
+        .init(&create_api_gateway_ctx(config))
+        .await
+        .expect_err("init must refuse a proxy whose token path is empty");
+    assert!(
+        format!("{err:#}").contains("present.token_path"),
+        "the error must name the empty field: {err:#}"
+    );
+}
+
+/// An enabled reverse proxy whose projected token file cannot be read fails
+/// `init`, naming the file, like an `OoP` gear does, rather than starting with
+/// the proxy retrying in the background.
+#[tokio::test]
+async fn init_rejects_enabled_proxy_with_unreadable_token() {
+    let token_path = std::env::temp_dir()
+        .join(format!("gw-init-missing-{}", std::process::id()))
+        .join("token");
+    let config = json!({
+        "api-gateway": {
+            "config": {
+                "bind_addr": "0.0.0.0:8080",
+                "auth_disabled": true,
+                "gateway_proxy": {
+                    "enabled": true,
+                    "directory_endpoint": "http://127.0.0.1:50051"
+                },
+                "internal_auth": {
+                    "provider": "kube",
+                    "verify": { "audiences": ["toolkit-internal"] },
+                    "present": { "token_path": token_path }
+                }
+            }
+        }
+    });
+
+    let err = api_gateway::ApiGateway::default()
+        .init(&create_api_gateway_ctx(config))
+        .await
+        .expect_err("init must refuse a proxy whose token file cannot be read");
+    let message = err.to_string();
+    assert!(
+        message.contains("gateway_proxy") && message.contains(&token_path.display().to_string()),
+        "the error must name the unreadable token file: {message}"
+    );
+}
+
 #[tokio::test]
 async fn test_auth_disabled_mode() {
     // Create api-gateway with auth disabled
@@ -1312,6 +1414,15 @@ async fn context_free_handler() -> &'static str {
     "ok"
 }
 
+/// An anonymous route's handler: whether its context is the anonymous one.
+async fn axis_public_handler(Extension(ctx): Extension<SecurityContext>) -> &'static str {
+    if ctx.is_anonymous() {
+        "anonymous"
+    } else {
+        "subject"
+    }
+}
+
 pub struct TestAxisGear;
 
 #[async_trait]
@@ -1359,7 +1470,7 @@ impl RestApiCapability for TestAxisGear {
         let router = OperationBuilder::get(AXIS_PUBLIC_PATH)
             .operation_id("test_axis.public")
             .anonymous()
-            .handler(context_free_handler)
+            .handler(axis_public_handler)
             .text_response(http::StatusCode::OK, "OK", "text/plain")
             .register(router, openapi);
         Ok(OperationBuilder::post(AXIS_ECHO_PATH)
@@ -2012,4 +2123,404 @@ async fn platform_identity_throttling_with_auth_disabled() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body, _) = call(Some(AXIS_INTERNAL_SECRET)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// As on an out-of-process listener: a bearer on an anonymous route is ignored,
+/// valid or forged, and the handler gets the anonymous context.
+#[tokio::test]
+async fn a_bearer_on_an_anonymous_route_is_ignored_at_the_gateway() {
+    for bearer in [None, Some(AXIS_BEARER), Some("forged")] {
+        let router = create_axis_router(axis_config(true)).await;
+        let (status, body, _) =
+            axis_call(router, Method::GET, AXIS_PUBLIC_PATH, bearer, None).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, "anonymous"),
+            "bearer {bearer:?}"
+        );
+    }
+}
+
+/// A raw HTTP/1.1 GET with `headers`, returning the complete response.
+async fn listener_response(endpoint: &str, path: &str, headers: &[(&str, &str)]) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let uri: http::Uri = endpoint.parse().expect("advertised endpoint URI");
+    let addr = uri.authority().expect("endpoint authority").as_str();
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connects");
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
+    for (name, value) in headers {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8(response).expect("an HTTP response")
+}
+
+/// A raw HTTP/1.1 GET with `headers`, returning the status code.
+async fn listener_status(endpoint: &str, path: &str, headers: &[(&str, &str)]) -> u16 {
+    listener_response(endpoint, path, headers)
+        .await
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("a status line")
+}
+
+/// The application gateway starts once with its complete, prefixed surface.
+/// A healthy listener already serves tenant, platform and `OpenAPI` routes.
+#[tokio::test]
+async fn the_gateway_starts_with_the_complete_prefixed_surface() {
+    use toolkit::contracts::RunnableCapability as _;
+
+    let mut config = axis_config(true);
+    config["bind_addr"] = json!("127.0.0.1:0");
+    config["prefix_path"] = json!("/cf");
+    config["enable_docs"] = json!(true);
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
+        AXIS_BEARER,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )));
+    let ctx = GearCtx::new(
+        "api-gateway",
+        Uuid::new_v4(),
+        Arc::new(TestConfigProvider {
+            config: json!({ "api-gateway": { "config": config } }),
+        }),
+        hub,
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let gateway = api_gateway::ApiGateway::default();
+    gateway
+        .init(&ctx)
+        .await
+        .expect("resolver initialized first");
+    let health = Arc::new(toolkit::RestHealthcheckRegistry::new());
+    let base = gateway
+        .rest_prepare(&ctx, Router::new(), Arc::clone(&health))
+        .unwrap();
+    let routes = TestAxisGear
+        .register_rest(&create_test_gear_ctx(), base, &gateway)
+        .unwrap();
+    let _router = gateway.rest_finalize(&ctx, routes, health).unwrap();
+    assert!(
+        gateway.bound_endpoint().is_none(),
+        "no listener during init"
+    );
+
+    let gear = gateway.into_gear();
+    gear.start(tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    // `start` schedules the lifecycle task; the endpoint is published when
+    // that task binds the socket, before it signals readiness.
+    let endpoint = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(endpoint) = gear.inner().bound_endpoint() {
+                break endpoint;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("listener bound");
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    let tenant = [("authorization", bearer.as_str())];
+    let platform = [(AXIS_INTERNAL_HEADER, AXIS_INTERNAL_SECRET)];
+
+    assert_eq!(listener_status(&endpoint, "/cf/healthz", &[]).await, 200);
+    assert_eq!(listener_status(&endpoint, "/cf/readyz", &[]).await, 200);
+    assert_eq!(
+        listener_status(&endpoint, "/cf/openapi.json", &[]).await,
+        200
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PATH}"), &tenant).await,
+        200,
+        "tenant routes are available on the first serving router"
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PLATFORM_PATH}"), &platform).await,
+        200
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PATH}"), &[]).await,
+        401,
+        "the complete surface enforces authentication"
+    );
+    assert_eq!(listener_status(&endpoint, "/readyz", &[]).await, 404);
+
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+/// Platform calls work before `AuthN` init; tenant calls wait for the final router.
+#[tokio::test]
+async fn bootstrap_listener_serves_probes_and_platform_then_switches_to_tenant_routes() {
+    use toolkit::contracts::RunnableCapability as _;
+    let mut config = axis_config(true);
+    config["bind_addr"] = json!("127.0.0.1:0");
+    config["prefix_path"] = json!("/cf");
+    let hub = Arc::new(ClientHub::new());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = GearCtx::new(
+        "api-gateway",
+        Uuid::new_v4(),
+        Arc::new(TestConfigProvider {
+            config: json!({"api-gateway": {"config": config}}),
+        }),
+        Arc::clone(&hub),
+        cancel.clone(),
+    );
+    let checker = Arc::new(toolkit::DependencyChecker::new());
+    checker.register_dep(toolkit::runtime::PREPARATION_GATE);
+    let health = Arc::new(toolkit::RestHealthcheckRegistry::new());
+    health.register(
+        "readiness",
+        Arc::new(toolkit::runtime::ReadinessHealthcheck::new(Arc::clone(
+            &checker,
+        ))),
+    );
+    let gateway = api_gateway::ApiGateway::default();
+    let base = gateway
+        .rest_bootstrap(&ctx, Arc::clone(&health), cancel.clone())
+        .await
+        .unwrap()
+        .expect("the gateway binds before application init");
+    let endpoint = gateway.bound_endpoint().expect("listener already bound");
+    assert_eq!(listener_status(&endpoint, "/cf/healthz", &[]).await, 200);
+    assert_eq!(listener_status(&endpoint, "/cf/readyz", &[]).await, 503);
+    let routes = TestAxisGear
+        .register_rest(&create_test_gear_ctx(), base, &gateway)
+        .unwrap();
+    let routes = OperationBuilder::get("/missing-system-object")
+        .anonymous()
+        .summary("A system handler returning not found")
+        .handler(|| async { StatusCode::NOT_FOUND })
+        .no_content_response(StatusCode::NOT_FOUND, "System object not found")
+        .register(routes, &gateway);
+    gateway
+        .rest_finalize_bootstrap(&ctx, routes.clone(), Arc::clone(&health))
+        .unwrap();
+    let platform = [(AXIS_INTERNAL_HEADER, AXIS_INTERNAL_SECRET)];
+    let pending = listener_response(&endpoint, "/cf/pending-application", &[]).await;
+    assert!(pending.starts_with("HTTP/1.1 503"), "{pending}");
+    assert!(
+        pending
+            .to_ascii_lowercase()
+            .contains("\r\nretry-after: 1\r\n"),
+        "{pending}"
+    );
+    assert!(pending.contains("application preparation has not completed"));
+    assert_eq!(
+        listener_status(&endpoint, "/cf/missing-system-object", &[]).await,
+        404
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PLATFORM_PATH}"), &platform).await,
+        200
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PLATFORM_PATH}"), &[]).await,
+        401
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PATH}"), &[]).await,
+        503
+    );
+
+    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
+        AXIS_BEARER,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )));
+    gateway.init(&ctx).await.unwrap();
+    let routes = OperationBuilder::get("/pending-application")
+        .anonymous()
+        .summary("An application route attached after preparation")
+        .handler(public_handler)
+        .json_response_with_schema::<TestResponse>(&gateway, StatusCode::OK, "Application ready")
+        .register(routes, &gateway);
+    drop(gateway.rest_finalize(&ctx, routes, health).unwrap());
+    let gear = gateway.into_gear();
+    gear.start(cancel.clone()).await.unwrap();
+    checker.mark_resolved(toolkit::runtime::PREPARATION_GATE);
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    assert_eq!(
+        listener_status(&endpoint, "/cf/pending-application", &[]).await,
+        200
+    );
+    assert_eq!(
+        listener_status(&endpoint, "/cf/not-a-route", &[("authorization", &bearer)]).await,
+        404
+    );
+    assert_eq!(
+        listener_status(
+            &endpoint,
+            &format!("/cf{AXIS_PATH}"),
+            &[("authorization", &bearer)]
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        listener_status(&endpoint, &format!("/cf{AXIS_PATH}"), &[]).await,
+        401
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while listener_status(&endpoint, "/cf/readyz", &[]).await != 200 {
+            // The framework caches health reports for two seconds.
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("readiness converges after the cached report expires");
+    assert_eq!(gear.inner().bound_endpoint().as_ref(), Some(&endpoint));
+    cancel.cancel();
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+/// A system-provided fallback takes precedence over the bootstrap starting response.
+#[tokio::test]
+async fn bootstrap_listener_preserves_a_custom_system_fallback() {
+    let mut config = axis_config(true);
+    config["bind_addr"] = json!("127.0.0.1:0");
+    config["prefix_path"] = json!("/cf");
+    config["require_auth_by_default"] = json!(false);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = GearCtx::new(
+        "api-gateway",
+        Uuid::new_v4(),
+        Arc::new(TestConfigProvider {
+            config: json!({"api-gateway": {"config": config}}),
+        }),
+        Arc::new(ClientHub::new()),
+        cancel.clone(),
+    );
+    let health = Arc::new(toolkit::RestHealthcheckRegistry::new());
+    let gateway = api_gateway::ApiGateway::default();
+    let base = gateway
+        .rest_bootstrap(&ctx, Arc::clone(&health), cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let routes = base.fallback(|| async { StatusCode::IM_A_TEAPOT });
+    gateway
+        .rest_finalize_bootstrap(&ctx, routes, health)
+        .unwrap();
+    let endpoint = gateway.bound_endpoint().unwrap();
+    assert_eq!(
+        listener_status(&endpoint, "/cf/system-fallback", &[]).await,
+        418
+    );
+    gateway.rest_shutdown_bootstrap().await.unwrap();
+}
+
+/// Counts how often its layer is applied to a route.
+#[derive(Clone)]
+struct CountingLayer(Arc<std::sync::atomic::AtomicUsize>);
+
+impl CountingLayer {
+    fn applied(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl<S> tower::Layer<S> for CountingLayer {
+    type Service = S;
+
+    fn layer(&self, inner: S) -> S {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        inner
+    }
+}
+
+/// Publishing builds route layers once, rather than on every request.
+#[tokio::test]
+async fn bootstrap_listener_builds_each_published_router_once() {
+    use toolkit::contracts::RunnableCapability as _;
+    let mut config = axis_config(true);
+    config["bind_addr"] = json!("127.0.0.1:0");
+    config["prefix_path"] = json!("/cf");
+    let hub = Arc::new(ClientHub::new());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = GearCtx::new(
+        "api-gateway",
+        Uuid::new_v4(),
+        Arc::new(TestConfigProvider {
+            config: json!({"api-gateway": {"config": config}}),
+        }),
+        Arc::clone(&hub),
+        cancel.clone(),
+    );
+    let health = Arc::new(toolkit::RestHealthcheckRegistry::new());
+    let gateway = api_gateway::ApiGateway::default();
+    let base = gateway
+        .rest_bootstrap(&ctx, Arc::clone(&health), cancel.clone())
+        .await
+        .unwrap()
+        .expect("the gateway binds before application init");
+    let endpoint = gateway.bound_endpoint().expect("listener already bound");
+    let counter = CountingLayer(Arc::default());
+    let routes = TestAxisGear
+        .register_rest(&create_test_gear_ctx(), base, &gateway)
+        .unwrap()
+        .layer(counter.clone());
+
+    // System stage.
+    gateway
+        .rest_finalize_bootstrap(&ctx, routes.clone(), Arc::clone(&health))
+        .unwrap();
+    let platform = [(AXIS_INTERNAL_HEADER, AXIS_INTERNAL_SECRET)];
+    let platform_path = format!("/cf{AXIS_PLATFORM_PATH}");
+    assert_eq!(
+        listener_status(&endpoint, &platform_path, &platform).await,
+        200
+    );
+    let built = counter.applied();
+    assert!(built > 0, "the counting layer wraps the platform route");
+    for _ in 0..3 {
+        assert_eq!(
+            listener_status(&endpoint, &platform_path, &platform).await,
+            200
+        );
+    }
+    assert_eq!(counter.applied(), built, "system stage: built per request");
+
+    // Final stage.
+    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
+        AXIS_BEARER,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )));
+    gateway.init(&ctx).await.unwrap();
+    drop(gateway.rest_finalize(&ctx, routes, health).unwrap());
+    let gear = gateway.into_gear();
+    gear.start(cancel.clone()).await.unwrap();
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    let tenant = [("authorization", bearer.as_str())];
+    let tenant_path = format!("/cf{AXIS_PATH}");
+    assert_eq!(listener_status(&endpoint, &tenant_path, &tenant).await, 200);
+    let built = counter.applied();
+    for _ in 0..3 {
+        assert_eq!(listener_status(&endpoint, &tenant_path, &tenant).await, 200);
+    }
+    assert_eq!(counter.applied(), built, "final stage: built per request");
+
+    cancel.cancel();
+    gear.stop(tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
 }

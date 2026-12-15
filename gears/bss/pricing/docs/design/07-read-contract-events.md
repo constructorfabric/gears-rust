@@ -112,7 +112,15 @@ async fn price(&self, ctx: &SecurityContext, query: PriceQuery)
     -> Result<ImmutablePrice, CanonicalError>;
 async fn current_revision(&self, ctx: &SecurityContext, query: PlanQuery)
     -> Result<RevisionRef, CanonicalError>;
+async fn published_plans(&self, ctx: &SecurityContext, query: PublishedPlansQuery)
+    -> Result<PublishedPlanPage, CanonicalError>;
+async fn plan_labels(&self, ctx: &SecurityContext, query: PlanLabelsQuery)
+    -> Result<PlanLabels, CanonicalError>;
 ```
+
+`published_plans` (D-540) lists the plans a catalog sells today, and `plan_labels` (D-541) names
+plans by id in any state. Both authorize `plan:read` in the catalog's tenant with no resource id,
+and the compiled scope narrows the storage read.
 
 Every query carries `catalog: CatalogRef { tenant_id }`. This is the target catalog, not an
 assertion of permission or a replacement for the caller's tenant. The provider authenticates the
@@ -204,7 +212,7 @@ cross-gear read for transactional local ownership/version guards. Approved money
 
 Core payloads (camelCase on the wire): PricesPublished { book_id, unit_id, prices[] { price_id, price_book_entry_id, dim_value (null is the default chain), effective_from, effective_to, eligibility, state (`approved` or `cancelled`; additive, absent from an older event) }, actor_ref } (prices[] holds every price whose window or state the apply changed: the unit's prices, each predecessor whose end moved, a cancelled price and an ended price; never a cancel or end row, D-520, D-521), ApprovalUnitDecided { unit_id, kind, state (approved, rejected or withdrawn), generation, actors[] }, PriceBookEntryReferenceLost { price_book_entry_id, sku_id, reservation_id, actor_ref }, and in phase 3 PlanRevisionPublished { plan_id, revision_id, rev_no, book_id, superseded_revision_id (null for a first publication), unit_id, actor_ref } about the plan; each also names its tenant_id. Later payloads name the published revision, retired plan, promotion id/version or migration request/target/subscriptions. The tenant is an envelope fact. The envelope carries no correlation id (trace_parent is unset); an event joins its audit rows through the subject ids it names (unit_id, price_book_entry_id), which the same transaction audits with the request's correlation id. No SkuChanged subscription is required by phase 2.
 
-Every event is a broker TypedEvent of source bss-pricing on the topic `gts.cf.core.events.topic.v1~cf.bss.pricing.catalog.v1`, and the bound producer prepares every type at bind (a broker that lacks one fails the boot). Type ids are `gts.cf.core.events.event.v1~cf.bss.pricing.<name>.v1~`; subject types are `gts.cf.core.events.subject.v1~cf.bss.pricing.<subject>.v1~` (a subject type names a kind of entity, so it is a GTS type id: the broker refuses one without the trailing `~`).
+Every event is a broker TypedEvent of source bss-pricing on the topic `gts.cf.core.events.topic.v1~cf.bss.pricing.catalog.v1`, and the bound producer prepares every type at bind (a broker that lacks one fails the boot). Type ids are `gts.cf.core.events.event.v1~cf.bss.pricing.<name>.v1~`; subject types are `gts.cf.bss.pricing.<subject>.v1~` (a subject type names a kind of entity, so it is a GTS type id: the broker refuses one without the trailing `~`).
 
 | Event | `<name>` | Subject | Trigger | Phase |
 | --- | --- | --- | --- | --- |
@@ -278,10 +286,11 @@ TEXT without database JSON reformatting. No expiry column or cleanup path exists
 `infra/commercial_terms/wire.rs` owns versioned, typed persistence decoding, separate from Task 4's
 new-sale BillingTerms validation adapter. Acceptance schema 1 stores the full query, including the
 BillingTerms snapshot's own schema version, accepted/deadline timestamps, digests and all selected
-bindings. Hold schema 1 stores its frozen bindings and activation; the retained acceptance supplies
-the referenced BillingTerms. Each stored price carries its `currency` and `currency_scale`. The v1 shapes
-change in place and keep schema 1 (D-532); a reader never changes stored digest meaning or supplies
-missing historical fields.
+bindings. It also stores the plan's code, name and revision number (D-564): absent on a receipt
+written before that decision, omitted when absent, and outside every digest. Hold schema 1 stores its
+frozen bindings and activation; the retained acceptance supplies the referenced BillingTerms. Each
+stored price carries its `currency` and `currency_scale`. The v1 shapes change in place and keep
+schema 1 (D-532); a reader never changes stored digest meaning or supplies missing historical fields.
 Exact decimal/time adapters reject lossy input. Receipt reading does not recalculate digests, choose
 anchors, replace descriptors or require currently sellable catalog content.
 
@@ -294,8 +303,8 @@ commercial endpoint or partially implemented success response is introduced by p
 
 ### Commercial provider boundary — Task 5b (D-506)
 
-ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps only
-resolve/price/current_revision. SellabilityProvider and PricingAcceptanceProvider share one
+ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps the reads
+(resolve, price, current_revision, published_plans, plan_labels) and no write. SellabilityProvider and PricingAcceptanceProvider share one
 CommercialTermsService with AuthoringState, PolicyEnforcer, Clock and SellerHoldPolicy. Explicit
 Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead.
 
@@ -341,7 +350,8 @@ becoming due during provider work forces recapture. Price windows are UTC and ha
 promotional prices and wrong seller-policy versions refuse new acceptance.
 
 The same commit freezes entry IDs, exact policy references/content, prices, SKU descriptors, invoice
-inputs and supplied BillingTerms; accepted_at plus the configured duration yields hold_until. It
+inputs, supplied BillingTerms and the plan's code, name and revision number; accepted_at plus the
+configured duration yields hold_until. It
 inserts the immutable receipt, successful command mapping and local audit with observed meter
 provenance. Targeted insert-or-get rereads unique winners; no persistent in-flight claim is needed.
 A crash before commit rolls back all three records; restart after commit returns the original v1

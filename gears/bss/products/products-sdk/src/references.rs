@@ -34,6 +34,15 @@ pub struct PricingReferenceRegistry(pub Arc<dyn ReferenceRegistryV1>);
 /// is judged by the PDP on the SKU (`reference` for the four reference methods, `read` for the SKU
 /// reads), 403 when it denies and 503 when it cannot answer (products P-D-222). A storage
 /// failure is a 500.
+///
+/// The one exception to the tenant rule is the service read of the SKU heads,
+/// [`sku_for_write`](ReferenceRegistryV1::sku_for_write) and
+/// [`skus_for_write`](ReferenceRegistryV1::skus_for_write) (products P-D-283): a platform service
+/// subject (`gts.cf.core.security.subject_service.v1~`, or its pre-rename spelling
+/// `gts.cf.core.security.subject_service_principal.v1~`) whose tenant is not `tenant` is judged by
+/// the PDP once, on `service_read`, in `tenant`. The scope it answers must hold `tenant`, else 403.
+/// Nothing is trusted in-process on that path. The other methods keep the tenant rule for every
+/// caller.
 #[async_trait]
 pub trait ReferenceRegistryV1: Send + Sync {
     /// Reserve the logical reference `(owner, kind, ref_id)` on the SKU `sku_id`, idempotently: a

@@ -4,18 +4,12 @@
 use async_trait::async_trait;
 use axum::Router;
 use bss_pricing::module::BssPricingGear;
-use std::collections::HashMap;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use toolkit::api::OpenApiRegistryImpl;
 use toolkit::contracts::RestApiCapability;
+use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability as _};
 use toolkit::{Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
-use types_registry_sdk::{
-    GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery, TypesRegistryClient,
-};
 use uuid::Uuid;
 
 #[path = "../common/mod.rs"]
@@ -37,6 +31,14 @@ impl authz_resolver_sdk::AuthZResolverApi for DenyingResolver {
         _request: authz_resolver_sdk::EvaluationRequest,
     ) -> Result<authz_resolver_sdk::EvaluationResponse, CanonicalError> {
         Err(CanonicalError::service_unavailable().create())
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -67,85 +69,13 @@ impl authz_resolver_sdk::AuthZResolverApi for AllowingResolver {
             },
         })
     }
-}
 
-/// Captures the mandatory authz schema registration, even for the empty frame.
-#[derive(Default)]
-pub struct Registry {
-    pub calls: AtomicUsize,
-}
-#[async_trait]
-impl TypesRegistryClient for Registry {
-    async fn register(
+    async fn evaluate_batch(
         &self,
-        entities: Vec<serde_json::Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        assert_eq!(entities, bss_pricing::authz::authz_label_type_schemas());
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<serde_json::Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<serde_json::Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-        HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -153,7 +83,8 @@ impl TypesRegistryClient for Registry {
 pub struct Harness {
     pub gear: BssPricingGear,
     pub ctx: GearCtx,
-    pub registry: Arc<Registry>,
+    /// The manifest the runtime published, and admitted, before `init`.
+    pub manifest: Arc<GtsManifest>,
 }
 
 impl Harness {
@@ -196,23 +127,49 @@ impl Harness {
         if let Some(pdp) = pdp {
             hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(pdp);
         }
-        let registry = Arc::new(Registry::default());
-        hub.register::<dyn TypesRegistryClient>(registry.clone());
+        let gear = BssPricingGear::default();
+        let provider = Arc::new(Config(serde_json::json!({"config": config})));
+        // The runtime admits the gear's publication before `init`; the harness
+        // stands in for that with the manifest it would have published.
+        let manifest = Arc::new(gear.descriptor().build_gts_manifest(provider.as_ref())?);
         let ctx = GearCtx::new(
             "bss-pricing",
             Uuid::new_v4(),
-            Arc::new(Config(serde_json::json!({"config": config}))),
+            provider,
             hub,
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(db);
-        let gear = BssPricingGear::default();
+        .with_db(db)
+        .with_gts_publication_manifest_for_test(Arc::clone(&manifest));
         gear.init(&ctx).await?;
         Ok(Self {
             gear,
             ctx,
-            registry,
+            manifest,
         })
+    }
+
+    /// Run `init` with the database, a PDP and `config`, but no admitted
+    /// manifest: the state the runtime never hands a gear whose publication
+    /// was not admitted. Returns the outcome and the hub `init` would publish to.
+    ///
+    /// # Errors
+    /// Migration failure; `init`'s own failure is the returned outcome.
+    pub async fn init_without_manifest(
+        config: serde_json::Value,
+    ) -> anyhow::Result<(anyhow::Result<()>, Arc<toolkit::ClientHub>)> {
+        let db = common::migrated_db().await?;
+        let hub = Arc::new(toolkit::ClientHub::new());
+        hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(DenyingResolver));
+        let ctx = GearCtx::new(
+            "bss-pricing",
+            Uuid::new_v4(),
+            Arc::new(Config(serde_json::json!({"config": config}))),
+            Arc::clone(&hub),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .with_db(db);
+        Ok((BssPricingGear::default().init(&ctx).await, hub))
     }
 
     /// Register through the actual gear capability, preserving the host router.
@@ -312,7 +269,7 @@ impl Harness {
 // GET /price-books/{id}/export price_book:read false false
 // GET /settings config:read false false
 // PUT /settings config:settings true false
-// GET /currencies config:read false false (D-537)
+// GET /currencies authenticated false false (D-537: no permission, no PDP call)
 // GET /dimension-keys config:read false false
 // PUT /dimension-keys config:settings true false
 

@@ -22,7 +22,7 @@ use crate::client_hub::ClientHub;
 /// Re-export so the `#[toolkit::consumes]`-generated wire fn can name the
 /// resolver type as `toolkit::discovery::EndpointResolver` without the consuming
 /// gear crate needing a direct `toolkit-contract` dependency.
-pub use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError};
+pub use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError, ResolveTarget};
 
 /// Adapts the service [`DirectoryClient`] into the contract-layer
 /// [`EndpointResolver`] consumed by `DirectoryResolvingClient`.
@@ -34,7 +34,11 @@ pub use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError};
 /// per-call resolving client does not incur a directory round-trip on every
 /// business call (the `OoP` directory is a network hop). Only `Ok(Some(uri))` is
 /// cached; `Ok(None)` / `Err` always re-resolve. The TTL is deliberately short
-/// so endpoint churn self-heals within ~TTL.
+/// so endpoint churn self-heals within ~TTL, and an endpoint failure seen by a
+/// client drops the entry at once ([`EndpointResolver::invalidate`]).
+///
+/// REST endpoints are looked up by gear name, gRPC endpoints by service name
+/// (`resolve_grpc_service`); the two are cached apart.
 pub struct DirectoryEndpointResolver {
     client: Arc<dyn DirectoryClient>,
     cache: parking_lot::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
@@ -44,8 +48,8 @@ impl DirectoryEndpointResolver {
     /// Memoization window for successful resolutions.
     ///
     /// Public because it bounds observable behaviour: a provider that moves is
-    /// followed within roughly this window, not instantly, since the cache
-    /// holds only successes and is not invalidated by a failed call.
+    /// followed within roughly this window, or at the next call after a client
+    /// saw the old endpoint fail.
     pub const TTL: std::time::Duration = std::time::Duration::from_millis(1500);
 
     /// Wrap a [`DirectoryClient`] with a short-TTL resolution cache.
@@ -57,26 +61,42 @@ impl DirectoryEndpointResolver {
         }
     }
 
-    fn cached(&self, gear: &str) -> Option<String> {
+    fn cached(&self, key: &str) -> Option<String> {
         self.cache
             .lock()
-            .get(gear)
+            .get(key)
             .filter(|(_, at)| at.elapsed() < Self::TTL)
             .map(|(uri, _)| uri.clone())
     }
 
-    fn store(&self, gear: &str, uri: &str) {
+    fn store(&self, key: &str, uri: &str) {
         self.cache
             .lock()
-            .insert(gear.to_owned(), (uri.to_owned(), std::time::Instant::now()));
+            .insert(key.to_owned(), (uri.to_owned(), std::time::Instant::now()));
     }
-}
 
-#[async_trait]
-impl EndpointResolver for DirectoryEndpointResolver {
-    async fn resolve_endpoint(&self, gear: &str) -> Result<Option<String>, ResolveError> {
+    fn cache_key(target: &ResolveTarget) -> String {
+        match target {
+            ResolveTarget::Grpc { service, .. } => format!("grpc:{service}"),
+            // `ResolveTarget` is non-exhaustive; anything else is keyed by gear.
+            other => format!("rest:{}", other.gear()),
+        }
+    }
+
+    /// Look `name` up through `lookup`, memoizing a hit under `key`. `name`
+    /// is the gear or service name, for errors and logs.
+    async fn resolve_cached<F, Fut>(
+        &self,
+        key: &str,
+        name: &str,
+        lookup: F,
+    ) -> Result<Option<String>, ResolveError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<crate::ServiceEndpoint>>,
+    {
         // Fresh cache hit avoids the directory round-trip.
-        if let Some(uri) = self.cached(gear) {
+        if let Some(uri) = self.cached(key) {
             return Ok(Some(uri));
         }
         // Preserve the trait's `Ok(None)` (no live instance / not ready) vs
@@ -86,9 +106,9 @@ impl EndpointResolver for DirectoryEndpointResolver {
         // `DirectoryNotFound` sentinel for the not-found case; anything else is
         // a genuine backend/transport failure (relevant for the OoP gRPC
         // directory client).
-        match self.client.resolve_rest_service(gear).await {
+        match lookup().await {
             Ok(ep) => {
-                self.store(gear, &ep.uri);
+                self.store(key, &ep.uri);
                 Ok(Some(ep.uri))
             }
             Err(e) if e.downcast_ref::<DirectoryNotFound>().is_some() => Ok(None),
@@ -100,16 +120,35 @@ impl EndpointResolver for DirectoryEndpointResolver {
                 // "fix your config" message is not mistaken for a directory
                 // outage, and still return `Err` so the call fails.
                 tracing::error!(
-                    gear,
+                    name,
                     error = %e,
                     "provider name permanently rejected by the directory (invalid \
                      argument); this is a static configuration error, not a directory \
-                     outage, and will never resolve. Check the consumed gear name"
+                     outage, and will never resolve. Check the consumed gear or service name"
                 );
-                Err(ResolveError::new(gear, e))
+                Err(ResolveError::new(name, e))
             }
-            Err(e) => Err(ResolveError::new(gear, e)),
+            Err(e) => Err(ResolveError::new(name, e)),
         }
+    }
+}
+
+#[async_trait]
+impl EndpointResolver for DirectoryEndpointResolver {
+    async fn resolve_endpoint(&self, gear: &str) -> Result<Option<String>, ResolveError> {
+        let key = Self::cache_key(&ResolveTarget::rest(gear));
+        self.resolve_cached(&key, gear, || self.client.resolve_rest_service(gear))
+            .await
+    }
+
+    async fn resolve_grpc_endpoint(&self, service: &str) -> Result<Option<String>, ResolveError> {
+        let key = Self::cache_key(&ResolveTarget::grpc("", service));
+        self.resolve_cached(&key, service, || self.client.resolve_grpc_service(service))
+            .await
+    }
+
+    fn invalidate(&self, target: &ResolveTarget) {
+        self.cache.lock().remove(&Self::cache_key(target));
     }
 }
 
@@ -127,13 +166,14 @@ impl EndpointResolver for NullEndpointResolver {
     }
 }
 
-/// An [`EndpointResolver`] that always resolves to a single, fixed endpoint —
-/// the ADR-0004 static-endpoint override escape hatch for local development and
-/// integration testing. It bypasses the service directory: a consumer configured
-/// with `gears.<owner>.config.consumer_wiring.<dep> = "http://host:port"` wires a
-/// resolving client whose endpoint is this constant. Not for production use.
+/// An [`EndpointResolver`] that always resolves to a fixed endpoint — the
+/// ADR-0004 static-endpoint override. It bypasses the service directory: a
+/// consumer configured with `gears.<owner>.clients.consumes.<dep>.endpoint`
+/// wires a resolving client whose endpoint is this constant. gRPC lookups get
+/// `grpc_endpoint` when one is set, else the same endpoint.
 pub struct StaticEndpointResolver {
     endpoint: String,
+    grpc_endpoint: Option<String>,
 }
 
 impl StaticEndpointResolver {
@@ -142,7 +182,15 @@ impl StaticEndpointResolver {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
+            grpc_endpoint: None,
         }
+    }
+
+    /// Resolve gRPC services to `endpoint` instead.
+    #[must_use]
+    pub fn with_grpc_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.grpc_endpoint = Some(endpoint.into());
+        self
     }
 }
 
@@ -151,23 +199,78 @@ impl EndpointResolver for StaticEndpointResolver {
     async fn resolve_endpoint(&self, _gear: &str) -> Result<Option<String>, ResolveError> {
         Ok(Some(self.endpoint.clone()))
     }
+
+    async fn resolve_grpc_endpoint(&self, _service: &str) -> Result<Option<String>, ResolveError> {
+        Ok(self.static_grpc_endpoint().map(str::to_owned))
+    }
+
+    fn static_grpc_endpoint(&self) -> Option<&str> {
+        Some(self.grpc_endpoint.as_deref().unwrap_or(&self.endpoint))
+    }
+}
+
+/// Static overrides for some transports, the directory for the rest. Built by
+/// the proxy-wiring phase from `clients.consumes.<dep>.endpoint` /
+/// `grpc_endpoint`.
+pub(crate) struct OverrideResolver {
+    /// Fixed REST endpoint, from `endpoint`.
+    pub(crate) rest: Option<String>,
+    /// Fixed gRPC endpoint, from `grpc_endpoint`, else `endpoint`.
+    pub(crate) grpc: Option<String>,
+    /// Resolves a transport that has no override.
+    pub(crate) fallback: Arc<dyn EndpointResolver>,
+}
+
+#[async_trait]
+impl EndpointResolver for OverrideResolver {
+    async fn resolve_endpoint(&self, gear: &str) -> Result<Option<String>, ResolveError> {
+        match &self.rest {
+            Some(uri) => Ok(Some(uri.clone())),
+            None => self.fallback.resolve_endpoint(gear).await,
+        }
+    }
+
+    async fn resolve_grpc_endpoint(&self, service: &str) -> Result<Option<String>, ResolveError> {
+        match &self.grpc {
+            Some(uri) => Ok(Some(uri.clone())),
+            None => self.fallback.resolve_grpc_endpoint(service).await,
+        }
+    }
+
+    fn invalidate(&self, target: &ResolveTarget) {
+        self.fallback.invalidate(target);
+    }
+
+    /// The gRPC override, else whatever the fallback pins (a directory: none).
+    fn static_grpc_endpoint(&self) -> Option<&str> {
+        self.grpc
+            .as_deref()
+            .or_else(|| self.fallback.static_grpc_endpoint())
+    }
 }
 
 /// Outcome of a [`ConsumerRegistration::wire`] call: whether the dependency was
 /// satisfied by a co-located compile-time impl (no directory dependency) or by
-/// a directory-resolving REST client that still needs endpoint resolution.
+/// a directory-resolving client that still needs endpoint resolution.
 ///
 /// The runtime uses this to gate readiness: `Local` deps are readiness-resolved
-/// immediately (no `/readyz` gating, no probe loop), while `Remote` deps gate
-/// readiness until the directory resolves them (ADR-0007).
+/// immediately (no `/readyz` gating, no probe loop), while remote deps gate
+/// readiness until the directory resolves what the client will call (ADR-0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WireOutcome {
     /// A compile-time (in-process) impl was already registered — it won the
     /// `hub.try_get_local` short-circuit; no remote binding was created.
     Local,
-    /// A directory-resolving REST client was registered; its endpoint is
-    /// resolved lazily/at readiness-probe time.
+    /// A directory-resolving REST client was registered; readiness waits for
+    /// the provider gear's REST endpoint.
     Remote,
+    /// A directory-resolving gRPC client was registered; readiness waits for
+    /// the directory to resolve `service`.
+    RemoteGrpc {
+        /// Fully qualified gRPC service name (`package.Service`).
+        service: &'static str,
+    },
 }
 
 /// A consumer→provider contract wiring, registered by `#[toolkit::consumes]`
@@ -178,16 +281,20 @@ pub enum WireOutcome {
 ///   1. short-circuit returning [`WireOutcome::Local`] if a compile-time (local)
 ///      impl is already registered (`hub.try_get_local::<dyn Trait>().is_some()`),
 ///      so in-process providers win;
-///   2. otherwise register a directory-resolving REST client under the contract
+///   2. otherwise register a directory-resolving client under the contract
 ///      trait via [`ClientHub::register_remote_proxy`] (using the supplied
-///      [`EndpointResolver`]) and return [`WireOutcome::Remote`].
+///      [`EndpointResolver`]) and return [`WireOutcome::Remote`] for REST or
+///      [`WireOutcome::RemoteGrpc`] for gRPC.
 ///
-/// Step 1 must use `try_get_local`, not `try_get`. The hub is keyed by type, so
-/// when two consumers in one process depend on the same contract the second to
-/// wire would find the first one's proxy under `try_get`, report `Local`, and
-/// have its dependency marked readiness-resolved — flipping `/readyz` to 200
-/// while the provider is still absent. `register_remote_proxy` is what makes
-/// that distinction visible to the hub.
+/// The runtime passes the owner gear's view ([`ClientHub::for_gear`]) when
+/// `owner_gear` is a gear in this process, so each consumer gets its own proxy
+/// built from its own `clients.consumes.<dep>` settings; otherwise it passes the
+/// process-wide hub.
+///
+/// Step 1 must use `try_get_local`, not `try_get`: `try_get` also returns a
+/// process-wide proxy, and reporting that as `Local` would mark the dependency
+/// readiness-resolved — flipping `/readyz` to 200 while the provider is still
+/// absent.
 pub struct ConsumerRegistration {
     /// Gear that declares the dependency (diagnostics).
     pub owner_gear: &'static str,
@@ -201,7 +308,7 @@ pub struct ConsumerRegistration {
 
 /// The wiring function pointer emitted by `#[toolkit::consumes]`: registers the
 /// client into the `ClientHub` from an endpoint resolver and a prepared
-/// [`ClientTuning`](toolkit_contract::wiring::ClientTuning) (the `consumer_wiring`
+/// [`ClientTuning`](toolkit_contract::wiring::ClientTuning) (the `clients.consumes`
 /// knobs plus the process's platform-plane credential source). Aliased to keep
 /// the fn-pointer type readable.
 pub type WireFn = fn(
@@ -219,22 +326,21 @@ mod tests {
     use cf_system_sdks::directory::{RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Counts `resolve_rest_service` calls; all other methods are unused here.
+    /// Counts `resolve_rest_service` / `resolve_grpc_service` calls; all other
+    /// methods are unused here.
     struct CountingDirectory {
         calls: AtomicUsize,
     }
 
     #[async_trait]
     impl DirectoryClient for CountingDirectory {
-        async fn resolve_grpc_service(&self, _: &str) -> anyhow::Result<ServiceEndpoint> {
-            unimplemented!()
+        async fn resolve_grpc_service(&self, service: &str) -> anyhow::Result<ServiceEndpoint> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ServiceEndpoint::new(format!("http://grpc.local/{service}")))
         }
         async fn resolve_rest_service(&self, gear: &str) -> anyhow::Result<ServiceEndpoint> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ServiceEndpoint::new(format!("http://{gear}.local")))
-        }
-        async fn get_openapi_spec(&self, _: &str) -> anyhow::Result<String> {
-            unimplemented!()
         }
         async fn list_instances(&self, _: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
             unimplemented!()
@@ -269,6 +375,134 @@ mod tests {
             dir.calls.load(Ordering::SeqCst),
             1,
             "successful resolution must be memoized within the TTL (one directory lookup)"
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_lookups_go_by_service_name_and_are_cached_apart() {
+        let dir = Arc::new(CountingDirectory {
+            calls: AtomicUsize::new(0),
+        });
+        let resolver = DirectoryEndpointResolver::new(dir.clone());
+
+        let grpc = resolver
+            .resolve_grpc_endpoint("billing.v1.BillingApi")
+            .await
+            .unwrap();
+        assert_eq!(
+            grpc.as_deref(),
+            Some("http://grpc.local/billing.v1.BillingApi")
+        );
+        let rest = resolver.resolve_endpoint("billing").await.unwrap();
+        assert_eq!(rest.as_deref(), Some("http://billing.local"));
+        resolver
+            .resolve_grpc_endpoint("billing.v1.BillingApi")
+            .await
+            .unwrap();
+
+        assert_eq!(dir.calls.load(Ordering::SeqCst), 2, "one lookup per target");
+    }
+
+    #[tokio::test]
+    async fn invalidate_drops_only_that_targets_answer() {
+        let dir = Arc::new(CountingDirectory {
+            calls: AtomicUsize::new(0),
+        });
+        let resolver = DirectoryEndpointResolver::new(dir.clone());
+        resolver.resolve_endpoint("billing").await.unwrap();
+        resolver
+            .resolve_grpc_endpoint("billing.v1.BillingApi")
+            .await
+            .unwrap();
+
+        resolver.invalidate(&ResolveTarget::grpc("billing", "billing.v1.BillingApi"));
+        resolver.resolve_endpoint("billing").await.unwrap();
+        resolver
+            .resolve_grpc_endpoint("billing.v1.BillingApi")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dir.calls.load(Ordering::SeqCst),
+            3,
+            "only the gRPC answer was looked up again"
+        );
+    }
+
+    /// A static override reports its gRPC address without a lookup; a
+    /// directory, the null resolver and a REST-only override report none.
+    #[test]
+    fn static_grpc_endpoint_reports_only_a_fixed_grpc_address() {
+        assert_eq!(
+            StaticEndpointResolver::new("http://svc:8080").static_grpc_endpoint(),
+            Some("http://svc:8080")
+        );
+        assert_eq!(
+            StaticEndpointResolver::new("http://svc:8080")
+                .with_grpc_endpoint("http://svc:50051")
+                .static_grpc_endpoint(),
+            Some("http://svc:50051")
+        );
+        assert_eq!(NullEndpointResolver.static_grpc_endpoint(), None);
+        let counting = Arc::new(CountingDirectory {
+            calls: AtomicUsize::new(0),
+        });
+        let dir: Arc<dyn DirectoryClient> = Arc::clone(&counting) as Arc<dyn DirectoryClient>;
+        let directory: Arc<dyn EndpointResolver> = Arc::new(DirectoryEndpointResolver::new(dir));
+        assert_eq!(directory.static_grpc_endpoint(), None);
+
+        let rest_only = OverrideResolver {
+            rest: Some("http://svc:8080".to_owned()),
+            grpc: None,
+            fallback: Arc::clone(&directory),
+        };
+        assert_eq!(rest_only.static_grpc_endpoint(), None);
+        let grpc = OverrideResolver {
+            rest: None,
+            grpc: Some("http://svc:50051".to_owned()),
+            fallback: directory,
+        };
+        assert_eq!(grpc.static_grpc_endpoint(), Some("http://svc:50051"));
+        let over_static = OverrideResolver {
+            rest: None,
+            grpc: None,
+            fallback: Arc::new(StaticEndpointResolver::new("http://fixed:50051")),
+        };
+        assert_eq!(
+            over_static.static_grpc_endpoint(),
+            Some("http://fixed:50051")
+        );
+        assert_eq!(
+            counting.calls.load(Ordering::SeqCst),
+            0,
+            "reporting a fixed address never looks the directory up"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_static_resolver_can_pin_grpc_apart() {
+        let both = StaticEndpointResolver::new("http://svc:8080");
+        let split =
+            StaticEndpointResolver::new("http://svc:8080").with_grpc_endpoint("http://svc:50051");
+
+        assert_eq!(
+            both.resolve_grpc_endpoint("x.v1.X")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://svc:8080")
+        );
+        assert_eq!(
+            split
+                .resolve_grpc_endpoint("x.v1.X")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://svc:50051")
+        );
+        assert_eq!(
+            split.resolve_endpoint("svc").await.unwrap().as_deref(),
+            Some("http://svc:8080")
         );
     }
 
@@ -313,9 +547,6 @@ mod tests {
         }
         async fn resolve_rest_service(&self, gear: &str) -> anyhow::Result<ServiceEndpoint> {
             Err((self.make_error)(gear))
-        }
-        async fn get_openapi_spec(&self, _: &str) -> anyhow::Result<String> {
-            unimplemented!()
         }
         async fn list_instances(&self, _: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
             unimplemented!()
@@ -394,11 +625,6 @@ mod tests {
     /// Mirrors the body `#[toolkit::consumes]` generates, so the wiring
     /// contract is exercised without going through `inventory` (which is
     /// link-time global and cannot hold two registrations built by a test).
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "mirrors the fallible signature of ConsumerRegistration::wire so the test \
-                  exercises the same shape the macro emits"
-    )]
     fn generated_wire_body<C>(hub: &ClientHub, proxy: Arc<C>) -> anyhow::Result<WireOutcome>
     where
         C: ?Sized + Send + Sync + 'static,
@@ -407,6 +633,9 @@ mod tests {
             return Ok(WireOutcome::Local);
         }
         if hub.has_remote_proxy::<C>() {
+            if let Some(owner) = hub.owner() {
+                anyhow::bail!("gear `{owner}` declares #[toolkit::consumes] more than once");
+            }
             return Ok(WireOutcome::Remote);
         }
         hub.register_remote_proxy::<C>(proxy);
@@ -420,17 +649,17 @@ mod tests {
     impl Payments for PaymentsLocal {}
 
     #[test]
-    fn two_consumers_of_one_contract_both_report_remote() {
+    fn two_consumers_of_one_contract_get_their_own_proxies() {
         // Two gears in one process consuming the same contract from the same
-        // provider. Whichever wires second used to find the first one's proxy,
-        // conclude the dependency was local, and get it marked
-        // readiness-resolved — with both registrations sharing a `dep_gear`,
-        // that flipped the very entry the unresolved remote dep was gating on,
-        // and `/readyz` went green with no provider up.
+        // provider. Each must get its own proxy (built from its own wiring
+        // settings), and neither may short-circuit to `Local`, which would mark
+        // the dependency readiness-resolved with no provider up.
         let hub = ClientHub::new();
+        let a = hub.for_gear("a");
+        let b = hub.for_gear("b");
 
-        let first = generated_wire_body::<dyn Payments>(&hub, Arc::new(PaymentsProxy)).unwrap();
-        let second = generated_wire_body::<dyn Payments>(&hub, Arc::new(PaymentsProxy)).unwrap();
+        let first = generated_wire_body::<dyn Payments>(&a, Arc::new(PaymentsProxy)).unwrap();
+        let second = generated_wire_body::<dyn Payments>(&b, Arc::new(PaymentsProxy)).unwrap();
 
         assert_eq!(first, WireOutcome::Remote);
         assert_eq!(
@@ -438,6 +667,33 @@ mod tests {
             WireOutcome::Remote,
             "the second consumer must still gate readiness, not short-circuit to Local"
         );
+        assert!(!Arc::ptr_eq(
+            &a.get::<dyn Payments>().unwrap(),
+            &b.get::<dyn Payments>().unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_gear_consuming_one_contract_twice_is_an_error() {
+        let hub = ClientHub::new();
+        let a = hub.for_gear("a");
+
+        generated_wire_body::<dyn Payments>(&a, Arc::new(PaymentsProxy)).unwrap();
+        let err = generated_wire_body::<dyn Payments>(&a, Arc::new(PaymentsProxy)).unwrap_err();
+
+        assert!(err.to_string().contains("more than once"), "{err}");
+    }
+
+    #[test]
+    fn the_process_wide_hub_reuses_its_proxy() {
+        // Registrations whose owner is not a gear here (cluster-sdk's) wire into
+        // the plain hub and share one proxy.
+        let hub = ClientHub::new();
+
+        let first = generated_wire_body::<dyn Payments>(&hub, Arc::new(PaymentsProxy)).unwrap();
+        let second = generated_wire_body::<dyn Payments>(&hub, Arc::new(PaymentsProxy)).unwrap();
+
+        assert_eq!((first, second), (WireOutcome::Remote, WireOutcome::Remote));
     }
 
     #[test]
@@ -454,13 +710,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_directory_client_not_found_reaches_the_resolver_as_ok_none() {
-        // End-to-end over the real in-process client rather than a stub: this
-        // is the pairing that was broken (the client returned a bare `anyhow`,
-        // so the resolver could never produce `Ok(None)`).
-        let dir = Arc::new(crate::directory::LocalDirectoryClient::new(Arc::new(
-            crate::runtime::GearManager::new(),
-        )));
+    async fn typed_not_found_reaches_the_resolver_as_ok_none() {
+        let dir = Arc::new(crate::directory::test_support::ManagerDirectoryClient::new(
+            Arc::new(crate::runtime::GearManager::new()),
+        ));
         let resolver = DirectoryEndpointResolver::new(dir);
 
         assert_eq!(

@@ -145,7 +145,7 @@ request must resolve its own evidence. Confirmation recovery preserves the origi
 - [ ] `p1` - **ID**: `cpt-cf-bss-pricing-algo-books-entries-book-and-key`
 
 1. [ ] - `p1` - Validate the currency against the currency table (an ISO 4217 code with a scale, or a configured non-ISO code, else 400 BOOK_CURRENCY_INVALID, D-529) and a nonempty validity interval; scope code uniqueness to tenant. - `inst-books-entries-book-and-key-1`
-2. [ ] - `p1` - Derive charge_kind from the current SKU; recurring accepts month/year, usage and one_time require null period; the model must be one the charge kind allows (D-386, D-427). - `inst-books-entries-book-and-key-2`
+2. [ ] - `p1` - Derive charge_kind from the current SKU; recurring accepts month/year, usage and one_time require null period; the model must be one the charge kind allows (D-386, D-427), and per_unit on a recurring or one-time SKU needs the SKU's unit (MODEL_NEEDS_SKU_UNIT, D-565). - `inst-books-entries-book-and-key-2`
 3. [ ] - `p1` - Enforce the book/SKU/kind/coalesced-period/model/policy-digest unique index and map races to a conflict. - `inst-books-entries-book-and-key-3`
 4. [ ] - `p1` - PATCH name/validity or permitted entry overrides conditionally; reject currency edits and dimension changes after valued prices exist. - `inst-books-entries-book-and-key-4`
 
@@ -214,7 +214,7 @@ Requirement: `cpt-cf-bss-pricing-fr-dimension-registry`; PRD AC #1.
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-pricing-dod-settings-defaults`
 
-Tenant timing, GL, tax and per-type invoice templates are stored and exposed. SKU timing overrides tenant timing at binding; settings permissions and optimistic versioning apply (spec §5). An invoice line always rounds HALF_EVEN, so the settings carry no rounding (D-535); the settings offer the currencies a new book may take and say who wrote them last and when (D-438). GET /currencies lists the currency table those codes come from, each with the scale a new price takes (D-537). GET /settings keeps its version as the strong ETag a PUT sends back as If-Match; an If-None-Match that matches it is 304, and the read sends Cache-Control: private, no-cache (D-518). The read names its last writer (`updated_by_name`, D-519); the PUT accepts that field and ignores it, so a read without version, updated_at and updated_by stays a PUT body.
+Tenant timing, GL, tax and per-type invoice templates are stored and exposed. SKU timing overrides tenant timing at binding; settings permissions and optimistic versioning apply (spec §5). An invoice line always rounds HALF_EVEN, so the settings carry no rounding (D-535); the settings offer the currencies a new book may take and say who wrote them last and when (D-438). GET /currencies lists the currency table those codes come from, each with the scale a new price takes, to any authenticated caller without a permission (D-537). GET /settings keeps its version as the strong ETag a PUT sends back as If-Match; an If-None-Match that matches it is 304, and the read sends Cache-Control: private, no-cache (D-518). The read names its last writer (`updated_by_name`, D-519); the PUT accepts that field and ignores it, so a read without version, updated_at and updated_by stays a PUT body.
 
 Requirement: `cpt-cf-bss-pricing-fr-settings`; PRD AC #13.
 

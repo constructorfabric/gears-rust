@@ -1,4 +1,3 @@
-// Created: 2026-09-07 by Virtuozzo International GmbH
 //! Routes of the write surface.
 
 use std::sync::Arc;
@@ -55,7 +54,7 @@ pub fn register_routes(
     router: Router,
     openapi: &dyn OpenApiRegistry,
     writes: Arc<WriteCoordinator>,
-    enforcer: Arc<authz_resolver_sdk::PolicyEnforcer>,
+    enforcer: Arc<crate::api::authz::PermissionEnforcer>,
 ) -> Router {
     let router = OperationBuilder::put("/settings-service/v1/settings/{key}/value")
         .operation_id("settings_service.set_value")

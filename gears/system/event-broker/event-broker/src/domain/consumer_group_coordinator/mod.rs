@@ -2,9 +2,9 @@
 //! (`eb-group-rebalance-coordinator` design.md D1–D7)
 //!
 //! A consumer group is owned by exactly one delivery instance.  All open
-//! streams for that group live in the same OS process and are reachable via
-//! in-process `mpsc` channels — no cluster watch or distributed lock is
-//! needed for steady-state operation.
+//! streams for that group live in the same OS process and learn of changes
+//! through in-process `watch` channels - no cluster watch or distributed lock
+//! is needed for steady-state operation.
 //!
 //! It is also the only home a subscription has. A subscription is session
 //! state of the one instance its group lives on, so it is held here, beside
@@ -20,7 +20,7 @@
 //! the eviction a JOIN performs.
 
 use crate::domain::model::{Sequence, Subscription};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use toolkit::domain_model;
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::domain::model::Assignment;
 use crate::domain::streaming::assignment::Generation;
+use member_scope::CachedScope;
 
 /// Topic identity and partition count, passed to `join`.
 #[domain_model]
@@ -95,6 +96,17 @@ pub(crate) struct MemberEntry {
     /// zero receivers, which is what makes `receiver_count()` mean "no stream
     /// open". The coordinator publishes; the session classifies.
     pub(crate) generations: watch::Sender<Generation>,
+    /// The consume scope this member holds, published like `generations` so a
+    /// session waiting on it wakes as soon as it is cleared.
+    ///
+    /// `None` from join until `write_scope` stores one; nothing else writes
+    /// it. It lives and dies with this entry: every removal path drops the
+    /// sender, and each receiver sees the channel close.
+    pub(crate) scope: watch::Sender<Option<Arc<CachedScope>>>,
+    /// The last generation `write_scope` assigned to this member's scope,
+    /// `NONE` before its first store. A clear leaves it as it is, so no
+    /// generation is assigned twice in the member's life.
+    pub(crate) scope_generation: member_scope::ScopeGeneration,
 }
 
 /// Where a member is in its life, and so how long it may stay there.
@@ -194,6 +206,9 @@ impl ConsumerGroupCoordinator {
                 // `rebalance` below sends the real assignment. A sender with
                 // no receivers is exactly the "no stream open" state.
                 generations: watch::Sender::new(Generation::new(version, Vec::new())),
+                // A re-JOIN is a new subscription id, so it starts with none.
+                scope: watch::Sender::new(None),
+                scope_generation: member_scope::ScopeGeneration::NONE,
             },
         );
         index.insert(sub_id, group_id);
@@ -380,6 +395,11 @@ impl ConsumerGroupCoordinator {
             Subscription {
                 id: sub_id,
                 tenant_id: Uuid::nil(),
+                joiner: crate::domain::model::Joiner {
+                    subject: Uuid::nil(),
+                    tenant: Uuid::nil(),
+                    subject_type: None,
+                },
                 consumer_group: group_id.clone(),
                 client_agent: "test".to_owned(),
                 interests: Vec::new(),
@@ -423,9 +443,8 @@ fn retire(member: &MemberEntry, version: i64) {
         .send_replace(Generation::new(version, Vec::new()));
 }
 
-/// Recomputes the split over the group's members under a new topology
-/// version, publishes it, and writes it back onto every member's
-/// subscription.
+/// Recomputes the split, stores it on every member's subscription, then
+/// publishes it under the new topology version.
 ///
 /// Every member's `topology_version` advances, including one whose partitions
 /// did not move: the version names the group's topology, and a SEEK is fenced
@@ -434,12 +453,18 @@ fn rebalance(group: &mut GroupState) -> HashMap<Uuid, Vec<Assignment>> {
     group.topology_version += 1;
     let version = group.topology_version;
     let new_assignments = compute_assignments(&group.members);
-    publish_generations(group, &new_assignments, version);
     for (id, member) in &mut group.members {
         if let Some(assigned) = new_assignments.get(id) {
             member.subscription.assigned.clone_from(assigned);
         }
         member.subscription.topology_version = version;
+    }
+    // The watch must retain the latest generation even before a stream opens.
+    for member in group.members.values() {
+        member.generations.send_replace(Generation::new(
+            version,
+            member.subscription.assigned.clone(),
+        ));
     }
     new_assignments
 }
@@ -482,10 +507,6 @@ fn compute_assignments(members: &HashMap<Uuid, MemberEntry>) -> HashMap<Uuid, Ve
     result
 }
 
-/// Pushes `Frame::Topology` (loss only) or `Frame::Control { Terminal }`
-/// (gain or lose-all) to members whose assignments changed.
-/// `skip_id` is excluded — used to skip the newly-joined member who has no
-/// open stream yet.
 /// One session's membership in its group, for as long as its stream lives.
 ///
 /// Dropping it reports the stream closed, which moves the member to
@@ -523,59 +544,6 @@ impl std::fmt::Debug for MembershipHandle {
     }
 }
 
-/// Publishes each changed member's new assignment on its own `watch`.
-///
-/// No classification and no frames. Whether a change is a gain, a loss, or only
-/// a version bump is `AssignmentDelta::classify`'s answer, and it is the
-/// session's to ask - it is the only party that knows where its readers
-/// actually are. The coordinator computes assignments; it does not decide
-/// frames.
-fn publish_generations(
-    group: &GroupState,
-    new_assignments: &HashMap<Uuid, Vec<Assignment>>,
-    version: i64,
-) {
-    // No member is skipped, including the one whose join or leave triggered
-    // this. The frame-push version skipped the caller, because it received its
-    // topology baseline in the response body and a pushed frame would have
-    // duplicated it. A `watch` is state rather than an event: every member's
-    // watch has to hold that member's *current* assignment, or a session opening
-    // later reads a stale baseline and classifies its first real change against
-    // it. Skipping the joiner left its watch on the empty seed, so the next
-    // sibling change looked like a gain and terminated a stream that had only
-    // lost partitions.
-    for (&member_id, new_assigned) in new_assignments {
-        let Some(member) = group.members.get(&member_id) else {
-            continue;
-        };
-
-        let old_set: HashSet<(GtsInstanceId, i32)> = member
-            .subscription
-            .assigned
-            .iter()
-            .map(|a| (a.topic.clone(), a.partition))
-            .collect();
-        let new_set: HashSet<(GtsInstanceId, i32)> = new_assigned
-            .iter()
-            .map(|a| (a.topic.clone(), a.partition))
-            .collect();
-        if new_set == old_set {
-            continue;
-        }
-
-        // `send_replace`, not `send`. `send` *fails and discards the value* when
-        // there are no receivers, and at join time there is none yet - the
-        // stream opens afterwards. That silently left a member's watch holding
-        // its empty seed, so its session's first real change classified against
-        // nothing and read as a gain, terminating a stream that had only lost
-        // partitions. A watch used as state has to be written whether or not
-        // anyone is currently listening.
-        member
-            .generations
-            .send_replace(Generation::new(version, new_assigned.clone()));
-    }
-}
-
 /// Partition split: member `i` of `k` receives partitions `[i*n/k .. (i+1)*n/k)`.
 /// Produces contiguous ranges; minimises partition movement on incremental JOIN/LEAVE.
 #[must_use]
@@ -593,6 +561,7 @@ pub fn range_split(n_partitions: u32, members: &[Uuid]) -> Vec<Vec<u32>> {
         .collect()
 }
 
+pub mod member_scope;
 pub mod sweeper;
 
 #[cfg(test)]

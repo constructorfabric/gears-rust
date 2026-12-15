@@ -1,12 +1,61 @@
+use oagw_sdk::reason::{timeout::TimeoutReason, unavailable::UnavailableReason};
 use oagw_sdk::{field, reason};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
 use super::repo::RepositoryError;
 
+/// The resource an authorization denial is reported on.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeniedOn {
+    /// The proxy (`proxy:invoke`).
+    Proxy,
+    /// The upstream resource (management and ancestor binds).
+    Upstream,
+    /// The route resource (management).
+    Route,
+}
+
+/// Whether a failed upstream exchange may have reached the upstream. Set
+/// from the engine's error kind (or the step that failed) where the error
+/// is raised; the REST mapping sends it as the `reason` of the 502, 503 or
+/// 504.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// No byte of the request left the gateway in any attempt: no
+    /// connection, a failed TLS handshake, or a failure before sending.
+    /// Any method can be retried.
+    NotSent,
+    /// The request, or part of it, may have reached the upstream. Only an
+    /// idempotent request can be retried.
+    MaybeSent,
+}
+
+impl Dispatch {
+    /// The reason for a 502 or 503 at this stage.
+    #[must_use]
+    pub fn unavailable_reason(self) -> UnavailableReason {
+        match self {
+            Self::NotSent => UnavailableReason::RequestNotSent,
+            Self::MaybeSent => UnavailableReason::RequestMayHaveBeenSent,
+        }
+    }
+
+    /// The reason for a 504 at this stage.
+    #[must_use]
+    pub fn timeout_reason(self) -> TimeoutReason {
+        match self {
+            Self::NotSent => TimeoutReason::RequestNotSent,
+            Self::MaybeSent => TimeoutReason::RequestMayHaveBeenSent,
+        }
+    }
+}
+
 /// Domain-layer errors for OAGW control-plane and data-plane operations.
 #[domain_model]
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum DomainError {
     /// The requested entity does not exist.
     #[error("{entity} not found: {id}")]
@@ -134,7 +183,9 @@ pub enum DomainError {
         reset_epoch: Option<u64>,
     },
 
-    /// A secret referenced by the upstream auth config could not be found at request time.
+    /// A secret referenced by the upstream auth config is missing from the
+    /// credential store, or not accessible to the tenant, at request time.
+    /// Canonical `unauthenticated` (401), reason `AUTH_CREDENTIAL_NOT_FOUND`.
     #[error("{detail}")]
     SecretNotFound {
         /// Human-readable explanation of the failure.
@@ -149,11 +200,51 @@ pub enum DomainError {
     /// succeeds once the secret becomes accessible, so in-process callers
     /// (gear provisioning loops) can distinguish it from `Validation` and
     /// retry. Maps to canonical `failed_precondition` (HTTP 400), unlike the
-    /// request-time [`DomainError::SecretNotFound`] which is a server-side
-    /// config failure (500).
+    /// request-time [`DomainError::SecretNotFound`] (401).
     #[error("{detail}")]
     SecretRefNotAccessible {
+        /// The auth config key that holds the reference, for example
+        /// `auth.config.client_secret_ref`.
+        field: &'static str,
         /// Human-readable explanation of the failure.
+        detail: String,
+        /// Request instance URI the error relates to (used as the problem `instance`).
+        instance: String,
+    },
+
+    /// The credential store failed or timed out while a request read its
+    /// secret (an auth plugin, or `request_ref` mode, ADR-0022). Canonical
+    /// `service_unavailable` (503), reason `CREDENTIAL_STORE_UNAVAILABLE`.
+    #[error("{detail}")]
+    CredentialStoreUnavailable {
+        /// Human-readable explanation of the failure; never names the
+        /// reference.
+        detail: String,
+        /// The credential store's own retry hint, when it gave one; the
+        /// REST mapping falls back to its transient default.
+        retry_after: Option<std::time::Duration>,
+        /// Request instance URI the error relates to (used as the problem `instance`).
+        instance: String,
+    },
+
+    /// The token endpoint of the identity provider an auth plugin fetches a
+    /// token from failed: transport error, timeout, 408, 429 or 5xx.
+    /// Canonical `service_unavailable` (503), reason
+    /// `IDENTITY_PROVIDER_UNAVAILABLE`; the upstream was not contacted.
+    #[error("{detail}")]
+    IdpUnavailable {
+        /// Human-readable explanation of the failure; never names a secret.
+        detail: String,
+        /// Request instance URI the error relates to (used as the problem `instance`).
+        instance: String,
+    },
+
+    /// The identity provider an auth plugin fetches a token from answered
+    /// with an invalid response. Canonical `service_unavailable` with a 502
+    /// override; the upstream was not contacted.
+    #[error("{detail}")]
+    IdpInvalidResponse {
+        /// Human-readable explanation of the failure; never names a secret.
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
@@ -166,6 +257,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// Whether the request may have reached the upstream.
+        dispatch: Dispatch,
     },
 
     /// The upstream violated the protocol (e.g. malformed HTTP).
@@ -175,6 +268,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// Whether the request may have reached the upstream.
+        dispatch: Dispatch,
     },
 
     /// Connecting to the upstream timed out.
@@ -184,6 +279,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// Whether the request may have reached the upstream.
+        dispatch: Dispatch,
     },
 
     /// The upstream did not respond within the request timeout.
@@ -193,6 +290,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// Whether the request may have reached the upstream.
+        dispatch: Dispatch,
     },
 
     /// A guard plugin rejected the request with a specific status and error code.
@@ -238,6 +337,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// Whether the request may have reached the upstream.
+        dispatch: Dispatch,
     },
 
     /// The upstream link is unavailable (e.g. no healthy endpoint or connection refused).
@@ -247,6 +348,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// Whether the request may have reached the upstream.
+        dispatch: Dispatch,
     },
 
     /// The circuit breaker for the upstream is open.
@@ -256,6 +359,8 @@ pub enum DomainError {
         detail: String,
         /// Request instance URI the error relates to (used as the problem `instance`).
         instance: String,
+        /// How long until the breaker lets a probe through (`Retry-After`).
+        retry_after: std::time::Duration,
     },
 
     /// The connection was idle for longer than the idle timeout.
@@ -290,8 +395,8 @@ pub enum DomainError {
     Forbidden {
         /// Stable, machine-readable code identifying the policy
         /// rule or subsystem that denied the request. Comes from
-        /// `EnforcerError::Denied.deny_reason.error_code` when the
-        /// PEP supplies one, or from a fixed taxonomy
+        /// `AccessDenial::Pdp { reason }`'s `reason.error_code`
+        /// when the PDP supplies one, or from a fixed taxonomy
         /// (`AUTHZ_DENIED`, `TENANT_RESOLVER_UNAUTHORIZED`, …)
         /// otherwise. Surfaces on the wire as the
         /// `permission_denied.reason` field — clients branch on
@@ -299,6 +404,9 @@ pub enum DomainError {
         reason: String,
         /// Human-readable explanation of the failure.
         detail: String,
+        /// The resource the denial is reported on; selects the wire
+        /// `resource_type`.
+        entity: DeniedOn,
     },
 }
 
@@ -384,6 +492,7 @@ impl DomainError {
         Self::Forbidden {
             reason: reason::permission::AUTHZ_DENIED.into(),
             detail: detail.into(),
+            entity: DeniedOn::Proxy,
         }
     }
 
@@ -394,6 +503,25 @@ impl DomainError {
         Self::Forbidden {
             reason: reason.into(),
             detail: detail.into(),
+            entity: DeniedOn::Proxy,
+        }
+    }
+
+    /// Report a [`DomainError::Forbidden`] on `entity` instead of the proxy.
+    /// Other variants are returned unchanged.
+    #[must_use]
+    pub fn on_entity(self, entity: DeniedOn) -> Self {
+        match self {
+            Self::Forbidden {
+                reason,
+                detail,
+                entity: _,
+            } => Self::Forbidden {
+                reason,
+                detail,
+                entity,
+            },
+            other => other,
         }
     }
 }
@@ -424,6 +552,10 @@ impl From<RepositoryError> for DomainError {
                     overlap.id, overlap.method
                 ),
             },
+            // Callers that know the request path map this one themselves.
+            RepositoryError::SeparatorBypass => {
+                crate::domain::route_matching::SeparatorBypass.into_error("")
+            }
             RepositoryError::Internal(message) => Self::Internal { message },
         }
     }
@@ -448,6 +580,7 @@ impl From<tenant_resolver_sdk::TenantResolverError> for DomainError {
             TenantResolverError::Unauthorized => Self::Forbidden {
                 reason: reason::permission::TENANT_RESOLVER_UNAUTHORIZED.into(),
                 detail: "tenant resolver: unauthorized".to_string(),
+                entity: DeniedOn::Proxy,
             },
             TenantResolverError::NoPluginAvailable => Self::Internal {
                 message: "tenant resolver: no plugin available".to_string(),
@@ -469,27 +602,44 @@ impl From<tenant_resolver_sdk::TenantResolverError> for DomainError {
 /// Convert an authorization enforcer error into a domain error.
 impl From<authz_resolver_sdk::EnforcerError> for DomainError {
     fn from(e: authz_resolver_sdk::EnforcerError) -> Self {
-        use authz_resolver_sdk::EnforcerError;
+        use authz_resolver_sdk::{AccessDenial, EnforcerError};
 
-        tracing::error!(error = %e, "OAGW authorization check failed");
+        // A denial is the policy working, logged where it is decided; only
+        // a failure to evaluate is an error.
+        if !matches!(e, EnforcerError::AccessDenied(_)) {
+            tracing::error!(error = %e, "OAGW authorization check failed");
+        }
         match e {
-            EnforcerError::Denied { deny_reason } => match deny_reason {
+            EnforcerError::AccessDenied(AccessDenial::Pdp { reason }) => match reason {
                 Some(r) => Self::Forbidden {
                     reason: r.error_code,
                     detail: r
                         .details
                         .unwrap_or_else(|| "access denied by policy".into()),
+                    entity: DeniedOn::Proxy,
                 },
                 None => Self::Forbidden {
                     reason: reason::permission::AUTHZ_DENIED.into(),
                     detail: "access denied by policy".into(),
+                    entity: DeniedOn::Proxy,
                 },
+            },
+            // PEP-local access denial after successful compilation.
+            EnforcerError::AccessDenied(local) => Self::Forbidden {
+                reason: reason::permission::AUTHZ_DENIED.into(),
+                detail: local.to_string(),
+                entity: DeniedOn::Proxy,
             },
             EnforcerError::CompileFailed(_) => Self::Internal {
                 message: "authorization constraint compilation failed".to_string(),
             },
             EnforcerError::EvaluationFailed(_) => Self::Internal {
                 message: "authorization evaluation failed".to_string(),
+            },
+            // An unknown outcome class is an internal failure, never a denial;
+            // the cause is logged above.
+            _ => Self::Internal {
+                message: "authorization failed with an unknown outcome".to_string(),
             },
         }
     }

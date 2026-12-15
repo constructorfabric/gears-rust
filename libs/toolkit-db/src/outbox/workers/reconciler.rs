@@ -58,6 +58,8 @@ pub struct ColdReconciler {
     pub outbox: Arc<Outbox>,
     pub db: Db,
     pub prioritizer: Arc<SharedPrioritizer>,
+    /// Counts the finished passes, for `OutboxHandle::first_reconcile_pass`.
+    pub passes: tokio::sync::watch::Sender<u64>,
 }
 
 impl WorkerAction for ColdReconciler {
@@ -78,6 +80,8 @@ impl WorkerAction for ColdReconciler {
 
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<Directive, Self::Error> {
         reconcile_dirty(&self.outbox, &self.db, &self.prioritizer).await;
+        self.passes
+            .send_modify(|passes| *passes = passes.saturating_add(1));
         Ok(Directive::idle())
     }
 }

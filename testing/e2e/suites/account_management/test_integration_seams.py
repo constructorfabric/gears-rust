@@ -15,6 +15,8 @@ Seams pinned (one per test):
 * S3  -- create_tenant_validates_tenant_type_via_types_registry: the
         cross-gear ``tenant_type`` lookup rejects a missing catalog
         entry with a 400 envelope.
+* S4  -- the registry rejects an incompatible revision of the membership
+        trait on AM's published user-group type.
 * S5  -- metadata_lifecycle_via_real_schema_registry: register schema
         in types-registry, then PUT/GET/RESOLVE walk-up against AM.
 * S6  -- metadata_distinct_404_codes_propagate_through_envelope: both
@@ -42,6 +44,7 @@ import uuid
 import httpx
 import pytest
 
+from ..types_registry.helpers import PLATFORM_API, get_entity, outcome, register_and_assert
 from .conftest import (
     DEFAULT_METADATA_SCHEMA_ID,
     DEFAULT_TENANT_TYPE,
@@ -271,7 +274,7 @@ async def test_create_tenant_validates_tenant_type_via_types_registry(
     Unit tests stub the registry client -- only this seam exercises
     the real SDK -> registry crossing.
     """
-    bogus_type = "gts.cf.core.rg.type.v1~x.e2etest.does_not_exist_zz.v1~"
+    bogus_type = "gts.cf.core.rg.group.v1~x.e2etest.does_not_exist_zz.v1~"
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
         r = await c.post(
@@ -292,6 +295,43 @@ async def test_create_tenant_validates_tenant_type_via_types_registry(
         body = r.json()
         assert "code" in body or "title" in body, (
             f"Expected typed envelope, got: {body}"
+        )
+
+
+async def test_published_user_group_membership_trait_rejects_rebinding(am_base_url, platform_headers):
+    group = "gts.cf.core.rg.group.v1~cf.core.am.user_group.v1~"
+    member = "gts.cf.core.rg.group_membership.v1~cf.core.am.user_group_member.v1~"
+    async with httpx.AsyncClient(
+        base_url=am_base_url.rstrip("/") + "/", headers=platform_headers, timeout=REQUEST_TIMEOUT,
+    ) as registry:
+        published = await get_entity(registry, PLATFORM_API, group, select="content,origin")
+        assert published.status_code == 200, published.text
+        entity = published.json()
+        content = entity["content"]
+        trait = content["x-gts-traits-schema"]["properties"]["membership_type"]
+        assert trait["const"] == content["x-gts-traits"]["membership_type"] == member
+
+        # Supply a valid alternative in the dry run so only compatibility with
+        # AM's published traits schema prevents this revision.
+        alternate = member + "cf.e2etest._.alternate.v1~"
+        alternate_schema = {
+            "gts_id": alternate,
+            "content": {
+                "$id": f"gts://{alternate}", "$schema": content["$schema"], "type": "object",
+                "allOf": [{"$ref": f"gts://{member}"}],
+            },
+        }
+        trait["const"] = alternate
+        content["x-gts-traits"]["membership_type"] = alternate
+        revision = {
+            "gts_id": group, "content": content,
+            "expected_resource_version": entity["origin"]["resource_version"],
+        }
+        await register_and_assert(
+            registry, PLATFORM_API, [alternate_schema, revision],
+            outcome(alternate_schema, "succeeded", None),
+            outcome(revision, "failed", None, "incompatible_with_baseline"),
+            dry_run=True,
         )
 
 
@@ -349,6 +389,84 @@ async def test_metadata_lifecycle_via_real_schema_registry(
             f"Expected resolved=true via inheritance, got: {resolved}"
         )
         assert resolved["value"] == payload
+
+
+# ── S5b: a database-registered schema constrains metadata values ────────
+
+
+async def test_metadata_value_validated_by_a_database_registered_schema(
+    am_base_url, am_headers, create_tenant, create_metadata_schema,
+):
+    """Seam: registry database API -> AM validation, UUID hydration, policy.
+
+    The schema exists only in the registry's database (registered here
+    through its REST API), constrains the payload, and AM consumes it:
+    a malformed value is refused, a conforming one is stored and listed
+    back under the chained id hydrated from its schema UUID, and a
+    changed inheritance policy converges on rerun.
+    """
+    type_id = "gts.cf.core.am.tenant_metadata.v1~x.e2etest.am.tier.v1~"
+    await create_metadata_schema(
+        type_id,
+        inheritance_policy="override_only",
+        payload_schema={
+            "type": "object",
+            "required": ["tier"],
+            "properties": {"tier": {"type": "string", "enum": ["gold", "silver"]}},
+        },
+    )
+    parent = await create_tenant("s5bparent")
+    child = await create_tenant("s5bchild", parent_id=parent["id"])
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+        for malformed in ({"tier": "bronze"}, {"tier": 3}, {}):
+            r = await c.put(
+                _metadata_entry(am_base_url, parent["id"], type_id),
+                headers=am_headers,
+                json=malformed,
+            )
+            assert r.status_code == 400, (
+                f"malformed {malformed}: {r.status_code} {r.text}"
+            )
+
+        r = await c.put(
+            _metadata_entry(am_base_url, parent["id"], type_id),
+            headers=am_headers,
+            json={"tier": "gold"},
+        )
+        assert r.status_code == 200, f"PUT metadata: {r.status_code} {r.text}"
+
+        r = await c.get(_metadata(am_base_url, parent["id"]), headers=am_headers)
+        assert r.status_code == 200, f"list metadata: {r.status_code} {r.text}"
+        listed = {item["type_id"]: item["value"] for item in r.json()["items"]}
+        assert listed.get(type_id) == {"tier": "gold"}, r.json()
+
+        # override_only: the child does not inherit the parent's value.
+        r = await c.get(
+            _metadata_resolved(am_base_url, child["id"], type_id),
+            headers=am_headers,
+        )
+        assert r.status_code == 200, f"resolve: {r.status_code} {r.text}"
+        assert r.json()["resolved"] is False, r.json()
+
+    # The rerun updates the stored schema rather than keeping the old policy.
+    await create_metadata_schema(
+        type_id,
+        inheritance_policy="inherit",
+        payload_schema={
+            "type": "object",
+            "required": ["tier"],
+            "properties": {"tier": {"type": "string", "enum": ["gold", "silver"]}},
+        },
+    )
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+        r = await c.get(
+            _metadata_resolved(am_base_url, child["id"], type_id),
+            headers=am_headers,
+        )
+        assert r.status_code == 200, f"resolve: {r.status_code} {r.text}"
+        resolved = r.json()
+        assert resolved["resolved"] is True and resolved["value"] == {"tier": "gold"}, resolved
 
 
 # ── S6: distinct 404 codes preserved through serialisation ─────────────

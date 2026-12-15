@@ -20,7 +20,7 @@
 //! of probe traffic cannot storm the registered checks. The dependency and
 //! draining state layered on top are cheap live reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -53,6 +53,10 @@ pub struct DependencyChecker {
     /// phase from each `#[toolkit::consumes]` registration; flipped `true` once
     /// the provider endpoint resolves.
     deps: RwLock<BTreeMap<String, bool>>,
+    /// Profile 2 children whose restart budget is spent: they stay down, and
+    /// the host reports itself degraded while staying in rotation. Kept apart
+    /// from `deps`, which is sticky and keyed by consumed gears.
+    failed_children: RwLock<BTreeSet<String>>,
 }
 
 impl DependencyChecker {
@@ -66,6 +70,12 @@ impl DependencyChecker {
     /// already-resolved entry resolved).
     pub fn register_dep(&self, dep_gear: impl Into<String>) {
         self.deps.write().entry(dep_gear.into()).or_insert(false);
+    }
+
+    /// Mark a dependency unresolved again, registering it if unknown: a
+    /// consumer wired later needs a target that is not resolved yet.
+    pub fn mark_unresolved(&self, dep_gear: &str) {
+        self.deps.write().insert(dep_gear.to_owned(), false);
     }
 
     /// Mark a previously-registered dependency as resolved. Unknown names are
@@ -92,6 +102,18 @@ impl DependencyChecker {
             .collect()
     }
 
+    /// Record that the host gave up restarting the `OoP` child `gear`. The
+    /// host stays ready but degraded until it restarts.
+    pub fn mark_child_failed(&self, gear: impl Into<String>) {
+        self.failed_children.write().insert(gear.into());
+    }
+
+    /// `OoP` children the host gave up restarting.
+    #[must_use]
+    pub fn failed_children(&self) -> Vec<String> {
+        self.failed_children.read().iter().cloned().collect()
+    }
+
     /// Whether every declared dependency has resolved (or none were declared).
     #[must_use]
     pub fn all_resolved(&self) -> bool {
@@ -110,7 +132,8 @@ impl DependencyChecker {
         self.draining.load(Ordering::SeqCst)
     }
 
-    /// Whether the process is serving traffic: all deps resolved and not draining.
+    /// Whether the process is serving traffic: all deps resolved and not
+    /// draining. A given-up `OoP` child degrades the process; it stays ready.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         !self.is_draining() && self.all_resolved()
@@ -155,14 +178,24 @@ impl crate::healthcheck::Healthcheck for ReadinessHealthcheck {
             return HealthcheckResult::unhealthy("draining").with_code("draining");
         }
         let unresolved = self.deps.unresolved_deps();
-        if unresolved.is_empty() {
-            HealthcheckResult::healthy()
-        } else {
-            HealthcheckResult::unhealthy(format!(
+        if !unresolved.is_empty() {
+            return HealthcheckResult::unhealthy(format!(
                 "unresolved dependencies: {}",
                 unresolved.join(", ")
             ))
-            .with_code("deps_unresolved")
+            .with_code("deps_unresolved");
+        }
+        // Degraded, not Unhealthy: the host keeps serving its own routes and
+        // its other children (cpt-cf-adr-eventual-readiness).
+        let failed = self.deps.failed_children();
+        if failed.is_empty() {
+            HealthcheckResult::healthy()
+        } else {
+            HealthcheckResult::degraded(format!(
+                "OoP gears stopped after exhausting their restarts: {}",
+                failed.join(", ")
+            ))
+            .with_code("oop_child_failed")
         }
     }
 }
@@ -210,6 +243,10 @@ pub struct ReadinessReport {
     /// Non-empty only while `starting`. Omitted from the body when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unresolved_deps: Vec<String>,
+    /// Profile 2 children the process gave up restarting; they make a
+    /// serving process `degraded`. Omitted from the body when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_children: Vec<String>,
 }
 
 /// Shared, framework-owned readiness state for an `OoP` gear instance.
@@ -374,6 +411,7 @@ impl ReadinessState {
         let draining = self.deps.is_draining();
         let startup_complete = self.is_startup_complete();
         let unresolved_deps: Vec<String> = self.deps.unresolved_deps();
+        let failed_children = self.deps.failed_children();
 
         // Draining wins; then any not-ready condition (startup not complete,
         // unresolved deps, or an Unhealthy check) is `Starting`; then `Degraded`;
@@ -385,7 +423,7 @@ impl ReadinessState {
             || health.status == HealthcheckStatus::Unhealthy
         {
             ReadinessLifecycle::Starting
-        } else if health.status == HealthcheckStatus::Degraded {
+        } else if health.status == HealthcheckStatus::Degraded || !failed_children.is_empty() {
             ReadinessLifecycle::Degraded
         } else {
             ReadinessLifecycle::Ready
@@ -400,6 +438,7 @@ impl ReadinessState {
             state,
             ready,
             unresolved_deps,
+            failed_children,
         }
     }
 }
@@ -499,5 +538,41 @@ mod dep_checker_tests {
         let draining = hc.check().await;
         assert_eq!(draining.status, HealthcheckStatus::Unhealthy);
         assert_eq!(draining.code.as_deref(), Some("draining"));
+    }
+
+    #[tokio::test]
+    async fn a_given_up_child_degrades_the_host_but_keeps_it_ready() {
+        use super::ReadinessHealthcheck;
+        use crate::directory::ReportedState;
+        use crate::healthcheck::{Healthcheck, HealthcheckStatus};
+        use crate::runtime::ReportedStateSource;
+        use std::sync::Arc;
+
+        let checker = Arc::new(DependencyChecker::new());
+        checker.mark_child_failed("calculator");
+        assert!(checker.is_ready(), "still in rotation");
+        assert_eq!(checker.failed_children(), vec!["calculator".to_owned()]);
+
+        let degraded = ReadinessHealthcheck::new(Arc::clone(&checker))
+            .check()
+            .await;
+        assert_eq!(degraded.status, HealthcheckStatus::Degraded);
+        assert_eq!(degraded.code.as_deref(), Some("oop_child_failed"));
+        assert!(degraded.message.unwrap().contains("calculator"));
+
+        // The directory presence keeps reporting the host as serving.
+        assert_eq!(
+            ReportedStateSource::Dependencies(Arc::clone(&checker))
+                .reported_state()
+                .await,
+            ReportedState::Serving
+        );
+
+        // Unresolved dependencies and draining still take precedence.
+        checker.register_dep("billing");
+        let starting = ReadinessHealthcheck::new(Arc::clone(&checker))
+            .check()
+            .await;
+        assert_eq!(starting.code.as_deref(), Some("deps_unresolved"));
     }
 }

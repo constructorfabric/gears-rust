@@ -1,32 +1,37 @@
-//! `Storage`: the real (`SQLite` + `ClusterCacheV1`) implementation of every
+//! `Storage`: the real (gear database + `ClusterCacheV1`) implementation of every
 //! `domain::repo` trait. Topics and events have none - topics go through
-//! `SpecificationManager` only, events straight to the backend
-//! (eb-single-process-implementation D1/D3). One struct implements every
-//! trait, which is safe because their method names are deliberately distinct
+//! `SpecificationManager` only, events straight to the backend. One struct
+//! implements every trait, which is safe because their method names are deliberately distinct
 //! (`domain/repo.rs`'s doc comment: identical names across traits in scope on
 //! one type are ambiguous at the call site).
 //!
-//! Namespace-to-engine split (design.md D2, corrected mid-design against
-//! DESIGN.md's own "why subscription/group state is ephemeral" invariant):
-//! routing markers -> `ClusterCacheV1` (subscriptions themselves are not
-//! stored here - they live in `ConsumerGroupCoordinator`); `cursor`/
-//! `consumer_group`/`producer_state` -> `SQLite` (durable). `cursor` and
-//! `producer_sequence` denormalize `tenant_id` from their owning
-//! `consumer_group`/`producer` row at write time, since neither has an
-//! independent tenant of its own.
+//! Namespace-to-engine split: subscription and group-membership state lives
+//! only as long as the consumer session, so none of it is durable. Routing
+//! markers go to `ClusterCacheV1`; subscriptions themselves are not stored
+//! here - they live in `ConsumerGroupCoordinator`. `event_broker_cursor`,
+//! `event_broker_consumer_group`, `event_broker_producer` and
+//! `event_broker_producer_sequence` go to the gear database (durable; `SQLite`,
+//! `PostgreSQL` or `MySQL`/`MariaDB`). `event_broker_cursor` and
+//! `event_broker_producer_sequence` rows denormalize `tenant_id` from their
+//! owning `event_broker_consumer_group` / `event_broker_producer` row at write
+//! time, since neither has an independent tenant of its own.
 
 use crate::domain::model::Sequence;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use cluster_sdk::ClusterCacheV1;
 use cluster_sdk::cache::{PutRequest, Ttl};
-use sea_orm::sea_query::Expr;
+use event_broker_sdk::ConsumerGroupId;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
 use toolkit_db::DBProvider;
-use toolkit_db::outbox::Outbox;
-use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureUpdateExt, secure_insert};
+use toolkit_db::outbox::{Outbox, TraceSubscription};
+use toolkit_db::secure::{
+    SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict, secure_insert,
+};
 use toolkit_gts::GtsInstanceId;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -34,32 +39,32 @@ use uuid::Uuid;
 use crate::domain::error::{DomainError, ErrorCode};
 use crate::domain::idempotency::{IdempotencyGuard, ProducerIdempotencyOutcome, PublishEnqueue};
 use crate::domain::ingest::{
-    ProducerCursors, ProducerMode, ProducerPartitionCursor, ProducerRecord, ProducerRegistration,
-    ProducerRegistry, ProducerResetScope, ProducerTopicCursors,
+    ProducerCursors, ProducerMode, ProducerRecord, ProducerRegistration, ProducerRegistry,
+    ProducerTopicCursors, SyncTrace,
 };
 use crate::domain::model::{ConsumerGroup, ConsumerGroupKind, Cursor};
-use crate::domain::notify::{DeliveryNotifier, NOTIFICATION_PREFIX};
+use crate::domain::producer_reset::ProducerResetScope;
 use crate::domain::repo::{ConsumerGroupRepo, CursorRepo, RoutingMarkers};
 use crate::domain::specification::SpecificationManager;
-use crate::infra::storage::entity::{consumer_group, cursor, producer, producer_sequence};
-use crate::infra::storage::error::db_err_from_scope;
+use crate::domain::sync_wait::{SyncWait, SyncWaitRegistry};
+use crate::infra::storage::entity::{
+    consumer_group, cursor, outbox_identity, producer, producer_sequence,
+};
+use crate::infra::storage::producer_chain::Enqueued;
 
 /// Subscription id -> its consumer group.
 fn subscription_marker_key(id: Uuid) -> String {
     format!("subscription-group/{id}")
 }
 
-/// Consumer group -> the delivery instance that owns it (`DESIGN.md`'s
-/// `evbk.group.endpoint:{consumer_group}` routing cache).
+/// Consumer group -> the delivery instance that owns it: the marker's value
+/// is the owning instance's id (`docs/DESIGN.md` "Subscription Resolution
+/// Cache", Cache 2).
 ///
-/// Keyed by the group's deterministic UUID, not its id: a GTS id's `.` and `~`
-/// are outside the cache's key alphabet. The same encoding
-/// `domain::notify::notification_key` uses for a topic.
-fn group_marker_key(group: &GtsInstanceId) -> Result<String, DomainError> {
-    let uuid = gts::GtsId::try_new(group.as_ref())
-        .map_err(|e| DomainError::Internal(format!("consumer group id is not a GTS id: {e}")))?
-        .to_uuid();
-    Ok(format!("group-owner/{uuid}"))
+/// Keyed by the group's own UUID (an anonymous group's id ends in it), not its
+/// id: a GTS id's `.` and `~` are outside the cache's key alphabet.
+fn group_marker_key(group: ConsumerGroupId) -> String {
+    format!("group-owner/{}", group.as_uuid())
 }
 
 fn kind_to_str(kind: ConsumerGroupKind) -> &'static str {
@@ -115,23 +120,11 @@ fn parse_gts_id(raw: &str) -> Result<GtsInstanceId, DomainError> {
 pub struct Storage {
     db: Arc<DBProvider<toolkit_db::DbError>>,
     spec_manager: Arc<dyn SpecificationManager>,
-    /// `None` until `EventBrokerModule::serve()` resolves it. `ClusterGear`
-    /// (a `RunnableCapability`) only registers its backends into the
-    /// `ClientHub` during the platform's *start* phase - which runs after
-    /// *every* gear's `init()` (`host_runtime.rs`'s phase order: `init` ->
-    /// ... -> REST -> start). `Storage` is built in `init()` (needed there
-    /// for `spec_manager`/`db` wiring), so at that point
-    /// `EventBrokerCluster::resolve()` would always fail - discovered by
-    /// actually booting the standalone binary, not by any test (every
-    /// existing test wires the cluster cache directly via
-    /// `standalone_event_broker_cluster()`, bypassing the real gear
-    /// lifecycle entirely). Set once via [`Self::set_cache`], called from
-    /// `serve()` after the start phase has begun (so `cluster`'s own
-    /// `start()`, which the topo-sorted dep order runs first, has already
-    /// completed). A request can still arrive before that: the listener
-    /// accepts traffic as soon as the start phase *spawns* `serve()`, so
-    /// every reader goes through [`Self::cache`] and reports an unavailable
-    /// storage path rather than assuming the wiring is done.
+    /// The routing markers' cache, `None` until `EventBrokerModule::serve()`
+    /// resolves and wires it via [`Self::set_cache`] (which carries the
+    /// ordering rationale). Reads go through [`Self::cache`], never this
+    /// field directly, so a request arriving before the wiring gets an
+    /// unavailable storage path rather than a panic.
     cache: OnceLock<ClusterCacheV1>,
     /// The ingest outbox pipeline - `None` until `EventBrokerModule::serve()`
     /// starts it (`Outbox::builder(..).start()` needs a running Tokio
@@ -145,6 +138,23 @@ pub struct Storage {
     /// This process's instance id - what a group marker names as the group's
     /// owner.
     instance_id: Uuid,
+    /// Where a test holds a chained publish inside its transaction, to put
+    /// another writer's commit there: before the producer-head reads, or
+    /// after them.
+    #[cfg(any(test, feature = "test-utils"))]
+    chain_pauses: super::producer_chain::ChainPauses,
+    /// Where a test holds a cursor write inside its transaction, to put
+    /// another writer's write of the same cursor there, or to drop the write
+    /// part-way.
+    #[cfg(any(test, feature = "test-utils"))]
+    cursor_pauses: CursorPauses,
+}
+
+/// The point where a test holds a cursor write: inside its transaction, right
+/// before each cursor's upsert.
+#[cfg(any(test, feature = "test-utils"))]
+struct CursorPauses {
+    before_write: crate::test_support::PausePoint,
 }
 
 impl Storage {
@@ -160,11 +170,57 @@ impl Storage {
             cache: OnceLock::new(),
             outbox: OnceLock::new(),
             instance_id,
+            #[cfg(any(test, feature = "test-utils"))]
+            chain_pauses: super::producer_chain::ChainPauses {
+                before_head_read: crate::test_support::PausePoint::default(),
+                after_head_read: crate::test_support::PausePoint::default(),
+            },
+            #[cfg(any(test, feature = "test-utils"))]
+            cursor_pauses: CursorPauses {
+                before_write: crate::test_support::PausePoint::default(),
+            },
         }
+    }
+
+    /// The point a chained publish passes inside its transaction just before
+    /// it reads the producer heads (on `SQLite`: before it takes the write
+    /// lock).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn before_head_read_pause(&self) -> &crate::test_support::PausePoint {
+        &self.chain_pauses.before_head_read
+    }
+
+    /// The point a chained publish passes right after it read the producer
+    /// heads, before it writes anything (on `SQLite`: holding the write lock).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn after_head_read_pause(&self) -> &crate::test_support::PausePoint {
+        &self.chain_pauses.after_head_read
+    }
+
+    /// The point a cursor write passes inside its transaction right before
+    /// each cursor's upsert (on `SQLite` with the default deferred `BEGIN`:
+    /// before the first one, holding no lock yet).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn before_cursor_write_pause(&self) -> &crate::test_support::PausePoint {
+        &self.cursor_pauses.before_write
     }
 
     /// Wires the routing markers' `ClusterCacheV1` in once
     /// `EventBrokerModule::serve()` has resolved it.
+    ///
+    /// Resolved in `serve()`, not `init()`: a co-located `ClusterGear`
+    /// registers its backends into the `ClientHub` only in the platform's
+    /// *start* phase (`host_runtime.rs` runs every gear's `init()` first),
+    /// whereas `Storage` is built in `init()`. EB reaches the cluster through
+    /// `cluster-sdk` with no `deps = [cluster]` edge; `resolve()` binds
+    /// against whatever `ClusterClient` is registered - a co-located backend
+    /// or a remote handle via `cluster-sdk/grpc-client` - and does not block
+    /// on the cluster being up, deferring validation to readiness. This was
+    /// found by booting the standalone binary, not by any test: every test
+    /// wires the cache directly, bypassing the lifecycle.
     ///
     /// # Panics
     /// Panics if called more than once.
@@ -177,9 +233,9 @@ impl Storage {
 
     fn cache(&self) -> Result<&ClusterCacheV1, DomainError> {
         if self.cache.get().is_none() {
-            // Same reason the publish path logs its refusal: without a line
-            // here, a request served in the startup window leaves no server-
-            // side trace of why it was turned away.
+            // Logged here as well as where a request's error becomes a `503`:
+            // the background consumer-group sweeper reaches `cache()` too, and
+            // this line names the startup window whichever caller hit it.
             tracing::warn!("request refused: the cluster cache is not wired yet");
         }
         self.cache
@@ -259,12 +315,11 @@ impl ConsumerGroupRepo for Storage {
     /// still fetches every row in one query rather than pushing
     /// `limit`/`cursor` to SQL. A correct pushdown implementation would also
     /// need to move `DeliveryServiceImpl::list_consumer_groups`'s
-    /// anonymous-vs-named tenant-visibility partitioning
-    /// (`eb-tenant-isolation-fix`) into the SQL `WHERE` clause, since that
-    /// logic - not a plain tenant-scoped `AccessScope` - decides which rows
+    /// anonymous-vs-named tenant-visibility partitioning into the SQL `WHERE`
+    /// clause, since that logic - not a plain tenant-scoped `AccessScope` - decides which rows
     /// a caller may see; that's a larger, separate piece of work than this
     /// change's storage-layer scope. What *did* change: this now queries a
-    /// real `SQLite` table instead of an in-memory `HashMap`, resolving the
+    /// real gear-database table instead of an in-memory `HashMap`, resolving the
     /// "no persistence" half of the original gap.
     async fn list_consumer_groups(&self) -> Result<Vec<ConsumerGroup>, DomainError> {
         let conn = self.db.conn()?;
@@ -285,6 +340,74 @@ impl ConsumerGroupRepo for Storage {
             .exec(&conn)
             .await?;
         Ok(())
+    }
+}
+
+/// A cursor row's primary key, `(consumer_group, topic_id, partition)`, with
+/// its fields in the key's column order so the derived `Ord` compares them in
+/// that order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CursorKey {
+    consumer_group: String,
+    topic_id: i64,
+    partition: i32,
+}
+
+/// One cursor row to upsert, with its key and the tenant that scopes it.
+#[derive(Debug)]
+struct CursorRow {
+    key: CursorKey,
+    tenant_id: Uuid,
+    model: cursor::ActiveModel,
+}
+
+impl CursorRow {
+    fn new(
+        consumer_group: &str,
+        topic_id: i64,
+        partition: i32,
+        tenant_id: Uuid,
+        offset: Sequence,
+    ) -> Self {
+        Self {
+            key: CursorKey {
+                consumer_group: consumer_group.to_owned(),
+                topic_id,
+                partition,
+            },
+            tenant_id,
+            model: cursor::ActiveModel {
+                consumer_group: Set(consumer_group.to_owned()),
+                topic_id: Set(topic_id),
+                partition: Set(partition),
+                tenant_id: Set(tenant_id),
+                offset: Set(offset.as_i64()),
+                updated_at: Set(Utc::now()),
+            },
+        }
+    }
+}
+
+/// The rows one `put_cursors` call writes, collected in the caller's order.
+#[derive(Debug)]
+struct CursorRows(Vec<CursorRow>);
+
+impl CursorRows {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    fn push(&mut self, row: CursorRow) {
+        self.0.push(row);
+    }
+
+    fn in_key_order(mut self) -> Vec<CursorRow> {
+        // Two calls writing overlapping rows take their row locks in the same
+        // order, so neither can hold a lock the other waits on while waiting
+        // on one the other holds. The sort is stable: rows sharing a key keep
+        // the caller's order, and the caller's last one is still written last.
+        self.0.sort_by(|a, b| a.key.cmp(&b.key));
+        self.0
     }
 }
 
@@ -314,72 +437,85 @@ impl CursorRepo for Storage {
         }))
     }
 
-    async fn put_cursor(&self, cursor: &Cursor) -> Result<(), DomainError> {
-        let topic_id = self.spec_manager.resolve_topic_id(&cursor.topic).await?;
-        let conn = self.db.conn()?;
-
-        let update_result = crate::infra::storage::entity::cursor::Entity::update_many()
-            .secure()
-            .scope_with(&AccessScope::allow_all())
-            .filter(
-                Condition::all()
-                    .add(
-                        crate::infra::storage::entity::cursor::Column::ConsumerGroup
-                            .eq(cursor.consumer_group.as_ref()),
-                    )
-                    .add(crate::infra::storage::entity::cursor::Column::TopicId.eq(topic_id))
-                    .add(
-                        crate::infra::storage::entity::cursor::Column::Partition
-                            .eq(cursor.partition),
-                    ),
-            )
-            .col_expr(
-                crate::infra::storage::entity::cursor::Column::Offset,
-                Expr::value(cursor.offset.as_i64()),
-            )
-            .col_expr(
-                crate::infra::storage::entity::cursor::Column::UpdatedAt,
-                Expr::value(Utc::now()),
-            )
-            .exec(&conn)
-            .await?;
-
-        if update_result.rows_affected > 0 {
+    async fn put_cursors(&self, cursors: &[Cursor]) -> Result<(), DomainError> {
+        if cursors.is_empty() {
             return Ok(());
         }
+        // Every read happens before the transaction opens, so it holds only
+        // the writes: resolving a topic id may read the database, and a
+        // connection is refused inside a transaction. Each row denormalizes
+        // its owning group's tenant, read once per group.
+        let mut tenants: HashMap<&str, Uuid> = HashMap::new();
+        let mut rows = CursorRows::with_capacity(cursors.len());
+        for wanted in cursors {
+            let topic_id = self.spec_manager.resolve_topic_id(&wanted.topic).await?;
+            let group_id = wanted.consumer_group.as_ref();
+            let tenant_id = if let Some(tenant_id) = tenants.get(group_id) {
+                *tenant_id
+            } else {
+                let group = consumer_group::Entity::find_by_id(group_id.to_owned())
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .one(&self.db.conn()?)
+                    .await?
+                    .ok_or_else(|| DomainError::NotFound {
+                        code: ErrorCode::ConsumerGroupNotFound,
+                        message: format!(
+                            "consumer group '{}' is not registered",
+                            wanted.consumer_group
+                        ),
+                        resource: wanted.consumer_group.to_string(),
+                    })?;
+                tenants.insert(group_id, group.tenant_id);
+                group.tenant_id
+            };
+            rows.push(CursorRow::new(
+                group_id,
+                topic_id,
+                wanted.partition,
+                tenant_id,
+                wanted.offset,
+            ));
+        }
+        let rows = rows.in_key_order();
 
-        // First write for this (consumer_group, topic, partition) - resolve
-        // the owning consumer_group's tenant to denormalize onto the row
-        // (decision log entry 28).
-        let group = consumer_group::Entity::find_by_id(cursor.consumer_group.as_ref().to_owned())
-            .secure()
-            .scope_with(&AccessScope::allow_all())
-            .one(&conn)
-            .await?
-            .ok_or_else(|| DomainError::NotFound {
-                code: ErrorCode::ConsumerGroupNotFound,
-                message: format!(
-                    "consumer group '{}' is not registered",
-                    cursor.consumer_group
-                ),
-                resource: cursor.consumer_group.to_string(),
-            })?;
-
-        let am = crate::infra::storage::entity::cursor::ActiveModel {
-            consumer_group: Set(cursor.consumer_group.as_ref().to_owned()),
-            topic_id: Set(topic_id),
-            partition: Set(cursor.partition),
-            tenant_id: Set(group.tenant_id),
-            offset: Set(cursor.offset.as_i64()),
-            updated_at: Set(Utc::now()),
-        };
-        secure_insert::<crate::infra::storage::entity::cursor::Entity>(
-            am,
-            &AccessScope::for_tenant(group.tenant_id),
-            &conn,
-        )
-        .await?;
-        Ok(())
+        #[cfg(any(test, feature = "test-utils"))]
+        let before_write = self.cursor_pauses.before_write.clone();
+        self.db
+            .db()
+            .transaction_ref_mapped(move |tx| {
+                Box::pin(async move {
+                    for CursorRow {
+                        tenant_id,
+                        model: am,
+                        ..
+                    } in rows
+                    {
+                        #[cfg(any(test, feature = "test-utils"))]
+                        before_write.pass().await;
+                        // A cursor that already exists, including one a
+                        // concurrent first write just created, is overwritten:
+                        // the last writer wins. On `MySQL` a conflict that
+                        // rewrites identical values still counts as one
+                        // affected row, which `exec` requires, because sqlx
+                        // connects with `CLIENT_FOUND_ROWS`.
+                        let on_conflict = SecureOnConflict::<cursor::Entity>::columns([
+                            cursor::Column::ConsumerGroup,
+                            cursor::Column::TopicId,
+                            cursor::Column::Partition,
+                        ])
+                        .update_columns([cursor::Column::Offset, cursor::Column::UpdatedAt])?;
+                        cursor::Entity::insert(am.clone())
+                            .secure()
+                            .scope_with_model(&AccessScope::for_tenant(tenant_id), &am)?
+                            .on_conflict(on_conflict)
+                            .exec(tx)
+                            .await?;
+                    }
+                    Ok::<(), DomainError>(())
+                })
+            })
+            .await
     }
 }
 
@@ -389,6 +525,67 @@ impl IdempotencyGuard for Storage {
         &self,
         request: PublishEnqueue,
     ) -> Result<ProducerIdempotencyOutcome, DomainError> {
+        match self.run_chain_transaction(vec![request]).await? {
+            Enqueued::Committed { outcomes, wake } => {
+                // Fired only now the transaction has committed, never inside
+                // it: marking a partition dirty before its row is durable lets
+                // a sequencer claim the partition, find nothing, and clear the
+                // flag before the commit lands, leaving the row to the cold
+                // reconciler. A rollback never reaches here, so a wake for rows
+                // nobody wrote is dropped with it. Fired before the outcome
+                // count is checked, since the rows are durable either way.
+                wake.fire();
+                let [outcome] = <[_; 1]>::try_from(outcomes).map_err(|outcomes| {
+                    DomainError::Internal(format!(
+                        "the chain transaction answered {} outcomes for one publish",
+                        outcomes.len()
+                    ))
+                })?;
+                Ok(outcome)
+            }
+            Enqueued::Violation {
+                producer_id,
+                last_sequence,
+                ..
+            } => Ok(ProducerIdempotencyOutcome::SequenceViolation {
+                producer_id,
+                last_sequence,
+            }),
+        }
+    }
+
+    async fn check_and_enqueue_batch(
+        &self,
+        requests: Vec<PublishEnqueue>,
+    ) -> Result<Vec<ProducerIdempotencyOutcome>, DomainError> {
+        match self.run_chain_transaction(requests).await? {
+            Enqueued::Committed { outcomes, wake } => {
+                // After commit, as on the single path.
+                wake.fire();
+                Ok(outcomes)
+            }
+            Enqueued::Violation {
+                index,
+                producer_id,
+                topic,
+                last_sequence,
+            } => Err(DomainError::SequenceViolation {
+                index,
+                producer_id,
+                topic: topic.to_string(),
+                last_sequence,
+            }),
+        }
+    }
+}
+
+impl Storage {
+    /// The producer-chain transaction over `requests`, once the ingest outbox
+    /// pipeline is running.
+    async fn run_chain_transaction(
+        &self,
+        requests: Vec<PublishEnqueue>,
+    ) -> Result<Enqueued, DomainError> {
         // A request must never be able to panic the process, and this one can
         // genuinely arrive before the pipeline exists: the REST listener is up
         // (and `/healthz`, a liveness probe, answers 200) before the gear's
@@ -397,190 +594,23 @@ impl IdempotencyGuard for Storage {
         // conditions for the caller, so they are reported as an unavailable
         // storage path rather than an internal failure.
         let Some(outbox) = self.outbox.get() else {
-            // Worth a line even though the caller gets a `503`: this is the
-            // one refusal that means the instance was advertised before it
-            // could serve, and it is otherwise invisible from the server side.
+            // Its own line although the `503` mapping logs the same reason:
+            // this is the one refusal that means the instance was advertised
+            // before it could serve, so it reads as such in the log.
             tracing::warn!("publish refused: the ingest outbox pipeline is not running yet");
             return Err(DomainError::StorageUnavailable {
                 reason: "the ingest outbox pipeline is not running yet".to_owned(),
                 source: None,
             });
         };
-        let outbox = Arc::clone(outbox);
-        let PublishEnqueue {
-            chain,
-            topic_partition,
-            payload,
-            payload_type,
-        } = request;
-        // Every event of one topic partition has to reach the same outbox
-        // partition to keep its relative order, and the topic's partition
-        // count is unrelated to the outbox's - see `outbox_partition_for`.
-        let partition_for_outbox = crate::domain::outbox::outbox_partition_for(topic_partition);
-
-        let (outcome, wake) = self
-            .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let outcome = match &chain {
-                        None => ProducerIdempotencyOutcome::Accept,
-                        Some(c) => {
-                            let existing = producer_sequence::Entity::find()
-                                .filter(producer_sequence::Column::ProducerId.eq(c.producer_id))
-                                .filter(producer_sequence::Column::Topic.eq(c.topic.as_ref()))
-                                .filter(producer_sequence::Column::Partition.eq(c.partition))
-                                .secure()
-                                .scope_with(&AccessScope::allow_all())
-                                .one(tx)
-                                .await
-                                .map_err(|e| db_err_from_scope(&e))?;
-
-                            // The domain owns the sequencing decision; infra only
-                            // read the head above and performs the write it
-                            // dictates (seed on first publish, advance the head on
-                            // accept, nothing on duplicate/violation).
-                            let outcome = c.decide(existing.as_ref().map(|row| row.last_sequence));
-
-                            if matches!(outcome, ProducerIdempotencyOutcome::Accept) {
-                                match existing {
-                                    None => {
-                                        let producer_row =
-                                            producer::Entity::find_by_id(c.producer_id)
-                                                .secure()
-                                                .scope_with(&AccessScope::allow_all())
-                                                .one(tx)
-                                                .await
-                                                .map_err(|e| db_err_from_scope(&e))?
-                                                .ok_or_else(|| {
-                                                    toolkit_db::DbError::Other(anyhow::anyhow!(
-                                                        "producer '{}' is not registered",
-                                                        c.producer_id
-                                                    ))
-                                                })?;
-                                        let am = producer_sequence::ActiveModel {
-                                            producer_id: Set(c.producer_id),
-                                            topic: Set(c.topic.as_ref().to_owned()),
-                                            partition: Set(c.partition),
-                                            tenant_id: Set(producer_row.tenant_id),
-                                            last_sequence: Set(c.sequence),
-                                            updated_at: Set(Utc::now()),
-                                        };
-                                        secure_insert::<producer_sequence::Entity>(
-                                            am,
-                                            &AccessScope::for_tenant(producer_row.tenant_id),
-                                            tx,
-                                        )
-                                        .await
-                                        .map_err(|e| db_err_from_scope(&e))?;
-                                    }
-                                    Some(_) => {
-                                        producer_sequence::Entity::update_many()
-                                            .secure()
-                                            .scope_with(&AccessScope::allow_all())
-                                            .filter(
-                                                Condition::all()
-                                                    .add(
-                                                        producer_sequence::Column::ProducerId
-                                                            .eq(c.producer_id),
-                                                    )
-                                                    .add(
-                                                        producer_sequence::Column::Topic
-                                                            .eq(c.topic.as_ref()),
-                                                    )
-                                                    .add(
-                                                        producer_sequence::Column::Partition
-                                                            .eq(c.partition),
-                                                    ),
-                                            )
-                                            .col_expr(
-                                                producer_sequence::Column::LastSequence,
-                                                Expr::value(c.sequence),
-                                            )
-                                            .col_expr(
-                                                producer_sequence::Column::UpdatedAt,
-                                                Expr::value(Utc::now()),
-                                            )
-                                            .exec(tx)
-                                            .await
-                                            .map_err(|e| db_err_from_scope(&e))?;
-                                    }
-                                }
-                            }
-
-                            outcome
-                        }
-                    };
-
-                    let wake = if matches!(outcome, ProducerIdempotencyOutcome::Accept) {
-                        let record = toolkit_db::outbox::Record::to(
-                            crate::domain::outbox::INGEST_QUEUE_NAME,
-                            partition_for_outbox,
-                        )
-                        .payload(payload, &payload_type)
-                        .build()
-                        .map_err(|e| {
-                            toolkit_db::DbError::Other(anyhow::anyhow!("outbox enqueue: {e}"))
-                        })?;
-                        outbox.enqueue(tx, record).await.map_err(|e| {
-                            toolkit_db::DbError::Other(anyhow::anyhow!("outbox enqueue: {e}"))
-                        })?
-                    } else {
-                        toolkit_db::outbox::Wake::empty()
-                    };
-
-                    Ok((outcome, wake))
-                })
-            })
-            .await?;
-        // Fired here, never inside the transaction: marking a partition dirty
-        // before its row is durable lets a sequencer claim the partition, find
-        // nothing, and clear the flag before the commit lands, leaving the row
-        // to the cold reconciler. A rollback propagates above instead, so the
-        // wake that would wake a sequencer for rows nobody wrote is dropped
-        // with it. Empty on a duplicate or a violation, where `fire` is a
-        // no-op.
-        wake.fire();
-        Ok(outcome)
-    }
-}
-
-#[async_trait]
-impl DeliveryNotifier for Storage {
-    async fn wait_for_notification(&self, timeout: std::time::Duration) {
-        // One shared deadline for both steps (subscribing, then waiting for
-        // the first event) - `wait_for_notification`'s contract is "wait up
-        // to `timeout` total", not up to `timeout` per step.
-        let deadline = tokio::time::Instant::now() + timeout;
-        let Ok(cache) = self.cache() else {
-            // Same degradation the trait documents for a backend failure: the
-            // delivery loop's own re-query decides what is new, so a missed
-            // wake costs one iteration. Returning early instead would spin it.
-            tokio::time::sleep_until(deadline).await;
-            return;
-        };
-        let mut watch = match tokio::time::timeout_at(
-            deadline,
-            cache.watch_prefix(NOTIFICATION_PREFIX),
+        super::producer_chain::check_and_enqueue(
+            &self.db.db(),
+            Arc::clone(outbox),
+            requests,
+            #[cfg(any(test, feature = "test-utils"))]
+            self.chain_pauses.clone(),
         )
         .await
-        {
-            Ok(Ok(watch)) => watch,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    ?err,
-                    "notification watch_prefix failed; falling back to timeout"
-                );
-                return;
-            }
-            Err(_elapsed) => return,
-        };
-        // A `Lagged`/`Reset` event still just means "something changed, go
-        // re-check", same as a real `Event`, and an elapsed deadline just
-        // means "nothing changed in time" - either way there's nothing
-        // further to do with the result.
-        match tokio::time::timeout_at(deadline, watch.recv()).await {
-            Ok(_) | Err(_) => {}
-        }
     }
 }
 
@@ -621,6 +651,7 @@ impl ProducerRegistry for Storage {
         row.map(|r| {
             Ok(ProducerRecord {
                 owner: r.owner_id,
+                tenant: r.tenant_id,
                 mode: str_to_producer_mode(&r.mode)?,
             })
         })
@@ -645,27 +676,15 @@ impl ProducerRegistry for Storage {
             .all(&conn)
             .await?;
 
-        let mut by_topic: std::collections::HashMap<String, Vec<ProducerPartitionCursor>> =
-            std::collections::HashMap::new();
-        for row in sequence_rows {
-            by_topic
-                .entry(row.topic)
-                .or_default()
-                .push(ProducerPartitionCursor {
-                    partition: row.partition,
-                    last_sequence: row.last_sequence,
-                });
-        }
-
         Ok(Some(ProducerCursors {
             producer_id,
             client_agent: producer_row.client_agent,
-            topics: by_topic
+            topics: sequence_rows
                 .into_iter()
-                .map(|(topic, partitions)| {
+                .map(|row| {
                     Ok(ProducerTopicCursors {
-                        topic: parse_gts_id(&topic)?,
-                        partitions,
+                        topic: parse_gts_id(&row.topic)?,
+                        last_sequence: row.last_sequence,
                     })
                 })
                 .collect::<Result<Vec<_>, DomainError>>()?,
@@ -680,10 +699,8 @@ impl ProducerRegistry for Storage {
         let conn = self.db.conn()?;
         let mut filter =
             Condition::all().add(producer_sequence::Column::ProducerId.eq(producer_id));
-        if let ProducerResetScope::TopicPartition { topic, partition } = scope {
-            filter = filter
-                .add(producer_sequence::Column::Topic.eq(topic.as_str()))
-                .add(producer_sequence::Column::Partition.eq(*partition));
+        if let ProducerResetScope::Topic { topic } = scope {
+            filter = filter.add(producer_sequence::Column::Topic.eq(topic.as_str()));
         }
         producer_sequence::Entity::delete_many()
             .filter(filter)
@@ -696,15 +713,70 @@ impl ProducerRegistry for Storage {
 }
 
 impl Storage {
-    /// Delete a producer's registration row (`evbk_producer`), cascading to its
-    /// `evbk_producer_state` rows. This is the deletion the registration Reaper
-    /// performs on age-out (`DESIGN.md:1165`; the worker itself is a future
-    /// ticket), and the only path that makes an existing `producer_id` resolve
-    /// to nothing - after it, the next publish naming that id is a
-    /// `404 ProducerNotFound`. There is no client-facing deregister, so this is
-    /// reached only from the reaper and from `test_support` fault injection.
+    /// The identity of the ingest outbox group `name` (feature 0005 §2.5):
+    /// created once, as random 64 bits, by whichever instance reads it first,
+    /// and the same on every instance and restart after that. The high half of
+    /// every fence key the group's messages append under.
     ///
     /// # Errors
+    /// Returns a `DomainError` if the connection, the read or the insert fails,
+    /// or if the stored identity is not 16 lowercase hex digits.
+    pub async fn outbox_identity(
+        &self,
+        name: &str,
+    ) -> Result<crate::domain::outbox::OutboxId, DomainError> {
+        let conn = self.db.conn()?;
+        let read = || async {
+            outbox_identity::Entity::find_by_id(name.to_owned())
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .one(&conn)
+                .await
+        };
+        let stored = |row: outbox_identity::Model| {
+            crate::domain::outbox::OutboxId::parse(&row.outbox_id).ok_or_else(|| {
+                DomainError::Internal(format!(
+                    "ingest outbox identity for '{name}' is not 16 lowercase hex digits"
+                ))
+            })
+        };
+        if let Some(row) = read().await? {
+            return stored(row);
+        }
+        let candidate = crate::domain::outbox::OutboxId::new(rand::random::<u64>());
+        let inserted = secure_insert::<outbox_identity::Entity>(
+            outbox_identity::ActiveModel {
+                name: Set(name.to_owned()),
+                outbox_id: Set(candidate.to_string()),
+                created_at: Set(Utc::now()),
+            },
+            &AccessScope::allow_all(),
+            &conn,
+        )
+        .await;
+        // Another instance may have inserted first; its identity is the one.
+        match (inserted, read().await?) {
+            (_, Some(row)) => stored(row),
+            (Err(err), None) => Err(DomainError::Internal(format!(
+                "ingest outbox identity for '{name}' could not be stored: {err}"
+            ))),
+            (Ok(_), None) => Err(DomainError::Internal(format!(
+                "ingest outbox identity for '{name}' vanished after it was stored"
+            ))),
+        }
+    }
+}
+
+impl Storage {
+    /// Delete a producer's registration row (`event_broker_producer`); its
+    /// `event_broker_producer_sequence` chain rows stay. After it, the next
+    /// publish naming that id is a `404 ProducerNotFound`. There is no
+    /// client-facing deregister, and the registration Reaper is not yet
+    /// implemented (tracked in #5651), so only `test_support` fault injection
+    /// reaches this.
+    ///
+    /// # Errors
+    ///
     /// Returns a `DomainError` if the connection or the delete fails.
     pub async fn delete_producer_registration(&self, producer_id: Uuid) -> Result<(), DomainError> {
         let conn = self.db.conn()?;
@@ -744,10 +816,10 @@ impl RoutingMarkers for Storage {
         Ok(())
     }
 
-    async fn mark_group(&self, group: &GtsInstanceId) -> Result<(), DomainError> {
+    async fn mark_group(&self, group: ConsumerGroupId) -> Result<(), DomainError> {
         self.cache()?
             .put(PutRequest {
-                key: &group_marker_key(group)?,
+                key: &group_marker_key(group),
                 value: self.instance_id.to_string().as_bytes(),
                 ttl: Ttl::Indefinite,
             })
@@ -755,28 +827,73 @@ impl RoutingMarkers for Storage {
         Ok(())
     }
 
-    async fn unmark_group(&self, group: &GtsInstanceId) -> Result<(), DomainError> {
-        self.cache()?.delete(&group_marker_key(group)?).await?;
+    async fn unmark_group(&self, group: ConsumerGroupId) -> Result<(), DomainError> {
+        self.cache()?.delete(&group_marker_key(group)).await?;
         Ok(())
+    }
+}
+
+impl SyncWaitRegistry for Storage {
+    fn subscribe(&self, trace: SyncTrace) -> Box<dyn SyncWait> {
+        // The ingest outbox owns the trace machinery. If it is not wired yet
+        // the publish's own `check_and_enqueue` fails with a `503` before the
+        // wait is ever awaited, so an unsubscribed waiter is only ever dropped.
+        let subscription = self
+            .outbox
+            .get()
+            .and_then(|outbox| outbox.subscribe(&trace.id().to_string()).ok());
+        Box::new(TraceWaiter { subscription })
+    }
+}
+
+/// A [`SyncWait`] over an outbox [`TraceSubscription`]: awaiting it holds until
+/// the traced batch completes or the wait elapses.
+struct TraceWaiter {
+    /// `None` when the outbox was not wired (so nothing could subscribe); the
+    /// wait then resolves at once to the honest `202`.
+    subscription: Option<TraceSubscription>,
+}
+
+#[async_trait]
+impl SyncWait for TraceWaiter {
+    async fn stored(self: Box<Self>, wait: Duration) -> bool {
+        let Some(subscription) = self.subscription else {
+            // Nothing subscribed (the outbox was not wired): the honest `202`.
+            return false;
+        };
+        // A completion within the wait means the traced batch was stored. Ingest
+        // dead-letters nothing an ingest row can hit (feature 0007 §4.1 retries
+        // forever), so a completion is always clean today; the `is_clean` guard
+        // keeps a batch that ended with a failure from being reported stored,
+        // should an ingest row ever become dead-letterable. A `None` (the outbox
+        // stopped) or an elapsed wait is the honest `202`.
+        matches!(
+            tokio::time::timeout(wait, subscription.completion()).await,
+            Ok(Some(outcome)) if outcome.is_clean()
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
     use toolkit_db::outbox::{LeasedMessageHandler, MessageResult, OutboxMessage, Partitions};
-    use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
 
     use super::*;
+    use crate::test_support::gear_db::ScratchSqlite;
+    use crate::test_support::type_registry::registry_holding;
 
     const TEST_INSTANCE_ID: Uuid = Uuid::from_u128(0x5eed);
     use crate::domain::idempotency::ProducerChainCheck;
     use crate::domain::model::ConsumerGroupKind;
     use crate::infra::specification::TypesRegistrySpecificationManager;
-    use crate::infra::storage::migrations::Migrator;
 
     const TOPIC_ID: &str =
         toolkit_gts::gts_id!("cf.core.events.topic.v1~example.eb.storage.topic.v1");
+
+    /// How long a test waits for a held write to reach its pause point, or
+    /// for a write to finish.
+    const BOUND: Duration = Duration::from_secs(10);
 
     /// A `LeasedMessageHandler` that always acknowledges - `Storage`'s own
     /// unit tests exercise `check_and_enqueue`'s transactional
@@ -793,56 +910,34 @@ mod tests {
 
     /// A fresh temp-file `SQLite` database, and the DSN that reaches it.
     ///
-    /// The DSN comes back so a test can open its own second connection: the
+    /// The DSN is there so a test can open its own second connection: the
     /// outbox's bookkeeping tables are not reachable through `DBProvider`
     /// (`toolkit-db` deliberately hands out no raw `SeaORM` executor), and a
     /// test that needs to see where a row was routed has to read them.
-    async fn test_db() -> (Arc<DBProvider<toolkit_db::DbError>>, String) {
-        let mut path = std::env::temp_dir();
-        path.push(format!("cf-eb-storage-test-{}.db", Uuid::now_v7().simple()));
-        let mut file = path.to_string_lossy().replace('\\', "/");
-        if !file.starts_with('/') {
-            file.insert(0, '/');
-        }
-        let dsn = format!("sqlite://{file}?mode=rwc");
-        let opts = toolkit_db::ConnectOpts {
-            max_conns: Some(1),
-            min_conns: Some(1),
-            ..Default::default()
-        };
-        let db = toolkit_db::connect_db(&dsn, opts)
-            .await
-            .expect("connect sqlite");
-        toolkit_db::migration_runner::run_migrations_for_testing(
-            &db,
-            <Migrator as sea_orm_migration::MigratorTrait>::migrations(),
-        )
-        .await
-        .expect("migrations");
-        (Arc::new(DBProvider::new(db)), dsn)
+    async fn test_db() -> ScratchSqlite {
+        ScratchSqlite::open("cf-eb-storage-test").await
     }
 
-    /// A `Storage` wired against a fresh temp-file `SQLite` DB and a real
-    /// (`standalone`-provider-backed) `ClusterCacheV1`, with one topic
-    /// (`TOPIC_ID`) already bulk-loaded into `SpecificationManager` so
-    /// `CursorRepo` tests can resolve it.
-    async fn test_storage() -> Storage {
-        test_storage_with_db().await.0
+    /// A `Storage` wired against a fresh temp-file `SQLite` DB, as
+    /// [`storage_on`] wires it; and that database, whose DSN lets a test read
+    /// the outbox's own bookkeeping tables directly.
+    async fn test_storage() -> (Storage, ScratchSqlite) {
+        let scratch = test_db().await;
+        (storage_on(scratch.db()).await, scratch)
     }
 
-    /// As [`test_storage`], but hands back the `DBProvider` too, so a test can
-    /// read the outbox's own bookkeeping tables directly.
-    async fn test_storage_with_db() -> (Storage, String) {
-        let (db, dsn) = test_db().await;
-        let instance = make_test_instance(
-            TOPIC_ID,
-            serde_json::json!({
+    /// A `Storage` on `db` with a real (`standalone`-provider-backed)
+    /// `ClusterCacheV1`, with one topic (`TOPIC_ID`) already bulk-loaded into
+    /// `SpecificationManager` so `CursorRepo` tests can resolve it.
+    async fn storage_on(db: &Arc<DBProvider<toolkit_db::DbError>>) -> Storage {
+        let db = Arc::clone(db);
+        let client: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi> = registry_holding(
+            &[serde_json::json!({
                 "id": TOPIC_ID,
                 "description": "a topic this test keeps cursors for",
-            }),
+            })],
+            &[],
         );
-        let client: Arc<dyn types_registry_sdk::TypesRegistryClient> =
-            Arc::new(MockTypesRegistryClient::new().with_instances(vec![instance]));
         crate::infra::specification::bulk_load(
             &client,
             &db,
@@ -873,38 +968,57 @@ mod tests {
         // which keeps its handle alive for its whole lifetime because its
         // tests do rely on real draining.
         let handle = Outbox::builder(db.db())
+            .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
+            .expect("the default group's prefix is valid")
             .queue(crate::domain::outbox::INGEST_QUEUE_NAME, Partitions::of(4))
             .leased(NoopLeasedHandler)
             .start()
             .await
             .expect("outbox start");
         storage.set_outbox(Arc::clone(handle.outbox()));
-
-        (storage, dsn)
+        storage
     }
 
     /// How many rows each registered ingest outbox partition holds, ascending
     /// by partition. A partition at `0` never received anything.
     ///
     /// Read from the staging table rather than from
-    /// `toolkit_outbox_partitions.sequence`, because these tests deliberately
-    /// drop the pipeline handle (see [`test_storage_with_db`]) and so the
+    /// the partitions table's `sequence`, because these tests deliberately
+    /// drop the pipeline handle (see [`test_storage`]) and so the
     /// sequencer that fills that column never runs. Enqueue's own routing
     /// decision is already final here: the row names its partition the moment
     /// it is staged.
     async fn outbox_partition_row_counts(dsn: &str) -> Vec<(i32, i64)> {
-        use sea_orm::{ConnectionTrait, Statement};
+        use sea_orm::ConnectionTrait;
+        use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, Order, Query};
 
+        let prefix = crate::domain::outbox::OUTBOX_TABLE_PREFIX;
+        let (p, i) = (Alias::new("p"), Alias::new("i"));
+        let partition = Expr::col((p.clone(), Alias::new("partition")));
         let conn = sea_orm::Database::connect(dsn).await.expect("connect");
         let rows = conn
-            .query_all_raw(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Sqlite,
-                "SELECT p.partition AS partition, COUNT(i.id) AS rows_staged \
-                 FROM toolkit_outbox_partitions AS p \
-                 LEFT JOIN toolkit_outbox_incoming AS i ON i.partition_id = p.id \
-                 WHERE p.queue = ? GROUP BY p.partition ORDER BY p.partition",
-                [crate::domain::outbox::INGEST_QUEUE_NAME.into()],
-            ))
+            .query_all(
+                Query::select()
+                    .expr_as(partition.clone(), "partition")
+                    .expr_as(
+                        Expr::col((i.clone(), Alias::new("id"))).count(),
+                        "rows_staged",
+                    )
+                    .from_as(Alias::new(format!("{prefix}_partitions")), p.clone())
+                    .join_as(
+                        JoinType::LeftJoin,
+                        Alias::new(format!("{prefix}_incoming")),
+                        i.clone(),
+                        Expr::col((i, Alias::new("partition_id")))
+                            .equals((p.clone(), Alias::new("id"))),
+                    )
+                    .and_where(
+                        Expr::col((p, Alias::new("queue")))
+                            .eq(crate::domain::outbox::INGEST_QUEUE_NAME),
+                    )
+                    .add_group_by([partition.clone()])
+                    .order_by_expr(partition, Order::Asc),
+            )
             .await
             .expect("read outbox partitions");
         rows.into_iter()
@@ -917,21 +1031,19 @@ mod tests {
             .collect()
     }
 
-    /// Stateless publishes - the common case, no producer `meta` at all - used
-    /// to be enqueued onto outbox partition `0` unconditionally, leaving every
-    /// other sequencer/processor slot permanently idle.
+    /// Stateless publishes - the common case, no producer `meta` at all - land
+    /// in the ingest outbox partition they are given, so every
+    /// sequencer/processor slot carries work.
     #[tokio::test]
     async fn stateless_publishes_reach_every_outbox_partition() {
-        let (storage, dsn) = test_storage_with_db().await;
+        let (storage, scratch) = test_storage().await;
+        let dsn = scratch.dsn().to_owned();
 
-        // One publish per topic partition of an eight-partition topic. Eight
-        // is deliberately more than the outbox has, so this also covers the
-        // partitions that used to address slots that do not exist.
-        for topic_partition in 0..8 {
+        for ingest_partition in [0, 1, 2, 3, 0, 1, 2, 3] {
             let outcome = storage
                 .check_and_enqueue(
                     PublishEnqueue::builder(
-                        topic_partition,
+                        ingest_partition,
                         b"payload".to_vec(),
                         "application/json",
                     )
@@ -944,52 +1056,7 @@ mod tests {
 
         assert_eq!(
             outbox_partition_row_counts(&dsn).await,
-            vec![(0, 2), (1, 2), (2, 2), (3, 2)],
-            "eight topic partitions over a four-partition outbox must land two \
-             apiece, not eight on partition 0"
-        );
-    }
-
-    /// A topic with more partitions than the outbox has used to hand
-    /// `toolkit-db` a partition index it had never registered, which failed
-    /// the whole enqueue transaction and rejected the publish.
-    #[tokio::test]
-    async fn chained_publish_beyond_the_outbox_partition_count_is_accepted() {
-        let (storage, dsn) = test_storage_with_db().await;
-        let owner = Uuid::new_v4();
-        let registration = storage
-            .register(
-                owner,
-                Uuid::new_v4(),
-                ProducerMode::Chained,
-                "agent".to_owned(),
-            )
-            .await
-            .expect("register must succeed");
-        let topic = GtsInstanceId::try_new(TOPIC_ID).unwrap();
-
-        // Partition 7 of an eight-partition topic: past the outbox's four.
-        let outcome = storage
-            .check_and_enqueue(
-                PublishEnqueue::builder(7, b"payload".to_vec(), "application/json")
-                    .chain(ProducerChainCheck {
-                        producer_id: registration.id,
-                        topic,
-                        partition: 7,
-                        previous: 0,
-                        sequence: 1,
-                        mode: ProducerMode::Chained,
-                    })
-                    .build(),
-            )
-            .await
-            .expect("a chained publish past the outbox partition count must be accepted");
-        assert_eq!(outcome, ProducerIdempotencyOutcome::Accept);
-
-        assert_eq!(
-            outbox_partition_row_counts(&dsn).await,
-            vec![(0, 0), (1, 0), (2, 0), (3, 1)],
-            "topic partition 7 must land on outbox partition 3"
+            vec![(0, 2), (1, 2), (2, 2), (3, 2)]
         );
     }
 
@@ -998,7 +1065,8 @@ mod tests {
     /// panic the request task. It must be a retryable answer instead.
     #[tokio::test]
     async fn publish_before_the_pipeline_starts_is_reported_as_unavailable() {
-        let (db, _dsn) = test_db().await;
+        let scratch = test_db().await;
+        let db = Arc::clone(scratch.db());
         let spec_manager = TypesRegistrySpecificationManager::new(Arc::clone(&db));
         // No `set_outbox`: exactly the state `Storage` is in between `init()`
         // and `serve()`.
@@ -1023,7 +1091,8 @@ mod tests {
     /// can act on, never a panicked request task.
     #[tokio::test]
     async fn marking_a_subscription_before_the_cache_is_wired_is_reported_as_unavailable() {
-        let (db, _dsn) = test_db().await;
+        let scratch = test_db().await;
+        let db = Arc::clone(scratch.db());
         let spec_manager = TypesRegistrySpecificationManager::new(Arc::clone(&db));
         // No `set_cache`: the state `Storage` is in between `init()` and the
         // point `serve()` resolves the cluster.
@@ -1060,7 +1129,7 @@ mod tests {
 
     #[tokio::test]
     async fn consumer_group_create_find_list_delete_round_trip() {
-        let storage = test_storage().await;
+        let (storage, _scratch) = test_storage().await;
         let tenant_id = Uuid::new_v4();
         let group = test_consumer_group(
             toolkit_gts::gts_id!("cf.core.events.consumer_group.v1~example.eb.storage.cg1.v1"),
@@ -1104,7 +1173,7 @@ mod tests {
     /// unmark, and carries no TTL - it lives exactly as long as the member.
     #[tokio::test]
     async fn subscription_marker_round_trip() {
-        let storage = test_storage().await;
+        let (storage, _scratch) = test_storage().await;
         let id = Uuid::new_v4();
         let group = GtsInstanceId::try_new(toolkit_gts::gts_id!(
             "cf.core.events.consumer_group.v1~example.eb.storage.cg2.v1"
@@ -1151,7 +1220,7 @@ mod tests {
 
     #[tokio::test]
     async fn cursor_find_put_round_trip_denormalizes_tenant() {
-        let storage = test_storage().await;
+        let (storage, _scratch) = test_storage().await;
         let tenant_id = Uuid::new_v4();
         let group = test_consumer_group(
             toolkit_gts::gts_id!("cf.core.events.consumer_group.v1~example.eb.storage.cg3.v1"),
@@ -1178,9 +1247,9 @@ mod tests {
             offset: Sequence::assigned(42),
         };
         storage
-            .put_cursor(&cursor)
+            .put_cursors(std::slice::from_ref(&cursor))
             .await
-            .expect("put_cursor must succeed");
+            .expect("put_cursors must succeed");
 
         let found = storage
             .find_cursor(&group.id, &topic, 0)
@@ -1195,9 +1264,9 @@ mod tests {
             ..cursor
         };
         storage
-            .put_cursor(&updated)
+            .put_cursors(std::slice::from_ref(&updated))
             .await
-            .expect("put_cursor update must succeed");
+            .expect("put_cursors update must succeed");
         let found = storage
             .find_cursor(&group.id, &topic, 0)
             .await
@@ -1206,48 +1275,501 @@ mod tests {
         assert_eq!(
             found.offset,
             Sequence::assigned(99),
-            "second put_cursor must update, not duplicate"
+            "second write must update, not duplicate"
+        );
+
+        // One call writing two cursors writes both: partition 0 is updated
+        // and partition 1 is created.
+        storage
+            .put_cursors(&[
+                Cursor {
+                    offset: Sequence::assigned(100),
+                    ..updated.clone()
+                },
+                Cursor {
+                    partition: 1,
+                    offset: Sequence::assigned(101),
+                    ..updated
+                },
+            ])
+            .await
+            .expect("put_cursors of two cursors must succeed");
+        let offsets = (
+            storage
+                .find_cursor(&group.id, &topic, 0)
+                .await
+                .expect("find_cursor must succeed")
+                .map(|found| found.offset),
+            storage
+                .find_cursor(&group.id, &topic, 1)
+                .await
+                .expect("find_cursor must succeed")
+                .map(|found| found.offset),
+        );
+        assert_eq!(
+            offsets,
+            (Some(Sequence::assigned(100)), Some(Sequence::assigned(101)))
+        );
+
+        // Each row carries its group's tenant.
+        let mut tenants: Vec<(i32, Uuid)> = cursor::Entity::find()
+            .filter(cursor::Column::ConsumerGroup.eq(group.id.as_ref()))
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .all(&storage.db.conn().expect("a connection"))
+            .await
+            .expect("reading the cursor rows must succeed")
+            .into_iter()
+            .map(|row| (row.partition, row.tenant_id))
+            .collect();
+        tenants.sort_unstable();
+        assert_eq!(tenants, vec![(0, tenant_id), (1, tenant_id)]);
+    }
+
+    /// One call's rows come out in primary-key order whatever order the
+    /// caller gave, and rows sharing a key keep the caller's order, so the
+    /// caller's last row for a key is still the one written last.
+    #[test]
+    fn cursor_rows_are_written_in_primary_key_order() {
+        const GROUP: &str = "cf.core.events.consumer_group.v1~example.eb.storage.cg9.v1";
+        const TOPIC_A: i64 = 7;
+        const TOPIC_B: i64 = 11;
+        let tenant_id = Uuid::new_v4();
+        let mut rows = CursorRows::with_capacity(5);
+        for (topic_id, partition, offset) in [
+            (TOPIC_B, 1, 10),
+            (TOPIC_A, 1, 20),
+            (TOPIC_B, 0, 30),
+            (TOPIC_A, 0, 40),
+            (TOPIC_A, 0, 50),
+        ] {
+            rows.push(CursorRow::new(
+                GROUP,
+                topic_id,
+                partition,
+                tenant_id,
+                Sequence::assigned(offset),
+            ));
+        }
+
+        let written: Vec<(String, i64, i32, i64)> = rows
+            .in_key_order()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.key.consumer_group,
+                    row.key.topic_id,
+                    row.key.partition,
+                    row.model.offset.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            written,
+            vec![
+                (GROUP.to_owned(), TOPIC_A, 0, 40),
+                (GROUP.to_owned(), TOPIC_A, 0, 50),
+                (GROUP.to_owned(), TOPIC_A, 1, 20),
+                (GROUP.to_owned(), TOPIC_B, 0, 30),
+                (GROUP.to_owned(), TOPIC_B, 1, 10),
+            ]
         );
     }
 
-    /// A group marker names this instance as the group's owner.
+    /// A cursor write dropped after its first cursor's upsert, as a seek
+    /// dropped by a disconnecting client is, rolls back: neither cursor is
+    /// written.
     #[tokio::test]
-    async fn group_marker_names_this_instance() {
-        let storage = test_storage().await;
-        let group = GtsInstanceId::try_new(toolkit_gts::gts_id!(
-            "cf.core.events.consumer_group.v1~example.eb.storage.cg4.v1"
-        ))
-        .unwrap();
-        let key = group_marker_key(&group).expect("a consumer group id is a GTS id");
+    async fn put_cursors_cancelled_after_its_first_write_leaves_none() {
+        let (storage, _scratch) = test_storage().await;
+        let tenant_id = Uuid::from_u128(0x0190_f1a2_0000_7000_a000_0000_0000_0c04);
+        let group = test_consumer_group(
+            toolkit_gts::gts_id!("cf.core.events.consumer_group.v1~example.eb.storage.dropped.v1"),
+            tenant_id,
+        );
+        storage
+            .create_consumer_group(group.clone())
+            .await
+            .expect("create must succeed");
+        let topic = GtsInstanceId::try_new(TOPIC_ID).unwrap();
+        let cursors = [0, 1].map(|partition| Cursor {
+            topic: topic.clone(),
+            consumer_group: group.id.clone(),
+            partition,
+            offset: Sequence::assigned(5),
+        });
+        let pause = storage.before_cursor_write_pause().clone();
 
-        storage.mark_group(&group).await.expect("mark must succeed");
-        let entry = storage
-            .cache()
-            .expect("the test wired the cache")
-            .get(&key)
+        {
+            let write = storage.put_cursors(&cursors);
+            tokio::pin!(write);
+
+            // Hold the first cursor's upsert.
+            pause.arm();
+            tokio::time::timeout(BOUND, async {
+                tokio::select! {
+                    () = pause.reached() => {}
+                    result = write.as_mut() => panic!(
+                        "the write finished before its first upsert was held: {result:?}"
+                    ),
+                }
+            })
+            .await
+            .expect("the first upsert reaches the pause point");
+
+            // Let it run and hold the second: the held write disarmed the
+            // point on arrival, so arming again targets the next upsert.
+            pause.arm();
+            pause.release();
+            tokio::time::timeout(BOUND, async {
+                tokio::select! {
+                    () = pause.reached() => {}
+                    result = write.as_mut() => panic!(
+                        "the write finished before its second upsert was held: {result:?}"
+                    ),
+                }
+            })
+            .await
+            .expect("the second upsert reaches the pause point");
+            // The write is dropped here, with its first upsert done.
+        }
+
+        for partition in [0, 1] {
+            let found =
+                tokio::time::timeout(BOUND, storage.find_cursor(&group.id, &topic, partition))
+                    .await
+                    .expect("the cursor read answers within the bound")
+                    .expect("find_cursor must succeed");
+            assert!(
+                found.is_none(),
+                "partition {partition}: the dropped write left {found:?}"
+            );
+        }
+    }
+
+    /// Two members seeding the same partition at once: one write is held
+    /// inside its transaction before its upsert while the other creates the
+    /// row and commits. The held write is not refused: it commits later, so
+    /// its offset stands, in the one row the cursor has. The database has a
+    /// production-sized pool, because the held write's transaction keeps its
+    /// connection while the other write runs on a second one.
+    #[tokio::test]
+    async fn two_first_writes_of_one_cursor_both_succeed() {
+        let gear_db = crate::test_support::gear_db::GearDb::Sqlite
+            .migrated()
+            .await;
+        let storage = Arc::new(storage_on(gear_db.db()).await);
+        let tenant_id = Uuid::from_u128(0x0190_f1a2_0000_7000_a000_0000_0000_0c03);
+        let group = test_consumer_group(
+            toolkit_gts::gts_id!("cf.core.events.consumer_group.v1~example.eb.storage.seeders.v1"),
+            tenant_id,
+        );
+        storage
+            .create_consumer_group(group.clone())
+            .await
+            .expect("create must succeed");
+        let topic = GtsInstanceId::try_new(TOPIC_ID).unwrap();
+        let cursor_at = |offset| Cursor {
+            topic: topic.clone(),
+            consumer_group: group.id.clone(),
+            partition: 2,
+            offset: Sequence::assigned(offset),
+        };
+
+        let pause = storage.before_cursor_write_pause().clone();
+        pause.arm();
+        let held = {
+            let storage = Arc::clone(&storage);
+            let cursor = cursor_at(5);
+            tokio::spawn(async move { storage.put_cursors(std::slice::from_ref(&cursor)).await })
+        };
+        tokio::time::timeout(BOUND, pause.reached())
+            .await
+            .expect("the first write reaches the pause point");
+
+        tokio::time::timeout(BOUND, storage.put_cursors(&[cursor_at(7)]))
+            .await
+            .expect("the second write finishes")
+            .expect("the second write succeeds");
+        pause.release();
+        let held = tokio::time::timeout(BOUND, held)
+            .await
+            .expect("the held write finishes")
+            .expect("the held write's task");
+        assert_eq!(held.map_err(|err| format!("{err:?}")), Ok(()));
+
+        let found = storage
+            .find_cursor(&group.id, &topic, 2)
+            .await
+            .expect("find_cursor must succeed")
+            .map(|found| {
+                (
+                    found.topic,
+                    found.consumer_group,
+                    found.partition,
+                    found.offset,
+                )
+            });
+        assert_eq!(
+            found,
+            Some((topic.clone(), group.id.clone(), 2, Sequence::assigned(5)))
+        );
+        let topic_id = storage
+            .spec_manager
+            .resolve_topic_id(&topic)
+            .await
+            .expect("the topic resolves");
+        let rows = cursor::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .all(&storage.db.conn().expect("a connection"))
+            .await
+            .expect("read the cursor rows");
+        assert_eq!(
+            rows.into_iter()
+                .map(|row| (
+                    row.consumer_group,
+                    row.topic_id,
+                    row.partition,
+                    row.tenant_id,
+                    row.offset
+                ))
+                .collect::<Vec<_>>(),
+            vec![(group.id.as_ref().to_owned(), topic_id, 2, tenant_id, 5)]
+        );
+    }
+
+    /// A group marker is keyed by the group's own UUID, under a key the
+    /// cluster cache admits, and its value names this instance as the owner.
+    #[tokio::test]
+    async fn a_group_marker_is_keyed_by_the_groups_own_uuid() {
+        let (storage, _scratch) = test_storage().await;
+        let group = ConsumerGroupId::new(Uuid::from_u128(0xabc));
+        let cache = storage.cache().expect("the test wired the cache");
+        // Test-only use of `to_uuid`: it returns the UUID an id ends in, so a
+        // key derived from the GTS id equals this key for every anonymous group.
+        assert_eq!(
+            gts::GtsId::try_new(&group.to_gts()).unwrap().to_uuid(),
+            group.as_uuid()
+        );
+
+        storage.mark_group(group).await.expect("mark must succeed");
+        let entry = cache
+            .get("group-owner/00000000-0000-0000-0000-000000000abc")
             .await
             .expect("get")
             .expect("the marker must exist");
         assert_eq!(entry.value, TEST_INSTANCE_ID.to_string().as_bytes());
 
         storage
-            .unmark_group(&group)
+            .unmark_group(group)
             .await
             .expect("unmark must succeed");
         assert!(
-            storage
-                .cache()
-                .expect("the test wired the cache")
-                .get(&key)
+            cache
+                .get("group-owner/00000000-0000-0000-0000-000000000abc")
                 .await
                 .expect("get")
                 .is_none()
         );
     }
 
+    /// A JOIN marks its group's owner under the UUID the group's id ends in:
+    /// the one the broker minted when it created the group.
+    #[tokio::test]
+    async fn a_join_marks_the_group_under_the_uuid_its_id_ends_in() {
+        let harness = crate::test_support::EventBrokerHarness::builder()
+            .build()
+            .await;
+        let ctx = harness.security_context();
+        let group = harness
+            .broker()
+            .create_consumer_group(
+                ctx,
+                event_broker_sdk::models::CreateConsumerGroupRequest {
+                    client_agent: "marker-test".to_owned(),
+                    description: None,
+                },
+            )
+            .await
+            .expect("the group is created")
+            .id;
+
+        harness
+            .broker()
+            .join(
+                ctx,
+                event_broker_sdk::api::JoinRequest {
+                    consumer_group: group,
+                    client_agent: "marker-test".to_owned(),
+                    interests: Vec::new(),
+                    session_timeout: None,
+                },
+            )
+            .await
+            .expect("the join succeeds");
+
+        let cache = harness.repo().cache().expect("the harness wired the cache");
+        let key = format!("group-owner/{}", group.as_uuid());
+        assert_eq!(
+            cache.scan_prefix("group-owner/").await.expect("scan"),
+            vec![key.clone()]
+        );
+        let entry = cache
+            .get(&key)
+            .await
+            .expect("get")
+            .expect("the marker must exist");
+        assert_eq!(
+            entry.value,
+            harness.repo().instance_id.to_string().as_bytes()
+        );
+    }
+
+    /// A JOIN of a group whose id does not end in a UUID is refused before
+    /// any marker is written, and no member is created.
+    #[tokio::test]
+    async fn a_join_of_a_group_id_without_a_uuid_writes_no_marker() {
+        const GROUP: &str =
+            toolkit_gts::gts_id!("cf.core.events.consumer_group.v1~example.eb.storage.unmarked.v1");
+        let harness = crate::test_support::EventBrokerHarness::builder()
+            .build()
+            .await;
+        let ctx = harness.security_context();
+        harness
+            .repo()
+            .create_consumer_group(ConsumerGroup {
+                id: GtsInstanceId::try_new(GROUP).unwrap(),
+                kind: ConsumerGroupKind::Anonymous,
+                tenant_id: ctx.subject_tenant_id(),
+                owner_principal_id: ctx.subject_id(),
+                description: None,
+                created_at: DateTime::parse_from_rfc3339("2026-10-01T12:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            })
+            .await
+            .expect("the group is seeded");
+
+        let result = harness
+            .delivery()
+            .join(
+                ctx,
+                crate::domain::delivery::JoinRequest {
+                    consumer_group: GtsInstanceId::try_new(GROUP).unwrap(),
+                    client_agent: "marker-test".to_owned(),
+                    interests: Vec::new(),
+                    session_timeout: Duration::from_secs(30),
+                },
+            )
+            .await;
+
+        let message = match result {
+            Err(DomainError::Internal(message)) => message,
+            Err(other) => panic!("expected Internal, got {other:?}"),
+            Ok(_) => panic!("the JOIN must be refused"),
+        };
+        assert_eq!(
+            message,
+            format!(
+                "consumer group '{GROUP}' has no owner marker: its id does not end in a UUID \
+                 (named consumer groups are tracked in #5702)"
+            )
+        );
+        let cache = harness.repo().cache().expect("the harness wired the cache");
+        assert_eq!(
+            cache
+                .scan_prefix("subscription-group/")
+                .await
+                .expect("scan"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            cache.scan_prefix("group-owner/").await.expect("scan"),
+            Vec::<String>::new()
+        );
+        let members = harness.groups().list();
+        assert!(members.is_empty(), "expected no member, got {members:?}");
+    }
+
+    /// Clearing the markers of the member that emptied its group removes the
+    /// group's owner marker, found by the UUID the group's id ends in.
+    #[tokio::test]
+    async fn clearing_an_emptied_group_removes_its_owner_marker() {
+        let (storage, _scratch) = test_storage().await;
+        let group = ConsumerGroupId::new(Uuid::from_u128(0xabd));
+        let cache = storage.cache().expect("the test wired the cache");
+        storage.mark_group(group).await.expect("mark must succeed");
+        assert!(
+            cache
+                .get("group-owner/00000000-0000-0000-0000-000000000abd")
+                .await
+                .expect("get")
+                .is_some()
+        );
+
+        crate::domain::consumer_group_coordinator::sweeper::clear_markers(
+            &storage,
+            &crate::domain::consumer_group_coordinator::Removal {
+                subscription_id: Uuid::from_u128(0x5ab),
+                group: GtsInstanceId::try_new(&group.to_gts()).unwrap(),
+                group_emptied: true,
+            },
+        )
+        .await;
+
+        assert!(
+            cache
+                .get("group-owner/00000000-0000-0000-0000-000000000abd")
+                .await
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    /// A group id that does not end in a UUID has no owner marker to clear:
+    /// the clear warns and still removes the member's subscription marker.
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn clearing_an_emptied_group_without_a_uuid_warns_and_clears_its_subscription_marker() {
+        let (storage, _scratch) = test_storage().await;
+        let group = GtsInstanceId::try_new(toolkit_gts::gts_id!(
+            "cf.core.events.consumer_group.v1~example.eb.storage.cg4.v1"
+        ))
+        .unwrap();
+        let subscription_id = Uuid::from_u128(0x5ac);
+        let cache = storage.cache().expect("the test wired the cache");
+        storage
+            .mark_subscription(subscription_id, &group)
+            .await
+            .expect("mark must succeed");
+
+        crate::domain::consumer_group_coordinator::sweeper::clear_markers(
+            &storage,
+            &crate::domain::consumer_group_coordinator::Removal {
+                subscription_id,
+                group,
+                group_emptied: true,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            cache
+                .scan_prefix("subscription-group/")
+                .await
+                .expect("scan"),
+            Vec::<String>::new()
+        );
+        assert!(logs_contain(
+            "no group marker to clear: the group id does not end in a UUID"
+        ));
+        assert!(!logs_contain("failed to clear"));
+    }
+
     #[tokio::test]
     async fn producer_register_and_idempotency_round_trip() {
-        let storage = test_storage().await;
+        let (storage, _scratch) = test_storage().await;
         let owner = Uuid::new_v4();
         let tenant_id = Uuid::new_v4();
 
@@ -1261,6 +1783,7 @@ mod tests {
             .expect("find lookup must succeed")
             .expect("registered producer must be found");
         assert_eq!(record.owner, owner);
+        assert_eq!(record.tenant, tenant_id);
         assert_eq!(record.mode, ProducerMode::Chained);
 
         let topic = GtsInstanceId::try_new(TOPIC_ID).unwrap();
@@ -1269,7 +1792,6 @@ mod tests {
                 .chain(ProducerChainCheck {
                     producer_id: registration.id,
                     topic: topic.clone(),
-                    partition: 0,
                     previous,
                     sequence,
                     mode: ProducerMode::Chained,
@@ -1315,7 +1837,10 @@ mod tests {
             .expect("check_and_enqueue must succeed");
         assert_eq!(
             outcome,
-            ProducerIdempotencyOutcome::SequenceViolation { last_sequence: 10 }
+            ProducerIdempotencyOutcome::SequenceViolation {
+                producer_id: registration.id,
+                last_sequence: 10,
+            }
         );
 
         let cursors = storage
@@ -1324,7 +1849,7 @@ mod tests {
             .expect("cursors lookup must succeed")
             .expect("producer must exist");
         assert_eq!(cursors.topics.len(), 1);
-        assert_eq!(cursors.topics[0].partitions[0].last_sequence, 10);
+        assert_eq!(cursors.topics[0].last_sequence, 10);
 
         storage
             .reset(registration.id, &ProducerResetScope::All)
@@ -1338,6 +1863,132 @@ mod tests {
         assert!(
             cursors.topics.is_empty(),
             "reset must clear all sequence state"
+        );
+    }
+
+    /// The identity row of the ingest outbox group `name`, read raw, so a test
+    /// sees exactly what was stored.
+    async fn identity_row(dsn: &str, name: &str) -> Option<(String, String, DateTime<Utc>)> {
+        use sea_orm::ConnectionTrait;
+        use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
+
+        let conn = sea_orm::Database::connect(dsn).await.expect("connect");
+        conn.query_one(
+            Query::select()
+                .columns([
+                    Alias::new("name"),
+                    Alias::new("outbox_id"),
+                    Alias::new("created_at"),
+                ])
+                .from(Alias::new("event_broker__outbox_identity"))
+                .and_where(Expr::col(Alias::new("name")).eq(name)),
+        )
+        .await
+        .expect("read the identity table")
+        .map(|row| {
+            (
+                row.try_get::<String>("", "name").expect("name"),
+                row.try_get::<String>("", "outbox_id").expect("outbox_id"),
+                row.try_get::<DateTime<Utc>>("", "created_at")
+                    .expect("created_at"),
+            )
+        })
+    }
+
+    /// An outbox group's identity is minted once - 16 lowercase hex digits and
+    /// the moment it was minted - and every later read, a restart included,
+    /// gets the same one (feature 0005 §2.5).
+    #[tokio::test]
+    async fn an_outbox_identity_is_minted_once_and_reused() {
+        let scratch = test_db().await;
+        let (db, dsn) = (Arc::clone(scratch.db()), scratch.dsn().to_owned());
+        let storage = Storage::new(
+            Arc::clone(&db),
+            Arc::new(TypesRegistrySpecificationManager::new(Arc::clone(&db))),
+            TEST_INSTANCE_ID,
+        );
+
+        let before = Utc::now();
+        let minted = storage.outbox_identity("default").await.expect("minted");
+        let after = Utc::now();
+        let (name, outbox_id, created_at) = identity_row(&dsn, "default")
+            .await
+            .expect("the row is stored");
+        assert_eq!(
+            (name.as_str(), outbox_id.as_str()),
+            ("default", minted.to_string().as_str())
+        );
+        assert_eq!(
+            crate::domain::outbox::OutboxId::parse(&outbox_id),
+            Some(minted)
+        );
+        assert!(
+            before <= created_at && created_at <= after,
+            "minted during the call: {before} <= {created_at} <= {after}"
+        );
+
+        let restarted = Storage::new(
+            Arc::clone(&db),
+            Arc::new(TypesRegistrySpecificationManager::new(Arc::clone(&db))),
+            TEST_INSTANCE_ID,
+        );
+        assert_eq!(
+            restarted.outbox_identity("default").await.expect("read"),
+            minted
+        );
+        assert_eq!(
+            identity_row(&dsn, "default").await,
+            Some((name, outbox_id, created_at)),
+            "a second read writes nothing"
+        );
+    }
+
+    /// A stored identity becomes the high half of every fence key, so one of
+    /// a shape this gear never writes is refused rather than reinterpreted.
+    #[tokio::test]
+    async fn a_malformed_stored_outbox_identity_is_refused() {
+        use sea_orm::ConnectionTrait;
+        use sea_orm::sea_query::{Alias, Query};
+
+        let scratch = test_db().await;
+        let (db, dsn) = (Arc::clone(scratch.db()), scratch.dsn().to_owned());
+        let conn = sea_orm::Database::connect(&dsn).await.expect("connect");
+        conn.execute(
+            Query::insert()
+                .into_table(Alias::new("event_broker__outbox_identity"))
+                .columns([
+                    Alias::new("name"),
+                    Alias::new("outbox_id"),
+                    Alias::new("created_at"),
+                ])
+                .values_panic([
+                    "default".into(),
+                    "0123456789ABCDEF".into(),
+                    DateTime::parse_from_rfc3339("2026-10-28T00:00:00.000Z")
+                        .expect("RFC 3339")
+                        .with_timezone(&Utc)
+                        .into(),
+                ]),
+        )
+        .await
+        .expect("seed a malformed row");
+        drop(conn);
+        let storage = Storage::new(
+            Arc::clone(&db),
+            Arc::new(TypesRegistrySpecificationManager::new(Arc::clone(&db))),
+            TEST_INSTANCE_ID,
+        );
+
+        let err = storage
+            .outbox_identity("default")
+            .await
+            .expect_err("not an identity this gear wrote");
+        assert_eq!(
+            err.to_string(),
+            DomainError::Internal(
+                "ingest outbox identity for 'default' is not 16 lowercase hex digits".to_owned()
+            )
+            .to_string()
         );
     }
 }

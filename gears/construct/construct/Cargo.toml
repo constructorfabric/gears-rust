@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-construct"
-version = "0.1.0"
+version = "0.2.3"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -19,11 +19,16 @@ name = "construct"
 [lints]
 workspace = true
 
+[features]
+# The PostgreSQL suite of erasure's storage (tests/pg_erasure_test.rs),
+# Docker required: `make test-integration LANE=construct-pg`.
+integration = ["toolkit-db/pg"]
+
 [dependencies]
-construct-sdk = { package = "cf-gears-construct-sdk", version = "0.1.0", path = "../construct-sdk" }
+construct-sdk = { package = "cf-gears-construct-sdk", version = "0.2.6", path = "../construct-sdk" }
 
 # AuthZ resolver for authorization (PEP flow)
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.5.2", path = "../../../gears/system/authz-resolver/authz-resolver-sdk" }
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../../gears/system/authz-resolver/authz-resolver-sdk" }
 authz-resolver = { workspace = true }
 
 # Tenant settings (the personalization default for new subjects)
@@ -33,6 +38,19 @@ oagw-sdk = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 
+# The profile: graph storage's in-process client. The gear crate itself is a
+# normal dependency: the gear macro's `deps` names it, which links it in.
+graph-storage-sdk = { workspace = true }
+graph-storage = { workspace = true }
+opentelemetry = { workspace = true }
+# The deletion job's leader election on the platform cluster gear. The SDK
+# only: no `deps = [cluster]` edge and no cluster gear dependency.
+cluster-sdk = { workspace = true }
+# Tenant exit asks the platform's tenant resolver whether a tenant is
+# deleted. The SDK only, looked up in the client hub when asked: no `deps`
+# edge, so the gear starts without a resolver.
+tenant-resolver-sdk = { workspace = true }
+
 # Record types: the types registry resolves a record's type and base types
 types-registry-sdk = { workspace = true }
 types-registry = { workspace = true }
@@ -41,6 +59,8 @@ jsonschema = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+lru = { workspace = true }
+parking_lot = { workspace = true }
 tracing = { workspace = true }
 inventory = { workspace = true }
 serde = { workspace = true }
@@ -48,8 +68,9 @@ utoipa = { workspace = true }
 axum = { workspace = true, features = ["macros"] }
 uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-retry = { workspace = true }
 serde_json = { workspace = true }
-aws-lc-rs = { workspace = true }
 hex = { workspace = true }
 time = { workspace = true }
 # Database - SeaORM (driver features come from toolkit-db)
@@ -62,13 +83,31 @@ toolkit-db = { workspace = true, features = ["sqlite"] }
 toolkit-db-macros = { workspace = true }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 toolkit-security = { workspace = true }
+toolkit-utils = { workspace = true }
+# GTS type ids (gts_id!) and the permission catalog (`src/gts/permissions.rs`)
+toolkit-gts = { workspace = true }
+# `gts_instance!` expands to `::gts::…` paths
+gts = { workspace = true }
 toolkit-macros = { workspace = true }
+# Paged lists: OData $filter, $orderby and cursors, with the page schema
+toolkit-odata = { workspace = true, features = ["with-utoipa"] }
+toolkit-odata-macros = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../../gears/system/authz-resolver/authz-resolver-sdk", features = ["test-util"] }
+# Path-only: this adds only the test-support feature, so publishing this crate
+# needs no release of graph storage that has it.
+graph-storage = { package = "cf-gears-graph-storage", path = "../../graph-storage/graph-storage", features = ["test-support"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+cluster-sdk = { workspace = true, features = ["test-util"] }
 toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
-toolkit-gts = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 proptest = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-test = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+reqwest = { workspace = true }
+# The PostgreSQL suite behind `integration`: a real PostgreSQL in a container.
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+test-containers = { workspace = true }

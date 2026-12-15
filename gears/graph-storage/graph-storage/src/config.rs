@@ -146,12 +146,23 @@ pub struct GraphStorageConfig {
     /// reports the cut.
     pub response_max_bytes: u64,
     pub node_read_max_adjacency: u32,
+    /// The largest page `list_node_edges` returns, and its default size. The
+    /// listing is how a caller reads a hub's edges past
+    /// `node_read_max_adjacency`.
+    pub edge_list_max_page: u32,
     pub traversal_max_depth: u8,
     pub traversal_max_nodes: u32,
     pub traversal_max_frontier: u32,
     pub traversal_max_edges_scanned: u64,
     pub search_max_arm_limit: u32,
     pub projection_max_page: u32,
+    /// The most rows a count of a listing counts exactly (`GET /nodes:count`).
+    ///
+    /// Past it the answer is this number with `capped` set, so the cost of a
+    /// count is bounded by configuration rather than by the size of the
+    /// tenant: the database counts at most this many rows plus one and
+    /// answers one number.
+    pub projection_count_max: u32,
     /// Absolute deadline for interactive operations, seconds.
     pub deadline_interactive_secs: u64,
     /// Idempotency receipt retention, days.
@@ -199,6 +210,17 @@ pub struct GraphStorageConfig {
     /// Offending node keys a refusal lists. Enough to see the pattern, not
     /// enough to make the refusal itself a data export.
     pub type_update_max_reported_rows: u32,
+    /// Rows the offboarding worker removes per transaction. Small enough
+    /// that one step holds its locks briefly, large enough that a tenant of a
+    /// million rows goes in minutes.
+    pub offboarding_batch: u32,
+    /// Seconds between the offboarding worker's passes. A fenced tenant
+    /// waits at most this long before its deletion starts.
+    pub offboarding_interval_secs: u64,
+    /// Seconds one deletion step may take before it counts as failed: long
+    /// enough for a batch behind a slow lock, short enough that a stuck step
+    /// does not hold the worker.
+    pub offboarding_step_timeout_secs: u64,
 }
 
 impl Default for GraphStorageConfig {
@@ -225,12 +247,14 @@ impl Default for GraphStorageConfig {
             ingest_max_bytes: 64 * 1024 * 1024,
             response_max_bytes: 64 * 1024 * 1024,
             node_read_max_adjacency: 100,
+            edge_list_max_page: 200,
             traversal_max_depth: 5,
             traversal_max_nodes: 1_000,
             traversal_max_frontier: 10_000,
             traversal_max_edges_scanned: 100_000,
             search_max_arm_limit: 50,
             projection_max_page: 200,
+            projection_count_max: 10_000,
             deadline_interactive_secs: 10,
             idempotency_retention_days: 7,
             ontology_max_chain_depth: 3,
@@ -238,6 +262,9 @@ impl Default for GraphStorageConfig {
             type_migration_max_rows: 25_000,
             type_update_batch: 2_000,
             type_update_max_reported_rows: 50,
+            offboarding_batch: 1_000,
+            offboarding_interval_secs: 10,
+            offboarding_step_timeout_secs: 60,
         }
     }
 }
@@ -449,8 +476,8 @@ impl GraphStorageConfig {
         }
         // A node read is one element plus its adjacency, and the adjacency is
         // the half that grows: every entry carries an edge key, an edge type,
-        // a neighbour key and a neighbour type, each of them a
-        // caller-controlled identifier. Bounded by a count alone it is the
+        // a neighbour key, a neighbour type and the edge's discriminator, each
+        // of them a caller-controlled identifier. Bounded by a count alone it is the
         // same shape of gap as a page bounded by a count alone, and it has no
         // runtime measure behind it -- the ceiling is small and fixed, which
         // is exactly when a startup check is the right instrument.
@@ -462,7 +489,7 @@ impl GraphStorageConfig {
         // could not tell an unreferenced node from a truncated answer. So the
         // worst case a single read returns is two full sides, and sizing this
         // for one was the check quietly guaranteeing half of what it claimed.
-        let entry = 4u64.saturating_mul(u64::from(self.identifier_max_bytes));
+        let entry = 5u64.saturating_mul(u64::from(self.identifier_max_bytes));
         let entries = u64::from(self.node_read_max_adjacency)
             .saturating_mul(Self::ADJACENCY_DIRECTIONS)
             .saturating_mul(entry);
@@ -470,7 +497,7 @@ impl GraphStorageConfig {
         if node_read > self.response_max_bytes {
             errors.push(format!(
                 "one node read is up to {node_read} bytes -- item_max_bytes ({}) plus \
-                 node_read_max_adjacency ({}) entries of four identifiers each ({}) in \
+                 node_read_max_adjacency ({}) entries of five identifiers each ({}) in \
                  each of two directions -- above response_max_bytes ({})",
                 self.item_max_bytes,
                 self.node_read_max_adjacency,
@@ -480,6 +507,9 @@ impl GraphStorageConfig {
         }
         for (what, count) in [
             ("projection_max_page", u64::from(self.projection_max_page)),
+            // An edge in the listing carries its payload, which ingest bounds
+            // by the same item ceiling a node's does.
+            ("edge_list_max_page", u64::from(self.edge_list_max_page)),
             // Both arms of a hybrid search, fused.
             (
                 "search_max_arm_limit x 2",
@@ -501,6 +531,7 @@ impl GraphStorageConfig {
     /// What one request may ask the graph to read.
     fn check_graph_ranges(&self, errors: &mut Vec<String>) {
         check_range!(errors, self, node_read_max_adjacency, 1u32, 1_000u32);
+        check_range!(errors, self, edge_list_max_page, 1u32, 1_000u32);
         check_range!(errors, self, traversal_max_depth, 1u8, 8u8);
         check_range!(errors, self, traversal_max_nodes, 1u32, 10_000u32);
         check_range!(errors, self, traversal_max_frontier, 1u32, 100_000u32);
@@ -513,13 +544,34 @@ impl GraphStorageConfig {
         );
         check_range!(errors, self, search_max_arm_limit, 1u32, 500u32);
         check_range!(errors, self, projection_max_page, 1u32, 1_000u32);
+        check_range!(errors, self, projection_count_max, 1u32, 1_000_000u32);
         check_range!(errors, self, deadline_interactive_secs, 1u64, 300u64);
         check_range!(errors, self, idempotency_retention_days, 1u32, 365u32);
         check_range!(errors, self, ontology_max_chain_depth, 3u8, 16u8);
         check_range!(errors, self, type_update_max_rows, 1u32, 5_000_000u32);
         check_range!(errors, self, type_migration_max_rows, 1u32, 1_000_000u32);
         check_range!(errors, self, type_update_batch, 100u32, 10_000u32);
+        check_range!(errors, self, offboarding_batch, 10u32, 10_000u32);
+        check_range!(errors, self, offboarding_interval_secs, 1u64, 3_600u64);
+        check_range!(errors, self, offboarding_step_timeout_secs, 1u64, 600u64);
         check_range!(errors, self, type_update_max_reported_rows, 1u32, 1_000u32);
+    }
+
+    /// How the offboarding worker deletes.
+    pub fn offboarding_worker(&self) -> anyhow::Result<crate::domain::offboarding::WorkerSettings> {
+        let batch = std::num::NonZeroU64::new(u64::from(self.offboarding_batch))
+            .ok_or_else(|| anyhow::anyhow!("graph-storage.offboarding_batch must not be 0"))?;
+        crate::domain::offboarding::WorkerSettings::new(
+            batch,
+            std::time::Duration::from_secs(self.offboarding_interval_secs),
+            std::time::Duration::from_secs(self.offboarding_step_timeout_secs),
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "graph-storage.offboarding_interval_secs and offboarding_step_timeout_secs must \
+                 not be 0"
+            )
+        })
     }
 
     /// The interactive deadline as a duration.
@@ -532,6 +584,51 @@ impl GraphStorageConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_offboarding_worker_bounds_are_enforced_on_both_sides() {
+        type Set = fn(&mut GraphStorageConfig);
+        let with = |set: Set| {
+            let mut config = GraphStorageConfig::default();
+            set(&mut config);
+            config.validate()
+        };
+        let refused: [(Set, &str); 6] = [
+            (|c| c.offboarding_batch = 9, "offboarding_batch"),
+            (|c| c.offboarding_batch = 10_001, "offboarding_batch"),
+            (
+                |c| c.offboarding_interval_secs = 0,
+                "offboarding_interval_secs",
+            ),
+            (
+                |c| c.offboarding_interval_secs = 3_601,
+                "offboarding_interval_secs",
+            ),
+            (
+                |c| c.offboarding_step_timeout_secs = 0,
+                "offboarding_step_timeout_secs",
+            ),
+            (
+                |c| c.offboarding_step_timeout_secs = 601,
+                "offboarding_step_timeout_secs",
+            ),
+        ];
+        for (set, key) in refused {
+            let refused = with(set).expect_err("refused at startup");
+            assert!(refused.to_string().contains(key), "{key}: {refused}");
+        }
+        let accepted: [Set; 6] = [
+            |c| c.offboarding_batch = 10,
+            |c| c.offboarding_batch = 10_000,
+            |c| c.offboarding_interval_secs = 1,
+            |c| c.offboarding_interval_secs = 3_600,
+            |c| c.offboarding_step_timeout_secs = 1,
+            |c| c.offboarding_step_timeout_secs = 600,
+        ];
+        for set in accepted {
+            with(set).expect("a bound itself is accepted");
+        }
+    }
 
     #[test]
     fn defaults_pass_validation() {
@@ -675,7 +772,7 @@ mod tests {
     #[test]
     fn the_node_read_invariant_counts_both_directions_of_adjacency() {
         let defaults = GraphStorageConfig::default();
-        let entry = 4 * u64::from(defaults.identifier_max_bytes);
+        let entry = 5 * u64::from(defaults.identifier_max_bytes);
         let one_side = u64::from(defaults.item_max_bytes)
             + u64::from(defaults.node_read_max_adjacency) * entry;
         let both_sides = one_side + u64::from(defaults.node_read_max_adjacency) * entry;
@@ -701,6 +798,34 @@ mod tests {
         };
         assert!(message.contains("node_read_max_adjacency"), "{message}");
         assert!(message.contains("two directions"), "{message}");
+    }
+
+    /// An adjacency entry is five identifiers: the edge's discriminator is
+    /// returned on it as well. A budget that holds both directions at four
+    /// identifiers an entry and not at five is a node read that answers
+    /// larger than the check guaranteed.
+    #[test]
+    fn the_node_read_invariant_counts_the_discriminator() {
+        let defaults = GraphStorageConfig::default();
+        let both_sides = |identifiers: u64| {
+            u64::from(defaults.item_max_bytes)
+                + 2 * u64::from(defaults.node_read_max_adjacency)
+                    * identifiers
+                    * u64::from(defaults.identifier_max_bytes)
+        };
+        let cfg = GraphStorageConfig {
+            response_max_bytes: u64::midpoint(both_sides(4), both_sides(5)),
+            // Out of the way, as in the test above.
+            traversal_max_nodes: 1,
+            search_max_arm_limit: 1,
+            projection_max_page: 1,
+            ..defaults
+        };
+        let message = match cfg.validate() {
+            Err(error) => error.to_string(),
+            Ok(()) => panic!("a budget under five identifiers an entry must be refused"),
+        };
+        assert!(message.contains("five identifiers each"), "{message}");
     }
 
     /// Every number legal on its own, and the product is four gigabytes.

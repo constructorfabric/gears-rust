@@ -6,6 +6,8 @@ decision-makers: Constructor Fabric steering committee
 
 # Namespace Gear-Owned Database Objects with Stable Portable Prefixes
 
+> **Implementation:** not implemented yet — the gear macro has no `db_namespace` attribute, the runtime has no duplicate-namespace check, `toolkit-db` has no public name helpers (only the outbox takes a validated caller prefix, through `table_prefix` and `outbox_migrations_with_prefix`, which derive names in the `pub(crate)` `OutboxTables` in `libs/toolkit-db/src/outbox/tables.rs`) and there is no Dylint prefix rule. Some gears already use `<namespace>__<table>` names by hand (for example the `bss_orders__*` tables such as `bss_orders__order_version` in `gears/bss/orders/orders/src/infra/storage/entity/`).
+
 
 <!-- toc -->
 
@@ -143,7 +145,7 @@ Columns do not need the gear namespace because their containing table already pr
 
 ### ToolKit Enforcement and Gear Author Responsibilities
 
-The convention is enforced by ToolKit and CI rather than relying only on gear-author discipline.
+The convention is to be enforced by ToolKit and CI rather than relying only on gear-author discipline. None of the checks below exists yet (see the Implementation note at the top); this section describes the planned enforcement.
 
 The intended gear declaration is explicit:
 
@@ -197,7 +199,7 @@ This convention provides name isolation and ownership visibility. It is not a se
 
 ### Confirmation
 
-Compliance is confirmed through all of the following:
+Compliance is to be confirmed through all of the following. These checks are planned and not yet implemented (see the Implementation note at the top):
 
 * The gear macro validates the `db_namespace` syntax and identifier length.
 * Runtime registration rejects duplicate database namespaces before the first gear migration runs.

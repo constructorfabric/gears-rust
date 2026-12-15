@@ -153,3 +153,42 @@ async fn serve_fails_before_init() {
         "unexpected error: {err}"
     );
 }
+
+/// The GTS publication `gts_publication(...)` declares: the SDK's declarations
+/// (both storage-plugin specs) and this crate's permission catalogue, under
+/// this gear's name and version, independent of configuration.
+#[test]
+fn the_manifest_is_the_sdk_declarations_and_the_permission_catalogue() {
+    use toolkit::gts_publication::GtsPublicationCapability as _;
+
+    let manifest = UsageCollectorModule::default()
+        .descriptor()
+        .build_gts_manifest(&StaticConfigProvider { root: json!({}) })
+        .expect("manifest");
+
+    assert_eq!(manifest.publisher_name(), "usage-collector");
+    assert_eq!(manifest.publisher_version(), env!("CARGO_PKG_VERSION"));
+    let published: std::collections::BTreeSet<String> = manifest
+        .documents()
+        .iter()
+        .map(|(id, _)| id.id().to_owned())
+        .collect();
+    let declared: std::collections::BTreeSet<String> = usage_collector_sdk::gts_declarations()
+        .into_iter()
+        .chain(crate::gts_declarations())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(published, declared);
+
+    for spec in [
+        usage_collector_sdk::UsageCollectorPluginSpecV1::gts_type_id().as_ref(),
+        usage_collector_sdk::v2::UsageCollectorPluginSpecV2::gts_type_id().as_ref(),
+    ] {
+        assert!(published.contains(spec), "{spec} missing: {published:?}");
+    }
+    let permissions = published
+        .iter()
+        .filter(|id| id.starts_with("gts.cf.toolkit.authz.permission.v1~cf.core.uc."))
+        .count();
+    assert_eq!(permissions, 8, "{published:?}");
+}

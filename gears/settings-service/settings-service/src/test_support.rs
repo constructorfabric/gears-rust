@@ -1,4 +1,3 @@
-// Created: 2026-09-06 by Virtuozzo International GmbH
 //! Fakes and fixtures shared by this crate's unit tests.
 //!
 //! Every fake here stands in for a port the gear resolves from the platform at
@@ -10,6 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_sdk::metrics::data::{
+    AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics,
+};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use sea_orm_migration::MigratorTrait;
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
@@ -22,7 +26,13 @@ use uuid::Uuid;
 use crate::audit::{AuditRecord, AuditSink};
 use crate::domain::contribution::SettingTypeRegistrar;
 use crate::domain::error::DomainError;
+use crate::domain::metric_labels::{
+    AuditKind, AuthzReason, ChangeType, DeclarationSource, LookupResult, Operation, Outcome,
+    ReadSource, ResolveFailure, RetentionResult, ScopeClass, ScopeKind, SecretUseResult,
+    StepUpResult,
+};
 use crate::domain::platform_scope::PlatformScope;
+use crate::domain::ports::StepUpOperation;
 use crate::domain::resolution::{Subtree, TenantHierarchy};
 use crate::infra::type_validator::SchemaSource;
 
@@ -34,7 +44,7 @@ use serde_json::json;
 use toolkit_security::{AccessScope, SecurityContext};
 
 use crate::domain::category::{CategoryDraft, CategoryKey, CategoryRepository};
-use crate::domain::declaration::{DeclarationDraft, DeclarationRepository};
+use crate::domain::declaration::{DeclarationDraft, DeclarationRepository, DeclarationStatus};
 use crate::domain::resolution::{EffectiveCache, ScopeTarget, ValueResolver};
 use crate::domain::value::{ValueDraft, ValueRepository};
 use crate::infra::storage::access_repo::AccessRepo;
@@ -72,6 +82,22 @@ impl FakeSource {
     pub fn with_type(mut self, id: &str, schema: Value) -> Self {
         let schema = GtsTypeSchema::try_new(GtsTypeId::new(id), schema, None, None)
             .expect("fixture schema is a valid root type");
+        self.schemas.insert(id.to_owned(), schema);
+        self
+    }
+
+    /// A type derived from one this source already holds: the parent is the
+    /// id minus its last segment, as the registry chains a derived type.
+    pub fn with_derived_type(mut self, id: &str, schema: Value) -> Self {
+        let parent = GtsTypeSchema::derive_parent_type_id(id).expect("a derived type id");
+        let parent = self
+            .schemas
+            .get(parent.as_ref())
+            .cloned()
+            .expect("the parent is registered first");
+        let schema =
+            GtsTypeSchema::try_new(GtsTypeId::new(id), schema, None, Some(Arc::new(parent)))
+                .expect("fixture schema is a valid derived type");
         self.schemas.insert(id.to_owned(), schema);
         self
     }
@@ -122,6 +148,10 @@ pub struct RecordingAudit {
     pub records: Mutex<Vec<AuditRecord>>,
     /// The declaration key whose record is refused; every other is kept.
     pub fail_on_key: Mutex<Option<String>>,
+    /// For each record of `records`, whether it was appended by a task that
+    /// held a transaction: such a record goes with that transaction, and one
+    /// appended outside stays whatever becomes of it.
+    pub in_transaction: Mutex<Vec<bool>>,
 }
 
 impl RecordingAudit {
@@ -161,6 +191,10 @@ impl AuditSink for Arc<RecordingAudit> {
             });
         }
         self.records.lock().expect("audit lock").push(record);
+        self.in_transaction
+            .lock()
+            .expect("audit lock")
+            .push(toolkit_db::secure::in_transaction_for_testing());
         Ok(())
     }
 }
@@ -193,8 +227,42 @@ impl PlatformScope for FixedScope {
     }
 }
 
+/// A platform scope with a fixed root tenant that can stop answering: the
+/// Tenant Resolver going away from under a read.
+pub struct SwitchableScope {
+    root: Uuid,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl SwitchableScope {
+    pub fn new(root: Uuid) -> Self {
+        Self {
+            root,
+            down: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Fail every `root_tenant` from now on.
+    pub fn go_down(&self) {
+        self.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl PlatformScope for SwitchableScope {
+    async fn root_tenant(&self) -> Result<Uuid, DomainError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DomainError::Unavailable {
+                detail: "tenant resolver down".to_owned(),
+            });
+        }
+        Ok(self.root)
+    }
+}
+
 /// A setting-type registrar that records the keys it was asked to register,
-/// and can be told to fail.
+/// can be told to fail, and — like the real registry — remembers the value
+/// type registered for each key and refuses a different one for it.
 #[derive(Default)]
 pub struct RecordingRegistrar {
     pub registered: Mutex<Vec<(String, String)>>,
@@ -213,10 +281,22 @@ impl SettingTypeRegistrar for RecordingRegistrar {
                 detail: "types registry down".to_owned(),
             });
         }
-        self.registered
-            .lock()
-            .expect("registrar lock")
-            .push((key.to_string(), value_type_id.to_owned()));
+        let mut registered = self.registered.lock().expect("registrar lock");
+        let key = key.to_string();
+        // The real registrar answers an already-registered key by comparing
+        // the type it holds with the one asked for (`confirm_same_type`).
+        if let Some((_, held)) = registered.iter().find(|(k, _)| *k == key)
+            && held != value_type_id
+        {
+            return Err(DomainError::Conflict {
+                detail: format!(
+                    "the type registered for `{key}` narrows its payload to `gts://{held}`, not \
+                     to `gts://{value_type_id}`; the declaration's value type and its \
+                     registered type would disagree"
+                ),
+            });
+        }
+        registered.push((key, value_type_id.to_owned()));
         Ok(())
     }
 }
@@ -242,6 +322,41 @@ pub async fn sqlite_provider_recorded() -> (Arc<DBProvider<DbError>>, QueryRecor
             .await
             .expect("in-memory sqlite connects with a recorder");
     (migrated(db).await, recorder)
+}
+
+/// A second, raw view of a file-backed `SQLite` database: what a test reads
+/// a stored column through, or rewrites a row with, where no repository
+/// reaches — a column the entity has no field for yet, a row as an older
+/// release left it. The file is removed with the probe.
+pub struct Probe {
+    pub raw: sea_orm::DatabaseConnection,
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            std::fs::remove_file(path).ok();
+        }
+    }
+}
+
+/// As [`sqlite_provider`], over a file a [`Probe`] also opens.
+pub async fn sqlite_provider_probed() -> (Arc<DBProvider<DbError>>, Probe) {
+    let file = std::env::temp_dir().join(format!("settings-service-probe-{}.db", Uuid::new_v4()));
+    let url = format!("sqlite://{}?mode=rwc", file.display());
+    let db = connect_db(&url, sqlite_opts())
+        .await
+        .expect("a file-backed sqlite connects");
+    let provider = migrated(db).await;
+    let raw = sea_orm::Database::connect(&url)
+        .await
+        .expect("the probe connects to the same file");
+    let paths = ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| std::path::PathBuf::from(format!("{}{suffix}", file.display())))
+        .collect();
+    (provider, Probe { raw, paths })
 }
 
 fn sqlite_opts() -> ConnectOpts {
@@ -270,10 +385,16 @@ async fn migrated(db: Db) -> Arc<DBProvider<DbError>> {
 /// runtime resolution still walks through it to the root.
 #[derive(Default)]
 pub struct FakeHierarchy {
+    /// Exercise the real connection guard used by the database-backed tenant
+    /// resolver, while keeping the fixture topology deterministic.
+    pub connection_guard: Mutex<Option<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>>,
     pub parents: Mutex<HashMap<Uuid, Option<Uuid>>>,
     pub standalone: Mutex<HashSet<Uuid>>,
     pub chain_calls: std::sync::atomic::AtomicUsize,
     pub unavailable: std::sync::atomic::AtomicBool,
+    /// Fail every `chain` call with the resolver's own fault rather than an
+    /// outage: a dependency answering with something broken.
+    pub broken: std::sync::atomic::AtomicBool,
     /// How many of the next `chain` calls fail as unavailable before the
     /// resolver answers again: a transient outage, not a standing one.
     pub failing_chains: std::sync::atomic::AtomicUsize,
@@ -305,6 +426,12 @@ impl FakeHierarchy {
         self
     }
 
+    /// Make every `chain` call fail as an internal fault of the resolver.
+    pub fn set_broken(&self, broken: bool) {
+        self.broken
+            .store(broken, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn set_unavailable(&self, unavailable: bool) {
         self.unavailable
             .store(unavailable, std::sync::atomic::Ordering::SeqCst);
@@ -327,6 +454,20 @@ impl FakeHierarchy {
     /// Add a tenant below `parent` to a tree already handed out.
     pub fn add_tenant(&self, id: Uuid, parent: Uuid) {
         self.parents.lock().expect("lock").insert(id, Some(parent));
+    }
+
+    /// Move a tenant to another parent in a tree already handed out; the
+    /// tenant's own subtree goes with it. `add_tenant` overwrites the parent
+    /// too, so this is the same operation under the name a re-parent test
+    /// reads.
+    pub fn reparent(&self, id: Uuid, new_parent: Uuid) {
+        self.add_tenant(id, new_parent);
+    }
+
+    /// Delete a tenant from a tree already handed out: it is on no chain and
+    /// in no subtree from then on.
+    pub fn remove_tenant(&self, id: Uuid) {
+        self.parents.lock().expect("lock").remove(&id);
     }
 
     /// Every tenant below `tenant` that administration from it can reach:
@@ -361,9 +502,26 @@ impl FakeHierarchy {
     }
 }
 
+impl FakeHierarchy {
+    /// Ask the database for a fresh connection when a guard is installed, as
+    /// the database-backed tenant resolver does on every call. Inside an open
+    /// transaction toolkit-db's task-local guard refuses it, which surfaces
+    /// here as `Unavailable` — the failure a resolver call made from inside a
+    /// settings transaction produces in a deployment.
+    fn check_connection_guard(&self) -> Result<(), DomainError> {
+        if let Some(db) = self.connection_guard.lock().expect("lock").as_ref() {
+            db.conn().map_err(|error| DomainError::Unavailable {
+                detail: error.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl TenantHierarchy for FakeHierarchy {
     async fn chain(&self, tenant: Uuid) -> Result<Vec<Uuid>, DomainError> {
+        self.check_connection_guard()?;
         self.chain_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let transient = self
@@ -379,6 +537,11 @@ impl TenantHierarchy for FakeHierarchy {
                 detail: "tenant resolver down".to_owned(),
             });
         }
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DomainError::Internal {
+                diagnostic: "tenant resolver answered with something broken".to_owned(),
+            });
+        }
         if let Some(hook) = self.on_chain.lock().expect("lock").take() {
             hook();
         }
@@ -388,6 +551,7 @@ impl TenantHierarchy for FakeHierarchy {
     }
 
     async fn is_within_subtree(&self, caller: Uuid, target: Uuid) -> Result<bool, DomainError> {
+        self.check_connection_guard()?;
         if caller == target {
             return Ok(true);
         }
@@ -407,11 +571,13 @@ impl TenantHierarchy for FakeHierarchy {
     }
 
     async fn is_standalone(&self, tenant: Uuid) -> Result<bool, DomainError> {
+        self.check_connection_guard()?;
         self.path_to_root(tenant)?;
         Ok(self.standalone.lock().expect("lock").contains(&tenant))
     }
 
     async fn subtree(&self, tenant: Uuid, budget: usize) -> Result<Subtree, DomainError> {
+        self.check_connection_guard()?;
         self.subtree_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self
@@ -470,8 +636,67 @@ pub const SECRET: &str = "gts.cf.core.settings.type_secret_string.v1~";
 /// credentials: classified `pii`, held inline, masked without the entitlement.
 pub const TEXT: &str = "gts.cf.core.settings.type_plain_text.v1~";
 
+/// A setting some administrator already declared: a GTS type of its own,
+/// derived from the abstract base, and not a value type.
+pub const DECLARED_SETTING: &str =
+    "gts.cf.core.settings.setting_type.v1~acme.settings.network.already_declared.v1~";
+/// A value type a module registered in its own namespace.
+pub const MODULE_TYPE: &str = "gts.acme.demo.values.retry_limit.v1~";
+
+/// A module's type whose schema refers to another type by `gts://` outside
+/// its own parent chain: registered, and not buildable into a validator.
+pub const REFERRING_TYPE: &str = "gts.acme.demo.values.wrapper.v1~";
+
+/// The schema of [`REFERRING_TYPE`].
+pub fn referring_type_schema() -> Value {
+    json!({
+        "$id": format!("gts://{REFERRING_TYPE}"),
+        "type": "object",
+        "properties": { "inner": { "$ref": format!("gts://{MODULE_TYPE}") } }
+    })
+}
+
+/// Ids that are not GTS type ids: a bare word, and an instance id — a type id
+/// names its type up to a trailing `~`, and neither ends in one.
+pub const NOT_TYPE_IDS: [&str; 2] = [
+    "string",
+    "gts.acme.demo.values.retry_limit.v1~acme.demo.values.default.v1",
+];
+
+/// The types registry's own test client, holding the boolean catalogue type.
+/// It answers an id that is not a type id as the registry does — a refusal of
+/// the argument, where [`FakeSource`] only knows presence and absence.
+pub fn registry_client() -> Arc<dyn types_registry_sdk::TypesRegistryClient> {
+    let boolean = GtsTypeSchema::try_new(
+        GtsTypeId::new(BOOL),
+        json!({ "$id": format!("gts://{BOOL}"), "type": "boolean" }),
+        None,
+        None,
+    )
+    .expect("fixture schema is a valid root type");
+    Arc::new(
+        types_registry_sdk::testing::MockTypesRegistryClient::new().with_type_schemas([boolean]),
+    )
+}
+
+/// The catalogue the resolution tests run over, and beside it what the real
+/// registry also holds: the abstract base every setting derives from, one
+/// declared setting as the registrar registers it, and a module's value type.
 pub fn resolution_catalogue() -> FakeSource {
+    let declared = SettingKey::parse(DECLARED_SETTING).expect("a setting key");
     FakeSource::default()
+        .with_type(
+            settings_service_sdk::gts::SETTING_TYPE_BASE,
+            settings_service_sdk::gts::setting_type_base_schema(),
+        )
+        .with_derived_type(
+            DECLARED_SETTING,
+            crate::infra::setting_type_registrar::setting_type_schema(&declared, BOOL),
+        )
+        .with_type(
+            MODULE_TYPE,
+            json!({ "$id": format!("gts://{MODULE_TYPE}"), "type": "integer", "minimum": 0 }),
+        )
         .with_type(
             BOOL,
             json!({ "$id": format!("gts://{BOOL}"), "type": "boolean" }),
@@ -526,6 +751,9 @@ pub struct ResolutionHarness {
     pub hierarchy: Arc<FakeHierarchy>,
     pub cache: Arc<EffectiveCache>,
     pub resolver: Arc<ValueResolver<DeclarationRepo, ValueRepo, AccessRepo>>,
+    /// The platform scope the resolver asks for the root tenant, which a test
+    /// can take down.
+    pub platform: Arc<SwitchableScope>,
     category_id: Uuid,
 }
 
@@ -544,17 +772,24 @@ impl ResolutionHarness {
         (Self::over(db, Duration::from_secs(30)).await, recorder)
     }
 
+    /// A harness over a file-backed database, with the probe that reads it
+    /// raw.
+    pub async fn probed() -> (Self, Probe) {
+        let (db, probe) = sqlite_provider_probed().await;
+        (Self::over(db, Duration::from_secs(30)).await, probe)
+    }
+
     async fn over(db: Arc<DBProvider<DbError>>, ttl: Duration) -> Self {
         let tree = Tree::new();
         let hierarchy = Arc::new(tree.hierarchy());
         let cache = Arc::new(EffectiveCache::new(ttl));
-        let platform: Arc<dyn PlatformScope> = Arc::new(FixedScope(tree.root));
+        let platform = Arc::new(SwitchableScope::new(tree.root));
         let resolver = Arc::new(ValueResolver::new(
             DeclarationRepo,
             ValueRepo,
             AccessRepo,
             Arc::clone(&hierarchy) as Arc<dyn crate::domain::resolution::TenantHierarchy>,
-            Arc::clone(&platform),
+            Arc::clone(&platform) as Arc<dyn PlatformScope>,
             Arc::new(GtsTypeValidator::new(resolution_catalogue())),
             Arc::clone(&cache),
         ));
@@ -580,6 +815,7 @@ impl ResolutionHarness {
             hierarchy,
             cache,
             resolver,
+            platform,
             category_id: category.id,
         }
     }
@@ -633,6 +869,46 @@ impl ResolutionHarness {
                     licence_feature: None,
                     display_name: Some(display_name.to_owned()),
                     description: None,
+                    created_by: "test".to_owned(),
+                },
+            )
+            .await
+            .expect("declaration")
+            .id
+    }
+
+    /// Declare a public setting carrying a `description`, the free-text field
+    /// `declare` leaves unset.
+    pub async fn declare_described(
+        &self,
+        name: &str,
+        scope_class: &str,
+        default: Value,
+        description: &str,
+    ) -> Uuid {
+        let conn = self.db.conn().expect("connection");
+        DeclarationRepo
+            .insert(
+                &conn,
+                &AccessScope::allow_all(),
+                DeclarationDraft {
+                    key: self.key(name).to_string(),
+                    leaf_slug: name.to_owned(),
+                    value_type_id: BOOL.to_owned(),
+                    category_id: self.category_id,
+                    default_value: default,
+                    scope_class: scope_class.to_owned(),
+                    mode: "standard".to_owned(),
+                    requires_step_up: true,
+                    anonymous_exposable: false,
+                    domain_affinity: None,
+                    has_secret_trait: false,
+                    data_classification: "public".to_owned(),
+                    source: "module_contributed".to_owned(),
+                    owner_module: Some("test".to_owned()),
+                    licence_feature: None,
+                    display_name: None,
+                    description: Some(description.to_owned()),
                     created_by: "test".to_owned(),
                 },
             )
@@ -811,7 +1087,7 @@ impl ResolutionHarness {
                 &conn,
                 &AccessScope::allow_all(),
                 declaration_id,
-                "retired",
+                DeclarationStatus::Retired,
                 None,
             )
             .await
@@ -896,6 +1172,74 @@ impl ResolutionHarness {
         .await;
     }
 
+    /// The declaration row, as the domain reads it.
+    pub async fn load_declaration(&self, id: Uuid) -> crate::domain::declaration::Declaration {
+        let conn = self.db.conn().expect("connection");
+        let scope = AccessScope::allow_all();
+        DeclarationRepo
+            .find(
+                &conn,
+                &scope,
+                &crate::domain::category::visibility::domain_visibility(&scope),
+                id,
+            )
+            .await
+            .expect("lookup")
+            .expect("row")
+    }
+
+    /// A secret row carrying a subject, inserted through the entity: the write
+    /// API is subject-less, so this is the only way such a row exists here.
+    pub async fn set_subject_secret(&self, declaration_id: Uuid, tenant: Uuid, secret_ref: &str) {
+        use sea_orm::ActiveValue::Set;
+        let conn = self.db.conn().expect("connection");
+        let at = time::OffsetDateTime::now_utc();
+        let active = crate::infra::storage::entity::setting_value::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            declaration_id: Set(declaration_id),
+            tenant_id: Set(tenant),
+            subject_type: Set(Some(crate::domain::stepup::USER_SUBJECT_TYPE.to_owned())),
+            subject_id: Set(Some("subject-1".to_owned())),
+            value: Set(None),
+            secret_ref: Set(Some(secret_ref.to_owned())),
+            data_classification: Set("secret".to_owned()),
+            needs_review: Set(false),
+            needs_review_detail: Set(None),
+            last_change_at: Set(at),
+            created_at: Set(at),
+            updated_at: Set(at),
+            set_by: Set("subject-1".to_owned()),
+            set_by_tenant: Set(None),
+        };
+        toolkit_db::secure::secure_insert::<crate::infra::storage::entity::setting_value::Entity>(
+            active,
+            &AccessScope::allow_all(),
+            &conn,
+        )
+        .await
+        .expect("subject row");
+    }
+
+    /// A staged secret for a tenant, as a stage leaves it.
+    pub async fn stage_secret(&self, declaration_id: Uuid, tenant: Uuid, secret_ref: &str) {
+        use crate::domain::secrets::pending::{PendingSecretDraft, PendingSecretRepository};
+        let conn = self.db.conn().expect("connection");
+        crate::infra::storage::pending_secret_repo::PendingSecretRepo
+            .insert(
+                &conn,
+                &AccessScope::allow_all(),
+                PendingSecretDraft {
+                    declaration_id,
+                    tenant_id: tenant,
+                    subject_id: "subject-1".to_owned(),
+                    secret_ref: secret_ref.to_owned(),
+                    expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(10),
+                },
+            )
+            .await
+            .expect("staged");
+    }
+
     /// The row as the writer leaves it, `classification` denormalized from
     /// the declaration onto it — the column the corpus and the masking rules
     /// read.
@@ -922,10 +1266,45 @@ impl ResolutionHarness {
                     needs_review: flagged,
                     needs_review_detail: flagged.then(|| "no longer validates".to_owned()),
                     set_by: format!("admin-of-{tenant}"),
+                    // A row the repository inserts directly records no setter
+                    // tenant: what an older release left, which the boundary
+                    // withholds from every reader but a platform administrator.
+                    set_by_tenant: None,
                 },
             )
             .await
             .expect("value row");
+    }
+
+    /// A row attached to a subject: the subject track, which a read naming no
+    /// subject never sees.
+    pub async fn set_for_subject(&self, declaration_id: Uuid, tenant: Uuid, value: Value) {
+        let conn = self.db.conn().expect("connection");
+        let at = crate::infra::storage::clock::now();
+        let active = crate::infra::storage::entity::setting_value::ActiveModel {
+            id: sea_orm::ActiveValue::Set(Uuid::new_v4()),
+            declaration_id: sea_orm::ActiveValue::Set(declaration_id),
+            tenant_id: sea_orm::ActiveValue::Set(tenant),
+            subject_type: sea_orm::ActiveValue::Set(Some("user".to_owned())),
+            subject_id: sea_orm::ActiveValue::Set(Some("u-1".to_owned())),
+            value: sea_orm::ActiveValue::Set(Some(value)),
+            secret_ref: sea_orm::ActiveValue::Set(None),
+            data_classification: sea_orm::ActiveValue::Set("public".to_owned()),
+            needs_review: sea_orm::ActiveValue::Set(false),
+            needs_review_detail: sea_orm::ActiveValue::Set(None),
+            last_change_at: sea_orm::ActiveValue::Set(at),
+            created_at: sea_orm::ActiveValue::Set(at),
+            updated_at: sea_orm::ActiveValue::Set(at),
+            set_by: sea_orm::ActiveValue::Set("subject-admin".to_owned()),
+            set_by_tenant: sea_orm::ActiveValue::Set(None),
+        };
+        toolkit_db::secure::secure_insert::<crate::infra::storage::entity::setting_value::Entity>(
+            active,
+            &AccessScope::allow_all(),
+            &conn,
+        )
+        .await
+        .expect("subject row");
     }
 
     pub async fn resolve(
@@ -992,6 +1371,9 @@ impl crate::domain::stepup::StepUpVerifier for FixedStepUp {
     }
 }
 
+/// The database and the declaration a [`RecordingSecrets`] probe looks for.
+pub type RowProbe = (Arc<DBProvider<DbError>>, Uuid);
+
 /// A Secret Manager that keeps plaintext in memory under deterministic
 /// references and remembers what it was asked to release.
 #[derive(Default)]
@@ -1003,6 +1385,18 @@ pub struct RecordingSecrets {
     /// The next store lands in the store and answers with a failure: the
     /// ambiguous outcome of a network that dropped the response.
     pub lose_next_answer: std::sync::atomic::AtomicBool,
+    /// A database and a declaration id: every `delete_secret` then records
+    /// whether the declaration row was still there when the release ran.
+    pub row_probe: Mutex<Option<RowProbe>>,
+    /// What the probe saw at each release, in order.
+    pub row_present_at_release: Mutex<Vec<bool>>,
+    /// A database the store answers a read through, as the Credential Store
+    /// of this process does through its own: every read asks it for a
+    /// connection first, which a task that holds a transaction is refused.
+    pub beside: Mutex<Option<Arc<DBProvider<DbError>>>>,
+    /// A value row written while the next read is answered: the credential an
+    /// administrator sets in the middle of somebody else's reads.
+    pub written_during_next_read: Mutex<Option<crate::domain::value::ValueDraft>>,
 }
 
 impl RecordingSecrets {
@@ -1031,6 +1425,18 @@ impl RecordingSecrets {
     pub fn lose_next_answer(&self) {
         self.lose_next_answer
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Answer every read through a connection of `db`, the way the Credential
+    /// Store of this process answers through its own database.
+    pub fn answer_through(&self, db: Arc<DBProvider<DbError>>) {
+        *self.beside.lock().expect("secrets lock") = Some(db);
+    }
+
+    /// Write `row` while the next read is answered. Needs
+    /// [`Self::answer_through`].
+    pub fn write_during_next_read(&self, row: crate::domain::value::ValueDraft) {
+        *self.written_during_next_read.lock().expect("secrets lock") = Some(row);
     }
 
     /// Make every operation fail as unavailable from now on.
@@ -1089,6 +1495,28 @@ impl crate::domain::ports::SecretManager for RecordingSecrets {
         secret_ref: &str,
     ) -> Result<SecretString, DomainError> {
         self.check()?;
+        let beside = self.beside.lock().expect("secrets lock").clone();
+        if let Some(db) = beside {
+            // The store's own connection. Asked for inside a transaction it
+            // is refused, and the store then cannot answer.
+            let conn = db.conn().map_err(|err| DomainError::Unavailable {
+                detail: format!("the fake store has no connection: {err}"),
+            })?;
+            let written = self
+                .written_during_next_read
+                .lock()
+                .expect("secrets lock")
+                .take();
+            if let Some(row) = written {
+                crate::domain::value::ValueRepository::insert(
+                    &crate::infra::storage::value_repo::ValueRepo,
+                    &conn,
+                    &AccessScope::allow_all(),
+                    row,
+                )
+                .await?;
+            }
+        }
         self.entries
             .lock()
             .expect("secrets lock")
@@ -1107,6 +1535,24 @@ impl crate::domain::ports::SecretManager for RecordingSecrets {
         secret_ref: &str,
     ) -> Result<(), DomainError> {
         self.check()?;
+        let probe = self.row_probe.lock().expect("secrets lock").clone();
+        if let Some((db, id)) = probe {
+            let conn = db.conn().expect("connection");
+            let scope = AccessScope::allow_all();
+            let row = DeclarationRepo
+                .find(
+                    &conn,
+                    &scope,
+                    &crate::domain::category::visibility::domain_visibility(&scope),
+                    id,
+                )
+                .await
+                .expect("lookup");
+            self.row_present_at_release
+                .lock()
+                .expect("secrets lock")
+                .push(row.is_some());
+        }
         self.entries
             .lock()
             .expect("secrets lock")
@@ -1181,6 +1627,17 @@ impl authz_resolver_sdk::AuthZResolverApi for AllowAll {
             context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A policy decision point that allows every action but the one that unmasks
@@ -1206,6 +1663,17 @@ impl authz_resolver_sdk::AuthZResolverApi for AllowButMasked {
             decision: request.action.name != "read_unmasked",
             context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -1233,6 +1701,49 @@ impl authz_resolver_sdk::AuthZResolverApi for AllowButValues {
             context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// A policy decision point that allows every action but one: the per-action
+/// denial a surface that asks two decisions needs to prove each is asked.
+struct DenyAction(&'static str);
+
+#[async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for DenyAction {
+    async fn evaluate(
+        &self,
+        _ctx: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::models::EvaluationRequest,
+    ) -> Result<
+        authz_resolver_sdk::models::EvaluationResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        Ok(authz_resolver_sdk::models::EvaluationResponse {
+            decision: request.action.name != self.0,
+            context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A policy decision point that denies everything.
@@ -1253,6 +1764,173 @@ impl authz_resolver_sdk::AuthZResolverApi for DenyAll {
             context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// A policy decision point that cannot be reached: every evaluation fails.
+pub struct UnreachablePdp;
+
+#[async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for UnreachablePdp {
+    async fn evaluate(
+        &self,
+        _ctx: toolkit_security::PlatformSecurityContext,
+        _request: authz_resolver_sdk::models::EvaluationRequest,
+    ) -> Result<
+        authz_resolver_sdk::models::EvaluationResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        Err(toolkit::api::canonical_prelude::CanonicalError::service_unavailable().create())
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// A policy decision point that allows with a native group predicate the
+/// enforcer never advertised: the decision arrives and its constraints cannot
+/// be compiled.
+pub struct UncompilablePdp;
+
+#[async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for UncompilablePdp {
+    async fn evaluate(
+        &self,
+        _ctx: toolkit_security::PlatformSecurityContext,
+        _request: authz_resolver_sdk::models::EvaluationRequest,
+    ) -> Result<
+        authz_resolver_sdk::models::EvaluationResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        use authz_resolver_sdk::{Constraint, InGroupPredicate, Predicate};
+        Ok(authz_resolver_sdk::models::EvaluationResponse {
+            decision: true,
+            context: authz_resolver_sdk::models::EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::InGroup(InGroupPredicate::new(
+                        toolkit_security::pep_properties::RESOURCE_ID,
+                        [Uuid::from_u128(1)],
+                    ))],
+                }],
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// An enforcer over a policy decision point that denies everything.
+pub fn denying_enforcer() -> crate::api::authz::PermissionEnforcer {
+    crate::api::authz::PermissionEnforcer::over(authz_resolver_sdk::PolicyEnforcer::new(Arc::new(
+        DenyAll,
+    )))
+}
+
+/// An enforcer over a policy decision point that allows everything.
+pub fn allowing_enforcer() -> crate::api::authz::PermissionEnforcer {
+    crate::api::authz::PermissionEnforcer::over(authz_resolver_sdk::PolicyEnforcer::new(Arc::new(
+        AllowAll,
+    )))
+}
+
+/// A policy decision point that allows everything, with no constraint, and
+/// keeps every request it was asked: what a caller asked the enforcer, as the
+/// decision point received it.
+#[derive(Default)]
+pub struct RecordingPdp {
+    asked: Mutex<Vec<authz_resolver_sdk::models::EvaluationRequest>>,
+}
+
+impl RecordingPdp {
+    /// The requests asked since the last call, in the order they were asked.
+    pub fn take(&self) -> Vec<authz_resolver_sdk::models::EvaluationRequest> {
+        std::mem::take(
+            &mut *self
+                .asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+#[async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for RecordingPdp {
+    async fn evaluate(
+        &self,
+        _ctx: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::models::EvaluationRequest,
+    ) -> Result<
+        authz_resolver_sdk::models::EvaluationResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
+        Ok(authz_resolver_sdk::models::EvaluationResponse {
+            decision: true,
+            context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// An enforcer over `pdp`.
+pub fn enforcer_over(pdp: &Arc<RecordingPdp>) -> crate::api::authz::PermissionEnforcer {
+    let pdp: Arc<dyn authz_resolver_sdk::AuthZResolverApi> = pdp.clone();
+    crate::api::authz::PermissionEnforcer::over(authz_resolver_sdk::PolicyEnforcer::new(pdp))
+}
+
+/// An enforcer over a policy decision point that cannot be reached.
+pub fn unreachable_enforcer() -> crate::api::authz::PermissionEnforcer {
+    crate::api::authz::PermissionEnforcer::over(authz_resolver_sdk::PolicyEnforcer::new(Arc::new(
+        UnreachablePdp,
+    )))
+}
+
+/// An enforcer whose decision arrives with constraints that cannot be compiled.
+pub fn uncompilable_enforcer() -> crate::api::authz::PermissionEnforcer {
+    crate::api::authz::PermissionEnforcer::over(authz_resolver_sdk::PolicyEnforcer::new(Arc::new(
+        UncompilablePdp,
+    )))
 }
 
 /// What a request answered with: the status, the decoded body, and the two
@@ -1260,11 +1938,66 @@ impl authz_resolver_sdk::AuthZResolverApi for DenyAll {
 pub struct Answer {
     pub status: axum::http::StatusCode,
     pub body: Value,
+    /// The response body exactly as sent, for the tests that compare two
+    /// answers byte for byte or whose body is not JSON.
+    pub raw: String,
     pub etag: Option<String>,
     pub location: Option<String>,
     /// Every response header as text, for the ones a test reads by name —
     /// the RFC 9470 challenge among them.
     pub headers: HashMap<String, String>,
+}
+
+/// A directory that lists nobody: every user of a history page reads `unknown`.
+struct NobodyDirectory;
+
+#[async_trait]
+impl crate::infra::actor_names::ActorDirectory for NobodyDirectory {
+    async fn list_users(
+        &self,
+        _ctx: &SecurityContext,
+        _tenant_id: Uuid,
+        _query: account_management_sdk::ListUsersQuery,
+    ) -> Result<
+        toolkit_odata::Page<account_management_sdk::IdpUser>,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        Ok(toolkit_odata::Page::new(
+            Vec::new(),
+            toolkit_odata::PageInfo {
+                next_cursor: None,
+                prev_cursor: None,
+                limit: 200,
+            },
+        ))
+    }
+}
+
+/// A hub without Account Management: no directory is there to ask, and a lookup
+/// that reached it would be a defect.
+pub struct UnavailableDirectory;
+
+#[async_trait]
+impl crate::infra::actor_names::ActorDirectory for UnavailableDirectory {
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    async fn list_users(
+        &self,
+        _ctx: &SecurityContext,
+        _tenant_id: Uuid,
+        _query: account_management_sdk::ListUsersQuery,
+    ) -> Result<
+        toolkit_odata::Page<account_management_sdk::IdpUser>,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        panic!("an unavailable directory is never asked");
+    }
+}
+
+fn nobody() -> Arc<dyn crate::infra::actor_names::ActorDirectory> {
+    Arc::new(NobodyDirectory)
 }
 
 /// The gear's read surface, registered exactly as the gear registers it and
@@ -1285,6 +2018,18 @@ pub struct RestHarness {
     /// What the write path published, for the tests that assert the event as
     /// well as the answer.
     pub published: Arc<RecordingPublisher>,
+    /// The setting types the declaration admin registered.
+    pub registrar: Arc<RecordingRegistrar>,
+
+    /// The raw view of the database, on a harness built with
+    /// [`RestHarness::probed`].
+    pub probe: Option<Probe>,
+    /// What the enforcement points counted, for the tests that assert a
+    /// refusal is — or is not — an authorization denial.
+    pub security: Arc<RecordingSecurityMetrics>,
+    /// The operations the surface registered, for the tests that read a
+    /// route's declaration rather than its answer.
+    pub openapi: toolkit::api::OpenApiRegistryImpl,
     router: axum::Router,
 }
 
@@ -1292,25 +2037,113 @@ impl RestHarness {
     /// Build the surface over a fresh database, with every authorization
     /// decision allowed and a step-up assertion that passes.
     pub async fn new() -> Self {
-        Self::build(Arc::new(AllowAll), Arc::new(FixedStepUp::verified())).await
+        Self::build(
+            Arc::new(AllowAll),
+            Arc::new(FixedStepUp::verified()),
+            nobody(),
+        )
+        .await
+    }
+
+    /// The same surface with a policy decision point supplied by the test.
+    pub async fn with_pdp(pdp: Arc<dyn authz_resolver_sdk::AuthZResolverApi>) -> Self {
+        Self::build(pdp, Arc::new(FixedStepUp::verified()), nobody()).await
+    }
+
+    /// The same surface with a directory the test scripts, for the history
+    /// tests that read actor names.
+    pub async fn with_directory(
+        directory: Arc<dyn crate::infra::actor_names::ActorDirectory>,
+    ) -> Self {
+        Self::build(
+            Arc::new(AllowAll),
+            Arc::new(FixedStepUp::verified()),
+            directory,
+        )
+        .await
+    }
+
+    /// The same surface whose declaration admin cannot reach the type
+    /// registry: every answer that needs a type's schema or traits is the
+    /// validator being unavailable.
+    pub async fn with_unavailable_registry() -> Self {
+        Self::build_with(
+            Arc::new(AllowAll),
+            Arc::new(FixedStepUp::verified()),
+            FakeSource {
+                unavailable: true,
+                ..resolution_catalogue()
+            },
+        )
+        .await
+    }
+
+    /// The same surface whose declaration admin asks a types registry client
+    /// about a value type, so the adapter over the registry is part of what a
+    /// request exercises — as it is in the gear — and not the hand-built
+    /// catalogue standing in for both.
+    pub async fn with_registry(registry: Arc<dyn types_registry_sdk::TypesRegistryClient>) -> Self {
+        Self::build_with(
+            Arc::new(AllowAll),
+            Arc::new(FixedStepUp::verified()),
+            registry,
+        )
+        .await
     }
 
     /// The same surface with every authorization decision denied, for the
     /// tests that assert the gate rather than what is behind it.
     pub async fn denying() -> Self {
-        Self::build(Arc::new(DenyAll), Arc::new(FixedStepUp::verified())).await
+        Self::build(
+            Arc::new(DenyAll),
+            Arc::new(FixedStepUp::verified()),
+            nobody(),
+        )
+        .await
+    }
+
+    /// The same surface with one action denied and every other allowed.
+    pub async fn denying_action(action: &'static str) -> Self {
+        Self::build(
+            Arc::new(DenyAction(action)),
+            Arc::new(FixedStepUp::verified()),
+            nobody(),
+        )
+        .await
     }
 
     /// The same surface for a caller that may read but may not see `pii`
     /// values unmasked.
     pub async fn without_pii_entitlement() -> Self {
-        Self::build(Arc::new(AllowButMasked), Arc::new(FixedStepUp::verified())).await
+        Self::build(
+            Arc::new(AllowButMasked),
+            Arc::new(FixedStepUp::verified()),
+            nobody(),
+        )
+        .await
+    }
+
+    /// The masked-caller surface over a scripted directory.
+    pub async fn without_pii_entitlement_with_directory(
+        directory: Arc<dyn crate::infra::actor_names::ActorDirectory>,
+    ) -> Self {
+        Self::build(
+            Arc::new(AllowButMasked),
+            Arc::new(FixedStepUp::verified()),
+            directory,
+        )
+        .await
     }
 
     /// The same surface for a caller that may read categories and
     /// declarations but not values.
     pub async fn without_value_read() -> Self {
-        Self::build(Arc::new(AllowButValues), Arc::new(FixedStepUp::verified())).await
+        Self::build(
+            Arc::new(AllowButValues),
+            Arc::new(FixedStepUp::verified()),
+            nobody(),
+        )
+        .await
     }
 
     /// The same surface where the caller's last re-authentication is too old,
@@ -1321,6 +2154,7 @@ impl RestHarness {
             Arc::new(FixedStepUp::refusing(
                 crate::domain::stepup::StepUpRefusal::Stale,
             )),
+            nobody(),
         )
         .await
     }
@@ -1328,16 +2162,102 @@ impl RestHarness {
     async fn build(
         pdp: Arc<dyn authz_resolver_sdk::AuthZResolverApi>,
         step_up: Arc<dyn crate::domain::stepup::StepUpVerifier>,
+        directory: Arc<dyn crate::infra::actor_names::ActorDirectory>,
     ) -> Self {
-        let inner = ResolutionHarness::new().await;
-        let enforcer = Arc::new(authz_resolver_sdk::PolicyEnforcer::new(pdp));
+        Self::build_over(
+            ResolutionHarness::new().await,
+            None,
+            pdp,
+            step_up,
+            resolution_catalogue(),
+            directory,
+        )
+    }
+
+    async fn build_with(
+        pdp: Arc<dyn authz_resolver_sdk::AuthZResolverApi>,
+        step_up: Arc<dyn crate::domain::stepup::StepUpVerifier>,
+        admin_catalogue: impl SchemaSource + 'static,
+    ) -> Self {
+        Self::build_over(
+            ResolutionHarness::new().await,
+            None,
+            pdp,
+            step_up,
+            admin_catalogue,
+            nobody(),
+        )
+    }
+
+    /// The same surface over a file-backed database a test can also read and
+    /// rewrite raw, through [`RestHarness::probe_query`] and
+    /// [`RestHarness::probe_exec`].
+    pub async fn probed() -> Self {
+        Self::probed_with_directory(nobody()).await
+    }
+
+    /// The probed surface with a directory the test scripts.
+    pub async fn probed_with_directory(
+        directory: Arc<dyn crate::infra::actor_names::ActorDirectory>,
+    ) -> Self {
+        let (inner, probe) = ResolutionHarness::probed().await;
+        Self::build_over(
+            inner,
+            Some(probe),
+            Arc::new(AllowAll),
+            Arc::new(FixedStepUp::verified()),
+            resolution_catalogue(),
+            directory,
+        )
+    }
+
+    /// A raw query against the probed database. An error — a column that
+    /// does not exist yet — is the caller's to read as an absence.
+    pub async fn probe_query(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<sea_orm::QueryResult>, sea_orm::DbErr> {
+        use sea_orm::ConnectionTrait as _;
+        let probe = self.probe.as_ref().expect("a probed harness");
+        probe
+            .raw
+            .query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Sqlite,
+                sql.to_owned(),
+            ))
+            .await
+    }
+
+    /// A raw statement against the probed database.
+    pub async fn probe_exec(&self, sql: &str) {
+        use sea_orm::ConnectionTrait as _;
+        let probe = self.probe.as_ref().expect("a probed harness");
+        probe
+            .raw
+            .execute_unprepared(sql)
+            .await
+            .expect("the probe statement applies");
+    }
+
+    fn build_over(
+        inner: ResolutionHarness,
+        probe: Option<Probe>,
+        pdp: Arc<dyn authz_resolver_sdk::AuthZResolverApi>,
+        step_up: Arc<dyn crate::domain::stepup::StepUpVerifier>,
+        admin_catalogue: impl SchemaSource + 'static,
+        directory: Arc<dyn crate::infra::actor_names::ActorDirectory>,
+    ) -> Self {
+        *inner.hierarchy.connection_guard.lock().expect("lock") = Some(Arc::clone(&inner.db));
+        let enforcer = Arc::new(crate::api::authz::PermissionEnforcer::over(
+            authz_resolver_sdk::PolicyEnforcer::new(pdp),
+        ));
         let openapi = toolkit::api::OpenApiRegistryImpl::new();
         let search = Arc::new(crate::domain::search::service::SearchService::new(
             crate::infra::storage::search_repo::SearchRepo::new(inner.db.db().backend()),
         ));
         let categories = Arc::new(crate::domain::category::CategoryService::new(
             crate::infra::storage::category_repo::CategoryRepo,
-            crate::infra::storage::audit_store::AuditStore,
+            crate::infra::storage::audit_store::AuditStore::default(),
         ));
         let router = crate::api::rest::routes::register_routes(
             axum::Router::new(),
@@ -1347,12 +2267,19 @@ impl RestHarness {
             Arc::clone(&inner.db),
             Arc::clone(&enforcer),
         );
+        let names = Arc::new(
+            crate::infra::actor_names::ActorNameResolver::with_directory(
+                directory,
+                Arc::new(crate::domain::ports::NoActorNameMetrics),
+            ),
+        );
         let router = crate::api::rest::setting_routes::register_routes(
             router,
             &openapi,
             Arc::clone(&inner.resolver),
             Arc::clone(&inner.db),
             Arc::clone(&enforcer),
+            names,
         );
         let router = crate::api::rest::search_routes::register_routes(
             router,
@@ -1365,7 +2292,7 @@ impl RestHarness {
         let access = Arc::new(crate::domain::access::AccessService::new(
             crate::infra::storage::declaration_repo::DeclarationRepo,
             crate::infra::storage::access_repo::AccessRepo,
-            crate::infra::storage::audit_store::AuditStore,
+            crate::infra::storage::audit_store::AuditStore::default(),
             Arc::clone(&inner.hierarchy) as Arc<dyn TenantHierarchy>,
             Arc::new(FixedScope(inner.tree.root)) as Arc<dyn PlatformScope>,
             Arc::clone(&inner.cache),
@@ -1387,30 +2314,36 @@ impl RestHarness {
             Arc::clone(&types),
         ));
         let step_up_for_writes = Arc::clone(&step_up);
+        let registrar = Arc::new(RecordingRegistrar::default());
+        // The admin releases through the very store the harness exposes.
+        let secrets = Arc::new(RecordingSecrets::default());
         let admin = Arc::new(crate::domain::declaration::DeclarationAdmin::new(
             crate::infra::storage::declaration_repo::DeclarationRepo,
             crate::infra::storage::category_repo::CategoryRepo,
             crate::infra::storage::value_repo::ValueRepo,
             Arc::new(crate::infra::type_validator::GtsTypeValidator::new(
-                resolution_catalogue(),
+                admin_catalogue,
             )),
-            Arc::new(RecordingRegistrar::default()),
+            Arc::clone(&registrar) as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
             step_up,
-            crate::infra::storage::audit_store::AuditStore,
+            crate::infra::storage::audit_store::AuditStore::default(),
             Arc::clone(&inner.cache),
+            crate::infra::storage::pending_secret_repo::PendingSecretRepo,
+            Arc::clone(&secrets) as Arc<dyn crate::domain::ports::SecretManager>,
+            Arc::new(crate::domain::ports::NoMetrics),
         ));
         let router = crate::api::rest::declaration_routes::register_routes(
             router,
             &openapi,
             declarations,
             admin,
+            Arc::clone(&inner.resolver),
             Arc::clone(&inner.db),
             Arc::clone(&enforcer),
         );
         // The write surface. Every port behind it is doubled except the
         // repositories and the audit store, which run for real against the
         // same database the reads use.
-        let secrets = Arc::new(RecordingSecrets::default());
         let published = Arc::new(RecordingPublisher::default());
         let coordinator = write_coordinator(
             &inner,
@@ -1424,10 +2357,19 @@ impl RestHarness {
             coordinator,
             enforcer,
         );
+        // The security-metrics port beside the enforcer, for every handler.
+        let security = Arc::new(RecordingSecurityMetrics::default());
+        let router = router.layer(axum::Extension(
+            Arc::clone(&security) as Arc<dyn crate::domain::ports::SecurityMetrics>
+        ));
         Self {
             inner,
             secrets,
             published,
+            registrar,
+            probe,
+            security,
+            openapi,
             router,
         }
     }
@@ -1464,7 +2406,38 @@ impl RestHarness {
         caller: SecurityContext,
     ) -> Answer {
         let body = body.map(|json| serde_json::to_vec(&json).expect("serializes"));
-        self.dispatch(method, uri, body, if_match, caller).await
+        self.dispatch(
+            method,
+            uri,
+            body,
+            if_match,
+            caller,
+            Some("application/json"),
+            None,
+        )
+        .await
+    }
+
+    /// The same as `send`, carrying the given `x-request-id`: what an audit
+    /// record and a log line must echo.
+    pub async fn send_with_request_id(
+        &self,
+        method: &str,
+        uri: &str,
+        if_match: Option<&str>,
+        caller: Uuid,
+        request_id: &str,
+    ) -> Answer {
+        self.dispatch(
+            method,
+            uri,
+            None,
+            if_match,
+            context_for(caller),
+            None,
+            Some(request_id),
+        )
+        .await
     }
 
     /// The same, with the body sent as the exact text given — for a request
@@ -1484,10 +2457,37 @@ impl RestHarness {
             Some(body.as_bytes().to_vec()),
             if_match,
             context_for(caller),
+            Some("application/json"),
+            None,
         )
         .await
     }
 
+    /// The same, with the body's exact text and the `Content-Type` the test
+    /// names — `None` sends none — for the requests whose framing is the point.
+    pub async fn send_with_content_type(
+        &self,
+        method: &str,
+        uri: &str,
+        body: &str,
+        content_type: Option<&str>,
+        caller: Uuid,
+    ) -> Answer {
+        self.dispatch(
+            method,
+            uri,
+            Some(body.as_bytes().to_vec()),
+            None,
+            context_for(caller),
+            content_type,
+            None,
+        )
+        .await
+    }
+
+    /// One request through the router; the framing headers (`Content-Type`, `x-request-id`)
+    /// are each optional, whence the argument count.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         method: &str,
@@ -1495,14 +2495,21 @@ impl RestHarness {
         body: Option<Vec<u8>>,
         if_match: Option<&str>,
         caller: SecurityContext,
+        content_type: Option<&str>,
+        request_id: Option<&str>,
     ) -> Answer {
         use tower::ServiceExt as _;
         let mut builder = axum::http::Request::builder().method(method).uri(uri);
-        if body.is_some() {
-            builder = builder.header("content-type", "application/json");
+        if body.is_some()
+            && let Some(content_type) = content_type
+        {
+            builder = builder.header("content-type", content_type);
         }
         if let Some(tag) = if_match {
             builder = builder.header("if-match", tag);
+        }
+        if let Some(request_id) = request_id {
+            builder = builder.header("x-request-id", request_id);
         }
         let payload = body.map_or_else(axum::body::Body::empty, axum::body::Body::from);
         let mut request = builder.body(payload).expect("a well-formed request");
@@ -1537,10 +2544,12 @@ impl RestHarness {
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .expect("a bounded body");
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Answer {
             status,
             body,
+            raw,
             etag,
             location,
             headers,
@@ -1566,6 +2575,7 @@ impl RestHarness {
                     tenant_id: tenant,
                     access,
                     set_by: "an ancestor's administrator".to_owned(),
+                    set_by_tenant: None,
                 },
                 None,
             )
@@ -1600,7 +2610,7 @@ pub fn write_coordinator(
         Arc::new(crate::infra::type_validator::GtsTypeValidator::new(
             resolution_catalogue(),
         )),
-        crate::infra::storage::audit_store::AuditStore,
+        crate::infra::storage::audit_store::AuditStore::default(),
         step_up,
         secrets as Arc<dyn crate::domain::ports::SecretManager>,
         crate::infra::storage::pending_secret_repo::PendingSecretRepo,
@@ -1610,6 +2620,7 @@ pub fn write_coordinator(
     Arc::new(crate::infra::value_writes::WriteCoordinator::new(
         Arc::clone(&inner.db),
         writer,
+        crate::infra::storage::audit_store::AuditStore::default(),
     ))
 }
 
@@ -1636,4 +2647,349 @@ pub fn service_context_for(tenant: Uuid) -> SecurityContext {
         .subject_type("gts.cf.core.security.subject_service.v1~")
         .build()
         .expect("context")
+}
+
+// ---------------------------------------------------------------------------
+// Recording doubles of the metrics ports: what the production code reports,
+// as static labels and numbers, in order.
+// ---------------------------------------------------------------------------
+
+/// Records what the lifecycle passes publish, in order.
+#[derive(Default)]
+pub struct RecordingLifecycleMetrics {
+    pub review: Mutex<Vec<(&'static str, u64)>>,
+    pub retention: Mutex<Vec<(&'static str, u64)>>,
+    pub up: Mutex<Vec<bool>>,
+    pub declarations: Mutex<Vec<(&'static str, &'static str, u64)>>,
+    pub values: Mutex<Vec<(&'static str, &'static str, u64)>>,
+}
+
+impl crate::domain::ports::LifecycleMetrics for RecordingLifecycleMetrics {
+    fn needs_review(&self, source: DeclarationSource, count: u64) {
+        self.review
+            .lock()
+            .expect("lock")
+            .push((source.as_str(), count));
+    }
+
+    fn retention_pass(&self, result: RetentionResult, pruned: u64) {
+        self.retention
+            .lock()
+            .expect("lock")
+            .push((result.as_str(), pruned));
+    }
+
+    fn service_up(&self, up: bool) {
+        self.up.lock().expect("lock").push(up);
+    }
+
+    fn declarations(&self, source: DeclarationSource, status: DeclarationStatus, count: u64) {
+        self.declarations
+            .lock()
+            .expect("lock")
+            .push((source.as_str(), status.as_str(), count));
+    }
+
+    fn values(&self, scope_class: ScopeClass, scope_kind: ScopeKind, count: u64) {
+        self.values
+            .lock()
+            .expect("lock")
+            .push((scope_class.as_str(), scope_kind.as_str(), count));
+    }
+}
+
+/// Records what the write path counts, in order.
+#[derive(Default)]
+pub struct RecordingWriteMetrics {
+    pub writes: Mutex<Vec<&'static str>>,
+    pub step_ups: Mutex<Vec<(StepUpOperation, &'static str)>>,
+    pub changes: Mutex<Vec<(&'static str, &'static str)>>,
+    /// The `result` of every purge release count, in order.
+    pub purge_releases: Mutex<Vec<&'static str>>,
+}
+
+impl crate::domain::ports::WriteMetrics for RecordingWriteMetrics {
+    fn value_write(&self, outcome: Outcome) {
+        self.writes.lock().expect("lock").push(outcome.as_str());
+    }
+
+    fn step_up(&self, operation: StepUpOperation, result: StepUpResult) {
+        self.step_ups
+            .lock()
+            .expect("lock")
+            .push((operation, result.as_str()));
+    }
+
+    fn purge_released(&self) {
+        self.purge_releases.lock().expect("lock").push("ok");
+    }
+
+    fn purge_release_failed(&self) {
+        self.purge_releases.lock().expect("lock").push("failed");
+    }
+
+    fn change(&self, change_type: ChangeType, outcome: Outcome) {
+        self.changes
+            .lock()
+            .expect("lock")
+            .push((change_type.as_str(), outcome.as_str()));
+    }
+}
+
+impl RecordingWriteMetrics {
+    pub fn writes(&self) -> Vec<&'static str> {
+        self.writes.lock().expect("lock").clone()
+    }
+
+    /// Every step-up count as its `(operation, result)` labels, in order.
+    pub fn step_ups(&self) -> Vec<(&'static str, &'static str)> {
+        self.step_ups
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(operation, result)| (operation.label(), *result))
+            .collect()
+    }
+
+    /// The step-up counts of one operation, in order.
+    pub fn step_ups_of(&self, operation: StepUpOperation) -> Vec<&'static str> {
+        self.step_ups
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|(op, _)| *op == operation)
+            .map(|(_, result)| *result)
+            .collect()
+    }
+
+    pub fn changes(&self) -> Vec<(&'static str, &'static str)> {
+        self.changes.lock().expect("lock").clone()
+    }
+}
+
+/// Records what the reader boundary reports, in order.
+#[derive(Default)]
+pub struct RecordingReadMetrics {
+    pub lookups: Mutex<Vec<(&'static str, &'static str)>>,
+    pub reads: Mutex<Vec<(&'static str, &'static str, f64)>>,
+    pub failures: Mutex<Vec<&'static str>>,
+}
+
+impl crate::domain::ports::ReadMetrics for RecordingReadMetrics {
+    fn lookup(&self, result: LookupResult, scope_class: ScopeClass) {
+        self.lookups
+            .lock()
+            .expect("lock")
+            .push((result.as_str(), scope_class.as_str()));
+    }
+
+    fn read(&self, source: ReadSource, scope_class: ScopeClass, seconds: f64) {
+        self.reads
+            .lock()
+            .expect("lock")
+            .push((source.as_str(), scope_class.as_str(), seconds));
+    }
+
+    fn resolve_failure(&self, reason: ResolveFailure) {
+        self.failures.lock().expect("lock").push(reason.as_str());
+    }
+}
+
+impl RecordingReadMetrics {
+    pub fn lookups(&self) -> Vec<(&'static str, &'static str)> {
+        self.lookups.lock().expect("lock").clone()
+    }
+
+    pub fn reads(&self) -> Vec<(&'static str, &'static str, f64)> {
+        self.reads.lock().expect("lock").clone()
+    }
+
+    pub fn failures(&self) -> Vec<&'static str> {
+        self.failures.lock().expect("lock").clone()
+    }
+
+    /// Nothing was recorded at all: no lookup, no duration, no failure.
+    pub fn is_silent(&self) -> bool {
+        self.lookups().is_empty() && self.reads().is_empty() && self.failures().is_empty()
+    }
+}
+
+/// Records what the enforcement points, the secret path and the audit sink
+/// count, in order.
+#[derive(Default)]
+pub struct RecordingSecurityMetrics {
+    pub denials: Mutex<Vec<(&'static str, &'static str)>>,
+    pub secret_uses: Mutex<Vec<&'static str>>,
+    pub audit_events: Mutex<Vec<&'static str>>,
+}
+
+impl crate::domain::ports::SecurityMetrics for RecordingSecurityMetrics {
+    fn authz_denial(&self, operation: Operation, reason: AuthzReason) {
+        self.denials
+            .lock()
+            .expect("lock")
+            .push((operation.as_str(), reason.as_str()));
+    }
+
+    fn secret_use(&self, result: SecretUseResult) {
+        self.secret_uses.lock().expect("lock").push(result.as_str());
+    }
+
+    fn audit_event(&self, kind: AuditKind) {
+        self.audit_events.lock().expect("lock").push(kind.as_str());
+    }
+}
+
+impl RecordingSecurityMetrics {
+    pub fn denials(&self) -> Vec<(&'static str, &'static str)> {
+        self.denials.lock().expect("lock").clone()
+    }
+
+    pub fn secret_uses(&self) -> Vec<&'static str> {
+        self.secret_uses.lock().expect("lock").clone()
+    }
+
+    pub fn audit_events(&self) -> Vec<&'static str> {
+        self.audit_events.lock().expect("lock").clone()
+    }
+}
+
+/// A database that holds no schema at all: every statement against a table
+/// fails, standing in for a store that cannot answer.
+pub async fn schemaless_provider() -> Arc<DBProvider<DbError>> {
+    Arc::new(DBProvider::new(
+        connect_db(
+            "sqlite::memory:",
+            ConnectOpts {
+                max_conns: Some(1),
+                min_conns: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("an empty database"),
+    ))
+}
+
+/// One exported data point: its labels, sorted by name, and its value — a
+/// counter's sum, a gauge's last value, a histogram's observation count.
+pub type ExportedPoint = (Vec<(String, String)>, u64);
+
+/// A meter over a local provider whose in-memory exporter hands back what
+/// the OpenTelemetry bindings recorded: their instrument names, labels and
+/// histogram boundaries, which the recording doubles of the ports never see.
+pub struct ExportedMetrics {
+    provider: SdkMeterProvider,
+    exporter: InMemoryMetricExporter,
+}
+
+impl ExportedMetrics {
+    pub fn new() -> Self {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        Self { provider, exporter }
+    }
+
+    /// The meter a binding is built on.
+    pub fn meter(&self) -> opentelemetry::metrics::Meter {
+        self.provider.meter("settings-service")
+    }
+
+    /// Make this the process's meter provider, so what the gear's own
+    /// bindings record on `opentelemetry::global::meter` is exported here.
+    /// Process-wide: for a test that drives the gear as the runtime does.
+    pub fn install_global(&self) {
+        opentelemetry::global::set_meter_provider(self.provider.clone());
+    }
+
+    /// The name of every histogram that recorded anything, sorted.
+    pub fn histogram_names(&self) -> Vec<String> {
+        self.provider.force_flush().expect("the provider flushes");
+        let exported = self
+            .exporter
+            .get_finished_metrics()
+            .expect("the exporter reads");
+        let mut names: Vec<String> = exported
+            .last()
+            .into_iter()
+            .flat_map(ResourceMetrics::scope_metrics)
+            .flat_map(ScopeMetrics::metrics)
+            .filter(|metric| {
+                matches!(
+                    metric.data(),
+                    AggregatedMetrics::F64(MetricData::Histogram(_))
+                        | AggregatedMetrics::U64(MetricData::Histogram(_))
+                        | AggregatedMetrics::I64(MetricData::Histogram(_))
+                )
+            })
+            .map(|metric| metric.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every point of the instrument `name`, sorted by labels; empty when
+    /// nothing was recorded under that name.
+    pub fn points(&self, name: &str) -> Vec<ExportedPoint> {
+        let mut points: Vec<ExportedPoint> = self
+            .read(name, |data| match data {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
+                    .data_points()
+                    .map(|p| (labels(p.attributes()), p.value()))
+                    .collect(),
+                AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
+                    .data_points()
+                    .map(|p| (labels(p.attributes()), p.value()))
+                    .collect(),
+                AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
+                    .data_points()
+                    .map(|p| (labels(p.attributes()), p.count()))
+                    .collect(),
+                _ => panic!("`{name}` is not an instrument kind the bindings use"),
+            })
+            .unwrap_or_default();
+        points.sort();
+        points
+    }
+
+    /// The bucket boundaries of the histogram `name`, from its first point.
+    pub fn boundaries(&self, name: &str) -> Vec<f64> {
+        self.read(name, |data| match data {
+            AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
+                .data_points()
+                .next()
+                .map(|p| p.bounds().collect())
+                .unwrap_or_default(),
+            _ => panic!("`{name}` is not a histogram"),
+        })
+        .unwrap_or_default()
+    }
+
+    fn read<T>(&self, name: &str, read: impl FnOnce(&AggregatedMetrics) -> T) -> Option<T> {
+        self.provider.force_flush().expect("the provider flushes");
+        let exported = self
+            .exporter
+            .get_finished_metrics()
+            .expect("the exporter reads");
+        // The last export carries the cumulative state of every instrument.
+        exported
+            .last()
+            .into_iter()
+            .flat_map(ResourceMetrics::scope_metrics)
+            .flat_map(ScopeMetrics::metrics)
+            .find(|metric| metric.name() == name)
+            .map(|metric| read(metric.data()))
+    }
+}
+
+fn labels<'a>(
+    attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+) -> Vec<(String, String)> {
+    let mut labels: Vec<(String, String)> = attributes
+        .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
+        .collect();
+    labels.sort();
+    labels
 }

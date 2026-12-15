@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use github_mirror::infra::storage::migrations::Migrator;
-use sea_orm_migration::sea_orm::Database;
+use sea_orm_migration::sea_orm::{ConnectionTrait, Database};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 
 #[tokio::test]
@@ -218,6 +218,86 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         assert!(
             !manager.has_table(table).await.unwrap(),
             "{table} must be gone after down()"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_credential_binding_columns_come_and_go_with_their_migration() {
+    let conn = Database::connect("sqlite::memory:")
+        .await
+        .expect("in-memory database must connect");
+    Migrator::up(&conn, None).await.expect("up must succeed");
+    let manager = SchemaManager::new(&conn);
+
+    for table in ["gm_repo_sync_status", "gm_active_syncs"] {
+        assert!(
+            manager.has_column(table, "credential_key").await.unwrap(),
+            "{table}.credential_key must exist after up()"
+        );
+    }
+    assert!(
+        manager
+            .has_column("gm_repo_sync_status", "credential_key_pending")
+            .await
+            .unwrap(),
+        "gm_repo_sync_status.credential_key_pending must exist after up()"
+    );
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0005 must roll back");
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0004 must roll back");
+    assert!(
+        !manager
+            .has_column("gm_repo_sync_status", "credential_key_pending")
+            .await
+            .unwrap(),
+        "gm_repo_sync_status.credential_key_pending must be gone after m0004's down()"
+    );
+    assert!(
+        manager
+            .has_column("gm_repo_sync_status", "credential_key")
+            .await
+            .unwrap(),
+        "m0004's down() must leave m0003's column"
+    );
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0003 must roll back");
+    for table in ["gm_repo_sync_status", "gm_active_syncs"] {
+        assert!(
+            !manager.has_column(table, "credential_key").await.unwrap(),
+            "{table}.credential_key must be gone after m0003's down()"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_credential_binding_migration_carries_on_after_a_partial_run() {
+    let conn = Database::connect("sqlite::memory:")
+        .await
+        .expect("in-memory database must connect");
+    Migrator::up(&conn, Some(2))
+        .await
+        .expect("the first two migrations must apply");
+    // A run of m0003 that stopped after its first ALTER TABLE: the column is
+    // there, the migration is not recorded.
+    conn.execute_unprepared("ALTER TABLE gm_repo_sync_status ADD COLUMN credential_key TEXT")
+        .await
+        .expect("the column must add");
+
+    Migrator::up(&conn, None)
+        .await
+        .expect("the retry must carry on past the column it already added");
+    let manager = SchemaManager::new(&conn);
+    for table in ["gm_repo_sync_status", "gm_active_syncs"] {
+        assert!(
+            manager.has_column(table, "credential_key").await.unwrap(),
+            "{table}.credential_key must exist after the retry"
         );
     }
 }

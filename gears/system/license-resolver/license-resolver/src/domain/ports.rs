@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use license_resolver_sdk::field;
 use toolkit_macros::domain_model;
-use types_registry_sdk::GtsTypeSchema;
+use types_registry_sdk::TypeSchema;
 
 use super::error::DomainError;
 
@@ -14,7 +14,7 @@ use super::error::DomainError;
 /// fail closed on. Collapsing them would report a registry outage as a bad
 /// request, or a caller's typo as an outage.
 #[domain_model]
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum ContractRegistryError {
     /// No type-schema is registered under this id.
     #[error("contract type is not registered")]
@@ -36,15 +36,15 @@ pub enum ContractRegistryError {
 /// registry failures into [`ContractRegistryError`].
 #[async_trait]
 pub trait ContractRegistry: Send + Sync {
-    /// Resolve a contract type-schema with its derivation chain linked, so
-    /// `ancestors` / `effective_*` observe the whole chain.
+    /// Resolve a contract type-schema with its content, resolved schema and
+    /// effective traits.
     ///
     /// # Errors
     ///
     /// - [`ContractRegistryError::Unregistered`] — nothing registered under `type_id`.
     /// - [`ContractRegistryError::MalformedTypeId`] — `type_id` is not a GTS type id.
     /// - [`ContractRegistryError::Unavailable`] — the registry could not answer.
-    async fn contract_schema(&self, type_id: &str) -> Result<GtsTypeSchema, ContractRegistryError>;
+    async fn contract_schema(&self, type_id: &str) -> Result<TypeSchema, ContractRegistryError>;
 }
 
 /// How a check ended. A bounded set, because it is a metric label.
@@ -55,6 +55,9 @@ pub enum CheckOutcome {
     Granted,
     /// The backend answered `granted: false`.
     NotGranted,
+    /// A principal subject whose type has no mapping; not granted without a
+    /// backend.
+    PrincipalNotMapped,
     /// The request did not conform to its licensing contracts.
     InvalidRequest,
     /// No backend plugin is registered for the configured vendor.
@@ -73,6 +76,7 @@ impl CheckOutcome {
         match self {
             Self::Granted => "granted",
             Self::NotGranted => "not_granted",
+            Self::PrincipalNotMapped => "principal_not_mapped",
             Self::InvalidRequest => "invalid_request",
             Self::NoPlugin => "no_plugin",
             Self::Unavailable => "unavailable",

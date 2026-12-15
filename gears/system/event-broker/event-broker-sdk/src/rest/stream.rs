@@ -14,7 +14,7 @@ use http_body_util::BodyExt;
 use toolkit_security::SecurityContext;
 
 use crate::api::{ControlCode, FrameStream, WireFrame};
-use crate::error::EventBrokerError;
+use crate::error::{EventBrokerError, json_error_category};
 use crate::ids::SubscriptionId;
 use crate::rest::client::{RestBroker, StreamTransport};
 use crate::rest::wire::FrameWire;
@@ -61,9 +61,15 @@ impl Decoder {
     }
 }
 
+/// Serde's message quotes the frame's content, so the error names only its
+/// category.
 fn parse_frame(body: &[u8]) -> Result<FrameWire, EventBrokerError> {
-    serde_json::from_slice::<FrameWire>(body)
-        .map_err(|err| EventBrokerError::Transport(format!("undecodable stream frame: {err}")))
+    serde_json::from_slice::<FrameWire>(body).map_err(|err| {
+        EventBrokerError::Transport(format!(
+            "undecodable stream frame ({})",
+            json_error_category(&err)
+        ))
+    })
 }
 
 fn drain_sse(buf: &mut Vec<u8>) -> Result<Vec<FrameWire>, EventBrokerError> {
@@ -150,28 +156,26 @@ pub(crate) async fn open(
     let http = client.http().clone();
     let framing = client.framing();
     let debug = client.debug();
-    let ctx = ctx.clone();
+    // The connect sends the context's bearer only when the client does; a client
+    // built with a token provider sets the provider's current token on each connect.
+    let bearer = client.context_bearer(ctx).cloned();
+    let authorization = client.authorization_label(ctx);
     let (path, accept) = match framing {
         StreamTransport::Multipart => ("/event-broker/v1/events:stream", "multipart/mixed"),
         StreamTransport::Sse => ("/event-broker/v1/events:sse", "text/event-stream"),
     };
-    let url = client.url(&format!("{path}?subscription_id={id}"));
+    let url = client.url(&format!("{path}?subscription={id}"));
 
     let stream = async_stream::try_stream! {
         let mut reconnects = 0u32;
         loop {
-            let rb = match ctx.bearer_token() {
+            let rb = match &bearer {
                 Some(token) => http.get(&url).bearer_auth(secrecy::ExposeSecret::expose_secret(token)),
                 None => http.get(&url),
             }
             .header("Accept", accept);
 
             if debug {
-                let authorization = if ctx.bearer_token().is_some() {
-                    "Bearer <redacted>"
-                } else {
-                    "<none>"
-                };
                 tracing::debug!(
                     target: "event_broker_sdk::rest",
                     method = "GET",
@@ -252,8 +256,9 @@ pub(crate) async fn open(
                 break;
             }
             // The connection dropped without a terminal frame; reconnect. The
-            // broker resumes from the group's committed cursor, so no re-seek is
-            // needed here.
+            // reconnect reopens the same subscription without a SEEK, so the broker
+            // resumes from the group cursor the last SEEK set (re-reading the
+            // subscription and re-SEEKing is tracked in #5819).
             reconnects += 1;
             if reconnects > MAX_RECONNECTS {
                 break;

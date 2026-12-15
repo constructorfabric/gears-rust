@@ -4,7 +4,7 @@ use toolkit_gts::gts_id;
 use async_trait::async_trait;
 use authn_resolver_sdk::ClientCredentialsRequest;
 use jsonwebtoken::jwk::JwkSet;
-use reqwest::Url;
+use url::Url;
 
 use super::*;
 use crate::config::INSTANCE_SUFFIX;
@@ -140,9 +140,10 @@ fn jwt_plugin_with_jwks_provider(
 #[tokio::test]
 async fn test_opaque_token_rejected_without_network() {
     let result = make_plugin().authenticate("opaque-no-dots").await;
-    assert!(
-        matches!(result, Err(AuthNError::UnsupportedTokenFormat)),
-        "opaque token -> UnsupportedTokenFormat immediately: {result:?}"
+    assert_eq!(
+        result.unwrap_err(),
+        AuthNError::UnsupportedTokenFormat,
+        "opaque token -> UnsupportedTokenFormat immediately"
     );
 }
 
@@ -363,4 +364,48 @@ async fn concurrent_authenticate_calls_all_succeed() {
             "concurrent authentication should succeed: {result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn es256_token_authenticates_with_ec_jwk() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use toolkit_security::crypto::signature::EcdsaP256KeyPair;
+    let bytes = EcdsaP256KeyPair::generate_pkcs8().unwrap();
+    let pair = EcdsaP256KeyPair::from_pkcs8(&bytes).unwrap();
+    let point = pair.public_key();
+    let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [{
+        "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": TEST_KID,
+        "x": URL_SAFE_NO_PAD.encode(&point[1..33]), "y": URL_SAFE_NO_PAD.encode(&point[33..]),
+    }]}))
+    .unwrap();
+    let (plugin, _) = jwt_plugin_with_jwks_provider(StaticJwksProvider {
+        jwks: Some(Arc::new(jwks)),
+    });
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some(TEST_KID.to_owned());
+    let claims = serde_json::json!({
+        "sub": "550e8400-e29b-41d4-a716-446655440000", "iss": TEST_ISSUER,
+        "exp": future_exp(), "tenant_id": "550e8400-e29b-41d4-a716-446655440111",
+    });
+    // Independent AWS-LC JWT signing oracle; production verification uses the facade.
+    let token = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_ec_der(&bytes),
+    )
+    .unwrap();
+    assert!(
+        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &token)
+            .await
+            .is_ok()
+    );
+    let (message, signature) = token.rsplit_once('.').unwrap();
+    let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    signature[0] ^= 1;
+    let tampered = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
+    assert!(
+        <OidcAuthNPlugin as AuthNResolverPluginClient>::authenticate(&plugin, &tampered)
+            .await
+            .is_err()
+    );
 }

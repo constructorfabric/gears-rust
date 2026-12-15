@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 
 use graph_storage_sdk::models::NodeFilterField as Field;
 use graph_storage_sdk::models::{
-    AdjacencyEntry, AdjacencySide, EdgeKey, EdgeView, ElementEnvelope, GraphRevision, NodeId,
-    NodeKey, NodeRow, NodeView, ProjectionRequest, ReadSnapshot, Subject,
+    AdjacencyEntry, AdjacencySide, Direction, EdgeKey, EdgeView, ElementEnvelope, GraphRevision,
+    NodeId, NodeKey, NodeRow, NodeView, ProjectionRequest, ReadSnapshot, Subject,
 };
-use graph_storage_sdk::plugin_api::{EmbeddingState, GraphStoreError, StoreCtx};
+use graph_storage_sdk::plugin_api::{
+    EmbeddingState, GraphStoreError, NodeEdgesPage, NodeEdgesQuery, StoreCtx,
+};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, QuerySelect};
 use toolkit_db::odata::{LimitCfg, paginate_odata};
@@ -20,8 +22,9 @@ use toolkit_odata::{Page as OdataPage, SortDir};
 use uuid::Uuid;
 
 use crate::infra::projections::{
-    EdgeHop, NodeIdent, NodeTyped, TypeName, TypeTraits, edge_hop_columns, node_ident_columns,
-    node_typed_columns, type_name_columns, type_traits_columns,
+    EdgeHop, EdgeId, EdgePayload, NodeIdent, NodeTyped, NodeViewRow, TypeName, TypeTraits,
+    edge_hop_columns, edge_id_columns, edge_payload_columns, node_ident_columns,
+    node_typed_columns, node_view_columns, type_name_columns, type_traits_columns,
 };
 use crate::infra::storage::entity::{edge, graph_meta, gts_type, node};
 use crate::infra::storage::odata_mapper::NodeODataMapper;
@@ -33,7 +36,18 @@ use crate::infra::store::{PgGraphStore, map_db_error, map_scope_err};
 /// a caller who named a field that does not exist sends them the wrong way,
 /// and the two carry different canonical categories. Only the page-size
 /// variant is genuinely `out_of_range`.
-fn map_odata_err(error: toolkit_odata::Error) -> GraphStoreError {
+///
+/// Nor is a failed server a malformed query (gears-rust #5789): the pager
+/// runs the listing's statements, so a database that did not answer comes
+/// back through this binding as `Db`, and answering it as `InvalidQuery` told
+/// the caller to fix a request that was fine and not to retry it. It is
+/// `Unavailable`, worded and logged as every other database failure of the
+/// store (`map_db_error`), so the driver's text stays in the log. It is not
+/// yet classified by SQLSTATE as the store's other database errors are
+/// (`map_db_err`): the pager reports it as text, without the code
+/// (gears-rust #5914). The match names every variant, so a new one is
+/// classified where it is added rather than defaulting to the caller's fault.
+fn map_odata_err(error: &toolkit_odata::Error) -> GraphStoreError {
     use toolkit_odata::Error as E;
     match error {
         E::InvalidLimit => GraphStoreError::LimitExceeded {
@@ -45,9 +59,28 @@ fn map_odata_err(error: toolkit_odata::Error) -> GraphStoreError {
         E::InvalidFilter(_) | E::InvalidOrderByField(_) => GraphStoreError::InvalidQuery {
             what: format!("{error}; the projection accepts {}", declared_fields()),
         },
-        other => GraphStoreError::InvalidQuery {
-            what: other.to_string(),
+        E::OrderMismatch
+        | E::FilterMismatch
+        | E::InvalidCursor
+        | E::OrderWithCursor
+        | E::CursorInvalidBase64
+        | E::CursorInvalidJson
+        | E::CursorInvalidVersion
+        | E::CursorInvalidKeys
+        | E::CursorInvalidFields
+        | E::CursorInvalidDirection => GraphStoreError::InvalidQuery {
+            what: error.to_string(),
         },
+        E::Db(_) => {
+            tracing::warn!(
+                error = %crate::domain::diagnostics::logged(error),
+                "the database did not answer a listing"
+            );
+            GraphStoreError::Unavailable {
+                reason: "the database did not answer; the reason is in the gear's log".to_owned(),
+            }
+        }
+        E::ParsingUnavailable(_) => GraphStoreError::Internal(error.to_string()),
     }
 }
 
@@ -278,6 +311,7 @@ fn envelope_of_node(model: &node::Model, revision: GraphRevision) -> ElementEnve
             subject_id,
             subject_type: model.deleted_by_subject_type.clone(),
         }),
+        version: Some(model.version),
         graph_revision: revision,
     }
 }
@@ -296,6 +330,7 @@ async fn observed_revision(
 
 fn to_view(
     model: node::Model,
+    has_embedding: bool,
     type_id: String,
     adjacency: Vec<AdjacencyEntry>,
     truncated: bool,
@@ -307,7 +342,7 @@ fn to_view(
         type_id,
         name: (!model.name.is_empty()).then_some(model.name),
         payload: Some(model.payload),
-        has_embedding: model.embedding.is_some(),
+        has_embedding,
         labels: Vec::new(),
         adjacency,
         adjacency_truncated: truncated,
@@ -322,14 +357,23 @@ pub async fn get_node(
     adjacency_limit: u32,
 ) -> Result<NodeView, GraphStoreError> {
     let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
-    let model = node::Entity::find()
+    let NodeViewRow {
+        model,
+        has_embedding,
+    } = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
         .filter(Condition::all().add(node::Column::NodeKey.eq(key.clone())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
-        .one(&conn)
+        .project_all(&conn, |query| {
+            node_view_columns(query)
+                .limit(1)
+                .into_model::<NodeViewRow>()
+        })
         .await
         .map_err(map_scope_err)?
+        .into_iter()
+        .next()
         .ok_or(GraphStoreError::NotFound)?;
 
     // Bidirectional adjacency, one extra row so truncation is observed rather
@@ -422,6 +466,7 @@ pub async fn get_node(
                     .get(&neighbour.gts_node_type_id)
                     .cloned()
                     .unwrap_or_else(unknown),
+                discriminator: e.discriminator.clone(),
             });
         }
     }
@@ -431,7 +476,14 @@ pub async fn get_node(
         .cloned()
         .unwrap_or_else(unknown);
     let revision = observed_revision(ctx, &conn).await?;
-    Ok(to_view(model, type_id, adjacency, truncated, revision))
+    Ok(to_view(
+        model,
+        has_embedding,
+        type_id,
+        adjacency,
+        truncated,
+        revision,
+    ))
 }
 
 /// The gear-assigned envelope of an edge row (`fr-audit-envelope`).
@@ -457,6 +509,7 @@ fn envelope_of_edge(model: &edge::Model, revision: GraphRevision) -> ElementEnve
             subject_id,
             subject_type: model.deleted_by_subject_type.clone(),
         }),
+        version: None,
         graph_revision: revision,
     }
 }
@@ -519,6 +572,208 @@ pub async fn get_edge(
     })
 }
 
+/// The most edge keys one payload statement carries.
+const EDGE_PAYLOAD_CHUNK: usize = 1000;
+
+/// The payloads of the live edges named, under the scope. The caller -- a
+/// traversal -- already checked both endpoints of each are visible.
+pub async fn edge_payloads(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    keys: &[EdgeKey],
+) -> Result<BTreeMap<EdgeKey, serde_json::Value>, GraphStoreError> {
+    let mut found = BTreeMap::new();
+    if keys.is_empty() {
+        return Ok(found);
+    }
+    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
+    for chunk in keys.chunks(EDGE_PAYLOAD_CHUNK) {
+        let rows: Vec<EdgePayload> = edge::Entity::find()
+            .secure()
+            .scope_with(ctx.scope)
+            .filter(Condition::all().add(edge::Column::EdgeKey.is_in(chunk.to_vec())))
+            .filter(Condition::all().add(edge::Column::DeletedAt.is_null()))
+            .project_all(&conn, |query| {
+                edge_payload_columns(query).into_model::<EdgePayload>()
+            })
+            .await
+            .map_err(map_scope_err)?;
+        found.extend(rows.into_iter().map(|row| (row.edge_key, row.payload)));
+    }
+    Ok(found)
+}
+
+/// One page of the live edges incident to a live node, in edge-id order.
+///
+/// The page scans `limit` edges past `after` and returns those whose both
+/// endpoints are visible under the scope, the edge read's rule; one row more
+/// is read to know whether another page exists. A hidden endpoint therefore
+/// shortens a page without ending the listing, and the position moves past
+/// the edge either way.
+pub async fn list_node_edges(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    query: &NodeEdgesQuery,
+) -> Result<NodeEdgesPage, GraphStoreError> {
+    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
+    let node = node::Entity::find()
+        .secure()
+        .scope_with(ctx.scope)
+        .filter(Condition::all().add(node::Column::NodeKey.eq(query.node_key.clone())))
+        .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
+        .project_all(&conn, |select| {
+            node_ident_columns(select).into_model::<NodeIdent>()
+        })
+        .await
+        .map_err(map_scope_err)?
+        .into_iter()
+        .next()
+        .ok_or(GraphStoreError::NotFound)?;
+
+    let type_ids = match &query.edge_types {
+        None => None,
+        Some(set) => {
+            let names: Vec<String> = set.0.iter().cloned().collect();
+            let rows = gts_type::Entity::find()
+                .secure()
+                .scope_with(ctx.scope)
+                .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
+                .project_all(&conn, |select| {
+                    type_name_columns(select).into_model::<TypeName>()
+                })
+                .await
+                .map_err(map_scope_err)?;
+            Some(rows.into_iter().map(|row| row.id).collect::<Vec<i32>>())
+        }
+    };
+    if type_ids.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(NodeEdgesPage {
+            items: Vec::new(),
+            next_after: None,
+            revision: observed_revision(ctx, &conn).await?,
+        });
+    }
+
+    // One ordered statement per side, merged by id: an `OR` across the two
+    // endpoint columns cannot use either paging index for the ordering, and
+    // the planner then walks the primary key (m0013). The first `limit + 1`
+    // rows of the union are among the first `limit + 1` of each side.
+    let limit = Ord::max(query.limit, 1);
+    let fetch = u64::from(limit) + 1;
+    let sides: &[edge::Column] = match query.direction {
+        Direction::Outgoing => &[edge::Column::SrcNodeId],
+        Direction::Incoming => &[edge::Column::DstNodeId],
+        Direction::Either => &[edge::Column::SrcNodeId, edge::Column::DstNodeId],
+    };
+    // Ids first, payloads after. Each side reads `limit + 1` rows and the merge
+    // keeps at most `limit`, so reading whole rows here would fetch up to
+    // twice the page's payloads for `either` -- past the
+    // `edge_list_max_page x item_max_bytes` the startup check in `config.rs`
+    // sizes a page at. Only the ids that land on the page are read in full.
+    let mut ids: Vec<i64> = Vec::new();
+    for side in sides {
+        let mut select = edge::Entity::find()
+            .secure()
+            .scope_with(ctx.scope)
+            .filter(Condition::all().add(side.eq(node.id)))
+            .filter(Condition::all().add(edge::Column::DeletedAt.is_null()));
+        if let Some(after) = query.after {
+            select = select.filter(Condition::all().add(edge::Column::Id.gt(after)));
+        }
+        if let Some(ids) = &type_ids {
+            select =
+                select.filter(Condition::all().add(edge::Column::GtsEdgeTypeId.is_in(ids.clone())));
+        }
+        if !query.discriminators.is_empty() {
+            select = select.filter(
+                Condition::all()
+                    .add(edge::Column::Discriminator.is_in(query.discriminators.clone())),
+            );
+        }
+        ids.extend(
+            select
+                .order_by(edge::Column::Id, sea_orm::Order::Asc)
+                .limit(fetch)
+                .project_all(&conn, |query| edge_id_columns(query).into_model::<EdgeId>())
+                .await
+                .map_err(map_scope_err)?
+                .into_iter()
+                .map(|row| row.id),
+        );
+    }
+    // A self-loop is on both sides.
+    ids.sort_unstable();
+    ids.dedup();
+    let more = ids.len() > limit as usize;
+    ids.truncate(limit as usize);
+    let next_after = if more { ids.last().copied() } else { None };
+    // An edge tombstoned between the two reads is simply not on the page; the
+    // position still moves past it.
+    let rows: Vec<edge::Model> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        edge::Entity::find()
+            .secure()
+            .scope_with(ctx.scope)
+            .filter(Condition::all().add(edge::Column::Id.is_in(ids)))
+            .filter(Condition::all().add(edge::Column::DeletedAt.is_null()))
+            .order_by(edge::Column::Id, sea_orm::Order::Asc)
+            .all(&conn)
+            .await
+            .map_err(map_scope_err)?
+    };
+
+    let mut endpoint_ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|row| [row.src_node_id, row.dst_node_id])
+        .collect();
+    endpoint_ids.sort_unstable();
+    endpoint_ids.dedup();
+    let keys: BTreeMap<i64, String> = node::Entity::find()
+        .secure()
+        .scope_with(ctx.scope)
+        .filter(Condition::all().add(node::Column::Id.is_in(endpoint_ids)))
+        .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
+        .project_all(&conn, |select| {
+            node_ident_columns(select).into_model::<NodeIdent>()
+        })
+        .await
+        .map_err(map_scope_err)?
+        .into_iter()
+        .map(|ident| (ident.id, ident.node_key))
+        .collect();
+
+    let mut type_ids: Vec<i32> = rows.iter().map(|row| row.gts_edge_type_id).collect();
+    type_ids.sort_unstable();
+    type_ids.dedup();
+    let names = type_names(ctx, &conn, &type_ids).await?;
+    let revision = observed_revision(ctx, &conn).await?;
+    let items = rows
+        .iter()
+        .filter_map(|row| {
+            let src = keys.get(&row.src_node_id)?;
+            let dst = keys.get(&row.dst_node_id)?;
+            Some(EdgeView {
+                edge_key: row.edge_key.clone(),
+                edge_type_id: names
+                    .get(&row.gts_edge_type_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                src: src.clone(),
+                dst: dst.clone(),
+                discriminator: row.discriminator.clone(),
+                payload: Some(row.payload.clone()),
+                envelope: envelope_of_edge(row, revision),
+            })
+        })
+        .collect();
+    Ok(NodeEdgesPage {
+        items,
+        next_after,
+        revision,
+    })
+}
+
 pub async fn hydrate_nodes(
     store: &PgGraphStore,
     ctx: &StoreCtx<'_>,
@@ -528,16 +783,18 @@ pub async fn hydrate_nodes(
         return Ok(Vec::new());
     }
     let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
-    let models = node::Entity::find()
+    let rows = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
         .filter(Condition::all().add(node::Column::Id.is_in(ids.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
-        .all(&conn)
+        .project_all(&conn, |query| {
+            node_view_columns(query).into_model::<NodeViewRow>()
+        })
         .await
         .map_err(map_scope_err)?;
 
-    let mut type_ids: Vec<i32> = models.iter().map(|m| m.gts_node_type_id).collect();
+    let mut type_ids: Vec<i32> = rows.iter().map(|r| r.model.gts_node_type_id).collect();
     type_ids.sort_unstable();
     type_ids.dedup();
     let names = type_names(ctx, &conn, &type_ids).await?;
@@ -545,15 +802,26 @@ pub async fn hydrate_nodes(
     // Preserve the caller's order — the walk's order is deterministic and
     // callers rely on seeds coming first.
     let revision = observed_revision(ctx, &conn).await?;
-    let mut by_id: BTreeMap<i64, node::Model> = models.into_iter().map(|m| (m.id, m)).collect();
+    let mut by_id: BTreeMap<i64, NodeViewRow> = rows.into_iter().map(|r| (r.model.id, r)).collect();
     let mut views = Vec::new();
     for id in ids {
-        if let Some(model) = by_id.remove(id) {
+        if let Some(NodeViewRow {
+            model,
+            has_embedding,
+        }) = by_id.remove(id)
+        {
             let type_id = names
                 .get(&model.gts_node_type_id)
                 .cloned()
                 .unwrap_or_default();
-            views.push(to_view(model, type_id, Vec::new(), false, revision));
+            views.push(to_view(
+                model,
+                has_embedding,
+                type_id,
+                Vec::new(),
+                false,
+                revision,
+            ));
         }
     }
     Ok(views)
@@ -594,14 +862,20 @@ pub async fn node_types(
         .collect())
 }
 
-pub async fn project_table(
-    store: &PgGraphStore,
+/// The scoped, tombstone-free node select a listing reads, narrowed to its
+/// type set, with the payload paths each selected type declares.
+async fn listing_select(
     ctx: &StoreCtx<'_>,
-    req: ProjectionRequest,
-) -> Result<OdataPage<NodeRow>, GraphStoreError> {
-    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
-
-    let mut select = node::Entity::find()
+    conn: &impl DBRunner,
+    type_set: Option<&graph_storage_sdk::models::TypeIdSet>,
+) -> Result<
+    (
+        toolkit_db::secure::SecureSelect<node::Entity, toolkit_db::secure::Scoped>,
+        Vec<BTreeMap<String, crate::domain::ontology::ScalarKind>>,
+    ),
+    GraphStoreError,
+> {
+    let mut select = crate::infra::projections::node_listing_select()
         .secure()
         .scope_with(ctx.scope)
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()));
@@ -610,13 +884,13 @@ pub async fn project_table(
     // ids narrow the statement, the declarations decide what `$filter` and
     // `$orderby` may name (ADR-0003).
     let mut declared_kinds: Vec<BTreeMap<String, crate::domain::ontology::ScalarKind>> = Vec::new();
-    if let Some(set) = &req.type_set {
+    if let Some(set) = type_set {
         let names: Vec<String> = set.0.iter().cloned().collect();
         let types = gts_type::Entity::find()
             .secure()
             .scope_with(ctx.scope)
             .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
-            .project_all(&conn, |query| {
+            .project_all(conn, |query| {
                 type_traits_columns(query).into_model::<TypeTraits>()
             })
             .await
@@ -628,6 +902,17 @@ pub async fn project_table(
             .collect();
         select = select.filter(Condition::all().add(node::Column::GtsNodeTypeId.is_in(ids)));
     }
+
+    Ok((select, declared_kinds))
+}
+
+pub async fn project_table(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    req: ProjectionRequest,
+) -> Result<OdataPage<NodeRow>, GraphStoreError> {
+    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
+    let (select, declared_kinds) = listing_select(ctx, &conn, req.type_set.as_ref()).await?;
 
     // The listing's identity, and the cursor's claim to continue it. Both
     // paths below mint a cursor from `filter_hash` and compare an incoming
@@ -674,9 +959,72 @@ pub async fn project_table(
         |model| model,
     )
     .await
-    .map_err(map_odata_err)?;
+    .map_err(|error| map_odata_err(&error))?;
 
     rows_to_page(ctx, &conn, page.items, page.page_info).await
+}
+
+/// How many rows `project_table` lists for `req`, up to `max`.
+///
+/// The same select and the same `$filter` as the listing -- the platform's
+/// column filter or the gear's payload plan, whichever the listing would use
+/// -- so the count cannot disagree with the pages. The database counts at
+/// most `max + 1` matching rows (`count_bound`), and one row comes back: the
+/// bound makes its cost a function of configuration rather than of the
+/// tenant's size, and nothing per row crosses the wire.
+pub async fn count_table(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    req: ProjectionRequest,
+    max: u64,
+) -> Result<graph_storage_sdk::models::NodeCount, GraphStoreError> {
+    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
+    let (mut select, declared_kinds) = listing_select(ctx, &conn, req.type_set.as_ref()).await?;
+    let invalid = |what: String| GraphStoreError::InvalidQuery { what };
+
+    if crate::domain::projection::mentions_payload(&req.query) {
+        let admitted = req
+            .type_set
+            .as_ref()
+            .map(|_| crate::domain::projection::admitted_paths(&declared_kinds));
+        let plan = crate::domain::projection::plan(&req.query, admitted.as_ref())
+            .map_err(|error| invalid(error.0))?;
+        if let Some(predicate) = &plan.filter {
+            select = select.filter(crate::infra::store::projection::condition(predicate));
+        }
+    } else if let Some(filter) = &req.query.filter {
+        let node = toolkit_odata::filter::convert_expr_to_filter_node::<Field>(filter)
+            .map_err(|error| invalid(error.to_string()))?;
+        let condition = toolkit_db::odata::sea_orm_filter::filter_node_to_condition::<
+            Field,
+            NodeODataMapper,
+        >(&node)
+        .map_err(invalid)?;
+        select = select.filter(condition);
+    }
+
+    let seen = count_bound(select, max)
+        .count(&conn)
+        .await
+        .map_err(map_scope_err)?;
+    Ok(graph_storage_sdk::models::NodeCount {
+        count: std::cmp::Ord::min(seen, max),
+        capped: seen > max,
+        revision: observed_revision(ctx, &conn).await?,
+    })
+}
+
+/// The statement a count runs: the listing's select, limited to `max + 1`
+/// rows. `SecureSelect::count` is `SeaORM`'s `PaginatorTrait::count`, which
+/// wraps the select as it is in `SELECT COUNT(*) FROM (...)` and keeps its
+/// `LIMIT` (it clears only the ordering), so the database stops at the bound
+/// and answers one number. One past `max` is what tells "exactly `max`" from
+/// "more than `max`".
+fn count_bound(
+    select: toolkit_db::secure::SecureSelect<node::Entity, toolkit_db::secure::Scoped>,
+    max: u64,
+) -> toolkit_db::secure::SecureSelect<node::Entity, toolkit_db::secure::Scoped> {
+    select.limit(max.saturating_add(1))
 }
 
 /// The projection when a payload path is named: the shared plan rendered by
@@ -808,7 +1156,24 @@ async fn rows_to_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{node, stored_vector_columns};
+    use super::{count_bound, map_odata_err, node, stored_vector_columns};
+
+    /// A count is bounded in the database: the statement it counts over
+    /// carries `LIMIT max + 1`. The answer would be the same without it --
+    /// `count_table` clamps to `max` -- so only the statement shows the
+    /// difference between counting the bound and counting the tenant.
+    #[test]
+    fn a_count_stops_one_row_past_its_ceiling() {
+        use sea_orm::{EntityTrait, QueryTrait};
+        use toolkit_db::secure::SecureEntityExt;
+
+        let scope = toolkit_security::AccessScope::for_tenant(uuid::Uuid::nil());
+        let sql = count_bound(node::Entity::find().secure().scope_with(&scope), 10_000)
+            .into_inner()
+            .build(sea_orm::DatabaseBackend::Postgres)
+            .to_string();
+        assert!(sql.contains("LIMIT 10001"), "{sql}");
+    }
 
     /// The embedding-state statement does not read the wide columns.
     ///
@@ -841,5 +1206,27 @@ mod tests {
                 "embedding state needs `{needed}`: {sql}"
             );
         }
+    }
+
+    /// The server's failures are not the caller's (gears-rust #5789): a
+    /// database error is `Unavailable` and carries none of the driver's text,
+    /// while a bad cursor stays an invalid query.
+    #[test]
+    fn a_database_error_in_a_listing_is_unavailable() {
+        use graph_storage_sdk::plugin_api::GraphStoreError as G;
+        use toolkit_odata::Error as E;
+
+        match map_odata_err(&E::Db("connection reset by peer".to_owned())) {
+            G::Unavailable { reason } => assert!(!reason.contains("reset"), "{reason}"),
+            other => panic!("a database error is unavailable: {other:?}"),
+        }
+        assert!(matches!(
+            map_odata_err(&E::ParsingUnavailable("x")),
+            G::Internal(_)
+        ));
+        assert!(matches!(
+            map_odata_err(&E::InvalidCursor),
+            G::InvalidQuery { .. }
+        ));
     }
 }

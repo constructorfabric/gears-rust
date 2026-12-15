@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-event-broker-sdk"
 description = "SDK for the Event Broker: high-level typed event publishing and consumption"
-version = "0.2.6"
+version = "0.7.3"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -30,19 +30,22 @@ db = ["dep:sea-orm", "dep:toolkit-db", "toolkit-db/sqlite"]
 # `toolkit-db`'s outbox pipeline is unconditional, so `db` is all this needs.
 outbox = ["db"]
 integration = []
-# REST transport implementation of `EventBrokerApi` (src/rest/) and the
-# `cf-evctl` binary. Off by default so a plain SDK build pulls in no HTTP or
-# wire dependencies (base-trait purity, docs/arch/toolkit-contract-binding).
+# Exposes `producer::TEST_QUEUE` and the `OutboxSetup::*_for_test` drain hooks
+# to other crates' tests; off in every production build. This crate's own
+# integration tests get it through the gear's `test-utils` feature, which
+# turns it on.
+test-util = []
+# REST transport implementation of `EventBrokerApi` (src/rest/). Off by
+# default so a plain SDK build pulls in no HTTP or wire dependencies
+# (base-trait purity, docs/arch/toolkit-contract-binding).
 rest-client = [
     "dep:toolkit-http",
     "dep:bytes",
     "dep:serde_html_form",
     "dep:async-stream",
-    "dep:clap",
     "dep:secrecy",
     "dep:http-body-util",
-    "dep:tracing-subscriber",
-    "dep:rusqlite",
+    "dep:toolkit-auth",
 ]
 
 [dependencies]
@@ -80,19 +83,12 @@ sea-orm = { workspace = true, optional = true }
 toolkit-http = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 serde_html_form = { workspace = true, optional = true }
-clap = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
-
-[[bin]]
-name = "cf-evctl"
-path = "src/bin/evctl.rs"
-required-features = ["rest-client"]
+toolkit-auth = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "sync", "net"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "net", "test-util"] }
 # Serve the gear's axum router in-process for the REST transport round-trip test.
 axum = { workspace = true }
 # The gear, with its in-process test harness, so the SDK's integration tests
@@ -101,3 +97,17 @@ axum = { workspace = true }
 # dev-only, so Cargo permits the cycle.
 cf-gears-event-broker = { path = "../event-broker", features = ["test-utils"] }
 trybuild = { workspace = true }
+# `MockDatabase`, so the unit tests read the exact DDL each backend's migration
+# emits without a live database.
+sea-orm = { workspace = true, features = ["mock"] }
+# `tests/offset_store_backends_test.rs`: the `LocalDbOffsetManager` table on
+# PostgreSQL, on `libs/test-containers`' pinned tag (`EB_TEST_POSTGRES_URL`
+# names an existing server instead).
+test-containers = { workspace = true }
+testcontainers = { workspace = true }
+toolkit-db = { workspace = true, features = ["pg"] }
+
+# Typed vs raw decode cost on the consumer path; run with `cargo bench`.
+[[bench]]
+name = "typed_decode"
+harness = false

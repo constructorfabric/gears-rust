@@ -73,13 +73,26 @@ impl SqliteFile {
     /// Connect to the file, creating it if missing, and apply the migrations.
     /// On an already migrated file they apply nothing, as on a restart.
     pub(crate) async fn open(&self) -> Db {
-        let db = connect_db(&format!("sqlite://{}?mode=rwc", self.0.display()), opts(4))
+        self.open_with(Migrator::migrations()).await
+    }
+
+    /// [`Self::open`] applying only `migrations`, as an older release would.
+    pub(crate) async fn open_with(
+        &self,
+        migrations: Vec<Box<dyn sea_orm_migration::MigrationTrait>>,
+    ) -> Db {
+        let db = connect_db(&self.dsn(), opts(4))
             .await
             .expect("connect test database file");
-        run_migrations_for_testing(&db, Migrator::migrations())
+        run_migrations_for_testing(&db, migrations)
             .await
             .expect("migrations apply");
         db
+    }
+
+    /// The file's DSN, for a plain connection that writes raw SQL.
+    pub(crate) fn dsn(&self) -> String {
+        format!("sqlite://{}?mode=rwc", self.0.display())
     }
 }
 
@@ -94,15 +107,21 @@ impl Drop for SqliteFile {
     }
 }
 
-/// A fresh migrated `SQLite` database whose statements are recorded. The
-/// migration statements are cleared from the recorder.
-pub(crate) async fn recorded_sqlite() -> (Db, QueryRecorder) {
-    let (db, recorder) = connect_with_recorder(&shared_sqlite_dsn(), opts(4))
+/// Connect to `dsn` recording its statements and apply the migrations,
+/// whose statements are cleared from the recorder.
+async fn recorded(dsn: &str) -> (Db, QueryRecorder) {
+    let (db, recorder) = connect_with_recorder(dsn, opts(4))
         .await
         .expect("connect recorded test database");
     migrate(&db).await;
     recorder.clear();
     (db, recorder)
+}
+
+/// A fresh migrated `SQLite` database whose statements are recorded. The
+/// migration statements are cleared from the recorder.
+pub(crate) async fn recorded_sqlite() -> (Db, QueryRecorder) {
+    recorded(&shared_sqlite_dsn()).await
 }
 
 /// A migrated database in a fresh `PostgreSQL` container (pinned in
@@ -112,6 +131,15 @@ pub(crate) async fn postgres() -> (impl std::any::Any, Db) {
     let (container, host, port) = start_postgres().await;
     let db = migrated(&format!("postgres://user:pass@{host}:{port}/oagw"), 4).await;
     (container, db)
+}
+
+/// [`postgres`], with the database's statements recorded (the migration
+/// statements cleared).
+#[cfg(feature = "integration")]
+pub(crate) async fn recorded_postgres() -> (impl std::any::Any, Db, QueryRecorder) {
+    let (container, host, port) = start_postgres().await;
+    let (db, recorder) = recorded(&format!("postgres://user:pass@{host}:{port}/oagw")).await;
+    (container, db, recorder)
 }
 
 /// A started `PostgreSQL` container accepting connections, with its host and port.
@@ -162,6 +190,15 @@ pub(crate) async fn mysql() -> (impl std::any::Any, Db) {
     let (container, host, port) = start_mysql().await;
     let db = migrated(&format!("mysql://user:pass@{host}:{port}/oagw"), 4).await;
     (container, db)
+}
+
+/// [`mysql`], with the database's statements recorded (the migration
+/// statements cleared).
+#[cfg(feature = "integration")]
+pub(crate) async fn recorded_mysql() -> (impl std::any::Any, Db, QueryRecorder) {
+    let (container, host, port) = start_mysql().await;
+    let (db, recorder) = recorded(&format!("mysql://user:pass@{host}:{port}/oagw")).await;
+    (container, db, recorder)
 }
 
 /// A started `MySQL` container accepting connections, with its host and port.

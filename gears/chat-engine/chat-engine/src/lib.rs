@@ -15,6 +15,7 @@
 //
 // @cpt-cf-chat-engine-public-surface:p15
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![allow(clippy::module_name_repetitions)]
 #![allow(clippy::struct_field_names)]
 #![allow(clippy::struct_excessive_bools)]

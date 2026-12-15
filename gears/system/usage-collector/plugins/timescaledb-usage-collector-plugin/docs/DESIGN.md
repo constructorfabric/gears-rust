@@ -244,7 +244,7 @@ Bootstraps the plugin as a ToolKit gear, makes the backend discoverable by the h
 
 ##### Responsibility scope
 
-`#[toolkit::gear]` `init` (`src/gear.rs`): load and validate config (`TimescaleDbPluginConfig`, `src/config.rs`, §3.5), including the required `feed_replay_horizon_secs`, create the connection pool, run schema migrations, apply post-migration partitioning and rollup-policy setup, then perform the GTS handshake — `PluginV1::<UsageCollectorPluginSpecV1>::build_registration(...)`, publish to `types-registry`, and `ClientHub::register_scoped::<dyn UsageCollectorPluginV1>` under `ClientScope::gts_id(&instance_id)`. Carries the configured `vendor` and `priority`. `start`/`stop` (`RunnableCapability`) run and cancel the background loop that sweeps retention, samples rollup health and samples the feed's settled-horizon lag (§3.6 `cpt-cf-uc-plugin-seq-retention-sweep`, `cpt-cf-uc-plugin-seq-rollup-refresh`).
+`#[toolkit::gear]` `init` (`src/gear.rs`): load and validate config (`TimescaleDbPluginConfig`, `src/config.rs`, §3.5), including the required `feed_replay_horizon_secs`, create the connection pool, run schema migrations, apply post-migration partitioning and rollup-policy setup, then bind the adapter to the plugin instance the runtime admitted before `init` — the gear's `gts_publication` builds it with `PluginV1::<UsageCollectorPluginSpecV1>::build_registration(...)` from the configured `vendor` and `priority`, and `init` binds `dyn UsageCollectorPluginV1` under its `ClientScope::gts_id` (`bind_plugin_instances`). The plugin never calls `types-registry` to publish. `start`/`stop` (`RunnableCapability`) run and cancel the background loop that sweeps retention, samples rollup health and samples the feed's settled-horizon lag (§3.6 `cpt-cf-uc-plugin-seq-retention-sweep`, `cpt-cf-uc-plugin-seq-rollup-refresh`).
 
 ##### Responsibility boundaries
 
@@ -435,7 +435,7 @@ The plugin exposes one inbound contract: the storage SPI, consumed in-process by
 | Dependency | Interface Used | Purpose |
 | --- | --- | --- |
 | usage-collector-sdk | SPI trait, domain models, error enum, GTS spec, `AggregationFold` | Contract the plugin implements; shared types. |
-| types-registry | `TypesRegistryClient` (via `ClientHub`) | Two roles: (1) publish the `PluginV1<UsageCollectorPluginSpecV1>` instance for host discovery at `init` (`cpt-cf-uc-plugin-contract-gts-registration`); (2) read each GTS type's current declared `retention` trait on every retention sweep (`cpt-cf-uc-plugin-component-retention`) — never cached across sweeps, because retention is mutable. |
+| types-registry | Runtime publication (`gts_publication`); `PlatformTypesRegistryApi` (via `ClientHub`) for the sweep | Two roles: (1) the runtime publishes the `PluginV1<UsageCollectorPluginSpecV1>` instance for host discovery before `init` (`cpt-cf-uc-plugin-contract-gts-registration`); (2) read each GTS type's current declared `retention` trait on every retention sweep (`cpt-cf-uc-plugin-component-retention`) — background work with no caller, so on the platform plane; never cached across sweeps, because retention is mutable. |
 
 **Dependency Rules**: no compile-time dependency on the host `usage-collector` crate; binding is runtime via `types-registry` + `ClientHub`; no circular dependencies.
 

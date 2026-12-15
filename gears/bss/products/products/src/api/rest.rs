@@ -326,7 +326,18 @@ pub(crate) fn category_tx_config(state: &ApiState) -> toolkit_db::secure::TxConf
     }
 }
 
-/// Map the PEP denial while keeping PDP outages fail-closed.
+/// [`category_tx_config`] for a transaction that only reads. On a database whose writers begin
+/// `IMMEDIATE` (`transaction_mode`) it keeps `SQLite`'s deferred `BEGIN`, so it never queues for
+/// the write lock; Postgres refuses any write in it.
+pub(crate) fn read_tx_config(state: &ApiState) -> toolkit_db::secure::TxConfig {
+    toolkit_db::secure::TxConfig {
+        access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
+        ..category_tx_config(state)
+    }
+}
+
+/// Map the PEP denial while keeping PDP outages fail-closed; an internal
+/// authorization failure is a 500 without its detail.
 pub(crate) fn authz_error_to_canonical(
     err: crate::authz::AuthzError,
     denied: impl FnOnce(String) -> CanonicalError,
@@ -337,6 +348,8 @@ pub(crate) fn authz_error_to_canonical(
             tracing::error!(detail, "bss-products: authorization service unavailable");
             CanonicalError::service_unavailable().create()
         }
+        // Logged where it was classified; the detail stays off the wire.
+        crate::authz::AuthzError::Internal(detail) => CanonicalError::internal(detail).create(),
     }
 }
 

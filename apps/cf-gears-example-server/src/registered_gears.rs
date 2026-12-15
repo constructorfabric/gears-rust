@@ -9,6 +9,8 @@ use api_egress as _;
 use api_gateway as _;
 use authn_resolver as _;
 use authz_resolver as _;
+#[cfg(feature = "construct")]
+use construct as _;
 #[cfg(feature = "credstore")]
 use credstore as _;
 #[cfg(all(feature = "file-parser", not(feature = "oop-example")))]
@@ -99,6 +101,9 @@ use bss_rate_provider_http_json_plugin as _;
 #[cfg(feature = "bss-ledger")]
 use bss_ledger as _;
 
+#[cfg(feature = "model-registry")]
+use model_registry as _;
+
 #[cfg(feature = "usage-collector")]
 use usage_collector as _;
 
@@ -107,12 +112,18 @@ use timescaledb_usage_collector_plugin as _;
 
 #[cfg(feature = "clickhouse-usage-collector")]
 use clickhouse_usage_collector_plugin as _;
-#[cfg(feature = "quota-enforcement")]
+#[cfg(any(
+    feature = "quota-enforcement",
+    feature = "oagw-embedded",
+    feature = "bss-orders"
+))]
 use cluster as _;
 #[cfg(feature = "quota-enforcement")]
 use quota_enforcement as _;
 #[cfg(feature = "quota-enforcement")]
 use quota_enforcement_storage_plugin as _;
+#[cfg(feature = "quota-resolver")]
+use quota_resolver as _;
 
 #[cfg(feature = "bss-products")]
 use bss_products as _;
@@ -128,3 +139,16 @@ use policy_engine as _;
 
 #[cfg(feature = "bss-approvals")]
 use bss_approvals as _;
+
+#[cfg(feature = "bss-orders")]
+use bss_orders as _;
+
+#[cfg(feature = "bss-orders-test-authz")]
+use bss_orders_test_authz_plugin as _;
+
+#[cfg(feature = "bss-orders")]
+use event_broker as _;
+#[cfg(feature = "bss-orders")]
+use sqlite_event_broker_plugin as _;
+#[cfg(feature = "bss-orders")]
+use standalone_cluster_plugin as _;

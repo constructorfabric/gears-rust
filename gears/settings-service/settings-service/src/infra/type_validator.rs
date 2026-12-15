@@ -1,12 +1,19 @@
-// Created: 2026-09-06 by Virtuozzo International GmbH
 // @cpt-dod:cpt-cf-settings-service-dod-typed-value-validation-component:p1
 // @cpt-dod:cpt-cf-settings-service-dod-typed-value-validation-traits:p1
 //! The Type Validator over the types registry.
 //!
-//! Generic over any GTS type id. For a setting the id passed in is the
-//! declaration's `value_type_id` — the catalogue type, or the module-owned one,
-//! its values conform to — never the setting key, which is a type of its own that
-//! describes nothing about the value's shape.
+//! Generic over any GTS type id. For a setting declared by a call the id
+//! passed in is the declaration's `value_type_id` — the catalogue type, or the
+//! module-owned one, its values conform to — never the setting key, whose
+//! composed type describes nothing about the value's shape.
+//!
+//! A setting declared by its own published type is the other case: its
+//! declaration names its own key as the value type, the value's shape is the
+//! `value` of that type, and the type is read from the registry the gear
+//! published it to ([`PublishedTypeSource`]). The type describes the record of
+//! one value, so the value is checked inside such a record against the type's
+//! resolved schema, and whether it is a secret is the type's own
+//! `data_classification`.
 //!
 //! # Two rules the registry does not know
 //!
@@ -24,17 +31,20 @@
 //! refused rather than admitted. An uncheckable rule is not an absent one, and
 //! accepting silently is how a rule stops being a rule.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use toolkit_canonical_errors::CanonicalError;
-use types_registry_sdk::{GtsTypeSchema, TypesRegistryClient};
+use settings_service_sdk::SettingKey;
+use settings_service_sdk::gts::VALUE_PROPERTY;
+use toolkit_canonical_errors::{CanonicalError, InvalidArgument};
+use types_registry_sdk::{GtsTypeSchema, TypesRegistryClient, is_type_schema_id};
 
 use crate::domain::error::DomainError;
 use crate::domain::validation::{
-    FieldViolation, MalformedTrait, TraitSet, TypeValidator, ValidationResult, cron, guards,
+    FieldViolation, MalformedTrait, TraitSet, TypeValidator, ValidationResult, ValueTypeRefusal,
+    cron, guards, is_gear_type_outside_catalogue,
 };
 use crate::field;
 
@@ -44,10 +54,13 @@ use crate::field;
 /// be exercised against a hand-built schema without standing up the registry.
 #[async_trait]
 pub trait SchemaSource: Send + Sync {
-    /// The type schema, or `None` when no such type is registered.
+    /// The type schema, or `None` when no such type is registered — as none
+    /// is under an id that is not a well-formed GTS type id.
     ///
     /// # Errors
-    /// [`DomainError::Unavailable`] when the registry cannot be reached.
+    /// [`DomainError::Unavailable`] when the registry cannot be reached;
+    /// [`DomainError::Internal`] when the registry holds the type and cannot
+    /// build it.
     async fn type_schema(&self, type_id: &str) -> Result<Option<GtsTypeSchema>, DomainError>;
 
     /// Which of `instance_ids` are registered GTS instances, each with the
@@ -69,16 +82,94 @@ pub trait SchemaSource: Send + Sync {
     ) -> Result<HashMap<String, String>, DomainError>;
 }
 
+/// A setting's own published type, as the validator reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishedType {
+    /// The type's schema with its parent chain and every reference inlined:
+    /// the record of one value, whose `value` property is the shape of the
+    /// value.
+    pub resolved_schema: Value,
+    /// The type's traits merged with the base's defaults.
+    pub effective_traits: Value,
+}
+
+/// Where the validator reads the type of a setting declared by its own
+/// published type.
+///
+/// A seam of its own beside [`SchemaSource`]: such a type reaches the registry
+/// through its gear's publication and is read through the registry's
+/// platform contract, which answers before any gear's `init`.
+#[async_trait]
+pub trait PublishedTypeSource: Send + Sync {
+    /// The type published under `key`, or `None` when the registry holds none.
+    ///
+    /// # Errors
+    /// [`DomainError::Unavailable`] when the registry cannot be reached;
+    /// [`DomainError::Internal`] when it answers without the documents asked
+    /// for.
+    async fn published_type(&self, key: &SettingKey) -> Result<Option<PublishedType>, DomainError>;
+}
+
+/// The key `type_id` spells when it names a setting declared by its own
+/// published type; `None` for every other id.
+fn declared_by_type(type_id: &str) -> Option<SettingKey> {
+    SettingKey::parse(type_id)
+        .ok()
+        .filter(SettingKey::is_declared_by_type)
+}
+
 fn unavailable(what: &str, err: &CanonicalError) -> DomainError {
     DomainError::dependency_unavailable("types registry", what, err)
+}
+
+/// What the registry said in refusing an argument. The canonical error's own
+/// text names only the category when the refusal is a list of field
+/// violations, so their descriptions are spelled out.
+fn refusal_text(err: &CanonicalError) -> String {
+    if let CanonicalError::InvalidArgument {
+        ctx: InvalidArgument::FieldViolations { field_violations },
+        ..
+    } = err
+        && !field_violations.is_empty()
+    {
+        return field_violations
+            .iter()
+            .map(|violation| violation.description.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    err.to_string()
+}
+
+/// Whether `id` could name a registered type: a well-formed GTS id that ends
+/// in `~`. The registry registers nothing under any other spelling — a bare
+/// word and an instance id among them.
+fn is_type_id(id: &str) -> bool {
+    is_type_schema_id(id) && toolkit_gts::GtsId::try_new(id).is_ok()
 }
 
 #[async_trait]
 impl SchemaSource for Arc<dyn TypesRegistryClient> {
     async fn type_schema(&self, type_id: &str) -> Result<Option<GtsTypeSchema>, DomainError> {
+        // Not a type id at all: nothing is registered under it. Decided
+        // here, by the rule the registry admits an id under, so that its
+        // refusal of an argument is left to mean one thing below.
+        if !is_type_id(type_id) {
+            return Ok(None);
+        }
         match self.get_type_schema(type_id).await {
             Ok(schema) => Ok(Some(schema)),
             Err(CanonicalError::NotFound { .. }) => Ok(None),
+            // The id is a type id, so the registry refusing it is the
+            // registry failing to build a type it holds: a parent that is
+            // not registered any more, a stored schema it does not accept.
+            // That is a fault of what is registered, never an unknown type.
+            Err(err @ CanonicalError::InvalidArgument { .. }) => Err(DomainError::Internal {
+                diagnostic: format!(
+                    "the types registry holds `{type_id}` and could not build it: {}",
+                    refusal_text(&err)
+                ),
+            }),
             Err(err) => Err(unavailable("get_type_schema", &err)),
         }
     }
@@ -110,7 +201,46 @@ impl SchemaSource for Arc<dyn TypesRegistryClient> {
 /// [`TypeValidator`] over a [`SchemaSource`] — in production, the registry.
 pub struct GtsTypeValidator<S = Arc<dyn TypesRegistryClient>> {
     source: S,
+    published: Option<Arc<dyn PublishedTypeSource>>,
 }
+
+/// What a value is checked against, once its type is resolved.
+struct Shape {
+    validator: jsonschema::Validator,
+    traits: TraitSet,
+    /// Whether the schema describes the record of a value rather than the
+    /// value itself — the schema of a setting's own published type.
+    recorded: bool,
+}
+
+/// The tenant a value is recorded under while its shape is checked.
+///
+/// A setting's own type describes a whole record: the setting, the tenant,
+/// the value. This port is handed the value alone — a Schema Default belongs
+/// to no tenant at all — so the record is completed with the nil UUID. The
+/// field is this service's own typed column wherever a value is stored, and a
+/// type that constrains it is never declared
+/// (`reason::RECORD_FIELD_CONSTRAINED`), so nothing is judged on it here.
+const NO_TENANT: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The trait set of a setting's own published type.
+///
+/// Such a type says that its value is a credential in `data_classification`;
+/// the trait set every other path reads carries that as `secret`, so it is
+/// stated here in those terms.
+fn published_traits(mut effective_traits: Value) -> Result<TraitSet, MalformedTrait> {
+    let secret = effective_traits
+        .get("data_classification")
+        .and_then(Value::as_str)
+        == Some("secret");
+    if let Some(traits) = effective_traits.as_object_mut() {
+        traits.insert("secret".to_owned(), Value::Bool(secret));
+    }
+    TraitSet::from_traits(effective_traits)
+}
+
+/// Where the value sits in the record of a setting's own type.
+const VALUE_POINTER: &str = "/value";
 
 /// The most string leaves a trait-checked value may hold. The byte cap bounds
 /// a value's size; this bounds the work a leaf-bound trait does on it — a
@@ -121,7 +251,74 @@ pub const MAX_TRAIT_LEAVES: usize = 1_000;
 impl<S: SchemaSource> GtsTypeValidator<S> {
     /// Validate against the types this source resolves.
     pub fn new(source: S) -> Self {
-        Self { source }
+        Self {
+            source,
+            published: None,
+        }
+    }
+
+    /// Also validate against the types of settings declared by their own
+    /// published types, read from `published`. Without it such a type is an
+    /// unknown one.
+    #[must_use]
+    pub fn with_published_types(mut self, published: Arc<dyn PublishedTypeSource>) -> Self {
+        self.published = Some(published);
+        self
+    }
+
+    /// The published type `type_id` names, when it is the key of a setting
+    /// declared by its own type and a source for such types is bound.
+    /// `Ok(None)` sends the id down the ordinary path; `Ok(Some(None))` is
+    /// such a key the registry holds no type for.
+    async fn published(&self, type_id: &str) -> Result<Option<Option<PublishedType>>, DomainError> {
+        let (Some(source), Some(key)) = (self.published.as_ref(), declared_by_type(type_id)) else {
+            return Ok(None);
+        };
+        Ok(Some(source.published_type(&key).await?))
+    }
+
+    /// Resolve what a value of `value_type_id` is checked against: the
+    /// compiled schema and the trait set. `Ok(Err(_))` is a fault of the type
+    /// reported as a violation — unknown, or carrying a malformed trait.
+    async fn shape(
+        &self,
+        value_type_id: &str,
+    ) -> Result<Result<Shape, FieldViolation>, DomainError> {
+        if let Some(published) = self.published(value_type_id).await? {
+            let Some(published) = published else {
+                return Ok(Err(violation_of(unknown_type(value_type_id))));
+            };
+            let traits = match published_traits(published.effective_traits) {
+                Ok(traits) => traits,
+                Err(malformed) => return Ok(Err(malformed_trait(value_type_id, &malformed))),
+            };
+            let validator = jsonschema::options()
+                .should_validate_formats(true)
+                .build(&published.resolved_schema)
+                .map_err(|e| not_a_schema(value_type_id, &e))?;
+            return Ok(Ok(Shape {
+                validator,
+                traits,
+                recorded: true,
+            }));
+        }
+        // An unresolvable type is a rejection, not a vacuous pass: a value nobody
+        // could check is not a value anybody has accepted.
+        let Some(schema) = self.source.type_schema(value_type_id).await? else {
+            return Ok(Err(violation_of(unknown_type(value_type_id))));
+        };
+        // A trait spelled wrongly is the type's fault, reported like an unknown
+        // type: a value nobody can classify is not a value anybody has accepted.
+        let traits = match traits_of(&schema) {
+            Ok(traits) => traits,
+            Err(malformed) => return Ok(Err(malformed_trait(value_type_id, &malformed))),
+        };
+        let validator = compile(&schema).map_err(|e| not_a_schema(value_type_id, &e))?;
+        Ok(Ok(Shape {
+            validator,
+            traits,
+            recorded: false,
+        }))
     }
 
     /// The source, for a test that counts what it was asked.
@@ -129,21 +326,56 @@ impl<S: SchemaSource> GtsTypeValidator<S> {
     pub const fn source(&self) -> &S {
         &self.source
     }
+}
 
-    /// Resolve a type, failing closed on an unknown id.
-    ///
-    /// An unknown type is a fault of the *declaration* that named it, reported
-    /// on `value_type_id`; an unreachable registry is unavailability. Neither is
-    /// ever an acceptance.
-    async fn resolve(&self, value_type_id: &str) -> Result<GtsTypeSchema, DomainError> {
-        self.source
-            .type_schema(value_type_id)
-            .await?
-            .ok_or_else(|| DomainError::Validation {
-                field: "value_type_id".to_owned(),
-                code: field::VALUE_TYPE_UNKNOWN,
-                message: format!("`{value_type_id}` is not a registered GTS type"),
-            })
+/// The longest value type id a refusal repeats: the longest a GTS id may be.
+/// A longer one is no GTS id, so no type is registered under it, and its
+/// refusal says so without repeating it: a refusal is a line in a problem
+/// document and in a reconcile report, not a copy of what was sent.
+const VALUE_TYPE_ID_MAX_BYTES: usize = gts::GTS_ID_MAX_LENGTH;
+
+/// The refusal of an id longer than any GTS id, in fixed text.
+fn overlong_id(value_type_id: &str) -> ValueTypeRefusal {
+    ValueTypeRefusal::Unknown(format!(
+        "a GTS type id is at most {VALUE_TYPE_ID_MAX_BYTES} bytes long; this one is {}, so no \
+         type is registered under it",
+        value_type_id.len()
+    ))
+}
+
+/// The refusal of an id no type is registered under.
+fn unknown_type(value_type_id: &str) -> ValueTypeRefusal {
+    ValueTypeRefusal::Unknown(format!("`{value_type_id}` is not a registered GTS type"))
+}
+
+/// A refusal of the type as the violation a value check reports it by: a
+/// fault of `value_type_id`, under the refusal's own code.
+fn violation_of(refusal: ValueTypeRefusal) -> FieldViolation {
+    match DomainError::from(refusal) {
+        DomainError::Validation {
+            field,
+            code,
+            message,
+        } => FieldViolation {
+            field,
+            code,
+            message,
+        },
+        // `From<ValueTypeRefusal>` builds a validation fault and nothing else.
+        other => FieldViolation {
+            field: "value_type_id".to_owned(),
+            code: field::VALUE_TYPE_UNKNOWN,
+            message: other.wire_message(),
+        },
+    }
+}
+
+/// The fault of a registered type whose schema does not build.
+fn not_a_schema(value_type_id: &str, reason: &jsonschema::ValidationError<'_>) -> DomainError {
+    DomainError::Internal {
+        diagnostic: format!(
+            "GTS type `{value_type_id}` is not a valid JSON Schema (catalogue drift): {reason}"
+        ),
     }
 }
 
@@ -171,8 +403,86 @@ fn malformed_trait(value_type_id: &str, malformed: &MalformedTrait) -> FieldViol
     }
 }
 
+/// Whether the type itself is marked abstract. `GtsTypeSchema` does not
+/// surface the keyword, so it is read off the registered document; a type
+/// derived from an abstract one does not carry it and is concrete.
+fn is_abstract(schema: &GtsTypeSchema) -> bool {
+    schema.raw_schema.get("x-gts-abstract") == Some(&Value::Bool(true))
+}
+
+/// The validator of a resolved type. The effective schema has the parent
+/// chain inlined. `format` keywords are asserted, not annotated: `uri`, `ipv4`
+/// and their kind reject a value that does not match, exactly as `type` or
+/// `maximum` would.
+///
+/// It does not build when the schema refers to a type outside that chain: a
+/// `gts://` reference is left as it is, and nothing here resolves it.
+fn compile(
+    schema: &GtsTypeSchema,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    jsonschema::options()
+        .should_validate_formats(true)
+        .build(&schema.effective_schema())
+}
+
+/// The most characters of the schema builder's reason a refusal repeats. The
+/// reason can quote the part of the schema it stopped at, and a refusal is a
+/// line in a problem document and in a reconcile report, not a copy of the
+/// schema.
+const BUILD_REASON_MAX_CHARS: usize = 300;
+
 #[async_trait]
 impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
+    async fn ensure_value_type(
+        &self,
+        value_type_id: &str,
+    ) -> Result<Result<(), ValueTypeRefusal>, DomainError> {
+        // An id longer than any GTS id names no type, and is refused before
+        // anything repeats it.
+        if value_type_id.len() > VALUE_TYPE_ID_MAX_BYTES {
+            return Ok(Err(overlong_id(value_type_id)));
+        }
+        // The identifier first: a setting key or the setting base is refused
+        // for what it names, registered or not, without a round trip.
+        if is_gear_type_outside_catalogue(value_type_id) {
+            return Ok(Err(ValueTypeRefusal::NotAValueType(format!(
+                "`{value_type_id}` is not a value type: among this service's own types only \
+                 the catalogue `{}*` describes the shape of a value",
+                settings_service_sdk::catalogue::value_type_prefix()
+            ))));
+        }
+        let Some(schema) = self.source.type_schema(value_type_id).await? else {
+            return Ok(Err(unknown_type(value_type_id)));
+        };
+        if is_abstract(&schema) {
+            return Ok(Err(ValueTypeRefusal::NotAValueType(format!(
+                "`{value_type_id}` is an abstract type and describes no value a setting \
+                 could hold"
+            ))));
+        }
+        // A type whose schema does not build can check no value. Refused
+        // here, while the declaration can still name another type; a value
+        // of a row already stored with such a type meets it as an internal
+        // fault in `validate_value`, as before. The builder's own reason is
+        // part of the answer, so the refusal says what did not build instead
+        // of guessing one cause; it speaks of the registered schema of the
+        // type the caller named, and is cut to a bounded length.
+        if let Err(reason) = compile(&schema) {
+            let reason: String = reason
+                .to_string()
+                .chars()
+                .take(BUILD_REASON_MAX_CHARS)
+                .collect();
+            return Ok(Err(ValueTypeRefusal::Unsupported(format!(
+                "`{value_type_id}` is registered, but its schema does not build into a \
+                 validator in this service, so no value of it could be checked: {reason} \
+                 (a schema that refers to a type outside its own parent chain is one that \
+                 does not build: such a reference is not resolved here)"
+            ))));
+        }
+        Ok(Ok(()))
+    }
+
     async fn validate_value(
         &self,
         value_type_id: &str,
@@ -192,32 +502,15 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-3
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-1
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-2
-        // An unresolvable type is a rejection, not a vacuous pass: a value nobody
-        // could check is not a value anybody has accepted.
-        let schema = match self.resolve(value_type_id).await {
-            Ok(schema) => schema,
-            Err(DomainError::Validation {
-                field,
-                code,
-                message,
-            }) => {
+        let Shape {
+            validator,
+            traits,
+            recorded,
+        } = match self.shape(value_type_id).await? {
+            Ok(shape) => shape,
+            Err(violation) => {
                 return Ok(ValidationResult {
-                    violations: vec![FieldViolation {
-                        field,
-                        code,
-                        message,
-                    }],
-                });
-            }
-            Err(other) => return Err(other),
-        };
-        // A trait spelled wrongly is the type's fault, reported like an unknown
-        // type: a value nobody can classify is not a value anybody has accepted.
-        let traits = match traits_of(&schema) {
-            Ok(traits) => traits,
-            Err(malformed) => {
-                return Ok(ValidationResult {
-                    violations: vec![malformed_trait(value_type_id, &malformed)],
+                    violations: vec![violation],
                 });
             }
         };
@@ -226,35 +519,68 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
 
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-12
         let mut violations = Vec::new();
+        // What `violations` already reports, so a repeated fault is found
+        // without reading the list again: a value may break its type in
+        // thousands of places.
+        let mut reported = HashSet::new();
 
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-5
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-6
-        // The effective schema has the parent chain inlined. `format` keywords
-        // are asserted, not annotated: `uri`, `ipv4` and their kind reject a
-        // value that does not match, exactly as `type` or `maximum` would.
-        let effective = schema.effective_schema();
-        let validator = jsonschema::options()
-            .should_validate_formats(true)
-            .build(&effective)
-            .map_err(|e| DomainError::Internal {
-                diagnostic: format!(
-                    "GTS type `{value_type_id}` is not a valid JSON Schema (catalogue drift): {e}"
-                ),
-            })?;
-        for error in validator.iter_errors(value) {
+        // A setting's own type describes the record of a value, so the value
+        // is checked inside one and the fault's position is reported without
+        // it: `value/a`, whichever kind of type refused it.
+        let record;
+        let instance = if recorded {
+            record = serde_json::json!({
+                "type": value_type_id,
+                "tenant_id": NO_TENANT,
+                VALUE_PROPERTY: value,
+            });
+            &record
+        } else {
+            value
+        };
+        for error in validator.iter_errors(instance) {
             let code = match error.kind() {
                 jsonschema::error::ValidationErrorKind::Format { .. } => field::VALUE_FORMAT,
                 _ => field::VALUE_SCHEMA,
+            };
+            let position = error.instance_path().to_string();
+            let position = if recorded {
+                let Some(below) = position.strip_prefix(VALUE_POINTER) else {
+                    // The type refuses the record itself: it asks for a
+                    // subject, or names another setting in `type`. That is a
+                    // fault of the type, and no value could pass it.
+                    violations.push(FieldViolation {
+                        field: "value_type_id".to_owned(),
+                        code: field::VALUE_TYPE_MALFORMED,
+                        message: format!(
+                            "`{value_type_id}` refuses the record of every value at `{}`: {}",
+                            if position.is_empty() { "/" } else { &position },
+                            error.masked()
+                        ),
+                    });
+                    continue;
+                };
+                below.to_owned()
+            } else {
+                position
             };
             // Masked: the rule is named and `field` gives the position, but
             // the instance is not repeated. The message reaches a 400, a batch
             // item and a log line, and the value may be a credential or
             // personal data — a secret that fails its type is still a secret.
-            violations.push(FieldViolation {
-                field: format!("value{}", error.instance_path()),
+            let violation = FieldViolation {
+                field: format!("value{position}"),
                 code,
                 message: error.masked().to_string(),
-            });
+            };
+            // A derived type repeats a rule of its base — `value` is an object
+            // in both — and the resolved schema states it once per level. One
+            // fault is reported once.
+            if reported.insert(violation.clone()) {
+                violations.push(violation);
+            }
         }
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-6
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-5
@@ -399,7 +725,23 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-2
         // A type that cannot be resolved is an error, never an empty set: an
         // empty set would classify a secret-trait type as public.
-        let schema = self.resolve(value_type_id).await?;
+        if let Some(published) = self.published(value_type_id).await? {
+            let published =
+                published.ok_or_else(|| DomainError::from(unknown_type(value_type_id)))?;
+            return published_traits(published.effective_traits).map_err(|malformed| {
+                let violation = malformed_trait(value_type_id, &malformed);
+                DomainError::Validation {
+                    field: violation.field,
+                    code: violation.code,
+                    message: violation.message,
+                }
+            });
+        }
+        let schema = self
+            .source
+            .type_schema(value_type_id)
+            .await?
+            .ok_or_else(|| DomainError::from(unknown_type(value_type_id)))?;
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-2
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-1
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-3

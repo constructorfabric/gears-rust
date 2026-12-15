@@ -14,11 +14,15 @@ use tracing::debug;
 /// boundary: validation errors become `Unauthorized`; connectivity errors become
 /// `ServiceUnavailable`.
 #[domain_model]
-#[derive(Debug, Error)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum AuthNError {
     /// JWT signature verification failed.
     #[error("signature invalid")]
     SignatureInvalid,
+
+    /// The local crypto backend cannot verify tokens.
+    #[error("crypto backend unavailable: {0}")]
+    CryptoUnavailable(String),
 
     /// Bearer token is not a JWT and opaque token introspection is unsupported.
     #[error("unsupported token format")]
@@ -55,6 +59,12 @@ pub enum AuthNError {
     /// The JOSE `typ` header does not match the issuer's required token type.
     #[error("invalid token type")]
     InvalidTokenType,
+
+    /// The call never reached the `IdP`: the local HTTP client refused it or
+    /// could not build or route it (bad URL, proxy credentials rejected).
+    /// Not an `IdP` failure: it does not count against the circuit breaker.
+    #[error("HTTP client unavailable: {0}")]
+    HttpClientUnavailable(String),
 
     /// Oidc (or OIDC Discovery / JWKS endpoint) is unreachable.
     #[error("identity provider unreachable")]
@@ -97,7 +107,9 @@ impl From<AuthNError> for AuthNResolverError {
             | AuthNError::UnsupportedAlgorithm
             | AuthNError::InvalidAudience
             | AuthNError::InvalidTokenType => AuthNResolverError::Unauthorized(format!("{value}")),
-            AuthNError::IdpUnreachable => {
+            AuthNError::IdpUnreachable
+            | AuthNError::CryptoUnavailable(_)
+            | AuthNError::HttpClientUnavailable(_) => {
                 AuthNResolverError::ServiceUnavailable(format!("{value}"))
             }
             AuthNError::TokenEndpointUnsuccessfulStatus(_)

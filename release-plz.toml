@@ -40,7 +40,10 @@ changelog_path = "CHANGELOG.md"
 # Enable semver checks by default (can be overridden per package if needed later).
 semver_check = true
 
-# To prevent crates.io throttling
+# Upper bound on each registry lookup (`cargo info`) and on the wait for a published
+# version to appear in the index when `cargo publish` did not confirm it itself. Not a
+# rate-limit setting: a crates.io 429 fails the publish, and the workflow retries the
+# whole release.
 publish_timeout = "10m"
 
 [changelog]
@@ -148,6 +151,11 @@ changelog_update = false
 git_release_enable = false
 
 [[package]]
+name = "cf-gears-toolkit-http-proxy"
+changelog_update = false
+git_release_enable = false
+
+[[package]]
 name = "cf-gears-toolkit-http-middleware"
 changelog_update = false
 git_release_enable = false
@@ -239,6 +247,11 @@ name = "cf-gears-toolkit-contract-protogen"
 changelog_update = false
 git_release_enable = false
 
+[[package]]
+name = "cf-gears-toolkit-resilience"
+changelog_update = false
+git_release_enable = false
+
 # TLS/FIPS support crates (libs/rustls-*). Framework infrastructure, so they follow the
 # `libs/**` rule. Flip these two to `true` if they should ever get their own release
 # notes — they are the only judgement call in this list.
@@ -262,6 +275,23 @@ git_release_enable = false
 name = "cf-gears-system-sdk-directory"
 changelog_update = false
 git_release_enable = false
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Semver check opt-outs.
+#
+# cargo-semver-checks builds each changed crate and its last published version
+# without Cargo.lock, so with the newest versions of its dependencies. When that
+# build fails, the release PR job fails on every push. A crate listed here skips
+# the check, and its version bump comes from commit messages alone.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# The last published cf-gears-file-parser depends on kreuzberg 4.x, which accepts
+# any `zip >= 7`, and zip 9 breaks it; the check builds that published version
+# without Cargo.lock. file-parser no longer uses kreuzberg: remove this entry once
+# a file-parser release without it is published.
+[[package]]
+name = "cf-gears-file-parser"
+semver_check = false
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Git-only artifacts.

@@ -207,19 +207,19 @@ fn settlement_total_is_currency_qualified_and_validates_scale() {
         "4"
     );
     let conflict = [money_line("1", "EUR", 3, "DR")];
-    assert!(matches!(
+    assert_eq!(
         super::settled_total(&conflict, &eur),
         Err(crate::domain::model::RepoError::Money(
             bss_ledger_sdk::MoneyError::ScaleMismatch
         ))
-    ));
+    );
     let wrong_currency = [money_line("1", "USD", 2, "CR")];
-    assert!(matches!(
+    assert_eq!(
         super::settled_total(&wrong_currency, &eur),
         Err(crate::domain::model::RepoError::Money(
             bss_ledger_sdk::MoneyError::CurrencyMismatch
         ))
-    ));
+    );
     let empty = super::settled_total(&[], &eur).unwrap();
     assert_eq!(empty.amount(), rust_decimal::Decimal::ZERO);
     assert_eq!(empty.currency(), &eur);
@@ -241,10 +241,10 @@ fn settlement_total_narrows_only_after_all_cancellation() {
             .to_string(),
         max
     );
-    assert!(matches!(
+    assert_eq!(
         super::settled_total(&lines[..2], &eur),
         Err(crate::domain::model::RepoError::Money(
             bss_ledger_sdk::MoneyError::AmountOutOfRange
         ))
-    ));
+    );
 }

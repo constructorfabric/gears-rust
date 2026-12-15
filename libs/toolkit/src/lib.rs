@@ -67,6 +67,10 @@
 #[cfg(test)]
 extern crate self as toolkit;
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) mod test_tracing;
+
 pub use anyhow::Result;
 pub use async_trait::async_trait;
 
@@ -120,6 +124,7 @@ pub use toolkit_utils::var_expand;
 
 // Core gear contracts and traits
 pub mod contracts;
+mod grpc_registration;
 // Type-safe API operation builder
 pub mod api;
 pub use api::{
@@ -136,6 +141,8 @@ pub use http::sse::SseBroadcaster;
 pub mod telemetry;
 
 pub mod backends;
+pub mod clients_config;
+pub mod gts_publication;
 pub mod lifecycle;
 pub mod plugins;
 pub mod runtime;
@@ -150,8 +157,7 @@ pub use domain::{DomainErrorMarker, DomainModel};
 // Directory API for service discovery
 pub mod directory;
 pub use directory::{
-    DirectoryClient, GrpcServiceInfo, LocalDirectoryClient, RegisterInstanceInfo, ServiceEndpoint,
-    ServiceInstanceInfo,
+    DirectoryClient, GrpcServiceInfo, RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo,
 };
 
 // REST healthcheck infrastructure. Module private so types have one public path
@@ -173,14 +179,16 @@ pub mod gts;
 pub use toolkit_sdk::{Secured, WithSecurityContext};
 
 pub use backends::{
-    BackendKind, GearRuntimeBackend, InstanceHandle, LocalProcessBackend, OopBackend,
-    OopGearConfig, OopSpawnConfig,
+    BackendKind, ChildObserver, GearRuntimeBackend, InstanceHandle, LocalProcessBackend,
+    OopBackend, OopGearConfig, OopSpawnConfig, RestartPolicy,
 };
-pub use lifecycle::{Lifecycle, Runnable, Status, StopReason, WithLifecycle};
+pub use lifecycle::{
+    DEFAULT_READY_WARN_AFTER, Lifecycle, Runnable, Status, StopReason, WithLifecycle,
+};
 pub use plugins::GtsPluginSelector;
 pub use runtime::{
-    DEFAULT_SHUTDOWN_DEADLINE, DbOptions, Endpoint, GearInstance, GearManager, OopGearSpawnConfig,
-    OopSpawnOptions, RunOptions, ShutdownOptions, run,
+    DEFAULT_INIT_DEADLINE, DEFAULT_SHUTDOWN_DEADLINE, DbOptions, Endpoint, GearInstance,
+    GearManager, OopGearSpawnConfig, OopSpawnOptions, RunOptions, ShutdownOptions, run,
 };
 
 #[cfg(feature = "bootstrap")]

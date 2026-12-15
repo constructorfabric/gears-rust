@@ -78,6 +78,14 @@ impl AuthZResolverApi for FlatInResolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A fixture instant: `2026-09-02` at `hour`, UTC.
@@ -150,6 +158,14 @@ impl AuthZResolverApi for CountingFlatIn {
         self.asked
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.evaluate(ctx, req).await
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -318,6 +334,27 @@ pub async fn enqueued_event_envelope(dsn: &str, payload_type: &str) -> serde_jso
     .expect("the enqueued row carries a payload");
     serde_json::from_str::<serde_json::Value>(&payload).expect("the door enqueues a JSON envelope")
         ["data"]
+        .clone()
+}
+
+/// The `subject_type` of the newest SDK envelope carrying this event type.
+///
+/// # Panics
+///
+/// Panics if no row of `payload_type` is enqueued or its payload is not JSON.
+pub async fn enqueued_event_subject_type(dsn: &str, payload_type: &str) -> serde_json::Value {
+    let body_table = format!("{}_body", events::OUTBOX_TABLE_PREFIX);
+    let payload = raw_string_opt(
+        dsn,
+        &format!(
+            "SELECT CAST(payload AS TEXT) AS v FROM {body_table} \
+             WHERE json_extract(CAST(payload AS TEXT), '$.type') = '{payload_type}' ORDER BY id DESC LIMIT 1"
+        ),
+    )
+    .await
+    .expect("the enqueued row carries a payload");
+    serde_json::from_str::<serde_json::Value>(&payload).expect("the door enqueues a JSON envelope")
+        ["subject_type"]
         .clone()
 }
 
@@ -1030,6 +1067,14 @@ impl AuthZResolverApi for DenyingResolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A [`PolicyEnforcer`] over a PDP that refuses everything.
@@ -1075,6 +1120,18 @@ impl std::fmt::Display for TestDsn {
         f.write_str(&self.dsn)
     }
 }
+/// `dsn` as the gear's pool opens it: a `SQLite` one with `transaction_mode=immediate`, as the
+/// gear's database config sets it, so its writers wait for the write lock instead of failing at
+/// once. Raw connections keep the plain DSN, since sqlx refuses toolkit-db's option.
+#[must_use]
+pub fn toolkit_dsn(dsn: &str) -> String {
+    if dsn.starts_with("sqlite:") {
+        let separator = if dsn.contains('?') { '&' } else { '?' };
+        format!("{dsn}{separator}transaction_mode=immediate")
+    } else {
+        dsn.to_owned()
+    }
+}
 /// `Database::connect(&dsn)` takes anything that is `Into<String>`.
 impl From<&TestDsn> for String {
     fn from(dsn: &TestDsn) -> Self {
@@ -1112,7 +1169,7 @@ pub async fn test_db_with(
     use sea_orm_migration::MigratorTrait;
     let dsn = TestDsn::new("products-repos-");
     let db = toolkit_db::connect_db(
-        &dsn,
+        &toolkit_dsn(&dsn),
         toolkit_db::ConnectOpts {
             max_conns: Some(max_conns),
             min_conns: Some(1),
@@ -1291,7 +1348,7 @@ pub async fn repo_connection(
     toolkit_db::secure::AccessScope,
 ) {
     let db = toolkit_db::connect_db(
-        dsn,
+        &toolkit_dsn(dsn),
         toolkit_db::ConnectOpts {
             max_conns: Some(1),
             min_conns: Some(1),

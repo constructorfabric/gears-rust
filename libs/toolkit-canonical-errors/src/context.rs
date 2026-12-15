@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 // Shared inner types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldViolationV1 {
     pub field: String,
     pub description: String,
@@ -28,16 +28,16 @@ impl FieldViolationV1 {
 
 pub type FieldViolation = FieldViolationV1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaViolationV1 {
     pub subject: String,
     pub description: String,
     /// Per-violation retry hint. Populated for rate-limit-style violations
     /// where the upstream knows when capacity returns; `None` for hard
-    /// exhaustion (memory, quota with no replenishment window). When the
-    /// canonical error crosses an HTTP boundary, this value is what
-    /// downstream callers see — the wire `Retry-After` header is for
-    /// `ServiceUnavailable`, not `ResourceExhausted`.
+    /// exhaustion (memory, quota with no replenishment window). The error-level
+    /// hint is the largest among its violations
+    /// ([`ResourceExhaustedV1::retry_after_seconds`]); over HTTP it is also
+    /// sent as the `Retry-After` header of the `429` response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
 }
@@ -55,7 +55,7 @@ impl QuotaViolationV1 {
 
 pub type QuotaViolation = QuotaViolationV1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreconditionViolationV1 {
     #[serde(rename = "type")]
     pub type_: String,
@@ -85,7 +85,7 @@ pub type PreconditionViolation = PreconditionViolationV1;
 // ---------------------------------------------------------------------------
 
 // 01 Cancelled — context: Cancelled
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::empty_structs_with_brackets)]
 pub struct CancelledV1 {}
 
@@ -105,7 +105,7 @@ impl Default for CancelledV1 {
 pub type Cancelled = CancelledV1;
 
 // 02 Unknown — context: Unknown
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownV1 {
     #[serde(skip)]
     pub description: String,
@@ -123,7 +123,7 @@ impl UnknownV1 {
 pub type Unknown = UnknownV1;
 
 // 03 InvalidArgument — context: InvalidArgument (enum with 3 variants)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum InvalidArgumentV1 {
     FieldViolations {
@@ -160,15 +160,51 @@ impl InvalidArgumentV1 {
 
 pub type InvalidArgument = InvalidArgumentV1;
 
+/// An optional reason code is unset when `None` or empty.
+#[allow(
+    clippy::ref_option,
+    reason = "signature required by serde skip_serializing_if"
+)]
+fn reason_is_unset(reason: &Option<String>) -> bool {
+    reason.as_deref().is_none_or(str::is_empty)
+}
+
+/// Read an optional reason code, an empty string as `None`.
+fn empty_reason_as_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|r| !r.is_empty()))
+}
+
 // 04 DeadlineExceeded — context: DeadlineExceeded
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::empty_structs_with_brackets)]
-pub struct DeadlineExceededV1 {}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadlineExceededV1 {
+    /// Machine-readable reason code (e.g. `REQUEST_NOT_SENT`). `None`
+    /// and an empty string both mean no reason: neither is sent, and an
+    /// empty wire value reads as `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "reason_is_unset",
+        deserialize_with = "empty_reason_as_none"
+    )]
+    pub reason: Option<String>,
+}
 
 impl DeadlineExceededV1 {
     #[must_use]
     pub fn new() -> Self {
-        Self {}
+        Self { reason: None }
+    }
+
+    /// Set the reason code. An empty string means no reason. The code is
+    /// sent in the public response body: pass a fixed code, never caller
+    /// input or secret data.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        self.reason = (!reason.is_empty()).then_some(reason);
+        self
     }
 }
 
@@ -181,7 +217,7 @@ impl Default for DeadlineExceededV1 {
 pub type DeadlineExceeded = DeadlineExceededV1;
 
 // 05 NotFound — context: NotFound
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::empty_structs_with_brackets)]
 pub struct NotFoundV1 {}
 
@@ -201,7 +237,7 @@ impl Default for NotFoundV1 {
 pub type NotFound = NotFoundV1;
 
 // 06 AlreadyExists — context: AlreadyExists
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::empty_structs_with_brackets)]
 pub struct AlreadyExistsV1 {}
 
@@ -221,7 +257,7 @@ impl Default for AlreadyExistsV1 {
 pub type AlreadyExists = AlreadyExistsV1;
 
 // 07 PermissionDenied — context: PermissionDenied
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionDeniedV1 {
     pub reason: String,
 }
@@ -238,7 +274,7 @@ impl PermissionDeniedV1 {
 pub type PermissionDenied = PermissionDeniedV1;
 
 // 08 ResourceExhausted — context: ResourceExhausted
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceExhaustedV1 {
     pub violations: Vec<QuotaViolation>,
 }
@@ -250,12 +286,25 @@ impl ResourceExhaustedV1 {
             violations: violations.into(),
         }
     }
+
+    /// The error's retry hint: the largest `retry_after_seconds` among its
+    /// violations, so a caller that waits this long has waited for every
+    /// violated limit. Violations without a hint do not count; `None` when no
+    /// violation has one (hard exhaustion). The HTTP `Retry-After` header and
+    /// SDK projections use this value.
+    #[must_use]
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.violations
+            .iter()
+            .filter_map(|v| v.retry_after_seconds)
+            .max()
+    }
 }
 
 pub type ResourceExhausted = ResourceExhaustedV1;
 
 // 09 FailedPrecondition — context: FailedPrecondition
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedPreconditionV1 {
     pub violations: Vec<PreconditionViolation>,
 }
@@ -272,7 +321,7 @@ impl FailedPreconditionV1 {
 pub type FailedPrecondition = FailedPreconditionV1;
 
 // 10 Aborted — context: Aborted
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortedV1 {
     pub reason: String,
 }
@@ -289,7 +338,7 @@ impl AbortedV1 {
 pub type Aborted = AbortedV1;
 
 // 11 OutOfRange — context: OutOfRange
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutOfRangeV1 {
     pub field_violations: Vec<FieldViolation>,
 }
@@ -306,7 +355,7 @@ impl OutOfRangeV1 {
 pub type OutOfRange = OutOfRangeV1;
 
 // 12 Unimplemented — context: Unimplemented
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::empty_structs_with_brackets)]
 pub struct UnimplementedV1 {}
 
@@ -326,7 +375,7 @@ impl Default for UnimplementedV1 {
 pub type Unimplemented = UnimplementedV1;
 
 // 13 Internal — context: Internal
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InternalV1 {
     #[serde(skip)]
     pub description: String,
@@ -344,10 +393,19 @@ impl InternalV1 {
 pub type Internal = InternalV1;
 
 // 14 ServiceUnavailable — context: ServiceUnavailable
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceUnavailableV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
+    /// Machine-readable reason code (e.g. `REQUEST_NOT_SENT`). `None`
+    /// and an empty string both mean no reason: neither is sent, and an
+    /// empty wire value reads as `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "reason_is_unset",
+        deserialize_with = "empty_reason_as_none"
+    )]
+    pub reason: Option<String>,
 }
 
 impl ServiceUnavailableV1 {
@@ -355,14 +413,25 @@ impl ServiceUnavailableV1 {
     pub fn new(retry_after_seconds: Option<u64>) -> Self {
         Self {
             retry_after_seconds,
+            reason: None,
         }
+    }
+
+    /// Set the reason code. An empty string means no reason. The code is
+    /// sent in the public response body: pass a fixed code, never caller
+    /// input or secret data.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        self.reason = (!reason.is_empty()).then_some(reason);
+        self
     }
 }
 
 pub type ServiceUnavailable = ServiceUnavailableV1;
 
 // 15 DataLoss — context: DataLoss
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::empty_structs_with_brackets)]
 pub struct DataLossV1 {}
 
@@ -382,7 +451,7 @@ impl Default for DataLossV1 {
 pub type DataLoss = DataLossV1;
 
 // 16 Unauthenticated — context: Unauthenticated
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnauthenticatedV1 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

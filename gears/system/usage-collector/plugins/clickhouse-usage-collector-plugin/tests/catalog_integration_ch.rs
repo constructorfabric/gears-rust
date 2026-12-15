@@ -622,3 +622,71 @@ async fn ch_usage_type_catalog_insert_is_synchronous() {
         "the catalog insert must not set async_insert (got {observed:?})"
     );
 }
+
+// ── OData text functions ─────────────────────────────────────────────────────
+
+/// One text-function case: (function, field, needle, the ids of the rows it
+/// must match, sorted).
+type TextCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// `<name>(<field>, '<needle>')`, as the parser builds it.
+fn text_fn(name: &str, field: &str, needle: &str) -> Expr {
+    Expr::Function(
+        name.to_owned(),
+        vec![
+            Expr::Identifier(field.to_owned()),
+            Expr::Value(Value::String(needle.to_owned())),
+        ],
+    )
+}
+
+/// `startswith` / `endswith` / `contains` narrow the catalog list on `gts_id`
+/// (a `String` column) and on `kind` (an `Enum8` column, resolved by the
+/// translator — sent to the server as `endsWith(kind, …)` it would be an
+/// `ILLEGAL_TYPE_OF_ARGUMENT` error).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker (testcontainers)"]
+async fn ch_list_applies_text_functions_to_gts_id_and_kind() {
+    let Some(h) = common::bring_up_or_skip().await else {
+        return;
+    };
+    let store = common::catalog_store(&h);
+
+    for (gts, kind) in [
+        (RAM_GTS, "counter"),
+        (VCPU_GTS, "gauge"),
+        (DISK_GTS, "counter"),
+    ] {
+        store
+            .create(common::fixture_usage_type(gts, kind, &[]))
+            .await
+            .expect("create usage type");
+    }
+
+    let cases: [TextCase; 6] = [
+        (
+            "startswith",
+            "gts_id",
+            "gts.cf.core.uc.usage_record.v1~cf.compute._.",
+            &[DISK_GTS, RAM_GTS, VCPU_GTS],
+        ),
+        ("contains", "gts_id", "vcpu", &[VCPU_GTS]),
+        ("endswith", "gts_id", "_gb.v1", &[DISK_GTS, RAM_GTS]),
+        ("contains", "kind", "aug", &[VCPU_GTS]),
+        ("endswith", "kind", "r", &[DISK_GTS, RAM_GTS]),
+        ("startswith", "kind", "x", &[]),
+    ];
+    for (name, field, needle, expected) in cases {
+        let page = store
+            .list(&ODataQuery::new().with_filter(text_fn(name, field, needle)))
+            .await
+            .unwrap_or_else(|e| panic!("list with {name}({field}, {needle:?}): {e}"));
+        let got: Vec<&str> = page.items.iter().map(|t| t.gts_id.as_ref()).collect();
+        assert_eq!(got, expected, "list with {name}({field}, {needle:?})");
+    }
+}

@@ -7,7 +7,7 @@ use serde_json::json;
 use toolkit_gts::GtsInstanceId;
 use uuid::Uuid;
 
-use crate::domain::model::{BarrierMode, Event, FilterSpec, Interest, TenantTraversalDepth};
+use crate::domain::model::{BarrierMode, Event, FilterSpec, Interest, OwnershipFilter};
 
 use super::filter::{EventFilter, InterestFilter};
 
@@ -32,10 +32,11 @@ const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.orders.created.v1~";
 fn interest(tenant: Uuid, patterns: &[&str]) -> Interest {
     Interest {
         topic: topic(),
-        tenant_id: tenant,
-        depth: TenantTraversalDepth::CurrentTenant,
+        subject_tenant: tenant,
+        ownership: OwnershipFilter::EntireTenant,
         barrier_mode: BarrierMode::Respect,
         types: patterns.iter().map(|p| pattern(p)).collect(),
+        subject_types: Vec::new(),
         filter: None,
     }
 }
@@ -45,14 +46,16 @@ fn event(tenant: Uuid, on_topic: GtsInstanceId, event_type: &str) -> Event {
         id: Uuid::nil(),
         r#type: crate::test_support::event_type_id(event_type),
         topic: on_topic,
-        tenant_id: tenant,
+        subject_tenant: tenant,
         source: "filter-test".to_owned(),
         subject: "order".to_owned(),
         subject_type: GtsTypeId::new("gts.x.eb.orders.subject.v1~"),
+        subject_owner: None,
         occurred_at: Utc::now(),
         trace_parent: None,
         data: json!({}),
         meta: None,
+        ingest: None,
         partition: Some(0),
         sequence: Some(Sequence::assigned(1)),
         sequence_time: None,
@@ -196,4 +199,94 @@ fn a_filter_spec_compiles_and_does_not_yet_decide() {
     // event matching topic, type and tenant is delivered. Rejecting the spec at
     // compile would fail a JOIN that the scenarios require to succeed.
     assert!(filter.matches(&event(tenant, topic(), CREATED)));
+}
+
+// -- The subject-type selector --
+
+const SELECTOR_TENANT: Uuid = Uuid::from_u128(0x1901);
+const CUSTOMER: &str = "gts.x.eb.orders.customer.v1~";
+const SUPPLIER: &str = "gts.x.eb.orders.supplier.v1~";
+
+/// `interest` with `subject_patterns` as its subject-type selector.
+fn selecting(mut interest: Interest, subject_patterns: &[&str]) -> Interest {
+    interest.subject_types = subject_patterns.iter().map(|p| pattern(p)).collect();
+    interest
+}
+
+/// `event` about a subject of `subject_type`.
+fn about(mut event: Event, subject_type: GtsTypeId) -> Event {
+    event.subject_type = subject_type;
+    event
+}
+
+#[test]
+fn an_interest_with_a_subject_type_selector_matches_only_that_subject_type() {
+    let filter = InterestFilter::compile(&[selecting(
+        interest(SELECTOR_TENANT, &[CREATED]),
+        &[CUSTOMER],
+    )]);
+
+    let created = event(SELECTOR_TENANT, topic(), CREATED);
+    assert!(filter.matches(&about(created.clone(), GtsTypeId::new(CUSTOMER))));
+    assert!(!filter.matches(&about(created, GtsTypeId::new(SUPPLIER))));
+}
+
+#[test]
+fn an_interest_without_a_subject_type_selector_matches_every_subject_type() {
+    let filter = InterestFilter::compile(&[interest(SELECTOR_TENANT, &[CREATED])]);
+
+    let created = event(SELECTOR_TENANT, topic(), CREATED);
+    assert!(filter.matches(&about(created.clone(), GtsTypeId::new(CUSTOMER))));
+    assert!(filter.matches(&about(created, GtsTypeId::new(SUPPLIER))));
+}
+
+#[test]
+fn a_subject_type_pattern_matches_its_derived_types() {
+    let created = event(SELECTOR_TENANT, topic(), CREATED);
+    let derived = GtsTypeId::new("gts.x.eb.orders.customer.v1~acme.retail.loyalty.member.v1~");
+
+    // A bare type id covers its derived subtree, as for `types`.
+    let bare = InterestFilter::compile(&[selecting(
+        interest(SELECTOR_TENANT, &[CREATED]),
+        &[CUSTOMER],
+    )]);
+    assert!(bare.matches(&about(created.clone(), derived.clone())));
+
+    // A trailing `*` covers its prefix and nothing outside it.
+    let wildcard = InterestFilter::compile(&[selecting(
+        interest(SELECTOR_TENANT, &[CREATED]),
+        &["gts.x.eb.orders.customer.v1~acme.*"],
+    )]);
+    assert!(wildcard.matches(&about(created.clone(), derived)));
+    assert!(!wildcard.matches(&about(created, GtsTypeId::new(SUPPLIER))));
+}
+
+#[test]
+fn a_subject_type_that_does_not_parse_matches_no_selector() {
+    let filter = InterestFilter::compile(&[selecting(
+        interest(SELECTOR_TENANT, &[CREATED]),
+        &[CUSTOMER],
+    )]);
+
+    assert!(!filter.matches(&about(
+        event(SELECTOR_TENANT, topic(), CREATED),
+        GtsTypeId::new("not-gts"),
+    )));
+}
+
+#[test]
+fn the_subject_type_selector_narrows_but_the_type_still_decides() {
+    let filter = InterestFilter::compile(&[selecting(
+        interest(SELECTOR_TENANT, &[CREATED]),
+        &[CUSTOMER],
+    )]);
+
+    assert!(!filter.matches(&about(
+        event(
+            SELECTOR_TENANT,
+            topic(),
+            "gts.cf.core.events.event.v1~x.eb.orders.cancelled.v1~"
+        ),
+        GtsTypeId::new(CUSTOMER),
+    )));
 }

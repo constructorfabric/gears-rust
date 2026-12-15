@@ -33,13 +33,16 @@ use uuid::Uuid;
 use quota_enforcement_storage_plugin::infra::storage::Migrator;
 use quota_enforcement_storage_plugin::infra::storage::entity::quota_allocation_counter;
 use quota_enforcement_storage_plugin::infra::storage::quota_mapping::QuotaUpdate;
-use quota_enforcement_storage_plugin::infra::storage::repo::{operation_log_repo, quota_repo};
+use quota_enforcement_storage_plugin::infra::storage::repo::{
+    RowWait, operation_log_repo, quota_repo,
+};
 use quota_enforcement_storage_plugin::{
-    Actor, NotificationEnqueuer, QeOutbox, QuotaStore, SqlQuotaStore, StoreError, start_outbox,
+    Actor, NotificationOutbox, QeOutbox, QuotaStore, SqlQuotaStore, StoreError,
+    start_undelivered_outbox,
 };
 
-const USER_PROJECTION: &str = "gts.cf.core.qe.subj.v1~cf.genai.llm_gateway.user.v1~";
-const METRIC_TOKENS: &str = "gts.cf.core.qe.metric_type.v1~cf.genai.llm_gateway.ai_tokens_input.v1";
+const USER_SUBJECT_TYPE: &str = "gts.cf.core.quota.subj.v1~acme.core.quota.user.v1~";
+const METRIC_TOKENS: &str = "gts.cf.core.quota.metric.v1~cf.genai.llm_gateway.ai_tokens_input.v1~";
 
 struct PgHarness {
     db: Db,
@@ -57,16 +60,15 @@ fn scope() -> AccessScope {
 }
 
 fn actor() -> Actor {
-    Actor {
+    Actor::Caller {
         subject_id: Uuid::from_u128(0x5eed),
-        subject_type: None,
     }
 }
 
 fn draft(subject_id: &str, cap: Option<u64>) -> QuotaDraft {
     let mut draft = quota_draft(
         SubjectRef {
-            projection_type: GtsTypeId::try_new(USER_PROJECTION).expect("type id"),
+            subject_type: GtsTypeId::try_new(USER_SUBJECT_TYPE).expect("type id"),
             subject_id: subject_id.to_owned(),
         },
         cap,
@@ -119,12 +121,12 @@ impl PgHarness {
         run_migrations_for_testing(&db, Migrator::migrations())
             .await
             .expect("migrations");
-        let outbox = start_outbox(db.clone()).await.expect("outbox");
+        let outbox = start_undelivered_outbox(db.clone()).await.expect("outbox");
         let enqueuer = Arc::new(QeOutbox::new());
         enqueuer
             .bind(Arc::clone(outbox.outbox()))
             .expect("bind once");
-        let enqueuer: Arc<dyn NotificationEnqueuer> = enqueuer;
+        let enqueuer: Arc<dyn NotificationOutbox> = enqueuer;
         let store = SqlQuotaStore::new(db.clone(), enqueuer);
         Self {
             db,
@@ -197,10 +199,11 @@ impl PgHarness {
         let handle = tokio::spawn(async move {
             db.transaction_ref_mapped(move |tx| {
                 Box::pin(async move {
-                    let row = quota_repo::find_by_id(tx, &scope(), id.as_uuid(), true)
-                        .await
-                        .map_err(|e| DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))?
-                        .expect("row exists");
+                    let row =
+                        quota_repo::find_by_id(tx, &scope(), id.as_uuid(), Some(RowWait::Wait))
+                            .await
+                            .map_err(|e| DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))?
+                            .expect("row exists");
                     locked_tx.send(()).expect("test waits");
                     release_rx.await.expect("test releases");
                     body(tx, row).await?;
@@ -443,15 +446,16 @@ async fn the_platform_plane_reads_answer_on_postgres() {
     let h = PgHarness::up().await;
     h.create(draft("u1", Some(0))).await;
     h.create(draft("u2", None)).await;
-    let bindings = h
-        .store
-        .read_active_projection_bindings()
-        .await
-        .expect("bindings");
-    assert_eq!(bindings.len(), 1);
+    for subject in ["u3", "u4"] {
+        let mut conditioned = draft(subject, Some(1));
+        conditioned.metadata.insert("region".into(), "eu".into());
+        h.create(conditioned).await;
+    }
     let counts = h.store.read_active_quota_counts().await.expect("counts");
     assert_eq!((counts.cap_zero, counts.cap_unbounded), (1, 1));
-    assert_eq!(counts.by_metric.values().sum::<u64>(), 2);
+    assert_eq!(counts.by_metric.values().sum::<u64>(), 4);
+    assert_eq!(counts.conditions.len(), 1, "one distinct set");
+    assert_eq!(counts.conditions[0].quotas, 2);
     h.down().await;
 }
 

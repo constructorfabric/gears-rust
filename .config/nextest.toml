@@ -14,6 +14,22 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'package(cf-gears-quota-enforcement-storage-plugin)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# File parser: per-test kill. Several tests guard against super-linear parsing
+# (hostile HTML, deep nesting, long number formats, quadratic DOCX styles) by
+# finishing at all; they take well under a second, and a regression takes
+# minutes, so two minutes turns it into a TIMEOUT instead of a slow pass.
+[[profile.default.overrides]]
+filter = 'package(cf-gears-file-parser)'
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+# Event broker gear-DB contention suites: no retries, ever. These tests catch a
+# race between a chained publish's head read and its write; a race that shows
+# once is the defect, so a retry that passes would hide exactly what they exist
+# to find. Explicit so a profile or command-line retry default cannot apply.
+[[profile.default.overrides]]
+filter = 'package(cf-gears-event-broker) & (binary(contention_backends_test) | binary(producer_chain_backends_test))'
+retries = 0
+
 # Flaky-test quarantine: each entry below retries a known-flaky test twice. This
 # hides the flake, it does not fix it; remove the entry once the test is fixed.
 
@@ -24,17 +40,12 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # binary's fifth case, rolling_replacement_via_disconnect, has not been seen
 # failing and runs without retries.
 [[profile.default.overrides]]
-filter = '''package(cf-gears-event-broker) & binary(consumer_group_rebalance_integration_tests) & (
+filter = '''package(cf-gears-event-broker-server) & binary(consumer_group_rebalance_integration_tests) & (
   test(=two_subscribers_baseline_then_third_joins_mid_stream)
   | test(=scale_down_via_disconnect)
   | test(=rolling_replacement_via_delete)
   | test(=scale_down_via_delete)
 )'''
-retries = 2
-
-# Seen failing on #5354 (Integration tests). Quarantine, to be fixed.
-[[profile.default.overrides]]
-filter = 'package(cf-gears-bss-ledger) & binary(postgres_chargeback_concurrency) & test(=concurrent_lost_on_one_dispute_claws_back_once)'
 retries = 2
 
 # Seen failing on #4899 (coverage). Quarantine, to be fixed.

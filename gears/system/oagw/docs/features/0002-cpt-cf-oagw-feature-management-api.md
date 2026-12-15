@@ -66,7 +66,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 
 - **PRD**: [PRD.md](../PRD.md)
 - **Design**: [DESIGN.md](../DESIGN.md)
-- **ADRs**: [0009 Storage Schema](../ADR/0009-storage-schema.md), [0010 Resource Identification](../ADR/0010-resource-identification.md), [0018 Optional Persistence](../ADR/0018-optional-persistence.md)
+- **ADRs**: [0009 Storage Schema](../ADR/0009-storage-schema.md), [0010 Resource Identification](../ADR/0010-resource-identification.md), [0018 Optional Persistence](../ADR/0018-optional-persistence.md), [0020 Proxy Configuration Cache](../ADR/0020-proxy-config-cache.md)
 - **Dependencies**: `cpt-cf-oagw-feature-domain-foundation`
 
 **Out of scope**:
@@ -80,9 +80,11 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 
 ## 2. Actor Flows (CDSL)
 
-> **Authorization note**: the management API authenticates every request and scopes it to the caller's tenant, but does not evaluate the GTS permissions named in the steps below (`gts.cf.core.oagw.upstream.v1~:…`, `gts.cf.core.oagw.route.v1~:…`); no Control Plane operation calls `PolicyEnforcer` for them. Only binding to an ancestor's upstream is authorized. Within a tenant, any authenticated subject can therefore create, update, read and delete upstreams and routes. The permission steps stay unchecked until this is implemented.
+> **Authorization note**: every upstream and route operation of the Management API and the SDK asks the policy engine for the GTS permission named in its steps (`create`, `override`, `read` or `delete` on `gts.cf.core.oagw.upstream.v1~` or `gts.cf.core.oagw.route.v1~`, with the caller's tenant as owner) before it reads or writes, and a denial returns 403 `permission_denied` on the upstream or route resource. An update needs only `override`. The SDK's `resolve_proxy_target`, which returns the resolved upstream and route configuration merged across the tenant hierarchy, needs `read` on upstreams in the caller's tenant (checked first), on the upstreams of every tenant in its chain, on the returned route, and on each ancestor route the returned route shadows at least one of whose enforced plugins the answer carries (one whose every `plugin_ref` a level closer to the root already enforces adds nothing and is not asked about) (a denial is the same 403 on the route resource as for the returned route); the proxy's own resolution needs a `proxy:invoke` grant instead. A grant the policy engine constrains to less than the caller's tenant is refused, since the repositories filter by tenant only. The registry reconcile writes as the gear itself and asks the policy engine only for ancestor binds (`cpt-cf-oagw-adr-optional-persistence`). A write that changes or removes a rate limit, on any path, drops the rate-limit buckets it made stale.
 
 > **Storage note**: `Repo:` steps run against the repositories selected at startup by `cpt-cf-oagw-algo-domain-storage-selection` — in-memory without a database, the `cpt-cf-oagw-adr-storage-schema` tables with one (`cpt-cf-oagw-adr-optional-persistence`). With a database, each `Repo:` create and update runs in one transaction that covers the parent row and its child rows (tags, match keys, methods, plugin bindings), and a failure rolls the whole write back; each delete is one statement. Get and list read the parent and child rows in one read-only snapshot transaction.
+
+> **Cache note**: with a database, every `Repo:` create, update and delete also evicts the proxy configuration cache entries it affects and appends the change to the cluster change log, so every replica evicts them too (`cpt-cf-oagw-adr-proxy-config-cache`). This happens at the repository boundary after the call ends, succeeded or failed, so it covers the Management API, the SDK and the registry reconcile. The write waits at most 2 s for the append (a registry reconcile run waits once, at its end); a failed or slow append is logged and counted, and the write keeps its own result.
 
 ### Create Upstream Flow
 
@@ -95,15 +97,16 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 - Response contains the created upstream with GTS anonymous identifier
 
 **Error Scenarios**:
-- Validation fails (invalid endpoint format, missing required fields)
+- Validation fails (invalid endpoint format, missing required fields, a value the gateway cannot serve: see [Upstream Validation Algorithm](#upstream-validation-algorithm))
 - Alias conflict: `(tenant_id, alias)` uniqueness violation
-- Credential reference invalid (malformed `secret_ref` format)
-- Credential store unavailable while checking that the `secret_ref` is accessible (500 Internal, fail-closed; any other credential-store refusal is a 400 validation error)
+- Credential reference invalid: a malformed `secret_ref`, `client_id_ref` or `client_secret_ref` (400 `invalid_argument` on `auth.config.{key}`)
+- Credential reference not found in the credential store (400 `failed_precondition` on `auth.config.{key}`)
+- Credential store unavailable while checking that a reference is accessible (500 Internal, fail-closed; any other credential-store refusal, such as access denied, is a 400 `invalid_argument` on `auth.config.{key}`)
 
 **Steps**:
 1. [x] - `p1` - Actor sends POST /api/oagw/v1/upstreams with server endpoints, protocol, auth config, headers, rate limit config, tags - `inst-create-us-1`
 2. [x] - `p1` - API: Extract SecurityContext (tenant_id, principal_id, permissions) - `inst-create-us-2`
-3. [ ] - `p1` - API: Validate actor has `gts.cf.core.oagw.upstream.v1~:create` permission - `inst-create-us-3`
+3. [x] - `p1` - API: Validate actor has `gts.cf.core.oagw.upstream.v1~:create` permission - `inst-create-us-3`
 4. [x] - `p1` - API: Deserialize and validate DTO structure - `inst-create-us-4`
 5. [x] - `p1` - Domain: Execute upstream validation algorithm (`cpt-cf-oagw-algo-mgmt-validate-upstream`) - `inst-create-us-5`
 6. [x] - `p1` - **IF** validation fails - `inst-create-us-6`
@@ -135,7 +138,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 
 **Steps**:
 1. [x] - `p1` - Actor sends PUT /api/oagw/v1/upstreams/{id} with updated configuration - `inst-update-us-1`
-2. [ ] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.upstream.v1~:override` permission - `inst-update-us-2`
+2. [x] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.upstream.v1~:override` permission - `inst-update-us-2`
 3. [x] - `p1` - API: Parse GTS anonymous identifier from path to extract UUID - `inst-update-us-3`
 4. [x] - `p1` - Repo: SELECT upstream WHERE id = :uuid AND tenant_id = :tenant_id - `inst-update-us-4`
 5. [x] - `p1` - **IF** upstream not found - `inst-update-us-5`
@@ -168,7 +171,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 
 **Steps**:
 1. [x] - `p1` - Actor sends DELETE /api/oagw/v1/upstreams/{id} - `inst-delete-us-1`
-2. [ ] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.upstream.v1~:delete` permission - `inst-delete-us-2`
+2. [x] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.upstream.v1~:delete` permission - `inst-delete-us-2`
 3. [x] - `p1` - API: Parse GTS anonymous identifier from path to extract UUID - `inst-delete-us-3`
 4. [x] - `p1` - Repo: SELECT upstream WHERE id = :uuid AND tenant_id = :tenant_id, to check its owner - `inst-delete-us-4`
 5. [x] - `p1` - **IF** the upstream is registry-managed (`managed_by = registry`) - `inst-delete-us-4a`
@@ -194,14 +197,15 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 - Upstream not found (get by ID)
 
 **Steps**:
-1. [x] - `p1` - Actor sends GET /api/oagw/v1/upstreams[?$filter=...&$select=...&$orderby=...&$top=...&$skip=...] or GET /api/oagw/v1/upstreams/{id} - `inst-list-us-1`
-2. [ ] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.upstream.v1~:read` permission - `inst-list-us-2`
+1. [x] - `p1` - Actor sends GET /api/oagw/v1/upstreams[?limit=...&offset=...] or GET /api/oagw/v1/upstreams/{id} (OData parameters are planned, see `inst-list-us-3a`) - `inst-list-us-1`
+2. [x] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.upstream.v1~:read` permission - `inst-list-us-2`
 3. [x] - `p1` - **IF** list request - `inst-list-us-3`
    1. [ ] - `p1` - API: Parse OData query parameters ($filter, $select, $orderby, $top with default 50 / max 100, $skip) - `inst-list-us-3a`
-   2. [ ] - `p1` - **IF** OData parse error - `inst-list-us-3b`
-      1. [ ] - `p1` - **RETURN** 400 ValidationError with parse error details - `inst-list-us-3b1`
+   2. [x] - `p1` - **IF** a query parameter value does not parse (today `limit` or `offset`; OData expressions once `inst-list-us-3a` is implemented) - `inst-list-us-3b`
+      1. [x] - `p1` - **RETURN** 400 ValidationError with parse error details (field `query`, reason `VALIDATION`) - `inst-list-us-3b1`
    3. [x] - `p1` - Repo: SELECT upstreams WHERE tenant_id = :tenant_id with pagination applied - `inst-list-us-3c`
    4. [x] - `p1` - **RETURN** 200 OK with paginated upstream list - `inst-list-us-3d`
+   5. [x] - `p1` - API: before the query runs, reject any parameter other than `limit` and `offset` (route lists: also `upstream_id`), OData `$…` parameters included, with 400 `invalid_argument`, reason `UNSUPPORTED_QUERY_PARAM` - `inst-list-us-3e`
 4. [x] - `p1` - **IF** get-by-ID request - `inst-list-us-4`
    1. [x] - `p1` - API: Parse GTS anonymous identifier from path - `inst-list-us-4a`
    2. [x] - `p1` - Repo: SELECT upstream WHERE id = :uuid AND tenant_id = :tenant_id - `inst-list-us-4b`
@@ -225,7 +229,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 
 **Steps**:
 1. [x] - `p1` - Actor sends POST /api/oagw/v1/routes with upstream_id, match rules (type, path, methods, query allowlist), priority, enabled, rate limit, cors, plugins, tags - `inst-create-rt-1`
-2. [ ] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.route.v1~:create` permission - `inst-create-rt-2`
+2. [x] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.route.v1~:create` permission - `inst-create-rt-2`
 3. [x] - `p1` - API: Deserialize and validate DTO structure - `inst-create-rt-3`
 4. [x] - `p1` - Domain: Execute route validation algorithm (`cpt-cf-oagw-algo-mgmt-validate-route`) - `inst-create-rt-4`
 5. [x] - `p1` - **IF** validation fails - `inst-create-rt-5`
@@ -253,7 +257,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 
 **Steps**:
 1. [x] - `p1` - **IF** PUT /api/oagw/v1/routes/{id} - `inst-route-crud-1`
-   1. [ ] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.route.v1~:override` permission - `inst-route-crud-1a`
+   1. [x] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.route.v1~:override` permission - `inst-route-crud-1a`
    2. [x] - `p1` - Repo: SELECT route WHERE id = :uuid AND tenant_id = :tenant_id - `inst-route-crud-1b`
    3. [x] - `p1` - **IF** not found, **RETURN** 404 Not Found - `inst-route-crud-1c`
    4. [x] - `p1` - **IF** the route is registry-managed (`managed_by = registry`), **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`) - `inst-route-crud-1g`
@@ -261,13 +265,13 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
    6. [x] - `p1` - Repo: UPDATE route row (all fields except `managed_by`; the Management API passes the stored `upstream_id`, so a route never moves through the API: only the registry reconcile moves a registry route to another upstream, ADR-0018) WHERE id = :uuid AND tenant_id = :tenant_id; replace match, method, tag, and plugin binding rows (one transaction) - `inst-route-crud-1e`
    7. [x] - `p1` - **RETURN** 200 OK with updated route - `inst-route-crud-1f`
 2. [x] - `p1` - **IF** DELETE /api/oagw/v1/routes/{id} - `inst-route-crud-2`
-   1. [ ] - `p1` - API: Validate `gts.cf.core.oagw.route.v1~:delete` permission - `inst-route-crud-2a`
+   1. [x] - `p1` - API: Validate `gts.cf.core.oagw.route.v1~:delete` permission - `inst-route-crud-2a`
    2. [x] - `p1` - Repo: SELECT route WHERE id = :uuid AND tenant_id = :tenant_id; **IF** not found, **RETURN** 404 Not Found; **IF** registry-managed, **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`) - `inst-route-crud-2b`
    3. [x] - `p1` - Repo: DELETE route WHERE id = :uuid AND tenant_id = :tenant_id (database: cascades to match, method, tag, and plugin binding rows) - `inst-route-crud-2d`
    4. [x] - `p1` - **IF** no route was deleted, **RETURN** 404 Not Found - `inst-route-crud-2c`
    5. [x] - `p1` - **RETURN** 204 No Content - `inst-route-crud-2e`
 3. [x] - `p1` - **IF** GET /api/oagw/v1/routes or GET /api/oagw/v1/routes/{id} - `inst-route-crud-3`
-   1. [ ] - `p1` - API: Validate `gts.cf.core.oagw.route.v1~:read` permission - `inst-route-crud-3a`
+   1. [x] - `p1` - API: Validate `gts.cf.core.oagw.route.v1~:read` permission - `inst-route-crud-3a`
    2. [x] - `p1` - **IF** list: Parse query params; Repo: SELECT with tenant scope, optional upstream filter, and pagination; **RETURN** 200 paginated list - `inst-route-crud-3b`
    3. [x] - `p1` - **IF** get-by-ID: Parse GTS identifier; Repo: SELECT by id+tenant; **RETURN** 200 or 404 - `inst-route-crud-3c`
 
@@ -290,19 +294,32 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
       1. [x] - `p1` - Add error: "Unsupported scheme: {scheme}" - `inst-val-us-3a1`
    2. [x] - `p1` - **IF** host is empty or not a valid hostname/IP - `inst-val-us-3b`
       1. [x] - `p1` - Add error: "Invalid host: {host}" - `inst-val-us-3b1`
-   3. [x] - `p1` - **IF** port is out of range (1-65535) - `inst-val-us-3c`
+   3. [x] - `p1` - **IF** port is out of range (1-65535): 0 is a 400 validation error, a value above 65535 fails request decoding with 422. An omitted port is the scheme's default: 80 for `http`, 443 for `https`, `wss`, `wt` and `grpc`; the stored and returned endpoint carries it - `inst-val-us-3c`
       1. [x] - `p1` - Add error: "Invalid port: {port}" - `inst-val-us-3c1`
+   4. [x] - `p1` - **IF** scheme is `http` and the gear option `allow_http_upstream` is off - `inst-val-us-3d`
+      1. [x] - `p1` - Add error on `server.endpoints.scheme`, reason `HTTP_UPSTREAM_FORBIDDEN` - `inst-val-us-3d1`
 4. [x] - `p1` - **IF** multiple endpoints exist - `inst-val-us-4`
    1. [x] - `p1` - **IF** endpoints have mixed protocols, schemes, or ports - `inst-val-us-4a`
       1. [x] - `p1` - Add error: "All endpoints in a pool must share the same protocol, scheme, and port" - `inst-val-us-4a1`
-5. [x] - `p1` - **IF** auth config contains secret_ref - `inst-val-us-5`
-   1. [x] - `p1` - **IF** secret_ref does not match `cred://` URI format - `inst-val-us-5a`
-      1. [x] - `p1` - Add error: "Invalid secret_ref format; expected cred:// URI" - `inst-val-us-5a1`
+5. [x] - `p1` - **FOR EACH** credential reference in the auth config: `secret_ref`, `client_id_ref` and `client_secret_ref`, the keys the auth plugins read (`apikey`: `secret_ref`; OAuth2: `client_id_ref`, `client_secret_ref`), whatever the configured plugin; other keys are not resolved - `inst-val-us-5`
+   1. [x] - `p1` - **IF** the value is not a valid secret reference (the `cred://` prefix is optional) - `inst-val-us-5a`
+      1. [x] - `p1` - Add error on `auth.config.{key}`: "auth.config.{key}: invalid credential reference: {reason}" - `inst-val-us-5a1`
+   2. [x] - `p1` - **IF** the credential store has no such secret for the caller (not provisioned yet, or not shared: the store answers "not found") - `inst-val-us-5b`
+      1. [x] - `p1` - **RETURN** 400 `failed_precondition` with the violation subject `auth.config.{key}`; the value is not echoed - `inst-val-us-5b1`
+   3. [x] - `p1` - **IF** the credential store refuses the reference for another reason (for example access denied) - `inst-val-us-5d`
+      1. [x] - `p1` - **RETURN** 400 `invalid_argument`, field violation on `auth.config.{key}` with reason `VALIDATION` - `inst-val-us-5d1`
+   4. [x] - `p1` - The check is best effort and runs with the writer's security context; the proxy resolves the secret again with the caller's context on every request. A secret deleted or made unreadable after the write, or one the writer can read but a caller cannot, still fails at proxy time. A credential store that does not answer within 5 s fails the write with 500 - `inst-val-us-5c`
 6. [ ] - `p1` - **IF** protocol not in [http, grpc] - `inst-val-us-6`
    1. [ ] - `p1` - Add error: "Unsupported protocol: {protocol}" - `inst-val-us-6a`
 7. [x] - `p1` - **IF** tags, the protocol, the auth type, or a plugin reference exceed the stored field limits (see [Route Validation Algorithm](#route-validation-algorithm)) - `inst-val-us-tags`
    1. [x] - `p1` - Add error naming the limit - `inst-val-us-tags-a`
-8. [x] - `p1` - **RETURN** { valid: errors.length == 0, errors } - `inst-val-us-7`
+   2. [x] - `p1` - **IF** a tag does not match `^[a-z0-9_-]+$` - `inst-val-us-tags-b`
+      1. [x] - `p1` - Add error: "tags[{i}] must match ^[a-z0-9_-]+$" - `inst-val-us-tags-b1`
+8. [x] - `p1` - **IF** a rate limit has `sustained.rate`, `burst.capacity` or `cost` of 0 - `inst-val-us-rl`
+   1. [x] - `p1` - Add error: "rate_limit.{field} must be at least 1" - `inst-val-us-rl-a`
+9. [x] - `p1` - **IF** `auth.type` is not an implemented auth plugin, or a `plugins.items[].plugin_ref` is not an implemented guard or transform plugin (catalog-only, custom UUID and unknown ids alike) - `inst-val-us-plugins`
+   1. [x] - `p1` - Add error with reason `NOT_IMPLEMENTED`; a plugin of the wrong kind (an auth plugin in `plugins.items`, a guard or transform in `auth.type`) is a `VALIDATION` error - `inst-val-us-plugins-a`
+10. [x] - `p1` - **RETURN** { valid: errors.length == 0, errors } - `inst-val-us-7`
 
 ### Alias Enforcement Algorithm
 
@@ -325,7 +342,7 @@ The update and alias-only paths below apply to Management API and SDK writes. A 
 3. [x] - `p1` - **IF** not derivable (IP-based or no common suffix) - `inst-alias-3`
    1. [x] - `p1` - **IF** no explicit alias provided - `inst-alias-3a`
       1. [x] - `p1` - **RETURN** 400 Validation: "explicit alias is required for IP-based or heterogeneous-host endpoints" - `inst-alias-3a1`
-   2. [x] - `p1` - Normalize and validate explicit alias (charset, length) - `inst-alias-3b`
+   2. [x] - `p1` - Normalize and validate explicit alias (charset, length; `_` allowed anywhere; trailing dots are stripped first, then a leading or trailing `.`, `-` or `:` is rejected) - `inst-alias-3b`
    3. [x] - `p1` - **RETURN** normalized alias - `inst-alias-3c`
 
 **Update path** (`enforce_alias_update_with` / `enforce_alias_update_derived` — when endpoints change):
@@ -370,24 +387,25 @@ The update and alias-only paths below apply to Management API and SDK writes. A 
 3. [x] - `p1` - **IF** upstream not found - `inst-val-rt-3`
    1. [x] - `p1` - Add error: "Referenced upstream does not exist or is not accessible" - `inst-val-rt-3a`
 4. [x] - `p1` - **IF** match_type == "http" - `inst-val-rt-4`
-   1. [x] - `p1` - **IF** match.http.path is empty - `inst-val-rt-4a`
-      1. [x] - `p1` - Add error: "HTTP match path is required" - `inst-val-rt-4a1`
-   2. [x] - `p1` - **IF** match.http.methods contains invalid HTTP method - `inst-val-rt-4b`
+   1. [x] - `p1` - **IF** match.http.path is empty or does not start with `/`, or no request path could match it (an empty, `.` or `..` segment, a stray `%` or `;`, an encoded dot-segment) - `inst-val-rt-4a`
+      1. [x] - `p1` - Add error on `match.http.path` with reason `INVALID_PROXY_PATH`, for example "route path must start with `/`" - `inst-val-rt-4a1`
+   2. [x] - `p1` - **IF** match.http.methods is empty - `inst-val-rt-4e`
+      1. [x] - `p1` - Add error: "match.http.methods must list at least one method" - `inst-val-rt-4e1`
+   3. [x] - `p1` - **IF** match.http.methods contains invalid HTTP method - `inst-val-rt-4b`
       1. [x] - `p1` - Add error: "Invalid HTTP method: {method}" - `inst-val-rt-4b1`
-   3. [x] - `p1` - **IF** match.http.path or match.http.query_allowlist exceeds the stored field limits - `inst-val-rt-4c`
+   4. [x] - `p1` - **IF** match.http.path or match.http.query_allowlist exceeds the stored field limits - `inst-val-rt-4c`
       1. [x] - `p1` - Add error naming the limit - `inst-val-rt-4c1`
 5. [x] - `p1` - **IF** match_type == "grpc" - `inst-val-rt-5`
    1. [ ] - `p1` - **IF** match.grpc.service is empty (not enforced yet) - `inst-val-rt-5a`
       1. [ ] - `p1` - Add error: "gRPC service name is required" - `inst-val-rt-5a1`
    2. [x] - `p1` - **IF** match.grpc.service or match.grpc.method exceeds the stored field limits - `inst-val-rt-5b`
       1. [x] - `p1` - Add error naming the limit - `inst-val-rt-5b1`
-6. [x] - `p1` - **IF** priority is not a positive integer - `inst-val-rt-6`
-   1. [x] - `p1` - Add error: "Priority must be a positive integer" - `inst-val-rt-6a`
+6. [x] - `p1` - Priority is any 32-bit signed integer; it is not validated - `inst-val-rt-6`
 7. [x] - `p1` - **IF** the route is an enabled HTTP route: Repo, inside the create or update transaction: lock the upstream row the route is written to (`FOR UPDATE`), then read the tenant's enabled HTTP routes on that upstream that share the path_prefix, the priority, and at least one method (one query), so concurrent writes on any replica serialize and the later one sees the earlier - `inst-val-rt-7`
 8. [x] - `p1` - **IF** one of them remains after excluding self on update (report the lowest route ID, then the first shared method) - `inst-val-rt-8`
    1. [x] - `p1` - **RETURN** 409 Conflict: "route overlap: an enabled route already exists on upstream {upstream_id} with path {path}, priority {priority}, method {method}" - `inst-val-rt-8a`
-9. [x] - `p1` - **IF** tags or a plugin reference exceed the stored field limits - `inst-val-rt-tags`
-   1. [x] - `p1` - Add error naming the limit - `inst-val-rt-tags-a`
+9. [x] - `p1` - **IF** tags or a plugin reference exceed the stored field limits, a tag does not match `^[a-z0-9_-]+$`, a rate limit value is 0, or a plugin reference is not an implemented guard or transform plugin (same rules as [Upstream Validation Algorithm](#upstream-validation-algorithm)) - `inst-val-rt-tags`
+   1. [x] - `p1` - Add error naming the field - `inst-val-rt-tags-a`
 10. [x] - `p1` - **RETURN** { valid: errors.length == 0, errors } - `inst-val-rt-9`
 
 **Stored field limits**: an upstream or route carries at most 64 tags, each at most 128 bytes; an HTTP path prefix is at most 2048 bytes; an HTTP match allows at most 64 query parameters, each at most 128 bytes; a gRPC service and a gRPC method are at most 256 bytes each; an upstream's protocol and auth type, and every plugin reference of an upstream or route, are at most 256 bytes each; an upstream or route carries at most 32 plugin bindings. None of these may contain control characters, NUL included. Strings stored inside JSON (auth and plugin config, header rules, CORS lists) may not contain NUL, which PostgreSQL's `jsonb` cannot store; other control characters are allowed there. They apply on create and update, through the Management API, the SDK, and types-registry provisioning alike, and a violation is a 400 validation error. Each is stored in a `VARCHAR` sized to its limit (query parameters inside the route's JSON), and PostgreSQL rejects any text containing NUL, so without the limits such input would fail as a 500 on PostgreSQL and MySQL while SQLite and the in-memory repositories accepted it. The protocol is not checked against the known protocol identifiers.
@@ -482,7 +500,7 @@ The system **MUST** support an `enabled` boolean field (default: `true`) on upst
 
 - [ ] `p1` - **ID**: `cpt-cf-oagw-dod-mgmt-odata-query`
 
-The system **MUST** support OData query parameters on upstream and route list endpoints: `$filter`, `$select`, `$orderby`, `$top` (default: 50, max: 100), and `$skip`. Invalid OData syntax **MUST** return 400 ValidationError.
+The system **MUST** support OData query parameters on upstream and route list endpoints: `$filter`, `$select`, `$orderby`, `$top` (default: 50, max: 100), and `$skip`. Invalid OData syntax **MUST** return 400 ValidationError. Until then, any parameter other than `limit`, `offset` and (routes) `upstream_id` is rejected with 400 `UNSUPPORTED_QUERY_PARAM` rather than ignored.
 
 **Implements**:
 - `cpt-cf-oagw-flow-mgmt-list-upstreams`
@@ -516,12 +534,16 @@ The system **MUST** return all management API errors in RFC 9457 Problem Details
 - [x] Deleting an upstream with a database configured writes with one `DELETE` statement, after a read of the upstream's owner; the foreign-key cascade removes the upstream's tags and plugin bindings, its routes, and the routes' child rows
 - [x] Update and delete of an upstream or route managed by the types registry return 400 `failed_precondition` with violation type `REGISTRY_MANAGED` and change nothing; a route created through the API on a registry-managed upstream is accepted
 - [x] A failed multi-table write with a database configured leaves no partial rows
+- [x] With a database, each upstream and route create, update and delete evicts the proxy configuration cache entries it affects, on this replica before it answers and on the other replicas through the cluster change log; a write whose request is cancelled mid-call still evicts locally; a failed change log append does not fail the write
 - [x] Tags, HTTP path prefixes and gRPC service and method names within the stored field limits are accepted on create and update; longer values or values with control characters are rejected with 400 on every storage backend
 - [x] Tags and HTTP methods are de-duplicated and returned in canonical order (tags ascending; methods `GET, POST, PUT, DELETE, PATCH`) on both storage backends
 - [ ] OData $filter, $select, $orderby, $top (default 50, max 100), $skip supported on list endpoints; invalid syntax returns 400
+- [x] List endpoints reject unsupported query parameters, OData `$…` included, with 400 `UNSUPPORTED_QUERY_PARAM`
+- [x] Create and update reject, with 400 on every write path (Management API, SDK, types-registry provisioning): port 0; tags outside `^[a-z0-9_-]+$`; an alias starting or ending with `.`, `-` or `:`; an HTTP route path that is empty or does not start with `/`; an empty method list; a rate limit `rate`, `capacity` or `cost` of 0; an auth type or plugin reference that is not an implemented plugin; an `http` endpoint while `allow_http_upstream` is off. Rows stored before these checks keep serving; updating one requires fixing it
+- [x] Every credential reference of the auth config (`secret_ref`, `client_id_ref`, `client_secret_ref`, whatever the configured plugin) is checked on write (format and access); a malformed one is a 400 `invalid_argument`, one the credential store does not find a 400 `failed_precondition`, both naming the key
 - [ ] Enable/disable: disabled upstream causes proxy requests to be rejected (503); disabled route excluded from matching; ancestor-disabled upstream cannot be re-enabled by descendant
 - [x] All error responses use RFC 9457 Problem Details with GTS type identifiers
-- [ ] All operations require appropriate GTS permissions and return 403 on unauthorized access (not implemented: see the authorization note in [Actor Flows](#2-actor-flows-cdsl))
+- [x] All operations require appropriate GTS permissions and return 403 on unauthorized access
 - [x] Path parameters accept GTS anonymous identifiers (`gts.cf.core.oagw.{type}.v1~{uuid}`)
 - [x] DTOs annotated with serde (serialization) and utoipa (OpenAPI schema generation)
 
@@ -533,7 +555,7 @@ Not applicable. Management API operations are CRUD against the selected reposito
 
 ### Security Considerations
 
-All management operations enforce bearer token authentication via `toolkit-auth` and tenant scoping via secure ORM. No credentials are stored directly — auth config references use `cred://` URIs resolved by `cred_store` at proxy time, not at management time. Management operations validate credential reference format but do not resolve or test credential accessibility.
+Management operations authenticate callers via `toolkit-auth` and use secure ORM to scope access by tenant. When an upstream write supplies a credential reference (`secret_ref`, `client_id_ref` or `client_secret_ref`), management checks its format and asks CredStore, with the writer's context, whether it can be read. The proxy reads the secret again when handling a request. For proposed [named credentials](../ADR/0021-upstream-credentials.md), OAGW also pins and verifies the record ID. The credential resource uses create/read/override/delete/use actions. Operational suspend/resume remain available when CRUD is disabled, in REST and the new SDK; suspension needs no secret read. OAGW never stores secret values.
 
 ### Observability Considerations
 

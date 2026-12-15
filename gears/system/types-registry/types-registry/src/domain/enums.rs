@@ -34,6 +34,18 @@ pub enum OwnershipScope {
     Tenant,
 }
 
+/// How a read discloses ownership relative to the Context Tenant: never an owning
+/// tenant identifier.
+#[domain_model]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ownership {
+    Global,
+    /// Owned by the Context Tenant.
+    ContextTenant,
+    /// Owned by an ancestor of the Context Tenant.
+    AncestorTenant,
+}
+
 /// What kind of entity an identifier names.
 ///
 /// Follows from the identifier's trailing `~`; it is carried explicitly because
@@ -115,8 +127,9 @@ pub enum OperationKind {
 
 /// Which plane an operation belongs to.
 ///
-/// Every P0 operation is `Platform`. The plane is expressed by the contract and
-/// the data, not enforced by the transport (ceiling C8).
+/// Every P0 operation is `Platform`: only platform routes, behind a validated internal
+/// token, and the platform contract reach a mutation (D17). No listener of its own
+/// separates the planes yet (ceiling C8).
 #[domain_model]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Plane {

@@ -33,6 +33,13 @@ use toolkit_contract::{contract, rest_contract};
 use toolkit_http::otel::parse_trace_id;
 use toolkit_security::SecurityContext;
 
+/// Config for a plaintext mock server. A FIPS build requires TLS by default
+/// and installs no crypto provider, so opt in to plaintext and install one.
+fn plaintext_config(base_url: impl Into<String>) -> ClientConfig {
+    drop(toolkit_security::tls::configured_provider().install_default());
+    ClientConfig::new(base_url).with_require_tls(false)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Pong {
     pub ok: bool,
@@ -131,10 +138,11 @@ async fn client_span_trace_id_propagates_to_server() {
     let subscriber = tracing_subscriber::registry().with(otel_layer);
     // `#[tokio::test]` defaults to a single-threaded (current-thread) runtime,
     // so a thread-local default subscriber is valid across the awaits below.
+    keep_interest_shared();
     let _subscriber_guard = tracing::subscriber::set_default(subscriber);
 
     let (base_url, captured) = start_server().await;
-    let client = PingApiRestClient::new(ClientConfig::new(base_url)).unwrap();
+    let client = PingApiRestClient::new(plaintext_config(base_url)).unwrap();
 
     // Root span for this call. The macro's per-method span (and, beneath it,
     // toolkit-http's `outgoing_http` span) become its children, so all three
@@ -176,4 +184,13 @@ async fn client_span_trace_id_propagates_to_server() {
         "the trace_id the server observed must be the same trace the client's root span started \
          (client span -> outgoing_http span -> wire), not an unrelated ID"
     );
+}
+
+/// Keeps a second dispatcher registered for the whole binary. With only one, tracing-core
+/// computes a callsite's interest from the registering thread's default, so a test without a
+/// capture can cache `never` for a callsite another test's capture needs. Call it before
+/// installing a thread-local subscriber (`set_default` / `with_default`).
+fn keep_interest_shared() {
+    static SHARED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
 }

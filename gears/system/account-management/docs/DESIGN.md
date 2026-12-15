@@ -49,7 +49,7 @@ The architecture separates data ownership from enforcement. AM stores and valida
 
 IdP integration uses the Gears gateway + plugin pattern, analogous to AuthN Resolver (see `cpt-cf-account-management-adr-idp-contract-separation`). AM defines an `IdpPluginClient` trait for tenant and user administrative operations (tenant provisioning/deprovisioning, user provision/update/deprovision, tenant-scoped query). The plugin is discovered via GTS types-registry and resolved through `ClientHub`. The platform ships a default provider plugin; vendors substitute their own implementation behind the same trait. The IdP provider plugin is intentionally separate from the AuthN Resolver plugin — the two target different concerns (admin operations vs hot-path token validation) with different performance profiles and protocols. The contract is one-directional: AM calls IdP, IdP does not call AM.
 
-User group management is handled by the [Resource Group](../../resource-group/docs/PRD.md) gear. AM registers a dedicated Resource Group type for user groups during gear initialization; consumers call `ResourceGroupClient` directly for group lifecycle, membership, and hierarchy operations.
+User group management is handled by the [Resource Group](../../resource-group/docs/PRD.md) gear. AM declares a dedicated Resource Group type for user groups and publishes it with its types-registry manifest; consumers call `ResourceGroupClient` directly for group lifecycle, membership, and hierarchy operations.
 
 #### System Context
 
@@ -57,8 +57,8 @@ User group management is handled by the [Resource Group](../../resource-group/do
 graph LR
     Admin["Platform / Tenant<br/>Administrator"] -->|REST API| AM["Account<br/>Management"]
     AM -->|provision/update/deprovision<br/>users & tenants| IdP["IdP Provider<br/>Plugin"]
-    AM -->|type validation<br/>& schema queries| GTS["GTS Types<br/>Registry"]
-    AM -->|user-group type<br/>registration & cleanup| RG["Resource<br/>Group"]
+    AM -->|type publication, validation<br/>& schema queries| GTS["GTS Types<br/>Registry"]
+    AM -->|resource ownership checks<br/>& user-group cleanup| RG["Resource<br/>Group"]
     AM ---|"tenants + tenant_closure<br/>(source of truth)"| DB[(PostgreSQL)]
     TR["Tenant Resolver<br/>(query facade)"] -.->|"tenants + tenant_closure<br/>via read-only DB role"| DB
     AuthZ["AuthZ Resolver<br/>(PDP plugin)"] -.->|"tenant hierarchy<br/>& barrier queries"| TR
@@ -88,7 +88,7 @@ graph LR
 | `cpt-cf-account-management-fr-children-query` | Paginated children query with status filtering via OData `$filter` on the `parent_id` index. `recursive=true` widens the depth pin to `parent_id IN` the tenants of `tenant_id`'s closure subtree that are visible under the caller's PDP-emitted scope (which carries the barrier mode and any `descendant_status` restriction) — the direct-child carve-out generalised over the visible subtree — attaches per-row ancestor chains read from `tenant_closure`, and drops any row whose chain is not fully visible, so the result equals level-by-level iteration. A cursor is bound to its mode through the filter fingerprint. |
 | `cpt-cf-account-management-fr-tenant-read` | `TenantService::get_tenant` returns tenant details by identifier within the caller's authorized scope. |
 | `cpt-cf-account-management-fr-tenant-update` | `TenantService::update_tenant` mutates only `name` and `status` (`active` ↔ `suspended`); immutable hierarchy-defining fields are rejected with `CanonicalError::InvalidArgument` (HTTP 400); `status=deleted` is rejected with `CanonicalError::FailedPrecondition` (HTTP 400) — use `DELETE` endpoint. |
-| `cpt-cf-account-management-fr-tenant-type-enforcement` | `TenantService` queries `TypesRegistryClient` for type constraints at child creation time. |
+| `cpt-cf-account-management-fr-tenant-type-enforcement` | `TenantService` queries `PlatformTypesRegistryApi` for type constraints at child creation time. |
 | `cpt-cf-account-management-fr-tenant-type-nesting` | Same-type nesting permitted when GTS type definition allows it; acyclicity guaranteed by tree structure. |
 | `cpt-cf-account-management-fr-managed-tenant-creation` | Tenant created with `self_managed=false`; no barrier flag set. |
 | `cpt-cf-account-management-fr-self-managed-tenant-creation` | Tenant created with `self_managed=true`; the barrier flag is stored on the tenant row and materialized into `tenant_closure.barrier` on the same transaction for every `(ancestor, descendant)` pair whose path `(ancestor, descendant]` contains the new tenant. |
@@ -114,7 +114,7 @@ graph LR
 | `cpt-cf-account-management-fr-service-account-rotate` | `ServiceAccountService::rotate_secret` gates on the separately grantable `rotate_secret` action and calls `IdpPluginClient::rotate_service_account_secret`; the 200 carries `Cache-Control: no-store` and a new one-time secret with the account's identity unchanged. Unlike revoke, a provider-reported absence is surfaced as `not_found` (404) carrying the addressed `client_id` — a rotation that found nothing minted no usable credential. |
 | `cpt-cf-account-management-fr-service-account-revoke` | `ServiceAccountService::revoke` calls `IdpPluginClient::revoke_service_account` and folds a provider-reported absence into the same 204 as a removal (idempotency by error-mapping: the adapter maps vendor errors, AM assigns meaning), which also makes revoke useless as a probe for accounts owned by other tenants. A clean failure or an ambiguous outcome is NOT absence-equivalent. |
 | `cpt-cf-account-management-fr-service-account-secret-confidentiality` | The secret is wrapped in `secrecy::SecretString` (redacted `Debug`, zeroize-on-drop, no Serde) from the contract boundary to the single DTO conversion that serialises it; nothing persists it and no endpoint reads it back. `ServiceAccountFailureExt` discards every provider `detail` and `field` rather than digesting them, substituting fixed AM-owned messages and logging only category, length, and whether a field was attributed — see §4.2 Credential Handling on the Machine-Identity Surface. |
-| `cpt-cf-account-management-fr-user-group-rg-type` | `AccountManagementGear` idempotently registers the user-group Resource Group type `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~` during gear initialization, with `allowed_memberships` including the platform user resource type (`gts.cf.core.am.user.v1~`). |
+| `cpt-cf-account-management-fr-user-group-rg-type` | AM's manifest publishes the user-group Resource Group type `gts.cf.core.rg.group.v1~cf.core.am.user_group.v1~` and the membership schema that admits the `gts.cf.core.am.user.v1~` family. |
 | `cpt-cf-account-management-fr-user-group-lifecycle` | Consumers call `ResourceGroupClient` directly for group create/update/delete. AM does not proxy these operations. |
 | `cpt-cf-account-management-fr-user-group-membership` | Consumers call `ResourceGroupClient` directly for membership add/remove. Callers verify user existence via AM's user-list endpoint; RG treats `resource_id` as opaque. |
 | `cpt-cf-account-management-fr-nested-user-groups` | Nested groups via Resource Group parent-child hierarchy; cycle detection enforced by Resource Group forest invariants. No AM involvement at runtime. |
@@ -122,7 +122,7 @@ graph LR
 | `cpt-cf-account-management-fr-tenant-metadata-crud` | `MetadataService` provides CRUD for metadata entries keyed by `(tenant_id, schema_id)` with GTS schema validation. |
 | `cpt-cf-account-management-fr-tenant-metadata-api` | `MetadataService::resolve` walks the hierarchy when the schema's `inheritance_policy` trait is `inherit`; returns the tenant's own value (or empty) when `override_only`. |
 | `cpt-cf-account-management-fr-tenant-metadata-list` | `MetadataService::list_for_tenant` returns paginated own-entries for a tenant; REST endpoint `GET /api/account-management/v1/tenants/{id}/metadata` is tenant-scope-filtered by the platform layer, so self-managed barriers apply without AM-specific logic. |
-| `cpt-cf-account-management-fr-tenant-metadata-permissions` | REST handlers pass `schema_id` into `PolicyEnforcer::enforce` as a resource attribute (`SCHEMA_ID`) on `Metadata.read`, `Metadata.write`, `Metadata.delete`, and `Metadata.list` actions, so external AuthZ policy can express per-`schema_id` grants without AM evaluating policy itself. |
+| `cpt-cf-account-management-fr-tenant-metadata-permissions` | `MetadataService` passes the validated chained GTS type id into `PolicyEnforcer::access_scope_with` (through the shared `domain::authz::authz_scope` helper) as a resource attribute (`TYPE_ID` = `"type_id"`, set via `AccessRequest::resource_property`) on `Metadata.read`, `Metadata.write`, `Metadata.delete`, and `Metadata.list` actions, so external AuthZ policy can express per-schema grants without AM evaluating policy itself. `Metadata.list` carries no `TYPE_ID` on the outer gate; listed rows are then filtered by a per-row `Metadata.read` check that does carry it. |
 | `cpt-cf-account-management-fr-deterministic-errors` | Unified error mapper translates domain and infrastructure failures to stable public categories; the authoritative HTTP/code mapping is published in the OpenAPI contract. |
 | `cpt-cf-account-management-fr-observability-metrics` | OpenTelemetry metrics for domain-internal latencies (IdP calls, GTS validation, metadata resolution, bootstrap), background job throughput, error rates, closure-maintenance counters, and security counters. Per-endpoint CRUD counts and children-query latency are captured by platform HTTP middleware; capacity gauges (active tenants) are derivable from DB queries. |
 
@@ -131,7 +131,7 @@ graph LR
 | NFR ID | NFR Summary | Allocated To | Design Response | Verification Approach |
 |--------|-------------|--------------|-----------------|----------------------|
 | `cpt-cf-account-management-nfr-context-validation-latency` | End-to-end tenant-context validation p95 ≤ 5ms | Schema design + indexes on `tenants` / `tenant_closure` + bounded reverse-hydration caches for UUID-backed public GTS identifiers | Composite indexes on `(parent_id, status)`, the single-root invariant backing `parent_id IS NULL`, `(tenant_type_uuid)`, `tenant_closure(ancestor_id, barrier, descendant_status)`, and `tenant_closure(descendant_id)`; denormalized `depth` avoids recursive checks on write paths. AM provides the indexed source-of-truth schema; the end-to-end p95 ≤ 5ms target assumes indexed resolver reads and warm reverse-hydration mappings for `tenant_type_uuid` / `schema_uuid`, not hierarchy caching. | AM: integration tests verify indexed query baselines and deterministic reverse-hydration miss behavior. Platform: pre-GA load test benchmark (end-to-end through Tenant Resolver) against approved deployment profile. |
-| `cpt-cf-account-management-nfr-tenant-isolation` | Zero cross-tenant data leaks | SecureConn + PolicyEnforcer on all API endpoints | All database access through `SecureConn` with tenant-scoped queries; `PolicyEnforcer` PEP pattern on every REST handler. | Automated security test suite with cross-tenant access attempts |
+| `cpt-cf-account-management-nfr-tenant-isolation` | Zero cross-tenant data leaks | SecureConn + PolicyEnforcer on all API endpoints | All database access through `SecureConn` with tenant-scoped queries; `PolicyEnforcer` PEP pattern applied in every AM domain service (`TenantService`, `UserService`, `ServiceAccountService`, `MetadataService`, `ConversionService`) through the shared `domain::authz::authz_scope` helper. | Automated security test suite with cross-tenant access attempts |
 | `cpt-cf-account-management-nfr-audit-completeness` | 100% tenant config changes audited | Platform append-only audit infrastructure | AM relies on the platform append-only audit infrastructure as the single audit sink. Request handlers emit audit records via the platform request pipeline; AM-owned non-request flows emit into the same sink with `actor=system` (bootstrap completion, conversion expiry, provisioning-reaper compensation, hard-delete / tenant-deprovision cleanup). Database-level `created_at`/`updated_at` timestamps provide additional chronology but are not the audit system. **v1 deferral**: the platform append-only audit sink is not yet wired, so AM-owned non-request flows emit a structured log on the `am.events` target with `actor=system` as the v1 stand-in for the audit envelope; full sink integration is tracked as a follow-up. | Verify platform audit entries exist for state-changing API operations and for AM-owned system-actor lifecycle events in integration tests once the audit sink lands; until then, verify the structured-log stand-in carries `actor=system` and the expected `kind` for each AM-owned non-request transition |
 | `cpt-cf-account-management-nfr-barrier-enforcement` | Barrier state sufficient for downstream enforcement; AM-owned barrier-state changes audited | `self_managed` column on `tenants` + `barrier` column on `tenant_closure` | AM exposes `self_managed` on tenant rows and the materialized `barrier` column on `tenant_closure`; Tenant Resolver and AuthZ Resolver consume both directly for barrier traversal and access decisions. AM commits `self_managed` on the tenant row and the affected `tenant_closure.barrier` rows inside the same conversion transaction, so barrier-aware queries reflect the new state as soon as the transaction commits. Platform request audit logging captures all barrier-state-changing operations (mode conversions) per `cpt-cf-account-management-nfr-audit-completeness`; cross-tenant access auditing is a platform AuthZ concern. | Integration tests validating barrier data completeness across `tenants` and `tenant_closure`; verify platform audit log entries exist for mode conversion operations |
 | `cpt-cf-account-management-nfr-tenant-model-versatility` | Both managed and self-managed in same tree | `self_managed` boolean per tenant, independent of siblings | Sibling tenants under the same parent can have different `self_managed` values; mode conversion is a per-tenant operation. | Integration tests with mixed-mode hierarchies |
@@ -221,7 +221,7 @@ AM does not enforce access-control barriers. It stores the `self_managed` flag o
 
 - [ ] `p2` - **ID**: `cpt-cf-account-management-principle-delegation-to-rg`
 
-User group hierarchy, membership storage, cycle detection, and tenant-scoped isolation are handled by the Resource Group gearAM registers the user-group RG type at gear initialization and triggers RG cleanup during tenant hard-deletion. Consumers call `ResourceGroupClient` directly for all group and membership operations — AM does not proxy or coordinate these calls. AM's user-list endpoint (`GET /tenants/{id}/users`) provides the valid user set; callers combine it with RG's membership API.
+Resource Group owns hierarchy, membership storage, cycle detection and tenant isolation. AM publishes the user-group schemas and triggers RG cleanup at tenant hard-deletion. Consumers pair `GET /tenants/{id}/users` with `ResourceGroupClient` for membership writes.
 
 **Drivers**: `cpt-cf-account-management-fr-user-group-rg-type`, `cpt-cf-account-management-fr-user-group-lifecycle`, `cpt-cf-account-management-fr-user-group-membership`, `cpt-cf-account-management-fr-nested-user-groups`
 
@@ -243,7 +243,7 @@ AM does not maintain a local user table, user projection, or cached user-tenant 
 
 - [ ] `p2` - **ID**: `cpt-cf-account-management-constraint-security-context`
 
-All AM API endpoints require a valid `SecurityContext` propagated by the Gears middleware. `PolicyEnforcer` PEP pattern is applied on every REST handler. AM does not construct, validate, or modify `SecurityContext` — it consumes the context provided by the framework.
+All AM API endpoints require a valid `SecurityContext` propagated by the Gears middleware. `PolicyEnforcer` PEP pattern is applied inside the AM domain services (via the shared `domain::authz::authz_scope` helper) before any data access; REST handlers only forward the `SecurityContext`. AM does not construct, validate, or modify `SecurityContext` — it consumes the context provided by the framework.
 
 **ADRs**: None yet — framework convention.
 
@@ -316,6 +316,18 @@ Legacy system integration is handled through the pluggable IdP provider contract
 | TenantMetadata | Extensible metadata entry scoped to a tenant, validated against a GTS-registered schema. | `account-management-sdk` models |
 | ConversionRequest | Durable record of a dual-consent mode conversion for a single tenant. Captures `target_mode`, `initiator_side`, the five-valued status (`pending` / `approved` / `cancelled` / `rejected` / `expired`), approval window, resolver identities, and soft-delete tombstone. At most one `pending` row per tenant (partial unique index). | `account-management-sdk` models |
 
+**Fixed tenant input validation.** `CreateTenantRequest::validate` and
+`UpdateTenantRequest::validate` enforce the shared SDK name bound of 1–255 Unicode
+scalars. The service trims request names and rejects all-whitespace values before
+validating; every supplied update name is checked, including same-name requests.
+Bootstrap uses the same bound on its raw `root_name`, which is persisted unchanged,
+plus the existing configuration non-whitespace check. Both paths enforce the opaque
+IdP metadata size cap before side effects. These checks do not read or extract fields
+from the Tenant resource schema. The existing Tenant v1 declaration stays published
+with its name bounds and PEP identity; it is not the complete SQL row contract.
+Tenant-type pairing/root eligibility still use registry traits, and extensible public
+`tenant_metadata` values still use the SDK's native compiled GTS payload validator.
+
 **Relationships**:
 - Tenant → Tenant: Self-referential parent-child (via `parent_id`). A tenant has zero or one parent and zero or more children. The root tenant has `parent_id = NULL`.
 - Tenant → TenantClosureEntry: Each SDK-visible tenant participates in closure rows as both ancestor and descendant; every SDK-visible tenant has a self-row `(id, id)`. Closure rows are lifecycle-bound to the descendant — the self-row and strict-ancestor rows are inserted on the `provisioning → active` transition (one row per step up the `parent_id` chain), and all rows where the tenant appears as descendant are removed on hard-delete. Provisioning tenants have no closure rows at all.
@@ -323,7 +335,7 @@ Legacy system integration is handled through the pluggable IdP provider contract
 - Tenant → ConversionRequest: One-to-many overall, at most one **pending** request per tenant at any time (enforced by partial unique index). A conversion request references the target tenant; `initiator_side` records which side (`child` or `parent`) issued the `POST`. Resolved rows remain attached to the tenant until the soft-delete retention window elapses and the cleanup job hard-deletes them.
 - Tenant → GTS Type: Many-to-one (via internal `tenant_type_uuid`, projected publicly as chained `tenant_type`). Each tenant references a GTS-registered type that defines parent-child constraints.
 - Tenant → IdP: Logical relationship via opaque tenant identifier used for IdP linking. No local foreign key — IdP is external.
-- Tenant → Resource Group (User Groups): Logical relationship. User groups are Resource Group entities scoped to a tenant. AM registers the RG type at init; consumers call `ResourceGroupClient` directly. `TenantService` triggers RG group cleanup during tenant hard-deletion.
+- Tenant → Resource Group (User Groups): Logical relationship. User groups are Resource Group entities scoped to a tenant. AM publishes its RG type declarations with its types-registry manifest before application `init`; consumers call `ResourceGroupClient` directly. `TenantService` triggers RG group cleanup during tenant hard-deletion.
 
 #### Value Objects and Invariants
 
@@ -388,17 +400,16 @@ When strict-mode enforcement is active, AM validates the chained schema identifi
 3. Validate the requested parent-child type relationship against the GTS `allowed_parent_types` rules — reject with `CanonicalError::FailedPrecondition` (HTTP 400, `reason=TYPE_NOT_ALLOWED`) if not permitted
 4. Call `IdpPluginClient::provision_tenant`; provider implementations create tenant-scoped resources or reuse shared ones based on deployment-specific behavior and tenant traits such as `idp_provisioning`. Providers **MUST NOT** silently no-op — unsupported operations **MUST** fail with `CanonicalError::Unimplemented` (HTTP 501)
 
-**User-group Resource Group type schema:** AM registers the chained RG type `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~` — [user_group.v1.schema.json](./schemas/user_group.v1.schema.json). It lives in the flat AM docs schema list, reuses the RG base contract, and defines no AM-specific `metadata` fields in v1. The `user_group` schema uses a chained GTS `$id` (`gts://gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~`) because user groups are delegated to Resource Group per the Delegation-to-RG principle; the chain expresses that AM's user-group type extends the RG base resource-group type.
+`UserGroupTypeV1` in `account-management/src/gts/rg_types.rs` derives `gts.cf.core.rg.group.v1~cf.core.am.user_group.v1~` from the RG base and allows omitted or empty `metadata` in v1. AM publishes it with its manifest. See the [schema reference](./schemas/user_group.v1.schema.json).
 
-**Referenced user resource schema:** The user-group type's `allowed_memberships` points at the platform user resource type `gts.cf.core.am.user.v1~` — [user.v1.schema.json](./schemas/user.v1.schema.json).
+**Member resource type:** The bound membership schema accepts the AM user resource type `gts.cf.core.am.user.v1~` and its derived types as `resource_type`. The `x-gts-type-ref` on `resource_type` selects that family. [User resource schema](./schemas/user.v1.schema.json)
 
-| Trait | Value | Meaning |
+| Schema field | Value | Meaning |
 |-------|-------|---------|
-| `can_be_root` | `true` | Allows top-level user groups inside a tenant's RG subtree. |
-| `allowed_parents` | [`gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~`] | Allows nested user groups, but only under the same user-group type. |
-| `allowed_memberships` | [`gts.cf.core.am.user.v1~`] | Restricts direct memberships to platform users. |
+| `parent_type` | `enum` containing `null` and the exact AM user-group type ID | Allows roots and nesting under the exact AM user-group type. |
+| `x-gts-traits.membership_type` | `gts.cf.core.rg.group_membership.v1~cf.core.am.user_group_member.v1~` | Binds the schema that allows the AM user resource type and its derivatives. |
 
-Tenant-scoped placement is intentionally **not** encoded as a GTS trait on this schema. Resource Group's ownership-graph profile enforces tenant compatibility and scope isolation at write time, while the schema is responsible only for type topology and membership type constraints.
+Resource Group's ownership-graph profile enforces tenant compatibility and scope isolation at write time. The schema governs type topology, metadata, and membership type constraints.
 
 #### Tenant Metadata — GTS Schema with Traits
 
@@ -547,7 +558,7 @@ TenantService owns tenant lifecycle orchestration, tenant-related IdP operations
 
 ##### Responsibility boundaries
 
-Does not evaluate authorization policies — relies on `PolicyEnforcer` PEP in the REST handler layer. Does not decide barrier policy in domain logic — the PDP-emitted `AccessScope` (`PolicyEnforcer` → AuthZ Resolver → Tenant Resolver) is the authority; the service only applies that scope to its reads, including the identity-level direct-child carve-out (`scope_util::relax_barriers`) that the direct and recursive children listings share. Does not store user data locally — all user operations pass through the IdP contract.
+Does not evaluate authorization policies — delegates the decision to the PDP through `PolicyEnforcer::access_scope_with`, called by the service itself (via `domain::authz::authz_scope`) before any data access. Does not decide barrier policy in domain logic — the PDP-emitted `AccessScope` (`PolicyEnforcer` → AuthZ Resolver → Tenant Resolver) is the authority; the service only applies that scope to its reads, including the identity-level direct-child carve-out (`scope_util::relax_barriers`) that the direct and recursive children listings share. Does not store user data locally — all user operations pass through the IdP contract.
 
 ##### Related components (by ID)
 
@@ -614,11 +625,11 @@ The ConversionService owns everything about pending and resolved conversion requ
 - `expire` (background): scans `status = 'pending' AND expires_at < now() AND deleted_at IS NULL`, transitions matching rows to `expired`, emits an audit record with `system` actor and the `am_conversion_expired_total` counter.
 - `soft_delete_resolved` (background): scans resolved rows (`status IN ('approved','cancelled','rejected','expired')`) whose `updated_at + resolved_retention < now() AND deleted_at IS NULL`, stamps `deleted_at = now()`, and emits the `am_conversion_soft_deleted_total` counter. Hard deletion follows AM's existing retention cadence on `deleted_at`-tombstoned rows.
 
-Role-per-transition validation (initiator vs. counterparty) lives in the service layer, not in the REST dispatcher and not in AuthZ. The single PEP action on `ConversionRequest` is `write`; the service is what distinguishes legal transitions per caller side, so the rules apply uniformly to both URL collections. Role-check failures surface as `CanonicalError::FailedPrecondition` (HTTP 400) with `reason=INVALID_ACTOR_FOR_TRANSITION` plus `attempted_status` and `caller_side` carried in the precondition-violation entry; operations on already-resolved rows surface as `CanonicalError::FailedPrecondition` (HTTP 400) with `reason=ALREADY_RESOLVED`.
+Role-per-transition validation (initiator vs. counterparty) lives in the service layer, not in the REST dispatcher and not in AuthZ. The PEP action names the operation (`request`, `approve`, `reject`, `cancel`), not the caller side; the service is what distinguishes legal transitions per caller side, so the rules apply uniformly to both URL collections. Role-check failures surface as `CanonicalError::FailedPrecondition` (HTTP 400) with `reason=INVALID_ACTOR_FOR_TRANSITION` plus `attempted_status` and `caller_side` carried in the precondition-violation entry; operations on already-resolved rows surface as `CanonicalError::FailedPrecondition` (HTTP 400) with `reason=ALREADY_RESOLVED`.
 
 ##### Responsibility boundaries
 
-Does not evaluate authorization policies — the REST handler calls `PolicyEnforcer::enforce` on `ConversionRequest.read` / `ConversionRequest.write` first, then the service runs the role-per-transition check. Does not bypass self-managed barriers — the `list_inbound_for_parent` carve-out is a structural hierarchy-owner read (`parent_id` lookup on AM-owned data), the same pattern AM already uses for deletion pre-checks and child-count validation. Does not manage tenant creation-time `self_managed=true` — that path is handled directly by `TenantService::create_tenant` and never touches `conversion_requests`.
+Does not evaluate authorization policies — the service's own `authorize` gate calls `PolicyEnforcer::access_scope_with` (via `domain::authz::authz_scope`) on the `ConversionRequest` action for the operation (`request`, `approve`, `reject`, `cancel`, `list_own`, `list_inbound`) first, then the service runs the role-per-transition check. Does not bypass self-managed barriers — the `list_inbound_for_parent` carve-out is a structural hierarchy-owner read (`parent_id` lookup on AM-owned data), the same pattern AM already uses for deletion pre-checks and child-count validation. Does not manage tenant creation-time `self_managed=true` — that path is handled directly by `TenantService::create_tenant` and never touches `conversion_requests`.
 
 ##### Configuration — AM gear config
 
@@ -672,10 +683,11 @@ Metadata CRUD (create, read, update, delete), per-tenant listing, and hierarchy-
 
 1. Fetch the schema by `schema_id` from the GTS registry → if unregistered, surface `CanonicalError::NotFound` (HTTP 404) qualified with `resource_type = gts.cf.core.am.tenant_metadata.v1~` and `resource_name` carrying the missing `schema_id`. Per the Section 3.8 canonical-category contract, callers distinguish "unknown metadata schema" from "schema known but no entry on this tenant" by the resource-typed shape of the NotFound, not by a separate AM-private code. Validate the schema body/traits and derive `schema_uuid` deterministically from the same `schema_id`.
 2. Resolve the schema's `inheritance_policy` trait (from `x-gts-traits`, falling back to the base schema default `override_only`).
-3. On writes, validate the request body against the schema and upsert `(tenant_id, schema_uuid, value)`.
+3. On writes, read `content` and `resolved_schema` under the request's caller context, compile with `TypeSchema::compile_payload_validator()`, and validate the `{"payload": value}` envelope with the native GTS `PayloadValidator` before upserting `(tenant_id, schema_uuid, value)`. AM constructs the payload envelope without rewriting the schema or forcing a JSON Schema dialect. Compilation/catalog faults surface as Internal; payload violations retain the metadata validation error.
 4. On reads of a specific entry, select the tenant's row by `(tenant_id, schema_uuid)`; if none exists (with the schema already resolved), surface `CanonicalError::NotFound` (HTTP 404) qualified with `resource_type = gts.cf.core.am.tenant_metadata.v1~` and `resource_name` carrying the unset `(tenant_id, schema_id)` pair so clients can tell schema absence from entry absence by the resource identifiers alone.
 5. On listing (`list_for_tenant`), return all rows from `tenant_metadata` for `tenant_id`, paginated, and reverse-hydrate each distinct `schema_uuid` to its public chained `schema_id` through Types Registry before building the response payload. `list_for_tenant` does **not** walk the ancestor chain — inherited values are observable only through `/resolved`.
 6. On `/resolved`, apply the `inheritance_policy` trait: `override_only` returns the tenant's own value or empty; `inherit` walks the ancestor chain via `parent_id`, querying metadata rows by `schema_uuid` and stopping at self-managed boundaries. Empty resolution is **not** a `not_found` — it is the normal terminal state of the walk. Cascade deletion of all metadata entries happens via `ON DELETE CASCADE` when the tenant row is removed.
+7. A schema soft-deleted in the Types Registry keeps its exact identity as a tombstone. Direct `GET`, `DELETE` and listing of entries already stored under it keep working (their existence gate admits the tombstone and listing re-hydrates its public chained identifier, `type_id`); `PUT` and `/resolved` require an active schema and refuse it with the unified `not_found`. A schema the registry does not know at all (never registered, or purged) is not recovered: its rows remain a data-integrity failure on listing.
 
 ##### Responsibility boundaries
 
@@ -842,6 +854,8 @@ This interface is an orchestration boundary over the IdP contract rather than a 
 - AM does not create or maintain a local user projection; the IdP remains the source of truth for user existence and tenant binding
 - user operations require an existing tenant context and use resolved tenant metadata to select the effective provider-side identity context
 - user lifecycle errors are surfaced as deterministic public problem categories, but provider-specific request and response shapes remain behind the IdP plugin contract
+- create/patch fixed fields are validated through `IdpNewUser::validate` / `IdpUserPatch::validate` after PEP and mandatory tenant/type guards; username whitespace normalization stays in AM, while optional clears and omitted fields retain their patch meaning
+- command validation does not read or project the full User resource schema. Existing username/profile length constraints share SDK constants with that schema; the email command cap stays input-only to preserve the published User v1 catalogue contract. Typed extensible user data, if added, requires a separate complete GTS payload contract
 - group lifecycle and membership remain delegated to Resource Group; AM does not expose user-group storage from this interface
 
 #### Service Account REST API
@@ -909,8 +923,8 @@ This interface exposes raw and resolved tenant metadata keyed by registered GTS 
 
 | Dependency Gear    | Interface Used | Purpose |
 |-------------------|----------------|---------|
-| [Resource Group](../../resource-group/docs/PRD.md) | `ResourceGroupClient` (SDK trait via ClientHub) | AM registers a user-group RG type at gear initialization, uses RG ownership-graph reads to verify that no tenant-owned resource associations remain before soft deletion, and triggers tenant-scoped group cleanup during hard-deletion. If RG is unavailable during deletion validation, AM fails the operation with `service_unavailable` rather than proceeding. Consumers call `ResourceGroupClient` directly for all group lifecycle, membership, and hierarchy operations. |
-| GTS Types Registry | `TypesRegistryClient` (SDK trait via ClientHub) | Runtime tenant type definitions, parent-child constraint validation, metadata schema registration and validation. |
+| [Resource Group](../../resource-group/docs/PRD.md) | `ResourceGroupClient` (SDK trait via ClientHub) | AM checks for tenant-owned associations before soft deletion and triggers group cleanup at hard-deletion. Unavailable RG reads fail deletion validation with `service_unavailable`. Consumers call RG directly for groups and memberships. |
+| GTS Types Registry | `PlatformTypesRegistryApi` (SDK trait via ClientHub) | Startup publication of AM declarations (including its user-group and membership schemas), runtime tenant type definitions, parent-child constraint validation, and metadata schema validation. |
 
 **Dependency Rules** (per project conventions):
 - No circular dependencies
@@ -944,7 +958,7 @@ IdP provider plugin credentials are managed by the plugin implementation and the
 |--------|--------|
 | **Type** | Platform shared service |
 | **Direction** | Outbound read from AM |
-| **Protocol / Driver** | `TypesRegistryClient` via ClientHub |
+| **Protocol / Driver** | `PlatformTypesRegistryApi` via ClientHub |
 | **Data Format** | GTS type definitions, schema bodies, and traits |
 | **Compatibility** | Registered schema identifiers remain the stable external contract key for tenant types and metadata kinds across AM and OpenAPI; tenant rows and metadata rows derive deterministic UUIDv5 storage surrogates from those identifiers for compact indexing without changing the public contract |
 | **Availability / Fallback** | GTS-backed writes validate against current registry data. Reads that do not require fresh schema/type projection can continue during a registry outage, but tenant and metadata projections that must reverse-hydrate chained identifiers from stored UUID keys depend on Types Registry (or a bounded AM cache fed from it) and fail deterministically on cache miss rather than returning opaque UUIDs. |
@@ -971,7 +985,7 @@ IdP provider plugin credentials are managed by the plugin implementation and the
 | **Type** | Platform shared service |
 | **Direction** | Bidirectional integration through framework PEP/PDP flow |
 | **Protocol / Driver** | `PolicyEnforcer` plus `SecurityContext` propagation through the framework |
-| **Data Format** | Tenant-scoped access requests, `OWNER_TENANT_ID` / `RESOURCE_ID` / `SCHEMA_ID` attributes, and resolver-produced access scopes |
+| **Data Format** | Tenant-scoped access requests, `OWNER_TENANT_ID` / `RESOURCE_ID` / `TYPE_ID` attributes, and resolver-produced access scopes |
 | **Compatibility** | AM resource types and action names are stable design-time contracts defined in Section 4 `Authorization Model`; changes require coordinated updates with AuthZ policies and resolver behavior |
 | **Availability / Fallback** | AM does not implement a local authorization fallback. When AuthZ is unavailable, protected operations fail as platform-owned authorization failures. |
 
@@ -1067,15 +1081,24 @@ sequenceDiagram
 
 **Root-type and bootstrap configuration:**
 
-The AM-owned contract is configured independently from the optional bootstrap saga and registered through the existing `TypesRegistryClient` during `init`. A conflicting document under the same identifier and an existing root whose durable type UUID differs are always startup-fatal; `bootstrap.strict` applies only to the later tenant-creation saga. During migration, `bootstrap.root_tenant_type` and `bootstrap.root_tenant_type_idp_provisioning` remain deprecated aliases and must agree with `root_tenant_type` when both forms are present.
+AM reconciles the configured root type through local `PlatformTypesRegistryApi`
+in `init`, independently of bootstrap, and awaits admission. A stored root type
+UUID mismatch fails before any registry write; refused/unsettled admission also
+fails startup with the identifier. `bootstrap.strict` governs only the later
+tenant-creation saga. Deprecated `bootstrap.root_tenant_type` and
+`bootstrap.root_tenant_type_idp_provisioning` aliases must agree with `root_tenant_type`.
 
-Registration occurs while Types Registry is in configuration mode. Its existing system `post_init` ready transition semantically validates the complete staged catalogue before AM's stateful bootstrap starts, after which ordinary AM reads use the same process-local `TypesRegistryClient` as every other consumer. Consequently, the platform-root schema is not duplicated under `types-registry.config.entities` in quickstart or E2E configuration.
-
-**Interim limitation (#4627):** this registration is process-local, not durable, and it does not coordinate replicas. A read after the ready transition proves only that the local in-memory catalogue contains the schema; it does not prove persistence. Durable create-if-absent/fail-on-drift behavior, restart proof, and cross-replica tests belong to the Types Registry P0 SDK and consumer cutover (T29–T32, T41 and T43; [task list](../../types-registry/docs/p0/todo.md)).
+Registry init admits linked inventory and configured entities before publishing its
+API, ensuring AM's tenant-type envelope exists. Equal root content submits nothing;
+permitted `idp_provisioning` changes create a compatible revision. AM's schema,
+UUID, bootstrap, TR and IdP readers use the new API, uncached until T36; legacy
+remains independent until T38. Quickstart/E2E do not duplicate the root under
+`types-registry.config.entities`. Remote/post-wiring publication remains T41
+([task list](../../types-registry/docs/p0/todo.md)).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `root_tenant_type.gts_id` | string (chained `GtsSchemaId`) | Required when bootstrap is enabled | Canonical concrete schema identifier with exactly one concrete segment directly derived from `gts.cf.core.am.tenant_type.v1~`. AM stages its definition through the existing in-memory Types Registry client; an identical definition is idempotent, conflicting content is fatal, and the registry ready transition performs semantic validation. Deployment-specific — e.g., `gts.cf.core.am.tenant_type.v1~cf.core.am.provider.v1~`. |
+| `root_tenant_type.gts_id` | string (chained `GtsSchemaId`) | Required when bootstrap is enabled | Canonical concrete schema identifier with exactly one concrete segment directly derived from `gts.cf.core.am.tenant_type.v1~`. AM reconciles its definition into the database-backed Types Registry and waits for admission; an identical definition submits nothing, a permitted change is a new revision, and a refused one is fatal. Deployment-specific — e.g., `gts.cf.core.am.tenant_type.v1~cf.core.am.provider.v1~`. |
 | `root_tenant_type.idp_provisioning` | boolean | No (default: `false`) | Desired effective `idp_provisioning` trait for the create-once root-type contract. |
 | `bootstrap.root_id` | UUID | Yes when bootstrap is enabled | Stable identifier for the initial root tenant. |
 | `bootstrap.root_name` | string | Yes when bootstrap is enabled | Human-readable name for the initial root tenant. |
@@ -1084,7 +1107,7 @@ Registration occurs while Types Registry is in configuration mode. Its existing 
 | `bootstrap.idp_retry_backoff_max` | duration | No (default: 30s) | Maximum backoff for IdP availability retry. |
 | `bootstrap.idp_wait_timeout` | duration | No (default: 5min) | Total timeout for IdP availability wait. Bootstrap fails if exceeded. |
 
-**Description**: During every platform start with `root_tenant_type` configured, AM stages that concrete schema through the existing process-local Types Registry client, independently of whether built-in tenant bootstrap is enabled. Types Registry validates it during the ready transition. On first platform start with bootstrap enabled, AM creates the initial root tenant using the registered `root_tenant_type.gts_id`. `provision_tenant` is itself the readiness signal: each `IdpProvisionFailure::CleanFailure` compensates the provisioning row and the saga retries with exponential backoff bounded by `bootstrap.idp_wait_timeout` — there is no separate availability probe. Bootstrap preflights the type through GTS effective-trait resolution before writing any row: it must be a registered two-segment tenant type directly under `gts.cf.core.am.tenant_type.v1~`, and its effective `allowed_parent_types` must be `[]` so it is root-eligible. GTS unavailability, an unregistered type, or a non-root-eligible type fails bootstrap without DB or IdP side effects. Tenant creation follows the same saga pattern as API-created tenants: (1) a short transaction inserts the `tenants` row with `status=provisioning` — no `tenant_closure` rows are written yet, because provisioning tenants are absent from the closure by contract; (2) `provision_tenant` is called outside any transaction with the deployer-configured `root_tenant_metadata`; (3) a second short transaction upserts any plugin-returned opaque blob (`IdpProvisionResult::metadata`) into `tenant_idp_metadata` keyed by `tenant_id`, transitions the tenant to visible `active` status, and inserts the root's self-row into `tenant_closure` (`ancestor_id = descendant_id = root_id`, `barrier = 0`, `descendant_status = active`) — the root has no strict ancestors, so only the self-row is created. Both the deployer-supplied input and the plugin-returned blob are **semantically opaque to AM** — AM never inspects, namespaces, or validates either side; the content contract is owned entirely by the deployer and the provider plugin (e.g., a Keycloak provider receiving `{ "adopt_realm": "master" }` may adopt an existing realm, while other metadata may trigger fresh resource creation). If the provider returns no metadata (binding established through external configuration or convention), bootstrap proceeds normally without writing a `tenant_idp_metadata` row. On subsequent starts, bootstrap detects the existing root (in `active` status) and is a no-op. A root tenant observed in `provisioning` status whose age exceeds `2 × bootstrap.idp_wait_timeout` triggers one synchronous in-band `deprovision_tenant` + `compensate_provisioning` pass; on confirmed cleanup the saga restarts on `no-root` and activates a fresh root within the same `run()`, otherwise the stale row is left for provisioning-reaper compensation. Successful bootstrap emits a platform audit event with `actor=system`. If IdP retries exhaust `bootstrap.idp_wait_timeout`, bootstrap returns `CanonicalError::ServiceUnavailable` (HTTP 503) with no row left behind (each retry's `CleanFailure` already compensated). Concurrent-replica safety is provided by the `ux_tenants_single_root` unique partial index: if two replicas race on a fresh deployment, the second insert fails the constraint and falls through to the idempotency path on its next classification attempt.
+**Description**: During every platform start with `root_tenant_type` configured, AM reconciles that concrete schema into the database-backed Types Registry and waits for its admission, independently of whether built-in tenant bootstrap is enabled. On first platform start with bootstrap enabled, AM creates the initial root tenant using the registered `root_tenant_type.gts_id`. `provision_tenant` is itself the readiness signal: each `IdpProvisionFailure::CleanFailure` compensates the provisioning row and the saga retries with exponential backoff bounded by `bootstrap.idp_wait_timeout` — there is no separate availability probe. Bootstrap preflights the type through its registry-materialized effective traits before writing any row: it must be a registered two-segment tenant type directly under `gts.cf.core.am.tenant_type.v1~`, and its effective `allowed_parent_types` must be `[]` so it is root-eligible. GTS unavailability, an unregistered type, or a non-root-eligible type fails bootstrap without DB or IdP side effects. Tenant creation follows the same saga pattern as API-created tenants: (1) a short transaction inserts the `tenants` row with `status=provisioning` — no `tenant_closure` rows are written yet, because provisioning tenants are absent from the closure by contract; (2) `provision_tenant` is called outside any transaction with the deployer-configured `root_tenant_metadata`; (3) a second short transaction upserts any plugin-returned opaque blob (`IdpProvisionResult::metadata`) into `tenant_idp_metadata` keyed by `tenant_id`, transitions the tenant to visible `active` status, and inserts the root's self-row into `tenant_closure` (`ancestor_id = descendant_id = root_id`, `barrier = 0`, `descendant_status = active`) — the root has no strict ancestors, so only the self-row is created. Both the deployer-supplied input and the plugin-returned blob are **semantically opaque to AM** — AM never inspects, namespaces, or validates either side; the content contract is owned entirely by the deployer and the provider plugin (e.g., a Keycloak provider receiving `{ "adopt_realm": "master" }` may adopt an existing realm, while other metadata may trigger fresh resource creation). If the provider returns no metadata (binding established through external configuration or convention), bootstrap proceeds normally without writing a `tenant_idp_metadata` row. On subsequent starts, bootstrap detects the existing root (in `active` status) and is a no-op. A root tenant observed in `provisioning` status whose age exceeds `2 × bootstrap.idp_wait_timeout` triggers one synchronous in-band `deprovision_tenant` + `compensate_provisioning` pass; on confirmed cleanup the saga restarts on `no-root` and activates a fresh root within the same `run()`, otherwise the stale row is left for provisioning-reaper compensation. Successful bootstrap emits a platform audit event with `actor=system`. If IdP retries exhaust `bootstrap.idp_wait_timeout`, bootstrap returns `CanonicalError::ServiceUnavailable` (HTTP 503) with no row left behind (each retry's `CleanFailure` already compensated). Concurrent-replica safety is provided by the `ux_tenants_single_root` unique partial index: if two replicas race on a fresh deployment, the second insert fails the constraint and falls through to the idempotency path on its next classification attempt.
 
 #### Create Child Tenant with Type Validation
 
@@ -1342,7 +1365,7 @@ The sequences above are the canonical interaction views. The table below closes 
 | `cpt-cf-account-management-usecase-write-tenant-metadata` | `cpt-cf-account-management-interface-metadata-rest`, `cpt-cf-account-management-component-metadata-service` | Metadata writes remain schema-driven and tenant-scoped. |
 | `cpt-cf-account-management-usecase-list-tenant-metadata` | `cpt-cf-account-management-interface-metadata-rest`, `cpt-cf-account-management-component-metadata-service` | Listing returns direct entries only; inherited resolution is a separate boundary. |
 | `cpt-cf-account-management-usecase-metadata-schema-vs-entry-not-found` | `cpt-cf-account-management-interface-metadata-rest`, Section 3.8 Error Codes Reference | The contract distinguishes unregistered schema identifiers from missing tenant entries. |
-| `cpt-cf-account-management-usecase-metadata-permission-denied-per-schema` | `cpt-cf-account-management-interface-metadata-rest`, Section 4 Security Architecture | Authorization on metadata includes `SCHEMA_ID` as a first-class policy attribute. |
+| `cpt-cf-account-management-usecase-metadata-permission-denied-per-schema` | `cpt-cf-account-management-interface-metadata-rest`, Section 4 Security Architecture | Authorization on metadata includes `TYPE_ID` (the chained GTS type id) as a first-class policy attribute. |
 | `cpt-cf-account-management-usecase-resolve-metadata-multi-barrier` | `cpt-cf-account-management-seq-resolve-metadata`, `cpt-cf-account-management-component-metadata-service` | Metadata resolution stops at the nearest self-managed barrier and never crosses it. |
 
 ### 3.7 Database schemas & tables
@@ -1531,14 +1554,14 @@ AM uses `PolicyEnforcer` as the PEP boundary. AuthZ decisions are delegated to t
 |--------------|---------------|----------------|
 | Tenant | `gts.cf.core.am.tenant.v1~` | `OWNER_TENANT_ID`, `RESOURCE_ID` |
 | User (IdP proxy) | `gts.cf.core.am.user.v1~` | `OWNER_TENANT_ID` |
-| TenantMetadata | `gts.cf.core.am.tenant_metadata.v1~` | `OWNER_TENANT_ID`, `RESOURCE_ID`, `SCHEMA_ID` |
+| TenantMetadata | `gts.cf.core.am.tenant_metadata.v1~` | `OWNER_TENANT_ID`, `RESOURCE_ID`, `TYPE_ID` |
 | ConversionRequest | `gts.cf.core.am.conversion_request.v1~` | `OWNER_TENANT_ID`, `RESOURCE_ID` |
 | ServiceAccount (IdP-backed machine identity) | `gts.cf.core.am.service_account.v1~` | `OWNER_TENANT_ID`, `RESOURCE_ID` |
 
 | Action | Resource Type | Purpose |
 |--------|---------------|---------|
 | `create`, `read`, `update`, `delete`, `list_children` | Tenant | Tenant lifecycle and child discovery (direct, or recursive over the visible subtree) |
-| `read`, `write` | ConversionRequest | Create, discover, and resolve dual-consent conversion requests |
+| `request`, `cancel`, `reject`, `approve`, `list_own`, `list_inbound` | ConversionRequest | Create, discover, and resolve dual-consent conversion requests |
 | `create`, `update`, `delete`, `list` | User | IdP-backed user lifecycle operations exposed through the AM user proxy surface |
 | `read`, `write`, `delete`, `list` | TenantMetadata | Schema-scoped metadata CRUD and listing |
 | `create`, `list`, `rotate_secret`, `revoke` | ServiceAccount | IdP-backed machine-identity lifecycle. Per-verb rather than a read/write/delete triad: minting a credential and re-keying an existing account are separately grantable, so an operator who may rotate need not be able to create |
@@ -1564,10 +1587,10 @@ The following bundles are design guidance for policy authors. They are not hardc
 | Policy bundle | Intended holder | Allowed actions | Explicit exclusions |
 |---------------|-----------------|-----------------|---------------------|
 | Tenant lifecycle admin | Tenant administrator in a scoped subtree | `Tenant.create`, `Tenant.read`, `Tenant.update`, `Tenant.delete`, `Tenant.list_children` | No user lifecycle, no metadata beyond separately granted schemas, no barrier bypass outside normal scope |
-| Child-side conversion initiator | Administrator of the tenant whose mode is changing | `ConversionRequest.read`, `ConversionRequest.write` on child-scope collection | No parent-scope discovery of other tenants, no implicit approval right on self-initiated requests |
-| Parent oversight admin | Administrator of the parent tenant | `ConversionRequest.read`, `ConversionRequest.write` on parent-scope collection | No raw reads through self-managed barriers beyond the minimal conversion metadata projection |
+| Child-side conversion initiator | Administrator of the tenant whose mode is changing | `ConversionRequest.request`, `ConversionRequest.cancel`, `ConversionRequest.reject`, `ConversionRequest.approve`, `ConversionRequest.list_own` on child-scope collection | No parent-scope discovery of other tenants, no implicit approval right on self-initiated requests |
+| Parent oversight admin | Administrator of the parent tenant | `ConversionRequest.request`, `ConversionRequest.cancel`, `ConversionRequest.reject`, `ConversionRequest.approve`, `ConversionRequest.list_inbound` on parent-scope collection | No raw reads through self-managed barriers beyond the minimal conversion metadata projection |
 | User administrator | Tenant admin or delegated identity operator | `User.create`, `User.update`, `User.delete`, `User.list` | No tenant-topology mutation, no metadata write unless separately granted |
-| Metadata steward | Tenant admin or delegated schema owner | `Metadata.read`, `Metadata.write`, `Metadata.delete`, `Metadata.list` for allowed `SCHEMA_ID` values | No implicit access to all metadata schemas; per-schema grants remain explicit |
+| Metadata steward | Tenant admin or delegated schema owner | `Metadata.read`, `Metadata.write`, `Metadata.delete`, `Metadata.list` for allowed `TYPE_ID` values | No implicit access to all metadata schemas; per-schema grants remain explicit |
 | Billing / reporting reader | Platform-operated downstream consumer | Read-only AM views through `cpt-cf-account-management-contract-billing` | No AM write actions, no dependence on internal storage tables |
 
 #### Audit, Privacy, and Inherited Controls

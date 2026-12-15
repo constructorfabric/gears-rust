@@ -1,4 +1,10 @@
+---
+status: superseded by cpt-cf-binding-adr-consumer-wiring and cpt-toolkit-adr-client-circuit-breaker
+---
+
 # ADR-0003: Universal Lazy Typed REST Clients for OoP Gears
+
+> **Superseded by [Consumer Wiring via `#[toolkit::consumes]`](../../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) and [ADR-0005: Client Circuit Breaker](./0005-toolkit-client-circuit-breaker.md).** Only part of Phase 1 shipped: REST endpoint discovery (`DirectoryClient::resolve_rest_service`). The `ClientDescriptor` trait, `RestClientProvider` / `GrpcClientProvider`, `LazyClientError`, the `clients = [...]` gear attribute and the `libs/toolkit/src/clients/` module were never built. Consumers declare dependencies with `#[toolkit::consumes]`, the runtime wires lazily resolving clients in its proxy-wiring phase, and the circuit breaker lives in `libs/toolkit-resilience`. The design below is kept as a historical record.
 
 ## Executive Summary
 
@@ -745,6 +751,8 @@ This ADR focuses on **client-side** idempotency (generating keys, retry logic). 
 
 #### 3.4 Circuit Breaking and Fallback Strategy
 
+> **Superseded.** The circuit breaker was built differently; see [ADR-0005](./0005-toolkit-client-circuit-breaker.md). The fallback strategy below was not built.
+
 **Location**: `libs/toolkit/src/clients/circuit_breaker.rs`
 
 Circuit breaking prevents cascading failures by temporarily stopping requests to a failing OoP gear, allowing it time to recover.
@@ -1320,6 +1328,14 @@ run(run_options).await
 7. First API call triggers lazy resolution — DirectoryClient guaranteed present
 ```
 
+> **Amendment (2026-11-23; implementation ownership, see
+> [ADR-0011](../../arch/toolkit-oop/ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md)):**
+> The Toolkit location and in-process bootstrap description above are historical.
+> The service-discovery gear now owns the local/replicated adapters and registers
+> the selected SDK `DirectoryClient` in `ClientHub` during `init`
+> (`gears/system/service-discovery/src/gear.rs`). The current SDK uses
+> `ServiceEndpoint`; the `RestEndpoint` code sample above is the original sketch.
+
 ##### Why Lazy Clients Never Fail on Missing DirectoryClient
 
 Lazy clients don't resolve during `init()` or `start()`. Resolution happens on **first use**:
@@ -1789,7 +1805,7 @@ pub enum ServiceError {
 ```text
 libs/toolkit/src/
 ├── clients/
-│   ├── mod.rs              # Gear exports
+│   ├── mod.rs              # Module exports
 │   ├── transport.rs        # Transport enum
 │   ├── descriptor.rs       # ClientDescriptor trait, ClientConfig
 │   ├── rest_provider.rs    # RestClientProvider (default)

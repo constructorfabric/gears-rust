@@ -141,6 +141,12 @@ gears:
       default_page_size: 5
       max_page_size: 100
 
+  types-registry:
+    # The tenant-resolver plugins publish through the database-backed registry API.
+    database:
+      server: "sqlite_users"
+      file: "types_registry.db"
+
   tenant-resolver:
     config:
       vendor: "constructorfabric"
@@ -184,6 +190,11 @@ gears:
         - id: "00000000-0000-0000-0000-000000000110"
           name: "enterprise"
           parent_id: "00000000-0000-0000-0000-000000000011"
+          status: active
+
+        - id: "00000000-df51-5b42-9538-d2b56b7ee953"
+          name: "default"
+          parent_id: "00000000-0000-0000-0000-000000000001"
           status: active
 
   credstore:
@@ -237,9 +248,6 @@ gears:
         max_conns: 20
     config:
       api_base_url: "https://api.github.com"
-      github_token_secret:
-        tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
-        key: "github-token"
       # Repositories synced at once, and the ceiling on GitHub requests in
       # flight across all of them (GitHub's secondary rate limit reacts to
       # concurrency, so raise the second one only with a token pool).
@@ -283,17 +291,6 @@ opentelemetry:
     sampler:
       parent_based_ratio: # parent_based_always_on | parent_based_ratio | always_on | always_off
         ratio: 1.0  # Sample 100% of traces
-
-    # Propagation configuration
-    propagation:
-      w3c_trace_context: true  # Enable W3C Trace Context propagation
-
-    # HTTP-specific options
-    http:
-      inject_request_id_header: "x-request-id"
-      # Credential-bearing headers ("authorization", "cookie", …) must never
-      # be listed here: whatever is recorded reaches the trace collector.
-      record_headers: [ "user-agent", "x-forwarded-for" ]
 
     # Add top-level trace_id / span_id to JSON log records so a backend can
     # link a log line to its span. On by default (it costs a context lookup

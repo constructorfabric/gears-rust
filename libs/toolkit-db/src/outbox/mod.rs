@@ -217,6 +217,7 @@ mod migrations;
 /// Priority ordering of work items across partitions.
 pub(crate) mod prioritizer;
 mod record;
+mod start_latch;
 mod statements;
 /// Per-worker execution statistics and their periodic reporting.
 pub(crate) mod stats;
@@ -235,6 +236,9 @@ mod workers;
 #[cfg(feature = "sqlite")]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod integration_tests;
+
+#[cfg(all(test, feature = "integration", any(feature = "mysql", feature = "pg")))]
+mod registration_tests;
 
 pub use batch::Batch;
 pub use builder::{LeasedQueueBuilder, QueueBuilder};

@@ -1,11 +1,15 @@
-use crate::api::rest::error::for_rest;
+use crate::api::rest::error::{WRITE_UNKNOWN_DETAIL, for_facts, for_rest, for_reviews};
 use crate::domain::error::DomainError;
+use crate::domain::pagination::QueryError;
+use crate::domain::profile::{FactCount, FullProfile};
 use crate::domain::record_intake::{Place, Refusal, RefusalReason};
+use crate::domain::subject_settings::SubjectKey;
 use toolkit_canonical_errors::{CanonicalError, Problem};
 use toolkit_db::DbError;
 use toolkit_gts::gts_id;
 
 const RECORD_RESOURCE_TYPE: &str = gts_id!("cf.connectors.core.record.v1~");
+const PROFILE_RESOURCE_TYPE: &str = gts_id!("cf.construct.subject.profile.v1~");
 const CHAT: &str = "gts.cf.connectors.core.record.v1~cf.construct.chat.message.v1~";
 
 fn wire(err: DomainError) -> Problem {
@@ -138,6 +142,41 @@ fn internal_maps_to_500_without_leaking_detail() {
 }
 
 #[test]
+fn a_full_profile_maps_to_a_failed_precondition_without_leaking_detail() {
+    let subject = SubjectKey {
+        tenant_id: uuid::Uuid::new_v4(),
+        subject_id: uuid::Uuid::new_v4(),
+    };
+    let problem = wire(DomainError::ProfileFull(FullProfile {
+        subject,
+        facts: FactCount::WouldHold(1000),
+        limit: 999,
+    }));
+
+    assert_eq!(problem.status, Some(400));
+    assert!(problem.problem_type.contains("failed_precondition"));
+    assert_eq!(
+        problem
+            .context
+            .get("resource_type")
+            .and_then(|v| v.as_str()),
+        Some(PROFILE_RESOURCE_TYPE),
+    );
+    let violation = &problem.context["violations"][0];
+    assert_eq!(violation["type"], "PROFILE_FULL");
+    assert_eq!(violation["subject"], "profile");
+    assert!(
+        violation["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("remove facts")),
+        "{violation}"
+    );
+    let text = visible_text(&problem);
+    assert!(!text.contains(&subject.subject_id.to_string()));
+    assert!(!text.contains(&subject.tenant_id.to_string()));
+}
+
+#[test]
 fn database_maps_to_500_without_leaking_detail() {
     let problem = wire(DomainError::Database(DbError::InvalidConfig(
         "password=secret".to_owned(),
@@ -145,6 +184,16 @@ fn database_maps_to_500_without_leaking_detail() {
 
     assert_eq!(problem.status, Some(500));
     assert!(!problem.detail.contains("secret"));
+}
+
+#[test]
+fn not_configured_maps_to_501_which_is_not_retried() {
+    let problem = wire(DomainError::NotConfigured(
+        "no processing identity is configured".to_owned(),
+    ));
+
+    assert_eq!(problem.status, Some(501));
+    assert!(!visible_text(&problem).contains("processing identity"));
 }
 
 #[test]
@@ -157,7 +206,25 @@ fn unavailable_maps_to_503_without_leaking_detail() {
     assert!(!visible_text(&problem).contains("10.0.0.7"));
 }
 
-const SETTINGS_RESOURCE_TYPE: &str = gts_id!("cf.construct.subject.settings.v1~");
+#[test]
+fn a_write_with_an_unknown_result_maps_to_503_that_says_it_may_have_been_stored() {
+    let unknown = || {
+        DomainError::WriteUnknown(
+            "graph storage at 10.0.0.7: result unknown after 1 sends: no answer within 3s"
+                .to_owned(),
+        )
+    };
+    let on_the_facts_route = Problem::from(for_facts(unknown(), uuid::Uuid::new_v4()));
+    let unavailable = wire(DomainError::Unavailable("graph storage is down".to_owned()));
+
+    for problem in [wire(unknown()), on_the_facts_route] {
+        assert_eq!(problem.status, Some(503));
+        assert_eq!(problem.detail, WRITE_UNKNOWN_DETAIL);
+        assert!(!visible_text(&problem).contains("10.0.0.7"));
+    }
+    assert_eq!(unavailable.status, Some(503));
+    assert_ne!(unavailable.detail, WRITE_UNKNOWN_DETAIL);
+}
 
 #[test]
 fn settings_errors_about_the_request_name_the_settings_resource() {
@@ -175,7 +242,7 @@ fn settings_errors_about_the_request_name_the_settings_resource() {
                 .context
                 .get("resource_type")
                 .and_then(|v| v.as_str()),
-            Some(SETTINGS_RESOURCE_TYPE),
+            Some(crate::domain::subject_settings::SUBJECT_SETTINGS_TYPE),
             "{label}"
         );
         assert!(!visible_text(&problem).contains("may not read"), "{label}");
@@ -191,4 +258,121 @@ fn settings_failures_of_the_gear_map_as_everywhere_else() {
 
     assert_eq!(unavailable.status, Some(503));
     assert_eq!(internal.status, Some(500));
+}
+
+/// A scope refusal with distinct ids, and the ids, none of which may reach the
+/// answer.
+fn out_of_scope() -> (DomainError, [uuid::Uuid; 4]) {
+    use crate::domain::settings_scope::{ScopeRefusal, SettingsOutOfScope};
+
+    let ids = [
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    ];
+    let error = DomainError::OutOfScope(SettingsOutOfScope {
+        caller: ids[0],
+        caller_tenant: ids[1],
+        tenant_id: ids[2],
+        subject_id: ids[3],
+        refusal: ScopeRefusal::NotCovered,
+    });
+    (error, ids)
+}
+
+fn assert_access_denied_without(problem: &Problem, resource_type: &str, ids: &[uuid::Uuid]) {
+    assert_eq!(problem.status, Some(403));
+    assert_eq!(
+        problem.context.get("reason").and_then(|v| v.as_str()),
+        Some("ACCESS_DENIED"),
+    );
+    assert_eq!(
+        problem
+            .context
+            .get("resource_type")
+            .and_then(|v| v.as_str()),
+        Some(resource_type),
+    );
+    let text = visible_text(problem);
+    for id in ids {
+        assert!(!text.contains(&id.to_string()), "{id} in {text}");
+    }
+}
+
+#[test]
+fn an_out_of_scope_settings_route_error_is_403_on_the_settings_resource_without_its_ids() {
+    use crate::api::rest::error::for_settings;
+
+    let (error, ids) = out_of_scope();
+    let problem = Problem::from(for_settings(error));
+
+    assert_access_denied_without(
+        &problem,
+        crate::domain::subject_settings::SUBJECT_SETTINGS_TYPE,
+        &ids,
+    );
+}
+
+#[test]
+fn an_out_of_scope_error_on_the_record_path_is_403_without_its_ids() {
+    let (on_route, ids) = out_of_scope();
+    let (in_process, other_ids) = out_of_scope();
+
+    assert_access_denied_without(&rest(on_route), RECORD_RESOURCE_TYPE, &ids);
+    assert_access_denied_without(&wire(in_process), RECORD_RESOURCE_TYPE, &other_ids);
+}
+
+#[test]
+fn an_out_of_scope_error_on_the_facts_route_answers_as_no_such_subject() {
+    use crate::api::rest::error::for_facts;
+
+    let (error, ids) = out_of_scope();
+    let subject_id = ids[3];
+    let problem = Problem::from(for_facts(error, subject_id));
+
+    assert_eq!(problem.status, Some(404));
+    let text = visible_text(&problem);
+    for id in &ids[..3] {
+        assert!(!text.contains(&id.to_string()), "{id} in {text}");
+    }
+}
+
+#[test]
+fn a_subject_that_is_not_visible_is_404_and_tells_nothing_more() {
+    for problem in [
+        wire(DomainError::NotVisible(
+            "subject 42 has a profile".to_owned(),
+        )),
+        rest(DomainError::NotVisible(
+            "subject 42 has a profile".to_owned(),
+        )),
+    ] {
+        assert_eq!(problem.status, Some(404));
+        assert_eq!(problem.detail, "no such subject");
+        let text = visible_text(&problem);
+        assert!(
+            !text.contains("has a profile"),
+            "the reason stays in the log: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_query_of_the_reviewers_list_names_review_requests_and_the_part() {
+    let problem = Problem::from(for_reviews(DomainError::InvalidQuery(QueryError::Filter(
+        "unknown field `state`".to_owned(),
+    ))));
+
+    assert_eq!(problem.status, Some(400));
+    assert_eq!(
+        problem
+            .context
+            .get("resource_type")
+            .and_then(|v| v.as_str()),
+        Some(gts_id!("cf.construct.review.request.v1~")),
+    );
+    let violation = first_violation(&problem);
+    assert_eq!(violation["field"], "$filter");
+    assert_eq!(violation["reason"], "invalid_filter");
 }

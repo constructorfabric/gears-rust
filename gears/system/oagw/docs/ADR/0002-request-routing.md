@@ -89,7 +89,7 @@ Client → API Handler (auth, rate limit) → Data Plane (orchestrate)
 * Good, because Data Plane remains focused on proxy logic
 * Good, because Control Plane can optimize cache invalidation during writes
 * Bad, because Data Plane depends on Control Plane for every proxy request (cache misses)
-* Neutral, to be mitigated by a Data Plane L1 cache for hot configs (planned, ADR-0007)
+* Neutral, mitigated with a database by the per-replica proxy configuration cache (ADR-0020, proposed), which serves hot configs without a database query
 
 ### Confirmation
 
@@ -122,7 +122,7 @@ All requests go to CP, which calls DP as needed.
 
 At request time, the proxy handler resolves `{alias}` to an upstream first, then uses the upstream's `protocol` to determine which route match keys to apply:
 
-- If `upstream.protocol` is HTTP, match routes using HTTP match keys (method allowlist + longest path prefix).
+- If `upstream.protocol` is HTTP, match routes using HTTP match keys (method allowlist + longest path prefix, matched on a segment boundary: `/v1/chat` does not cover `/v1/chatty`). A route can list `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` and `OPTIONS` and matches only the methods it lists: `GET` does not imply `HEAD`. Routes that do not list the method are dropped before the longest prefix is chosen: with routes `/v1` (`GET`, `HEAD`) and `/v1/admin` (`GET`), `HEAD /v1/admin/x` is served by `/v1`, with its plugins, query allowlist and limits. Method names match case-insensitively; the upstream gets the method the route matched, so `head` goes out as `HEAD`. A CORS preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) is answered before routing ([ADR: CORS](./0006-cors.md)). The query takes no part in matching; it is checked against the route's `query_allowlist` and forwarded as the client sent it, unless a transform changed it or splitting it on `;` as well as `&` yields a name the allowlist does not admit, or a transform is bound and the query has a literal `;` (then it is form-encoded; see DESIGN, Transformation Rules). A request that selects another route when `%2F`, `%5C`, `\` and the fullwidth and small solidi `%EF%BC%8F`, `%EF%BC%BC` and `%EF%B9%A8`, which NFKC folds to `/` and `\` are read as `/` (routes `/v1` and `/v1/admin`, request `/v1%2Fadmin`) is rejected with 400 `INVALID_PROXY_PATH`.
 - If `upstream.protocol` is gRPC, match routes using gRPC match keys (`(service, method)` parsed from the gRPC request path `/{service}/{method}`).
 
 `Content-Type` may be validated as an additional safety check, but is not required for selecting the match strategy.
@@ -242,7 +242,7 @@ Structured JSON logs sent to stdout, ingested by centralized logging system (e.g
 ## More Information
 
 - [ADR: Component Architecture](./0001-component-architecture.md) — Defines CP/DP trait separation
-- [ADR: Control Plane Caching](./0007-data-plane-caching.md) — planned L1 cache to mitigate the DP→CP dependency
+- [ADR: Proxy Configuration Cache](./0020-proxy-config-cache.md) — per-replica cache of the proxy lookup that mitigates the DP→CP dependency; supersedes [ADR: Control Plane Caching](./0007-data-plane-caching.md)
 - [ADR: State Management](./0008-state-management.md) — Cache and rate limiter ownership
 
 ## Traceability

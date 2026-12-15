@@ -58,19 +58,18 @@ pub enum BarrierMode {
 
 /// PEP-level capability declarations.
 ///
-/// Tells the PDP which advanced features the PEP can handle so the PDP
-/// can tailor its response accordingly.
+/// The PEP advertises which predicates it can enforce. The PDP uses these
+/// capabilities to choose a supported constraint representation.
 ///
-/// **Note:** `GroupMembership` and `GroupHierarchy` require access to the
-/// Resource Group tables (`resource_group`, `resource_group_membership`, `resource_group_closure`).
-/// Services that can join against these tables may declare the capabilities;
-/// the PDP will then return `InGroup`/`InGroupSubtree` predicates directly.
-/// Each capable [`crate::pep::ResourceType`] must explicitly enable native
-/// group predicates, use an exact canonical GTS type path as its resource name,
-/// and support the `id` property. The enforcer uses that same type to qualify
-/// RG membership rows and suppresses group capabilities when any prerequisite
-/// is absent. Services without table access should omit these capabilities —
-/// the PDP will degrade group predicates to explicit `In` with pre-resolved IDs.
+/// Advertise `GroupMembership` when the PEP can join `resource_group_membership`
+/// with `gts_type`. For subtree queries, also advertise `GroupHierarchy`
+/// when the PEP can join `resource_group_closure`.
+///
+/// The enforcer sends group capabilities only for resources that opt in to
+/// native group predicates, have a canonical GTS type path, and support `id`.
+/// `SecureORM` uses that type path to qualify membership rows in the query.
+/// Without the required capabilities, a PDP enforcing a group restriction
+/// must expand it to explicit resource IDs or deny access.
 #[derive(
     Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema, utoipa::ToSchema,
 )]
@@ -88,13 +87,44 @@ pub enum Capability {
 }
 
 /// Reason for an explicit deny from the PDP.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema)]
+#[derive(
+    Debug, PartialEq, Eq, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema,
+)]
 pub struct DenyReason {
     /// Machine-readable error code.
     pub error_code: String,
     /// Human-readable details (optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+}
+
+impl DenyReason {
+    /// The subject lacks permission for the action on the resource.
+    pub const INSUFFICIENT_PERMISSIONS: &'static str =
+        toolkit_gts::gts_id!("cf.core.errors.err.v1~x.authz.errors.insufficient_permissions.v1");
+    /// The request lacks, or carries malformed, input the policy needs.
+    pub const INVALID_REQUEST: &'static str =
+        toolkit_gts::gts_id!("cf.core.errors.err.v1~x.authz.errors.invalid_request.v1");
+
+    /// A denial reason with `error_code` and no details.
+    ///
+    /// A batch denial must carry an error code (see
+    /// [`check_batch_results`](crate::batch::check_batch_results)); plugins use
+    /// the well-known codes above unless they define vendor-specific ones.
+    #[must_use]
+    pub fn new(error_code: impl Into<String>) -> Self {
+        Self {
+            error_code: error_code.into(),
+            details: None,
+        }
+    }
+
+    /// Adds human-readable details.
+    #[must_use]
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
 }
 
 /// Authorization evaluation request.
@@ -145,7 +175,9 @@ pub struct Resource {
     /// Specific resource ID (for GET/UPDATE/DELETE on a single resource).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
-    /// Additional resource properties for policy evaluation.
+    /// Under the resource-condition contract, each entry requests equality on a target property.
+    /// The SDK forwards this map to the configured PDP. The PEP must enforce the
+    /// requested equalities together with policy restrictions.
     #[serde(default)]
     pub properties: HashMap<String, serde_json::Value>,
 }
@@ -178,8 +210,10 @@ pub struct EvaluationRequestContext {
     #[serde(default)]
     pub token_scopes: Vec<String>,
     /// Whether the PDP should return row-level constraints.
-    /// - `true` for LIST/GET/UPDATE/DELETE (need scope filtering)
-    /// - `false` for CREATE (just need decision)
+    /// Set to `true` for resource reads and writes, including CREATE. A
+    /// standalone decision-only gate may accept absent constraints.
+    /// An omitted wire field defaults to `false`. `PolicyEnforcer` sends
+    /// `true` by default.
     #[serde(default)]
     pub require_constraints: bool,
     /// PEP capabilities (tells PDP what the PEP can handle).
@@ -189,8 +223,8 @@ pub struct EvaluationRequestContext {
     #[serde(default)]
     pub supported_properties: Vec<String>,
     /// Original bearer token for PDP forwarding. Wrapped in `SecretString` to prevent
-    /// accidental logging. Skipped during serialization - the PDP receives the token
-    /// through a separate channel if needed.
+    /// accidental logging. Skipped during serialization, so it never crosses REST:
+    /// the `PolicyEnforcer` fills it, and only an in-process PDP or plugin sees it.
     #[serde(skip)]
     pub bearer_token: Option<SecretString>,
 }
@@ -199,10 +233,21 @@ pub struct EvaluationRequestContext {
 ///
 /// Contains constraints (when `decision` is `true`) or deny reason
 /// (when `decision` is `false`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema)]
+#[derive(
+    Debug,
+    PartialEq,
+    Eq,
+    Clone,
+    Default,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    utoipa::ToSchema,
+)]
 pub struct EvaluationResponseContext {
     /// Row-level constraints to apply when `decision` is `true`.
-    /// Empty when `require_constraints` was `false` or when access is unrestricted.
+    /// On an allow decision, an empty outer list is accepted only when the
+    /// request allowed a decision without constraints.
     /// Multiple constraints are `ORed` (any one matching is sufficient).
     #[serde(default)]
     pub constraints: Vec<Constraint>,
@@ -215,13 +260,30 @@ pub struct EvaluationResponseContext {
 ///
 /// The PDP returns a decision (allow/deny) and optionally a context
 /// containing constraints or deny reason.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema)]
+#[derive(
+    Debug, PartialEq, Eq, Clone, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema,
+)]
 pub struct EvaluationResponse {
     /// Whether access is granted.
     pub decision: bool,
     /// Response context with constraints or deny reason.
     #[serde(default)]
     pub context: EvaluationResponseContext,
+}
+
+impl EvaluationResponse {
+    /// A denial carrying `reason`. Every denial in a batch must carry an
+    /// error code, so plugins build denials through this.
+    #[must_use]
+    pub fn deny(reason: DenyReason) -> Self {
+        Self {
+            decision: false,
+            context: EvaluationResponseContext {
+                constraints: Vec::new(),
+                deny_reason: Some(reason),
+            },
+        }
+    }
 }
 
 // Marker impls so these DTOs are accepted by `toolkit::OperationBuilder` /

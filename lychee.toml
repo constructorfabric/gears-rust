@@ -17,6 +17,8 @@ exclude_path = [
   "studio-kit-gears/artifacts/FEATURE/examples/**",
   "studio-kit-gears/artifacts/UPSTREAM_REQS/examples/**",
   "studio-kit-gears/examples/**",
+  # Third-party licence texts, kept verbatim; their links point into other projects.
+  "gears/file-parser/file-parser/licenses/**",
 ]
 
 # Only check local file links, not external URLs

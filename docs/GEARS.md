@@ -31,9 +31,14 @@ All interaction between gears and between gears and their plugins happens strict
 
 ## Gears Categories
 
+**Core gears** are all gears under `gears/system/`, including their plugins. The directory
+may be renamed to `gears/core/` in the future. This repository category is separate from
+the runtime startup groups: the **system gear group** contains gears with the `system` capability; all others
+belong to the application gear group. See [the system capability](toolkit_unified_system/08_lifecycle_stateful_tasks.md#the-system-capability).
+
 All gears can be divided into several categories:
 - **API Ingress** - the public ingress layer for external traffic; currently represented by API gateway
-- **Business Logic Gears** - gears implementing the main SaaS service logic built on top of CF/Gears Toolkit and system gears
+- **Business Logic Gears** - gears implementing the main SaaS service logic built on top of CF/Gears Toolkit and core gears
 - **Gen AI Gears** - foundational generative AI capabilities such as chat, model management, agents, memory, search, crawling, scheduling, and MCP integration
 - **Serverless** - functions/workflows, runtimes, durable state, settings, and cluster coordination gears
 - **BSS (Business Support System)** - monetization and commercial gears: product catalog, pricing, rating, billing, subscriptions, payments, invoicing, contracts, and marketplace
@@ -677,6 +682,18 @@ Introduces an abstraction layer over the upstream License Manager service. The g
 - [API](../gears/system/license-resolver/license-resolver/README.md)
 - [SDK](../gears/system/license-resolver/license-resolver-sdk/README.md)
 
+### Quota Resolver
+#### Responsibility
+Introduces a gateway in front of a quota backend. The goal is to provide a single entry point to debit, lease, return, and read quotas for principals and other subjects, without coupling consuming modules to a specific backend. Stateless: it maps principal types to quota subject types, fixes the tenant, and delegates to one backend plugin. Writes exist on the platform plane only; the tenant plane reads the caller's own quota state.
+#### High Level Scenarios
+- [ ] p1 - debit and lease for a principal or another subject on the platform plane
+- [ ] p1 - read the caller's own quota state on the tenant plane
+#### More details
+- [PRD](../gears/system/quota-resolver/docs/PRD.md)
+- [Design](../gears/system/quota-resolver/docs/DESIGN.md)
+- [API](../gears/system/quota-resolver/quota-resolver/README.md)
+- [SDK](../gears/system/quota-resolver/quota-resolver-sdk/README.md)
+
 ### Credentials Store
 #### Responsibility
 Introduces an abstraction layer for credentials storage, either as a local service or a connector to upstream Credentials Store service. The goal is to provide a single entry point for storing, resolving, and injecting secrets without coupling feature code to a specific vault or secret-management backend.
@@ -755,7 +772,7 @@ Authoritative multi-tenant catalog registry: System of Record for products, SKUs
 
 ### Plan & Price Modeling
 #### Responsibility
-Define subscription plans, price structures, add-ons, bundles, and billing descriptors so that Subscriptions can sell, Tariffs can resolve inputs, and Rating can charge deterministically from frozen snapshots.
+Define subscription plans, price structures, add-ons, bundles, and billing descriptors so that Subscriptions can sell and Rating can resolve inputs and charge deterministically from frozen snapshots.
 #### High Level Scenarios
 - [ ] p1 - plan definition with billing cycles and plan types
 - [ ] p1 - price structure and model kinds (flat, per_unit, tiered, volume, package, hybrid)
@@ -772,32 +789,18 @@ Define subscription plans, price structures, add-ons, bundles, and billing descr
 - TODO: API link
 - TODO: SDK link
 
-### Tariffs
-#### Responsibility
-Tariff definitions consumed by Rating and Product Catalog with configurable conditional clauses and tariff shapes.
-#### High Level Scenarios
-- [ ] p1 - define and manage tariff structures
-- [ ] p1 - conditional clause evaluation and tariff shape resolution
-- [ ] p2 - tariff versioning and effective dating
-- [ ] p3 - integration with Rating and Plan & Price Modeling
-#### More details
-- TODO: PRD link
-- TODO: Design link
-- TODO: API link
-- TODO: SDK link
-
 ### Rating
 #### Responsibility
-Convert metered usage and subscription state into deterministic, auditable charges via a pure evaluation core and an operational pipeline.
+Convert metered usage and subscription state into deterministic, auditable charges via a pure evaluation core and an operational pipeline. One consolidated gear (Rating ADR-0002): the former Tariffs evaluation is its pure `rating-core` crate, not a separate gear.
 #### High Level Scenarios
 - [ ] p1 - deterministic charge evaluation with byte-for-byte reproducible outputs
-- [ ] p1 - pricing model coverage: flat, per_unit, tiered, volume, package, hybrid, committed-usage
+- [ ] p1 - pricing model coverage over the bindings Pricing resolves (PriceBook): flat, per_unit, graduated, volume, package; Products derived usage meters
 - [ ] p1 - multi-tenant hierarchy evaluation (platform owner, channel partner, end customer)
 - [ ] p2 - multi-currency correctness with separated price/invoice/settlement currencies
 - [ ] p2 - rule-version audit trail with UTC effective dating
 - [ ] p2 - usage ingestion, windowed aggregation, dedup, and evaluation-unit synthesis
 - [ ] p3 - retroactivity, corrections, and period-level obligations
-- [ ] p4 - commitments, reservations, and coupons overlay
+- [ ] p4 - commitments, reservations, and coupons (no upstream source yet; Promotions deferred by Pricing)
 #### More details
 - [PRD](../gears/bss/rating/docs/PRD.md)
 - [Design](../gears/bss/rating/docs/DESIGN.md)
@@ -826,9 +829,9 @@ Own the subscription as the primary commercial aggregate for recurring revenue: 
 - [ ] p1 - subscription lifecycle state machine (create, activate, suspend, cancel, expire)
 - [ ] p1 - versioning and effective-dated plan/add-on composition
 - [ ] p1 - multi-tenant ownership (resource, payer, seller tenants)
-- [ ] p2 - plan changes (upgrade/downgrade) with proration triggers
+- [ ] p2 - quantity increases and component additions on an active subscription (base-plan changes deferred)
 - [ ] p2 - renewal semantics, grace periods, and failed-renewal handling
-- [ ] p2 - entitlement lifecycle (issue, revoke, point-of-use check)
+- [ ] p2 - commercial posture published to Entitlements, which applies it to providers and reports readiness
 - [ ] p3 - trial runtime and conversion
 - [ ] p3 - event model and billing alignment
 #### More details
@@ -837,9 +840,31 @@ Own the subscription as the primary commercial aggregate for recurring revenue: 
 - TODO: API link
 - TODO: SDK link
 
+### Billing Accounts (proposed)
+#### Responsibility
+Proposed owner of billing-party identity (opaque legal-party ids with verified identity evidence and versioned billing profiles), billing accounts scoped to one payer tenant, one commercial seller tenant, one issuer party, one debtor party and one billing currency, billing arrangements (payer-owned offer and buyer-owned acceptance recording consent that a commercial buyer's purchases may use an account), account-use grants that authorize one exact use at one serialization point against revocation, and seller-to-issuer eligibility coordinated with Ledger. Tenant-scoped RBAC is unchanged; accounts are not access scopes. Ledger owns books, book resolution, settlement pools and allocation; Invoicing owns issued-document snapshots; Payments owns instruments; Contracts owns negotiated terms. Proposed in the ownership ADR `cpt-cf-bss-adr-commercial-ownership-tenant-rbac`; `bss-accounts` is a working name; no implementation or SDK exists.
+#### High Level Scenarios
+- [ ] p1 - billing-party identity: opaque ids, namespaced identity evidence, representation, versioned billing profiles
+- [ ] p1 - billing-account lifecycle with a fixed payer/seller/issuer/debtor/currency binding
+- [ ] p1 - billing arrangement consent as payer offer and buyer acceptance, revocation and withdrawal of new uses
+- [ ] p1 - account-use grant authorization, use recording and release, replay-safe by attempt identity
+- [ ] p1 - per-use payer approval and consumption policy for usage-based purchases
+- [ ] p1 - issuer bindings and authorized Ledger setup coordination
+- [ ] p2 - approval-inbox integration
+- [ ] p2 - account blocking and closure with retained financial history in owning gears
+#### More details
+- [PRD](../gears/bss/accounts/docs/PRD.md)
+- [Design](../gears/bss/accounts/docs/DESIGN.md)
+- [Ownership ADR](../gears/bss/docs/ADR/0002-cpt-cf-bss-adr-commercial-ownership-tenant-rbac.md)
+- [Resale ADR](../gears/bss/docs/ADR/0003-cpt-cf-bss-adr-multi-tier-resale-model.md)
+- [Commercial-model PRD](arch/bss-commercial-model/PRD.md)
+- [Commercial-model Design](arch/bss-commercial-model/DESIGN.md)
+- TODO: API link
+- TODO: SDK link
+
 ### Contracts & Agreements
 #### Responsibility
-System of Record for the signed commercial relationship between selling and paying tenants: terms, negotiated prices, commitments, and renewal rules consumed by downstream BSS gears.
+System of Record for the signed commercial agreement between a seller/issuer legal party and a buyer/debtor legal party (with their tenant references): terms, negotiated prices, commitments, and renewal rules consumed by downstream BSS gears. An agreement may restrict eligible payer accounts without making the payer a party; operational billing arrangements and account-use consent are owned by Billing Accounts. The party model revision from seller/payer to seller/issuer–buyer/debtor is proposed pending Contracts adoption.
 #### High Level Scenarios
 - [ ] p1 - contract document lifecycle (draft, active, expired, terminated)
 - [ ] p1 - terms consumed by Subscriptions (renewal, grace, limits)

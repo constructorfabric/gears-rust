@@ -11,7 +11,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 #[path = "../storage_support/mod.rs"]
 mod storage_support;
-pub use storage_support::TestDsn;
+pub use storage_support::{TestDsn, toolkit_dsn};
 /// A migrated file-backed database: provider, tenant scope, tenant and its [`TestDsn`], which the
 /// caller holds for the test's life.
 pub async fn test_db() -> (
@@ -68,6 +68,15 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 /// Authoring state over any database, with the scripted registry in its hub.
@@ -225,6 +234,19 @@ impl Fixture {
         );
         Self::on_named(db, tenant, dsn, registry, Some(names)).await
     }
+    /// [`Fixture::with_directory`] whose doors read `clock`.
+    pub async fn with_directory_at(
+        registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
+        directory: Arc<dyn bss_rest::actor_names::ActorDirectory>,
+        clock: Arc<dyn bss_pricing::infra::reference_work::Clock>,
+    ) -> Self {
+        let (db, _, tenant, dsn) = storage_support::test_db().await;
+        let names = bss_rest::actor_names::ActorNames::with_directory(
+            directory,
+            &bss_pricing::api::rest::authoring::SYSTEM_ACTORS,
+        );
+        Self::build(db, tenant, dsn, registry, Some(names), None, Some(clock)).await
+    }
     /// [`Fixture::new`] over a currency table that adds the non-ISO codes of `scales` (code to
     /// scale) to the ISO one.
     pub async fn with_currency_scales(
@@ -250,7 +272,7 @@ impl Fixture {
                 .collect(),
         )
         .unwrap();
-        Self::build(db, tenant, dsn, registry, None, Some(scales)).await
+        Self::build(db, tenant, dsn, registry, None, Some(scales), None).await
     }
     /// [`Fixture::on`] with the actor names `names`, or the hub's when `None`.
     pub async fn on_named(
@@ -260,10 +282,10 @@ impl Fixture {
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
         names: Option<bss_rest::actor_names::ActorNames>,
     ) -> Self {
-        Self::build(db, tenant, dsn, registry, names, None).await
+        Self::build(db, tenant, dsn, registry, names, None, None).await
     }
-    /// The fixture over a state with the actor names `names` and the currency table `scales`,
-    /// or the hub's names and the ISO table when `None`.
+    /// The fixture over a state with the actor names `names`, the currency table `scales` and
+    /// doors that read `clock`, or the hub's names, the ISO table and the wall clock when `None`.
     async fn build(
         db: toolkit_db::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
@@ -271,6 +293,7 @@ impl Fixture {
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
         names: Option<bss_rest::actor_names::ActorNames>,
         scales: Option<bss_pricing::domain::currency::CurrencyScales>,
+        clock: Option<Arc<dyn bss_pricing::infra::reference_work::Clock>>,
     ) -> Self {
         let hub = Arc::new(toolkit::ClientHub::default());
         hub.register::<dyn bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1>(Arc::new(
@@ -284,6 +307,10 @@ impl Fixture {
             .unwrap();
         let state = match names {
             Some(names) => state.with_actor_names(names),
+            None => state,
+        };
+        let state = match clock {
+            Some(clock) => state.with_clock(clock),
             None => state,
         };
         let state = Arc::new(match scales {
@@ -353,7 +380,7 @@ impl Fixture {
     /// A second router over its own connection to the same database file.
     pub async fn second_app(&self) -> Router {
         let db = toolkit_db::connect_db(
-            &self.dsn,
+            &toolkit_dsn(&self.dsn),
             toolkit_db::ConnectOpts {
                 max_conns: Some(1),
                 min_conns: Some(1),
@@ -552,6 +579,10 @@ pub struct Script {
     pub skus_down: std::sync::atomic::AtomicBool,
     /// When set, the SKU's `usage_type_ref` replaces the fixture's `vm-hours`.
     pub usage_type_ref: std::sync::Mutex<Option<String>>,
+    /// When set, the SKU has no unit.
+    pub unitless: std::sync::atomic::AtomicBool,
+    /// When set, the SKU has its unit until the first reserve and none after it (D-565).
+    pub unit_lost_on_reserve: std::sync::atomic::AtomicBool,
 }
 impl Script {
     pub fn set(&self, mode: usize) {
@@ -742,9 +773,10 @@ impl ReferenceRegistryV1 for Script {
                 SkuType::Bundle
             } else if mode == 11 {
                 SkuType::Recurring
-            } else if mode == 21 && Self::count(&self.reserve_calls) == 0 {
-                // D-427: the door's read sees a one-time SKU; the re-read after the reserve sees
-                // the type the reservation froze, usage, which does not allow `flat`.
+            } else if mode == 23 || (mode == 21 && Self::count(&self.reserve_calls) == 0) {
+                // Mode 23 is a one-time SKU. Mode 21 (D-427): the door's read sees a one-time
+                // SKU; the re-read after the reserve sees the type the reservation froze, usage,
+                // which does not allow `flat`.
                 SkuType::OneTime
             } else {
                 SkuType::Usage
@@ -772,7 +804,16 @@ impl ReferenceRegistryV1 for Script {
                     .clone()
                     .unwrap_or_else(|| "vm-hours".into()),
             ),
-            unit: Some("VM\u{b7}hour".into()),
+            unit: if self.unitless.load(Ordering::SeqCst)
+                || (self.unit_lost_on_reserve.load(Ordering::SeqCst)
+                    && Self::count(&self.reserve_calls) > 0)
+            {
+                None
+            } else if matches!(mode, 11 | 23) {
+                Some("seat".into())
+            } else {
+                Some("VM\u{b7}hour".into())
+            },
             // Mode 4 is a fenced SKU: a pending type change refuses every new reference.
             type_change_pending: mode == 4,
             retire_pending: mode == 22,
@@ -1246,7 +1287,7 @@ pub async fn outbox_events(dsn: &str, type_id: &str) -> Vec<Value> {
     let raw = Database::connect(dsn).await.unwrap();
     raw.query_all_raw(Statement::from_string(
         DbBackend::Sqlite,
-        "SELECT CAST(payload AS TEXT) AS payload FROM bss_pricing_outbox_body",
+        "SELECT CAST(payload AS TEXT) AS payload FROM bss_pricing_outbox_body ORDER BY id",
     ))
     .await
     .unwrap()

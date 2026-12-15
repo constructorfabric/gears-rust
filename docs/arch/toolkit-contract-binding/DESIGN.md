@@ -85,11 +85,11 @@ The four contract types are distinguished by their operational semantics, not de
 | Transaction scope | Can participate in caller's ACID transaction | Cannot participate -- independent transaction boundary |
 | Failure domain | Same as caller -- if it fails, you fail | Independent -- the callee can fail without crashing the caller |
 | Timeout / retry | Not applicable -- in-process call | Required -- network may be slow or unreachable |
-| Circuit breaker | Not applicable | Recommended -- protect against cascading failure |
+| Circuit breaker | Not applicable | On by default in generated clients: per endpoint, counts transport failures only, fails fast with `ServiceUnavailable` + `retry_after` ([ADR-0009](./ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md)) |
 | Error mapping | Rust errors directly | Problem Details over the wire, reconstructed via `ContractError` |
 | Serialization | None (zero-copy, shared memory) | JSON / protobuf -- all data crosses a serialization boundary |
 | Lifecycle | Shared with host process | Independent process with own lifecycle |
-| Settings | Shared config context | Own config (URL, timeout, retry policy) via `ClientConfig` |
+| Settings | Shared config context | Own config (URL, timeout, retry policy, circuit breaker) via `ClientConfig` |
 | Dependencies | Shared DI context (ClientHub) | Own connection / HTTP client |
 
 ### 1.4 Naming Convention Matrix
@@ -160,7 +160,7 @@ The four-type segregation encodes this asymmetry in the type system. A migration
 | `cpt-cf-binding-fr-contract-error` | `#[derive(ContractError)]` generates Problem Details conversion with `error_code` (UPPER_SNAKE_CASE from variant name) and `error_domain` (from attribute). Round-trip serialization preserves the original variant **only where the contract method's declared error type is the `ContractError` enum itself** (with a `#[contract_error(fallback)]` variant, which is what generates the total `From<TransportError>`). Declaring `CanonicalError` and relying on the `Problem` round-trip does **not** work: `CanonicalError` has no field for `error_code`, `error_domain` or `context["data"]`, so the domain identity is stripped in both directions — and for the categories whose context type has required fields (`FailedPrecondition`, `ResourceExhausted`, `InvalidArgument`, `Aborted`) the *category* is lost too, a `400` arriving as `Internal` / `500`. Branch on a typed payload ⇒ declare the enum. |
 | `cpt-cf-binding-fr-problem-details` | Runtime provides the `Problem` struct (`toolkit_canonical_errors`) for the RFC 9457 wire format with `error_code` and `error_domain` extension fields. |
 | `cpt-cf-binding-fr-client-config` | Runtime provides `ClientConfig` carrying base URL, timeout, and retry policy. Generated clients accept `ClientConfig` for construction. |
-| `cpt-cf-binding-fr-feature-gated` | REST client and its dependencies (`reqwest`, `schemars`) are behind a `rest-client` feature flag. SDK crates without the feature compile with no HTTP dependencies. |
+| `cpt-cf-binding-fr-feature-gated` | REST client and its dependencies (`toolkit-http` through `toolkit-contract/runtime-client`) are behind a `rest-client` feature flag. SDK crates without the feature compile with no HTTP dependencies. |
 | `cpt-cf-binding-fr-directory-contract` | Service directory trait defined for GTS ID resolution and OpenAPI validation at registration. Implementation out of scope (cluster work). |
 | `cpt-cf-binding-fr-openapi-validation` | Directory fetches `/.well-known/openapi.json` from remote services and validates endpoint presence, HTTP methods, and content types before registration. |
 | `cpt-cf-binding-fr-clienthub-fallback` | ClientHub supports fallback resolution: compile-time registration takes priority, REST proxy instantiated from directory when no compile-time plugin exists. |
@@ -316,7 +316,7 @@ If the projection's parameter types or return type diverge from the base, the wi
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-constraint-feature-gated-http`
 
-All HTTP dependencies (`reqwest`, `schemars`) are behind a `rest-client` Cargo feature flag. SDK crates without the feature compile with zero network dependencies. This ensures that compile-time-only consumers do not pay for transport they do not use.
+All HTTP dependencies (`toolkit-http`, enabled through `toolkit-contract/rest-client`) are behind a `rest-client` Cargo feature flag. SDK crates without the feature compile with zero network dependencies. This ensures that compile-time-only consumers do not pay for transport they do not use.
 
 #### RFC 9457 Error Wire Format
 
@@ -483,15 +483,18 @@ pub trait NotificationBackendRest: NotificationBackend {
 // The generated REST client struct carries config + HTTP client.
 pub struct NotificationBackendRestClient {
     config: ClientConfig,   // base_url, timeout, retry policy
-    http: reqwest::Client,
+    http: toolkit_http::HttpClient,
 }
 
 // Single source of actual HTTP dispatch — on the BASE trait.
 impl NotificationBackend for NotificationBackendRestClient {
     async fn deliver(&self, ctx: &SecurityContext, req: &DeliverRequest) -> Result<DeliverResponse, Err> {
-        let resp = self.http.post(format!("{}/v1/deliver", self.config.base_url))
-            .bearer_auth(ctx.token())            // tenant plane → Authorization
-            .json(req).send().await?;
+        let url = format!("{}/v1/deliver", self.config.base_url);
+        let mut builder = self.http.post(&url);   // toolkit_http::HttpClient::post(&str)
+        if let Some(token) = ctx.bearer_token() { // tenant plane → Authorization
+            builder = builder.bearer_auth(token.expose_secret());
+        }
+        let resp = builder.json(req)?.send().await?; // RequestBuilder::json returns Result
         if !resp.status().is_success() { return Err(self.parse_error(resp).await); }
         resp.json().await.map_err(Err::from_transport)
     }
@@ -518,7 +521,7 @@ The three diagrams below each answer a different question. They share a common v
             │   dynamic dispatch through Arc<dyn NotificationBackend>
             v
   impl NotificationBackend for NotificationBackendRestClient
-      reqwest POST /v1/deliver → response → deserialize → error mapping
+      HTTP POST /v1/deliver → response → deserialize → error mapping
       (this is the only place HTTP actually happens)
 ```
 
@@ -554,8 +557,8 @@ Perspective: **code that uses the protocol-specific surface** (projection-only m
 **Scenario 3: A compile-time plugin.** *Shows that in-process plugins depend only on the base trait and know nothing about REST.*
 
 ```
-  // Plugin crate — does NOT depend on reqwest, toolkit-contract-runtime, or the
-  // projection trait. Depends only on the SDK crate's base trait.
+  // Plugin crate — does NOT depend on toolkit-http, the toolkit-contract runtime,
+  // or the projection trait. Depends only on the SDK crate's base trait.
   struct InProcEmailPlugin { /* SMTP client, whatever */ }
 
   impl NotificationBackend for InProcEmailPlugin {
@@ -584,26 +587,34 @@ Perspective: **plugin author**. Point: the plugin implements the base trait like
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-decision-contract-error`
 
-**Decision**: `#[derive(ContractError)]` on an error enum generates RFC 9457 Problem Details conversion with `error_code` (UPPER_SNAKE_CASE from variant name) and `error_domain` (from `#[contract_error(domain = "...")]` attribute). The generated code supports round-trip serialization: `to_problem_details()` and `from_problem_details()` preserve the original variant including all structured context fields.
+**Decision**: `#[derive(ContractError)]` on an error enum generates RFC 9457 Problem Details conversion onto the canonical `toolkit_canonical_errors::Problem`: `From<MyError> for Problem` on the server side and `TryFrom<Problem> for MyError` on the client side. Each variant declares `#[error_code("…")]` and a `#[canonical(<ProblemCategory>)]` category (which sets HTTP status, problem `type` and title); `#[error_domain("…")]` is set on the enum or per variant. The round trip preserves the variant and its structured context fields.
 
-**Rationale**: Machine-readable error reconstruction across gear boundaries. The `error_code` + `error_domain` pair uniquely identifies the error variant. Unknown codes or domains fall back to an `Internal` variant, ensuring the system never panics on unrecognized errors.
+**Rationale**: Machine-readable error reconstruction across gear boundaries. The `error_code` + `error_domain` pair uniquely identifies the error variant; duplicate pairs are a compile error. An unknown code or domain makes `TryFrom` return the original `Problem`, so nothing is lost and nothing panics.
 
 ```rust
-#[derive(Debug, Clone, ContractError)]
-#[contract_error(domain = "cf.notification")]
+#[derive(Debug, Clone, Serialize, Deserialize, ContractError)]
+#[error_domain("cf.notification")]
+#[non_exhaustive]
 pub enum NotificationError {
-    #[error(status = 404, problem_type = "not-found")]
+    #[error_code("NOTIFICATION_NOT_FOUND")]
+    #[canonical(NotFound)]
     NotificationNotFound { notification_id: String },
 
-    #[error(status = 503, problem_type = "service-unavailable")]
+    #[error_code("DELIVERY_UNAVAILABLE")]
+    #[canonical(ServiceUnavailable)]
     DeliveryUnavailable { channel: String, retry_after_seconds: Option<u64> },
 
-    #[error(status = 500, problem_type = "internal")]
-    Internal { description: String },
+    // Transport fallback: required to use this enum as a generated client's error type.
+    #[error_code("UNKNOWN")]
+    #[canonical(Internal)]
+    #[contract_error(fallback)]
+    Unknown { problem: Problem },
 }
 ```
 
-Generated `error_code` values: `NOTIFICATION_NOT_FOUND`, `DELIVERY_UNAVAILABLE`, `INTERNAL`.
+A generated client converts every failure with `From<TransportError> for NotificationError`. The derive emits that impl only when one variant is marked `#[contract_error(fallback)]` (a unit variant, or one named field of type `Problem` or `Box<Problem>`); a `Problem` that `TryFrom` cannot reconstruct, and any non-`Problem` transport error, lands there.
+
+See `libs/toolkit-contract-macros/src/contract_error.rs` and `libs/toolkit-contract/tests/contract_error_derive.rs`.
 
 ### D5: OpenAPI at /.well-known/openapi.json
 
@@ -698,21 +709,21 @@ impl RestApiCapability for MyGear {
 - **Per-method opt-out**: a projection method marked `#[server_manual]` is skipped by the generator (but stays in the client + IR). The author registers it by hand and chains it onto the generated router. This is the escape hatch for routes the macro cannot (yet) express.
 - OpenAPI spec is assembled via a single `OpenApiRegistry` (utoipa) as routes are registered — generated and manual routes contribute to the same registry.
 - Handler generation is synchronized with the IR — parameter binding order (`SecurityContext` → path → body → query) and error mapping (`CanonicalError: IntoResponse` → RFC 9457 `Problem`) follow from the binding metadata.
-- Current scope (PoC): unary HTTP verbs (`#[get]`, `#[post]`, `#[put]`, `#[delete]`) with path/query/body parameters and default `authenticated()` auth. **Streaming (`#[streaming]`) server generation is deferred, under every framing** — such methods must be marked `#[server_manual]` and registered by hand (a non-opted-out streaming method raises a `compile_error!`). The hand-written side has a first-class runtime for both framings: `OperationBuilder::sse_json` + `toolkit::http::sse` for SSE, `OperationBuilder::multipart_json` + `toolkit::http::multipart::MultipartJsonStream` for `multipart/mixed`. Complex authentication (license, OData, multipart *uploads*) and base↔projection parity enforcement are follow-up work.
+- Current scope: unary HTTP verbs (`#[get]`, `#[post]`, `#[put]`, `#[patch]`, `#[delete]`) with path/query/body parameters; tenant-plane `authenticated()` by default, with `#[anonymous]` and platform-plane (`PlatformSecurityContext`) methods also generated. **Streaming (`#[streaming]`) server generation is deferred, under every framing** — such methods must be marked `#[server_manual]` and registered by hand (a non-opted-out streaming method raises a `compile_error!`). The hand-written side has a first-class runtime for both framings: `OperationBuilder::sse_json` + `toolkit::http::sse` for SSE, `OperationBuilder::multipart_json` + `toolkit::http::multipart::MultipartJsonStream` for `multipart/mixed`. Base↔projection parity is enforced (ADR-0003: delegating default methods at `cargo check`, `require_full_coverage` as a generated test). License scopes, OData and multipart *uploads* are not generated; such routes stay hand-written.
 
 **Trade-offs:**
 
 - The macro's responsibility grows — now generating both client and server paths. Debugging becomes more complex.
 - Server route generation is synchronous; async patterns in routes require manual composition with the generated function.
-- For routes that cannot be expressed by the macro (streaming of any framing in the PoC, complex authentication, custom response shapes, multipart uploads), `#[server_manual]` + manual `OperationBuilder` calls compose alongside the generated function on the same router.
+- For routes that cannot be expressed by the macro (streaming of any framing, license scopes, OData, custom response shapes, multipart uploads), `#[server_manual]` + manual `OperationBuilder` calls compose alongside the generated function on the same router.
 
 ## 4. Crate Structure
 
 | Crate | Type | Responsibility |
 |-------|------|----------------|
-| `cf-toolkit-contract-macros` | proc-macro | `#[toolkit::rest_contract]` -- generates REST client struct, server route registration function (`register_<name>_routes()`), HTTP binding IR, OpenAPI spec function, SSE streaming, retryable methods. `#[derive(ContractError)]` -- generates Problem Details conversion with `error_code` + `error_domain`. Method annotations: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[streaming]`, `#[retryable]`. |
-| `cf-toolkit-contract-runtime` | lib | `Problem` struct (RFC 9457 with `error_code` / `error_domain` extension fields). SSE stream parser (byte stream to typed events). `ClientConfig` (base URL, timeout, retry policy). `RetryConfig` and `with_retry()` helper for exponential backoff. |
-| Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits (behind `rest-client` feature). Feature-gated: `rest-client` enables `reqwest`, `schemars`, and the generated REST client. `rest-server` feature enables server route registration function (`register_<name>_routes()`) and `OperationBuilder`, `axum`, `utoipa` dependencies. Without features, only the base trait is available. |
+| `cf-gears-toolkit-contract-macros` | proc-macro | `#[toolkit::rest_contract]` -- generates REST client struct, server route registration functions (`register_<name>_routes()`, `register_<name>_routes_with()`), HTTP binding IR, SSE streaming, retryable methods. There is no per-trait OpenAPI spec function: the route registration function registers each operation into the `OpenApiRegistry` it is given, through `OperationBuilder`. `#[derive(ContractError)]` -- generates Problem Details conversion with `error_code` + `error_domain`. Method annotations: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[streaming]`, `#[retryable]`. |
+| `toolkit-contract` (package `cf-gears-toolkit-contract`), `runtime` module | lib | No separate runtime crate. `libs/toolkit-contract/src/runtime/`, behind the `runtime-client` feature (which `rest-client` enables): `ClientConfig` (base URL, timeout, retry policy) and `RetryConfig` in `runtime::config`, `retry_with_backoff` (exponential backoff) in `runtime::retry`, the SSE stream parser (byte stream to typed events) in `runtime::sse`. HTTP goes through `toolkit-http`. The crate root re-exports `Problem` from `toolkit_canonical_errors` (feature `canonical-errors`, `libs/toolkit-contract/src/lib.rs`). |
+| Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits (unconditional, so both `rest-client` and `rest-server` builds see them; the generated client and the route registration function carry their own feature gates). Feature-gated: `rest-client` enables `toolkit-contract/rest-client` (HTTP via `toolkit-http`) and the generated REST client. `rest-server` feature enables server route registration function (`register_<name>_routes()`) and `OperationBuilder`, `axum`, `utoipa` dependencies. Without features, only the base trait is available. |
 | `cf-toolkit` (modified) | lib | ClientHub: fallback resolution (compile-time first, then REST proxy from directory). Gear lifecycle: new proxy wiring phase after plugin discovery, before post-init. |
 | `cf-toolkit-macros` (modified) | proc-macro | Alignment with ADR-0004 (PR #1380) gear/plugin declaration macros. |
 
@@ -729,8 +740,8 @@ notification-sdk/
     extension.rs        -- NotificationFormatterExtension (base only, no projection)
   Cargo.toml
     [features]
-    rest-client = ["reqwest", "schemars", "cf-toolkit-contract-macros", "cf-toolkit-contract-runtime"]
-    rest-server = ["toolkit", "axum", "utoipa", "cf-toolkit-contract-macros"]
+    rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
+    rest-server = ["toolkit-contract/rest-server", "toolkit", "axum", "utoipa", "toolkit-contract-macros"]
 ```
 
 ## 5. Contract Enforcement
@@ -772,17 +783,17 @@ Developers must choose the correct suffix for every trait. This adds cognitive o
 
 **Justification**: Intentional friction. The name IS the operational contract. The alternative -- implicit semantics where you must trace the implementation to know if a call can timeout -- is worse for every subsequent reader of the code. The ceremony pays for itself on the first code review.
 
-### [Trade-off] No Server Generation
+### [Trade-off] Server Generation Is Additive, Not Mandatory
 
-Only the client is generated. Remote services must implement their REST endpoints manually.
+The REST projection generates `register_<trait>_routes()` for the methods it can express (D7, [ADR-0003](./ADR/0003-cpt-cf-binding-adr-projection-server-gen.md)); `#[server_manual]` methods and streaming methods are registered by hand with `OperationBuilder` on the same router. The gRPC projection generates the client only; its `tonic` server is hand-written ([ADR-0008](./ADR/0008-cpt-cf-binding-adr-grpc-projection.md)).
 
-**Justification**: Preserves server flexibility. Remote services may be written in any language, use any HTTP framework, support multiple API versions, and extend the API surface beyond what the contract specifies. The generated OpenAPI spec serves as a minimum conformance contract, not a straitjacket.
+**Justification**: Preserves server flexibility. Remote services may still be written in any language, use any HTTP framework, support multiple API versions, and extend the API surface beyond what the contract specifies. The generated OpenAPI spec serves as a minimum conformance contract, not a straitjacket.
 
-### [Trade-off] No gRPC in Phase 1
+### [Trade-off] gRPC Projection Is Client-Only
 
-Only REST transport projections are supported. gRPC follows the same pattern but is deferred.
+REST and gRPC projections are both supported. `#[toolkit::grpc_contract]` ([ADR-0008](./ADR/0008-cpt-cf-binding-adr-grpc-projection.md), `libs/toolkit-contract-macros/src/grpc_contract.rs`) generates the gRPC client and resolving client; the server side is hand-written.
 
-**Justification**: REST covers the immediate need (out-of-process plugins, third-party integrations). The two-layer architecture is transport-agnostic by design -- adding `#[toolkit::grpc_contract]` later requires no changes to base traits, consumers, or the contract type system.
+**Justification**: The two-layer architecture is transport-agnostic by design: the gRPC projection was added without changes to base traits, consumers, or the contract type system.
 
 ### [Constraint] Observability Hooks
 
@@ -811,10 +822,19 @@ The span code is routed through a `#[doc(hidden)] pub use tracing as __tracing;`
 by its `trace_id` (the W3C `traceparent` 32-hex trace-id), propagated automatically via `traceparent`
 (above). The server-side error envelope derives that `trace_id` from the live `OTel` span context,
 falling back to the inbound W3C `traceparent` (`toolkit::api::extract_trace_id`, in
-`libs/toolkit-trace-context/src/lib.rs`). This is **distinct** from the platform's `x-request-id` —
-the gateway's per-request id, used by the access log, audit records, and response headers — which the
-client neither reads nor forwards; the two are different identifiers with different owners and
-lifetimes. No separate request-context type is introduced.
+`libs/toolkit-trace-context/src/lib.rs`).
+
+Separately, the platform's `x-request-id` — the gateway's per-request id, used by the access log,
+audit records, and response headers — is **forwarded** on outbound `toolkit-http` requests
+made inline while the caller is serving a request that carried one: inbound middleware installs it
+as a task-local (`toolkit_trace_context::with_request_id`) and the transport re-attaches it
+(`inject_request_id`). The two identifiers stay distinct — `trace_id` tracks the span tree,
+`x-request-id` the external request — but a gear-to-gear hop now joins both: the same
+`request_id` appears in every gear's request span, and unlike `traceparent` injection this works
+with or without the `otel` feature. Gears never mint the id themselves. Being a task-local, the id
+is forwarded only on calls made inline in the serving task; `tokio::spawn` / `spawn_blocking` and
+streamed bodies polled after the handler returns are uncorrelated unless the id is re-installed
+there (see the `with_request_id` docs).
 
 **Metrics.** RED metrics (`http.client.request.duration`, labeled by `client_type` = the projection
 trait name) are **feature-gated on `otel`**. The `toolkit-contract` `otel` feature forwards
@@ -916,7 +936,14 @@ The **remote-side requirement** is unchanged: remote services MUST preserve back
 
 ### Remote Backend Unavailability
 
-Circuit breakers, fallback methods, and degraded-mode behavior when remote plugins are temporarily unavailable. The `#[retryable]` annotation handles transient failures, but sustained unavailability (minutes, not seconds) requires a different strategy: circuit breaker state, fallback to a default implementation, or graceful degradation with cached data. Needs a separate ADR.
+**Circuit breaking resolved — see [ADR-0009](./ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md) (`cpt-cf-binding-adr-client-circuit-breaker`).** The `#[retryable]` annotation handles failures that clear within one call; sustained unavailability is now handled by a circuit breaker in every generated client built through wiring (`#[toolkit::consumes]`, `#[toolkit::provides]`, REST and gRPC), on by default:
+
+- It sits in the transport stack and runs once per attempt (REST: the `toolkit-http` attempt layer; gRPC: around the tonic channel), with state per endpoint, so one failing instance does not cut off the others.
+- It counts transport failures only: connect/TLS errors, timeouts, 502/503/504 without a Problem body, gRPC `UNAVAILABLE`/`DEADLINE_EXCEEDED` without a Problem trailer. A canonical Problem, even a 503, is an answer, so breakers do not open up the call chain when one dependency deep down is out.
+- An open breaker fails the call at once with `TransportError::CircuitOpen`, which maps to `ServiceUnavailable` with `retry_after`; a failing endpoint is looked up again in the directory on the next call.
+- Thresholds are config (`clients.consumes.<dep>.circuit_breaker`, `clients.provides.<contract>.circuit_breaker`, or `clients.defaults.circuit_breaker`); the contract can only exempt a method with `#[circuit_breaker(skip)]`, e.g. a long poll.
+
+Still open: fallback methods and degraded-mode behavior (fallback to a default implementation, or serving cached data while the provider is down). Those are domain decisions a generated client cannot make and would need their own ADR.
 
 ### gRPC Transport Projection — **shipped**
 
@@ -928,6 +955,12 @@ a committed `.proto` regenerated from the contract IR (`toolkit-contract-protoge
 pinned by `proto.lock.toml`); `tonic` for the transport; server-streaming only;
 and REST and gRPC projections do coexist on one base trait — the `api-contracts`
 example ships both.
+
+Since then the gRPC projection also generates the consumer side: a
+`<Contract>GrpcResolvingClient` that `#[toolkit::consumes(.., transport = grpc)]`
+wires and that resolves the provider by gRPC service name (see
+[ADR-0004](./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)). Servers stay
+hand-written.
 
 Still open: client-streaming and bidirectional RPCs, and reconnect/idle-timeout
 for server-streaming (the REST/SSE path has both, the gRPC path does not).
@@ -980,5 +1013,6 @@ bodies — these fall to a manual `impl Base for MyClient` (ADR-0002 escape hatc
 - **ADR-0006** — client observability (tracing/OTEL): [`./ADR/0006-cpt-cf-binding-adr-client-observability.md`](./ADR/0006-cpt-cf-binding-adr-client-observability.md)
 - **ADR-0007** — contract versioning (additive + parallel traits): [`./ADR/0007-cpt-cf-binding-adr-contract-versioning.md`](./ADR/0007-cpt-cf-binding-adr-contract-versioning.md)
 - **ADR-0008** — gRPC transport projection: [`./ADR/0008-cpt-cf-binding-adr-grpc-projection.md`](./ADR/0008-cpt-cf-binding-adr-grpc-projection.md)
+- **ADR-0009** — client-side circuit breaker (`cpt-cf-binding-adr-client-circuit-breaker`): [`./ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md`](./ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md)
 - **PoC**: [striped-zebra-dev/toolkit-binding-poc](https://github.com/striped-zebra-dev/toolkit-binding-poc)
 - **Gear/plugin declaration and resolution**: [PR #1380](https://github.com/constructorfabric/gears-rust/pull/1380)

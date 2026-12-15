@@ -6,17 +6,35 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use event_broker_sdk::consumer::ConsumerHandle;
 use event_broker_sdk::gts_id;
 use event_broker_sdk::{
-    ConsumerBuilder, ConsumerGroupRef, EventBrokerApi, Fallback, InMemoryOffsetManager,
+    BatchHandler, BatchHandlerOutcome, ConsumerBuilder, ConsumerCommitMode, ConsumerError,
+    ConsumerGroupRef, ConsumerRuntimeEvent, Delivery, EventBatch, EventBrokerApi, EventV1,
+    Fallback, GtsInstanceId, GtsTypeId, InMemoryOffsetManager, WireFrame,
 };
 use serde_json::json;
+use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
-use super::common::{publish_json, topic, topic_fixture};
-use super::doubles::{BatchScopeRecorder, SeekFaultBroker};
+use super::common::{
+    SHOWCASE_SUBJECT_TYPE, event_type, publish_json, topic, topic_fixture, wait_until,
+};
+use super::doubles::{
+    BatchScopeRecorder, RecordingCommitOffsetManager, RecordingRuntimeListener, SeekFaultBroker,
+    SharedSubjectOffsets, WarnCapture,
+};
+use super::fault_runs::{FIRST, FaultRun, FaultRunConsumer, SECOND, SharedPlacements};
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.reseek.v1");
 const EVENT: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.reseek.v1~");
+
+/// Bounds each await of a test that waits on delivery or `stop()`: 5 s against healthy
+/// runs of about 1.3 s. For the re-join tests it is also far below the 60 s default
+/// `session_timeout`, the longest a member left behind by a re-join keeps its share
+/// once its stream has closed.
+const BOUND: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn seek_recovers_from_one_shot_topology_version_mismatch() {
@@ -33,6 +51,9 @@ async fn seek_recovers_from_one_shot_topology_version_mismatch() {
     let scopes = recorder.scopes.clone();
 
     let handle = ConsumerBuilder::new(broker.clone())
+        .subject_tenant(fx.ctx.subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("reseek"))
         .topics([topic(TOPIC)])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
@@ -66,15 +87,15 @@ async fn seek_recovers_from_one_shot_topology_version_mismatch() {
 }
 
 #[tokio::test]
-async fn seek_topology_mismatch_is_bounded_and_surfaces() {
-    // Mirrors `dispatcher::RESEEK_ON_TOPOLOGY_MISMATCH_ATTEMPTS` (a pub(crate)
+async fn seek_topology_mismatch_is_bounded_per_seek() {
+    // Mirrors `dispatcher::RESEEK_ON_TOPOLOGY_MISMATCH_ATTEMPTS` (a crate-private
     // tuning constant not reachable from an integration test).
     const RESEEK_ATTEMPTS: u32 = 5;
 
     let fx = topic_fixture(TOPIC, EVENT, 1).await;
 
-    // Every seek mismatches: recovery must give up after a bounded number of
-    // re-reads and surface the error instead of looping forever.
+    // Every seek mismatches, so each SEEK re-reads the subscription and retries a
+    // bounded number of times; the seek count reaches `RESEEK_ATTEMPTS + 1`.
     let faulty = SeekFaultBroker::new(fx.broker.clone(), usize::MAX, false);
     let seek_calls = faulty.seek_calls.clone();
     let get_sub_calls = faulty.get_subscription_calls.clone();
@@ -84,6 +105,9 @@ async fn seek_topology_mismatch_is_bounded_and_surfaces() {
     let scopes = recorder.scopes.clone();
 
     let handle = ConsumerBuilder::new(broker.clone())
+        .subject_tenant(fx.ctx.subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("reseekfail"))
         .topics([topic(TOPIC)])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
@@ -95,7 +119,7 @@ async fn seek_topology_mismatch_is_bounded_and_surfaces() {
     publish_json(&fx.broker, &fx.ctx, EVENT, "s", None, json!({})).await;
 
     // One resolve_and_seek issues `RESEEK_ATTEMPTS + 1` seeks (each retry
-    // re-reads the subscription) then surfaces the mismatch.
+    // re-reads the subscription), then hands the mismatch to the re-JOIN loop.
     let want_seeks = (RESEEK_ATTEMPTS + 1) as usize;
     for _ in 0..300 {
         if seek_calls.load(Ordering::SeqCst) >= want_seeks {
@@ -118,43 +142,468 @@ async fn seek_topology_mismatch_is_bounded_and_surfaces() {
     assert!(scopes.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn positions_not_set_at_open_is_not_masked() {
-    let fx = topic_fixture(TOPIC, EVENT, 1).await;
+/// Records `(subject, offset)` for every event it is handed and advances
+/// through the last one.
+#[derive(Clone, Default)]
+struct SubjectRecorder {
+    handled: SharedSubjectOffsets,
+}
 
-    // No seek fault; the first stream open reports PositionsNotSet. A compliant
-    // consumer seeks before opening, so this is a protocol violation the runtime
-    // must surface rather than silently re-seed-and-retry.
-    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, true);
-    let stream_calls = faulty.stream_calls.clone();
+#[async_trait]
+impl BatchHandler<serde_json::Value> for SubjectRecorder {
+    async fn handle_batch(
+        &self,
+        batch: &EventBatch<'_, serde_json::Value>,
+        _delivery: &Delivery,
+    ) -> Result<BatchHandlerOutcome, ConsumerError> {
+        let chunk = batch.next_chunk(batch.len());
+        self.handled
+            .lock()
+            .unwrap()
+            .extend(chunk.iter().map(|event| {
+                (
+                    event.subject().to_owned(),
+                    event
+                        .sequence()
+                        .expect("a delivered event is stamped")
+                        .as_i64(),
+                )
+            }));
+        Ok(chunk
+            .last()
+            .map(|event| BatchHandlerOutcome::AdvanceThrough {
+                offset: event.sequence().expect("a delivered event is stamped"),
+            })
+            .unwrap_or(BatchHandlerOutcome::Success))
+    }
+}
+
+/// A transport stamps every event it can place; one that arrives without a stamped
+/// position is skipped like an unattributable event, with no cursor move, and the
+/// stream goes on.
+#[tokio::test]
+async fn a_delivered_event_without_a_stamped_position_is_skipped() {
+    let fx = topic_fixture(TOPIC, EVENT, 1).await;
+    let unstamped = EventV1::builder_for(event_type(EVENT), json!({}))
+        .id(Uuid::from_u128(1))
+        .subject_tenant(Uuid::nil())
+        .source("injected")
+        .subject("unstamped")
+        .subject_type_of(GtsTypeId::new(SHOWCASE_SUBJECT_TYPE))
+        .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
+        .build()
+        .unwrap();
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false)
+        .with_stream_prefix(vec![WireFrame::Event(unstamped)]);
     let broker: Arc<dyn EventBrokerApi> = Arc::new(faulty);
 
-    let recorder = BatchScopeRecorder::default();
-    let scopes = recorder.scopes.clone();
+    let recorder = SubjectRecorder::default();
+    let handled = recorder.handled.clone();
+    let offset_manager = RecordingCommitOffsetManager::default();
+    let commits = offset_manager.commits.clone();
 
     let handle = ConsumerBuilder::new(broker.clone())
-        .group(ConsumerGroupRef::auto_anonymous("pns"))
+        .subject_tenant(fx.ctx.subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(fx.ctx.clone())
+        .group(ConsumerGroupRef::auto_anonymous("unstamped"))
         .topics([topic(TOPIC)])
-        .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+        .offset_manager(offset_manager)
+        .commit_mode(ConsumerCommitMode::auto(Duration::from_millis(20)))
         .batch_handler(recorder)
         .start()
         .await
         .expect("consumer starts");
 
-    publish_json(&fx.broker, &fx.ctx, EVENT, "s", None, json!({})).await;
+    publish_json(&fx.broker, &fx.ctx, EVENT, "stamped", None, json!({})).await;
 
-    for _ in 0..100 {
-        if stream_calls.load(Ordering::SeqCst) >= 1 {
+    wait_until(|| commits.lock().unwrap().iter().any(|commit| commit.3 == 1)).await;
+    tokio::time::timeout(BOUND, handle.stop())
+        .await
+        .expect("the consumer stops within the bound")
+        .expect("consumer stops");
+
+    // The unstamped frame came first on the same topic: had it been buffered, the
+    // handler would have been handed it ahead of the stamped event.
+    assert_eq!(*handled.lock().unwrap(), vec![("stamped".to_owned(), 1)]);
+    // Control frames may also commit the broker's position (0 here), so the check is
+    // the cursor's furthest point: the stamped event's offset, which the skip did
+    // not move past.
+    let furthest: Option<(GtsInstanceId, u32, i64)> = commits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_group, topic, partition, offset)| (topic.clone(), *partition, *offset))
+        .max_by_key(|commit| commit.2);
+    assert_eq!(furthest, Some((topic(TOPIC), 0, 1)));
+}
+
+/// A transport error ends the stream and the consumer re-joins; the error is
+/// logged first, so a fault that recurs on every re-join is visible.
+#[tokio::test]
+async fn a_transport_error_on_the_stream_is_logged_before_the_rejoin() {
+    // Diverges from docs/features/0004-consumption-transport.md:104-106, :131 (a stream
+    // that breaks off resumes the subscription); the code re-JOINs. Pending #5819.
+    let capture = WarnCapture::install();
+    let lines = capture.lines();
+    let fx = topic_fixture(TOPIC, EVENT, 1).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false).with_stream_error(
+        ConsumerError::Transport("PLANTED-transport-fault".to_owned()),
+    );
+    let broker: Arc<dyn EventBrokerApi> = Arc::new(faulty);
+
+    let listener = RecordingRuntimeListener::default();
+    let runtime_events = listener.events.clone();
+
+    let handle = ConsumerBuilder::new(broker.clone())
+        .subject_tenant(fx.ctx.subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(fx.ctx.clone())
+        .group(ConsumerGroupRef::auto_anonymous("transport-fault"))
+        .topics([topic(TOPIC)])
+        .register_listener(listener)
+        .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+        .batch_handler(SubjectRecorder::default())
+        .start()
+        .await
+        .expect("consumer starts");
+
+    // The re-join follows the log line, so once it is under way the line is written
+    // or never will be. Each wait parks for 10 ms; 500 of them bound it at 5 s.
+    let rejoining = || {
+        runtime_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, ConsumerRuntimeEvent::SubscriptionRejoining { .. }))
+    };
+    for _ in 0..500 {
+        if rejoining() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let _ = handle.stop().await;
+    tokio::time::timeout(BOUND, handle.stop())
+        .await
+        .expect("the consumer stops within the bound")
+        .expect("consumer stops");
 
-    // Fail-fast: the run loop returned on the first PositionsNotSet - it did not
-    // re-seed and re-open (which would have opened the stream a second time),
-    // and nothing was delivered.
-    assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
-    assert!(scopes.lock().unwrap().is_empty());
+    assert!(
+        rejoining(),
+        "the consumer re-joins after the transport error"
+    );
+
+    let planted: Vec<String> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("PLANTED"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        planted,
+        vec![
+            "WARN stream transport error; re-joining slot_idx=0 error=transport: PLANTED-transport-fault"
+                .to_owned()
+        ]
+    );
+}
+
+/// A test's capture holds only its own thread's lines, even when another thread hits
+/// the same `warn!` call site first while the capture is live.
+#[test]
+fn a_warn_from_another_thread_does_not_reach_this_tests_capture() {
+    fn warn_with_marker(marker: &str) {
+        tracing::warn!(marker, "a warn from a test");
+    }
+
+    let capture = WarnCapture::install();
+    let lines = capture.lines();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        warn_with_marker("PLANTED-other-thread");
+        done_tx.send(()).expect("the test thread waits");
+    });
+    done_rx
+        .recv_timeout(BOUND)
+        .expect("the other thread emits its warn");
+    other.join().expect("the other thread ends");
+
+    warn_with_marker("PLANTED-this-thread");
+
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec!["WARN a warn from a test marker=\"PLANTED-this-thread\"".to_owned()]
+    );
+}
+
+/// Records `(id, partition, offset)` for every event it is handed and advances
+/// through the last one.
+#[derive(Clone, Default)]
+struct PlacementRecorder {
+    handled: SharedPlacements,
+}
+
+#[async_trait]
+impl BatchHandler<serde_json::Value> for PlacementRecorder {
+    async fn handle_batch(
+        &self,
+        batch: &EventBatch<'_, serde_json::Value>,
+        delivery: &Delivery,
+    ) -> Result<BatchHandlerOutcome, ConsumerError> {
+        let chunk = batch.next_chunk(batch.len());
+        self.handled
+            .lock()
+            .unwrap()
+            .extend(chunk.iter().map(|event| {
+                (
+                    event.id(),
+                    delivery.partition(),
+                    event
+                        .sequence()
+                        .expect("a delivered event is stamped")
+                        .as_i64(),
+                )
+            }));
+        Ok(chunk
+            .last()
+            .map(|event| BatchHandlerOutcome::AdvanceThrough {
+                offset: event.sequence().expect("a delivered event is stamped"),
+            })
+            .unwrap_or(BatchHandlerOutcome::Success))
+    }
+}
+
+/// A plain consumer in `group` handing each batch to a `PlacementRecorder`.
+struct PlacementConsumer<'a> {
+    group: &'a str,
+    ctx: &'a SecurityContext,
+}
+
+impl FaultRunConsumer for PlacementConsumer<'_> {
+    async fn start(
+        self,
+        broker: Arc<dyn EventBrokerApi>,
+        listener: RecordingRuntimeListener,
+        handled: SharedPlacements,
+    ) -> ConsumerHandle {
+        ConsumerBuilder::new(broker)
+            .subject_tenant(self.ctx.subject_tenant_id())
+            .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+            .security_context(self.ctx.clone())
+            .group(ConsumerGroupRef::auto_anonymous(self.group))
+            .topics([topic(TOPIC)])
+            .register_listener(listener)
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .batch_handler(PlacementRecorder { handled })
+            .start()
+            .await
+            .expect("consumer starts")
+    }
+}
+
+/// A transport fault ends the stream and the consumer re-joins. The broker hands
+/// the re-joined member every partition only once the old member is gone; one the
+/// re-join left behind would keep its share until its stream closes, then
+/// `session_timeout`.
+#[tokio::test]
+async fn a_consumer_resumes_delivery_promptly_after_a_transport_fault() {
+    // Diverges from docs/features/0004-consumption-transport.md:104-106, :131 (a stream
+    // that breaks off resumes the subscription); the code re-JOINs. Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false)
+        .with_stream_error(ConsumerError::Transport("injected".to_owned()));
+
+    let run = FaultRun::after_a_first_stream_fault(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "transport-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    let (rejoin_group, _) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+}
+
+/// A stream that ends takes the same way out as a transport fault: the consumer
+/// re-joins and delivers on every partition again well within `session_timeout`.
+#[tokio::test]
+async fn a_consumer_resumes_delivery_promptly_after_its_stream_ends() {
+    // Diverges from docs/features/0004-consumption-transport.md:104-106, :131 (bare close
+    // resumes the subscription); the code re-JOINs. Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false).with_stream_end();
+
+    let run = FaultRun::after_a_first_stream_fault(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "end-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    let (rejoin_group, _) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+}
+
+/// A subscription whose stream fails to open is left before the re-join. Its member
+/// never streamed, and the broker keeps such a member, sharing out the partitions to
+/// it, until `join_timeout` (60 s by default); only a leave removes it at once.
+#[tokio::test]
+async fn a_consumer_resumes_delivery_promptly_after_a_failed_stream_open() {
+    // Diverges from docs/features/0004-consumption-transport.md:131 (an error reopens
+    // the same subscription); the code re-JOINs. Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false)
+        .with_open_failure(ConsumerError::Internal("injected".to_owned()));
+
+    let run = FaultRun::after_a_first_stream_fault(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "open-failure-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    let (rejoin_group, rejoined_from) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+    assert_eq!(run.leave_calls, vec![rejoined_from]);
+}
+
+/// A transport that opens lazily (REST) reports a refused open as the stream's
+/// first item. The stream counts as open only at its first frame, so the consumer
+/// takes the failed-open way out and leaves the member that never streamed.
+#[tokio::test]
+async fn a_consumer_resumes_delivery_promptly_after_an_error_before_the_first_frame() {
+    // Diverges from docs/features/0004-consumption-transport.md:131 (an error reopens
+    // the same subscription); the code re-JOINs. Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false)
+        .with_open_error(ConsumerError::Transport("injected".to_owned()));
+
+    let run = FaultRun::after_a_first_stream_fault(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "open-error-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    let (rejoin_group, rejoined_from) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+    assert_eq!(run.leave_calls, vec![rejoined_from]);
+}
+
+/// A stream that ends before its first frame never opened either: the consumer
+/// leaves the member that never streamed before the re-join.
+#[tokio::test]
+async fn a_consumer_resumes_delivery_promptly_after_a_stream_that_ends_before_its_first_frame() {
+    // Diverges from docs/features/0004-consumption-transport.md:104-106, :131 (bare close
+    // resumes the subscription); the code re-JOINs. Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false).with_open_end();
+
+    let run = FaultRun::after_a_first_stream_fault(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "open-end-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    let (rejoin_group, rejoined_from) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+    assert_eq!(run.leave_calls, vec![rejoined_from]);
+}
+
+/// A stream open refused with `PositionsNotSet` can be transient for a member that
+/// seeked but has not streamed yet: a peer's JOIN or LEAVE in between can move an
+/// unseeded partition onto it. The consumer leaves that member, re-joins and seeks
+/// the fresh assignment, then delivers on every partition.
+#[tokio::test]
+async fn positions_not_set_at_open_is_recovered_by_a_fresh_join() {
+    // Diverges from docs/openapi.yaml, GET /v1/events:stream 409 PositionsNotSet (seek
+    // the unseeded partitions and retry the same subscription); the code re-JOINs.
+    // Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, true);
+    let stream_calls = faulty.stream_calls.clone();
+
+    let (run, stopped) = FaultRun::after_a_refused_stream_open(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "pns-open-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    // The refused open and the one after the re-join; the second stream stays open.
+    assert_eq!(stream_calls.load(Ordering::SeqCst), 2);
+    let (rejoin_group, rejoined_from) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+    assert_eq!(run.leave_calls, vec![rejoined_from]);
+    let Ok(()) = stopped else {
+        panic!("expected the consumer to stop cleanly, got {stopped:?}");
+    };
+}
+
+/// A transport that opens lazily (REST) reports a refused open as the stream's first
+/// item. `PositionsNotSet` there takes the same way out as at open.
+#[tokio::test]
+async fn a_positions_not_set_before_the_first_frame_is_recovered_by_a_fresh_join() {
+    // Diverges from docs/openapi.yaml, GET /v1/events:stream 409 PositionsNotSet (seek
+    // the unseeded partitions and retry the same subscription); the code re-JOINs.
+    // Pending #5819.
+    let fx = topic_fixture(TOPIC, EVENT, 2).await;
+    let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false).with_open_error(
+        ConsumerError::PositionsNotSet {
+            unseeded: vec![],
+            detail: "injected".into(),
+        },
+    );
+
+    let (run, stopped) = FaultRun::after_a_refused_stream_open(
+        &fx,
+        EVENT,
+        faulty,
+        PlacementConsumer {
+            group: "pns-first-item-resume",
+            ctx: &fx.ctx,
+        },
+    )
+    .await;
+
+    assert_eq!(run.placements, vec![(FIRST, 0, 1), (SECOND, 1, 1)]);
+    let (rejoin_group, rejoined_from) = run.rejoin();
+    assert_eq!(rejoin_group, run.group);
+    assert_eq!(run.leave_calls, vec![rejoined_from]);
+    let Ok(()) = stopped else {
+        panic!("expected the consumer to stop cleanly, got {stopped:?}");
+    };
 }

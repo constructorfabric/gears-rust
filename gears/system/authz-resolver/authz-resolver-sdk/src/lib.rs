@@ -5,6 +5,7 @@
 //! - [`AuthZResolverApi`] - Public API contract for consumers
 //! - [`AuthZResolverPluginClient`] - Plugin API trait for implementations
 //! - [`EvaluationRequest`], [`EvaluationResponse`] - Evaluation models
+//! - [`EvaluationBatchRequest`], [`EvaluationBatchResponse`] - Batch evaluation ([`batch`])
 //! - [`Constraint`], [`Predicate`] - Constraint types
 //! - [`AuthZResolverError`] - Error types
 //! - [`AuthZResolverPluginSpecV1`] - GTS schema for plugin discovery
@@ -17,6 +18,7 @@
 //!     AuthZResolverApi,
 //!     pep::{AccessRequest, PolicyEnforcer, ResourceType},
 //! };
+//! use toolkit_gts::gts_id;
 //!
 //! const USER: ResourceType = ResourceType::from_static(
 //!     gts_id!("cf.core.users.user.v1~"),
@@ -29,7 +31,8 @@
 //! // Create an enforcer (once, during init - serves all resource types)
 //! let enforcer = PolicyEnforcer::new(authz);
 //!
-//! // All CRUD operations return AccessScope (PDP always returns constraints)
+//! // All CRUD operations return AccessScope. `require_constraints` defaults to
+//! // true for every action, CREATE included: the PDP must return constraints.
 //! let scope = enforcer.access_scope(&ctx, &USER, "get", Some(id)).await?;
 //!
 //! // CREATE - also returns AccessScope with constraints from PDP
@@ -42,13 +45,21 @@
 //! ```
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+// `authz-resolver` publishes this crate's GTS declarations itself when configured to; see `gts`.
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
+pub mod batch;
 pub mod constraints;
 pub mod error;
 pub mod gts;
 pub mod models;
 pub mod pep;
 pub mod plugin_api;
+
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod test_support;
 
 /// REST (HTTP) projection of the [`AuthZResolverApi`] contract
 pub mod rest;
@@ -57,6 +68,11 @@ pub mod rest;
 // carries the `Api` suffix per the contract-kind convention.
 pub use api::{AuthZResolverApi, auth_z_resolver_api_ir};
 
+pub use batch::{
+    BatchRequestError, BatchResultsError, EvaluationBatchItem, EvaluationBatchOptions,
+    EvaluationBatchRequest, EvaluationBatchResponse, EvaluationsSemantic, MAX_BATCH_ITEMS,
+    check_batch_results,
+};
 pub use constraints::{
     Constraint, EqPredicate, InGroupPredicate, InGroupSubtreePredicate, InPredicate,
     InTenantSubtreePredicate, Predicate,
@@ -67,7 +83,10 @@ pub use models::{
     Action, BarrierMode, Capability, DenyReason, EvaluationRequest, EvaluationRequestContext,
     EvaluationResponse, EvaluationResponseContext, Resource, Subject, TenantContext, TenantMode,
 };
-pub use pep::{AccessRequest, EnforcerError, IntoPropertyValue, PolicyEnforcer, ResourceType};
+pub use pep::{
+    AccessCheck, AccessCheckError, AccessDenial, AccessRequest, EnforcerError, IntoPropertyValue,
+    PolicyEnforcer, ResourceType,
+};
 pub use plugin_api::AuthZResolverPluginClient;
 // REST projection: base projection trait + HTTP binding builder (always), plus
 // the generated clients when `rest-client` is enabled.

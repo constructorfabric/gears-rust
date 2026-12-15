@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-api-gateway"
-version = "0.5.2"
+version = "0.7.8"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -26,9 +26,11 @@ toolkit-gateway = { workspace = true }
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
 toolkit-k8s-auth = { workspace = true, optional = true }
 toolkit-transport-grpc = { workspace = true }
+# Outbound platform-plane credential for DirectoryService polls.
+toolkit-contract = { workspace = true, features = ["platform-credential"] }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.37", path = "../authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../authn-resolver/authn-resolver-sdk" }
 toolkit-gts = { workspace = true }
 grpc_hub = { workspace = true }
 authn-resolver = { workspace = true }
@@ -62,6 +64,7 @@ utoipa = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 bytes = { workspace = true }
+futures-util = { workspace = true }
 rust-embed = { workspace = true }
 
 [dev-dependencies]
@@ -71,6 +74,7 @@ tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 serde-saphyr = { workspace = true }
+toolkit = { workspace = true, features = ["test-support"] }
 
 [features]
 grpc = []

@@ -6,19 +6,20 @@
 //! seeds the three platform-default configuration rows when missing. Both
 //! steps are idempotent and safe under concurrent replicas.
 //!
-//! The `QuotaEnforcementStoragePluginV1` implementation is wired only once
-//! every primitive the trait names exists. Until then this type is reached by
-//! the plugin gear and by tests only. The Quota primitives it forwards live in
-//! `domain::quotas`.
+//! The type implements `QuotaEnforcementStoragePluginV1` (`domain::contract`)
+//! by delegating to the primitives it forwards to its ports (`domain::quotas`,
+//! `consumption`, `leases`, `policies`, `notifications`).
 
 use std::sync::Arc;
 
-use quota_enforcement_sdk::{BootstrapBundle, ConfigDefaults, PolicyScope, StorageError};
+use quota_enforcement_sdk::{
+    Actor, BackgroundTask, BootstrapBundle, ConfigDefaults, PolicyScope, StorageError,
+};
 use toolkit_macros::domain_model;
-use toolkit_security::SecurityContext;
 
 use super::ports::{
-    ConsumptionStore, FoundationStore, PolicyStore, QuotaStore, SeedReport, StoreError,
+    ConsumptionStore, FoundationStore, LeaseStore, NotificationPipeline, PolicyStore, QuotaStore,
+    SeedReport, StoreError,
 };
 
 const LOG_TARGET: &str = "qe.storage";
@@ -31,6 +32,8 @@ pub struct StoragePlugin {
     pub(super) quotas: Arc<dyn QuotaStore>,
     pub(super) policies: Arc<dyn PolicyStore>,
     pub(super) consumption: Arc<dyn ConsumptionStore>,
+    pub(super) leases: Arc<dyn LeaseStore>,
+    pub(super) notifications: Option<Arc<dyn NotificationPipeline>>,
 }
 
 impl StoragePlugin {
@@ -41,13 +44,24 @@ impl StoragePlugin {
         quotas: Arc<dyn QuotaStore>,
         policies: Arc<dyn PolicyStore>,
         consumption: Arc<dyn ConsumptionStore>,
+        leases: Arc<dyn LeaseStore>,
     ) -> Self {
         Self {
             store,
             quotas,
             policies,
             consumption,
+            leases,
+            notifications: None,
         }
+    }
+
+    /// The plugin with its notification pipeline. Without one,
+    /// `start_notification_delivery` is refused.
+    #[must_use]
+    pub fn with_notifications(mut self, pipeline: Arc<dyn NotificationPipeline>) -> Self {
+        self.notifications = Some(pipeline);
+        self
     }
 
     /// Verify the schema major and seed the default configuration rows.
@@ -124,10 +138,15 @@ impl StoragePlugin {
         {
             return Ok(());
         }
-        // Bootstrap has no principal; the nil subject records that absence.
         match self
             .policies
-            .create_policy(&SecurityContext::anonymous(), draft, &[])
+            .create_policy(
+                &Actor::Task {
+                    task: BackgroundTask::Bootstrap,
+                },
+                draft,
+                &[],
+            )
             .await
         {
             Ok(seeded) => {
@@ -223,8 +242,10 @@ impl FromStore for StorageError {
             StoreError::ThresholdsRequireBoundedCap => Self::ThresholdsRequireBoundedCap,
             StoreError::SubjectOutOfScope => Self::SubjectOutOfScope,
             StoreError::InvalidCursor => Self::InvalidCursor,
+            StoreError::IdempotencyPayloadMismatch => Self::IdempotencyPayloadMismatch,
+            StoreError::ContentionTimeout => Self::LeaseContentionTimeout,
+            StoreError::BulkItem { index, cause } => Self::from_store(*cause).at_item(index),
             StoreError::DefaultOutOfRange { .. }
-            | StoreError::InvalidPatch { .. }
             | StoreError::InvalidFilter { .. }
             | StoreError::ValueOutOfRange { .. }
             | StoreError::Corrupt { .. } => Self::Internal(err.to_string()),

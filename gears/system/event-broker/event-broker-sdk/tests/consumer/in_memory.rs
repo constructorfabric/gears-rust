@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use event_broker_sdk::{
-    ConsumerBuilder, ConsumerError, ConsumerGroupRef, Fallback, HandlerOutcome,
-    InMemoryOffsetManager, RawEvent, SingleEventHandler, SubscriptionInterest, gts_id,
+    ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, EventHandler, EventV1, Fallback,
+    HandlerOutcome, InMemoryOffsetManager, SubscriptionInterest, gts_id,
 };
 
 use super::common::{event_pattern, publish_json, topic, topic_fixture, wait_until};
@@ -16,13 +16,16 @@ struct RecordingHandler {
 }
 
 #[async_trait]
-impl SingleEventHandler for RecordingHandler {
+impl EventHandler<serde_json::Value> for RecordingHandler {
     async fn handle(
         &self,
-        event: RawEvent,
-        _attempts: u16,
+        event: EventV1,
+        _delivery: &Delivery,
     ) -> Result<HandlerOutcome, ConsumerError> {
-        self.subjects.lock().unwrap().push(event.subject);
+        self.subjects
+            .lock()
+            .unwrap()
+            .push(event.subject().to_owned());
         Ok(HandlerOutcome::Success)
     }
 }
@@ -33,6 +36,9 @@ async fn if_i_want_at_least_once_consumption_with_in_memory_offsets() {
     let subjects = Arc::new(Mutex::new(Vec::new()));
 
     let handle = ConsumerBuilder::new(fixture.broker.clone())
+        .subject_tenant(fixture.ctx.subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-in-memory"))
         .subscription_interests([SubscriptionInterest::builder()
             .topic(topic(TOPIC))

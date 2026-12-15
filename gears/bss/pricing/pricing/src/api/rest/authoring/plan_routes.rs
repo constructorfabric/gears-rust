@@ -3,7 +3,10 @@ use super::{
     AuthoringState,
     caps::Capped,
     dto, plan_items, plans,
-    support::{authz_failure, etag, header, invalid_because, require_authenticated, transaction},
+    support::{
+        authz_failure, etag, header, invalid_because, require_authenticated, transaction,
+        transaction_read,
+    },
 };
 use crate::{
     api::rest::{correlation, preconditions},
@@ -297,7 +300,7 @@ async fn get_plan(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
+    let (body, version) = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move { plans::get(tx, &scope, tenant, id).await })
     })
@@ -422,7 +425,7 @@ async fn get_revision(
     // D-440: the sale-date price is money, judged after plan read and before the revision's 404.
     let books = super::money_scope(&enforcer, &ctx).await?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
+    let (body, version) = transaction_read(&state.db.db(), move |tx| {
         let (scope, books) = (scope.clone(), books.clone());
         Box::pin(async move { plans::get_revision(tx, &scope, books.as_ref(), tenant, id).await })
     })
@@ -446,7 +449,7 @@ async fn get_reservations(
     )
     .await
     .map_err(authz_failure)?;
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move { plans::reservations(tx, &scope, ctx.subject_tenant_id(), id).await })
     })
@@ -680,8 +683,12 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
         .description(
             "Returns every check of the revision on its sale date (coverage, SKUs, references, \
              book), whether it may be submitted, and quorum_required, the plan_revision quorum a \
-             submit will need (D-481), from fresh SKU reads. An item with no entry keeps the row \
-             ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512); submit, the \
+             submit will need (D-481). The SKUs are read fresh, as they are now and not as of \
+             the sale date. An item with no entry keeps the row \
+             ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512), and an item \
+             priced per_unit whose recurring or one-time SKU has no unit keeps ITEM_SKU_UNIT_MISSING \
+             red (D-565). A unit that a SKU change gives from a later date turns that row green at \
+             once, while a sale dated before it is still refused. Submit, the \
              scheduled apply and publish refuse the revision while any row is red. Refusals: 404 \
              for a revision the tenant does not hold; Products' own refusal; 503 \
              REGISTRY_UNAVAILABLE.",
@@ -742,7 +749,7 @@ async fn get_item(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
+    let (body, version) = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move { plan_items::get(tx, &scope, tenant, id).await })
     })

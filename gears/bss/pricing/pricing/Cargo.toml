@@ -7,11 +7,10 @@ description = "PriceBook pricing gear"
 [lib]
 name = "bss_pricing"
 
-# `infra/storage/entity.rs` declares every entity module through its
-# `entities!` macro (`pub mod $module;`), which cargo-shear cannot follow, so it
-# reports the files as unlinked. They are compiled.
+# Shared test helpers reached only through `#[path = "../<dir>/mod.rs"]`, which
+# cargo-shear cannot follow, so it reports the files as unlinked. They are compiled.
 [package.metadata.cargo-shear]
-ignored-paths = ["src/infra/storage/entity/*.rs"]
+ignored-paths = ["tests/common/mod.rs", "tests/policy_support/mod.rs"]
 
 [lints]
 workspace = true
@@ -21,7 +20,7 @@ test-support = []
 
 [dependencies]
 bss-pricing-sdk = { workspace = true }
-utoipa = { workspace = true }
+utoipa = { workspace = true, features = ["time"] }
 toolkit-db-macros = { workspace = true }
 rust_decimal = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -38,7 +37,6 @@ event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
 coord = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-aws-lc-rs = { workspace = true }
 time = { workspace = true, features = ["serde-well-known"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -59,13 +57,22 @@ axum = { workspace = true }
 arc-swap = { workspace = true }
 authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-types-registry = { workspace = true }
-types-registry-sdk = { workspace = true }
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 toolkit-security = { workspace = true }
 toolkit-gts = { workspace = true }
+# `gts_instance!`'s expansion references the `gts` crate directly.
+gts = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 
 [dev-dependencies]
+# `tests/gts_publication.rs`: Pricing's and Products' manifests admitted by the
+# real registry over an isolated database.
+types-registry = { workspace = true }
+bss-products = { package = "cf-gears-bss-products", path = "../../products/products" }
+# `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest
+# the runtime would have admitted.
+toolkit = { workspace = true, features = ["db", "test-support"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Integration tests call `plan_item_repo::insert_as_given`. Cargo unifies this edge with the
 # library under test, so that function is compiled in for `cargo test` and absent from a
 # production build.
@@ -74,8 +81,8 @@ parking_lot = { workspace = true }
 proptest = { workspace = true }
 # The usage reads prove a fixed statement count with toolkit-db's `QueryRecorder` (D-428).
 toolkit-db = { workspace = true, features = ["pg", "sqlite", "test-support"] }
-# The events suite decodes the interim envelope with the broker SDK's own decoder
-# (`producer::ProducerOutboxEnvelope`), which the `outbox` feature exposes.
+# Repeats the `[dependencies]` entry for the broker SDK with the same features;
+# the SDK's v1 envelope test pins the interim envelope's shape.
 event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
 # The bound-producer suite (`tests/broker_producer.rs`) drives a real in-process broker: the
 # gear's own harness (`test_support::EventBrokerHarness`), which replaced the SDK's mock.

@@ -197,10 +197,12 @@ fn cache_entry_round_trip_is_lossless_one_way_and_drops_the_expiry_the_other() {
         expires_at_ms: Some(1_800_000_000_000),
     };
     let via_entry = WireCacheEntry::from(CacheEntry::from(dto.clone()));
-    assert_eq!(via_entry.value, dto.value);
-    assert_eq!(via_entry.version, dto.version);
     assert_eq!(
-        via_entry.expires_at_ms, None,
+        via_entry,
+        WireCacheEntry {
+            expires_at_ms: None,
+            ..dto
+        },
         "`CacheEntry` has nowhere to keep the expiry, so it must be dropped rather than invented"
     );
 }

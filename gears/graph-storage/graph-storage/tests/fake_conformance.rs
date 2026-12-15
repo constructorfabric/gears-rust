@@ -103,6 +103,11 @@ async fn a_stale_vector_stops_ranking_but_the_node_stays() {
 }
 
 #[tokio::test]
+async fn the_view_reads_report_whether_a_vector_is_stored() {
+    conformance::the_view_reads_report_whether_a_vector_is_stored(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
 async fn only_the_active_epoch_ranks() {
     conformance::only_the_active_epoch_ranks(&store(), Uuid::now_v7()).await;
 }
@@ -228,6 +233,24 @@ async fn a_deeper_chain_registers_and_its_ancestor_admits_the_leaf() {
 async fn a_backward_compatible_change_updates_the_type_in_place() {
     conformance::a_backward_compatible_change_updates_the_type_in_place(&store(), Uuid::now_v7())
         .await;
+}
+
+#[tokio::test]
+async fn a_type_referencing_a_non_ancestor_gains_an_optional_property() {
+    conformance::a_type_referencing_a_non_ancestor_gains_an_optional_property(
+        &store(),
+        Uuid::now_v7(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_type_referencing_a_non_ancestor_still_refuses_a_breaking_change() {
+    conformance::a_type_referencing_a_non_ancestor_still_refuses_a_breaking_change(
+        &store(),
+        Uuid::now_v7(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -679,4 +702,115 @@ async fn two_creators_with_expected_version_zero_do_not_both_win() {
         Uuid::now_v7(),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_read_returns_the_version_a_write_compares_against() {
+    conformance::a_read_returns_the_version_a_write_compares_against(&store(), Uuid::now_v7())
+        .await;
+}
+
+#[tokio::test]
+async fn a_hop_follows_only_its_direction() {
+    let store = std::sync::Arc::new(store());
+    let engine =
+        graph_storage::infra::fake_store::FakeGraphEngine::new(std::sync::Arc::clone(&store));
+    conformance::a_hop_follows_only_its_direction(store.as_ref(), &engine, Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_hop_reports_and_filters_discriminators() {
+    let store = std::sync::Arc::new(store());
+    let engine =
+        graph_storage::infra::fake_store::FakeGraphEngine::new(std::sync::Arc::clone(&store));
+    conformance::a_hop_reports_and_filters_discriminators(store.as_ref(), &engine, Uuid::now_v7())
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_batches_all_land() {
+    conformance::overlapping_batches_all_land(
+        std::sync::Arc::new(store())
+            as std::sync::Arc<dyn graph_storage_sdk::plugin_api::GraphStoreV1>,
+        Uuid::now_v7(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_count_agrees_with_the_listing() {
+    conformance::a_count_agrees_with_the_listing(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_key_carried_twice_is_written_twice_in_request_order() {
+    conformance::a_key_carried_twice_is_written_twice_in_request_order(&store(), Uuid::now_v7())
+        .await;
+}
+
+#[tokio::test]
+async fn a_purge_removes_a_node_and_every_edge_and_frees_its_key() {
+    conformance::a_purge_removes_a_node_and_every_edge_and_frees_its_key(&store(), Uuid::now_v7())
+        .await;
+}
+
+#[tokio::test]
+async fn a_purge_takes_a_tombstone_and_repeats_as_no_change() {
+    conformance::a_purge_takes_a_tombstone_and_repeats_as_no_change(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_scope_erasure_removes_its_tombstoned_members() {
+    conformance::a_scope_erasure_removes_its_tombstoned_members(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_tombstoned_edge_a_replacement_removes_is_counted() {
+    conformance::a_tombstoned_edge_a_replacement_removes_is_counted(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_purge_of_tombstones_only_refuses_a_live_node() {
+    conformance::a_purge_of_tombstones_only_refuses_a_live_node(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_purge_bound_to_a_creation_instant_leaves_a_later_node_alone() {
+    conformance::a_purge_bound_to_a_creation_instant_leaves_a_later_node_alone(
+        &store(),
+        Uuid::now_v7(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_hubs_edges_are_listed_a_page_at_a_time() {
+    conformance::a_hubs_edges_are_listed_a_page_at_a_time(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn edge_payloads_are_read_for_live_edges_only() {
+    conformance::edge_payloads_are_read_for_live_edges_only(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn offboarding_removes_every_row_of_the_tenant_and_no_other() {
+    conformance::offboarding_removes_every_row_of_the_tenant_and_no_other(&store(), Uuid::now_v7())
+        .await;
+}
+
+#[tokio::test]
+async fn a_fenced_tenant_takes_no_write() {
+    conformance::a_fenced_tenant_takes_no_write(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn offboarding_is_idempotent_and_only_for_a_fenced_tenant() {
+    conformance::offboarding_is_idempotent_and_only_for_a_fenced_tenant(&store(), Uuid::now_v7())
+        .await;
+}
+
+#[tokio::test]
+async fn the_fenced_tenants_are_listed_for_the_read_path() {
+    conformance::the_fenced_tenants_are_listed_for_the_read_path(&store(), Uuid::now_v7()).await;
 }

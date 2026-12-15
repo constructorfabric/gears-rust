@@ -410,7 +410,7 @@ async fn no_operation_declares_a_422() {
 // GET /price-books/{id}/export price_book:read false false
 // GET /settings config:read false false
 // PUT /settings config:settings true false
-// GET /currencies config:read false false (D-537)
+// GET /currencies authenticated false false (D-537: no permission, no PDP call)
 // GET /dimension-keys config:read false false
 // PUT /dimension-keys config:settings true false
 
@@ -709,6 +709,25 @@ fn resource_and_action_census_is_exact() {
             bss_pricing::authz::actions::HOLD
         ],
         ["create", "read", "hold"]
+    );
+}
+
+/// With the database, the PDP and a valid configuration in place, the missing
+/// admitted manifest alone refuses `init`, before anything is published.
+#[tokio::test]
+async fn init_without_an_admitted_manifest_is_refused() {
+    let (outcome, hub) = rest_support::Harness::init_without_manifest(serde_json::json!({}))
+        .await
+        .unwrap();
+    let msg = format!("{:#}", outcome.unwrap_err());
+    assert!(
+        msg.contains("GTS declarations must be admitted before init"),
+        "{msg}"
+    );
+    assert!(msg.contains("admitted GTS manifest"), "{msg}");
+    assert!(
+        hub.get::<dyn bss_products_sdk::sku_usage::SkuUsageV1>()
+            .is_err()
     );
 }
 

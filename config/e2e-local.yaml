@@ -56,6 +56,16 @@ database:
         max_conns: 5             # Maximum 5 concurrent connections
         acquire_timeout: "30s"   # Timeout when acquiring connection from pool
 
+    # PostgreSQL server for graph storage (`make openapi GEAR=graph-storage` or
+    # `GEAR=construct` starts a throwaway pgvector container and overrides the port).
+    # Needs PostgreSQL 16+ with the pgvector extension.
+    pg_graph:
+      engine: "postgres"
+      host: "localhost"
+      port: 5432
+      user: "postgres"
+      password: "graph"
+
   # Global database options
   # auto_provision: true       # (default) Create directories automatically for SQLite files
   # auto_provision: false      # Fail if directories don't exist
@@ -106,10 +116,19 @@ gears:
         description: "CF/Gears Server API Documentation"
       defaults:
         body_limit_bytes: 64000000
+        request_timeout: 30s
 
       # Authentication Configuration
       auth_disabled: false
       require_auth_by_default: true
+      # The platform plane (D20): platform routes such as
+      # /types-registry/v2/platform/* admit a validated X-ToolKit-Internal-Token
+      # only, and are refused without an inbound authenticator. The e2e
+      # `platform_headers` uses this default. The local E2E launcher forwards
+      # E2E_INTERNAL_TOKEN through AppConfig's env layer when it is set.
+      internal_auth:
+        provider: shared_secret
+        secret: "e2e-internal-token"
 
       # Throttling zones referenced by the mini-chat create_chat route
       # (ThrottlingSpec in gears/mini-chat/.../api/rest/routes/chats.rs).
@@ -122,6 +141,13 @@ gears:
           response_retry_after: auto
           key:
             type: ip
+          max_keys: 10000
+        # Bound by the quota-resolver tenant route POST /quota-resolver/v1/quota-state.
+        rl_quota_resolver_quota_state:
+          rate_limit: 20/s
+          burst_limit: 40
+          key:
+            type: identity
           max_keys: 10000
       in_flight_limit_zones:
         ifl_mini_chat_chat:
@@ -139,8 +165,8 @@ gears:
       server: "sqlite_users"
       file: "types_registry.db"
     config:
-      # AM registers the platform-root tenant type through the process-local
-      # Types Registry client during startup. This customer type remains
+      # AM publishes the platform-root tenant type before application init.
+      # This customer type remains
       # deployment-owned E2E data used by the AM suite for children under the
       # platform root. It allows nesting under either the platform root or
       # another customer so the suite can build multi-level hierarchies for
@@ -161,15 +187,56 @@ gears:
               - "gts.cf.core.am.tenant_type.v1~cf.core.am.platform.v1~"
               - "gts.cf.core.am.tenant_type.v1~cf.core.am.customer.v1~"
             idp_provisioning: false
-      # Types-registry suite settings, kept here rather than in its manifest so
-      # the shared `make e2e-local` server has them too. Force lets TR-REG-903
-      # waive a compatibility failure; the suite's `force-disabled` profile
-      # turns it off for TR-REG-902. Vendor `acme` is open only in the suite's
-      # own namespace (TR-REG-904); every other region stays closed.
+        # Provider types for the model-registry suite. The gear publishes the
+        # base type; provider plugins own the derived ones, and none is linked
+        # here. `open` leaves `provider_settings` unconstrained, `strict`
+        # narrows it.
+        - $id: "gts://gts.cf.genai.model.provider.v1~cf.e2e._.open.v1~"
+          $schema: "http://json-schema.org/draft-07/schema#"
+          description: "E2E provider type with open settings."
+          type: "object"
+          allOf:
+            - $ref: "gts://gts.cf.genai.model.provider.v1~"
+        - $id: "gts://gts.cf.genai.model.provider.v1~cf.e2e._.strict.v1~"
+          $schema: "http://json-schema.org/draft-07/schema#"
+          description: "E2E provider type that requires a deployment name."
+          type: "object"
+          allOf:
+            - $ref: "gts://gts.cf.genai.model.provider.v1~"
+            - type: "object"
+              properties:
+                provider_settings:
+                  type: "object"
+                  additionalProperties: false
+                  properties:
+                    deployment: { type: "string" }
+                  required: ["deployment"]
+      # Suite settings, kept here rather than in their manifests so the shared
+      # `make e2e-local` server has them too. Force lets TR-REG-903 waive a
+      # compatibility failure; the types-registry suite's `force-disabled`
+      # profile turns it off for TR-REG-902. Vendor `acme` is open only in that
+      # suite's own namespace (TR-REG-904); every other region stays closed.
       allow_compatibility_force: true
+      # The RG and AM suites revise a schema through the REST API and expect
+      # the next RG/AM write to apply it. Under the default 30 s window their
+      # in-process clients keep serving the old snapshot, so revalidate every
+      # read here.
+      local_client:
+        cache:
+          freshness_window: 0s
       registration_policy:
         "gts.acme.e2e.*":
           allowed_vendors: [acme]
+        # The account-management suite registers its metadata schema
+        # `gts.cf.core.am.tenant_metadata.v1~x.e2etest.am.meta.v1~` through the
+        # database API; vendor `x` is open in that namespace only.
+        "gts.cf.core.am.tenant_metadata.v1~x.e2etest.*":
+          allowed_vendors: [x]
+        # The Resource Group suite publishes group and membership schemas.
+        "gts.cf.core.rg.group.v1~x.e2etest.*":
+          allowed_vendors: [x]
+        "gts.cf.core.rg.group_membership.v1~x.e2etest.*":
+          allowed_vendors: [x]
 
   static-tr-plugin:
     config:
@@ -206,6 +273,17 @@ gears:
         - id: "00000000-0000-0000-0000-000000000006"
           name: "hierarchy-l2c"
           parent_id: "00000000-0000-0000-0000-000000000005"
+          status: active
+        # Self-managed tenant (barrier) and its child, used by the
+        # model-registry suite.
+        - id: "00000000-0000-0000-0000-000000000007"
+          name: "hierarchy-sm"
+          parent_id: "00000000-0000-0000-0000-000000000001"
+          status: active
+          self_managed: true
+        - id: "00000000-0000-0000-0000-000000000008"
+          name: "hierarchy-sm-child"
+          parent_id: "00000000-0000-0000-0000-000000000007"
           status: active
 
   tenant-resolver:
@@ -253,6 +331,25 @@ gears:
   grpc-hub:
     config:
       listen_addr: "uds:///tmp/cf-gears-grpc-e2e"
+
+  # Linked by --features oagw-embedded. OAGW on a database keeps its proxy
+  # cache's change log in the `oagw` profile (ADR-0020); standalone suffices
+  # for one process.
+  cluster:
+    config:
+      profiles:
+        oagw:
+          cache:
+            provider: standalone
+        # Construct's deletion job elects its leader in this profile; a host
+        # without it runs no job and says so.
+        construct:
+          cache:
+            provider: standalone
+        # Elects the quota-enforcement sweepers.
+        quota-enforcement:
+          cache:
+            provider: standalone
 
   users-info:
     # Gear-specific database configuration
@@ -335,6 +432,23 @@ gears:
             subject_id: "22222222-0000-0000-0000-000000000005"
             subject_tenant_id: "00000000-0000-0000-0000-000000000005"
             token_scopes: ["*"]
+        # Grandchild, self-managed, and below-barrier tokens — used by the
+        # model-registry suite.
+        - token: "e2e-token-hierarchy-l2b"
+          identity:
+            subject_id: "22222222-0000-0000-0000-000000000004"
+            subject_tenant_id: "00000000-0000-0000-0000-000000000004"
+            token_scopes: ["*"]
+        - token: "e2e-token-hierarchy-sm"
+          identity:
+            subject_id: "22222222-0000-0000-0000-000000000007"
+            subject_tenant_id: "00000000-0000-0000-0000-000000000007"
+            token_scopes: ["*"]
+        - token: "e2e-token-hierarchy-sm-child"
+          identity:
+            subject_id: "22222222-0000-0000-0000-000000000008"
+            subject_tenant_id: "00000000-0000-0000-0000-000000000008"
+            token_scopes: ["*"]
         - token: "e2e-token-tenant-b"
           identity:
             subject_id: "22222222-6a88-4768-9dfc-6bcd5187d9ed"
@@ -397,6 +511,14 @@ gears:
     database:
       server: "sqlite_users"
       file: "resource_group.db"
+    config: {}
+
+  model-registry:
+    database:
+      server: "sqlite_users"
+      file: "model_registry.db"
+      params:
+        transaction_mode: "immediate"
     config: {}
 
   static-idp-plugin:
@@ -505,6 +627,10 @@ gears:
     database:
       server: "sqlite_users"
       file: "bss_products.db"
+      params:
+        # Writers wait for the write lock (BEGIN IMMEDIATE) instead of failing
+        # at once beside the outbox worker; see docs/toolkit_unified_system/11_database_patterns.md.
+        transaction_mode: "immediate"
 
   bss-pricing:
     # The PriceBook skeleton reserves /bss-pricing/v1 with no operations.
@@ -513,6 +639,10 @@ gears:
     database:
       server: "sqlite_users"
       file: "bss_pricing.db"
+      params:
+        # Writers wait for the write lock (BEGIN IMMEDIATE) instead of failing
+        # at once beside the outbox worker; see docs/toolkit_unified_system/11_database_patterns.md.
+        transaction_mode: "immediate"
 
   bss-approvals:
     # The approvals inbox: one list, count, card and vote over the approval units
@@ -547,14 +677,14 @@ gears:
       file: "file_storage.db"
     config:
       # Default TTL and sidecar URL — overridden per-suite by the lifecycle
-      # conftest via config_patch (storage_root, sidecar_base_url, signing_key_seed).
+      # conftest via config_patch (storage_root, sidecar_base_url, signing_key_pkcs8).
       sidecar_base_url: "http://localhost:8099"
       storage_root: "./.file-storage-data"
-      # Use a fixed Ed25519 seed so signed-URL tokens survive a server restart
+      # Use a public test-only ECDSA P-256 PKCS#8 key so signed-URL tokens survive a server restart
       # and the sidecar can be pre-configured with the matching public key.
-      # Value is a 32-byte base64url-encoded seed (43 chars without padding).
+      # Value is a base64url-encoded PKCS#8 DER key (never use this public fixture in production).
       # SHARED with the sidecar via FS_SIDECAR_PUBLIC_KEY (lifecycle conftest).
-      signing_key_seed: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      signing_key_pkcs8: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvyXv0q8GjreoBuf_PpNaMtOTjopTQiDanrRzE0yTGY2hRANCAAQZ2L6QZ1TYiDoNOYAetCY5SuDm9FiW2tOcy3DSKnbz8Wy9bwdzDx6plcpgtLoifYSjTnIR3X14G1M5Rrg1sj5D"
       # dev only
       finalize_internal_secret: "dev-file-storage-internal-secret"
 
@@ -566,7 +696,45 @@ gears:
       max_body_size_bytes: 1048576
       allow_http_upstream: true # Only for testing - do not enable in production without proper security controls
       ssrf_policy:
-        enabled: false # Disabled for e2e tests (mock upstreams use 127.0.0.1)
+        # Mock upstreams listen on loopback, or on the `mock` host in docker mode;
+        # everything else is denied as in production.
+        allow_cidrs: ["127.0.0.0/8", "::1/128"]
+        allow_hostnames: ["mock"]
+
+  # Graph storage and Construct (only used when their features are built in:
+  # `make openapi GEAR=graph-storage` or `GEAR=construct`)
+  graph-storage:
+    database:
+      server: "pg_graph"
+      dbname: "graph_storage"
+    config:
+      embedding_dimension: 384
+      embedding_provider: fake
+  construct:
+    database:
+      server: "sqlite_users"
+      file: "construct.db"
+
+  # Quota Enforcement behind the Quota Resolver. The quota-enforcement suite
+  # runs on a focused server (testing/e2e/suites/quota_enforcement/e2e.yaml),
+  # which also seeds the metric and subject types its tests charge.
+  quota-enforcement:
+    config:
+      storage_vendor: "constructorfabric"
+      election:
+        ttl_secs: 30
+        max_missed_renewals: 2
+      sweeper_stop_timeout_secs: 10
+  quota-enforcement-storage-plugin:
+    database:
+      server: "sqlite_users"
+      file: "quota_enforcement.db"
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+  quota-resolver:
+    config:
+      vendor: "constructorfabric"
 
 # OpenTelemetry configuration (resource identity, tracing, metrics)
 opentelemetry:
@@ -602,17 +770,6 @@ opentelemetry:
     sampler:
       parent_based_ratio: # parent_based_always_on | parent_based_ratio | always_on | always_off
         ratio: 1.0  # Sample 100% of traces
-
-    # Propagation configuration
-    propagation:
-      w3c_trace_context: true  # Enable W3C Trace Context propagation
-
-    # HTTP-specific options
-    http:
-      inject_request_id_header: "x-request-id"
-      # Credential-bearing headers ("authorization", "cookie", …) must never
-      # be listed here: whatever is recorded reaches the trace collector.
-      record_headers: [ "user-agent", "x-forwarded-for" ]
 
     # Add top-level trace_id / span_id to JSON log records so a backend can
     # link a log line to its span. On by default (it costs a context lookup

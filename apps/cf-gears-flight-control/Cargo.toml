@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-flight-control"
-version = "0.1.0"
+version = "0.1.10"
 publish = false
 edition.workspace = true
 license.workspace = true
@@ -30,7 +30,9 @@ default = ["static-authn"]
 static-authn = ["dep:static-authn-plugin"]
 oidc-authn = ["dep:oidc-authn-plugin"]
 
-# FIPS-140-3: use the AWS-LC FIPS-validated crypto module for all crypto ops.
+# FIPS-140-3: TLS and toolkit_security::crypto use the OS crypto module (Linux: AWS-LC FIPS, macOS: corecrypto, Windows: CNG).
+# On macOS and Windows toolkit_security::crypto has no AES-256-GCM route: Aes256Gcm::new returns UnsupportedAlgorithm.
+# See docs/security/SECURITY.md.
 fips = ["toolkit/fips"]
 # Kubernetes platform-plane auth (SA-token TokenReview validation). Enables the
 # toolkit k8s-auth path, the grpc-hub inbound TokenReview validator (the hub
@@ -46,6 +48,8 @@ mimalloc = { workspace = true }
 
 # ToolKit bootstrap (host mode)
 toolkit = { workspace = true, features = ["bootstrap"] }
+# The deployment selects a backend for each database-consuming gear at runtime.
+toolkit-db = { workspace = true, features = ["sqlite", "pg", "mysql"] }
 
 # Control-plane system gears: directory (service-discovery), transport (grpc-hub),
 # edge / REST host (api-gateway), GTS catalogue (types-registry), and edge JWT
@@ -63,7 +67,6 @@ oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../gear
 anyhow = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

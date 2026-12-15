@@ -77,12 +77,13 @@ async fn submit_and_await<A: PlatformTypesRegistryApi + ?Sized>(
     budget: Duration,
     cancel: &CancellationToken,
 ) -> Result<RegistrationOperation, CanonicalError> {
-    let deadline = crate::reconcile::submit::deadline_after(tokio::time::Instant::now(), budget)?;
-    crate::reconcile::submit::await_registration(api, &ctx(), key, request, deadline, cancel)
+    let deadline =
+        crate::reconciliation::submit::deadline_after(tokio::time::Instant::now(), budget)?;
+    crate::reconciliation::submit::await_registration(api, &ctx(), key, request, deadline, cancel)
         .await
         .map_or_else(
             |stop| Err(stop.into_error()),
-            |answer| answer.map_err(crate::reconcile::submit::Failure::into_error),
+            |answer| answer.map_err(crate::reconciliation::submit::Failure::into_error),
         )
 }
 
@@ -94,7 +95,7 @@ async fn a_consumer_round_trips_submit_poll_and_read_through_the_trait() {
     let operation = submit_and_await(
         &*api,
         key("k"),
-        register_one(TYPE, json!({ "type": "object" })),
+        register_one(TYPE, schema(TYPE)),
         Duration::from_secs(30),
         &CancellationToken::new(),
     )
@@ -119,7 +120,7 @@ async fn a_consumer_round_trips_submit_poll_and_read_through_the_trait() {
         )
         .await
         .expect("reads");
-    assert_eq!(snapshot.content, Some(json!({ "type": "object" })));
+    assert_eq!(snapshot.content, Some(schema(TYPE)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -129,7 +130,7 @@ async fn an_operation_nothing_drains_fails_on_its_deadline_naming_the_operation(
     let error = submit_and_await(
         &*fake,
         key("k"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         Duration::from_secs(5),
         &CancellationToken::new(),
     )
@@ -155,7 +156,7 @@ async fn an_unrepresentable_deadline_is_refused_before_any_submit() {
     let error = submit_and_await(
         &fake,
         key("k"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         Duration::MAX,
         &CancellationToken::new(),
     )
@@ -180,7 +181,7 @@ async fn cancellation_stops_waiting_without_cancelling_the_write() {
             submit_and_await(
                 &*fake,
                 key("k"),
-                register_one(TYPE, json!({})),
+                register_one(TYPE, schema(TYPE)),
                 Duration::from_secs(3600),
                 &cancel,
             )
@@ -458,6 +459,39 @@ async fn list_helpers_select_their_documents_by_default_and_follow_every_page() 
 }
 
 #[tokio::test]
+async fn a_pattern_query_without_a_kind_lists_only_the_helpers_kind_with_documents() {
+    let fake = MockTypesRegistry::new();
+    fake.seed(TYPE, schema(TYPE));
+    fake.seed(INSTANCE, json!({ "n": 1 }));
+    fake.seed(
+        "gts.cf.test.pkg.thing.v1~cf.test.pkg.two.v1",
+        json!({ "n": 2 }),
+    );
+    // The pattern matches the Type Schema too; the helper narrows the kind itself.
+    let query = ListEntitiesRequest::matching(
+        gts::GtsIdPattern::try_new(&format!("{TYPE}*")).expect("pattern"),
+    )
+    .with_limit(1);
+
+    let instances = fake
+        .list_instances(&ctx(), query.clone())
+        .await
+        .expect("lists");
+    assert_eq!(instances.len(), 2, "every page, Instances only");
+    assert!(instances.iter().all(|s| s.content.is_some()));
+
+    let light = fake
+        .list_instances(&ctx(), query.with_projection(FieldSelection::light()))
+        .await
+        .expect("lists");
+    assert_eq!(light.len(), 2);
+    assert!(
+        light.iter().all(|s| s.content.is_none()),
+        "an explicit light selection is kept"
+    );
+}
+
+#[tokio::test]
 async fn a_list_helper_reads_documents_only_for_the_default_projection() {
     let fake = MockTypesRegistry::new();
     fake.seed(TYPE, schema(TYPE));
@@ -594,7 +628,7 @@ async fn polls_back_off_from_the_initial_interval_to_the_cap() {
     submit_and_await(
         &*fake,
         key("k-poll"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         budget,
         &CancellationToken::new(),
     )
@@ -637,7 +671,7 @@ async fn a_slow_submit_spends_the_one_budget_and_the_deadline_still_names_the_op
     let error = submit_and_await(
         &*fake,
         key("k"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         Duration::from_secs(5),
         &CancellationToken::new(),
     )
@@ -668,7 +702,7 @@ async fn a_submit_that_never_answers_returns_by_the_deadline() {
     let error = submit_and_await(
         &fake,
         key("k"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         Duration::from_secs(5),
         &CancellationToken::new(),
     )
@@ -689,7 +723,7 @@ async fn a_poll_that_never_answers_returns_by_the_deadline_naming_the_operation(
     let error = submit_and_await(
         &*fake,
         key("k"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         Duration::from_secs(5),
         &CancellationToken::new(),
     )
@@ -713,7 +747,7 @@ async fn a_spent_budget_submits_nothing_even_to_an_instant_registry() {
     let error = submit_and_await(
         &fake,
         key("k"),
-        register_one(TYPE, json!({})),
+        register_one(TYPE, schema(TYPE)),
         Duration::ZERO,
         &CancellationToken::new(),
     )

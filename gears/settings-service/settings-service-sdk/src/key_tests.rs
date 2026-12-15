@@ -1,4 +1,3 @@
-// Created: 2026-08-11 by Virtuozzo International GmbH
 //! Tests for the setting key value object.
 //!
 //! Contract source: ADR-002 and DESIGN.md §3 *Setting key by author* — the
@@ -79,6 +78,44 @@ fn rejects_a_key_rooted_under_another_base() {
             found: "gts.cf.core.settings.type_bool_flag.v1~".to_owned()
         }
     );
+}
+
+#[test]
+fn a_key_under_the_second_base_is_a_setting_declared_by_its_type() {
+    let raw = format!("{}{VALID_DERIVED}", super::SETTING_TYPE_BASE_V2);
+    let key = SettingKey::parse(&raw).expect("the second base is a setting base");
+    assert_eq!(key.as_str(), raw);
+    assert_eq!(key.base_type(), super::SETTING_TYPE_BASE_V2);
+    assert!(key.is_declared_by_type());
+    assert_eq!(key.category_slug(), "network");
+    assert_eq!(key.leaf_slug(), "enable_proxy");
+}
+
+#[test]
+fn a_key_under_the_first_base_is_declared_by_a_call() {
+    let key = SettingKey::parse(VALID_KEY).expect("valid key");
+    assert!(!key.is_declared_by_type());
+}
+
+#[test]
+fn a_composed_key_is_never_one_declared_by_its_type() {
+    // The composers serve the call paths: an administrator's create and a
+    // module's registration. A type-declared key is written in its type's
+    // `$id`, never composed.
+    let admin = SettingKey::compose("acme", "network", "enable_proxy").expect("composes");
+    let module =
+        SettingKey::contributed("acme", "mymod", "queues", "retries", major(1)).expect("composes");
+    assert!(!admin.is_declared_by_type());
+    assert!(!module.is_declared_by_type());
+}
+
+#[test]
+fn the_same_derived_half_under_the_two_bases_is_two_keys() {
+    let first = SettingKey::parse(VALID_KEY).expect("valid key");
+    let second = SettingKey::parse(&format!("{}{VALID_DERIVED}", super::SETTING_TYPE_BASE_V2))
+        .expect("valid key");
+    assert_ne!(first, second);
+    assert_eq!(first.derived_half(), second.derived_half());
 }
 
 #[test]

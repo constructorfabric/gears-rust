@@ -1,0 +1,42 @@
+gdl_version = "1.0"
+
+# Every GDL field: https://github.com/constructorfabric/gearbox/blob/main/docs/gdl.md
+#
+# Gearbox product metadata for License Enforcement.
+#
+# Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful), colocated_deps
+# (authz-resolver, tenant-resolver). The registry is consumed, not a colocated
+# dep: it may run in another process.
+
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
+
+gear(
+    deps = ["authz-resolver", "tenant-resolver"],
+    # The start check and check-explain read the registry as the platform; a
+    # grant or pack write reads its types as the request's caller.
+    consumes = [
+        consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
+        consume(contract = "TypesRegistryApi", rust = "types_registry_sdk::TypesRegistryApi", sdk = TR_SDK),
+    ],
+    source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/license-enforcement/license-enforcement"),
+    maturity = "preview",
+    implementation = "in-progress",
+    name = "License Enforcement",
+    description = "Grant store and management API; answers license checks as a license-resolver backend.",
+    category = "core-platform-integration",
+    visibility = "internal",
+
+    package = cargo(
+        crate_name = "cf-gears-license-enforcement",
+        lib = "license_enforcement",
+        path = ".",
+    ),
+
+    sdk = cargo(
+        crate_name = "cf-gears-license-enforcement-sdk",
+        lib = "license_enforcement_sdk",
+        path = "../license-enforcement-sdk",
+    ),
+
+    config_schema = config(exposes = ["vendor", "priority"]),
+)

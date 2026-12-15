@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::record_intake::{IntakeOutcome, Place, RefusalReason};
-use crate::domain::subject_settings::{SubjectKey, SubjectSettings};
+use crate::domain::subject_settings::{ScopeRefusal, SubjectKey, SubjectSettings};
 use crate::test_support::{
     DenyResolver, ErroringResolver, IntakeFixture, OwnTenantOnlyResolver, PendingResolver,
     RecordingResolver, chat_record, inmem_db, seed_subject_settings, stored_record_ids,
@@ -64,6 +64,35 @@ async fn a_valid_record_is_received_handed_off_and_its_identity_kept() {
         time::OffsetDateTime::parse("2026-09-10T09:13:05Z", &Rfc3339).unwrap()
     );
     assert_eq!(stored_record_ids(&db).await, 1);
+}
+
+/// A taken record carries its subject's profile generation, so processing
+/// can drop it once an erasure moved the generation on.
+#[tokio::test]
+async fn a_taken_record_carries_its_subjects_generation() {
+    let db = inmem_db().await;
+    let fixture = IntakeFixture::default();
+    fixture.generations.erase();
+    fixture.generations.erase();
+    let intake = fixture.build(&db);
+
+    intake
+        .submit(
+            &connector(),
+            Uuid::new_v4(),
+            chat_record(Uuid::new_v4(), "chat/t/1", "v1"),
+        )
+        .await
+        .expect("submit");
+
+    let received = fixture.received();
+    assert_eq!(
+        received
+            .iter()
+            .map(|record| record.generation)
+            .collect::<Vec<_>>(),
+        [2]
+    );
 }
 
 #[tokio::test]
@@ -163,6 +192,46 @@ async fn a_record_that_breaks_its_type_is_refused_with_the_place_and_nothing_is_
     assert_eq!(refusal.rule, "enum");
     assert!(fixture.received().is_empty());
     assert_eq!(stored_record_ids(&db).await, 0);
+}
+
+#[tokio::test]
+async fn a_record_of_a_type_about_a_person_without_a_subject_is_refused() {
+    let db = inmem_db().await;
+    let fixture = IntakeFixture::default();
+    let intake = fixture.build(&db);
+    let mut record = chat_record(Uuid::new_v4(), "chat/t/1", "v1");
+    record.as_object_mut().unwrap().remove("subject_id");
+
+    let result = intake.submit(&connector(), Uuid::new_v4(), record).await;
+
+    let Err(DomainError::Refused(refusal)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert_eq!(refusal.reason, RefusalReason::SchemaViolation);
+    assert_eq!(
+        refusal.type_id.as_deref(),
+        Some(construct_sdk::gts::CHAT_MESSAGE_TYPE)
+    );
+    assert_eq!(refusal.place, Place::pointer("/subject_id"));
+    assert_eq!(refusal.rule, "required");
+    assert!(fixture.received().is_empty());
+    assert_eq!(stored_record_ids(&db).await, 0);
+}
+
+#[tokio::test]
+async fn the_type_schema_is_checked_before_the_subject() {
+    let db = inmem_db().await;
+    let intake = IntakeFixture::default().build(&db);
+    let mut record = chat_record(Uuid::new_v4(), "chat/t/1", "v1");
+    record.as_object_mut().unwrap().remove("subject_id");
+    record["payload"].as_object_mut().unwrap().remove("text");
+
+    let result = intake.submit(&connector(), Uuid::new_v4(), record).await;
+
+    let Err(DomainError::Refused(refusal)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert_eq!(refusal.place, Place::pointer("/payload/text"));
 }
 
 #[tokio::test]
@@ -296,7 +365,7 @@ async fn a_record_without_a_subject_skips_the_subject_checks() {
         ..IntakeFixture::default()
     };
     let intake = fixture.build(&db);
-    // The rolos-cyber example of a source-scoped record, without its store id.
+    // A source-scoped record: a course catalog has no subject.
     let catalog = json!({
         "type": construct_sdk::gts::MASTERY_COURSE_CATALOG_TYPE,
         "provenance": "lms-eu/course-101",
@@ -353,27 +422,44 @@ async fn a_connector_without_permission_is_refused_before_the_record_is_checked(
 
 #[tokio::test]
 async fn a_connector_authorized_only_for_its_own_tenant_cannot_write_into_another() {
-    let db = inmem_db().await;
-    let fixture = IntakeFixture {
-        resolver: Arc::new(OwnTenantOnlyResolver),
-        ..IntakeFixture::default()
-    };
-    let intake = fixture.build(&db);
+    // With or without a stored opt-out in the named tenant: the subject's
+    // settings there are outside the connector's scope, so the record is
+    // refused before anything is read or written.
+    for stored in [false, true] {
+        let db = inmem_db().await;
+        let fixture = IntakeFixture {
+            resolver: Arc::new(OwnTenantOnlyResolver),
+            ..IntakeFixture::default()
+        };
+        let intake = fixture.build(&db);
+        let (ctx, tenant, subject) = (connector(), Uuid::new_v4(), Uuid::new_v4());
+        let key = SubjectKey {
+            tenant_id: tenant,
+            subject_id: subject,
+        };
+        if stored {
+            seed_subject_settings(&db, key, SubjectSettings::new_subject(false)).await;
+        }
 
-    let result = intake
-        .submit(
-            &connector(),
-            Uuid::new_v4(),
-            chat_record(Uuid::new_v4(), "chat/t/1", "v1"),
-        )
-        .await;
+        let result = intake
+            .submit(&ctx, tenant, chat_record(subject, "chat/t/1", "v1"))
+            .await;
 
-    assert!(
-        matches!(result, Err(DomainError::Forbidden(_))),
-        "got {result:?}"
-    );
-    assert!(fixture.received().is_empty());
-    assert_eq!(stored_record_ids(&db).await, 0);
+        match &result {
+            Err(DomainError::OutOfScope(refused)) => {
+                assert_eq!(
+                    (refused.tenant_id, refused.subject_id),
+                    (tenant, subject),
+                    "stored {stored}: {refused}"
+                );
+                assert_eq!(refused.refusal, ScopeRefusal::NotCovered, "{refused}");
+                assert_eq!(refused.caller_tenant, ctx.subject_tenant_id(), "{refused}");
+            }
+            other => panic!("stored {stored}: expected the scope refusal, got {other:?}"),
+        }
+        assert!(fixture.received().is_empty());
+        assert_eq!(stored_record_ids(&db).await, 0);
+    }
 }
 
 async fn submit_with_policy(
@@ -465,8 +551,12 @@ async fn until_the_planner_exists_a_record_is_received_and_dropped_with_an_event
     assert_eq!(dropped[0].subject_id, Some(subject));
     assert_eq!(dropped[0].connector, ctx.subject_id().to_string());
     assert_eq!(
-        (dropped[0].provenance.as_str(), dropped[0].version.as_str()),
-        ("chat/t/1", "v1")
+        dropped[0].record_key,
+        crate::domain::record_intake::RecordKey::of(crate::domain::record_intake::IdentityParts {
+            connector: &ctx.subject_id().to_string(),
+            provenance: "chat/t/1",
+            version: "v1",
+        })
     );
 }
 
@@ -501,6 +591,8 @@ async fn a_hand_off_that_refuses_leaves_no_identity_so_the_record_can_be_sent_ag
                 [],
             )),
             hand_off: Arc::new(RefusingHandOff),
+            retention: crate::test_support::no_retention(),
+            generations: crate::test_support::no_erasure(),
         },
         authz_resolver_sdk::PolicyEnforcer::new(Arc::new(crate::test_support::AllowResolver)),
     );
@@ -543,7 +635,7 @@ async fn intake_asks_for_the_record_resource_with_the_named_tenant() {
     assert_eq!(
         asked,
         vec![(
-            "construct.record".to_owned(),
+            "gts.cf.connectors.core.record.v1~".to_owned(),
             "send".to_owned(),
             Some(tenant),
             Some(tenant.to_string()),
@@ -563,6 +655,7 @@ fn every_refusal_reason_has_its_wire_code() {
         (RefusalReason::ConnectorOff, "CONNECTOR_OFF"),
         (RefusalReason::PersonalizationOff, "PERSONALIZATION_OFF"),
         (RefusalReason::ErasureInProgress, "ERASURE_IN_PROGRESS"),
+        (RefusalReason::PastRetention, "PAST_RETENTION"),
     ];
     for (reason, code) in expected {
         assert_eq!(reason.code(), code, "{reason:?}");
@@ -606,4 +699,349 @@ async fn an_observed_at_that_is_no_real_date_is_refused_with_its_place() {
     assert_eq!(refusal.place, Place::pointer("/observed_at"));
     assert!(fixture.received().is_empty());
     assert_eq!(stored_record_ids(&db).await, 0);
+}
+
+/// The subject rule across a type's chain, the record's type first and the
+/// base last.
+#[test]
+fn the_subject_rule_resolves_across_the_type_chain() {
+    use crate::domain::record_intake::{SubjectTrait as S, TypeTraits};
+
+    let required = |chain: &[S]| {
+        TypeTraits {
+            type_chain: Vec::new(),
+            subject_chain: chain.to_vec(),
+        }
+        .subject_required()
+    };
+
+    // The base alone decides when nothing below it declares the trait.
+    assert!(required(&[S::Unset, S::On]));
+    assert!(!required(&[S::Unset, S::Off]));
+    // The closest declared value wins.
+    assert!(!required(&[S::Off, S::On]));
+    assert!(!required(&[S::Unset, S::Off, S::On]));
+    // A type derived from a person type stays about a person.
+    assert!(required(&[S::Off, S::On, S::On]));
+    assert!(required(&[S::Off, S::Unset, S::On, S::Off]));
+    // A malformed value requires a subject.
+    assert!(required(&[S::Malformed, S::Off, S::Off]));
+    // With nothing declared, the SDK's default: a subject is required.
+    assert!(required(&[S::Unset, S::Unset]));
+    assert!(required(&[]));
+}
+
+/// The rules a generated schema cannot carry are the domain's: a fact
+/// candidate whose provenance is no digest is refused and nothing is stored.
+#[tokio::test]
+async fn a_record_that_breaks_its_types_rules_beyond_the_schema_is_refused() {
+    let db = inmem_db().await;
+    let fixture = IntakeFixture::default();
+    let intake = fixture.build(&db);
+    let mut record = crate::test_support::example_records()
+        .into_iter()
+        .find(|record| record["type"] == construct_sdk::gts::ENRICHMENT_FACT_CANDIDATE_TYPE)
+        .expect("a fact candidate example");
+    record["provenance"] = json!("board/whatever");
+
+    let result = intake.submit(&connector(), Uuid::new_v4(), record).await;
+
+    let Err(DomainError::Refused(refusal)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert_eq!(refusal.reason, RefusalReason::SchemaViolation);
+    assert_eq!(refusal.place, Place::pointer("/provenance"));
+    assert_eq!(refusal.rule, "pattern");
+    assert_eq!(
+        refusal.type_id.as_deref(),
+        Some(construct_sdk::gts::ENRICHMENT_FACT_CANDIDATE_TYPE)
+    );
+    assert!(fixture.received().is_empty());
+    assert_eq!(stored_record_ids(&db).await, 0);
+}
+
+#[tokio::test]
+async fn a_record_not_taken_within_the_receive_window_is_unavailable_and_keeps_nothing() {
+    let db = inmem_db().await;
+    // On the real clock: a paused one can jump past the pool's timeouts while
+    // the database works on its own thread, and the pool's next in-memory
+    // connection is an empty database.
+    let fixture = IntakeFixture {
+        tenant_default_delay: WINDOW + Duration::from_secs(1),
+        ..IntakeFixture::default()
+    };
+    let intake = fixture.build(&db).with_receive_window(WINDOW);
+
+    let err = intake
+        .submit(
+            &crate::test_support::context_in(Uuid::new_v4()),
+            Uuid::new_v4(),
+            chat_record(Uuid::new_v4(), "chat/t/1", "v1"),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, DomainError::Unavailable(_)), "{err:?}");
+    assert_eq!(stored_record_ids(&db).await, 0, "no identity is kept");
+    assert!(fixture.received().is_empty(), "nothing is handed off");
+}
+
+/// The identity store, with each insert taking `takes` after its row is
+/// written, so only a rollback leaves nothing. `inserts` counts the inserts
+/// that started.
+struct SlowIds {
+    takes: Duration,
+    inserts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl crate::domain::record_intake::RecordIdRepository for SlowIds {
+    async fn insert<C: toolkit_db::secure::DBRunner>(
+        &self,
+        conn: &C,
+        scope: &toolkit_security::AccessScope,
+        id: crate::domain::record_intake::RecordId,
+    ) -> Result<crate::domain::record_intake::IdInsert, DomainError> {
+        self.inserts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let inserted = crate::infra::storage::record_ids_repo::SeaOrmRecordIdRepository::new()
+            .insert(conn, scope, id)
+            .await;
+        tokio::time::sleep(self.takes).await;
+        inserted
+    }
+}
+
+type SlowIntake = crate::domain::record_intake::RecordIntakeService<
+    SlowIds,
+    crate::infra::storage::subject_settings_repo::SeaOrmSubjectSettingsRepository,
+>;
+
+/// Intake whose tenant default takes `check` to read and whose identity
+/// insert takes `insert`, handing records to `hand_off` and counting the
+/// inserts that started in `inserts`.
+fn slow_intake(
+    db: &toolkit_db::Db,
+    hand_off: &Arc<crate::test_support::RecordingHandOff>,
+    inserts: &Arc<std::sync::atomic::AtomicUsize>,
+    check: Duration,
+    insert: Duration,
+) -> SlowIntake {
+    use crate::domain::record_intake::{IntakePorts, RecordIntakeService};
+    use crate::domain::subject_settings::SubjectSettingsService;
+    use crate::infra::connector_switch::ConfigConnectorSwitch;
+    use crate::infra::record_types::RegistryRecordTypes;
+    use crate::infra::storage::subject_settings_repo::SeaOrmSubjectSettingsRepository;
+
+    let provider = Arc::new(toolkit_db::DBProvider::new(db.clone()));
+    let enforcer =
+        authz_resolver_sdk::PolicyEnforcer::new(Arc::new(crate::test_support::AllowResolver));
+    RecordIntakeService::new(
+        Arc::clone(&provider),
+        Arc::new(SlowIds {
+            takes: insert,
+            inserts: Arc::clone(inserts),
+        }),
+        Arc::new(SubjectSettingsService::new(
+            provider,
+            Arc::new(SeaOrmSubjectSettingsRepository::new()),
+            Arc::new(crate::test_support::DelayedDefaults(true, check)),
+            enforcer.clone(),
+        )),
+        IntakePorts {
+            types: Arc::new(
+                RegistryRecordTypes::new(crate::test_support::hub_with_record_types()).unwrap(),
+            ),
+            switch: Arc::new(ConfigConnectorSwitch::new(Vec::new())),
+            hand_off: Arc::clone(hand_off) as _,
+            retention: crate::test_support::no_retention(),
+            generations: crate::test_support::no_erasure(),
+        },
+        enforcer,
+    )
+    .with_receive_window(WINDOW)
+}
+
+/// The receive window of [`slow_intake`]: short enough to run on the real
+/// clock. Each test's phases either overrun it whatever the database takes
+/// or leave it at least four fifths of it, so the database's own time does
+/// not decide a test.
+const WINDOW: Duration = Duration::from_secs(3);
+
+/// Submit one record on the real clock. A paused clock would jump to the
+/// receive window's deadline while the database works on its own thread,
+/// before the phase under test began.
+async fn submit_once(intake: &SlowIntake) -> Result<IntakeOutcome, DomainError> {
+    intake
+        .submit(
+            &crate::test_support::context_in(Uuid::new_v4()),
+            Uuid::new_v4(),
+            chat_record(Uuid::new_v4(), "chat/t/1", "v1"),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_identity_insert_past_the_receive_window_is_rolled_back_before_the_hand_off() {
+    let db = inmem_db().await;
+    let hand_off = Arc::new(crate::test_support::RecordingHandOff::default());
+    let inserts = Arc::default();
+    let intake = slow_intake(
+        &db,
+        &hand_off,
+        &inserts,
+        Duration::ZERO,
+        WINDOW + Duration::from_secs(1),
+    );
+
+    let err = submit_once(&intake).await.unwrap_err();
+
+    assert!(matches!(err, DomainError::Unavailable(_)), "{err:?}");
+    assert_eq!(
+        inserts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the identity was written before the window ran out"
+    );
+    assert_eq!(
+        stored_record_ids(&db).await,
+        0,
+        "the written identity is rolled back"
+    );
+    assert!(
+        hand_off.received.lock().unwrap().is_empty(),
+        "nothing is handed off"
+    );
+}
+
+#[tokio::test]
+async fn the_check_and_the_insert_share_one_receive_window() {
+    // The insert alone fits in the window, but not after the check, whatever
+    // the database takes, as its time only adds. The check leaves four
+    // fifths of the window to the database to start the insert in time.
+    let (check, insert) = (WINDOW / 5, WINDOW * 9 / 10);
+    let db = inmem_db().await;
+    let hand_off = Arc::new(crate::test_support::RecordingHandOff::default());
+    let inserts = Arc::default();
+    let intake = slow_intake(&db, &hand_off, &inserts, check, insert);
+
+    let err = submit_once(&intake).await.unwrap_err();
+
+    assert!(matches!(err, DomainError::Unavailable(_)), "{err:?}");
+    assert_eq!(
+        inserts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the check ended in time and the insert ran out of what it left"
+    );
+    assert_eq!(stored_record_ids(&db).await, 0, "nothing is kept");
+    assert!(hand_off.received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_check_and_an_insert_that_fit_in_the_receive_window_together_take_the_record() {
+    // Slow phases that leave four fifths of the window to the database.
+    let half = WINDOW / 10;
+    let db = inmem_db().await;
+    let hand_off = Arc::new(crate::test_support::RecordingHandOff::default());
+    let inserts = Arc::default();
+    let intake = slow_intake(&db, &hand_off, &inserts, half, half);
+
+    let taken = submit_once(&intake).await.unwrap();
+
+    assert_eq!(taken, IntakeOutcome::Received);
+    assert_eq!(stored_record_ids(&db).await, 1);
+    assert_eq!(hand_off.received.lock().unwrap().len(), 1);
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_record_taken_after_its_receive_window_is_named_in_a_warning_and_a_late_repeat_is_not() {
+    use crate::domain::record_intake::{IdentityParts, RecordKey, warn_if_committed_late};
+
+    let (tenant, subject) = (Uuid::new_v4(), Uuid::new_v4());
+    let key = RecordKey::of(IdentityParts {
+        connector: "connector",
+        provenance: "chat/t/1",
+        version: "v1",
+    });
+    let now = tokio::time::Instant::now();
+    let (passed, ahead) = (now - Duration::from_secs(1), now + Duration::from_secs(60));
+
+    warn_if_committed_late(
+        passed,
+        &Ok(IntakeOutcome::Repeat),
+        tenant,
+        Some(subject),
+        &key,
+    );
+    warn_if_committed_late(
+        ahead,
+        &Ok(IntakeOutcome::Received),
+        tenant,
+        Some(subject),
+        &key,
+    );
+    assert!(
+        !logs_contain("committed after its receive window"),
+        "a repeat stored nothing, and a commit in time is not late"
+    );
+
+    warn_if_committed_late(
+        passed,
+        &Ok(IntakeOutcome::Received),
+        tenant,
+        Some(subject),
+        &key,
+    );
+    assert!(logs_contain("committed after its receive window"));
+    assert!(logs_contain(&subject.to_string()));
+    assert!(logs_contain(key.as_str()));
+    assert!(logs_contain("late_ms="));
+}
+
+#[tokio::test]
+async fn a_record_observed_before_the_tenants_retention_period_is_refused_and_one_within_it_taken()
+{
+    let db = inmem_db().await;
+    let tenant = Uuid::new_v4();
+    let intake = IntakeFixture {
+        retention: crate::config::RetentionConfig {
+            default_days: None,
+            tenants: [(tenant, std::num::NonZeroU32::new(30).unwrap())].into(),
+        },
+        ..IntakeFixture::default()
+    }
+    .build(&db);
+    let subject = Uuid::new_v4();
+    let observed = |days: i64| {
+        json!(
+            (time::OffsetDateTime::now_utc() - time::Duration::days(days))
+                .format(&Rfc3339)
+                .unwrap()
+        )
+    };
+
+    let mut old = chat_record(subject, "chat/t/1", "v1");
+    old["observed_at"] = observed(31);
+    let result = intake.submit(&connector(), tenant, old.clone()).await;
+    assert_eq!(refusal_reason(&result), Some(RefusalReason::PastRetention));
+    let Err(DomainError::Refused(refusal)) = result else {
+        unreachable!("refused above");
+    };
+    assert_eq!(refusal.place, Place::pointer("/observed_at"));
+    assert_eq!(stored_record_ids(&db).await, 0, "nothing is kept");
+
+    let mut recent = chat_record(subject, "chat/t/2", "v1");
+    recent["observed_at"] = observed(29);
+    assert_eq!(
+        intake.submit(&connector(), tenant, recent).await.unwrap(),
+        IntakeOutcome::Received
+    );
+    assert_eq!(
+        intake
+            .submit(&connector(), Uuid::new_v4(), old)
+            .await
+            .unwrap(),
+        IntakeOutcome::Received,
+        "a tenant without a period keeps everything"
+    );
 }

@@ -1,27 +1,87 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use toolkit_auth::{HttpClientBuilderExt, TokenProvider};
 use toolkit_canonical_errors::{CanonicalError, Problem};
-use toolkit_http::{HttpClient, HttpResponse, RequestBuilder};
+use toolkit_http::{HttpClient, HttpClientBuilder, HttpResponse, RequestBuilder};
 use toolkit_security::SecurityContext;
 
 use crate::api::{
-    EventBrokerApi, IngestOutcome, JoinRequest, ProducerCursors, ProducerMode, SeekPosition,
-    SeekResult, SubscriptionAssignment, TenantTraversalDepth,
+    Ack, EventBrokerApi, IngestOutcome, InterestTenant, JoinRequest, ProducerCursors, ProducerMode,
+    SeekPosition, SeekResult, SubscriptionAssignment,
 };
 use crate::error::EventBrokerError;
+use crate::gts::EventV1;
 use crate::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use crate::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, Event, EventType, Page,
-    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use crate::rest::stream;
 use crate::rest::wire;
 use crate::sequence::Sequence;
 
 const V1: &str = "/event-broker/v1";
+
+/// The headroom the client timeout keeps above the broker's hold, for the round
+/// trip and the broker's own pre-wait and response work, so the final
+/// `201`/`202` always arrives before the client gives up. Without it the
+/// timeout would equal the hold and race the response.
+const SYNC_PROCESSING_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The client's per-request timeout: the caller's `sync_wait` budget plus
+/// [`SYNC_PROCESSING_MARGIN`].
+///
+/// It bounds the time to the response *head*, not the streamed body, so a
+/// long-lived delivery stream is unaffected. A synchronous publish is the only
+/// call the broker holds server-side, so sizing the timeout to outlast
+/// `sync_wait` keeps a held `201`/`202` from being cut off; every other call
+/// (management, async publish, opening a stream) returns well inside it.
+///
+/// There is no fixed ceiling: `sync_wait` is the caller's own budget, so the
+/// timeout tracks it - and therefore whatever hold the per-route gateway
+/// deadline on the publish routes allows - rather than a hardcoded bound that
+/// would cut a longer hold off. The broker still clamps the actual hold to its
+/// `publish.max_wait_secs`, and api-gateway bounds every request at its own
+/// deadline (answering `504` past it), so at the default `sync_wait` this
+/// timeout sits just above that deadline: a stuck request surfaces as the
+/// server's `504`, not an opaque client timeout, and only a fully unresponsive
+/// connection waits the whole budget.
+fn request_timeout(sync_wait: std::time::Duration) -> std::time::Duration {
+    sync_wait.saturating_add(SYNC_PROCESSING_MARGIN)
+}
+
+/// Builds an [`HttpClient`] whose per-request timeout bounds the time to the
+/// response head. Under [`Bearer::FromProvider`] the client's auth layer sets the
+/// provider's current token on every request it sends, each retry included. The
+/// layer waits for that token before the timeout starts, so a slow or failing
+/// identity provider can hold a call longer than the timeout; a token failure is a
+/// transport error, which the client retries on idempotent requests.
+fn build_http(
+    timeout: std::time::Duration,
+    bearer: &Bearer,
+) -> Result<HttpClient, EventBrokerError> {
+    let builder = HttpClientBuilder::new().timeout(timeout);
+    let builder = match bearer {
+        Bearer::FromContext => builder,
+        Bearer::FromProvider(provider) => builder.with_bearer_auth(provider.clone()),
+    };
+    builder
+        .build()
+        .map_err(|err| EventBrokerError::Transport(err.to_string()))
+}
+
+/// Where every request's bearer comes from.
+enum Bearer {
+    /// The bearer of the call's `SecurityContext`, when it carries one.
+    FromContext,
+    /// The provider's current token, on every request; the context's bearer is never sent.
+    FromProvider(TokenProvider),
+}
 
 /// Wire framing for the delivery stream.
 ///
@@ -43,10 +103,20 @@ pub enum StreamTransport {
 /// same trait as the mock and any in-process implementation, so consumers
 /// resolving `Arc<dyn EventBrokerApi>` cannot tell which one they hold.
 pub struct RestBroker {
+    /// Every request goes through this client; its timeout is sized from
+    /// [`sync_wait`](Self::sync_wait) ([`request_timeout`]), the only hold the
+    /// broker keeps server-side.
     http: HttpClient,
     base_url: String,
     framing: StreamTransport,
     debug: bool,
+    /// The longest hold an [`Ack::Persisted`] publish asks the broker for (the cap
+    /// on the `N` of `Prefer: wait=N`). The broker clamps it to its own configured
+    /// ceiling, so a client asking for more than the broker allows simply gets the
+    /// broker's maximum.
+    sync_wait: std::time::Duration,
+    /// Where each request's bearer comes from; [`http`](Self::http) is built for it.
+    bearer: Bearer,
 }
 
 impl RestBroker {
@@ -57,13 +127,54 @@ impl RestBroker {
     /// [`EventBrokerError::Transport`] if the underlying HTTP client cannot be
     /// constructed.
     pub fn new(base_url: impl Into<String>) -> Result<Self, EventBrokerError> {
-        let http = HttpClient::new().map_err(|err| EventBrokerError::Transport(err.to_string()))?;
+        // A 30s default cap on `Prefer: wait=N`; the broker caps it to its own
+        // `publish.max_wait_secs`, so this is an upper bound, not a demand.
+        let sync_wait = std::time::Duration::from_secs(30);
         Ok(Self {
-            http,
+            http: build_http(request_timeout(sync_wait), &Bearer::FromContext)?,
             base_url: base_url.into(),
             framing: StreamTransport::default(),
             debug: false,
+            sync_wait,
+            bearer: Bearer::FromContext,
         })
+    }
+
+    /// Sets the longest hold an [`Ack::Persisted`] publish asks the broker for
+    /// (`Prefer: wait=N`); clamped by the broker to its configured ceiling.
+    /// Rebuilds the HTTP client so its request timeout still outlasts the new
+    /// hold ([`request_timeout`]).
+    ///
+    /// # Errors
+    /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be
+    /// constructed.
+    pub fn with_sync_wait(mut self, wait: std::time::Duration) -> Result<Self, EventBrokerError> {
+        self.http = build_http(request_timeout(wait), &self.bearer)?;
+        self.sync_wait = wait;
+        Ok(self)
+    }
+
+    /// Sends a bearer from `provider` on every request instead of the call's context's:
+    /// each unary call, each retry attempt, each stream connect and reconnect. The
+    /// provider keeps its token fresh, so a long-running service never sends an expired
+    /// one, although the SDK keeps one context per consumer and per producer.
+    ///
+    /// Such a client speaks for the provider's one identity. Build one per service
+    /// client, and pass contexts that name that client's subject and tenant: the SDK
+    /// reads them locally. A client that forwards each user's own token is built
+    /// without a provider.
+    ///
+    /// # Errors
+    ///
+    /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be constructed.
+    pub fn with_token_provider(
+        mut self,
+        provider: TokenProvider,
+    ) -> Result<Self, EventBrokerError> {
+        let bearer = Bearer::FromProvider(provider);
+        self.http = build_http(request_timeout(self.sync_wait), &bearer)?;
+        self.bearer = bearer;
+        Ok(self)
     }
 
     /// Selects the delivery stream framing this client opens streams with.
@@ -82,14 +193,18 @@ impl RestBroker {
         self
     }
 
+    /// Whether wire logging is on for this client.
     pub(crate) fn debug(&self) -> bool {
         self.debug
     }
 
+    /// The HTTP client every request goes through, including opening a delivery
+    /// stream.
     pub(crate) fn http(&self) -> &HttpClient {
         &self.http
     }
 
+    /// The framing this client opens delivery streams with.
     pub(crate) fn framing(&self) -> StreamTransport {
         self.framing
     }
@@ -99,11 +214,33 @@ impl RestBroker {
         format!("{}{path}", self.base_url.trim_end_matches('/'))
     }
 
-    /// Attaches the caller's tenant bearer credential, if present, so the broker
-    /// authorizes the request as that tenant. The secret is exposed only here,
-    /// at the transport boundary.
+    /// The context's bearer this client attaches by hand: the context's own, or none
+    /// for a client built with a token provider, whose HTTP client sets the provider's
+    /// token itself.
+    pub(crate) fn context_bearer<'a>(
+        &self,
+        ctx: &'a SecurityContext,
+    ) -> Option<&'a secrecy::SecretString> {
+        match self.bearer {
+            Bearer::FromContext => ctx.bearer_token(),
+            Bearer::FromProvider(_) => None,
+        }
+    }
+
+    /// How the wire log names a request's bearer: whether one is sent, never the token.
+    pub(crate) fn authorization_label(&self, ctx: &SecurityContext) -> &'static str {
+        match (&self.bearer, ctx.bearer_token()) {
+            (Bearer::FromProvider(_), _) | (Bearer::FromContext, Some(_)) => "Bearer <redacted>",
+            (Bearer::FromContext, None) => "<none>",
+        }
+    }
+
+    /// Attaches the context's bearer, when this client sends it, so the broker
+    /// authorizes the request as the caller. A client built with a token provider
+    /// attaches nothing here: its HTTP client sets the provider's current token on
+    /// every request. The secret is exposed only at this transport boundary.
     pub(crate) fn authed(&self, rb: RequestBuilder, ctx: &SecurityContext) -> RequestBuilder {
-        match ctx.bearer_token() {
+        match self.context_bearer(ctx) {
             Some(token) => rb.bearer_auth(token.expose_secret()),
             None => rb,
         }
@@ -184,6 +321,19 @@ impl RestBroker {
         url: &str,
         body: Option<serde_json::Value>,
     ) -> Result<(u16, Bytes), EventBrokerError> {
+        self.call_with_headers(ctx, method, url, body, &[]).await
+    }
+
+    /// [`call`](Self::call) with additional request headers - the publish
+    /// path's `Prefer: wait=N` (RFC 7240) rides through here.
+    async fn call_with_headers(
+        &self,
+        ctx: &SecurityContext,
+        method: Method,
+        url: &str,
+        body: Option<serde_json::Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Bytes), EventBrokerError> {
         let mut rb = match method {
             Method::Get => self.http().get(url),
             Method::Post => self.http().post(url),
@@ -191,6 +341,9 @@ impl RestBroker {
         };
         if let Some(body) = &body {
             rb = rb.json(body).map_err(to_transport)?;
+        }
+        for (name, value) in headers {
+            rb = rb.header(name, value);
         }
         rb = self.authed(rb, ctx);
         if self.debug {
@@ -206,7 +359,7 @@ impl RestBroker {
     }
 
     /// Logs the outgoing request. The bearer token is never printed - only
-    /// whether one is attached - so a debug trace is safe to share.
+    /// whether one is sent - so a debug trace is safe to share.
     fn log_request(
         &self,
         method: Method,
@@ -214,11 +367,7 @@ impl RestBroker {
         ctx: &SecurityContext,
         body: Option<&serde_json::Value>,
     ) {
-        let authorization = if ctx.bearer_token().is_some() {
-            "Bearer <redacted>"
-        } else {
-            "<none>"
-        };
+        let authorization = self.authorization_label(ctx);
         let content_type = if body.is_some() {
             "application/json"
         } else {
@@ -268,6 +417,48 @@ impl RestBroker {
         }
     }
 
+    /// Sends a publish `body` to `url` and reports the outcome its status names. A
+    /// persisted publish asks the broker to wait with `Prefer: wait=N`.
+    async fn send_publish(
+        &self,
+        ctx: &SecurityContext,
+        url: &str,
+        body: serde_json::Value,
+        ack: Ack,
+    ) -> Result<IngestOutcome, EventBrokerError> {
+        let prefer = match ack {
+            Ack::Accepted => None,
+            Ack::Persisted { within } => Some(format!("wait={}", self.prefer_wait_secs(within))),
+        };
+        let headers: Vec<(&str, &str)> = prefer
+            .as_deref()
+            .map(|prefer| ("Prefer", prefer))
+            .into_iter()
+            .collect();
+        let (status, bytes) = self
+            .call_with_headers(ctx, Method::Post, url, Some(body), &headers)
+            .await?;
+        if (200..300).contains(&status) {
+            Ok(outcome_from_status(status))
+        } else {
+            Err(error_from_bytes(status, &bytes))
+        }
+    }
+
+    /// The `N` of `Prefer: wait=N` for `within`: whole seconds rounded up, at most the
+    /// client's `sync_wait` rounded up the same way, and at least 1.
+    fn prefer_wait_secs(&self, within: Duration) -> u64 {
+        Self::whole_secs_up(within)
+            .min(Self::whole_secs_up(self.sync_wait))
+            .max(1)
+    }
+
+    /// `wait` in whole seconds, a fraction rounded up, as `Prefer: wait` counts it.
+    fn whole_secs_up(wait: Duration) -> u64 {
+        wait.as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0))
+    }
+
     /// Follows `next_cursor` to accumulate every page of a list endpoint whose
     /// SDK method returns a flat `Vec`.
     async fn list_all<T: DeserializeOwned>(
@@ -295,20 +486,22 @@ impl RestBroker {
 
 /// Builds one interest wire body from a public [`SubscriptionInterest`].
 fn interest_to_wire(interest: &crate::api::SubscriptionInterest) -> wire::InterestWire {
-    let max_depth = match interest.tenant_depth() {
-        TenantTraversalDepth::CurrentTenant => wire::MaxDepthWire::Levels(0),
-        TenantTraversalDepth::Descendants(n) => {
-            wire::MaxDepthWire::Levels(i32::try_from(n.get()).unwrap_or(i32::MAX))
-        }
-        TenantTraversalDepth::UnlimitedDescendants => wire::MaxDepthWire::Unlimited,
+    let named_tenant = match interest.subject_tenant() {
+        InterestTenant::Caller => None,
+        InterestTenant::Tenant(tenant) => Some(tenant),
     };
     wire::InterestWire {
         topic: interest.topic().clone(),
-        tenant_id: interest.tenant_id(),
-        max_depth,
+        subject_tenant: named_tenant,
+        ownership_filter: interest.ownership_filter().into(),
         barrier_mode: interest.barrier_mode().into(),
         types: interest
             .types()
+            .iter()
+            .map(|p| p.pattern().to_owned())
+            .collect(),
+        subject_types: interest
+            .subject_types()
             .iter()
             .map(|p| p.pattern().to_owned())
             .collect(),
@@ -317,6 +510,37 @@ fn interest_to_wire(interest: &crate::api::SubscriptionInterest) -> wire::Intere
             expression: f.expression().to_owned(),
         }),
     }
+}
+
+/// Renders one `$filter` clause over a GTS id list: `field eq '<id>'` for a
+/// single id, `field in ('a','b')` for several, `None` for an empty list.
+fn id_filter(field: &str, ids: &[impl std::fmt::Display]) -> Option<String> {
+    match ids {
+        [] => None,
+        [id] => Some(format!("{field} eq '{id}'")),
+        ids => {
+            let quoted: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
+            Some(format!("{field} in ({})", quoted.join(",")))
+        }
+    }
+}
+
+/// Decodes a paged list response into the SDK's [`Page`], mapping each wire row
+/// through `item_from_wire`.
+fn page_from_wire<T, W>(
+    page: wire::PageWire<W>,
+    item_from_wire: impl FnMut(W) -> Result<T, EventBrokerError>,
+) -> Result<Page<T>, EventBrokerError> {
+    Ok(Page {
+        items: page
+            .items
+            .into_iter()
+            .map(item_from_wire)
+            .collect::<Result<Vec<_>, _>>()?,
+        next_cursor: page.page_info.next_cursor,
+        prev_cursor: page.page_info.prev_cursor,
+        limit: u32::try_from(page.page_info.limit).unwrap_or(u32::MAX),
+    })
 }
 
 /// Parses a group's GTS instance id from a broker response into the SDK's
@@ -333,8 +557,8 @@ fn consumer_group_id_from_wire(gts: &str) -> Result<ConsumerGroupId, EventBroker
 fn consumer_group_from_wire(w: wire::ConsumerGroupWire) -> Result<ConsumerGroup, EventBrokerError> {
     Ok(ConsumerGroup {
         id: consumer_group_id_from_wire(&w.id)?,
-        tenant_id: w.tenant_id,
-        owner_principal_id: w.owner_principal_id,
+        tenant: w.tenant,
+        owner_principal: w.owner_principal,
         kind: w.kind.into(),
         description: w.description,
         created_at: w.created_at,
@@ -374,22 +598,53 @@ fn subscription_from_wire(w: wire::SubscriptionWire) -> Result<Subscription, Eve
     })
 }
 
-/// Builds one public [`SubscriptionInterest`] from its wire echo. `max_depth`
-/// carries the tri-state: `null` is unlimited, `0` current-tenant, `n`
-/// descendants.
+/// The JOIN `201` body -> the assignment. Only the interests that report
+/// entries are kept, each by its position in the response's interests.
+impl TryFrom<wire::JoinSubscriptionResponseWire> for SubscriptionAssignment {
+    type Error = EventBrokerError;
+
+    fn try_from(w: wire::JoinSubscriptionResponseWire) -> Result<Self, Self::Error> {
+        let unmatched_types = w
+            .interests
+            .into_iter()
+            .enumerate()
+            .filter(|(_, interest)| !interest.unmatched_types.is_empty())
+            .map(|(interest, echo)| {
+                let types = echo
+                    .unmatched_types
+                    .iter()
+                    .map(|s| {
+                        gts::GtsIdPattern::try_new(s).map_err(|err| {
+                            EventBrokerError::Transport(format!(
+                                "subscription interest carried an invalid unmatched type: {err}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, EventBrokerError>>()?;
+                Ok(crate::api::UnmatchedTypes { interest, types })
+            })
+            .collect::<Result<Vec<_>, EventBrokerError>>()?;
+        Ok(SubscriptionAssignment {
+            id: SubscriptionId(w.id),
+            topology_version: w.topology_version,
+            assigned: w
+                .assigned
+                .into_iter()
+                .map(|a| crate::api::AssignedPartition {
+                    topic: a.topic,
+                    partition: u32::try_from(a.partition).unwrap_or_default(),
+                })
+                .collect(),
+            unmatched_types,
+        })
+    }
+}
+
+/// Builds one public [`SubscriptionInterest`] from its wire echo, whose
+/// `subject_tenant` the broker has resolved.
 fn interest_from_wire(
     w: wire::InterestResponseWire,
 ) -> Result<crate::api::SubscriptionInterest, EventBrokerError> {
-    let depth = match w.max_depth {
-        None => TenantTraversalDepth::UnlimitedDescendants,
-        Some(levels) => match u32::try_from(levels)
-            .ok()
-            .and_then(std::num::NonZeroU32::new)
-        {
-            Some(nonzero) => TenantTraversalDepth::descendants(nonzero),
-            None => TenantTraversalDepth::CurrentTenant,
-        },
-    };
     let barrier_mode = match w.barrier_mode.as_str() {
         "ignore" => crate::api::BarrierMode::Ignore,
         _ => crate::api::BarrierMode::Respect,
@@ -405,12 +660,24 @@ fn interest_from_wire(
             })
         })
         .collect::<Result<Vec<_>, EventBrokerError>>()?;
+    let subject_types = w
+        .subject_types
+        .iter()
+        .map(|s| {
+            gts::GtsIdPattern::try_new(s).map_err(|err| {
+                EventBrokerError::Transport(format!(
+                    "subscription interest carried an invalid subject type pattern: {err}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, EventBrokerError>>()?;
     let mut builder = crate::api::SubscriptionInterest::builder()
         .topic(w.topic)
-        .tenant_id(w.tenant_id)
-        .tenant_depth(depth)
+        .subject_tenant(w.subject_tenant)
+        .ownership_filter(w.ownership_filter.into())
         .barrier_mode(barrier_mode)
-        .types(types);
+        .types(types)
+        .subject_types(subject_types);
     if let Some(filter) = w.filter {
         builder = builder.filter(crate::api::Filter::new(filter.engine, filter.expression)?);
     }
@@ -458,6 +725,17 @@ fn topic_from_wire(w: wire::TopicWire) -> Result<Topic, EventBrokerError> {
     })
 }
 
+/// The outcome a publish's success status reports: 200 when the broker
+/// already holds every event, 201 when the write is confirmed durable, and 202
+/// when anything was enqueued.
+fn outcome_from_status(status: u16) -> IngestOutcome {
+    match status {
+        200 => IngestOutcome::Duplicate,
+        201 => IngestOutcome::Persisted,
+        _ => IngestOutcome::Accepted,
+    }
+}
+
 #[async_trait]
 impl EventBrokerApi for RestBroker {
     async fn register_producer(
@@ -488,67 +766,39 @@ impl EventBrokerApi for RestBroker {
         Ok(ProducerId(resp.id))
     }
 
+    /// `Ack::Persisted { within }` sends `Prefer: wait=N`: `within` in whole seconds
+    /// rounded up, at least 1 and at most the client's
+    /// [`with_sync_wait`](RestBroker::with_sync_wait) (30 s by default). `201` reports
+    /// `Persisted`, `202` `Accepted` (the wait ended first; the event stays admitted),
+    /// `200` `Duplicate`.
     async fn publish(
         &self,
         ctx: &SecurityContext,
-        event: &Event,
+        event: &EventV1,
+        ack: Ack,
     ) -> Result<IngestOutcome, EventBrokerError> {
-        let body = wire::PublishEventWire::from_event(event);
+        let body = wire::PublishEventWire::try_from(event)?;
         let url = self.url(&format!("{V1}/events"));
-        // 201 = persisted (sync path), 202 = accepted. Duplicate is not carried
-        // on the wire (design - Branch gaps).
-        let status = self
-            .call_status(ctx, Method::Post, &url, Some(to_value(&body)?))
-            .await?;
-        Ok(if status == 201 {
-            IngestOutcome::Persisted
-        } else {
-            IngestOutcome::Accepted
-        })
-    }
-
-    async fn publish_sync(
-        &self,
-        ctx: &SecurityContext,
-        event: &Event,
-    ) -> Result<IngestOutcome, EventBrokerError> {
-        let body = wire::PublishEventWire::from_event(event);
-        // Sync-wait as a query param (`?wait=persisted`) rather than the
-        // `Sync-Wait` header, so it fits the header-less `call` chokepoint; the
-        // server honours either form.
-        let url = self.url(&format!("{V1}/events?wait=persisted"));
-        let status = self
-            .call_status(ctx, Method::Post, &url, Some(to_value(&body)?))
-            .await?;
-        Ok(if status == 201 {
-            IngestOutcome::Persisted
-        } else {
-            IngestOutcome::Accepted
-        })
+        self.send_publish(ctx, &url, to_value(&body)?, ack).await
     }
 
     async fn publish_batch(
         &self,
         ctx: &SecurityContext,
-        events: &[Event],
+        events: &[EventV1],
+        ack: Ack,
     ) -> Result<IngestOutcome, EventBrokerError> {
         let body = wire::PublishBatchWire {
             events: events
                 .iter()
-                .map(wire::PublishEventWire::from_event)
-                .collect(),
+                .map(wire::PublishEventWire::try_from)
+                .collect::<Result<_, _>>()?,
         };
         let url = self.url(&format!("{V1}/events:batch"));
-        // A batch is all-or-nothing; the wire reports one status for the whole
-        // batch (201 persisted / 202 accepted), no per-event body.
-        let status = self
-            .call_status(ctx, Method::Post, &url, Some(to_value(&body)?))
-            .await?;
-        Ok(if status == 201 {
-            IngestOutcome::Persisted
-        } else {
-            IngestOutcome::Accepted
-        })
+        // The wire reports one status for the whole batch, no per-event body:
+        // 201 once every admitted event is stored (`Ack::Persisted`), 202 when
+        // anything was enqueued, 200 when every event is a duplicate.
+        self.send_publish(ctx, &url, to_value(&body)?, ack).await
     }
 
     async fn get_producer_cursors(
@@ -598,6 +848,8 @@ impl EventBrokerApi for RestBroker {
         consumer_group_from_wire(resp)
     }
 
+    /// Sends `ids` and `kind` as `$filter`. The broker rejects a `$filter` longer than 8 KiB with
+    /// `400` (`FILTER_TOO_LONG`), so one call carries about 100 ids.
     async fn list_consumer_groups(
         &self,
         ctx: &SecurityContext,
@@ -610,11 +862,18 @@ impl EventBrokerApi for RestBroker {
         if let Some(cursor) = query.cursor {
             params.push(("cursor".to_owned(), cursor));
         }
-        if let Some(filter) = query.filter {
-            params.push(("$filter".to_owned(), filter));
+        // The documented filterable fields: `id` (eq/in) and `kind` (eq).
+        let mut filters = Vec::new();
+        let ids: Vec<String> = query.ids.iter().map(|id| id.to_gts()).collect();
+        if let Some(filter) = id_filter("id", &ids) {
+            filters.push(filter);
         }
-        if let Some(orderby) = query.orderby {
-            params.push(("$orderby".to_owned(), orderby));
+        if let Some(kind) = query.kind {
+            let token = wire::ConsumerGroupKindWire::from(kind).as_str();
+            filters.push(format!("kind eq '{token}'"));
+        }
+        if !filters.is_empty() {
+            params.push(("$filter".to_owned(), filters.join(" and ")));
         }
         let qs = serde_html_form::to_string(&params).unwrap_or_default();
         let url = if qs.is_empty() {
@@ -624,16 +883,7 @@ impl EventBrokerApi for RestBroker {
         };
         let page: wire::PageWire<wire::ConsumerGroupWire> =
             self.call_json(ctx, Method::Get, &url, None).await?;
-        Ok(Page {
-            items: page
-                .items
-                .into_iter()
-                .map(consumer_group_from_wire)
-                .collect::<Result<Vec<_>, _>>()?,
-            next_cursor: page.page_info.next_cursor,
-            prev_cursor: page.page_info.prev_cursor,
-            limit: u32::try_from(page.page_info.limit).unwrap_or(u32::MAX),
-        })
+        page_from_wire(page, consumer_group_from_wire)
     }
 
     async fn delete_consumer_group(
@@ -652,27 +902,18 @@ impl EventBrokerApi for RestBroker {
         req: JoinRequest,
     ) -> Result<SubscriptionAssignment, EventBrokerError> {
         let body = wire::JoinSubscriptionWire {
-            consumer_group: req.group.to_gts(),
+            consumer_group: req.consumer_group.to_gts(),
             client_agent: req.client_agent,
             interests: req.interests.iter().map(interest_to_wire).collect(),
-            session_timeout: req.session_timeout.map(|d| format!("PT{}S", d.as_secs())),
+            session_timeout: req
+                .session_timeout
+                .map(|d| toolkit_utils::iso8601_duration::Iso8601Duration::from(d).to_string()),
         };
         let url = self.url(&format!("{V1}/subscriptions"));
-        let resp: wire::SubscriptionWire = self
+        let resp: wire::JoinSubscriptionResponseWire = self
             .call_json(ctx, Method::Post, &url, Some(to_value(&body)?))
             .await?;
-        Ok(SubscriptionAssignment {
-            subscription_id: SubscriptionId(resp.id),
-            topology_version: resp.topology_version,
-            assigned: resp
-                .assigned
-                .into_iter()
-                .map(|a| crate::api::AssignedPartition {
-                    topic: a.topic,
-                    partition: u32::try_from(a.partition).unwrap_or_default(),
-                })
-                .collect(),
-        })
+        SubscriptionAssignment::try_from(resp)
     }
 
     async fn get_subscription(
@@ -727,9 +968,34 @@ impl EventBrokerApi for RestBroker {
         resolved.into_results()
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        let wires: Vec<wire::TopicWire> = self.list_all(ctx, &format!("{V1}/topics")).await?;
-        wires.into_iter().map(topic_from_wire).collect()
+    /// Sends `ids` as `$filter`. The broker rejects a `$filter` longer than 8 KiB with
+    /// `400` (`FILTER_TOO_LONG`), so one call carries about 100 ids.
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit".to_owned(), limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor {
+            params.push(("cursor".to_owned(), cursor));
+        }
+        // The documented filterable field: `id` (eq/in).
+        let filter = id_filter("id", &query.ids);
+        if let Some(filter) = filter {
+            params.push(("$filter".to_owned(), filter));
+        }
+        let qs = serde_html_form::to_string(&params).unwrap_or_default();
+        let url = if qs.is_empty() {
+            self.url(&format!("{V1}/topics"))
+        } else {
+            self.url(&format!("{V1}/topics?{qs}"))
+        };
+        let page: wire::PageWire<wire::TopicWire> =
+            self.call_json(ctx, Method::Get, &url, None).await?;
+        page_from_wire(page, topic_from_wire)
     }
 
     async fn list_topic_segments(
@@ -767,30 +1033,43 @@ impl EventBrokerApi for RestBroker {
         })
     }
 
+    /// Sends `ids` and `topics` as one `$filter`. The broker rejects a `$filter`
+    /// longer than 8 KiB with `400` (`FILTER_TOO_LONG`), so one call carries
+    /// about 100 ids or topics.
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        let wires: Vec<wire::EventTypeWire> =
-            self.list_all(ctx, &format!("{V1}/event-types")).await?;
-        wires.into_iter().map(event_type_from_wire).collect()
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        // No dedicated route: fetch the list and select by id (design - Branch
-        // gaps).
-        let wires: Vec<wire::EventTypeWire> =
-            self.list_all(ctx, &format!("{V1}/event-types")).await?;
-        let found = wires.into_iter().find(|w| w.id == id).ok_or_else(|| {
-            EventBrokerError::EventTypeUnknown {
-                type_id: id.to_owned(),
-                detail: "no such event type".to_owned(),
-            }
-        })?;
-        event_type_from_wire(found)
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        let mut params: Vec<(String, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit".to_owned(), limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor {
+            params.push(("cursor".to_owned(), cursor));
+        }
+        // The documented filterable fields: `id` and `topic` (both eq/in).
+        let mut filters = Vec::new();
+        if let Some(filter) = id_filter("id", &query.ids) {
+            filters.push(filter);
+        }
+        if let Some(filter) = id_filter("topic", &query.topics) {
+            filters.push(filter);
+        }
+        if !filters.is_empty() {
+            params.push(("$filter".to_owned(), filters.join(" and ")));
+        }
+        let qs = serde_html_form::to_string(&params).unwrap_or_default();
+        let url = if qs.is_empty() {
+            self.url(&format!("{V1}/event-types"))
+        } else {
+            self.url(&format!("{V1}/event-types?{qs}"))
+        };
+        let page: wire::PageWire<wire::EventTypeWire> =
+            self.call_json(ctx, Method::Get, &url, None).await?;
+        page_from_wire(page, event_type_from_wire)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -71,6 +71,14 @@ impl AuthZResolverApi for Grants {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 struct Config(Value);
@@ -599,7 +607,7 @@ async fn the_inbox_walks_both_gears_in_both_orders_each_unit_once() {
     assert_eq!(counts["total"], 11);
     assert_eq!(
         counts["by_kind"],
-        json!({"prices":3,"plan_revision":2,"sku_publish":2,"sku_change":2,"sku_retire":2})
+        json!({"order":0,"prices":3,"plan_revision":2,"sku_publish":2,"sku_change":2,"sku_retire":2})
     );
 }
 

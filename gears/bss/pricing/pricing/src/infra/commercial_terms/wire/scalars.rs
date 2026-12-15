@@ -102,6 +102,14 @@ pub(super) fn required_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 ) -> Result<Option<T>, D::Error> {
     Option::deserialize(d)
 }
+
+/// A present value names the field; `null` is invalid. A missing field stays absent through
+/// serde `default` and is not passed here.
+pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 pub(super) mod uuid {
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
     pub fn serialize<S: Serializer>(v: &::uuid::Uuid, s: S) -> Result<S::Ok, S::Error> {

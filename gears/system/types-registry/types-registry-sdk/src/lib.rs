@@ -1,20 +1,8 @@
-//! Public API for Types Registry.
-//!
-//! - [`PlatformTypesRegistryApi`] provides reads, mutations and operation polling;
-//!   [`PlatformTypesRegistryApiExt`] adds typed reads, pagination and reconciliation.
-//! - [`TypesRegistryApi`] and [`TypesRegistryApiExt`] provide tenant-context reads.
-//! - [`models`] defines requests, operations and projected entity snapshots.
-//! - [`TypesRegistryError`] provides a typed view of canonical errors;
-//!   [`AdmissionFailure`] decodes operation-item failures.
-//! - [`ReconcileReport`] decodes incomplete reconciliation errors.
-//! - [`GtsTypeId`] and [`GtsInstanceId`] are typed GTS identifiers.
-//!
-//! The legacy [`TypesRegistryClient`], its models and its `testing` mock remain
-//! available at the crate root. New consumers should use the API contracts above.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod cache;
 pub mod contract;
 pub mod error;
 pub mod ext;
@@ -22,9 +10,17 @@ pub mod field;
 pub mod gts;
 pub mod item_failure;
 pub mod models;
+#[cfg(any(feature = "rest-client", feature = "rest-server"))]
+mod paths;
+mod payload;
 pub mod precondition;
+pub mod publication;
 pub mod reason;
-mod reconcile;
+mod reconciliation;
+#[cfg(feature = "rest-server")]
+mod rest_binding;
+#[cfg(feature = "rest-client")]
+mod rest_client;
 
 #[cfg(any(test, feature = "test-util"))]
 #[expect(
@@ -33,7 +29,11 @@ mod reconcile;
 )]
 pub mod testing_platform;
 
-pub use contract::{PlatformTypesRegistryApi, TypesRegistryApi};
+pub use cache::{CacheSettings, CachedPlatformTypesRegistry, CachedTypesRegistry};
+pub use contract::{
+    PlatformTypesRegistryApi, TypesRegistryApi, platform_types_registry_api_ir,
+    types_registry_api_ir,
+};
 pub use error::{FieldIssue, TypesRegistryError};
 pub use ext::{PlatformTypesRegistryApiExt, TypesRegistryApiExt};
 pub use gts::{OPERATION_RESOURCE_TYPE, TYPE_RESOURCE_TYPE};
@@ -41,17 +41,29 @@ pub use item_failure::{AdmissionFailure, AdmissionFailureReason, DependencyKind}
 pub use models::{
     BatchGetEntitiesRequest, BatchGetEntitiesResponse, BatchGetItem, CandidateStatus, Cursor,
     DeleteEntitiesRequest, DeleteItem, DeletionItemResult, DeletionOperation, DeletionOutcome,
-    Entity, EntityField, EntityFilter, EntityKey, EntityKind, EntityLookup, FieldSelection,
-    IdempotencyKey, Instance, JsonDocument, LifecycleFilter, LifecycleStatus, ListEntitiesRequest,
-    ListEntitiesResponse, Operation, OperationStatus, Origin, PageRequest, Projection, Provenance,
-    PublisherContext, PublisherVersion, PublisherVersionError, ReadOptions,
-    RegisterEntitiesRequest, RegisterItem, RegistrationItemResult, RegistrationOperation,
-    RegistrationOutcome, TypeSchema, Validator,
+    Entity, EntityField, EntityFilter, EntityIdentity, EntityKey, EntityKind, EntityLookup,
+    FieldSelection, IdempotencyKey, Instance, JsonDocument, LifecycleFilter, LifecycleStatus,
+    ListEntitiesRequest, ListEntitiesResponse, Operation, OperationStatus, Origin, Ownership,
+    PageRequest, Projection, Provenance, PublisherContext, PublisherVersion, PublisherVersionError,
+    ReadOptions, RegisterEntitiesRequest, RegisterItem, RegistrationItemResult,
+    RegistrationOperation, RegistrationOutcome, TypeSchema, Validator,
 };
 
-pub use reconcile::{
+pub use payload::CompilePayloadValidatorError;
+pub use publication::{Publication, PublicationError};
+pub use reconciliation::{
     ReconcileOptions, ReconcileOutcome, ReconcilePendingCause, ReconcileReport, ReconcileStop,
-    Reconciliation,
+    Reconciliation, STARTUP_PUBLICATION_DEADLINE,
+};
+#[cfg(feature = "rest-server")]
+pub use rest_binding::{
+    platform_types_registry_api_rest_http_binding, types_registry_api_rest_http_binding,
+};
+#[cfg(feature = "rest-client")]
+pub use rest_client::{
+    PLATFORM_BASE_PATH, PlatformTypesRegistryApiRestClient,
+    PlatformTypesRegistryApiRestResolvingClient, TENANT_BASE_PATH, TypesRegistryApiRestClient,
+    TypesRegistryApiRestResolvingClient,
 };
 
 // Legacy API and model re-exports.
@@ -66,5 +78,11 @@ pub use legacy::models::{
     TypeSchemaQuery, is_type_schema_id,
 };
 
-// Re-export GTS types needed to construct requests.
-pub use ::gts::{GtsId, GtsIdPattern, GtsIdSegment, GtsInstanceId, GtsTypeId};
+// Re-export GTS identifiers and native payload-validation types for SDK consumers.
+pub use ::gts::{
+    CompilePayloadValidatorError as GtsCompilePayloadValidatorError, GtsId, GtsIdPattern,
+    GtsIdSegment, GtsInstanceId, GtsTypeId, PayloadValidationError, PayloadValidator,
+};
+
+#[cfg(test)]
+mod payload_tests;

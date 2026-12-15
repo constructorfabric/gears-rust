@@ -4,7 +4,6 @@ use std::sync::{Arc, OnceLock};
 use dashmap::DashMap;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseExecutor, DbBackend, FromQueryResult, Statement,
-    TransactionTrait,
 };
 use tokio::sync::{Notify, RwLock};
 
@@ -18,7 +17,8 @@ use super::trace::{TraceOutcome, TraceState};
 use super::types::{OutboxConfig, OutboxError, OutboxMessageId};
 use super::wake::Wake;
 use crate::Db;
-use crate::secure::SeaOrmRunner;
+use crate::secure::{SeaOrmRunner, TxConfig, TxIsolationLevel};
+use crate::tx_begin::SqliteBeginMode;
 
 /// Per-partition notify map shared between sequencer and processors.
 type PartitionNotifyMap = Arc<HashMap<i64, Arc<Notify>>>;
@@ -300,6 +300,11 @@ impl Outbox {
     /// `register_queue` concurrently for the same queue. The INSERT uses
     /// `ON CONFLICT DO NOTHING`, so concurrent inserts are safe — the
     /// second caller will see the already-inserted rows on its read-back.
+    /// PostgreSQL, MySQL and MariaDB use `READ COMMITTED` here so registration
+    /// observes commits from active processors, rather than retaining a stale metadata
+    /// snapshot. This override does not change the pooled connection's default.
+    /// On MySQL and MariaDB, when binary logging is enabled, use `ROW` or
+    /// `MIXED` for these writes.
     pub async fn register_queue(
         &self,
         db: &Db,
@@ -307,8 +312,16 @@ impl Outbox {
         num_partitions: u16,
     ) -> Result<(), OutboxError> {
         super::validation::validate_queue_name(queue)?;
-        let conn = db.sea_internal();
-        let txn = conn.begin().await?;
+        // Queue metadata must observe commits from active processors and other
+        // registrants, regardless of the server connection's default isolation.
+        let isolation = matches!(db.backend(), DbBackend::Postgres | DbBackend::MySql)
+            .then_some(TxIsolationLevel::ReadCommitted);
+        let txn = db
+            .begin_tx_with_config(TxConfig {
+                isolation,
+                access_mode: None,
+            })
+            .await?;
         let store = OutboxStore::new(self.statements());
 
         let ids = Self::ensure_partition_rows(&txn, &store, queue, num_partitions).await?;
@@ -541,7 +554,8 @@ impl Outbox {
         debug_assert_eq!(backend, statements.backend());
 
         if let Some(c) = Self::conn_requiring_composite_write_tx(runner) {
-            let txn = c.begin().await?;
+            // MySQL only, so the SQLite begin mode does not apply.
+            let txn = crate::tx_begin::begin(c, None, None, SqliteBeginMode::Deferred).await?;
             let exec = DatabaseExecutor::Transaction(&txn);
             let ids =
                 Self::insert_batch_on_conn(&exec, statements, partition_ids, items, trace).await?;
@@ -606,7 +620,8 @@ impl Outbox {
         debug_assert_eq!(backend, statements.backend());
 
         if let Some(c) = Self::conn_requiring_composite_write_tx(runner) {
-            let txn = c.begin().await?;
+            // MySQL only, so the SQLite begin mode does not apply.
+            let txn = crate::tx_begin::begin(c, None, None, SqliteBeginMode::Deferred).await?;
             let store = OutboxStore::new(statements);
             let incoming_id = store
                 .exec_insert_body_and_incoming(
@@ -688,8 +703,14 @@ impl Outbox {
         scope: &super::dead_letter::DeadLetterScope,
         timeout: std::time::Duration,
     ) -> Result<Vec<super::dead_letter::DeadLetterMessage>, OutboxError> {
-        super::dead_letter::dead_letter_replay(db.as_seaorm(), self.statements(), scope, timeout)
-            .await
+        super::dead_letter::dead_letter_replay(
+            db.as_seaorm(),
+            db.sqlite_begin_mode(),
+            self.statements(),
+            scope,
+            timeout,
+        )
+        .await
     }
 
     /// Transition claimed dead letters to `resolved`.
@@ -726,7 +747,13 @@ impl Outbox {
         db: &(impl crate::secure::DBRunner + Sync),
         scope: &super::dead_letter::DeadLetterScope,
     ) -> Result<u64, OutboxError> {
-        super::dead_letter::dead_letter_discard(db.as_seaorm(), self.statements(), scope).await
+        super::dead_letter::dead_letter_discard(
+            db.as_seaorm(),
+            db.sqlite_begin_mode(),
+            self.statements(),
+            scope,
+        )
+        .await
     }
 
     /// Delete terminal-state dead letters (`resolved` + `discarded`).

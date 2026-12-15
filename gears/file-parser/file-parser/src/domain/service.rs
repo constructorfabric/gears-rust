@@ -319,8 +319,23 @@ impl FileParserService {
         // detection has overridden that hint, the caller's Content-Type
         // describes the wrong type, so the detected extension's canonical
         // MIME wins instead.
+        // A text type detected over a text type the caller gave keeps the
+        // caller's charset: the bytes are still in that encoding.
+        let detected_with_charset = detection_won
+            .then(|| mime_table::mime_for_extension(&extension))
+            .flatten()
+            .filter(|canonical| canonical.starts_with("text/"))
+            .and_then(|canonical| {
+                let caller: mime::Mime = content_type?.parse().ok()?;
+                (caller.type_() == mime::TEXT).then_some(())?;
+                let charset = caller.get_param(mime::CHARSET)?;
+                Some(format!("{canonical}; charset={}", charset.as_str()))
+            });
         let resolved_content_type = if detection_won {
-            mime_table::mime_for_extension(&extension).or(content_type)
+            detected_with_charset
+                .as_deref()
+                .or_else(|| mime_table::mime_for_extension(&extension))
+                .or(content_type)
         } else {
             content_type.or_else(|| mime_table::mime_for_extension(&extension))
         };

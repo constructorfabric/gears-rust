@@ -1,0 +1,20 @@
+//! Notification dispatch (`features/notifications.md`).
+//!
+//! Every committed mutation leaves its events in the storage plugin's
+//! notification outbox. The plugin owns the one pipeline that drains it and
+//! calls back into [`NotificationDispatcher`] once per claimed event; the
+//! dispatcher fans the event out to every registered sink and tells the
+//! pipeline whether to acknowledge, retry, or dead-letter it. Bootstrap
+//! resolves the sinks and starts the pipeline, and [`DeliveryLifecycle`]
+//! stops it on shutdown.
+
+mod dispatcher;
+mod lifecycle;
+
+pub use dispatcher::{DispatchLimits, NotificationDispatcher};
+pub use lifecycle::DeliveryLifecycle;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "notifications_tests.rs"]
+mod notifications_tests;

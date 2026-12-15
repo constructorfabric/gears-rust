@@ -54,6 +54,18 @@ impl ClientRegistration {
         }
     }
 
+    /// Register a remote proxy without making it a local implementation.
+    ///
+    /// When applied to the runtime's root hub, the proxy is available to every
+    /// gear through the process-wide fallback. Local registrations take priority.
+    pub fn remote<T: ?Sized + Send + Sync + 'static>(client: Arc<T>) -> Self {
+        Self {
+            register_fn: Box::new(move |hub| {
+                hub.register_remote_proxy::<T>(client);
+            }),
+        }
+    }
+
     /// Execute the registration against the given hub.
     pub(crate) fn apply(self, hub: &ClientHub) {
         (self.register_fn)(hub);
@@ -87,6 +99,9 @@ pub struct OopGearSpawnConfig {
     pub working_directory: Option<String>,
     /// Rendered gear configuration JSON, injected as the `TOOLKIT_MODULE_CONFIG` environment variable.
     pub rendered_config_json: String,
+    /// How the backend restarts the gear's process after a crash
+    /// (`runtime.execution.restart`).
+    pub restart: crate::backends::RestartPolicy,
 }
 
 /// Options for spawning `OoP` gears.
@@ -135,6 +150,10 @@ pub struct RunOptions {
     /// See `HostRuntime::with_shutdown_deadline` for details on the relationship
     /// with `WithLifecycle::stop_timeout`.
     pub shutdown_deadline: Option<std::time::Duration>,
+    /// Per-gear deadline for context construction and [`Gear::init`](crate::contracts::Gear::init).
+    /// `None` uses [`DEFAULT_INIT_DEADLINE`](crate::runtime::DEFAULT_INIT_DEADLINE); see
+    /// `HostRuntime::with_init_deadline` for the two-tier (error / force-exit) behavior.
+    pub init_deadline: Option<std::time::Duration>,
     /// Process-wide platform-plane credential source (the selected
     /// `InternalCredential`), threaded into every [`GearCtx`] so
     /// `#[toolkit::provides]`-generated clients attach `X-ToolKit-Internal-Token`
@@ -163,6 +182,7 @@ impl RunOptions {
             instance_id,
             oop: None,
             shutdown_deadline: None,
+            init_deadline: None,
             internal_token_provider: None,
         }
     }
@@ -185,6 +205,13 @@ impl RunOptions {
     #[must_use]
     pub fn with_shutdown_deadline(mut self, deadline: Option<std::time::Duration>) -> Self {
         self.shutdown_deadline = deadline;
+        self
+    }
+
+    /// Override the per-gear `init()` deadline.
+    #[must_use]
+    pub fn with_init_deadline(mut self, deadline: Option<std::time::Duration>) -> Self {
+        self.init_deadline = deadline;
         self
     }
 
@@ -267,6 +294,9 @@ fn build_host_runtime(opts: RunOptions) -> anyhow::Result<HostRuntime> {
     if let Some(deadline) = opts.shutdown_deadline {
         host = host.with_shutdown_deadline(deadline);
     }
+    if let Some(deadline) = opts.init_deadline {
+        host = host.with_init_deadline(deadline);
+    }
     host = host.with_internal_token_provider(opts.internal_token_provider);
 
     Ok(host)
@@ -299,3 +329,7 @@ pub async fn run_oop_serving(
     let host = build_host_runtime(opts)?;
     host.run_oop_serving(serve).await
 }
+
+#[cfg(test)]
+#[path = "runner_test.rs"]
+mod tests;

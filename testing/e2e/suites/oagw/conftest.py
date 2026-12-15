@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .helpers import Cleanup
+from .helpers import Cleanup, publish_registry_fixtures
 from .mock_upstream import MockUpstreamServer
 
 
@@ -180,21 +180,21 @@ REGISTRY_WAIT_SECS = 60
 
 @pytest.fixture(scope="session", autouse=True)
 def registry_provisioned():
-    """On the sqlite profile, wait until the registry rows exist.
+    """On the sqlite profile, publish fixtures and wait for registry-owned rows.
 
-    With a database, OAGW reconciles the types-registry instances in a
-    background task once it serves (ADR-0018), so ``/healthz`` can answer
-    before the first run has written them. Poll the Management API for every
-    registry instance of the profile (``e2e.yaml``); fail with the last answer
-    after ``REGISTRY_WAIT_SECS``. Other profiles provision synchronously.
+    The fixtures are published through the types registry's platform API
+    after startup. With a database, OAGW reconciles the registry instances in
+    a background task (ADR-0018), so poll the Management API for every row
+    provisioned from ``registry_fixtures()``; fail with the last answer after
+    ``REGISTRY_WAIT_SECS``. Other profiles provision once, before serving,
+    and see no post-startup fixtures.
     """
     if os.getenv("OAGW_E2E_PROFILE") != "sqlite":
         return
     from .helpers import BARE_UUID_ROUTE_ID, REGISTRY_ROUTE_ID, REGISTRY_UPSTREAM_ID
 
     base_url = os.getenv("E2E_OAGW_BASE_URL", "http://localhost:8086")
-    token = os.getenv("E2E_AUTH_TOKEN", "e2e-token-tenant-a")
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = _oagw_auth_headers()
     urls = [
         f"{base_url}/oagw/v1/upstreams/{REGISTRY_UPSTREAM_ID}",
         f"{base_url}/oagw/v1/routes/{REGISTRY_ROUTE_ID}",
@@ -202,6 +202,7 @@ def registry_provisioned():
     ]
     deadline = time.monotonic() + REGISTRY_WAIT_SECS
     last = "no response"
+    asyncio.run(publish_registry_fixtures(base_url))
     with httpx.Client(timeout=5.0) as client:
         while True:
             pending = []
@@ -236,13 +237,18 @@ def mock_upstream_url():
     return os.getenv("E2E_MOCK_UPSTREAM_URL", "http://127.0.0.1:19876")
 
 
-@pytest.fixture
-def oagw_headers():
-    """Standard headers for OAGW requests (auth only — tenant comes from the token)."""
+def _oagw_auth_headers():
+    """Fresh headers shared by registry setup and per-test OAGW requests."""
     token = os.getenv("E2E_AUTH_TOKEN", "e2e-token-tenant-a")
     return {
         "Authorization": f"Bearer {token}",
     }
+
+
+@pytest.fixture
+def oagw_headers():
+    """Standard headers for OAGW requests (auth only — tenant comes from the token)."""
+    return _oagw_auth_headers()
 
 
 # ---------------------------------------------------------------------------
@@ -357,13 +363,18 @@ def _check_oagw_reachable():
 # Provision the secrets the auth-injection tests resolve via `cred://`
 # ---------------------------------------------------------------------------
 
-# Secrets the apikey / oauth2 auth plugins resolve via `cred://<ref>`.
-# Values mirror the historical static-credstore-plugin seed in
-# config/e2e-local.yaml.
+# Secrets the apikey / oauth2 / aws_sigv4 auth plugins resolve via
+# `cred://<ref>`. The apikey and oauth2 values mirror the historical
+# static-credstore-plugin seed in config/e2e-local.yaml; the AWS ones are the
+# keys the mock's /aws/* verifier accepts, plus a wrong secret.
 _CREDSTORE_SECRETS = {
     "openai-key": "sk-test-e2e-fake-key",
     "test-oauth2-client-id": "test-client-id",
     "test-oauth2-client-secret": "test-client-secret",
+    "test-aws-access-key-id": "AKIDEXAMPLE",
+    "test-aws-secret-access-key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+    "test-aws-session-token": "FwoGZXIvYXdzEXAMPLEsessionTOKEN+/=",
+    "test-aws-wrong-secret-access-key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYWRONGKEYXX",
 }
 
 
@@ -398,7 +409,11 @@ def _provision_credstore_secrets(_check_oagw_reachable):
     }
     # Iterate over a literal tuple of reference names (not the value mapping)
     # so nothing derived from the secret values flows into log messages.
-    for ref in ("openai-key", "test-oauth2-client-id", "test-oauth2-client-secret"):
+    for ref in (
+        "openai-key", "test-oauth2-client-id", "test-oauth2-client-secret",
+        "test-aws-access-key-id", "test-aws-secret-access-key", "test-aws-session-token",
+        "test-aws-wrong-secret-access-key",
+    ):
         try:
             resp = httpx.post(
                 f"{base_url}/credstore/v1/secrets",

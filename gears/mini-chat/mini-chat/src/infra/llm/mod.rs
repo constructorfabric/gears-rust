@@ -193,9 +193,10 @@ pub(crate) fn sanitize_provider_message(msg: &str) -> String {
 //
 // The pre-canonical split between `UpstreamDisabled` → ProviderUnavailable and
 // `DownstreamError` → ProviderError is collapsed: both upstream-disabled and
-// downstream-transport failures land on canonical `service_unavailable` and
-// are indistinguishable to consumers. ProviderUnavailable is the right
-// disposition because both are *retryable* gateway-side failures.
+// downstream-transport failures land on canonical `service_unavailable`.
+// Their `reason` tells them apart, but ProviderUnavailable is the right
+// disposition for all of them: they are gateway-side failures. The reason is
+// not used yet.
 #[allow(unknown_lints, de1302_error_from_to_string)]
 impl From<ServiceGatewayError> for LlmProviderError {
     fn from(err: ServiceGatewayError) -> Self {
@@ -204,7 +205,7 @@ impl From<ServiceGatewayError> for LlmProviderError {
                 LlmProviderError::RateLimited { retry_after_secs }
             }
 
-            ServiceGatewayError::Timeout => LlmProviderError::Timeout,
+            ServiceGatewayError::Timeout { .. } => LlmProviderError::Timeout,
 
             // Both upstream-unavailable and gateway-side auth machinery
             // failures (plugin panic, transport) surface as transient
@@ -288,6 +289,9 @@ pub enum TerminalOutcome {
         name: String,
         /// Parsed arguments JSON (empty object if unparseable).
         input: serde_json::Value,
+        /// Usage of this provider call. The turn is billed for the sum over
+        /// all of its calls.
+        usage: Usage,
     },
 }
 
@@ -413,8 +417,8 @@ impl ProviderStream {
 
         // After the terminal event, drain remaining inner-stream frames so
         // the upstream HTTP body is fully consumed before the connection is
-        // dropped. This prevents Pingora "Downstream ConnectionClosed"
-        // errors when the provider sends trailing SSE frames after the
+        // dropped. This prevents "connection closed" errors at the
+        // gateway when the provider sends trailing SSE frames after the
         // terminal event (e.g. response.incomplete → stream close).
         if self.terminal.is_some() && !self.cancel.is_cancelled() {
             let _drain = tokio::time::timeout(std::time::Duration::from_secs(2), async {

@@ -1,4 +1,3 @@
-// Created: 2026-09-17 by Virtuozzo International GmbH
 //! The tenant-access surface driven as a client drives it.
 //!
 //! What a tenant may do with a setting is a sparse decision on a
@@ -578,4 +577,136 @@ async fn a_retired_setting_refuses_a_restriction_change_with_410_and_keeps_its_r
     );
     let (body, _) = read(&h, "proxy", a, root).await;
     assert_eq!(body["stored"]["access"], json!("read_only"), "{body}");
+}
+
+/// A failed cross-gear lookup must abort before any restriction is changed.
+/// Both caller and target chains are needed even for a non-root administrator.
+#[tokio::test]
+async fn hierarchy_failure_leaves_set_and_clear_unchanged() {
+    let h = RestHarness::new().await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let caller = h.inner.tree.a;
+    let target = h.inner.tree.b;
+    let uri = format!("{}?tenant={target}", permissions(&h, "proxy"));
+
+    h.inner.hierarchy.fail_next_chains(1);
+    let failed = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({"access": "read_only"})),
+            Some("absent"),
+            caller,
+        )
+        .await;
+    assert_eq!(failed.status, 503, "{}", failed.body);
+    let (body, tag) = read(&h, "proxy", target, caller).await;
+    assert!(body.get("stored").is_none(), "{body}");
+    assert_eq!(tag, "\"absent\"");
+
+    let set = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({"access": "read_only"})),
+            Some(&tag),
+            caller,
+        )
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let stored_tag = set.etag.expect("stored tag");
+    h.inner.hierarchy.fail_next_chains(1);
+    let failed = h
+        .send("DELETE", &uri, None, Some(&stored_tag), caller)
+        .await;
+    assert_eq!(failed.status, 503, "{}", failed.body);
+    let (body, unchanged_tag) = read(&h, "proxy", target, caller).await;
+    assert_eq!(unchanged_tag, stored_tag);
+    assert_eq!(body["effective"]["access"], "read_only");
+
+    let cleared = h
+        .send("DELETE", &uri, None, Some(&stored_tag), caller)
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(cleared.body["effective"]["access"], "overridable");
+    assert!(cleared.body.get("stored").is_none());
+}
+
+/// Clearing removes the only stored identity in this response, so it must not
+/// consult the independent entitlement for disclosing that identity.
+#[tokio::test]
+async fn clearing_a_restriction_does_not_probe_pii_entitlement() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingPdp {
+        pii_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl authz_resolver_sdk::AuthZResolverApi for RecordingPdp {
+        async fn evaluate(
+            &self,
+            _ctx: toolkit_security::PlatformSecurityContext,
+            request: authz_resolver_sdk::models::EvaluationRequest,
+        ) -> Result<
+            authz_resolver_sdk::models::EvaluationResponse,
+            toolkit::api::canonical_prelude::CanonicalError,
+        > {
+            if request.action.name == "read_unmasked" {
+                self.pii_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(authz_resolver_sdk::models::EvaluationResponse {
+                decision: true,
+                context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
+            })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: toolkit_security::PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<
+            authz_resolver_sdk::EvaluationBatchResponse,
+            toolkit::api::canonical_prelude::CanonicalError,
+        > {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
+    }
+
+    let pdp = Arc::new(RecordingPdp {
+        pii_calls: AtomicUsize::new(0),
+    });
+    let h = RestHarness::with_pdp(pdp.clone()).await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let uri = format!("{}?tenant={}", permissions(&h, "proxy"), h.inner.tree.a);
+    let set = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({ "access": "read_only" })),
+            Some("absent"),
+            h.inner.tree.root,
+        )
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    assert!(set.body.get("stored").is_some());
+    assert_eq!(pdp.pii_calls.swap(0, Ordering::Relaxed), 1);
+
+    let cleared = h
+        .send("DELETE", &uri, None, set.etag.as_deref(), h.inner.tree.root)
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(cleared.body["effective"]["access"], "overridable");
+    assert_eq!(cleared.etag.as_deref(), Some("\"absent\""));
+    assert!(cleared.body.get("stored").is_none(), "{}", cleared.body);
+    assert_eq!(
+        pdp.pii_calls.load(Ordering::Relaxed),
+        0,
+        "a cleared response has no stored setter to unmask"
+    );
+
+    let (read_back, tag) = read(&h, "proxy", h.inner.tree.a, h.inner.tree.root).await;
+    assert!(read_back.get("stored").is_none(), "{read_back}");
+    assert_eq!(tag, "\"absent\"");
 }

@@ -1,4 +1,3 @@
-// Created: 2026-08-26 by Virtuozzo International GmbH
 //! The declaration read service.
 //!
 //! Owns the two things a handler must not be trusted to remember: that the
@@ -21,6 +20,7 @@ use super::{Declaration, DeclarationRepository};
 use crate::domain::category::visibility;
 use crate::domain::error::DomainError;
 use crate::domain::odata::Listing;
+use crate::domain::validation::TypeValidator;
 
 /// A declaration together with the trait set a client renders it by.
 #[domain_model]
@@ -30,15 +30,19 @@ pub struct RenderedDeclaration {
     pub declaration: Declaration,
     /// The value type's effective traits, merged across its inheritance chain.
     ///
-    /// An empty object when the registry could not answer for this type. A read
-    /// is not failed over it: the declaration is real and its key and value type
-    /// are already known, and refusing the whole page because a rendering hint
-    /// is unavailable would make the catalogue unreadable whenever the registry
-    /// is slow.
+    /// Always a JSON object. It is empty in two cases: the type declares no
+    /// traits (the registry's merge answers `null` for such a type, which is
+    /// normalized here), and the registry could not answer for this type. A
+    /// read is not failed over the second: the declaration is real and its key
+    /// and value type are already known, and refusing the whole page because a
+    /// rendering hint is unavailable would make the catalogue unreadable
+    /// whenever the registry is slow.
     pub traits: Value,
 }
 
-/// Pair a declaration with its type's traits, defaulting to an empty object.
+/// Pair a declaration with its type's traits, defaulting to an empty object
+/// for a type that has no entry: one without traits, or one the registry
+/// could not answer for.
 fn pair(declaration: Declaration, traits: &HashMap<String, Value>) -> RenderedDeclaration {
     let traits = traits
         .get(&declaration.value_type_id)
@@ -55,12 +59,33 @@ fn pair(declaration: Declaration, traits: &HashMap<String, Value>) -> RenderedDe
 pub struct DeclarationService<R: DeclarationRepository> {
     repo: R,
     types: Arc<dyn TypesRegistryClient>,
+    validator: Option<Arc<dyn TypeValidator>>,
+}
+
+/// Whether `value_type_id` is the key of a setting declared by its own
+/// published type: such a declaration names its own key as its value type.
+fn is_published_setting_type(value_type_id: &str) -> bool {
+    settings_service_sdk::SettingKey::parse(value_type_id)
+        .is_ok_and(|key| key.is_declared_by_type())
 }
 
 impl<R: DeclarationRepository> DeclarationService<R> {
     /// Build the service over a repository and the GTS types registry.
     pub fn new(repo: R, types: Arc<dyn TypesRegistryClient>) -> Self {
-        Self { repo, types }
+        Self {
+            repo,
+            types,
+            validator: None,
+        }
+    }
+
+    /// Read the traits of a setting declared by its own published type
+    /// through `validator`, which knows where such a type is held. Without
+    /// it those declarations render with no traits.
+    #[must_use]
+    pub fn with_validator(mut self, validator: Arc<dyn TypeValidator>) -> Self {
+        self.validator = Some(validator);
+        self
     }
 
     /// Resolve the effective trait set for each distinct value type in one call.
@@ -69,6 +94,10 @@ impl<R: DeclarationRepository> DeclarationService<R> {
     /// types is three lookups, not fifty. `get_type_schemas` collapses
     /// duplicates and reports per-item failures, so one unknown type costs its
     /// own traits and nothing else.
+    ///
+    /// Only a type that has traits gets an entry. `effective_traits()` answers
+    /// `null`, not an empty object, for a type that declares none; kept, that
+    /// `null` would be served as the declaration's `traits`.
     // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-8
     async fn traits_for(&self, declarations: &[Declaration]) -> HashMap<String, Value> {
         let mut wanted: Vec<String> = declarations
@@ -80,13 +109,37 @@ impl<R: DeclarationRepository> DeclarationService<R> {
         if wanted.is_empty() {
             return HashMap::new();
         }
-
-        self.types
-            .get_type_schemas(wanted)
-            .await
+        // A setting declared by its own published type is its own value type,
+        // and its traits are read where that type is held. A failed read costs
+        // the one declaration its traits, as an unknown value type does.
+        let (published, wanted): (Vec<String>, Vec<String>) = wanted
             .into_iter()
-            .filter_map(|(id, schema)| schema.ok().map(|s| (id, s.effective_traits())))
-            .collect()
+            .partition(|id| is_published_setting_type(id));
+        let mut resolved = HashMap::new();
+        if let Some(validator) = self.validator.as_ref() {
+            for id in published {
+                if let Ok(traits) = validator.resolve_traits(&id).await
+                    && traits.raw.is_object()
+                {
+                    resolved.insert(id, traits.raw);
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return resolved;
+        }
+
+        resolved.extend(
+            self.types
+                .get_type_schemas(wanted)
+                .await
+                .into_iter()
+                .filter_map(|(id, schema)| {
+                    let traits = schema.ok()?.effective_traits();
+                    traits.is_object().then_some((id, traits))
+                }),
+        );
+        resolved
     }
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-8
 
@@ -165,3 +218,8 @@ impl<R: DeclarationRepository> DeclarationService<R> {
         })
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "service_tests.rs"]
+mod service_tests;

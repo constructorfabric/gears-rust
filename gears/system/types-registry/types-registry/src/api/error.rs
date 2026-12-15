@@ -10,6 +10,7 @@ use crate::domain::error::DomainError;
 use crate::domain::error::LocalClientError;
 use crate::domain::registry_service::{MAX_BATCH_GET_KEYS, MAX_KEY_LEN, ServiceError};
 use crate::domain::selection::{EntityField, SelectionError};
+use crate::domain::validator::MAX_VALIDATOR_LEN;
 
 #[resource_error(gts_id!("cf.core.types_registry.entity.v1~"))]
 pub struct TypeRegistryError;
@@ -158,11 +159,10 @@ impl From<ServiceError> for CanonicalError {
             ServiceError::Storage(inner) => opaque_internal(&inner, "storage read"),
             ServiceError::Blocking(inner) => opaque_internal(&inner, "blocking task"),
             ServiceError::Db(inner) => opaque_internal(&inner, "database read"),
-            // A stored document that will not parse is corruption, not input, so
-            // the offending value goes to the operator log and not to the caller.
-            ServiceError::CorruptDocument(detail) => {
-                opaque_internal(&detail, "stored document parse")
-            }
+            // A stored entity that is not valid (a document that will not parse,
+            // missing state, a row P0 never stores) is corruption, not input, so the
+            // offending value goes to the operator log and not to the caller.
+            ServiceError::CorruptDocument(detail) => opaque_internal(&detail, "stored entity"),
             // Report the request field and its bound without exposing configuration keys.
             ServiceError::BatchReadOutOfRange { count } => invalid_field(
                 field::ITEMS_FIELD,
@@ -265,10 +265,14 @@ impl From<WorkerError> for CanonicalError {
                 &format!("entity '{gts_id}' (id {entity_id}) vanished mid-transaction"),
                 "admission",
             ),
-            // Corruption of an immutable stored revision, so the document itself
-            // stays in the operator log and never reaches the caller.
-            WorkerError::BaselineUnparsable { gts_id, source } => opaque_internal(
-                &format!("the stored baseline document for '{gts_id}' is not valid JSON: {source}"),
+            // Corruption of a stored baseline column, named so the operator checks
+            // the right one; the document itself never reaches the caller.
+            WorkerError::BaselineUnparsable {
+                gts_id,
+                column,
+                source,
+            } => opaque_internal(
+                &format!("the stored baseline {column} for '{gts_id}' is not valid JSON: {source}"),
                 "admission",
             ),
             // A target disappearing after evaluation violates the persisted-identity invariant.
@@ -500,7 +504,7 @@ pub fn validator_too_long(field_name: &'static str, len: usize) -> CanonicalErro
     invalid_field(
         field_name,
         format!(
-            "each {field_name} entity-tag must be at most {MAX_KEY_LEN} bytes; this one is {len}"
+            "each {field_name} entity-tag must be at most {MAX_VALIDATOR_LEN} bytes; this one is {len}"
         ),
         field::VALIDATION_FAILED,
     )
@@ -1150,6 +1154,7 @@ mod tests {
             // it and the identifier into its `Display`.
             worker_problem(WorkerError::BaselineUnparsable {
                 gts_id: "baseline-secret".to_owned(),
+                column: "type_schema.effective_traits_schema",
                 source: serde_json::from_str::<serde_json::Value>("{not-secret-json")
                     .expect_err("the fixture must not parse"),
             }),

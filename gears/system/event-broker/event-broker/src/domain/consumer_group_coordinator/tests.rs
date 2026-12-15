@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::domain::streaming::assignment::AssignmentDelta;
+use crate::domain::model::{Assignment, Sequence};
+use crate::domain::streaming::assignment::{AssignmentDelta, Generation};
 use toolkit_gts::GtsInstanceId;
 
 use tokio::time::Instant;
@@ -416,13 +417,16 @@ fn a_joined_member_with_a_short_session_timeout_survives_until_the_join_timeout(
     );
 }
 
+/// The sweep base is taken after the JOIN returns, so it is no earlier than
+/// the member's `state_since`, and the sweep lands at least 1 ms past the join
+/// timeout.
 #[test]
 fn a_joined_member_that_never_streams_is_reaped_at_the_join_timeout() {
     let coordinator = coordinator();
     let group = group_id("gjt");
     let sub_a = Uuid::new_v4();
-    let joined_at = Instant::now();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], Duration::from_secs(30));
+    let joined_at = Instant::now();
 
     assert_eq!(
         coordinator.sweep(joined_at + JOIN_TIMEOUT + Duration::from_millis(1)),
@@ -543,7 +547,14 @@ fn a_reconnect_within_session_timeout_keeps_the_member() {
 }
 
 /// A member's lifetime runs from when it entered its current state, not from
-/// its JOIN: a disconnect long after joining still gets its full timeout.
+/// its JOIN: a disconnect long after joining still gets its full timeout. The
+/// "not reaped" sweep's base is taken before the disconnect and the "reaped"
+/// one's after it, so both bracket the member's `state_since`.
+///
+/// Timing: the 20 ms sleep puts the JOIN and subscribe stamps at least 20 ms
+/// before the "not reaped" base, which is taken after the sleep, so a
+/// lifetime counted from either stamp would end 19 ms or more before that
+/// sweep and reap the member. A slow run only widens the gap.
 #[test]
 fn a_disconnected_members_timeout_runs_from_the_disconnect_not_the_join() {
     let coordinator = coordinator();
@@ -554,17 +565,23 @@ fn a_disconnected_members_timeout_runs_from_the_disconnect_not_the_join() {
     let (_generations, membership) =
         ConsumerGroupCoordinator::subscribe(&coordinator, &group, sub_a)
             .expect("sub_a is a member");
+    std::thread::sleep(Duration::from_millis(20));
+    let before = Instant::now();
     drop(membership);
     let disconnected_at = Instant::now();
 
     assert!(
         coordinator
-            .sweep(disconnected_at + session_timeout - Duration::from_millis(1))
+            .sweep(before + session_timeout - Duration::from_millis(1))
             .is_empty()
     );
     assert_eq!(
-        coordinator.sweep(disconnected_at + session_timeout).len(),
-        1
+        coordinator.sweep(disconnected_at + session_timeout),
+        vec![Removal {
+            subscription_id: sub_a,
+            group,
+            group_emptied: true,
+        }]
     );
 }
 
@@ -604,22 +621,20 @@ fn an_assignment_published_with_no_stream_open_is_not_lost() {
 fn rapid_membership_changes_coalesce_to_the_latest() {
     let coordinator = coordinator();
     let group = group_id("gcoalesce");
-    let sub_a = Uuid::new_v4();
-    coordinator.join_member(&group, sub_a, &[topic("topic", 8)], Duration::from_secs(30));
+    let sub_a = Uuid::from_u128(1);
+    let interest = topic("topic", 8);
+    let interests = std::slice::from_ref(&interest);
+    coordinator.join_member(&group, sub_a, interests, Duration::from_secs(30));
 
     let (mut generations, _membership) =
         ConsumerGroupCoordinator::subscribe(&coordinator, &group, sub_a)
             .expect("sub_a is a member");
     generations.borrow_and_update();
 
-    // Three siblings join back to back, with nothing reading in between.
-    for _ in 0..3 {
-        coordinator.join_member(
-            &group,
-            Uuid::new_v4(),
-            &[topic("topic", 8)],
-            Duration::from_secs(30),
-        );
+    // The lowest member keeps [0, 1] on the last join. Its watch must still
+    // advance to the same version as the group.
+    for sub_id in [2, 3, 4].map(Uuid::from_u128) {
+        coordinator.join_member(&group, sub_id, interests, Duration::from_secs(30));
     }
 
     assert!(
@@ -630,19 +645,23 @@ fn rapid_membership_changes_coalesce_to_the_latest() {
     );
     let latest = generations.borrow_and_update().clone();
     assert_eq!(
-        latest.assigned.len(),
-        2,
-        "four members over eight partitions is two each - the newest split, not an \
-         intermediate one, got {latest:?}"
+        latest,
+        Generation::new(
+            4,
+            vec![
+                Assignment {
+                    topic: interest.id.clone(),
+                    partition: 0,
+                    offset: Sequence::assigned(0),
+                    last_examined: Sequence::assigned(0),
+                },
+                Assignment {
+                    topic: interest.id,
+                    partition: 1,
+                    offset: Sequence::assigned(0),
+                    last_examined: Sequence::assigned(0),
+                },
+            ],
+        ),
     );
-
-    // Deliberately no assertion on `topology_version`. A member whose partition
-    // set is unchanged by a rebalance is skipped, so its watch keeps the version
-    // at which its assignment last actually moved. With eight partitions the
-    // range split gives member 0 the range [0, 2) at both three and four
-    // members, so whether this member's version reaches the newest one depends
-    // on where it lands in the member ordering. What coalescing has to
-    // guarantee is that no change is dropped - that the value read is the
-    // newest split rather than an intermediate one - and the partition count
-    // above is what states that.
 }

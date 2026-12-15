@@ -9,8 +9,8 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::{ControlPlaneService, DataPlaneService, EndpointSelector};
+use crate::domain::error::DomainError;
 use crate::domain::model;
-use crate::domain::repo::Tags;
 
 /// Facade that implements the public `ServiceGatewayClientV1` trait by
 /// delegating to the internal CP and DP services.
@@ -111,7 +111,7 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
         ctx: SecurityContext,
         req: oagw_sdk::CreateRouteRequest,
     ) -> Result<oagw_sdk::Route, CanonicalError> {
-        let internal_req = sdk_create_route_to_domain(req);
+        let internal_req = sdk_create_route_to_domain(req).map_err(CanonicalError::from)?;
         self.cp
             .create_route(&ctx, internal_req)
             .await
@@ -154,7 +154,7 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
         id: Uuid,
         req: oagw_sdk::UpdateRouteRequest,
     ) -> Result<oagw_sdk::Route, CanonicalError> {
-        let internal_req = sdk_update_route_to_domain(req);
+        let internal_req = sdk_update_route_to_domain(req).map_err(CanonicalError::from)?;
         self.cp
             .update_route(&ctx, id, internal_req)
             .await
@@ -177,7 +177,7 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
         path: &str,
     ) -> Result<(oagw_sdk::Upstream, oagw_sdk::Route), CanonicalError> {
         self.cp
-            .resolve_proxy_target(&ctx, alias, method, path, Tags::Load)
+            .resolve_proxy_target_for_client(&ctx, alias, method, path)
             .await
             .map(|(u, r)| (upstream_to_sdk(u), route_to_sdk(r)))
             .map_err(CanonicalError::from)
@@ -218,6 +218,10 @@ fn sdk_create_upstream_to_domain(
         headers: req.headers().cloned().map(headers_config_to_domain),
         plugins: req.plugins().cloned().map(plugins_config_to_domain),
         rate_limit: req.rate_limit().cloned().map(rate_limit_config_to_domain),
+        circuit_breaker: req
+            .circuit_breaker()
+            .cloned()
+            .map(circuit_breaker_config_to_domain),
         cors: req.cors().cloned().map(cors_config_to_domain),
         tags: req.tags().to_vec(),
         enabled: req.enabled(),
@@ -235,36 +239,44 @@ fn sdk_update_upstream_to_domain(
         headers: req.headers().cloned().map(headers_config_to_domain),
         plugins: req.plugins().cloned().map(plugins_config_to_domain),
         rate_limit: req.rate_limit().cloned().map(rate_limit_config_to_domain),
+        circuit_breaker: req
+            .circuit_breaker()
+            .cloned()
+            .map(circuit_breaker_config_to_domain),
         cors: req.cors().cloned().map(cors_config_to_domain),
         tags: req.tags().to_vec(),
         enabled: req.enabled(),
     }
 }
 
-fn sdk_create_route_to_domain(req: oagw_sdk::CreateRouteRequest) -> model::CreateRouteRequest {
-    model::CreateRouteRequest {
+fn sdk_create_route_to_domain(
+    req: oagw_sdk::CreateRouteRequest,
+) -> Result<model::CreateRouteRequest, DomainError> {
+    Ok(model::CreateRouteRequest {
         id: None,
         upstream_id: req.upstream_id(),
-        match_rules: match_rules_to_domain(req.match_rules().clone()),
+        match_rules: match_rules_to_domain(req.match_rules().clone())?,
         plugins: req.plugins().cloned().map(plugins_config_to_domain),
         rate_limit: req.rate_limit().cloned().map(rate_limit_config_to_domain),
         cors: req.cors().cloned().map(cors_config_to_domain),
         tags: req.tags().to_vec(),
         priority: req.priority(),
         enabled: req.enabled(),
-    }
+    })
 }
 
-fn sdk_update_route_to_domain(req: oagw_sdk::UpdateRouteRequest) -> model::UpdateRouteRequest {
-    model::UpdateRouteRequest {
-        match_rules: match_rules_to_domain(req.match_rules().clone()),
+fn sdk_update_route_to_domain(
+    req: oagw_sdk::UpdateRouteRequest,
+) -> Result<model::UpdateRouteRequest, DomainError> {
+    Ok(model::UpdateRouteRequest {
+        match_rules: match_rules_to_domain(req.match_rules().clone())?,
         plugins: req.plugins().cloned().map(plugins_config_to_domain),
         rate_limit: req.rate_limit().cloned().map(rate_limit_config_to_domain),
         cors: req.cors().cloned().map(cors_config_to_domain),
         tags: req.tags().to_vec(),
         priority: req.priority(),
         enabled: req.enabled(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +365,19 @@ fn window_to_domain(v: oagw_sdk::Window) -> model::Window {
     }
 }
 
+fn circuit_breaker_config_to_domain(
+    v: oagw_sdk::CircuitBreakerConfig,
+) -> model::CircuitBreakerConfig {
+    model::CircuitBreakerConfig {
+        sharing: sharing_mode_to_domain(v.sharing),
+        enabled: v.enabled,
+        failure_threshold: v.failure_threshold,
+        timeout_seconds: v.timeout_seconds,
+        success_threshold: v.success_threshold,
+        owner_id: None,
+    }
+}
+
 fn rate_limit_config_to_domain(v: oagw_sdk::RateLimitConfig) -> model::RateLimitConfig {
     model::RateLimitConfig {
         sharing: sharing_mode_to_domain(v.sharing),
@@ -390,7 +415,8 @@ fn rate_limit_config_to_domain(v: oagw_sdk::RateLimitConfig) -> model::RateLimit
         },
         cost: v.cost,
         response_headers: v.response_headers,
-        pool_owner_id: None,
+        shared_pool: None,
+        limit_owner_id: None,
     }
 }
 
@@ -435,26 +461,41 @@ fn cors_config_to_domain(v: oagw_sdk::CorsConfig) -> model::CorsConfig {
     }
 }
 
-fn http_method_to_domain(v: oagw_sdk::HttpMethod) -> model::HttpMethod {
-    match v {
+/// The SDK enum is `#[non_exhaustive]`: a method a newer SDK adds that this
+/// gateway does not route is refused, not dropped from the route.
+fn http_method_to_domain(v: oagw_sdk::HttpMethod) -> Result<model::HttpMethod, DomainError> {
+    Ok(match v {
         oagw_sdk::HttpMethod::Get => model::HttpMethod::Get,
         oagw_sdk::HttpMethod::Post => model::HttpMethod::Post,
         oagw_sdk::HttpMethod::Put => model::HttpMethod::Put,
         oagw_sdk::HttpMethod::Delete => model::HttpMethod::Delete,
         oagw_sdk::HttpMethod::Patch => model::HttpMethod::Patch,
-    }
+        oagw_sdk::HttpMethod::Head => model::HttpMethod::Head,
+        oagw_sdk::HttpMethod::Options => model::HttpMethod::Options,
+        _ => {
+            return Err(DomainError::validation_for(
+                "match.http.methods",
+                oagw_sdk::field::INVALID_VALUE,
+                "match.http.methods lists a method the gateway does not route",
+            ));
+        }
+    })
 }
 
-fn http_match_to_domain(v: oagw_sdk::HttpMatch) -> model::HttpMatch {
-    model::HttpMatch {
-        methods: v.methods.into_iter().map(http_method_to_domain).collect(),
+fn http_match_to_domain(v: oagw_sdk::HttpMatch) -> Result<model::HttpMatch, DomainError> {
+    Ok(model::HttpMatch {
+        methods: v
+            .methods
+            .into_iter()
+            .map(http_method_to_domain)
+            .collect::<Result<_, _>>()?,
         path: v.path,
         query_allowlist: v.query_allowlist,
         path_suffix_mode: match v.path_suffix_mode {
             oagw_sdk::PathSuffixMode::Disabled => model::PathSuffixMode::Disabled,
             oagw_sdk::PathSuffixMode::Append => model::PathSuffixMode::Append,
         },
-    }
+    })
 }
 
 fn grpc_match_to_domain(v: oagw_sdk::GrpcMatch) -> model::GrpcMatch {
@@ -464,11 +505,11 @@ fn grpc_match_to_domain(v: oagw_sdk::GrpcMatch) -> model::GrpcMatch {
     }
 }
 
-fn match_rules_to_domain(v: oagw_sdk::MatchRules) -> model::MatchRules {
-    model::MatchRules {
-        http: v.http.map(http_match_to_domain),
+fn match_rules_to_domain(v: oagw_sdk::MatchRules) -> Result<model::MatchRules, DomainError> {
+    Ok(model::MatchRules {
+        http: v.http.map(http_match_to_domain).transpose()?,
         grpc: v.grpc.map(grpc_match_to_domain),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +588,7 @@ fn upstream_to_sdk(u: model::Upstream) -> oagw_sdk::Upstream {
                 .collect(),
         }),
         rate_limit: u.rate_limit.map(rate_limit_config_to_sdk),
+        circuit_breaker: u.circuit_breaker.map(circuit_breaker_config_to_sdk),
         cors: u.cors.map(cors_config_to_sdk),
         tags: u.tags,
     }
@@ -568,6 +610,8 @@ fn route_to_sdk(r: model::Route) -> oagw_sdk::Route {
                         model::HttpMethod::Put => oagw_sdk::HttpMethod::Put,
                         model::HttpMethod::Delete => oagw_sdk::HttpMethod::Delete,
                         model::HttpMethod::Patch => oagw_sdk::HttpMethod::Patch,
+                        model::HttpMethod::Head => oagw_sdk::HttpMethod::Head,
+                        model::HttpMethod::Options => oagw_sdk::HttpMethod::Options,
                     })
                     .collect(),
                 path: h.path,
@@ -625,6 +669,16 @@ fn cors_config_to_sdk(v: model::CorsConfig) -> oagw_sdk::CorsConfig {
             .collect(),
         expose_headers: v.expose_headers,
         allow_credentials: v.allow_credentials,
+    }
+}
+
+fn circuit_breaker_config_to_sdk(v: model::CircuitBreakerConfig) -> oagw_sdk::CircuitBreakerConfig {
+    oagw_sdk::CircuitBreakerConfig {
+        sharing: sharing_mode_to_sdk(v.sharing),
+        enabled: v.enabled,
+        failure_threshold: v.failure_threshold,
+        timeout_seconds: v.timeout_seconds,
+        success_threshold: v.success_threshold,
     }
 }
 
@@ -734,6 +788,7 @@ mod tests {
             headers: None,
             plugins: None,
             rate_limit: None,
+            circuit_breaker: None,
             cors: None,
             tags: vec![],
             managed_by: model::ManagedBy::Api,
@@ -791,6 +846,7 @@ mod tests {
         let domain_err = DomainError::RequestTimeout {
             detail: "timed out".into(),
             instance: "/slow".into(),
+            dispatch: crate::domain::error::Dispatch::MaybeSent,
         };
         let canonical: CanonicalError = domain_err.into();
         assert!(matches!(canonical, CanonicalError::DeadlineExceeded { .. }));
@@ -988,7 +1044,7 @@ mod tests {
             &Unattended,
             &upstreams,
             &routes,
-            root,
+            Some(root),
         )
         .await
         .unwrap();
@@ -996,7 +1052,11 @@ mod tests {
         let selector = Arc::new(InvalidateRecorder::default());
         let dp = TestDpBuilder::new()
             .with_backend_selector(selector.clone())
-            .build_and_register(&hub, cp.clone());
+            .build_and_register(
+                &hub,
+                cp.clone(),
+                Arc::new(crate::domain::rate_limit::RateLimiter::new()),
+            );
         let gw = ServiceGatewayClientV1Facade::new(cp, dp, selector.clone());
         let ctx = provisioning_ctx(root).unwrap();
         let upstream_id = upstreams[0].request.id.unwrap();
@@ -1072,3 +1132,11 @@ mod tests {
         assert!(selector.0.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "shadowing_tests.rs"]
+mod shadowing_tests;
+
+#[cfg(test)]
+#[path = "limit_owner_tests.rs"]
+mod limit_owner_tests;

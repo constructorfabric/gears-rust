@@ -1,7 +1,8 @@
 //! In-process platform and tenant APIs over `RegistryService` (SPEC §10.1, D15, D17).
 //! Shares REST cursors/errors and domain validator tokens. Mutations read back accepted
 //! operations; read failures return Aborted with `operation_id` for same-key replay (D19).
-//! Contexts are unvalidated and record no principal (C2); publisher forwarding is Phase 9.
+//! In-process contexts are trusted by contract, not validated, and record no principal (C2);
+//! publisher forwarding is Phase 9.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,13 +25,13 @@ use crate::domain::caller::CallerContext;
 use crate::domain::cursor::{self, Binding};
 use crate::domain::enums::{
     EntityKind, LifecycleFilter, LifecycleStatus, OperationItemStatus, OperationKind,
-    OperationStatus,
+    OperationStatus, Ownership,
 };
 use crate::domain::error::LocalClientError;
 use crate::domain::key::EntityKey;
 use crate::domain::registry_service::{
-    BatchGetItem, DiscoveryQuery, EntityLookup, EntityRecord, MAX_KEY_LEN, OperationItemRecord,
-    OperationRecord, RegistryService, ServiceError,
+    BatchGetItem, DiscoveryQuery, EntityLookup, EntityRecord, OperationItemRecord, OperationRecord,
+    RegistryService, ServiceError,
 };
 use crate::domain::selection::{EntityField, FieldSelection};
 use crate::domain::validator::{IfNoneMatch, Validator};
@@ -51,10 +52,14 @@ impl LocalClient {
     /// The operation an accepted submit created, read back (D19).
     async fn read_back(
         &self,
-        caller: CallerContext<'_>,
+        ctx: &PlatformSecurityContext,
         operation_id: Uuid,
     ) -> Result<OperationRecord, CanonicalError> {
-        match self.service.operation(caller, operation_id).await {
+        match self
+            .service
+            .operation(CallerContext::Platform(ctx), operation_id)
+            .await
+        {
             Ok(Some(record)) => Ok(record),
             Ok(None) => Err(read_back_failed(operation_id, "it could not be found")),
             Err(e) => {
@@ -85,10 +90,9 @@ impl LocalClient {
         let mut reads = Vec::with_capacity(request.items.len());
         for item in request.items {
             let key = domain_key(&item.key);
-            let if_none_match = match &item.if_none_match {
-                Some(validator) => condition(validator)?,
-                None => None,
-            };
+            let if_none_match = item
+                .if_none_match_for(&request.projection)
+                .and_then(condition);
             asked.entry(key.clone()).or_insert(item.key);
             reads.push(BatchGetItem { key, if_none_match });
         }
@@ -118,6 +122,46 @@ impl LocalClient {
         })
         .await?;
         Ok(sdk::BatchGetEntitiesResponse(lookups))
+    }
+
+    /// Resolve each key to the registry's stored identity for either contract.
+    async fn batch_resolve(
+        &self,
+        caller: CallerContext<'_>,
+        keys: Vec<sdk::EntityKey>,
+    ) -> Result<HashMap<sdk::EntityKey, Option<sdk::EntityIdentity>>, CanonicalError> {
+        let domain_keys: Vec<EntityKey> = keys.iter().map(domain_key).collect();
+        let mut asked: HashMap<EntityKey, sdk::EntityKey> = HashMap::with_capacity(keys.len());
+        for (key, sdk_key) in domain_keys.iter().zip(keys) {
+            asked.entry(key.clone()).or_insert(sdk_key);
+        }
+
+        let results = self
+            .service
+            .batch_resolve(caller, &domain_keys)
+            .await
+            .map_err(CanonicalError::from)?;
+
+        let mut answered = HashMap::with_capacity(results.len());
+        for (key, identity) in results {
+            let Some(asked_key) = asked.remove(&key) else {
+                tracing::error!(unexpected_key = ?key, "types_registry batch resolution answered a key it was not asked");
+                return Err(CanonicalError::internal(
+                    "the registry could not match a batch resolution result",
+                )
+                .create());
+            };
+            let identity = identity
+                .map(|identity| {
+                    Ok::<_, CanonicalError>(sdk::EntityIdentity {
+                        gts_id: gts_id(&identity.gts_id)?,
+                        gts_uuid: identity.gts_uuid,
+                    })
+                })
+                .transpose()?;
+            answered.insert(asked_key, identity);
+        }
+        Ok(answered)
     }
 
     /// The discovery page both contracts serve.
@@ -189,6 +233,14 @@ impl PlatformTypesRegistryApi for LocalClient {
         self.batch_get(CallerContext::Platform(ctx), request).await
     }
 
+    async fn batch_resolve_identities(
+        &self,
+        ctx: &PlatformSecurityContext,
+        keys: Vec<sdk::EntityKey>,
+    ) -> Result<HashMap<sdk::EntityKey, Option<sdk::EntityIdentity>>, CanonicalError> {
+        self.batch_resolve(CallerContext::Platform(ctx), keys).await
+    }
+
     async fn list_entities(
         &self,
         ctx: &PlatformSecurityContext,
@@ -236,11 +288,8 @@ impl PlatformTypesRegistryApi for LocalClient {
             .await
             .map_err(CanonicalError::from)?;
         let operation_id = accepted.operation_id;
-        match operation_from(
-            self.read_back(CallerContext::Platform(ctx), operation_id)
-                .await?,
-        )
-        .map_err(|e| unrepresentable(operation_id, &e))?
+        match operation_from(self.read_back(ctx, operation_id).await?)
+            .map_err(|e| unrepresentable(operation_id, &e))?
         {
             sdk::Operation::Registration(operation) => Ok(operation),
             sdk::Operation::Deletion(_) => Err(wrong_kind(operation_id)),
@@ -282,11 +331,8 @@ impl PlatformTypesRegistryApi for LocalClient {
             .await
             .map_err(CanonicalError::from)?;
         let operation_id = accepted.operation_id;
-        match operation_from(
-            self.read_back(CallerContext::Platform(ctx), operation_id)
-                .await?,
-        )
-        .map_err(|e| unrepresentable(operation_id, &e))?
+        match operation_from(self.read_back(ctx, operation_id).await?)
+            .map_err(|e| unrepresentable(operation_id, &e))?
         {
             sdk::Operation::Deletion(operation) => Ok(operation),
             sdk::Operation::Registration(_) => Err(wrong_kind(operation_id)),
@@ -320,6 +366,14 @@ impl TypesRegistryApi for LocalClient {
         request: sdk::BatchGetEntitiesRequest,
     ) -> Result<sdk::BatchGetEntitiesResponse, CanonicalError> {
         self.batch_get(CallerContext::Tenant(ctx), request).await
+    }
+
+    async fn batch_resolve_identities(
+        &self,
+        ctx: &SecurityContext,
+        keys: Vec<sdk::EntityKey>,
+    ) -> Result<HashMap<sdk::EntityKey, Option<sdk::EntityIdentity>>, CanonicalError> {
+        self.batch_resolve(CallerContext::Tenant(ctx), keys).await
     }
 
     async fn list_entities(
@@ -365,17 +419,11 @@ fn corrupt(
     CanonicalError::internal("the registry could not represent a stored value").create()
 }
 
-/// SDK validator bytes become a domain token, bounded like a key. Oversized values
-/// are refused first; non-UTF-8 values cannot be issued tokens and cause an
-/// unconditional read (DESIGN §3.3).
-fn condition(validator: &sdk::Validator) -> Result<Option<IfNoneMatch>, CanonicalError> {
-    let bytes = validator.as_bytes();
-    if bytes.len() > MAX_KEY_LEN {
-        return Err(ServiceError::ValidatorTooLong { len: bytes.len() }.into());
-    }
-    Ok(std::str::from_utf8(bytes)
+/// Non-UTF-8 bytes cannot be an issued token and cause an unconditional read.
+fn condition(validator: &sdk::Validator) -> Option<IfNoneMatch> {
+    std::str::from_utf8(validator.as_bytes())
         .ok()
-        .map(|token| IfNoneMatch::Validators(vec![token.to_owned()])))
+        .map(|token| IfNoneMatch::Validators(vec![token.to_owned()]))
 }
 
 /// `u64` precondition to the service's `i64`; above `i64::MAX` cannot exist. Refused in
@@ -425,6 +473,7 @@ const fn domain_field(field: sdk::EntityField) -> EntityField {
         sdk::EntityField::GtsUuid => EntityField::GtsUuid,
         sdk::EntityField::Kind => EntityField::Kind,
         sdk::EntityField::LifecycleStatus => EntityField::LifecycleStatus,
+        sdk::EntityField::Ownership => EntityField::Ownership,
         sdk::EntityField::Origin => EntityField::Origin,
         sdk::EntityField::Content => EntityField::Content,
         sdk::EntityField::ResolvedSchema => EntityField::ResolvedSchema,
@@ -460,6 +509,14 @@ const fn sdk_lifecycle(status: LifecycleStatus) -> sdk::LifecycleStatus {
     match status {
         LifecycleStatus::Active => sdk::LifecycleStatus::Active,
         LifecycleStatus::Deleted => sdk::LifecycleStatus::Deleted,
+    }
+}
+
+const fn sdk_ownership(ownership: Ownership) -> sdk::Ownership {
+    match ownership {
+        Ownership::Global => sdk::Ownership::Global,
+        Ownership::ContextTenant => sdk::Ownership::ContextTenant,
+        Ownership::AncestorTenant => sdk::Ownership::AncestorTenant,
     }
 }
 
@@ -516,6 +573,7 @@ fn snapshot_from(record: EntityRecord) -> Result<sdk::Entity, CanonicalError> {
         gts_uuid: record.gts_uuid,
         kind: sdk_kind(record.kind),
         lifecycle_status: sdk_lifecycle(record.lifecycle_status),
+        ownership: sdk_ownership(record.ownership),
         origin: record
             .origin
             .map(|origin| {

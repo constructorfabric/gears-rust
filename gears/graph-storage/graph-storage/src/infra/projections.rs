@@ -14,9 +14,29 @@
 //! answers correctly — the regression is invisible without a test that reads
 //! the statement.
 
-use sea_orm::{QuerySelect, Select};
+use sea_orm::sea_query::Expr;
+use sea_orm::{EntityTrait, ExprTrait as _, QuerySelect, Select};
 
 use crate::infra::storage::entity::{edge, gts_type, node};
+
+/// What a purge needs of the node it removes: its id, the tenant its edges
+/// are deleted in, and whether it is already tombstoned.
+#[derive(Debug, sea_orm::FromQueryResult)]
+pub struct PurgeTarget {
+    pub id: i64,
+    pub tenant_id: uuid::Uuid,
+    pub created_at: time::OffsetDateTime,
+    pub deleted_at: Option<time::OffsetDateTime>,
+}
+
+pub fn purge_target_columns(query: Select<node::Entity>) -> Select<node::Entity> {
+    query
+        .select_only()
+        .column(node::Column::Id)
+        .column(node::Column::TenantId)
+        .column(node::Column::CreatedAt)
+        .column(node::Column::DeletedAt)
+}
 
 /// A node's identity: the key a producer addresses it by, and the id
 /// everything internal joins on.
@@ -94,13 +114,42 @@ pub fn type_traits_columns(query: Select<gts_type::Entity>) -> Select<gts_type::
         .column(gts_type::Column::EffectiveTraits)
 }
 
-/// An edge's own id and the two nodes it holds: what a delete needs to
-/// tombstone it and to check its endpoints are visible.
+/// An edge's storage id alone: what the edge listing orders and merges its
+/// two sides on before it reads any payload.
+#[derive(Debug, sea_orm::FromQueryResult)]
+pub struct EdgeId {
+    pub id: i64,
+}
+
+pub fn edge_id_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
+    query.select_only().column(edge::Column::Id)
+}
+
+/// An edge's key and payload: what a traversal that asked for edge payloads
+/// adds to the references the walk already built.
+#[derive(Debug, sea_orm::FromQueryResult)]
+pub struct EdgePayload {
+    pub edge_key: String,
+    pub payload: serde_json::Value,
+}
+
+pub fn edge_payload_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
+    query
+        .select_only()
+        .column(edge::Column::EdgeKey)
+        .column(edge::Column::Payload)
+}
+
+/// An edge's own id, the two nodes it holds and whether it is tombstoned:
+/// what a delete needs to tombstone it and to check its endpoints are
+/// visible, in one read, so a revive that commits after the read cannot
+/// change the answer halfway.
 #[derive(Debug, sea_orm::FromQueryResult)]
 pub struct EdgeEnds {
     pub id: i64,
     pub src_node_id: i64,
     pub dst_node_id: i64,
+    pub deleted_at: Option<time::OffsetDateTime>,
 }
 
 pub fn edge_ends_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
@@ -109,6 +158,7 @@ pub fn edge_ends_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
         .column(edge::Column::Id)
         .column(edge::Column::SrcNodeId)
         .column(edge::Column::DstNodeId)
+        .column(edge::Column::DeletedAt)
 }
 
 /// The scope that owns an edge, for a write that matched nothing to say
@@ -137,16 +187,21 @@ pub fn node_state_columns(query: Select<node::Entity>) -> Select<node::Entity> {
     query.select_only().column(node::Column::DeletedAt)
 }
 
-/// Whether an edge is tombstoned: what a delete that lost its
-/// compare-and-set asks, to tell a row already deleted from a key now held by
-/// another.
+/// Which row holds an edge key and whether it is tombstoned: what a delete
+/// that lost its compare-and-set asks, to tell a row already deleted, or
+/// deleted and revived, from a key now held by another row; and the ids a
+/// node delete tombstones its incident edges by.
 #[derive(Debug, sea_orm::FromQueryResult)]
 pub struct EdgeState {
+    pub id: i64,
     pub deleted_at: Option<time::OffsetDateTime>,
 }
 
 pub fn edge_state_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
-    query.select_only().column(edge::Column::DeletedAt)
+    query
+        .select_only()
+        .column(edge::Column::Id)
+        .column(edge::Column::DeletedAt)
 }
 
 /// A registered type without its schema.
@@ -190,14 +245,16 @@ pub fn endpoint_pair_columns(query: Select<edge::Entity>) -> Select<edge::Entity
 }
 
 /// What one hop needs of an edge: which edge, of which type, between which
-/// two nodes. Read per hop for every live incident edge, so its payload and
-/// audit columns were the widest thing on the traversal hot path.
+/// two nodes, and which of several same-typed relations it is (the
+/// discriminator). Read per hop for every live incident edge, so its payload
+/// and audit columns were the widest thing on the traversal hot path.
 #[derive(Debug, sea_orm::FromQueryResult)]
 pub struct EdgeHop {
     pub edge_key: String,
     pub gts_edge_type_id: i32,
     pub src_node_id: i64,
     pub dst_node_id: i64,
+    pub discriminator: Option<String>,
 }
 
 pub fn edge_hop_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
@@ -207,6 +264,66 @@ pub fn edge_hop_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
         .column(edge::Column::GtsEdgeTypeId)
         .column(edge::Column::SrcNodeId)
         .column(edge::Column::DstNodeId)
+        .column(edge::Column::Discriminator)
+}
+
+/// The node select a listing starts from: every column `NodeRow` and the
+/// listing's cursor read, and not the two wide ones.
+///
+/// `embedding` (a 384-lane vector, ~1.5 KiB) and `search_text` are returned
+/// by no listing, and reading them for every row of every page was most of a
+/// page's bytes on the wire (gears-rust #5043). They are selected as a typed
+/// `NULL` and an empty string instead, so the row still decodes as a
+/// `node::Model` -- the platform pager needs the entity's model, and the
+/// listing's cursor and envelope are built from it -- while the values a
+/// listing never looks at are not read from the table.
+pub fn node_listing_select() -> Select<node::Entity> {
+    narrow_node_columns(node::Entity::find())
+}
+
+/// Every `node` column but the two wide ones, which are selected as a typed
+/// `NULL` and an empty string so the row still decodes as a `node::Model`.
+fn narrow_node_columns(query: Select<node::Entity>) -> Select<node::Entity> {
+    use sea_orm::Iterable as _;
+    query
+        .select_only()
+        .columns(
+            node::Column::iter()
+                .filter(|c| !matches!(c, node::Column::Embedding | node::Column::SearchText)),
+        )
+        .column_as(Expr::cust("NULL::vector"), "embedding")
+        .column_as(Expr::val(""), "search_text")
+}
+
+/// A node as the view reads (`get_node`, hydration) decode it: the narrow
+/// model plus whether a vector is stored.
+///
+/// A `NodeView` says only `has_embedding` about the vector and nothing about
+/// the search text, so neither is read from the table: the model's two wide
+/// fields are the placeholders of [`narrow_node_columns`], and the flag is the
+/// database's answer to `embedding IS NOT NULL`. Hydrating a neighbourhood of
+/// 1 000 nodes no longer carries 1 000 vectors over the wire to test each for
+/// presence.
+#[derive(Debug)]
+pub struct NodeViewRow {
+    pub model: node::Model,
+    pub has_embedding: bool,
+}
+
+impl sea_orm::FromQueryResult for NodeViewRow {
+    fn from_query_result(res: &sea_orm::QueryResult, pre: &str) -> Result<Self, sea_orm::DbErr> {
+        Ok(Self {
+            model: node::Model::from_query_result(res, pre)?,
+            has_embedding: res.try_get(pre, "has_embedding")?,
+        })
+    }
+}
+
+pub fn node_view_columns(query: Select<node::Entity>) -> Select<node::Entity> {
+    narrow_node_columns(query).column_as(
+        Expr::col((node::Entity, node::Column::Embedding)).is_not_null(),
+        "has_embedding",
+    )
 }
 
 #[cfg(test)]
@@ -215,9 +332,9 @@ mod tests {
 
     use super::{
         edge, edge_ends_columns, edge_hop_columns, edge_owner_columns, edge_state_columns,
-        endpoint_pair_columns, gts_type, node, node_ident_columns, node_state_columns,
-        node_typed_columns, type_id_columns, type_meta_columns, type_name_columns,
-        type_traits_columns,
+        endpoint_pair_columns, gts_type, node, node_ident_columns, node_listing_select,
+        node_state_columns, node_typed_columns, node_view_columns, type_id_columns,
+        type_meta_columns, type_name_columns, type_traits_columns,
     };
 
     /// The columns no projection here may read, by entity. Each of them is
@@ -277,12 +394,56 @@ mod tests {
     }
 
     #[test]
-    fn an_edge_hop_reads_four_columns() {
+    fn an_edge_hop_reads_five_columns() {
         holds(
             &rendered(&edge_hop_columns(edge::Entity::find())),
             &WIDE_EDGE,
-            &["edge_key", "gts_edge_type_id", "src_node_id", "dst_node_id"],
+            &[
+                "edge_key",
+                "gts_edge_type_id",
+                "src_node_id",
+                "dst_node_id",
+                "discriminator",
+            ],
         );
+    }
+
+    #[test]
+    fn a_listing_reads_neither_the_vector_nor_the_search_text() {
+        let sql = rendered(&node_listing_select());
+        for wide in ["\"node\".\"embedding\"", "\"node\".\"search_text\""] {
+            assert!(!sql.contains(wide), "must not read {wide}: {sql}");
+        }
+        for want in ["node_key", "payload", "version", "updated_at"] {
+            assert!(sql.contains(want), "needs `{want}`: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_view_read_tests_the_vector_for_presence_and_reads_no_search_text() {
+        let sql = rendered(&node_view_columns(node::Entity::find()));
+        assert!(
+            !sql.contains("\"node\".\"search_text\""),
+            "must not read the search text: {sql}"
+        );
+        assert_eq!(
+            sql.matches("\"node\".\"embedding\"").count(),
+            1,
+            "the vector is named once, inside the presence test: {sql}"
+        );
+        assert!(
+            sql.contains("\"node\".\"embedding\" IS NOT NULL AS \"has_embedding\""),
+            "the presence is computed by the database: {sql}"
+        );
+        for want in [
+            "node_key",
+            "payload",
+            "version",
+            "updated_at",
+            "deleted_by_subject_id",
+        ] {
+            assert!(sql.contains(want), "needs `{want}`: {sql}");
+        }
     }
 
     #[test]
@@ -301,20 +462,20 @@ mod tests {
     }
 
     #[test]
-    fn an_edges_ends_read_three_columns() {
+    fn an_edges_ends_read_four_columns() {
         holds(
             &rendered(&edge_ends_columns(edge::Entity::find())),
             &WIDE_EDGE,
-            &["id", "src_node_id", "dst_node_id"],
+            &["id", "src_node_id", "dst_node_id", "deleted_at"],
         );
     }
 
     #[test]
-    fn an_edges_state_reads_one_column() {
+    fn an_edges_state_reads_two_columns() {
         holds(
             &rendered(&edge_state_columns(edge::Entity::find())),
             &WIDE_EDGE,
-            &["deleted_at"],
+            &["id", "deleted_at"],
         );
     }
 

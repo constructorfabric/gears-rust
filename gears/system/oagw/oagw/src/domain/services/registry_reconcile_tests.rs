@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use credstore_sdk::CredStoreClientV1;
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
 use tokio_util::sync::CancellationToken;
+use toolkit_db::test_support::{QueryKind, QueryRecorder};
 use toolkit_db::{DBProvider, Db};
 use tracing_test::traced_test;
 use uuid::Uuid;
@@ -24,10 +25,10 @@ use crate::domain::model::{
 use crate::domain::ports::metric_labels::provisioning_reason as why;
 use crate::domain::repo::{
     RegistryRowRepository, RegistryState, RegistryStateStore, RepositoryError, RouteRepository,
-    UpstreamRepository,
+    Tags, UpstreamRepository,
 };
 use crate::domain::services::registry_state::{
-    Gate, LEASE_POLL, LEASE_TTL, RunOutcome, content_hash, gated_reconcile,
+    Gate, LEASE_POLL, LEASE_TTL, RegistryInputs, RunOutcome, content_hash, gated_reconcile,
 };
 use crate::domain::services::{
     ControlPlaneService, ControlPlaneServiceImpl, RegistryProvisionerImpl,
@@ -37,7 +38,13 @@ use crate::domain::test_support::{
     ErroringCredStore, MockCredStoreClient, MockTenantResolverClient, ProvisioningMetrics,
     UnauthorizedTenantResolver, UnavailableStorage, allow_all_enforcer,
 };
+use crate::infra::proxy_cache::testing::CacheMetrics;
+use crate::infra::proxy_cache::{
+    CachedProxyConfigReader, FlushingRegistryRowRepo, FlushingRouteRepo, FlushingUpstreamRepo,
+    ProxyConfigCache, WriteHook,
+};
 use crate::infra::storage::registry_state_in_memory::InMemoryRegistryStateStore;
+use crate::infra::storage::testing::recorded_sqlite;
 use crate::infra::storage::{
     DbRegistryRowRepo, DbRegistryStateStore, DbRouteRepo, DbUpstreamRepo, InMemoryRegistryRowRepo,
     InMemoryRouteRepo, InMemoryUpstreamRepo,
@@ -66,6 +73,7 @@ pub(crate) fn upstream_at(tenant_id: Uuid, host: &str) -> ProvisionedUpstream {
             headers: None,
             plugins: None,
             rate_limit: None,
+            circuit_breaker: None,
             cors: None,
             tags: vec![],
             enabled: true,
@@ -228,9 +236,194 @@ fn planes_guarded(
         allow_all_enforcer(),
         credstore,
         Arc::new(ssrf),
+        None,
     ));
     let provisioner = Arc::new(RegistryProvisionerImpl::new(cp.clone(), stores.rows));
     (cp, provisioner)
+}
+
+/// One proxy lookup: the tenant, the alias, and the method and path to
+/// match, if any.
+pub(crate) type Lookup<'a> = (Uuid, &'a str, Option<(&'a str, &'a str)>);
+
+/// What a lookup resolves to, as a comparable value: the effective upstream
+/// and route, or the error.
+pub(crate) type Resolved = Result<(Upstream, Option<Route>), Failed>;
+
+/// A lookup's error, kept typed so a test can match its variant.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Failed(pub(crate) crate::domain::error::DomainError);
+
+/// Whether `answer` is "not found": no upstream with the alias, or no route.
+pub(crate) fn is_not_found(answer: &Resolved) -> bool {
+    matches!(
+        answer,
+        Err(Failed(crate::domain::error::DomainError::NotFound { .. }))
+    )
+}
+
+/// Whether `answer` is "disabled": the visible upstreams are all disabled.
+pub(crate) fn is_disabled(answer: &Resolved) -> bool {
+    matches!(
+        answer,
+        Err(Failed(
+            crate::domain::error::DomainError::UpstreamDisabled { .. }
+        ))
+    )
+}
+
+/// A Control Plane and its registry write path wired as the gear wires them
+/// on a database (ADR-0020): proxy resolution reads through a proxy
+/// configuration cache, and every write evicts from it. `uncached` reads
+/// the same store directly; the store's statements are recorded.
+pub(crate) struct CachedPlanes {
+    pub(crate) cp: Arc<ControlPlaneServiceImpl>,
+    pub(crate) provisioner: Arc<RegistryProvisionerImpl>,
+    pub(crate) uncached: Arc<ControlPlaneServiceImpl>,
+    /// The hook its writes go through (holding the cache), to connect them
+    /// to a cluster change log.
+    #[cfg(feature = "cluster")]
+    pub(crate) hook: WriteHook,
+    /// What its cache records.
+    #[cfg(feature = "cluster")]
+    pub(crate) metrics: Arc<CacheMetrics>,
+    recorder: QueryRecorder,
+}
+
+impl CachedPlanes {
+    /// On a fresh recorded `SQLite` database, over the tenants `tenants`.
+    pub(crate) async fn new(tenants: Arc<dyn TenantResolverClient>) -> Self {
+        let (db, recorder) = recorded_sqlite().await;
+        Self::over(Stores::new(Backend::Db(db)), recorder, tenants)
+    }
+
+    /// Over `stores`, whose statements `recorder` records.
+    pub(crate) fn over(
+        stores: Stores,
+        recorder: QueryRecorder,
+        tenants: Arc<dyn TenantResolverClient>,
+    ) -> Self {
+        Self::with_ttl(stores, recorder, tenants, Duration::from_secs(60))
+    }
+
+    /// [`over`](Self::over), with cache entries living for `ttl` and no
+    /// stale entries served.
+    pub(crate) fn with_ttl(
+        stores: Stores,
+        recorder: QueryRecorder,
+        tenants: Arc<dyn TenantResolverClient>,
+        ttl: Duration,
+    ) -> Self {
+        Self::with_lifetimes(stores, recorder, tenants, ttl, Duration::ZERO)
+    }
+
+    /// [`over`](Self::over), with cache entries fresh for `ttl` and served
+    /// stale for `max_stale` more when their reload fails.
+    pub(crate) fn with_lifetimes(
+        stores: Stores,
+        recorder: QueryRecorder,
+        tenants: Arc<dyn TenantResolverClient>,
+        ttl: Duration,
+        max_stale: Duration,
+    ) -> Self {
+        let credstore: Arc<dyn CredStoreClientV1> = Arc::new(MockCredStoreClient::empty());
+        let metrics = Arc::new(CacheMetrics::default());
+        let cache = Arc::new(ProxyConfigCache::new(ttl, max_stale, 100, metrics.clone()));
+        let reader = CachedProxyConfigReader::new(
+            Arc::clone(&cache),
+            stores.upstreams.clone(),
+            stores.routes.clone(),
+        );
+        let hook = WriteHook::new(cache);
+        let cp = Arc::new(ControlPlaneServiceImpl::new(
+            Arc::new(FlushingUpstreamRepo::new(
+                stores.upstreams.clone(),
+                hook.clone(),
+            )),
+            Arc::new(FlushingRouteRepo::new(stores.routes.clone(), hook.clone())),
+            tenants.clone(),
+            allow_all_enforcer(),
+            credstore.clone(),
+            Arc::new(SsrfGuard::disabled()),
+            Some(Arc::new(reader)),
+        ));
+        let provisioner = Arc::new(RegistryProvisionerImpl::new(
+            cp.clone(),
+            Arc::new(FlushingRegistryRowRepo::new(
+                stores.rows.clone(),
+                hook.clone(),
+            )),
+        ));
+        let (uncached, _) = planes_over(stores, tenants, credstore);
+        Self {
+            cp,
+            provisioner,
+            uncached,
+            #[cfg(feature = "cluster")]
+            hook,
+            #[cfg(feature = "cluster")]
+            metrics,
+            recorder,
+        }
+    }
+
+    /// `SELECT`s the store has run so far.
+    pub(crate) fn selects(&self) -> usize {
+        self.recorder
+            .events()
+            .iter()
+            .filter(|e| e.kind == QueryKind::Select)
+            .count()
+    }
+
+    /// Resolve `lookup` through the cache, and check that the answer is
+    /// cached: a second lookup answers the same and runs no `SELECT`.
+    pub(crate) async fn cached(&self, lookup: Lookup<'_>) -> Resolved {
+        let first = resolve(&self.cp, lookup).await;
+        let selects = self.selects();
+        let second = resolve(&self.cp, lookup).await;
+        assert_eq!(self.selects(), selects, "{lookup:?} is cached");
+        assert_eq!(second, first, "{lookup:?}");
+        second
+    }
+
+    /// Run `write` and check that the next lookups through the cache see
+    /// it: before `write` each lookup's answer is cached; after it, each
+    /// answers as without the cache, and differently from before.
+    pub(crate) async fn assert_sees<T>(
+        &self,
+        name: &str,
+        lookups: &[Lookup<'_>],
+        write: impl AsyncFnOnce() -> T,
+    ) -> T {
+        let mut before = Vec::with_capacity(lookups.len());
+        for &lookup in lookups {
+            before.push(self.cached(lookup).await);
+        }
+        let written = write().await;
+        for (&lookup, before) in lookups.iter().zip(before) {
+            let after = resolve(&self.cp, lookup).await;
+            assert_eq!(
+                after,
+                resolve(&self.uncached, lookup).await,
+                "{name}: {lookup:?} through the cache"
+            );
+            assert_ne!(after, before, "{name} changes {lookup:?}");
+        }
+        written
+    }
+}
+
+/// What `cp` resolves `lookup` to, without tags.
+pub(crate) async fn resolve(
+    cp: &ControlPlaneServiceImpl,
+    (tenant, alias, target): Lookup<'_>,
+) -> Resolved {
+    let ctx = provisioning_ctx(tenant).expect("security context");
+    let chain = cp.build_tenant_chain(&ctx).await.map_err(Failed)?;
+    cp.resolve_alias(&ctx, &chain, alias, target, Tags::Skip)
+        .await
+        .map_err(Failed)
 }
 
 /// A Control Plane and its registry write path in memory, one tenant.
@@ -307,7 +500,7 @@ impl Fixture {
             &Unattended,
             upstreams,
             routes,
-            root,
+            Some(root),
         )
         .await
     }
@@ -467,6 +660,7 @@ reconcile_cases!(
     api_writes_to_registry_rows_are_rejected,
     a_lease_lost_inside_the_upstream_pass_leaves_the_rest_to_the_next_run,
     a_lease_lost_after_the_upstream_pass_leaves_the_routes_to_the_next_run,
+    a_lease_lost_during_the_read_under_the_lease_writes_nothing,
     a_shutdown_inside_the_route_pass_leaves_the_rest_to_the_next_run,
 );
 
@@ -748,7 +942,7 @@ async fn a_hierarchy_rejection_skips_and_the_old_config_serves(b: Backend) {
     );
     let mut ancestor = upstream_at(root, "api.example.com").request;
     ancestor.auth = Some(AuthConfig {
-        plugin_type: "apikey".into(),
+        plugin_type: crate::domain::gts_helpers::NOOP_AUTH_PLUGIN_ID.into(),
         sharing: SharingMode::Enforce,
         config: None,
     });
@@ -762,7 +956,7 @@ async fn a_hierarchy_rejection_skips_and_the_old_config_serves(b: Backend) {
     );
 
     upstreams[0].request.auth = Some(AuthConfig {
-        plugin_type: "apikey".into(),
+        plugin_type: crate::domain::gts_helpers::NOOP_AUTH_PLUGIN_ID.into(),
         sharing: SharingMode::Inherit,
         config: None,
     });
@@ -862,8 +1056,8 @@ async fn the_content_check_skips_bad_instances_and_keeps_their_rows(b: Backend) 
 /// ADR-0018: PERS-PROV-002.
 async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
     use crate::domain::model::{
-        BudgetConfig, BudgetMode, CorsConfig, RateLimitAlgorithm, RateLimitConfig, RateLimitScope,
-        RateLimitStrategy, SustainedRate, Window,
+        BudgetConfig, BudgetMode, CorsConfig, PluginBinding, PluginsConfig, RateLimitAlgorithm,
+        RateLimitConfig, RateLimitScope, RateLimitStrategy, SustainedRate, Window,
     };
     use crate::domain::ssrf::SsrfPolicy;
 
@@ -875,7 +1069,17 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
     let f = Fixture::guarded(b, ssrf);
     let root = Uuid::new_v4();
     let good = upstream_at(root, "good.example.com");
-    let hosts = ["ssrf", "cors", "budget", "secret"].map(|h| format!("{h}.example.com"));
+    let hosts = [
+        "ssrf",
+        "cors",
+        "budget",
+        "secret",
+        "plain",
+        "plugin",
+        "zero-rate",
+        "tag",
+    ]
+    .map(|h| format!("{h}.example.com"));
     let mut bad = hosts.map(|host| upstream_at(root, &host));
     let mut bad_cors_route = route_on(&good, "/cors");
     let mut upstreams = vec![good.clone()];
@@ -897,7 +1101,7 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
         expose_headers: vec![],
         allow_credentials: true,
     };
-    let [ssrf, cors, budget, secret] = &mut bad;
+    let [ssrf, cors, budget, secret, plain, plugin, zero_rate, tag] = &mut bad;
     set_host(ssrf, "denied.example.com");
     cors.request.cors = Some(wildcard_with_credentials.clone());
     budget.request.rate_limit = Some(RateLimitConfig {
@@ -917,10 +1121,11 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
         strategy: RateLimitStrategy::Reject,
         cost: 1,
         response_headers: false,
-        pool_owner_id: None,
+        shared_pool: None,
+        limit_owner_id: None,
     });
     secret.request.auth = Some(AuthConfig {
-        plugin_type: "apikey".into(),
+        plugin_type: crate::domain::gts_helpers::APIKEY_AUTH_PLUGIN_ID.into(),
         sharing: SharingMode::Private,
         config: Some(
             [
@@ -930,6 +1135,33 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
             .into(),
         ),
     });
+    // The checks of #4974: plain HTTP while the gear does not allow it, an
+    // unimplemented plugin, a zero rate, a tag outside the pattern.
+    plain.request.server.endpoints[0].scheme = Scheme::Http;
+    plugin.request.plugins = Some(PluginsConfig {
+        sharing: SharingMode::Private,
+        items: vec![PluginBinding {
+            plugin_ref: crate::domain::gts_helpers::TIMEOUT_GUARD_PLUGIN_ID.into(),
+            config: Default::default(),
+        }],
+    });
+    zero_rate.request.rate_limit = Some(RateLimitConfig {
+        sharing: SharingMode::Private,
+        algorithm: RateLimitAlgorithm::TokenBucket,
+        sustained: SustainedRate {
+            rate: 0,
+            window: Window::Second,
+        },
+        burst: None,
+        budget: None,
+        scope: RateLimitScope::Tenant,
+        strategy: RateLimitStrategy::Reject,
+        cost: 1,
+        response_headers: false,
+        shared_pool: None,
+        limit_owner_id: None,
+    });
+    tag.request.tags = vec!["LLM".into()];
     bad_cors_route.request.cors = Some(wildcard_with_credentials);
     let mut no_id = route_on(&good, "/no-id");
     no_id.request.id = None;
@@ -939,7 +1171,11 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
         "blocked by SSRF protection",
         "allow_credentials",
         "budget.total is required",
-        "invalid secret_ref",
+        "invalid credential reference",
+        "only HTTPS endpoints are permitted",
+        "is not implemented",
+        "rate_limit.sustained.rate must be at least 1",
+        "must match ^[a-z0-9_-]+$",
     ]) {
         let e = f
             .provisioner
@@ -959,7 +1195,7 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
         (
             Tally {
                 unchanged: 1,
-                failed: 4,
+                failed: 8,
                 ..NONE
             },
             Tally {
@@ -974,6 +1210,10 @@ async fn every_kind_of_bad_content_is_skipped_and_keeps_its_row(b: Backend) {
         vec![
             failure("route", why::INVALID_INSTANCE),
             failure("route", why::INVALID_REQUEST),
+            failure("upstream", why::INVALID_REQUEST),
+            failure("upstream", why::INVALID_REQUEST),
+            failure("upstream", why::INVALID_REQUEST),
+            failure("upstream", why::INVALID_REQUEST),
             failure("upstream", why::INVALID_REQUEST),
             failure("upstream", why::INVALID_REQUEST),
             failure("upstream", why::INVALID_REQUEST),
@@ -1403,7 +1643,7 @@ fn with_secret(root: Uuid) -> ProvisionedUpstream {
     config.insert("header".into(), "authorization".into());
     config.insert("secret_ref".into(), "cred://key".into());
     u.request.auth = Some(AuthConfig {
-        plugin_type: "apikey".into(),
+        plugin_type: crate::domain::gts_helpers::APIKEY_AUTH_PLUGIN_ID.into(),
         sharing: SharingMode::Private,
         config: Some(config),
     });
@@ -1756,6 +1996,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::DownstreamError {
                 detail: d(),
                 instance: i(),
+                dispatch: crate::domain::error::Dispatch::MaybeSent,
             },
             None,
         ),
@@ -1763,6 +2004,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::LinkUnavailable {
                 detail: d(),
                 instance: i(),
+                dispatch: crate::domain::error::Dispatch::NotSent,
             },
             None,
         ),
@@ -1770,6 +2012,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::CircuitBreakerOpen {
                 detail: d(),
                 instance: i(),
+                retry_after: std::time::Duration::from_secs(1),
             },
             None,
         ),
@@ -1777,6 +2020,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::ConnectionTimeout {
                 detail: d(),
                 instance: i(),
+                dispatch: crate::domain::error::Dispatch::NotSent,
             },
             None,
         ),
@@ -1784,6 +2028,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::RequestTimeout {
                 detail: d(),
                 instance: i(),
+                dispatch: crate::domain::error::Dispatch::MaybeSent,
             },
             None,
         ),
@@ -1795,9 +2040,24 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             None,
         ),
         (
+            DomainError::IdpUnavailable {
+                detail: d(),
+                instance: i(),
+            },
+            None,
+        ),
+        (
+            DomainError::IdpInvalidResponse {
+                detail: d(),
+                instance: i(),
+            },
+            None,
+        ),
+        (
             DomainError::StreamAborted {
                 detail: d(),
                 instance: i(),
+                dispatch: crate::domain::error::Dispatch::MaybeSent,
             },
             None,
         ),
@@ -1805,6 +2065,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::ProtocolError {
                 detail: d(),
                 instance: i(),
+                dispatch: crate::domain::error::Dispatch::MaybeSent,
             },
             None,
         ),
@@ -1812,6 +2073,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::Forbidden {
                 reason: oagw_sdk::reason::permission::TENANT_RESOLVER_UNAUTHORIZED.to_owned(),
                 detail: d(),
+                entity: crate::domain::error::DeniedOn::Proxy,
             },
             None,
         ),
@@ -1819,6 +2081,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
             DomainError::Forbidden {
                 reason: "policy".to_owned(),
                 detail: d(),
+                entity: crate::domain::error::DeniedOn::Proxy,
             },
             Some(why::FORBIDDEN),
         ),
@@ -1847,6 +2110,7 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
         ),
         (
             DomainError::SecretRefNotAccessible {
+                field: "auth.config.secret_ref",
                 detail: d(),
                 instance: i(),
             },
@@ -2109,9 +2373,7 @@ async fn stopped_gated_run(b: Backend, stop: Stop, at: usize, written: (usize, u
                 &*f.provisioner,
                 &f.metrics,
                 &cancel,
-                upstreams,
-                routes,
-                root,
+                &RegistryInputs::fixed(upstreams, routes, Some(root)),
             )
             .await
             .unwrap()
@@ -2159,24 +2421,29 @@ async fn stopped_gated_run(b: Backend, stop: Stop, at: usize, written: (usize, u
     );
     assert_eq!(
         inner.read().await.unwrap().content_hash,
-        Some(content_hash(&upstreams, &routes, root))
+        Some(content_hash(&upstreams, &routes, Some(root)).unwrap())
     );
 }
 
-// Renewals of `two_and_two` on an empty store: 1 after the (no) route
-// removals, 2 and 3 before the upstream writes, 4 after the upstream pass,
-// 5 and 6 before the route writes, 7 after the route pass.
+// Renewals of `two_and_two` on an empty store: 1 after the read under the
+// lease, 2 after the (no) route removals, 3 and 4 before the upstream
+// writes, 5 after the upstream pass, 6 and 7 before the route writes, 8
+// after the route pass.
+
+async fn a_lease_lost_during_the_read_under_the_lease_writes_nothing(b: Backend) {
+    stopped_gated_run(b, Stop::LeaseLost, 1, (0, 0)).await;
+}
 
 async fn a_lease_lost_inside_the_upstream_pass_leaves_the_rest_to_the_next_run(b: Backend) {
-    stopped_gated_run(b, Stop::LeaseLost, 3, (1, 0)).await;
+    stopped_gated_run(b, Stop::LeaseLost, 4, (1, 0)).await;
 }
 
 async fn a_lease_lost_after_the_upstream_pass_leaves_the_routes_to_the_next_run(b: Backend) {
-    stopped_gated_run(b, Stop::LeaseLost, 4, (2, 0)).await;
+    stopped_gated_run(b, Stop::LeaseLost, 5, (2, 0)).await;
 }
 
 async fn a_shutdown_inside_the_route_pass_leaves_the_rest_to_the_next_run(b: Backend) {
-    stopped_gated_run(b, Stop::Shutdown, 5, (2, 1)).await;
+    stopped_gated_run(b, Stop::Shutdown, 6, (2, 1)).await;
 }
 
 /// Two upstreams with one route each.
@@ -2201,7 +2468,7 @@ async fn stop_after(b: Backend, writes: usize, written: (usize, usize)) {
         &StopAfter::writes(writes),
         &upstreams,
         &routes,
-        root,
+        Some(root),
     )
     .await
     .unwrap();
@@ -2390,7 +2657,7 @@ async fn a_stop_after_a_moving_routes_delete_leaves_the_rest_to_the_next_run(b: 
         &StopAfter::writes(1),
         &upstreams,
         &routes,
-        root,
+        Some(root),
     )
     .await
     .unwrap();
@@ -2537,6 +2804,12 @@ impl RouteRepository for FailingRoutes {
         self.0
             .find_matching_in_tenants(tenant_chain, upstream_ids, method, path, tags)
             .await
+    }
+    async fn list_proxy_routes(
+        &self,
+        upstreams: &[crate::domain::repo::RowKey],
+    ) -> Result<Vec<(crate::domain::repo::RowKey, Vec<Route>)>, RepositoryError> {
+        self.0.list_proxy_routes(upstreams).await
     }
     async fn update(&self, route: Route) -> Result<Route, RepositoryError> {
         self.0.update(route).await
@@ -2690,4 +2963,96 @@ async fn a_hung_write_aborts_the_run_after_the_call_timeout() {
         f.upstream(root, id(&upstreams[0])).await.is_some(),
         "phase 4 ran before the hang"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The proxy configuration cache (ADR-0020)
+// ---------------------------------------------------------------------------
+
+/// Every reconcile write is seen by the next lookup through the cache:
+/// creates, upstream and route updates, a route move, and the removal,
+/// whose upstreams go through `delete_upstream_if_unused` (a route delete
+/// evicts no alias entry, so the alias lookups see only that).
+///
+/// ADR-0020: CACHE-FRESH-002.
+#[tokio::test]
+async fn reconcile_writes_are_seen_through_the_proxy_cache() {
+    let root = Uuid::new_v4();
+    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let metrics = ProvisioningMetrics::default();
+    let run = async |upstreams: &[ProvisionedUpstream], routes: &[ProvisionedRoute]| {
+        let counts = reconcile_registry(
+            &*f.provisioner,
+            &metrics,
+            &Unattended,
+            upstreams,
+            routes,
+            Some(root),
+        )
+        .await
+        .unwrap();
+        assert!(counts.is_clean(), "{counts:?}");
+    };
+    let (mut upstreams, mut routes) = registry_instances(root);
+    let other = upstream_at(root, "other.example.com");
+    upstreams.push(other.clone());
+    let (v1, v2) = (Some(("POST", "/v1")), Some(("POST", "/v2")));
+    let api = |target| (root, "api.example.com", target);
+    let moved_to = |target| (root, "other.example.com", target);
+
+    f.assert_sees(
+        "create",
+        &[api(None), api(v1), moved_to(None)],
+        async || run(&upstreams, &routes).await,
+    )
+    .await;
+
+    upstreams[0].request.enabled = false;
+    f.assert_sees("upstream update", &[api(None), api(v1)], async || {
+        run(&upstreams, &routes).await;
+    })
+    .await;
+    upstreams[0].request.enabled = true;
+    run(&upstreams, &routes).await;
+
+    set_path(&mut routes[0], "/v2");
+    f.assert_sees("route update", &[api(v1), api(v2)], async || {
+        run(&upstreams, &routes).await;
+    })
+    .await;
+
+    routes[0].request.upstream_id = id(&other);
+    f.assert_sees("route move", &[api(v2), moved_to(v2)], async || {
+        run(&upstreams, &routes).await;
+    })
+    .await;
+
+    f.assert_sees("removal", &[api(None), moved_to(None)], async || {
+        run(&[], &[]).await;
+    })
+    .await;
+}
+
+#[test]
+fn changed_nothing_only_for_a_clean_run_without_writes() {
+    let mut counts = ProvisioningCounts::default();
+    counts.upstreams.unchanged = 2;
+    counts.routes.unchanged = 3;
+    assert!(counts.changed_nothing());
+
+    for change in [
+        |c: &mut ProvisioningCounts| c.upstreams.created = 1,
+        |c: &mut ProvisioningCounts| c.upstreams.updated = 1,
+        |c: &mut ProvisioningCounts| c.upstreams.removed = 1,
+        |c: &mut ProvisioningCounts| c.upstreams.kept = 1,
+        |c: &mut ProvisioningCounts| c.routes.created = 1,
+        |c: &mut ProvisioningCounts| c.routes.updated = 1,
+        |c: &mut ProvisioningCounts| c.routes.removed = 1,
+        |c: &mut ProvisioningCounts| c.routes.failed = 1,
+        |c: &mut ProvisioningCounts| c.stopped = true,
+    ] {
+        let mut changed = ProvisioningCounts::default();
+        change(&mut changed);
+        assert!(!changed.changed_nothing(), "{changed:?}");
+    }
 }

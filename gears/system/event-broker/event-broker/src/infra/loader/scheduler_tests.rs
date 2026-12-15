@@ -49,14 +49,16 @@ fn event(sequence: i64) -> Event {
             "gts.cf.core.events.event.v1~x.eb.o.created.v1~",
         ),
         topic: topic(),
-        tenant_id: Uuid::nil(),
+        subject_tenant: Uuid::nil(),
         source: "scheduler".to_owned(),
         subject: "order".to_owned(),
         subject_type: gts::GtsTypeId::new("order"),
+        subject_owner: None,
         occurred_at: Utc::now(),
         trace_parent: None,
         data: json!({ "n": sequence }),
         meta: None,
+        ingest: None,
         partition: Some(0),
         sequence: Some(sequence),
         sequence_time: None,
@@ -270,7 +272,7 @@ async fn the_pool_bounds_how_many_fetches_run_at_once() {
     drop(readers);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_event_not_yet_visible_is_found_by_a_later_poll() {
     // The notification outruns the backend: the event is appended but cannot be
     // read for another 30ms.

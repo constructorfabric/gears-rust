@@ -7,14 +7,13 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use chrono::Utc;
 use event_broker::test_support::StaticTypesRegistry;
 use event_broker_sdk::{
-    ConsumerBuilder, ConsumerGroupRef, Event, Fallback, GtsTypeId, InMemoryOffsetManager, gts_id,
+    Ack, ConsumerBuilder, ConsumerGroupRef, EventV1, Fallback, GtsTypeId, InMemoryOffsetManager,
+    gts_id,
 };
 use serde_json::json;
 use toolkit_stable_hash::murmur3_x86_32;
-use uuid::Uuid;
 
 use super::common::{SHOWCASE_SUBJECT_TYPE, fixture_from_catalog, topic};
 use super::doubles::BatchScopeRecorder;
@@ -69,6 +68,9 @@ async fn runtime_dispatch_never_mixes_topics_or_partitions_in_handler_batches() 
     let violations = recorder.violations.clone();
 
     let handle = ConsumerBuilder::new(fx.broker.clone())
+        .subject_tenant(fx.ctx.subject_tenant_id())
+        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+        .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("batch-scope"))
         .topics([topic(ORDERS_TOPIC), topic(PAYMENTS_TOPIC)])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
@@ -78,7 +80,7 @@ async fn runtime_dispatch_never_mixes_topics_or_partitions_in_handler_batches() 
         .expect("consumer starts");
 
     for _ in 0..100 {
-        if handle.subscription_ids().len() == 1 {
+        if handle.subscriptions().len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -91,25 +93,18 @@ async fn runtime_dispatch_never_mixes_topics_or_partitions_in_handler_batches() 
         (PAYMENTS_EVENT, &on_partition_0),
         (PAYMENTS_EVENT, &on_partition_1),
     ] {
+        let event = EventV1::builder_for(
+            GtsTypeId::try_new(event_type_id).expect("valid event type"),
+            json!({}),
+        )
+        .subject_tenant(fx.ctx.subject_tenant_id())
+        .source("runtime.dispatch.test")
+        .subject(subject.clone())
+        .subject_type_of(subject_type.clone())
+        .build()
+        .expect("a valid event");
         fx.broker
-            .publish(
-                &fx.ctx,
-                &Event {
-                    id: Uuid::new_v4(),
-                    type_id: GtsTypeId::try_new(event_type_id).expect("valid event type"),
-                    tenant_id: fx.ctx.subject_tenant_id(),
-                    source: "runtime.dispatch.test".to_owned(),
-                    subject: subject.clone(),
-                    subject_type: subject_type.clone(),
-                    occurred_at: Utc::now(),
-                    trace_parent: None,
-                    data: Some(json!({})),
-                    partition: None,
-                    sequence: None,
-                    sequence_time: None,
-                    meta: None,
-                },
-            )
+            .publish(&fx.ctx, &event, Ack::Accepted)
             .await
             .expect("event published");
     }

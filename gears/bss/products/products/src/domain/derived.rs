@@ -6,7 +6,7 @@
 //! `name` set at the create, and versions 1, 2, … each holding one immutable declaration. The rules
 //! of a declaration are the SDK's ([`derived::validate`]); this module turns its typed refusal into
 //! the door's 400 `DERIVED_DECLARATION_INVALID`, which names the rule. A version stores the SHA-256
-//! of the SDK's canonical bytes, taken here through `aws-lc-rs` (lint DE0708), and nothing ever
+//! of the SDK's canonical bytes, taken here through the toolkit-security facade, and nothing ever
 //! recomputes it: the stored digest is what pricing pins (P-D-229 decision 3).
 //!
 //! Every input names a raw GTS usage type, and each is resolved through the [`UsageTypeCatalog`]
@@ -24,12 +24,12 @@ use crate::domain::caps;
 use crate::domain::error::DomainError;
 use crate::domain::recognized::UsageTypeAnswer;
 use crate::domain::validation::ValidationReport;
-use aws_lc_rs::digest::{SHA256, digest as sha256};
 use bss_products_sdk::derived::{self, DeclarationError, DerivedUsageDeclaration, Expr, MeterId};
 use bss_products_sdk::usage_types::UsageTypeCatalog;
 use time::OffsetDateTime;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
+use toolkit_security::crypto::hash::Sha256;
 use uuid::Uuid;
 
 /// The audit `subject_kind` of a derived usage type's acts.
@@ -187,7 +187,7 @@ pub fn validate(declaration: &DerivedUsageDeclaration) -> Result<(), DomainError
 #[must_use]
 pub fn digest_hex(declaration: &DerivedUsageDeclaration) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    sha256(&SHA256, &derived::canonical_bytes(declaration))
+    Sha256::digest(derived::canonical_bytes(declaration))
         .as_ref()
         .iter()
         .fold(String::with_capacity(64), |mut hex, b| {
@@ -277,7 +277,8 @@ pub fn usage_type_required() -> DomainError {
     DomainError::Validation(report)
 }
 
-/// The unit a derived SKU stores (P-D-259): none. A raw SKU keeps the unit it was given.
+/// The unit a SKU on a derived ref stores (P-D-259): none. Every other SKU keeps the unit it was
+/// given, and a blank unit is no unit (P-D-232, P-D-286).
 ///
 /// PROBE-9-13-5: a derived SKU's unit is not stored.
 #[must_use]
@@ -286,7 +287,7 @@ pub fn persisted_unit(reference: Option<&str>, unit: Option<String>) -> Option<S
     if reference.is_some_and(is_derived_ref) {
         None
     } else {
-        unit
+        unit.filter(|unit| named_unit(Some(unit)).is_some())
     }
 }
 
@@ -356,7 +357,8 @@ pub fn wraps(current_raw: &str, declaration: &DerivedUsageDeclaration, sku_unit:
 }
 
 /// A blank unit is no unit, as a draft may leave its unit for later.
-fn named_unit(unit: Option<&str>) -> Option<&str> {
+#[must_use]
+pub fn named_unit(unit: Option<&str>) -> Option<&str> {
     unit.filter(|unit| !unit.trim().is_empty())
 }
 
