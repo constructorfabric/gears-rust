@@ -324,12 +324,11 @@ impl GatePorts {
         self
     }
 
-    /// The composition root at init (S3-14): every port bound to its fail-closed adapter, never
+    /// The composition root at `post_init` (S3-14): every port bound to its fail-closed adapter, never
     /// a double, and the commercial authority validated.
     ///
     /// The commercial authority is [`authority::NotProvisioned`] without configured identities
-    /// and [`authority::AuthnAuthority`] over the published `AuthN` resolver otherwise (the gear
-    /// depends on `authn_resolver`, so the resolver is published before Orders' init). The
+    /// and [`authority::AuthnAuthority`] over the local or remote `AuthNResolverApi` otherwise. The
     /// catalog port starts `Missing`: its Pricing and Products clients are optional and bound
     /// later from `serve` ([`CatalogBinding::bind_from_hub`]). Every other port has no
     /// delivered provider and is its `*Unavailable` adapter. Nothing is called.
@@ -355,10 +354,7 @@ impl GatePorts {
             if identities.is_empty() {
                 None
             } else {
-                // Taken eagerly at init (an exception to authn-resolver DESIGN §3.4): a missing
-                // resolver refuses startup rather than leave a configured seller unprovisioned;
-                // `deps` wires the local resolver before this gear's `init`.
-                hub.get::<dyn AuthNResolverApi>().ok()
+                hub.try_get::<dyn AuthNResolverApi>()
             },
             identities,
         )?;

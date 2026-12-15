@@ -34,7 +34,6 @@ cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }
 authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 toolkit-gts = { workspace = true }
 grpc_hub = { workspace = true }
-authn-resolver = { workspace = true }
 toolkit-macros = { workspace = true }
 inventory = { workspace = true }
 anyhow = { workspace = true }

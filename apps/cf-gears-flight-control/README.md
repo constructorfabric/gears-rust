@@ -30,13 +30,10 @@ profiles) and the DESIGN "Flight Control Composition" section.
 - `service-discovery` — hosts the `DirectoryService` that OoP gears register with.
 - `grpc-hub` — the gRPC transport surface for the directory and platform-plane RPCs.
 - `api-gateway` — the built-in edge and REST host; reverse-proxies `exposed` OoP
-  routes it discovers via the directory (see ADR-0003, gateway abstraction), and
-  hosts the co-located `authn-resolver` routes.
+  routes it discovers via the directory (see ADR-0003, gateway abstraction).
 - `types-registry` — the Global Type System (GTS) catalogue.
-- `authn-resolver` — turns a bearer token into a tenant `SecurityContext` at the edge.
-
-Gear isolation for OoP images is achieved by the dependency graph (which gears a
-binary links), not by `#[cfg]` gates — see `src/registered_gears.rs`.
+- `authn-resolver` — linked with either AuthN plugin. Without a plugin the gateway
+  uses the same `AuthNResolverApi` through the directory.
 
 ## What it does NOT link
 
@@ -63,6 +60,33 @@ vendor is chosen at runtime from `authn-resolver`'s GTS `vendor` config.
 `static-authn` (the default) is the accept-all dev plugin and boots with zero
 external dependencies; build the production image with
 `--no-default-features --features oidc-authn` to wire real OIDC. See `Cargo.toml`.
+
+### Remote AuthN at the gateway
+
+Build with `--no-default-features` and omit both AuthN plugins to use a dedicated
+resolver. Start Flight Control first, then register the resolver with its directory.
+The directory and types registry serve the resolver during startup. The gateway's
+`/readyz` stays at `503` until the resolver is discovered.
+
+Run the loopback example from the workspace root in two terminals.
+
+```sh
+cargo run -p cf-gears-flight-control --no-default-features -- \
+  --config config/oop-flight-control-remote-authn.yaml run
+```
+
+```sh
+TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+  cargo run -p cf-gears-authn-resolver --features oop_module --bin authn-resolver-oop -- \
+  --config config/oop-authn-resolver.yaml
+```
+
+[The example](../../config/oop-flight-control-remote-authn.yaml) uses a shared
+development secret and plaintext on loopback. The host sends its workload credential
+from `oop_http.internal_auth` on outgoing resolver calls. The gateway separately
+verifies incoming platform calls using `gears.api-gateway.config.internal_auth`.
+Keep the default HTTPS requirement for remote AuthN outside loopback and use
+deployment-specific credentials. The example resolver includes only the static plugin.
 
 ## Feature flags
 

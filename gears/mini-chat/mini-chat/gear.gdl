@@ -5,7 +5,7 @@ gdl_version = "1.0"
 # Gearbox product metadata for MiniChat.
 #
 # Projected from #[toolkit::gear] in src/gear.rs: id, runtime_caps (db, rest,
-# stateful), colocated_deps (types-registry, authn-resolver, authz-resolver,
+# stateful), colocated_deps (types-registry, authz-resolver,
 # oagw). Its two extension points -- model policy and audit -- are declared
 # below and checked against the sdk.
 #
@@ -18,8 +18,7 @@ gdl_version = "1.0"
 AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["authn-resolver", "authz-resolver", "oagw", "types-registry"],
-    # Local through the deps edge; #[toolkit::consumes] declares the contract.
+    deps = ["authz-resolver", "oagw", "types-registry"],
     consumes = [consume(contract = "AuthNResolverApi", rust = "authn_resolver_sdk::AuthNResolverApi", sdk = AUTHN_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/mini-chat/mini-chat"),
     maturity = "preview",

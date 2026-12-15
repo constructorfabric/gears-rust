@@ -26,9 +26,9 @@ path = "src/main.rs"
 # `--no-default-features --features oidc-authn`.
 default = ["static-authn"]
 
-# authn-resolver backends
-static-authn = ["dep:static-authn-plugin"]
-oidc-authn = ["dep:oidc-authn-plugin"]
+# With neither plugin enabled, the gateway consumes the remote resolver.
+static-authn = ["dep:authn-resolver", "dep:static-authn-plugin"]
+oidc-authn = ["dep:authn-resolver", "dep:oidc-authn-plugin"]
 
 # FIPS-140-3: TLS and toolkit_security::crypto use the OS crypto module (Linux: AWS-LC FIPS, macOS: corecrypto, Windows: CNG).
 # On macOS and Windows toolkit_security::crypto has no AES-256-GCM route: Aes256Gcm::new returns UnsupportedAlgorithm.
@@ -58,7 +58,7 @@ service_discovery = { package = "cf-gears-service-discovery", path = "../../gear
 types_registry = { package = "cf-gears-types-registry", path = "../../gears/system/types-registry/types-registry" }
 api_gateway = { package = "cf-gears-api-gateway", path = "../../gears/system/api-gateway" }
 grpc_hub = { package = "cf-gears-grpc-hub", path = "../../gears/system/grpc-hub" }
-authn-resolver = { package = "cf-gears-authn-resolver", path = "../../gears/system/authn-resolver/authn-resolver" }
+authn-resolver = { package = "cf-gears-authn-resolver", path = "../../gears/system/authn-resolver/authn-resolver", optional = true }
 
 # Optional authn-resolver plugins
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }

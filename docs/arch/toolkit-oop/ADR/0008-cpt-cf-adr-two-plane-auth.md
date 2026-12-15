@@ -94,9 +94,13 @@ for.
   without a local resolver use the remote option ([#6273](https://github.com/constructorfabric/gears-rust/issues/6273)).
 * **Resolver host.** The operator may enable `rest.enabled: true` on Flight Control's embedded resolver
   or on a dedicated deployment. Only the chosen deployment advertises `authn-resolver` and serves
-  the internal routes. Flight Control must retain its local binding and enforce workload authentication
-  even on a shared edge listener. [#6287](https://github.com/constructorfabric/gears-rust/issues/6287)
+  the internal routes. When Flight Control hosts the resolver, it must retain its local binding and enforce
+  workload authentication even on a shared edge listener. [#6287](https://github.com/constructorfabric/gears-rust/issues/6287)
   tracks verification of this [deployment](../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology).
+* **Gateway binding.** Flight Control builds with either AuthN plugin use a local resolver. Without either
+  plugin, the gateway consumes the dedicated resolver through the directory. It obtains `AuthNResolverApi`
+  in `post_init` and uses it directly. Directory and registry calls can proceed while the gateway waits
+  for resolver discovery on `/readyz`. Outbound resolver calls use `oop_http.internal_auth`.
 * **Per-hop validation.** A worker without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
   through the directory. Each hop validates the bearer it received.
   The host publishes the SDK's bearer adapter over that client (`publish_bearer_authenticator`), and its tenant-plane

@@ -446,8 +446,10 @@ the gateway and HTTP bearer middleware translate it when authenticating an incom
 | api-gateway and other consumers | `AuthNResolverApi` | Consume the contract; api-gateway forwards exactly one effective bearer taken from the `SecurityContext` |
 
 Consumers declare `#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]`.
-Remote proxies are wired after `init`. Resolve the client on first use. Three consumers require a local resolver
-through `deps` (section 4.5). The gateway and orders take their clients in `init`, while mini-chat waits for first use.
+Remote proxies are wired after `init`. Resolve the client in `post_init` or on first use. The gateway
+takes its local or remote client in `post_init`, before final REST middleware installation. Orders
+binds configured seller credentials in `post_init` and exchanges them on demand. Mini Chat takes its
+client in `start` for OAGW provisioning. Both use the same contract with either binding.
 
 ### 3.5 External Dependencies
 
@@ -602,8 +604,8 @@ None of the [included plugins](#42-rules-for-plugins) checks revocation online i
 - Sharing IdP work or restricting direct IdP access to resolver hosts is desirable.
 - Consumers need SDK-managed early S2S renewal. Choose a dedicated service for independent scaling.
 
-Check [Known limitations](#45-known-limitations) before choosing. The current `api-gateway`, `orders` and
-`mini-chat` gears require a local resolver. The example dedicated binary bundles only the development plugin.
+Check [Known limitations](#45-known-limitations) before choosing. The example dedicated binary
+bundles only the development plugin.
 
 **Cache scope.** The directory-resolving SDK client avoids a network call when it can reuse a result
 (section 4.1). The resolver service delegates both operations without storing results. The OIDC plugin shares
@@ -618,7 +620,9 @@ deployment and its replicas. This mounts the [internal routes](#33-api-contracts
   to verify workload credentials on the shared listener (`internal_auth.verify` for Kubernetes). See
   [current limitations](#45-known-limitations).
 - **Dedicated deployments** run `authn-resolver-oop` with the role enabled. Leave it disabled in
-  Flight Control so the two deployments do not advertise the same name.
+  Flight Control so the two deployments do not advertise the same name. To use the dedicated resolver
+  at the gateway too, [build Flight Control without AuthN plugins](../../../../apps/cf-gears-flight-control/README.md#remote-authn-at-the-gateway).
+  Its directory and types registry can serve the resolver before the gateway is ready for tenant traffic.
 
 **Startup and transport**
 
@@ -643,7 +647,7 @@ deployment and its replicas. This mounts the [internal routes](#33-api-contracts
 - Both AuthN REST clients require HTTPS by default because `exchange_client_credentials` sends the
   `client_secret` in the request body. Only opt out (`require_tls: false`) for loopback tests or a trusted
   mesh that authenticates both peers, encrypts traffic and blocks direct access to the resolver.
-- A tenant-serving host without a resolver publishes the bearer adapter in a bridge gear's `post_init`,
+- An OoP worker serving tenant routes without a resolver publishes the bearer adapter in a bridge gear's `post_init`,
   after proxy wiring and before middleware attachment. See the [bridge example](../../../../examples/toolkit/api-contracts/api-contracts-consumer/src/authn_bridge.rs).
 
 ## 4. Additional context
@@ -850,6 +854,8 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 - Verify the HTTP status, Problem and OpenAPI entry separately for each documented error. Check that every successful exchange includes a nonempty bearer.
 - The `testing/e2e/suites/authn_resolver` suite runs a dedicated resolver. Its edge `404` check
   (AUTHN-REM-003) applies because Flight Control has the remote role disabled in this deployment.
+  AUTHN-REM-006 runs Flight Control without a local resolver and tests gateway authentication on its
+  own directory route, including readiness, rejection, outage and recovery.
 
 ### 4.5 Known limitations
 
@@ -871,9 +877,6 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
   a production image needs the OIDC plugin, `k8s-auth` (for `internal_auth.provider: kube`) and `otel`.
 - **Host dependencies.** An embedded resolver requires a REST host even with `rest.enabled: false`.
   Linking a consumer crate can introduce a readiness dependency even without a registered consumer gear.
-- **Gears bound to a local resolver.** api-gateway, orders and mini-chat declare `deps = [authn_resolver]` and so
-  always run with a resolver in their own process; they cannot use a remote one until gear ordering is derived from
-  `consumes` (section 4.6).
 - **Workload permissions.** Any authenticated workload can check any bearer and submit any client ID.
   The SDK's backoff only affects callers using that cache. The server has no per-caller limit (section 4.6).
 - **First-party scopes.** The OIDC plugin maps a first-party client to unrestricted scopes on every hop, whatever
@@ -884,7 +887,7 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 
 | Topic | Note |
 |-------|------|
-| Client options through `consumes` and gear ordering derived from `consumes` instead of `deps = [authn_resolver]` | Per-dependency client options are tracked in #6106. |
+| Client options through `consumes` | Per-dependency client options are tracked in #6106. |
 | In-process S2S renewal | Reuse SDK refresh logic in the local binding independently of REST and inbound caching. Define first-delivery behaviour inside the safety margin. |
 | Reusable S2S cache implementation | Share storage and coordination code across plugins while preserving per-plugin cache ownership and issuance rules ([ADR-0001](./ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)). |
 | Resolver-managed caching | Reuse completed results under `CachePolicy` for equivalent inputs. Coordinating new issuances requires explicit plugin participation and concurrency rules (§4.2). |

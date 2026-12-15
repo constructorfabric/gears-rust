@@ -4,7 +4,8 @@
 # dedicated AuthN resolver (authn-resolver-oop, rest.enabled: true) and a worker
 # without a local resolver (api-contracts-consumer-remote-authn-oop), all on
 # loopback, and checks the remote AuthN topology end to end (scenarios/remote.md).
-# The suite's conftest.py builds those binaries and manages the processes.
+# A second run uses just Flight Control without its embedded resolver and the
+# dedicated resolver to verify gateway authentication. conftest.py manages both.
 #
 #   make e2e-local SUITE=authn-resolver
 #

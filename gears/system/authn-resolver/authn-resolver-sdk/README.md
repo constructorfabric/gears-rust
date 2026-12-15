@@ -253,7 +253,7 @@ Use `ServiceCredentials` for tenant-scoped service calls. Bind it once per ident
 resolver client is available. Request a context for each operation. The SDK and plugin manage
 token reuse. For example, [Orders](../../../bss/orders/orders/src/infra/gate/authority.rs)
 binds credentials per seller and checks the returned tenant and service subject type before
-calling Pricing or Products. Orders currently binds a local resolver during initialization.
+calling Pricing or Products. Orders binds the local client or the remote proxy in `post_init`.
 
 The exchange and the downstream call use different credentials.
 

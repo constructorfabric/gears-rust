@@ -314,6 +314,17 @@ async fn init_rejects_enabled_proxy_with_unreadable_token() {
 }
 
 #[tokio::test]
+async fn missing_authn_binding_fails_post_init() {
+    let ctx = create_api_gateway_ctx(json!({
+        "api-gateway": {"config": {"bind_addr": "127.0.0.1:0", "auth_disabled": false}}
+    }));
+    let gateway = api_gateway::ApiGateway::default();
+    gateway.init(&ctx).await.expect("proxy wiring follows init");
+    let err = gateway.post_init(&ctx).await.expect_err("missing binding");
+    assert!(err.to_string().contains("AuthNResolverApi"), "{err}");
+}
+
+#[tokio::test]
 async fn test_auth_disabled_mode() {
     // Create api-gateway with auth disabled
     let config = json!({
@@ -332,6 +343,7 @@ async fn test_auth_disabled_mode() {
 
     let api_gateway = api_gateway::ApiGateway::default();
     api_gateway.init(&api_ctx).await.expect("Failed to init");
+    api_gateway.post_init(&api_ctx).await.unwrap();
 
     // Register test gear
     let router = Router::new();
@@ -866,6 +878,10 @@ async fn create_router_sharing(config: serde_json::Value, mock: Arc<MockAuthNRes
 
     let api_gateway = api_gateway::ApiGateway::default();
     api_gateway.init(&api_ctx).await.expect("Failed to init");
+    api_gateway
+        .post_init(&api_ctx)
+        .await
+        .expect("AuthN binding");
 
     let mut router = Router::new();
     let test_gear = TestAuthEnabledGear;
@@ -1672,6 +1688,10 @@ async fn create_router_serving(config: serde_json::Value, gear: &dyn RestApiCapa
     );
     let api_gateway = api_gateway::ApiGateway::default();
     api_gateway.init(&api_ctx).await.expect("Failed to init");
+    api_gateway
+        .post_init(&api_ctx)
+        .await
+        .expect("AuthN binding");
     let router = gear
         .register_rest(&create_test_gear_ctx(), Router::new(), &api_gateway)
         .expect("Failed to register routes");
@@ -2348,10 +2368,8 @@ async fn the_gateway_starts_with_the_complete_prefixed_surface() {
         tokio_util::sync::CancellationToken::new(),
     );
     let gateway = api_gateway::ApiGateway::default();
-    gateway
-        .init(&ctx)
-        .await
-        .expect("resolver initialized first");
+    gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     let health = Arc::new(toolkit::RestHealthcheckRegistry::new());
     let base = gateway
         .rest_prepare(&ctx, Router::new(), Arc::clone(&health))
@@ -2487,12 +2505,13 @@ async fn bootstrap_listener_serves_probes_and_platform_then_switches_to_tenant_r
         503
     );
 
+    gateway.init(&ctx).await.unwrap();
     hub.register::<dyn AuthNResolverApi>(Arc::new(mock_accepting_token(
         AXIS_BEARER,
         Uuid::new_v4(),
         Uuid::new_v4(),
     )));
-    gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     let routes = OperationBuilder::get("/pending-application")
         .anonymous()
         .summary("An application route attached after preparation")
@@ -2648,12 +2667,13 @@ async fn bootstrap_listener_builds_each_published_router_once() {
     assert_eq!(counter.applied(), built, "system stage: built per request");
 
     // Final stage.
+    gateway.init(&ctx).await.unwrap();
     hub.register::<dyn AuthNResolverApi>(Arc::new(mock_accepting_token(
         AXIS_BEARER,
         Uuid::new_v4(),
         Uuid::new_v4(),
     )));
-    gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     drop(gateway.rest_finalize(&ctx, routes, health).unwrap());
     let gear = gateway.into_gear();
     gear.start(cancel.clone()).await.unwrap();

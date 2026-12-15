@@ -73,6 +73,7 @@ async fn finalize_main_router(
 
     let gw = ApiGateway::default();
     gw.init(&ctx).await?;
+    gw.post_init(&ctx).await?;
     let router = gw.rest_prepare(&ctx, Router::new(), registry.clone())?;
     gw.rest_finalize(&ctx, router, registry)
 }

@@ -1,9 +1,12 @@
 # AuthN resolver e2e suite
 
-The committed end-to-end check of the remote AuthN topology ([AuthN Resolver DESIGN §3.8](../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology)): a worker
-without a local resolver authenticates every bearer through the dedicated resolver
-process, found in the directory. Self-managed (`launcher: pytest`): `conftest.py` builds
-and boots the processes below on loopback and tears them down after the session.
+The suite starts two [remote AuthN deployments](../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology)
+on loopback, one per test module. The worker tests use all four processes below.
+The gateway test runs only the dedicated resolver and Flight Control, built with
+`--no-default-features` and [configured without a local resolver](../../../../config/oop-flight-control-remote-authn.yaml).
+Each test module shuts down its processes before the next one starts. The remote
+gateway build places its executable in `target/authn-remote-edge/debug` so the
+default `target/debug/flight-control` keeps the embedded resolver.
 
 | Process | Binary (package, features) | Config | Port |
 |---|---|---|---|
@@ -12,8 +15,8 @@ and boots the processes below on loopback and tears them down after the session.
 | dedicated resolver (`rest.enabled: true`, static tokens) | `authn-resolver-oop` (`cf-gears-authn-resolver`, `oop_module`) | `config/oop-authn-resolver.yaml` | 9095 |
 | worker without a local resolver (consumer + `authn-bridge` gears) | `api-contracts-consumer-remote-authn-oop` (`cf-api-contracts-consumer`, `oop_remote_authn`) | `config/oop-api-contracts-consumer-remote-authn.yaml` | 9096 |
 
-The worker and the resolver share `oop_http.internal_auth`: the worker presents it as
-its workload credential, the resolver's internal routes require it.
+The worker and the gateway use `oop_http.internal_auth` for their outgoing
+workload credentials when calling the dedicated resolver.
 
 ## Scenario index
 
@@ -21,7 +24,8 @@ its workload credential, the resolver's internal routes require it.
 
 | # | Scenario Group | Scenario ID range | Test file | Comment |
 |---|---|---|---|---|
-| 1 | [Remote authentication](scenarios/remote.md#remote-authentication) | `AUTHN-REM-001`–`AUTHN-REM-099` | [test_remote_authentication.py](test_remote_authentication.py) | Implemented (001–005; 003 covers both internal operations) |
+| 1 | [Worker](scenarios/remote.md#remote-authentication) | `AUTHN-REM-001`–`AUTHN-REM-005` | [test_remote_authentication.py](test_remote_authentication.py) | 003 covers both internal operations |
+| 2 | [Gateway](scenarios/remote.md#authn-rem-006--flight-control-authenticates-its-own-routes-through-the-dedicated-resolver) | `AUTHN-REM-006` | [test_remote_gateway.py](test_remote_gateway.py) | The gateway authenticates a directory request without a worker. |
 
 ## Test scope
 
@@ -42,8 +46,9 @@ the full DESIGN §3.3 status and Problem matrix, a slow resolver and
   (`@pytest.mark.scenario`; parametrized cases count once). An unknown or doubled ID
   fails collection; so does an unbound one, unless tests were selected by node ID. The
   terminal summary lists each scenario's outcome.
-- Responses are compared whole: `{status, content_type, body}` as one value, Problems
-  and readiness included. Nothing is masked; every body here is deterministic.
+- Compare deterministic responses, including Problems, as `{status, content_type, body}`.
+  The live directory includes dynamic instance IDs. Check the gateway and resolver
+  deployment modes in its response.
 - A mismatch reports the check and the numeric statuses, never a header, key or body
   value; a process failure names its log file and never quotes it.
 - AUTHN-REM-004 and AUTHN-REM-005 stop and start the resolver and the worker; tests run

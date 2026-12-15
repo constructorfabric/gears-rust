@@ -1,6 +1,6 @@
 """Self-managed lifecycle for the AuthN resolver remote-topology E2E suite.
 
-Topology (all on 127.0.0.1):
+Worker topology (all on 127.0.0.1):
     flight-control (edge)                    :8087  + DirectoryService :50051
                                                     (embedded resolver, accept_all,
                                                      rest.enabled false: not advertised)
@@ -12,6 +12,9 @@ The worker's bridge gear consumes AuthNResolverApi from `authn-resolver`, found 
 the directory, so every bearer reaching the worker is checked by the dedicated
 resolver (static tokens, so rejections are observable). The edge accepts any bearer
 and forwards it.
+
+The gateway topology runs only Flight Control (without an embedded resolver)
+and the dedicated resolver on the same ports in a separate test module.
 
 Build, launch and wait helpers are copied from suites/oop/conftest.py, which stays
 untouched. Ports are fixed by the configs; a port in use fails the run instead of
@@ -26,6 +29,7 @@ import signal
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,7 +39,7 @@ import pytest
 from .helpers import UNKNOWN_TOKEN, WHOAMI, bearer
 
 ROOT = Path(__file__).resolve().parents[4]
-TARGET_DIR = ROOT / "target" / "debug"
+TARGET_DIR = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
 LOG_DIR = ROOT / "testing" / "e2e" / "logs"
 LOG_PREFIX = "authn-e2e-"
 
@@ -98,20 +102,31 @@ def _port_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _cargo_build(bin_: Binary) -> None:
+def _cargo_build(bin_: Binary, *, remote_edge: bool) -> Path:
     cmd = ["cargo", "build", "-p", bin_.package, "--bin", bin_.name]
+    target = TARGET_DIR
+    env = os.environ.copy()
+    if remote_edge and bin_.name == FLIGHT_CONTROL:
+        # Share intermediate artifacts but keep the default flight-control executable intact.
+        target = TARGET_DIR / "authn-remote-edge"
+        cmd += ["--no-default-features", "--target-dir", str(target)]
+        # As in the event-broker suite, preserve an explicit env override.
+        # A build-dir set only in Cargo config may cause a one-time rebuild here.
+        if not set("{}").intersection(str(TARGET_DIR)):
+            env.setdefault("CARGO_BUILD_BUILD_DIR", str(TARGET_DIR))
     if bin_.features:
         cmd += ["--features", bin_.features]
     print(f"[authn-e2e] building {bin_.name} ({' '.join(cmd)})")
-    subprocess.run(cmd, cwd=str(ROOT), check=True, timeout=BUILD_TIMEOUT)
+    subprocess.run(cmd, cwd=str(ROOT), env=env, check=True, timeout=BUILD_TIMEOUT)
+    return target / "debug" / bin_.name
 
 
-def _launch(bin_name: str, *, child_home: str, fresh_log: bool) -> Proc:
+def _launch(executable: Path, *, config: str, child_home: str, log_path: Path, fresh_log: bool) -> Proc:
+    bin_name = executable.name
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / f"{LOG_PREFIX}{bin_name}.log"
     env = {**os.environ, "HOME": child_home, "RUST_LOG": os.environ.get("RUST_LOG", "info")}
     env["TOOLKIT_DIRECTORY_ENDPOINT"] = DIRECTORY_ENDPOINT
-    cmd = [str(TARGET_DIR / bin_name), "--config", CONFIGS[bin_name]]
+    cmd = [str(executable), "--config", config]
     if bin_name == FLIGHT_CONTROL:
         cmd.append("run")
     print(f"[authn-e2e] launching {bin_name} -> {log_path}")
@@ -128,12 +143,6 @@ def _launch(bin_name: str, *, child_home: str, fresh_log: bool) -> Proc:
     return Proc(name=bin_name, popen=popen, log_fh=log_fh)
 
 
-def _log_path(bin_name: str) -> Path:
-    # Failures name the log, never quote it: a process log is not checked for
-    # credentials, so its text stays out of test output.
-    return LOG_DIR / f"{LOG_PREFIX}{bin_name}.log"
-
-
 def _status(url: str, **kw) -> int:
     try:
         return httpx.get(url, timeout=3, **kw).status_code
@@ -144,15 +153,24 @@ def _status(url: str, **kw) -> int:
 class Cluster:
     """Owns the launched processes; lifecycle scenarios stop and start them."""
 
-    def __init__(self, child_home: str):
+    def __init__(self, child_home: str, binaries: dict[str, Path], *, remote_edge: bool):
+        self._binaries = binaries
+        self._log_prefix = LOG_PREFIX + ("gateway-" if remote_edge else "")
+        self._configs = CONFIGS.copy()
+        if remote_edge:
+            self._configs[FLIGHT_CONTROL] = "config/oop-flight-control-remote-authn.yaml"
         self.base_url = BASE_URL
         self._child_home = child_home
         self._procs: dict[str, Proc] = {}
         self._launched: set[str] = set()
 
+    def _log_path(self, bin_name: str) -> Path:
+        return LOG_DIR / f"{self._log_prefix}{bin_name}.log"
+
     def start(self, bin_name: str) -> None:
         self._procs[bin_name] = _launch(
-            bin_name, child_home=self._child_home, fresh_log=bin_name not in self._launched
+            self._binaries[bin_name], config=self._configs[bin_name], log_path=self._log_path(bin_name),
+            child_home=self._child_home, fresh_log=bin_name not in self._launched
         )
         self._launched.add(bin_name)
 
@@ -174,14 +192,14 @@ class Cluster:
         return f"http://127.0.0.1:{PORTS[bin_name]}"
 
     def wait(self, desc: str, fn, *, timeout: int = SYNC_TIMEOUT) -> None:
-        """Poll fn() until it is true; fail with log tails on timeout or a crash."""
+        """Poll fn() until it is true; fail with log paths on timeout or a crash."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             for pr in self._procs.values():
                 if pr.popen.poll() is not None:
                     pytest.fail(
                         f"process {pr.name} exited (code {pr.popen.returncode}) while "
-                        f"waiting for {desc}; see {_log_path(pr.name)}",
+                        f"waiting for {desc}; see {self._log_path(pr.name)}",
                         pytrace=False,
                     )
             try:
@@ -190,7 +208,7 @@ class Cluster:
             except httpx.HTTPError:
                 pass
             time.sleep(0.5)
-        logs = ", ".join(str(_log_path(n)) for n in self._procs)
+        logs = ", ".join(str(self._log_path(n)) for n in self._procs)
         pytest.fail(f"timed out after {timeout}s waiting for {desc}; see {logs}", pytrace=False)
 
     def shutdown_all(self) -> None:
@@ -292,18 +310,36 @@ def _require_optin():
         )
 
 
-@pytest.fixture(scope="session")
-def cluster(tmp_path_factory):
-    """Build, boot and tear down the topology; yield its controller."""
-    busy = [p for p in (*OTHER_PORTS, *PORTS.values()) if _port_in_use(p)]
+@contextmanager
+def _flight_control(tmp_path_factory, *, remote_edge: bool):
+    """Build and start one topology at a time. Both use the same local ports."""
+    ports = ((EDGE_PORT, DIRECTORY_PORT, PORTS[RESOLVER]) if remote_edge
+             else (*OTHER_PORTS, *PORTS.values()))
+    busy = [p for p in ports if _port_in_use(p)]
     if busy:
         pytest.fail(f"ports already in use: {busy}; stop whatever holds them")
-    for b in BINARIES:
-        _cargo_build(b)
-    c = Cluster(str(tmp_path_factory.mktemp("authn-e2e-home")))
+    binaries = {
+        b.name: _cargo_build(b, remote_edge=remote_edge)
+        for b in BINARIES if not remote_edge or b.name in (FLIGHT_CONTROL, RESOLVER)
+    }
+    c = Cluster(str(tmp_path_factory.mktemp("authn-e2e-home")), binaries, remote_edge=remote_edge)
     try:
         c.start(FLIGHT_CONTROL)
         c.wait("edge /healthz", lambda: _status(f"{BASE_URL}/healthz") == 200, timeout=BOOT_TIMEOUT)
+        yield c
+    finally:
+        c.shutdown_all()
+
+
+@pytest.fixture(scope="module")
+def remote_gateway(tmp_path_factory):
+    with _flight_control(tmp_path_factory, remote_edge=True) as c:
+        yield c
+
+
+@pytest.fixture(scope="module")
+def cluster(tmp_path_factory):
+    with _flight_control(tmp_path_factory, remote_edge=False) as c:
         for name in (PROVIDER, RESOLVER, WORKER):
             c.start(name)
         for name in (PROVIDER, RESOLVER, WORKER):
@@ -316,5 +352,3 @@ def cluster(tmp_path_factory):
                lambda: _status(f"{BASE_URL}{WHOAMI}", headers=bearer(UNKNOWN_TOKEN)) == 401,
                timeout=BOOT_TIMEOUT)
         yield c
-    finally:
-        c.shutdown_all()

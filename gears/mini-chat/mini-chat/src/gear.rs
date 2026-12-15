@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
-use authn_resolver_sdk::{AuthNResolverApi, ServiceCredentials};
+use authn_resolver_sdk::{AuthNResolverApi, ServiceCredentials, ServiceCredentialsError};
 use authz_resolver_sdk::AuthZResolverApi;
 use std::time::Duration;
 use toolkit::api::OpenApiRegistry;
@@ -57,7 +57,7 @@ pub const DEFAULT_URL_PREFIX: &str = "/mini-chat";
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "mini-chat",
-    deps = [types_registry, authn_resolver, authz_resolver, oagw],
+    deps = [types_registry, authz_resolver, oagw],
     capabilities = [db, rest, stateful],
 )]
 pub struct MiniChatGear {
@@ -525,37 +525,18 @@ impl RunnableCapability for MiniChatGear {
         // switch_to_ready().
         if let Some(deferred) = self.oagw_deferred.get() {
             let credentials = service_credentials(&deferred.hub, &deferred.client_credentials)?;
-            let ctx = provisioning_context(&credentials).await?;
             let mut providers = deferred.providers.clone();
-            let report = crate::infra::oagw_provisioning::register_oagw_upstreams(
-                &deferred.gateway,
-                &ctx,
-                &mut providers,
-            )
-            .await?;
-            // Fail-fast: a deterministically misconfigured provider (OAGW
-            // rejected its request as invalid — retrying cannot help) aborts
-            // startup instead of leaving the provider silently unavailable.
-            // Only genuinely deferrable providers (secret not provisioned
-            // yet, transient errors) proceed to the background retry below.
-            report.ensure_no_misconfigured()?;
-            let deferred_ids = report.deferred;
+            let deferred_ids =
+                provision_at_start(&deferred.gateway, &credentials, &mut providers).await?;
 
-            // Providers whose backend secret was not accessible at boot are
-            // registered lazily. With the stateful credstore, provider secrets
-            // are created at runtime via the credstore API, so the upstream
-            // cannot be registered until the secret exists. Retry in the
-            // background rather than blocking startup: start() must return for
-            // the server to report healthy, which is itself a precondition for
-            // the secret to be provisioned.
+            // The resolver or a provider secret may become available only after startup.
             if !deferred_ids.is_empty() {
                 tracing::warn!(
                     deferred = ?deferred_ids,
-                    "OAGW upstreams deferred at boot (secret not yet accessible); \
+                    "OAGW upstreams deferred at boot; \
                      retrying registration in the background"
                 );
                 let gateway = Arc::clone(&deferred.gateway);
-                let providers = providers.clone();
                 let cancel = cancel.clone();
                 tokio::spawn(reconcile_deferred_upstreams_with_retry(
                     gateway,
@@ -838,8 +819,33 @@ impl MiniChatGear {
     }
 }
 
-/// Background retry loop for providers whose OAGW upstream could not be
-/// registered at boot because their credstore secret was not yet accessible.
+/// Make one provisioning attempt. Directory discovery can still be pending at
+/// `start`. Defer transient exchange failures to the existing reconciliation
+/// loop, while rejected credentials and invalid provider settings fail startup.
+async fn provision_at_start(
+    gateway: &Arc<dyn ServiceGatewayClientV1>,
+    credentials: &ServiceCredentials,
+    providers: &mut std::collections::HashMap<String, ProviderEntry>,
+) -> anyhow::Result<Vec<String>> {
+    use toolkit_canonical_errors::CanonicalError;
+
+    let ctx = match provisioning_context(credentials).await {
+        Ok(ctx) => ctx,
+        Err(ServiceCredentialsError::Call(
+            CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. },
+        )) => {
+            warn!("AuthN unavailable during OAGW provisioning");
+            return Ok(providers.keys().cloned().collect());
+        }
+        Err(err) => anyhow::bail!("client credentials exchange failed: {err}"),
+    };
+    let report =
+        crate::infra::oagw_provisioning::register_oagw_upstreams(gateway, &ctx, providers).await?;
+    report.ensure_no_misconfigured()?;
+    Ok(report.deferred)
+}
+
+/// Background retry loop for providers whose OAGW upstream could not be registered at boot.
 ///
 /// Re-exchanges an S2S context and re-attempts registration on a backing-off
 /// cadence until every deferred provider is registered or the gear is
@@ -882,11 +888,38 @@ async fn reconcile_deferred_upstreams_with_retry(
         }
 
         attempt = attempt.saturating_add(1);
-        deferred =
-            reconcile_deferred_once(&gateway, &credentials, &providers, deferred, attempt).await;
+        let previous_count = deferred.len();
+        deferred = match reconcile_deferred_once(
+            &gateway,
+            &credentials,
+            &providers,
+            deferred,
+            attempt,
+        )
+        .await
+        {
+            Ok(pending) => pending,
+            Err(reason) => {
+                tracing::error!(
+                    reason = reason.as_str(),
+                    remaining = previous_count,
+                    "AuthN rejected the configured client credentials. OAGW provisioning stopped. Correct the credentials and restart."
+                );
+                return;
+            }
+        };
         if deferred.is_empty() {
-            info!("OAGW reconcile: all deferred provider upstreams registered");
+            info!("OAGW reconcile: no deferred providers remain");
             return;
+        }
+        if deferred.len() < previous_count {
+            // A provider can also leave the retry set due to misconfiguration.
+            info!(
+                previous_count,
+                remaining = deferred.len(),
+                attempt,
+                "OAGW reconcile: fewer providers pending"
+            );
         }
 
         if !warned && started.elapsed() >= WARN_AFTER {
@@ -895,8 +928,7 @@ async fn reconcile_deferred_upstreams_with_retry(
                 remaining = ?deferred,
                 elapsed_secs = started.elapsed().as_secs(),
                 "OAGW reconcile: provider(s) still UNAVAILABLE; will keep retrying at a slower \
-                 cadence until their secret is provisioned. Check for a missing secret or a \
-                 misconfigured secret_ref/host for these providers"
+                 cadence. Check AuthN, provider secrets and OAGW configuration"
             );
         }
         backoff = (backoff * 2).min(RETRY_INTERVAL_MAX);
@@ -906,6 +938,7 @@ async fn reconcile_deferred_upstreams_with_retry(
 /// One reconcile attempt: exchange a fresh S2S context and re-register the
 /// still-deferred providers. Returns the ids that remain deferred (the input
 /// unchanged on a transient failure, so the caller keeps retrying).
+/// An explicit credential rejection stops retries for this credential set.
 // Two match arms plus tracing macros push the measured complexity over the
 // threshold; the logic is linear.
 #[allow(clippy::cognitive_complexity)]
@@ -915,12 +948,13 @@ async fn reconcile_deferred_once(
     providers: &std::collections::HashMap<String, ProviderEntry>,
     deferred: Vec<String>,
     attempt: u32,
-) -> Vec<String> {
+) -> Result<Vec<String>, authn_resolver_sdk::RejectionReason> {
     let ctx = match provisioning_context(credentials).await {
         Ok(ctx) => ctx,
+        Err(ServiceCredentialsError::Rejected(rejection)) => return Err(rejection.reason),
         Err(e) => {
             tracing::warn!(error = %e, attempt, "OAGW reconcile: credential exchange failed; will retry");
-            return deferred;
+            return Ok(deferred);
         }
     };
 
@@ -929,21 +963,10 @@ async fn reconcile_deferred_once(
     )
     .await
     {
-        Ok(still_deferred) => {
-            let registered = deferred.len().saturating_sub(still_deferred.len());
-            if registered > 0 {
-                info!(
-                    registered,
-                    remaining = still_deferred.len(),
-                    attempt,
-                    "OAGW reconcile: registered deferred provider upstream(s)"
-                );
-            }
-            still_deferred
-        }
+        Ok(still_deferred) => Ok(still_deferred),
         Err(e) => {
             tracing::warn!(error = %e, attempt, "OAGW reconcile attempt failed; will retry");
-            deferred
+            Ok(deferred)
         }
     }
 }
@@ -989,12 +1012,9 @@ fn service_credentials(
 /// exchange may reuse a valid cached token.
 async fn provisioning_context(
     credentials: &ServiceCredentials,
-) -> anyhow::Result<toolkit_security::SecurityContext> {
+) -> Result<toolkit_security::SecurityContext, ServiceCredentialsError> {
     info!("Exchanging client credentials for OAGW provisioning context");
-    let ctx = credentials
-        .security_context()
-        .await
-        .map_err(|e| anyhow::anyhow!("client credentials exchange failed: {e}"))?;
+    let ctx = credentials.security_context().await?;
     info!("Security context obtained for OAGW provisioning");
     Ok(ctx)
 }
@@ -1071,7 +1091,9 @@ mod credentials_tests {
     use toolkit_canonical_errors::CanonicalError;
     use uuid::Uuid;
 
-    use super::{provisioning_context, reconcile_deferred_once, service_credentials};
+    use super::{
+        provision_at_start, provisioning_context, reconcile_deferred_once, service_credentials,
+    };
     use crate::config::ClientCredentialsConfig;
     use crate::infra::oagw_provisioning::tests::{CreateOutcome, MockGw, provider};
 
@@ -1136,6 +1158,64 @@ mod credentials_tests {
     }
 
     #[tokio::test]
+    async fn a_pending_remote_resolver_defers_oagw_without_calling_the_gateway() {
+        use toolkit::contract_support::wiring::ClientTuning;
+        use toolkit::discovery::{ConsumerRegistration, NullEndpointResolver, WireOutcome};
+
+        let gateway = MockGw::new(CreateOutcome::Ok, Vec::new());
+        let hub = toolkit::ClientHub::new().for_gear("mini-chat");
+        let gateway_api: Arc<dyn oagw_sdk::ServiceGatewayClientV1> = gateway.clone();
+        let mut providers = HashMap::from([("openai".to_owned(), provider("api.openai.com"))]);
+        let registration = toolkit::inventory::iter::<ConsumerRegistration>
+            .into_iter()
+            .find(|r| r.owner_gear == "mini-chat" && r.dep_gear == "authn-resolver")
+            .expect("mini-chat consumes AuthN");
+        let outcome = (registration.wire)(
+            &hub,
+            Arc::new(NullEndpointResolver),
+            ClientTuning::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WireOutcome::Remote));
+        let credentials = service_credentials(&hub, &expanded()).unwrap();
+        let pending = provision_at_start(&gateway_api, &credentials, &mut providers)
+            .await
+            .unwrap();
+        assert_eq!(pending, ["openai"]);
+        assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_credentials_fail_initial_and_deferred_provisioning() {
+        let mock = MockAuthNResolver::new();
+        mock.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
+            authn_resolver_sdk::RejectionReason::InvalidClient,
+        )));
+        let gateway = MockGw::new(CreateOutcome::Ok, Vec::new());
+        let gateway_api: Arc<dyn oagw_sdk::ServiceGatewayClientV1> = gateway.clone();
+        let mut providers = HashMap::from([("openai".to_owned(), provider("api.openai.com"))]);
+        let credentials = service_credentials(&hub_with(Arc::new(mock)), &expanded()).unwrap();
+        assert!(
+            provision_at_start(&gateway_api, &credentials, &mut providers)
+                .await
+                .is_err()
+        );
+        let result = reconcile_deferred_once(
+            &gateway_api,
+            &credentials,
+            &providers,
+            vec!["openai".to_owned()],
+            1,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(authn_resolver_sdk::RejectionReason::InvalidClient)
+        ));
+        assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn provisioning_presents_the_expanded_credentials() {
         let mock = issuing();
         let credentials = service_credentials(&hub_with(Arc::clone(&mock)), &expanded()).unwrap();
@@ -1168,7 +1248,8 @@ mod credentials_tests {
             vec!["openai".to_owned()],
             1,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(still, vec!["openai".to_owned()]);
         assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 1);
@@ -1182,7 +1263,7 @@ mod credentials_tests {
     }
 
     #[tokio::test]
-    async fn a_failed_exchange_keeps_the_providers_deferred() {
+    async fn a_transient_exchange_failure_defers_provisioning_until_recovery() {
         let mock = MockAuthNResolver::new();
         mock.exchange_returns(Err(CanonicalError::service_unavailable().create()));
         let mock = Arc::new(mock);
@@ -1190,16 +1271,25 @@ mod credentials_tests {
         let gateway = MockGw::new(CreateOutcome::Ok, Vec::new());
         let gateway_api: Arc<dyn oagw_sdk::ServiceGatewayClientV1> = gateway.clone();
 
-        let still = reconcile_deferred_once(
-            &gateway_api,
-            &credentials,
-            &HashMap::new(),
-            vec!["openai".to_owned()],
-            1,
-        )
-        .await;
-
-        assert_eq!(still, vec!["openai".to_owned()]);
+        let mut providers = HashMap::from([("openai".to_owned(), provider("api.openai.com"))]);
+        let pending = provision_at_start(&gateway_api, &credentials, &mut providers)
+            .await
+            .unwrap();
+        assert_eq!(pending, ["openai"]);
+        let still = reconcile_deferred_once(&gateway_api, &credentials, &providers, pending, 1)
+            .await
+            .unwrap();
+        assert_eq!(still, ["openai"]);
         assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 0);
+
+        mock.exchange_returns(Ok(MockAuthNResolver::issued(
+            WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![]),
+            "service-token",
+        )));
+        let remaining = reconcile_deferred_once(&gateway_api, &credentials, &providers, still, 2)
+            .await
+            .unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 1);
     }
 }

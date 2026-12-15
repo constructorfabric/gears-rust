@@ -33,6 +33,57 @@ fn identity(seller: Uuid) -> CommercialIdentityConfig {
     }
 }
 
+/// Replay the registration emitted by the Orders gear over its own hub view.
+#[tokio::test]
+async fn commercial_authority_binds_both_authn_clients_after_wiring() {
+    use crate::infra::gate::GatePorts;
+    use authn_resolver_sdk::AuthNResolverApi;
+    use toolkit::contract_support::wiring::ClientTuning;
+    use toolkit::discovery::{ConsumerRegistration, NullEndpointResolver, WireOutcome};
+
+    let registration = toolkit::inventory::iter::<ConsumerRegistration>
+        .into_iter()
+        .find(|r| r.owner_gear == "bss-orders" && r.dep_gear == "authn-resolver")
+        .expect("Orders consumes AuthN");
+    let config = GateConfig {
+        commercial_identities: vec![identity(SELLER)],
+        ..GateConfig::default()
+    };
+    let bind = |hub: &toolkit::ClientHub| {
+        let budget = Arc::new(Budget::from_config(&config, Arc::new(NoGateSignals)));
+        GatePorts::from_hub(hub, &config, budget)
+            .unwrap()
+            .catalog
+            .authority()
+    };
+    let wire = |hub: &toolkit::ClientHub| {
+        (registration.wire)(hub, Arc::new(NullEndpointResolver), ClientTuning::default()).unwrap()
+    };
+
+    let hub = toolkit::ClientHub::new().for_gear("bss-orders");
+    assert!(matches!(wire(&hub), WireOutcome::Remote));
+    let remote = bind(&hub);
+    assert!(matches!(
+        remote.service_context(SELLER).await,
+        Err(AuthorityError::Unavailable)
+    ));
+
+    let hub = toolkit::ClientHub::new().for_gear("bss-orders");
+    let local = fake_resolver(SERVICE, SELLER);
+    hub.register::<dyn AuthNResolverApi>(local.clone());
+    assert!(matches!(wire(&hub), WireOutcome::Local));
+    let authority = bind(&hub);
+    assert_eq!(local.exchange_call_count(), 0);
+    assert_eq!(
+        authority
+            .service_context(SELLER)
+            .await
+            .unwrap()
+            .subject_id(),
+        SERVICE
+    );
+}
+
 #[tokio::test]
 async fn service_context_is_the_exchanged_principal_of_the_configured_seller() {
     let resolver = fake_resolver(SERVICE, SELLER);

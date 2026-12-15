@@ -8,7 +8,8 @@ resolver keeps `rest.enabled: false`: it is not advertised, so the worker never 
 it. The edge accepts any bearer (static `accept_all`) and forwards it; the decision
 under test is the worker's.
 
-Every scenario has a test in [test_remote_authentication.py](../test_remote_authentication.py).
+[Worker tests](../test_remote_authentication.py) cover 001–005. The [gateway test](../test_remote_gateway.py)
+covers 006 with a separate Flight Control build that uses the dedicated resolver directly.
 
 ## Contents
 
@@ -18,6 +19,7 @@ Every scenario has a test in [test_remote_authentication.py](../test_remote_auth
   - [AUTHN-REM-003 — The resolver's routes are not served at the edge](#authn-rem-003--the-resolvers-routes-are-not-served-at-the-edge)
   - [AUTHN-REM-004 — A worker started before the resolver becomes ready when it registers](#authn-rem-004--a-worker-started-before-the-resolver-becomes-ready-when-it-registers)
   - [AUTHN-REM-005 — A stopped resolver makes requests unavailable, not unauthenticated](#authn-rem-005--a-stopped-resolver-makes-requests-unavailable-not-unauthenticated)
+  - [AUTHN-REM-006 — Flight Control authenticates its own routes through the dedicated resolver](#authn-rem-006--flight-control-authenticates-its-own-routes-through-the-dedicated-resolver)
 
 ## Remote authentication
 
@@ -71,3 +73,14 @@ resolver registers, then `200`; the known bearer then reaches the worker route.
 **Then:** while it is down the worker route answers a `503` Problem, not `401` (the
 worker's readiness, once resolved, is not re-probed); after the restart the same bearer
 succeeds again.
+
+### AUTHN-REM-006 — Flight Control authenticates its own routes through the dedicated resolver
+
+**Given** Flight Control runs without a resolver or plugin. Its directory and types registry
+are available while the gateway reports `503` on `/readyz`.
+
+**When** the dedicated resolver registers, readiness turns `200`. A known bearer can list
+`/service-discovery/v1/gears`, a protected route on the gateway's own process.
+
+**Then** the directory lists the gateway as compiled in and the resolver as out of process.
+An unknown bearer gets `401`. The known bearer gets `503` during the outage and `200` after restart.
