@@ -380,6 +380,8 @@ Leaf Tenant (without permission):
   auth: inherited from partner  <- uses partner's key
 ```
 
+An inherited auth config uses the key held by the record of its owner (the partner here): the key is read from the partner's own record, never from a record of a descendant that happens to use the same reference. A tenant that needs its own key overrides auth in its own upstream, as the first leaf tenant does.
+
 - **Rationale**: Enables partner/customer hierarchies where partners share upstream access with controlled credential and rate limit policies.
 - **Actors**: `cpt-cf-oagw-actor-platform-operator`, `cpt-cf-oagw-actor-tenant-admin`
 
@@ -529,7 +531,7 @@ The system **MUST** validate DNS resolution results, enforce IP pinning rules, s
 
 - [ ] `p1` - **ID**: `cpt-cf-oagw-nfr-credential-isolation`
 
-Credentials **MUST** never appear in logs, error messages, or API responses. All credential references **MUST** use UUID pointers to the credential store. Credentials **MUST** be tenant-isolated.
+Credentials **MUST** never appear in logs, error messages, or API responses. All credential references **MUST** use UUID pointers to the credential store. Credentials **MUST** be tenant-isolated: the key of an auth config is read only from the record of the tenant that owns that config.
 
 - **Threshold**: Zero credential exposure in any log, error, or API output
 - **Rationale**: Credential leakage is a critical security risk; defense-in-depth requires isolation at every layer.
@@ -619,6 +621,7 @@ None. All project-default NFRs apply to this gear.
 - **Direction**: required from client
 - **Protocol/Format**: In-process Rust trait call via `cred_store` SDK
 - **Compatibility**: Must match `cred_store` SDK version in workspace
+- **Read mode**: Auth plugin keys are read as the caller, restricted to the record of the tenant that owns the effective auth config
 
 #### Types Registry Contract
 

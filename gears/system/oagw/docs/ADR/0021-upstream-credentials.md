@@ -80,9 +80,9 @@ Names start with a lowercase ASCII letter and may contain lowercase letters, dig
 
 The local parent must configure the built-in API-key plugin. It supplies the header and prefix; the credential supplies only the secret reference. Create and replacement validate the authoritative management hierarchy and compatible auth; replacement also requires the current server to fit the existing endpoint approvals. Use and preview check compatibility against the routing configuration they resolve. The plugin cannot inject a key into reserved internal or routing headers.
 
-On create, OAGW normalizes the secret reference, reads CredStore as the writer and stores `GetSecretResponse.id`. CredStore may resolve the same reference to a tenant record for one subject and a private record for another. On a named proxy request, the plugin reads once under the invoking caller's context, compares that response's ID with the pin, and uses the value from that same response only on a match. A mismatch returns 403 before forwarding and discloses neither ID. See the [CredStore response](../../../../credstore/credstore-sdk/src/models.rs).
+On create, OAGW normalizes the secret reference and reads CredStore as the writer with an exact read of the writer's own tenant (`Exactly`), then stores the record marker of that response. The marker is opaque and compared only for equality. CredStore may resolve the same reference to a tenant record for one subject and to a private record for another, and a private record of the invoking caller at the owner's level yields a different marker. On a named proxy request, the plugin reads under the invoking caller's context, again with an exact read of the credential's owner tenant, and passes the stored marker as `expect_record`. CredStore compares the marker of the record the value would come from with it and answers `RECORD_REPLACED` on a difference, without reading the value. That answer returns 403 before forwarding and discloses neither marker. OAGW never sees record IDs. See the [CredStore bounded read](../../../../credstore/docs/ADR/0009-cpt-cf-credstore-adr-no-ancestor-disclosure.md).
 
-An unchanged normalized reference must retain its record pin through PUT, resume and registry replay. To use another reference, the owner explicitly changes the configuration; OAGW captures its pin as the writer and updates both atomically. To accept a recreated record under the same reference, delete and recreate the credential. Rotating the value within the pinned record needs no OAGW change. Preview does not read CredStore, so it cannot certify secret access or a pin match.
+An unchanged normalized reference must retain its record marker (the pin) through PUT, resume and registry replay. To use another reference, the owner explicitly changes the configuration; OAGW captures its marker as the writer and updates both atomically. To accept a recreated record under the same reference, delete and recreate the credential. Rotating the value within the pinned record needs no OAGW change, because the marker does not change when the value does. Preview does not read CredStore, so it cannot certify secret access or a pin match.
 
 Named OAuth credentials and exporting named credentials to descendants are outside this proposal. Existing OAuth requests keep their current token cache. A future extension must preserve the upstream's issuer and auth-method authority and the [OAuth cache's isolation checks](../../oagw/src/infra/plugin/oauth2_client_cred_auth.rs).
 
@@ -157,9 +157,9 @@ sequenceDiagram
     P->>P: State, hierarchy, plugin and destination checks
     P->>P: CORS and input checks; preflight returns here
     P->>P: Debit upstream, credential, route limits
-    P->>S: Read secret under caller context
-    S-->>P: Record ID and value
-    P->>P: Check pin; inject that response's value
+    P->>S: Exact read of the owner tenant under caller context, expect stored marker
+    S-->>P: Value, or RECORD_REPLACED
+    P->>P: Inject that response's value; refuse on RECORD_REPLACED
     P->>P: Remaining guards/transforms and final header/endpoint checks
     P->>U: Forward with selected key
     U-->>C: Response through OAGW
@@ -187,7 +187,7 @@ Use canonical RFC 9457 Problems. New credential failures use the existing contra
 | Disabled credential | 503, CREDENTIAL_DISABLED | Wait for an operator change |
 | Suspended credential | 503, CREDENTIAL_SUSPENDED | Wait for explicit resume |
 | Incompatible parent auth, enforced override or unapproved destination | 403, CREDENTIAL_POLICY_DENIED | Fix configuration or policy |
-| Different CredStore record ID | 403, CREDENTIAL_PIN_MISMATCH | Repair provisioning; no automatic repin |
+| Record marker differs (`RECORD_REPLACED`): record recreated, or a private record of the caller shadows the owner's | 403, CREDENTIAL_RECORD_REPLACED | Repair provisioning; no automatic repin |
 | Secret missing or inaccessible to this caller | 503, CREDENTIAL_SECRET_UNAVAILABLE | Repair provisioning or access; no blind retry |
 | CredStore dependency outage/timeout | 503, CREDENTIAL_STORE_UNAVAILABLE | May retry with backoff |
 | Live credential read unavailable/timeout | 503, CREDENTIAL_CONFIG_UNAVAILABLE | May retry with backoff |
@@ -197,7 +197,7 @@ Use canonical RFC 9457 Problems. New credential failures use the existing contra
 
 Disabled and suspended responses use the same administrative `Retry-After` as a [disabled upstream](../../oagw/src/api/rest/error.rs); it is a polling hint, not a promise of automatic recovery. These reasons and status choices apply to named credentials only. They do not reuse the legacy auth-plugin mapping that can report a dependency failure as 401. Management validation uses the same pin/dependency reasons; secret-reference syntax errors remain 400. Routing failures otherwise follow the existing proxy contract.
 
-Before forwarding, every failure produces zero provider calls. Denials before rate admission make no secret read or debit; secret failures occur after admission and retain its debits. Error bodies never contain secret values, references, record pins, auth headers or raw selector input. Pin and missing/inaccessible-secret responses do not reveal the underlying record's existence.
+Before forwarding, every failure produces zero provider calls. Denials before rate admission make no secret read or debit; secret failures occur after admission and retain its debits. Error bodies never contain secret values, references, record pins, auth headers or raw selector input. Marker-mismatch and missing/inaccessible-secret responses do not reveal the underlying record's existence.
 
 Log `credential_id` with upstream, route and request IDs only after authorized selection. Keep metric labels to `credential_mode=default|named`; IDs, names and secret references are not labels. Extend [configuration audit](../features/0008-cpt-cf-oagw-feature-observability.md#audit-log-emission) to create, replace, delete, suspend and resume, including repeated suspends and registry changes. Record actor/source, tenant, credential UUID, action, UTC time and result, with no secrets or reference values.
 
@@ -231,7 +231,7 @@ Only a registry-managed upstream may host a registry-managed credential, followi
 
 The registry envelope identifies the declaration's source UUID; its payload supplies the parent's canonical UUID and optional tenant using the existing default. The API takes tenant from context and parent from path. Reapply a live declaration to the same credential UUID. Removal and later reappearance allocate a new UUID. Name/parent changes require removal and recreation. The registry owns configuration, while operators own suspension.
 
-Reconciliation normalizes declarations, rejects duplicate claims and preserves last valid rows. A declaration colliding with an API credential reports `credential_name_conflict`, keeps the API row intact and retries on later passes; it must not adopt or delete that row. Inaccessible secrets are retryable provisioning dependencies. A pin mismatch is a configuration error requiring operator repair, not an automatic repin.
+Reconciliation normalizes declarations, rejects duplicate claims and preserves last valid rows. A declaration colliding with an API credential reports `credential_name_conflict`, keeps the API row intact and retries on later passes; it must not adopt or delete that row. Inaccessible secrets are retryable provisioning dependencies. A marker mismatch is a configuration error requiring operator repair, not an automatic repin.
 
 Create parents before children; delete missing registry children before parents. Before parent removal, lock it and retain it while an API child or retained registry child depends on it. Fence old reconcilers before enabling credentials on registry parents because those binaries do not know the new child type. Registry provisioning retains its existing cross-tenant authority.
 

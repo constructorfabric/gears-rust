@@ -8,7 +8,8 @@ Apply [shared setup](README.md#shared-setup), then these fixture changes:
 {
   "private_secret": {
     "reference": "provider-research",
-    "record_id": "44444444-4444-4444-8444-444444444444",
+    "sharing": "private",
+    "owner": "<invoking subject, at the credential owner's tenant level>",
     "value": "private-key"
   }
 }
@@ -35,14 +36,14 @@ X-OAGW-Error-Source: gateway
 {
   "status": 403,
   "error_domain": "oagw.credential.v1",
-  "error_code": "CREDENTIAL_PIN_MISMATCH"
+  "error_code": "CREDENTIAL_RECORD_REPLACED"
 }
 ```
 
 ## What to check
 
-- Exactly one caller-context CredStore read; the mock receives no request. Admission debits remain.
-- Preview succeeds without certifying the pin or reading the secret.
-- A caller resolving the pinned record succeeds. Rotating its value changes the forwarded value without changing its ID, generation or name.
+- Exactly one caller-context CredStore read, exact on the credential owner's tenant with the stored record marker as `expect_record`; it answers `RECORD_REPLACED`, so the mock receives no request. Admission debits remain. The body and logs carry no marker.
+- Preview succeeds without certifying the marker or reading the secret.
+- A caller resolving the pinned record succeeds. Rotating its value changes the forwarded value without changing its marker, generation or name.
 - Delete/recreate the secret record under the same reference: use and same-reference PUT/registry replay cannot repin. Deliberately recreate the credential to adopt it.
 - Race two PUTs from reference X to Y resolved to different records: after the first commits Y, the second must not replace Y's pin.

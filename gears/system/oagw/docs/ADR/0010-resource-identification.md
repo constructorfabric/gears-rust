@@ -654,7 +654,7 @@ Auth configuration references secrets via `cred_store` (Vault). OAGW does not ma
 **Resolution flow**:
 
 1. OAGW resolves `secret_ref` via `cred_store` API
-2. `cred_store` checks if secret is accessible to current tenant (own or shared by ancestor)
+2. `cred_store` serves the secret only from the record of the tenant that owns the effective auth config (see DESIGN, Secret Access Control)
 3. If accessible → return secret material
 4. If not → return error, OAGW returns 401
 

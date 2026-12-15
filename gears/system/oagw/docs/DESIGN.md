@@ -145,7 +145,7 @@ graph TB
 
 **ID**: `cpt-cf-oagw-principle-cred-isolation`
 
-**Credential isolation**: OAGW references secrets via `cred_store` URIs (`cred://...`); never stores or logs secret material.
+**Credential isolation**: OAGW references secrets via `cred_store` URIs (`cred://...`); never stores or logs secret material. The key of an auth plugin in `config` mode is read only from the record of the tenant that owns the effective auth config, never from a record of a descendant or from an ancestor's shared record.
 
 **ID**: `cpt-cf-oagw-principle-tenant-scope`
 
@@ -634,12 +634,12 @@ Rules that mutate inbound → outbound:
 Auth configuration references secrets via `secret_ref` (e.g., `cred://partner-openai-key`). OAGW does not manage secret sharing — this is handled by `cred_store`.
 
 **Resolution flow**:
-1. OAGW resolves `secret_ref` via `cred_store` API
-2. `cred_store` checks if secret is accessible to current tenant (own or shared by ancestor)
-3. If accessible → return secret material
-4. If not → OAGW returns 401 `unauthenticated` with reason `AUTH_CREDENTIAL_NOT_FOUND`, whether the secret does not exist or is not accessible to the tenant; the error and the logs name the auth config key, never the `secret_ref`. See [Credential failures](#credential-failures) for the other cases.
+1. OAGW resolves `secret_ref` via `cred_store` API as the caller, with an exact read (`Exactly`) of the tenant that owns the effective auth config: the upstream layer whose auth applies after the hierarchical merge (an enforced ancestor auth pins the ancestor)
+2. `cred_store` serves the value only from the owner's own record. Records of tenants below the owner (a descendant's override of the secret) take no part, and a private record of the invoking subject at the owner's level still wins
+3. If the owner holds its own record with a value → return secret material
+4. If not (no record, or a record that inherits its value from above) → OAGW returns 401 `unauthenticated` with reason `AUTH_CREDENTIAL_NOT_FOUND`, whether the secret does not exist or is not accessible to the tenant; the error and the logs name the auth config key, never the `secret_ref`. See [Credential failures](#credential-failures) for the other cases.
 
-Ancestor can share a secret with descendants via `cred_store` policies. Descendant can also use own secret with different `secret_ref`.
+A descendant never uses the secret of an ancestor's auth config through sharing: an ancestor's shared secret is not read for the descendant under that config. A descendant that needs its own key overrides auth in its own upstream (where the auth is not enforced) and supplies its own secret there. On create and update, each secret reference in the auth config of the request, the `request_ref` default included, must resolve to a record of the writing tenant itself (an exact read), otherwise the write is refused with `SecretRefNotAccessible`. The OAuth2 token cache key includes the auth owner. Per-request references (ADR-0022) keep the `AtOrBelow` read on the auth owner.
 
 #### Permissions and Access Control
 
@@ -833,7 +833,7 @@ All gateway errors follow RFC 9457 Problem Details (`application/problem+json`) 
 | InvalidTargetHost | 400 | `gts.cf.core.errors.err.v1~cf.oagw.routing.invalid_target_host.v1` | No | | X-OAGW-Target-Host header format is invalid (must be hostname or IP, no port/path/special chars) |
 | UnknownTargetHost | 400 | `gts.cf.core.errors.err.v1~cf.oagw.routing.unknown_target_host.v1` | No | | X-OAGW-Target-Host value does not match any configured endpoint |
 | AuthenticationFailed | 401 | `gts.cf.core.errors.err.v1~cf.oagw.auth.failed.v1` | No | `AUTH_PLUGIN_FAILED`, `AUTH_PLUGIN_INTERNAL`, `AUTH_PLUGIN_NOT_FOUND` | Authentication to upstream failed |
-| SecretNotFound | 401 | `gts.cf.core.errors.err.v1~cf.oagw.secret.not_found.v1` | No | `AUTH_CREDENTIAL_NOT_FOUND` | A secret the auth config references is missing or not accessible to the tenant |
+| SecretNotFound | 401 | `gts.cf.core.errors.err.v1~cf.oagw.secret.not_found.v1` | No | `AUTH_CREDENTIAL_NOT_FOUND` | A secret the auth config references is missing, not accessible to the tenant, or not held by the tenant that owns the auth config (its record inherits the value or there is none) |
 | RouteNotFound | 404 | `gts.cf.core.errors.err.v1~cf.oagw.route.not_found.v1` | No | | No matching route found |
 | PluginInUse | 409 | `gts.cf.core.errors.err.v1~cf.oagw.plugin.in_use.v1` | No | | Plugin in use |
 | PayloadTooLarge | 413 | `gts.cf.core.errors.err.v1~cf.oagw.payload.too_large.v1` | No | | Request payload exceeds limit |
@@ -881,7 +881,7 @@ The two backends an auth plugin depends on have their own reasons: `CREDENTIAL_S
 
 | Failure | Status | `context.reason` |
 |---|---|---|
-| Secret missing or not accessible to the tenant | 401 `unauthenticated` | `AUTH_CREDENTIAL_NOT_FOUND` |
+| Secret missing, not accessible to the tenant, or no own record with a value at the auth owner | 401 `unauthenticated` | `AUTH_CREDENTIAL_NOT_FOUND` |
 | Credential store unavailable | 503 `service_unavailable`, the store's retry hint (default 5 s) | `CREDENTIAL_STORE_UNAVAILABLE` |
 | Identity provider unreachable, timing out or answering 408, 429 or 5xx (discovery or token request), or the connection dropped while reading its answer | 503 `service_unavailable`, `retry_after_seconds: 5` | `IDENTITY_PROVIDER_UNAVAILABLE` |
 | Identity provider rejects the client: 400, 401 or 403 to the token request | 401 `unauthenticated` | `AUTH_PLUGIN_FAILED` |

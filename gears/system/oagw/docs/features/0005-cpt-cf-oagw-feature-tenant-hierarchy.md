@@ -382,7 +382,7 @@ The system **MUST** enforce permission checks before allowing descendant overrid
 
 - [x] `p2` - **ID**: `cpt-cf-oagw-dod-tenant-secret-access`
 
-The system **MUST** validate `secret_ref` accessibility via `cred_store` for the descendant tenant when auth overrides include a `secret_ref`. If the secret is not accessible to the descendant (not owned and not shared by ancestor), the system **MUST** reject the request with 400 ValidationError. The system **MUST NOT** store or log secret material per `cpt-cf-oagw-principle-cred-isolation`.
+The system **MUST** validate `secret_ref` accessibility via `cred_store` for the descendant tenant when auth overrides include a `secret_ref`. If the secret does not resolve to a record of the descendant itself (not provisioned yet, not shared, or only inherited from an ancestor), the system **MUST** reject the request with 400 ValidationError. The system **MUST NOT** store or log secret material per `cpt-cf-oagw-principle-cred-isolation`.
 
 **Implements**:
 - `cpt-cf-oagw-flow-tenant-bind-inherited`

@@ -424,8 +424,11 @@ needs no projection. A missing or inaccessible credential is `Ok(None)`; an
 explicit denial of `read_secret` is `Err(CredStoreError::PermissionDenied)`,
 and a secret whose expiry has passed is `Err(CredStoreError::SecretExpired)`.
 The record read (metadata only, never the value) is `get_record`;
-`get_secret_within` reads a secret only when its owner is the bound tenant or
-below it. A version the backend cannot return is
+`get_secret_within` reads a secret only when its owner satisfies the bound:
+`OwnerBound::AtOrBelow(tenant)` accepts the tenant or one below it,
+`OwnerBound::Exactly(tenant)` only the tenant's own record. An optional
+`expect_record` marker (taken from an earlier `Secret::record`) turns a
+deleted-and-recreated record into `RECORD_REPLACED`. A version the backend cannot return is
 `Err(CredStoreError::Internal { .. })` (REST **500**, logged):
 retrying does not help, rewrite the secret (`PUT`/`PATCH`) or delete the record.
 

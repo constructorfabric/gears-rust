@@ -73,7 +73,7 @@ Expected:
 On create or update of the upstream:
 - `region`, `service`, `access_key_id_ref` or `secret_access_key_ref` missing: `400` `invalid_argument`, one field violation on `auth.config.<key>`, reason `REQUIRED`, for example `auth.config.region: required by the AWS SigV4 auth plugin`.
 - `region` or `service` empty, over 64 bytes or not ASCII letters, digits, `-`, `_` and `.`; `unsigned_payload` or `content_sha256_header` not `true`/`false`; `uri_encoding` not `single`/`double`: `400`, reason `INVALID_VALUE`.
-- A reference that does not resolve for the caller (the optional `session_token_ref` included): `400` `failed_precondition`, violation `type` = `STATE`, `subject` = `auth.config.<key>`. The reference is not quoted.
+- A reference that does not resolve to a record of the writing tenant itself (the optional `session_token_ref` included): `400` `failed_precondition`, violation `type` = `STATE`, `subject` = `auth.config.<key>`. The reference is not quoted.
 
 The plugin checks its config again on every request: a row that lacks a required key fails at proxy time with `500` `internal` (a plugin misconfiguration), before anything is sent; the server log names the key.
 

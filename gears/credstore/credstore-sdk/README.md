@@ -14,7 +14,7 @@ This crate defines the transport-agnostic interface for the `CredStore` gear:
   (`get_record`/`get_secret`/`get_secret_within`/`put`/`patch`/`list`/`list_secrets`/`delete`);
   `get_record` returns the record's metadata (`Credential`, never the value),
   `get_secret` the value with its usage envelope (`Secret`) and
-  `get_secret_within` the same with an upper bound on the value's owner
+  `get_secret_within` the same with a bound on the value's owner and an optional record precondition
 - **`CredStorePluginClientV2`** — backend trait: a versioned value store keyed
   by `StoreKey { tenant_id, record_id }`. Required: `put` (returns the
   provider's `ValueVersion`), `get` (by version), `delete_key`. Optional:
@@ -49,15 +49,23 @@ and its optional secret (ADR-0004, ADR-0007):
   the reference, otherwise `Weak`, an opaque text that changes when the
   winning row changes and never carries another tenant's row id or version
   (ADR-0009)
-- `get_secret_within`: `get_secret` with a `bound: TenantId`: the value is
-  served only when its row belongs to `bound` or to a tenant below it on the
-  caller's chain (`read_secret`). In-process only, no REST counterpart. The
-  answer names no tenant: a value from above the bound is
-  `FailedPrecondition` (`OWNER_ABOVE_BOUND`), a `bound` that is not on the
-  caller's chain as seen with isolation barriers respected is
-  `InvalidArgument` (`BOUND_NOT_ON_CHAIN`, field `bound`), checked after the
-  PDP decision. Both are checked before the expiry test (ADR-0009, "Bounded
-  read")
+- `get_secret_within`: `get_secret` with a `bound: OwnerBound` and an optional
+  `expect_record: Option<&RecordMarker>` (`read_secret`). In-process only, no
+  REST counterpart. `OwnerBound::AtOrBelow(tenant)` serves the value only when
+  its row belongs to the tenant or to a tenant below it on the caller's chain.
+  `OwnerBound::Exactly(tenant)` serves it only from the tenant's own record:
+  records of tenants below it take no part in the resolution, and the
+  caller's own private record at that level still wins. The answer names no
+  tenant: a value from above the bound is `FailedPrecondition`
+  (`OWNER_ABOVE_BOUND`), a bound tenant that is not on the caller's chain as
+  seen with isolation barriers respected is `InvalidArgument`
+  (`BOUND_NOT_ON_CHAIN`, field `bound`), checked after the PDP decision. Every
+  `Secret` carries an opaque `record` marker, stable while the record lives
+  and different after it is deleted and created again; compare it for
+  equality only. When `expect_record` is set, a value whose record marker
+  differs is `FailedPrecondition` (`RECORD_REPLACED`) and is not read; a
+  deleted record is `Ok(None)`. The order is bound, marker, expiry (ADR-0009,
+  "Bounded read")
 - `put` — precondition-guarded create-or-replace of the record together with a
   **tri-state** `secret` (`SecretWrite`): `Set` writes it, `Null` creates the
   record without one or removes the stored value on a replace. Under the create-only precondition it is how
@@ -97,7 +105,7 @@ reason or field code where there is one.
 dispatch. The conversion `From<CanonicalError>` is infallible; its variants are
 `NotFound`, `AlreadyExists`, `PreconditionFailed` (an `Aborted` with
 `OPTIMISTIC_LOCK_FAILURE`), `TypeConflict` (an `Aborted` with one of the three
-`TYPE_*` codes), `SecretExpired`, `OwnerAboveBound`, `UnsupportedTransition`, `Invalid` (the first
+`TYPE_*` codes), `SecretExpired`, `OwnerAboveBound`, `RecordReplaced`, `UnsupportedTransition`, `Invalid` (the first
 field violation: `field`, a typed `field::Reason`, `detail`), `PermissionDenied`,
 `Unavailable` (with an optional `retry_after`; also "no storage plugin
 registered" and "the store refused the plugin's credentials"), `Internal` and
