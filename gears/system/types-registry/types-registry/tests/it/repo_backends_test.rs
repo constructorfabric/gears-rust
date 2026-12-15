@@ -25,7 +25,7 @@
 //! Gated behind `--features integration` because it needs a Docker daemon:
 //!
 //! ```text
-//! cargo test -p cf-gears-types-registry --features integration --test repo_backends_test
+//! cargo test -p cf-gears-types-registry --features integration --test it repo_backends_test::
 //! ```
 
 #![cfg(feature = "integration")]

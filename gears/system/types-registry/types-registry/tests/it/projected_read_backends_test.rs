@@ -14,7 +14,7 @@
 //! `SQLite` runs unconditionally; `PostgreSQL` and `MySQL` need Docker:
 //!
 //! ```text
-//! cargo test -p cf-gears-types-registry --features integration --test projected_read_backends_test
+//! cargo test -p cf-gears-types-registry --features integration --test it projected_read_backends_test::
 //! ```
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::doc_markdown)]

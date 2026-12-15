@@ -6,7 +6,7 @@
 //! unconditionally; `PostgreSQL` and `MySQL` need Docker:
 //!
 //! ```text
-//! cargo test -p cf-gears-types-registry --features integration --test discovery_filter_backends_test
+//! cargo test -p cf-gears-types-registry --features integration --test it discovery_filter_backends_test::
 //! ```
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::doc_markdown)]

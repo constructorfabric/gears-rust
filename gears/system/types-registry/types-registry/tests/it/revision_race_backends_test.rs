@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! cargo test -p cf-gears-types-registry --features integration \
-//!     --test revision_race_backends_test
+//!     --test it revision_race_backends_test::
 //! ```
 
 #![cfg(feature = "integration")]
