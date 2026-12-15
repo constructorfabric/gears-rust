@@ -23,6 +23,8 @@ mod utils;
 struct GearConfig {
     name: String,
     deps: Vec<Ident>,
+    /// Soft ordering targets, runtime gear names (`after = ["x", ...]`).
+    after: Vec<LitStr>,
     caps: Vec<Capability>,
     ctor: Option<Expr>,           // arbitrary constructor expression
     client: Option<Path>,         // trait path for client DX helpers
@@ -210,6 +212,7 @@ impl Parse for GearConfig {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut name: Option<String> = None;
         let mut deps: Vec<Ident> = Vec::new();
+        let mut after: Option<Vec<LitStr>> = None;
         let mut caps: Vec<Capability> = Vec::new();
         let mut ctor: Option<Expr> = None;
         let mut client: Option<Path> = None;
@@ -377,6 +380,15 @@ impl Parse for GearConfig {
                         }
                     }
                 }
+                Meta::NameValue(nv) if nv.path.is_ident("after") => {
+                    if after.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            nv.path,
+                            "duplicate `after` parameter",
+                        ));
+                    }
+                    after = Some(parse_after_list(&nv.value)?);
+                }
                 Meta::NameValue(nv) if nv.path.is_ident("capabilities") => {
                     if seen_caps {
                         return Err(syn::Error::new_spanned(
@@ -458,9 +470,13 @@ impl Parse for GearConfig {
             )
         })?;
 
+        let after = after.unwrap_or_default();
+        validate_ordering_targets(&name, &deps, &after)?;
+
         Ok(GearConfig {
             name,
             deps,
+            after,
             caps,
             ctor,
             client,
@@ -468,6 +484,64 @@ impl Parse for GearConfig {
             gts_publication,
         })
     }
+}
+
+const AFTER_HINT: &str = "after must be an array of gear names, e.g. after = [\"tenant-resolver\"]";
+
+/// Parse `after = ["gear-name", ...]`: string literals holding kebab-case
+/// runtime gear names, as in `#[toolkit::consumes(from = "...")]`.
+fn parse_after_list(value: &Expr) -> syn::Result<Vec<LitStr>> {
+    let Expr::Array(arr) = value else {
+        return Err(syn::Error::new_spanned(value, AFTER_HINT));
+    };
+    let mut out: Vec<LitStr> = Vec::with_capacity(arr.elems.len());
+    for elem in &arr.elems {
+        let Expr::Lit(syn::ExprLit {
+            lit: Lit::Str(s), ..
+        }) = elem
+        else {
+            return Err(syn::Error::new_spanned(elem, AFTER_HINT));
+        };
+        if let Err(err) = validate_kebab_case(&s.value()) {
+            return Err(syn::Error::new_spanned(s, format!("`after`: {err}")));
+        }
+        if out.iter().any(|seen| seen.value() == s.value()) {
+            return Err(syn::Error::new_spanned(
+                s,
+                format!("`after` lists '{}' more than once", s.value()),
+            ));
+        }
+        out.push(s.clone());
+    }
+    Ok(out)
+}
+
+/// The runtime gear name a `deps` crate identifier stands for.
+fn dep_gear_name(ident: &Ident) -> String {
+    ident.to_string().replace('_', "-")
+}
+
+/// Reject a gear ordering after itself and a gear named in both `deps` and
+/// `after`.
+fn validate_ordering_targets(name: &str, deps: &[Ident], after: &[LitStr]) -> syn::Result<()> {
+    for target in after {
+        if target.value() == name {
+            return Err(syn::Error::new_spanned(
+                target,
+                format!("gear '{name}' cannot start after itself"),
+            ));
+        }
+        if deps.iter().any(|dep| dep_gear_name(dep) == target.value()) {
+            return Err(syn::Error::new_spanned(
+                target,
+                format!(
+                    "'{}' is in both `deps` and `after`; keep it in `after` only",
+                    target.value()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_lifecycle_list(list: &MetaList) -> syn::Result<LcGearCfg> {
@@ -571,21 +645,34 @@ fn parse_lifecycle_list(list: &MetaList) -> syn::Result<LcGearCfg> {
 /// `ctor` must be a Rust expression that evaluates to the gear instance,
 /// e.g. `ctor = MyGear::new()` or `ctor = Default::default()`.
 ///
-/// # Gear dependencies (`deps`)
+/// # Start-up order (`after`, `#[toolkit::consumes]`)
 ///
-/// `deps` lists the **crate identifiers** (`snake_case`) of gears that this gear
-/// depends on.  The runtime gear name is derived by replacing underscores with
-/// hyphens (`authn_resolver` → `"authn-resolver"`), which matches the universal
-/// convention that `lib-name == gear-name` across the workspace.
+/// A gear starts after the providers of its `#[toolkit::consumes]`
+/// declarations that are in the same process, with no extra declaration.
+/// `after = ["tenant-resolver", ...]` orders it after other gears without a
+/// contract: string literals holding kebab-case runtime gear names, as in
+/// `#[toolkit::consumes(from = "...")]`. `after` only orders: it links nothing,
+/// and a named gear that is not in the process adds no edge and no error.
+/// A gear naming itself, or one name twice, is a compile error. A cycle across
+/// `#[toolkit::consumes]` and `after` is a start-up error naming its gears
+/// (contract-binding ADR-0004, amendment of 2026-12-13).
 ///
-/// The macro generates hidden `pub use` re-exports so the linker keeps each
-/// dependency's `inventory::submit!` registration alive.  Because these
-/// re-exports only exist in macro-expanded code, `cargo-shear` cannot see
-/// them and will flag the dependency crates as unused.
+/// # Legacy `deps` (being replaced)
 ///
-/// **When adding a new gear dependency** you must also add the crate name to
-/// the `[workspace.metadata.cargo-shear] ignored` list in the workspace
-/// `Cargo.toml`, otherwise the `shear` CI job will fail.
+/// `deps` lists the **crate identifiers** (`snake_case`) of gears to start
+/// after. The runtime gear name is derived by replacing underscores with
+/// hyphens (`authn_resolver` → `"authn-resolver"`). It now orders exactly like
+/// `after`: a gear that is not in the process is no longer an error. New code
+/// uses `#[toolkit::consumes]` or `after`; a CI ratchet
+/// (`tools/scripts/check_deps_ratchet.py`) stops `deps` entries from growing.
+/// A name may not be in both `deps` and `after`.
+///
+/// Until #6285 step 2c, `deps` still generates hidden `pub use` re-exports so
+/// the linker keeps each dependency's `inventory::submit!` registration alive.
+/// Because these re-exports only exist in macro-expanded code, `cargo-shear`
+/// cannot see them and will flag the dependency crates as unused: such a crate
+/// must be in the `[workspace.metadata.cargo-shear] ignored` list in the
+/// workspace `Cargo.toml`.
 #[proc_macro_attribute]
 #[allow(clippy::too_many_lines)]
 pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -599,6 +686,7 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let name_owned: String = config.name.clone();
     let deps_idents: Vec<Ident> = config.deps.clone();
+    let after_lits: Vec<LitStr> = config.after.clone();
     let caps_for_asserts: Vec<Capability> = config.caps.clone();
     let caps_for_regs: Vec<Capability> = config.caps.clone();
     let ctor_expr_opt: Option<Expr> = config.ctor.clone();
@@ -608,10 +696,16 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Prepare string literals for name/deps
     let name_lit = LitStr::new(&name_owned, Span::call_site());
-    // Derive runtime dep names from crate identifiers: authn_resolver -> "authn-resolver"
-    let deps_lits: Vec<LitStr> = deps_idents
-        .iter()
-        .map(|ident| LitStr::new(&ident.to_string().replace('_', "-"), Span::call_site()))
+    // Soft ordering targets: `after` names, then `deps` crate identifiers
+    // mapped to gear names (authn_resolver -> "authn-resolver"). During the
+    // migration `deps` means `after`; only `deps` keeps its re-export below.
+    let order_lits: Vec<LitStr> = after_lits
+        .into_iter()
+        .chain(
+            deps_idents
+                .iter()
+                .map(|ident| LitStr::new(&dep_gear_name(ident), Span::call_site())),
+        )
         .collect();
 
     // Constructor expression (provided or Default::default())
@@ -922,6 +1016,7 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Generate re-exports for gear dependencies so their `inventory::submit!`
     // registrations survive linking when this gear is pulled in transitively.
+    // Only `deps` does this; `after` links nothing. Removed by #6285 step 2c.
     let dep_reexports: Vec<_> = deps_idents
         .iter()
         .map(|crate_ident| {
@@ -951,10 +1046,10 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             let gear: Arc<#struct_ident #ty_generics> = Arc::new(#constructor);
 
-            // register core with metadata (name + deps)
+            // register core with metadata (name + soft ordering targets)
             b.register_core_with_meta(
                 #name_lit,
-                &[#(#deps_lits),*],
+                &[#(#order_lits),*],
                 gear.clone() as Arc<dyn ::toolkit::contracts::Gear>
             );
 
@@ -1658,6 +1753,74 @@ mod lifecycle_timeout_tests {
                     .to_string()
                     .contains("ready_warn_after must be a string literal")
             );
+        }
+    }
+
+    fn parse_gear(tokens: proc_macro2::TokenStream) -> syn::Result<GearConfig> {
+        syn::parse2::<GearConfig>(tokens)
+    }
+
+    fn gear_err(tokens: proc_macro2::TokenStream) -> String {
+        match parse_gear(tokens) {
+            Ok(_) => panic!("expected a parse error"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_after_and_keeps_deps() {
+        let cfg = parse_gear(quote!(
+            name = "orders",
+            after = ["tenant-resolver", "event-broker"],
+            deps = [authz_resolver]
+        ))
+        .unwrap();
+        let after: Vec<String> = cfg.after.iter().map(LitStr::value).collect();
+        assert_eq!(after, ["tenant-resolver", "event-broker"]);
+        assert_eq!(cfg.deps.len(), 1);
+        assert_eq!(dep_gear_name(&cfg.deps[0]), "authz-resolver");
+
+        let cfg = parse_gear(quote!(name = "orders", after = [])).unwrap();
+        assert!(cfg.after.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_after() {
+        for (tokens, expected) in [
+            (
+                quote!(name = "g", after = [tenant_resolver]),
+                "array of gear names",
+            ),
+            (
+                quote!(name = "g", after = "tenant-resolver"),
+                "array of gear names",
+            ),
+            (quote!(name = "g", after = [1]), "array of gear names"),
+            (
+                quote!(name = "g", after = ["tenant_resolver"]),
+                "kebab-case",
+            ),
+            (quote!(name = "g", after = ["Tenant"]), "lowercase letter"),
+            (quote!(name = "g", after = ["x", "x"]), "more than once"),
+            (
+                quote!(name = "g", after = ["x"], after = ["y"]),
+                "duplicate `after`",
+            ),
+            (
+                quote!(name = "g", after = ["g"]),
+                "cannot start after itself",
+            ),
+            (
+                quote!(
+                    name = "g",
+                    deps = [tenant_resolver],
+                    after = ["tenant-resolver"]
+                ),
+                "both `deps` and `after`",
+            ),
+        ] {
+            let err = gear_err(tokens.clone());
+            assert!(err.contains(expected), "{tokens}: {err}");
         }
     }
 }

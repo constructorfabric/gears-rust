@@ -1,0 +1,5 @@
+error: gear 'x' cannot start after itself
+ --> tests/ui/fail/after_self.rs:3:29
+  |
+3 | #[gear(name = "x", after = ["x"])]
+  |                             ^^^

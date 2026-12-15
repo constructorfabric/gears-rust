@@ -71,12 +71,12 @@ static START_COMPLETED: AtomicBool = AtomicBool::new(false);
 /// A minimal consumer: a `resolve()` in `start`, never in `init` (§4.9.1), and
 /// **no `deps = [cluster]`**.
 ///
-/// That omission is not a shortcut, and it is the correction §4.9.2 needs. `deps`
-/// is a *hard* topo-sort edge: `RegistryBuilder` fails the whole registry build with
-/// `RegistryError::UnknownDependency` when a named gear is not linked, and a
-/// Profile 3 consumer by definition does not link the cluster gear. So
-/// `deps = [cluster]` is not merely unnecessary here — it makes the
-/// process refuse to start, which is how this was found.
+/// That omission is not a shortcut, and it is the correction §4.9.2 needs. A
+/// Profile 3 consumer by definition does not link the cluster gear, and `deps`
+/// re-exports the named crate (until #6285 step 2c), so `deps = [cluster]` would
+/// link cluster into the consumer's binary. (It used to be a *hard* topo-sort
+/// edge that made the process refuse to start, which is how this was found; since
+/// the ADR-0004 amendment of 2026-12-13 an absent target is no longer an error.)
 ///
 /// Nothing is lost by omitting it, because neither thing `deps` would buy depends on
 /// it:

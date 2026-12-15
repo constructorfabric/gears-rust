@@ -56,9 +56,12 @@ The runtime starts two groups in dependency order within each group:
 
 Every gear may implement `Gear::pre_init` and `Gear::post_init`, once per gear in its group.
 `pre_init` has no DB handle or admitted manifest; no gear in the group has initialized.
-`init` can use its migrated DB and register clients. Ordinary consumed clients are wired
-between the group's `init`s and `post_init`s; resolve them in `post_init` or lazily,
-or declare `deps` when a local client must be available during `init`.
+`init` can use its migrated DB and register clients. Start-up order inside a group comes from
+`#[toolkit::consumes]` (a provider in the process starts first) and `after = ["gear-name"]`;
+`deps` still works as an alias of `after` while it is being replaced. Ordinary consumed
+clients are wired between the group's `init`s and `post_init`s; resolve them in `post_init`
+or lazily. A co-located provider's local client is already registered during a consumer's
+`init`, because the provider initialized first.
 
 The temporary `legacy_finalize_after_application_init` hook validates legacy registrations
 between application client wiring and `post_init`. It will be removed with the legacy

@@ -1,0 +1,5 @@
+error: `after` lists 'tenant-resolver' more than once
+ --> tests/ui/fail/after_duplicate.rs:3:48
+  |
+3 | #[gear(name = "x", after = ["tenant-resolver", "tenant-resolver"])]
+  |                                                ^^^^^^^^^^^^^^^^^

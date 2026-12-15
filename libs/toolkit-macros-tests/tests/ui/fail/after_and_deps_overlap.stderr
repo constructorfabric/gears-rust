@@ -1,0 +1,5 @@
+error: 'tenant-resolver' is in both `deps` and `after`; keep it in `after` only
+ --> tests/ui/fail/after_and_deps_overlap.rs:3:55
+  |
+3 | #[gear(name = "x", deps = [tenant_resolver], after = ["tenant-resolver"])]
+  |                                                       ^^^^^^^^^^^^^^^^^

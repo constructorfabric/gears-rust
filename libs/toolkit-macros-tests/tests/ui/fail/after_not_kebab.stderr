@@ -1,0 +1,6 @@
+error: `after`: gear name must use kebab-case, not snake_case
+              = help: use 'tenant-resolver' instead of 'tenant_resolver'
+ --> tests/ui/fail/after_not_kebab.rs:3:29
+  |
+3 | #[gear(name = "x", after = ["tenant_resolver"])]
+  |                             ^^^^^^^^^^^^^^^^^

@@ -89,13 +89,13 @@ for readiness, read these registrations; "remote consumed dependencies" below me
 
 Start-up order inside a process moves from `deps` to `#[toolkit::consumes]` edges and a soft `after`, and each
 consumer is wired right before its own `init`. The owner of that decision is the
-[contract-binding ADR-0004 amendment of 2026-12-13](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries); it is not implemented yet.
+[contract-binding ADR-0004 amendment of 2026-12-13](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries). The start-up order is implemented (#6285 step 2a); per-gear wiring is not yet.
 
 Profile 2 spawn order: the host spawns its OoP children after its own start-up. It holds no registrations of the
 child gears, so it cannot compute a topological order for them. Children are spawned in a deterministic order,
-sorted by gear name; correctness does not depend on the order (eventual readiness). Today the order is the iteration
-order of the `gears` config map, a `HashMap` (`build_oop_spawn_options` in `libs/toolkit/src/bootstrap/run.rs`), and
-can change from run to run; #6285 step 2a makes it deterministic.
+sorted by gear name; correctness does not depend on the order (eventual readiness). `build_oop_spawn_options` in
+`libs/toolkit/src/bootstrap/run.rs` sorts the names of the `gears` config map (#6285 step 2a); before that the order
+was the iteration order of that `HashMap` and could change from run to run.
 
 ### Consequences
 
@@ -149,7 +149,7 @@ can change from run to run; #6285 step 2a makes it deterministic.
   it is not assumed to be satisfied merely because providers are in process.
 * In Profile 2 (Self-Hosted), Flight Control starts first, then spawns workers. Workers retry
   registration until Flight Control is reachable (typically immediate since it starts first). Children are spawned
-  in gear-name order once #6285 step 2a lands (amendment of 2026-12-13); correctness does not depend on the order.
+  in gear-name order (#6285 step 2a, amendment of 2026-12-13); correctness does not depend on the order.
 * Generated REST clients must handle `503` from not-yet-ready targets gracefully — retry with backoff, surface
   `ServiceUnavailable` to caller.
 
@@ -301,7 +301,7 @@ until it is replaced:
 
 | Profile                  | Start-up order inside a process                                | Readiness gating                         | Blocking?                                  |
 |--------------------------|----------------------------------------------------------------|------------------------------------------|--------------------------------------------|
-| Profile 1 (Embedded)     | Topo-sort: `deps` today, then `#[toolkit::consumes]` + `after` | Remote consumed deps only                | Yes (sequential, in-process)               |
+| Profile 1 (Embedded)     | Topo-sort: `#[toolkit::consumes]` + `after` (`deps` as alias)  | Remote consumed deps only                | Yes (sequential, in-process)               |
 | Profile 2 (Self-Hosted)  | Same, per process; children spawned sorted by gear name        | Remote consumed deps                     | No (eventual)                              |
 | Profile 3 (K8s Native)   | Same, per process                                              | Remote consumed deps                     | No (eventual, k8s schedules independently) |
 

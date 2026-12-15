@@ -56,8 +56,10 @@
 //! ```rust,ignore
 //! use toolkit::{gear, Gear, DbGear, RestfulGear, StatefulGear};
 //!
+//! // A co-located provider of a contract declared with `#[toolkit::consumes]`
+//! // starts first; `after` orders without a contract and links nothing.
 //! #[derive(Default)]
-//! #[gear(name = "user", deps = [database], capabilities = [db, rest, stateful])]
+//! #[gear(name = "user", after = ["audit"], capabilities = [db, rest, stateful])]
 //! pub struct UserGear;
 //!
 //! // Implement the declared capabilities...

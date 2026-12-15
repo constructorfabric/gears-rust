@@ -385,7 +385,13 @@ fn build_oop_spawn_options(
     let home_dir = PathBuf::from(&config.server.home_dir);
     let mut gears = Vec::new();
 
-    for gear_name in config.gears.keys() {
+    // Spawn children in gear-name order, so the order is the same on every run
+    // (`config.gears` is a `HashMap`). It is not a topological order: the host
+    // links no registrations of its children, so it has no graph for them, and
+    // correctness does not depend on the order (toolkit-oop ADR-0005).
+    let mut gear_names: Vec<&String> = config.gears.keys().collect();
+    gear_names.sort_unstable();
+    for gear_name in gear_names {
         if let Some(spawn_config) = try_build_oop_gear_config(config, gear_name, &home_dir)? {
             gears.push(spawn_config);
         }
@@ -558,6 +564,33 @@ mod publish_gts_tests {
         let error = validate_deployment_configuration(&registry, &config).unwrap_err();
         assert!(error.to_string().contains("plain-gear"), "{error}");
         assert!(error.to_string().contains("gts_publication"), "{error}");
+    }
+
+    /// Profile 2 children are spawned in gear-name order, whatever the order of
+    /// the `gears` map; in-process gears are not children.
+    #[tokio::test]
+    async fn oop_children_are_spawned_in_name_order() {
+        let mut config = AppConfig::default();
+        for name in ["zeta", "alpha", "mid", "beta", "omega", "gamma"] {
+            config.gears.insert(
+                name.to_owned(),
+                serde_json::json!({"runtime": {
+                    "type": "oop",
+                    "execution": {"executable_path": format!("/opt/bin/{name}")}
+                }}),
+            );
+        }
+        config
+            .gears
+            .insert("in-process".to_owned(), serde_json::json!({"config": {}}));
+
+        let options =
+            build_oop_spawn_options(&config, LocalProcessBackend::new(CancellationToken::new()))
+                .unwrap()
+                .unwrap();
+
+        let order: Vec<&str> = options.gears.iter().map(|g| g.gear_name.as_str()).collect();
+        assert_eq!(order, ["alpha", "beta", "gamma", "mid", "omega", "zeta"]);
     }
 
     /// `publish-gts --timeout` above 10 minutes is refused first, before the

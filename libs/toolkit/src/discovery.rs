@@ -276,6 +276,14 @@ pub enum WireOutcome {
 /// A consumer→provider contract wiring, registered by `#[toolkit::consumes]`
 /// via `inventory::submit!` and replayed by the runtime's proxy-wiring phase.
 ///
+/// It is also a start-up ordering edge: when both `owner_gear` and `dep_gear`
+/// are gears of this process, the registry starts `dep_gear` first
+/// ([`GearRegistry::discover_and_build`] adds every linked registration). An
+/// absent provider, or an owner that is not a gear (cluster-sdk's
+/// registration), adds no edge.
+///
+/// [`GearRegistry::discover_and_build`]: crate::registry::GearRegistry::discover_and_build
+///
 /// `wire` is a non-capturing `fn` (the provider gear name is inlined into the
 /// generated body). It must:
 ///   1. short-circuit returning [`WireOutcome::Local`] if a compile-time (local)
@@ -296,9 +304,10 @@ pub enum WireOutcome {
 /// readiness-resolved — flipping `/readyz` to 200 while the provider is still
 /// absent.
 pub struct ConsumerRegistration {
-    /// Gear that declares the dependency (diagnostics).
+    /// Gear that declares the dependency (diagnostics, config key, ordering).
     pub owner_gear: &'static str,
-    /// Provider gear name the contract resolves against (diagnostics).
+    /// Provider gear name the contract resolves against (diagnostics,
+    /// readiness, ordering).
     pub dep_gear: &'static str,
     /// Wiring action: register the client into the hub; reports whether the
     /// dependency was satisfied locally or bound to a remote client. See

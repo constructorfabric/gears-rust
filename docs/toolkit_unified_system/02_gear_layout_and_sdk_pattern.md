@@ -253,9 +253,12 @@ pub mod infra;
 ### Gear `src/gear.rs` (registration + capabilities)
 
 ```rust
+// A co-located `foo` starts first because its contract is consumed; `after`
+// orders without a contract. Neither links the other gear into the binary.
+#[toolkit::consumes(contract = foo_sdk::FooApi, from = "foo")]
 #[toolkit::gear(
-    name = "my_gear",
-    deps = ["foo", "bar"], // api-gateway dependency will be added automatically for rest gear capability
+    name = "my-gear",
+    after = ["bar"],
     capabilities = [db, rest, stateful, /* rest_host if you own the HTTP server */],
     client = my_gear_sdk::MyGearApi,
     ctor = MyGear::new(),

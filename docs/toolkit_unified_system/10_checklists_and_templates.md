@@ -14,6 +14,7 @@ This section provides minimal checklists and code templates for common ToolKit t
 - [ ] Add `#[derive(Scopable)]` on SeaORM entities (import `toolkit_db_macros::Scopable`)
 - [ ] Use `SecureConn` + `SecurityContext` for all DB operations
 - [ ] Register client in `init()`: `ctx.client_hub().register::<dyn MyGearApi>(api)`
+- [ ] Take security clients (AuthN, AuthZ, tenant resolver) with the failing `get()?`, never `try_get()` with a fallback (see the note under [Gear registration template](#gear-registration-template))
 - [ ] Pick the right config loader: `ctx.config()` is strict; `ctx.config_or_default()` is lenient
 - [ ] Export SDK types from gear crate `lib.rs`
 - [ ] Add gear to `Cargo.toml` workspace and `main.rs` type_name check
@@ -49,9 +50,10 @@ pub mod infra;
 ### Gear registration template
 
 ```rust
+#[toolkit::consumes(contract = foo_sdk::FooApi, from = "foo")] // one per consumed contract
 #[toolkit::gear(
-    name = "my_gear",
-    deps = ["foo", "bar"],
+    name = "my-gear",
+    after = ["bar"], // order without a contract; never `deps`
     capabilities = [db, rest, stateful],
     client = my_gear_sdk::MyGearApi,
     ctor = MyGear::new(),
@@ -61,6 +63,8 @@ pub struct MyGear {
     /* fields */
 }
 ```
+
+> **Security clients fail, they never degrade.** `after` and `#[toolkit::consumes]` do not fail start-up when the named gear is missing from the process. A gear that uses an AuthN, AuthZ or tenant resolver client therefore takes it with `ctx.client_hub().get::<dyn Trait>()?` in `init()`, or looks it up per call and refuses the call when it is missing (`PolicyEnforcer::from_hub` does this). Never continue without the check when `try_get()` returns `None` or `get()` fails.
 
 > The `client = ...` attribute validates the trait at compile time and exposes MODULE_NAME, but does not auto-register the client into ClientHub. You must still register it explicitly in your `init()` method using `ctx.client_hub().register::<dyn my_gear_sdk::MyGearApi>(client)`.
 

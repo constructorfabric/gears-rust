@@ -49,13 +49,14 @@
 //! (gear attribute already expanded, or absent) the kebab-case of the struct
 //! ident is used, and `#[toolkit::gear(name = ...)]` must match it.
 //!
-//! **Topology:** `#[toolkit::consumes]` does NOT inject a topo-sort dependency.
-//! A separate attribute cannot mutate the `&'static` deps baked by
-//! `#[toolkit::gear]`, and auto-injecting `from` would make topo-sort fail for
-//! a *remote* provider (not in the local registry) — contradicting the
-//! non-blocking-startup model. Declare co-located hard deps explicitly in
-//! `#[toolkit::gear(deps = [...])]`; the resolving client tolerates a
-//! not-yet-ready or remote provider lazily.
+//! **Topology:** the emitted `ConsumerRegistration` is also a start-up ordering
+//! edge. When the provider (`from`) is a gear in the same process, the registry
+//! starts it before the owner (`GearRegistry::discover_and_build`); when it is
+//! not, there is no edge and no error, and the resolving client tolerates the
+//! remote or not-yet-ready provider lazily. A cycle among such edges and
+//! `#[toolkit::gear(after = [...])]` is a start-up error naming its gears
+//! (contract-binding ADR-0004, amendment of 2026-12-13). Do not add
+//! `deps = [...]` for a consumed provider.
 
 use heck::{ToKebabCase, ToSnakeCase};
 use proc_macro2::TokenStream;
