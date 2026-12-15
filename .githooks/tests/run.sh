@@ -32,7 +32,8 @@ cat > "$T/stubs/lychee" <<'STUB'
 # the real one, which also encodes the root; STUB_LYCHEE_DUMP_FAIL makes it fail
 if [ "$1" = --dump ]; then
     if [ -n "${STUB_LYCHEE_DUMP_FAIL:-}" ]; then echo "[ERROR] stub dump failure" >&2; exit 3; fi
-    top=$(git rev-parse --show-toplevel | sed 's/ /%20/g')
+    # relative inputs resolve against the current directory (the hooks run it in a snapshot dir)
+    top=$(pwd -P | sed 's/ /%20/g')
     case $top in /*) pre="file://$top/" ;; *) pre="file:///$top/" ;; esac
     for l in ${STUB_LYCHEE_DUMP:-}; do echo "$pre$l"; done
     exit 0
@@ -692,5 +693,56 @@ hook "$r" pre-commit
 unset STUB_LYCHEE_DUMP
 assert "pre-commit: encoded root and non-ASCII target -> warning" grep -qx 'docs/x.md: docs/résumé.html' "$T/out"
 assert "pre-commit: encoded root, committed target is fine" test -z "$(grep -x 'docs/x.md: docs/ok.html' "$T/out")"
+
+# ---- md-links with the real lychee: the .md files come from the commit, not the disk ----
+real_lychee=$(PATH=$real_path command -v lychee 2>/dev/null) || real_lychee=""
+if [ -z "$real_lychee" ]; then
+    skip "md-links (real lychee): 7 cases" "lychee not installed"
+else
+    mkdir -p "$T/reallychee"; ln -sf "$real_lychee" "$T/reallychee/lychee" 2>/dev/null || cp "$real_lychee" "$T/reallychee/lychee"
+    PATH="$T/reallychee:$PATH"
+    # mlrepo: repo $r with docs/doc.md -> a.md, README.md -> dir/only.md's dir and "image one.png", on main;
+    # then branch feat
+    mlrepo() {
+        mkrepo mlr; git -C "$r" config --local gears.hooks true
+        echo 'offline = true' > "$r/lychee.toml"
+        mkdir -p "$r/docs" "$r/dir"
+        echo x > "$r/docs/a.md"; echo x > "$r/dir/only.md"; echo x > "$r/image one.png"
+        echo 'see [a](a.md)' > "$r/docs/doc.md"
+        printf '[d](dir/) [i](image%%20one.png) [a](docs/a.md)\n' > "$r/README.md"
+        git -C "$r" add -A; git -C "$r" commit -qm base --no-verify
+        git -C "$r" branch -M main; git -C "$r" checkout -qb feat
+    }
+    mlrepo
+    echo 'see [b](broken.md)' > "$r/docs/doc.md"; git -C "$r" commit -qam broken --no-verify
+    echo 'see [a](a.md) again' > "$r/docs/doc.md"
+    push "$(head_sha)"
+    assert "md-links: broken link committed, fixed only on disk -> fails" grep -qx 'docs/doc.md: docs/broken.md' "$T/out"
+    git -C "$r" commit -qam fixed --no-verify
+    echo 'see [b](broken.md)' > "$r/docs/doc.md"
+    push "$(head_sha)"
+    assert "md-links: link broken only on disk -> passes" test -z "$(grep 'FAILED md-links' "$T/out")"
+    git -C "$r" checkout -q -- docs/doc.md
+
+    git -C "$r" rm -q --cached docs/a.md; git -C "$r" commit -qm untrack --no-verify
+    push "$(head_sha)"
+    assert "md-links: target untracked, README unchanged -> fails" grep -qx 'README.md: docs/a.md' "$T/out"
+
+    mlrepo; git -C "$r" rm -q dir/only.md; git -C "$r" commit -qm rmdir --no-verify
+    push "$(head_sha)"
+    assert "md-links: last file of a linked directory deleted -> fails" grep -qx 'README.md: dir' "$T/out"
+
+    mlrepo; git -C "$r" rm -q "image one.png"; git -C "$r" commit -qm rmimg --no-verify
+    push "$(head_sha)"
+    assert "md-links: percent-encoded link to a deleted file -> fails" grep -qx 'README.md: image one.png' "$T/out"
+
+    # a branch that is not checked out: md-links still runs, cfs is named as skipped
+    mlrepo; echo 'see [b](broken.md)' > "$r/docs/doc.md"; git -C "$r" commit -qam broken --no-verify
+    other=$(head_sha); git -C "$r" checkout -q main
+    push "$other"
+    assert "md-links: pushed commit not checked out -> still fails" grep -qx 'docs/doc.md: docs/broken.md' "$T/out"
+    assert "md-links: not checked out -> names cfs as skipped" grep -q 'skipping clippy, dylint and cfs' "$T/out"
+    PATH=$(printf '%s\n' "$PATH" | sed "s#^$T/reallychee:##")
+fi
 
 [ "$nfail" = 0 ] || { echo "$nfail case(s) failed"; exit 1; }

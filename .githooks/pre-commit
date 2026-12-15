@@ -43,7 +43,8 @@ if [ -n "$rs" ] && need rustfmt rustfmt; then
 fi
 
 # lychee below judges the working-tree copy by design: link targets are a whole-tree property;
-# CI checks the commit. (CFS artifacts are checked in pre-push: `cfs validate` takes ~5 s.)
+# CI checks the commit. The warning about uncommitted link targets reads the staged copies instead.
+# (CFS artifacts are checked in pre-push: `cfs validate` takes ~5 s.)
 
 # Markdown links, offline (lychee). Checked: the staged .md files, plus the tracked .md files that mention
 # a file this commit deletes or renames away (removing gears/llm-gateway/docs broke the untouched
@@ -87,7 +88,7 @@ if [ -n "$md" ] && need lychee lychee; then
     for f in $(pick '\.md$' | grep -v '^docs/web-docs/' || true); do set -- "$@" "$f"; done
     # A warning only: the target may come in a later commit. pre-push fails if it is not in what is pushed.
     bad=""
-    [ $# = 0 ] || bad=$(git -c core.quotePath=false ls-files | missing_link_targets "$@") ||
+    [ $# = 0 ] || bad=$(git -c core.quotePath=false ls-files | missing_link_targets INDEX "$@") ||
         echo "hook: warning: could not list the links to check they are committed (lychee --dump error above)"
     if [ -n "$bad" ]; then
         printf 'hook: warning: links to files that are not in this commit (pre-push fails unless they are pushed too):\n%s\n' "$bad"

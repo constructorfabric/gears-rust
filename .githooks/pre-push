@@ -72,6 +72,8 @@ check_ref() {
     # paths containing newlines are not supported
     changed=$(git -c core.quotePath=false diff --name-only "$base" "$sha")
     [ -n "$changed" ] || return 0
+    # deleted or renamed away (their old paths)
+    gone=$(git -c core.quotePath=false diff --name-status -M --diff-filter=DR "$base" "$sha" | awk -F '\t' '{print $2}')
 
     pkgs=""
     for f in $changed; do
@@ -90,7 +92,7 @@ $p"
     # on every push); CI is the gate
     tree_ok=1
     if [ "$sha" != "$(git rev-parse HEAD)" ]; then
-        echo "hook: skipping clippy and dylint: pushed $(git rev-parse --short "$sha") is not the checked-out HEAD (they check the working tree)"
+        echo "hook: skipping clippy, dylint and cfs: pushed $(git rev-parse --short "$sha") is not the checked-out HEAD (they check the working tree)"
         tree_ok=""
     elif [ -n "$(git status --porcelain --untracked-files=no -- '*.rs' '*Cargo.toml' Cargo.lock)" ]; then
         echo "hook: note: uncommitted Rust/Cargo changes; clippy and dylint check the working tree, not exactly the pushed commit"
@@ -178,22 +180,30 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
     fi
 
     # Markdown links must point at files in the pushed commit (pre-commit only warns: a target may come
-    # in a later commit). Reads the .md files from the working tree, so only when the push is HEAD.
-    mdp=$(printf '%s\n' "$changed" | grep '\.md$' | grep -v '^docs/web-docs/' || true)
-    if [ -n "$tree_ok" ] && [ -n "$mdp" ] && need md-links lychee; then
+    # in a later commit). The .md files are read from the pushed commit, not the disk. Checked: the changed
+    # .md files; when files were deleted or renamed away, every tracked .md (as `make lychee`): a link to
+    # them may be percent-encoded, relative or to their directory, so it cannot be found by name.
+    if printf '%s\n' "$changed" | grep -q '\.md$' || [ -n "$gone" ]; then
+        if [ -n "$gone" ]; then
+            mdp=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | grep '\.md$' | grep -v '^docs/web-docs/' || true)
+        else
+            mdp=$(printf '%s\n' "$changed" | grep '\.md$' | grep -v '^docs/web-docs/' || true)
+        fi
+    else
+        mdp=""
+    fi
+    if [ -n "$mdp" ] && need md-links lychee; then
         set --
-        for f in $mdp; do [ ! -f "$f" ] || set -- "$@" "$f"; done
-        if [ $# -gt 0 ]; then
-            step md-links
-            mlt_ok=1
-            bad=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | missing_link_targets "$@") || mlt_ok=""
-            if [ -z "$mlt_ok" ]; then
-                fail md-links "lychee --dump failed (see above): fix it, or skip the check: GEARS_HOOKS_SKIP=md-links"
-            fi
-            if [ -n "$bad" ]; then
-                printf 'links to files that are not in the pushed commit (untracked or ignored):\n%s\n' "$bad"
-                fail md-links "git add and commit the linked files, or fix the links"
-            fi
+        for f in $mdp; do set -- "$@" "$f"; done
+        step md-links
+        mlt_ok=1
+        bad=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | missing_link_targets "$sha" "$@") || mlt_ok=""
+        if [ -z "$mlt_ok" ]; then
+            fail md-links "lychee --dump failed (see above): fix it, or skip the check: GEARS_HOOKS_SKIP=md-links"
+        fi
+        if [ -n "$bad" ]; then
+            printf 'links to files that are not in the pushed commit (untracked, ignored or deleted):\n%s\n' "$bad"
+            fail md-links "git add and commit the linked files, or fix the links"
         fi
     fi
 

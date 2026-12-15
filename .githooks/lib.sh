@@ -140,55 +140,89 @@ need() {
     return 1
 }
 
-# missing_link_targets <md...>: reads the paths of a commit (or the index) on stdin and prints
-# "<md>: <path>" for each local link in the .md files to a file that is not in that list, whether or not it
-# exists in the working tree. lychee checks the working tree, CI the pushed commit: a forgotten `git add`
-# passes lychee here. Links into submodules are not checked. Returns 2, with lychee's error on stderr, if
-# the links cannot be listed: an empty result then would read as "all fine".
+# _mlt_pairs <md>: lychee --dump output on stdin -> "<md>\t<repo path>" per local link (missing_link_targets)
+_mlt_pairs() {
+    # lychee percent-encodes the URL (spaces, non-ASCII, also in the checkout root): decode it byte by
+    # byte (LC_ALL=C: %c of a byte > 127 is that byte) after cutting the fragment, then match the root
+    LC_ALL=C awk -v pre="$mlt_pre" -v f="$1" '
+    function dec(s,   o, i, h) {
+        o = ""
+        while ((i = index(s, "%")) > 0) {
+            h = tolower(substr(s, i + 1, 2))
+            if (h ~ /^[0-9a-f][0-9a-f]$/ && h != "00") {
+                o = o substr(s, 1, i - 1) sprintf("%c", (index(x, substr(h, 1, 1)) - 1) * 16 + index(x, substr(h, 2, 1)) - 1)
+                s = substr(s, i + 3)
+            } else { o = o substr(s, 1, i); s = substr(s, i + 1) }
+        }
+        return o s
+    }
+    BEGIN { x = "0123456789abcdef" }
+    { u = $0; sub(/#.*/, "", u); u = dec(u) }
+    index(u, pre) == 1 { print f "\t" substr(u, length(pre) + 1) }'
+}
+
+# _mlt_missing: "<md>\t<path>" pairs on stdin -> "<md>: <path>" for each path not in $mlt_list
+# (nor a parent directory of a path in it) and not in a submodule (missing_link_targets)
+_mlt_missing() {
+    while IFS='	' read -r mlt_f mlt_p; do
+        for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) continue 2 ;; esac; done
+        printf '%s\t%s\n' "$mlt_f" "$mlt_p"
+    done | awk -F '\t' '
+        # the list: every path and each of its parent directories
+        NR == FNR { t[$0] = 1; n = split($0, a, "/"); d = a[1]; for (i = 2; i <= n; i++) { t[d] = 1; d = d "/" a[i] }; next }
+        !(($2 in t) || (($2 "/") in t) || seen[$0]++) { print $1 ": " $2 }' "$mlt_list" -
+}
+
+# missing_link_targets <rev> <md...>: reads the paths of <rev> (a commit, or INDEX for the index) on stdin
+# and prints "<md>: <path>" for each local link in the .md files to a file that is not in that list, whether
+# or not it exists in the working tree. The .md files are read from <rev> too, not from the disk (which
+# may differ from what is committed or pushed): they are checked out into a snapshot under the git dir.
+# An <md> that is not in the list is skipped. Links into submodules are not checked. Returns 2, with
+# lychee's error on stderr, if the links cannot be listed: an empty result then would read as "all fine".
 missing_link_targets() {
-    mlt_root=$(git rev-parse --show-toplevel)
-    case $mlt_root in /*) mlt_pre="file://$mlt_root/" ;; *) mlt_pre="file:///$mlt_root/" ;; esac  # Git Bash: C:/...
+    mlt_rev=$1; shift
+    mlt_conf="$(git rev-parse --show-toplevel)/lychee.toml"
     mlt_subs=$(git ls-files -s | awk '$1 == 160000 {print $4}')
-    mlt_list=$(mktemp) || return 2
-    mlt_links=$(mktemp) || { rm -f "$mlt_list"; return 2; }
-    mlt_err=$(mktemp) || { rm -f "$mlt_list" "$mlt_links"; return 2; }
-    mlt_pairs=$(mktemp) || { rm -f "$mlt_list" "$mlt_links" "$mlt_err"; return 2; }
+    mlt_tmp=$(mktemp -d "$(git rev-parse --absolute-git-dir)/md-links.XXXXXX") || return 2
+    mlt_list="$mlt_tmp/list" mlt_links="$mlt_tmp/links" mlt_err="$mlt_tmp/err" mlt_pairs="$mlt_tmp/pairs"
     cat > "$mlt_list"
+    # the .md files of <rev>, at their paths, under $mlt_tmp/t (a temporary index for a commit)
+    printf '%s\n' "$@" | awk 'NR == FNR { t[$0] = 1; next } ($0 in t) && !seen[$0]++' "$mlt_list" - > "$mlt_tmp/md"
+    if [ "$mlt_rev" = INDEX ]; then
+        git checkout-index --prefix="$mlt_tmp/t/" --stdin < "$mlt_tmp/md"
+    else
+        GIT_INDEX_FILE="$mlt_tmp/index" git read-tree "$mlt_rev" &&
+            GIT_INDEX_FILE="$mlt_tmp/index" git checkout-index --prefix="$mlt_tmp/t/" --stdin < "$mlt_tmp/md"
+    fi || { echo "hook: could not check out the .md files of $mlt_rev" >&2; rm -rf "$mlt_tmp"; return 2; }
+    # lychee prints the snapshot's real path (Git Bash: C:/...)
+    mlt_root=$(cd "$mlt_tmp/t" 2>/dev/null && pwd -P) || mlt_root="$mlt_tmp/t"
+    ! command -v cygpath >/dev/null 2>&1 || mlt_root=$(cygpath -m "$mlt_root")
+    case $mlt_root in /*) mlt_pre="file://$mlt_root/" ;; *) mlt_pre="file:///$mlt_root/" ;; esac
+    # Fast path: one lychee call for all the files (--files-from: lychee >= 0.16), then nothing to report
+    # in the usual case. Otherwise, or if that fails (older lychee), one call per file to name the source.
+    # --files-from reads glob patterns: not when a name has glob characters.
+    if [ -s "$mlt_tmp/md" ] && ! grep -q '[][*?{}]' "$mlt_tmp/md" &&
+        (cd "$mlt_tmp/t" && lychee --dump --offline --no-progress --config "$mlt_conf" --files-from "$mlt_tmp/md") > "$mlt_links" 2> /dev/null; then
+        _mlt_pairs - < "$mlt_links" > "$mlt_pairs"
+        if [ -z "$(_mlt_missing < "$mlt_pairs")" ]; then
+            rm -rf "$mlt_tmp"
+            return 0
+        fi
+    fi
+    : > "$mlt_pairs"
     mlt_rc=0
     # Two processes per .md file and one awk at the end, nothing per link: a doc can have hundreds.
-    for mlt_f in "$@"; do
-        if ! lychee --dump --offline --no-progress --config lychee.toml "$mlt_f" > "$mlt_links" 2> "$mlt_err"; then
+    while IFS= read -r mlt_f; do
+        if ! (cd "$mlt_tmp/t" && lychee --dump --offline --no-progress --config "$mlt_conf" "$mlt_f") > "$mlt_links" 2> "$mlt_err"; then
             printf 'hook: lychee --dump failed on %s:\n' "$mlt_f" >&2
             cat "$mlt_err" >&2
             mlt_rc=2
             continue
         fi
-        # lychee percent-encodes the URL (spaces, non-ASCII, also in the checkout root): decode it byte by
-        # byte (LC_ALL=C: %c of a byte > 127 is that byte) after cutting the fragment, then match the root
-        LC_ALL=C awk -v pre="$mlt_pre" -v f="$mlt_f" '
-            function dec(s,   o, i, h) {
-                o = ""
-                while ((i = index(s, "%")) > 0) {
-                    h = tolower(substr(s, i + 1, 2))
-                    if (h ~ /^[0-9a-f][0-9a-f]$/ && h != "00") {
-                        o = o substr(s, 1, i - 1) sprintf("%c", (index(x, substr(h, 1, 1)) - 1) * 16 + index(x, substr(h, 2, 1)) - 1)
-                        s = substr(s, i + 3)
-                    } else { o = o substr(s, 1, i); s = substr(s, i + 1) }
-                }
-                return o s
-            }
-            BEGIN { x = "0123456789abcdef" }
-            { u = $0; sub(/#.*/, "", u); u = dec(u) }
-            index(u, pre) == 1 { print f "\t" substr(u, length(pre) + 1) }' "$mlt_links" >> "$mlt_pairs"
-    done
-    while IFS='	' read -r mlt_f mlt_p; do
-        for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) continue 2 ;; esac; done
-        printf '%s\t%s\n' "$mlt_f" "$mlt_p"
-    done < "$mlt_pairs" | awk -F '\t' '
-        # the list: every path and each of its parent directories
-        NR == FNR { t[$0] = 1; n = split($0, a, "/"); d = a[1]; for (i = 2; i <= n; i++) { t[d] = 1; d = d "/" a[i] }; next }
-        !(($2 in t) || (($2 "/") in t) || seen[$0]++) { print $1 ": " $2 }' "$mlt_list" -
-    rm -f "$mlt_list" "$mlt_links" "$mlt_err" "$mlt_pairs"
+        _mlt_pairs "$mlt_f" < "$mlt_links" >> "$mlt_pairs"
+    done < "$mlt_tmp/md"
+    _mlt_missing < "$mlt_pairs"
+    rm -rf "$mlt_tmp"
     return $mlt_rc
 }
 
