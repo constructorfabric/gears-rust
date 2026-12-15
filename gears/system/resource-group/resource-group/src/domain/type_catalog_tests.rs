@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use toolkit_gts::gts_id;
 use types_registry_sdk::{GtsId, GtsTypeId, LifecycleStatus, TypeSchema};
 
-use super::{RgType, compile, concrete_membership_type};
+use super::{RgType, compile, concrete_membership_type, exempts_tenant_deletion};
 use crate::domain::error::DomainError;
 
 const GROUP: &str = gts_id!("cf.core.rg.group.v1~cf.test.rg.team.v1~");
@@ -138,4 +138,65 @@ fn conditional_metadata_rule_is_a_payload_error() {
         group.validate_group(Some(GROUP), Some(&json!("bad"))),
         Err(DomainError::Validation { .. })
     ));
+}
+
+/// A snapshot whose effective traits are `traits`, owned and in the lifecycle given.
+fn traits_snapshot(
+    traits: Option<Value>,
+    ownership: types_registry_sdk::Ownership,
+    lifecycle_status: LifecycleStatus,
+) -> TypeSchema {
+    let mut schema = snapshot(json!({}), json!({}));
+    schema.effective_traits = traits;
+    schema.ownership = ownership;
+    schema.lifecycle_status = lifecycle_status;
+    schema
+}
+
+/// Only an explicit `false` on an active global type exempts its groups; an
+/// absent, unread or `true` value blocks.
+#[test]
+fn only_an_active_global_type_that_sets_false_exempts_tenant_deletion() {
+    use types_registry_sdk::Ownership::Global;
+    let exempt = json!({"membership_type": MEMBERSHIP, "blocks_tenant_deletion": false});
+    assert!(exempts_tenant_deletion(&traits_snapshot(
+        Some(exempt),
+        Global,
+        LifecycleStatus::Active
+    )));
+    for traits in [
+        None,
+        Some(json!({"membership_type": MEMBERSHIP})),
+        Some(json!({"blocks_tenant_deletion": true})),
+        Some(json!({"blocks_tenant_deletion": "false"})),
+    ] {
+        assert!(
+            !exempts_tenant_deletion(&traits_snapshot(
+                traits.clone(),
+                Global,
+                LifecycleStatus::Active
+            )),
+            "{traits:?}"
+        );
+    }
+}
+
+/// A tenant-owned type could let a tenant exempt its own groups, and a deleted
+/// type's owner may no longer clean them up: neither exempts.
+#[test]
+fn a_tenant_owned_or_deleted_type_never_exempts_tenant_deletion() {
+    use types_registry_sdk::Ownership::{AncestorTenant, ContextTenant, Global};
+    let exempt = json!({"blocks_tenant_deletion": false});
+    for ownership in [ContextTenant, AncestorTenant] {
+        assert!(!exempts_tenant_deletion(&traits_snapshot(
+            Some(exempt.clone()),
+            ownership,
+            LifecycleStatus::Active
+        )));
+    }
+    assert!(!exempts_tenant_deletion(&traits_snapshot(
+        Some(exempt),
+        Global,
+        LifecycleStatus::Deleted
+    )));
 }

@@ -44,6 +44,16 @@ fn system_scope() -> AccessScope {
     AccessScope::allow_all()
 }
 
+/// Map a secure-query failure onto [`DomainError`], keeping a driver error
+/// typed so `DomainError::db_err` can still classify it (for example a
+/// serialization failure as retryable contention).
+fn typed_scope_error(e: ScopeError) -> DomainError {
+    match e {
+        ScopeError::Db(db) => DomainError::Database(db),
+        other => DomainError::database(other.to_string()),
+    }
+}
+
 // @cpt-dod:cpt-cf-resource-group-dod-entity-hier-hierarchy-engine:p1
 /// Repository for resource group persistence operations.
 pub struct GroupRepository;
@@ -429,6 +439,88 @@ impl GroupRepositoryTrait for GroupRepository {
             .await
             .map_err(|e| DomainError::database(e.to_string()))?;
         Ok(rows.into_iter().next().map(|r| r.tenant_id))
+    }
+
+    async fn list_tenant_groups_of_type<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, DomainError> {
+        use sea_orm::{FromQueryResult, QuerySelect};
+
+        use crate::infra::storage::entity::gts_type;
+
+        /// Only what the caller needs to find the roots of the set.
+        #[derive(FromQueryResult)]
+        struct Node {
+            id: Uuid,
+            parent_id: Option<Uuid>,
+        }
+
+        // Dictionary key of `type_code`, as a subquery so an unknown code
+        // simply selects no group.
+        let type_keys = Query::select()
+            .column(gts_type::Column::Id)
+            .from(gts_type::Entity)
+            .and_where(gts_type::Column::SchemaId.eq(type_code))
+            .to_owned();
+        let scope = system_scope();
+        let rows: Vec<Node> = ResourceGroupEntity::find()
+            .filter(rg_entity::Column::TenantId.eq(tenant_id))
+            .filter(rg_entity::Column::GtsTypeId.in_subquery(type_keys))
+            .secure()
+            .scope_with(&scope)
+            .project_all(db, |q| {
+                q.select_only()
+                    .column(rg_entity::Column::Id)
+                    .column(rg_entity::Column::ParentId)
+                    .into_model::<Node>()
+            })
+            .await
+            .map_err(typed_scope_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.id, row.parent_id))
+            .collect())
+    }
+
+    async fn list_tenant_group_types<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        use sea_orm::{FromQueryResult, QueryOrder, QuerySelect};
+
+        use crate::infra::storage::entity::gts_type;
+
+        #[derive(FromQueryResult)]
+        struct TypeId {
+            schema_id: String,
+        }
+
+        // Dictionary keys of the tenant's groups, as a subquery: one row per
+        // type however many groups use it.
+        let used_keys = Query::select()
+            .distinct()
+            .column(rg_entity::Column::GtsTypeId)
+            .from(ResourceGroupEntity)
+            .and_where(rg_entity::Column::TenantId.eq(tenant_id))
+            .to_owned();
+        let scope = system_scope();
+        let rows: Vec<TypeId> = gts_type::Entity::find()
+            .filter(gts_type::Column::Id.in_subquery(used_keys))
+            .order_by_asc(gts_type::Column::SchemaId)
+            .secure()
+            .scope_with(&scope)
+            .project_all(db, |q| {
+                q.select_only()
+                    .column(gts_type::Column::SchemaId)
+                    .into_model::<TypeId>()
+            })
+            .await
+            .map_err(typed_scope_error)?;
+        Ok(rows.into_iter().map(|row| row.schema_id).collect())
     }
 
     async fn find_model_by_id_for_update<C: DBRunner>(
@@ -985,7 +1077,7 @@ impl GroupRepositoryTrait for GroupRepository {
             .scope_with(&scope)
             .count(db)
             .await
-            .map_err(|e| DomainError::database(e.to_string()))?;
+            .map_err(typed_scope_error)?;
         Ok(count)
     }
 

@@ -3315,6 +3315,25 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
             .await
     }
 
+    async fn list_tenant_groups_of_type<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, DomainError> {
+        self.inner
+            .list_tenant_groups_of_type(db, tenant_id, type_code)
+            .await
+    }
+
+    async fn list_tenant_group_types<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        self.inner.list_tenant_group_types(db, tenant_id).await
+    }
+
     async fn list_groups<C: DBRunner>(
         &self,
         db: &C,

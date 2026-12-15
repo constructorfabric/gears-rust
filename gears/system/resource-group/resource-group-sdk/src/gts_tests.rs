@@ -34,6 +34,19 @@ fn the_group_envelope_carries_an_optional_metadata_object() {
     let schema = ResourceGroupTypeV1::<()>::gts_schema_with_refs();
     let traits = &schema["x-gts-traits-schema"];
     assert_eq!(traits["required"], json!(["membership_type"]));
+    // Closed: derived types narrow these traits but cannot declare their own,
+    // so a later optional trait is an additive change to the base.
+    assert_eq!(traits["additionalProperties"], json!(false), "{traits}");
+    // Optional, defaulting to blocking: a type that predates the trait, or says
+    // nothing, keeps its tenant from being deleted.
+    assert_eq!(
+        traits["properties"]["blocks_tenant_deletion"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        traits["properties"]["blocks_tenant_deletion"]["default"], true,
+        "{traits}"
+    );
     assert_eq!(
         traits["properties"]["membership_type"]["x-gts-type-ref"],
         GROUP_MEMBERSHIP_TYPE_ID

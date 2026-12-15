@@ -121,7 +121,8 @@ The base `parent_type` accepts `null` or a string matching the fixed
 `x-gts-type-ref` for the RG type family.
 A concrete group schema constrains the actual `parent_type` and supplies the membership schema ID
 in `x-gts-traits.membership_type`. A `const` on that property in
-`x-gts-traits-schema` fixes the value for descendants.
+`x-gts-traits-schema` fixes the value for descendants. The base traits schema
+is closed, so a derived type can narrow the base traits but cannot add its own.
 Publish both concrete definitions through Types Registry before creating
 groups that use them.
 

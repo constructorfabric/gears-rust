@@ -253,7 +253,7 @@ pub struct IdpPluginSpecV1;
 
 /// GTS type definition for principal-lifecycle hook instances.
 ///
-/// A gear that wants AM to tell it about user and tenant deletions
+/// A gear that wants AM to tell it about user deletions
 /// registers an instance of this type and a scoped
 /// [`crate::PrincipalLifecycleHookV1`] client under the same instance id.
 /// Unlike [`IdpPluginSpecV1`], which AM narrows to one plugin by vendor and
@@ -275,6 +275,35 @@ pub struct IdpPluginSpecV1;
     properties = "",
 )]
 pub struct PrincipalLifecycleHookSpecV1;
+
+// ---------------------------------------------------------------------------
+// Tenant-lifecycle hook spec
+// ---------------------------------------------------------------------------
+
+/// GTS type definition for tenant-lifecycle hook instances.
+///
+/// A gear that owns something on a tenant's behalf registers an instance of
+/// this type and a scoped [`crate::TenantLifecycleHookV1`] client under the
+/// same instance id. Like [`PrincipalLifecycleHookSpecV1`], and unlike
+/// [`IdpPluginSpecV1`], every registered instance is called: `vendor` and
+/// `priority` are recorded but play no part in the calls. See
+/// [`crate::tenant_lifecycle`] for the contract and why it carries no caller
+/// identity.
+///
+/// # Instance ID Format
+///
+/// ```text
+/// gts.cf.toolkit.plugins.plugin.v1~cf.core.am.tenant_lifecycle_hook.v1~<vendor>.<package>.<namespace>.<type>.v<MAJOR>
+/// ```
+#[derive(Default)]
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = PluginV1,
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.am.tenant_lifecycle_hook.v1~"),
+    description = "Account Management tenant-lifecycle hook specification",
+    properties = "",
+)]
+pub struct TenantLifecycleHookSpecV1;
 
 // ---------------------------------------------------------------------------
 // PEP resource-type registrations (RBAC target_type authorizability)

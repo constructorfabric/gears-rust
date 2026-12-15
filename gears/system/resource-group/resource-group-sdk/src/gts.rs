@@ -4,12 +4,29 @@
 use toolkit_gts::gts_id;
 use toolkit_gts::local::gts_type_schema;
 
-/// Type-level binding to the membership schema used by new groups.
+/// Type-level traits of a Resource Group type: the membership schema used by
+/// new groups, and whether its groups keep their tenant from being deleted.
+///
+/// The traits schema is closed (`additionalProperties: false`): a derived
+/// type can narrow these traits but cannot declare traits of its own. Closing
+/// it keeps the contract additive under the types registry's schema-evolution
+/// rules, so a later optional trait is a minor change to the base rather than
+/// a new major.
 #[derive(schemars::JsonSchema, serde::Serialize, toolkit_gts::GtsTraitsSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceGroupTypeTraitsV1 {
     /// GTS ID of a concrete membership schema.
     #[schemars(extend("x-gts-type-ref" = GROUP_MEMBERSHIP_TYPE_ID))]
     pub membership_type: String,
+    /// Whether a group of this type keeps its tenant from being soft-deleted. true (the default): a tenant that still owns such a group is refused deletion until the group is removed. false: the type's owner removes every group of the type itself when the tenant is hard-deleted, so the group is bookkeeping, not something the tenant still owns. Only the type's publisher sets it; groups of a type the registry does not resolve as a global type always block.
+    #[serde(default = "blocks_tenant_deletion_by_default")]
+    pub blocks_tenant_deletion: bool,
+}
+
+/// Default of [`ResourceGroupTypeTraitsV1::blocks_tenant_deletion`]: a type
+/// that says nothing keeps its tenant from being deleted.
+const fn blocks_tenant_deletion_by_default() -> bool {
+    true
 }
 
 /// Abstract GTS base type for Resource Group types: `gts.cf.core.rg.group.v1~`.

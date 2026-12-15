@@ -7,7 +7,9 @@ SDK crate for the Resource Group gear, providing public API contracts for hierar
 This crate defines the transport-agnostic interface for the Resource Group gear:
 
 - **`ResourceGroupClient`** — Async trait for group and membership lifecycle
-- **`ResourceGroupReadHierarchy`** — Narrow read-only trait for in-process plugin consumers (e.g. AuthZ resolver, tenant-resolver RG plugin) that need ancestor/descendant walks plus flat OData listing
+- **`ResourceGroupReadHierarchy`** — Narrow read-only trait for in-process consumers (e.g. AuthZ resolver, tenant-resolver RG plugin) that need ancestor/descendant walks plus flat OData listing, unscoped by the caller's tenant
+- **`ResourceGroupTenantOwnership`** — Un-gated, in-process read for tenant-delete checks: whether a tenant still owns a group whose type blocks its deletion (the `blocks_tenant_deletion` type trait; never on the tenant plane)
+- **`ResourceGroupTenantCleanup`** — Un-gated, in-process trait for tenant-lifecycle cleanup: removes a hard-deleted tenant's groups of one type (never on the tenant plane)
 - Models: `ResourceGroup`, `ResourceGroupMembership`, `ResourceGroupWithDepth`, `GroupHierarchy`, etc.
 - **`ResourceGroupError`** — Optional typed projection of the `CanonicalError` returned by client methods
 - OData filter field definitions (behind the `odata` feature)

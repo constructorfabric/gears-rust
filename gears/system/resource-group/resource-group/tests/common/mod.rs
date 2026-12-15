@@ -177,7 +177,16 @@ impl TestTypes {
 
 /// Seed `req` into the shared test registry.
 pub fn publish_type(req: CreateTypeRequest) -> ResourceGroupType {
-    seed_into(&types_registry(), &req);
+    publish_type_with_traits(req, &serde_json::json!({}))
+}
+
+/// As [`publish_type`], with `traits` (an object) added to the type's own
+/// trait values, e.g. `{"blocks_tenant_deletion": false}`.
+pub fn publish_type_with_traits(
+    req: CreateTypeRequest,
+    traits: &serde_json::Value,
+) -> ResourceGroupType {
+    seed_into(&types_registry(), &req, traits);
     ResourceGroupType {
         code: req.code,
         can_be_root: req.can_be_root,
@@ -187,8 +196,9 @@ pub fn publish_type(req: CreateTypeRequest) -> ResourceGroupType {
     }
 }
 
-/// Publish a group schema and the membership policy bound to it.
-fn seed_into(registry: &MockTypesRegistry, req: &CreateTypeRequest) {
+/// Publish a group schema and the membership policy bound to it, with `traits`
+/// merged into its trait values.
+fn seed_into(registry: &MockTypesRegistry, req: &CreateTypeRequest, traits: &serde_json::Value) {
     use resource_group_sdk::gts::GROUP_MEMBERSHIP_TYPE_ID;
     use serde_json::{Value, json};
 
@@ -232,13 +242,17 @@ fn seed_into(registry: &MockTypesRegistry, req: &CreateTypeRequest) {
         properties["metadata"] = metadata.clone();
     }
 
+    let mut own_traits = json!({"membership_type": membership_type});
+    if let (Some(own), Some(extra)) = (own_traits.as_object_mut(), traits.as_object()) {
+        own.extend(extra.clone());
+    }
     registry.seed(
         &req.code,
         json!({
             "$id": format!("gts://{}", req.code),
             "$schema": "http://json-schema.org/draft-07/schema#",
             "type": "object",
-            "x-gts-traits": {"membership_type": membership_type},
+            "x-gts-traits": own_traits,
             "x-gts-traits-schema": {"properties": {"membership_type": {"const": membership_type}}},
             "allOf": [{ "$ref": format!("gts://{parent}~") }, { "properties": properties }],
         }),

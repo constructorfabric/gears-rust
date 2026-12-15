@@ -5,7 +5,10 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
-use resource_group_sdk::{ResourceGroupClient, ResourceGroupReadHierarchy};
+use resource_group_sdk::{
+    ResourceGroupClient, ResourceGroupReadHierarchy, ResourceGroupTenantCleanup,
+    ResourceGroupTenantOwnership,
+};
 use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
@@ -19,10 +22,12 @@ use crate::domain::group_service::{GroupService, QueryProfile, TenantTypes};
 use crate::domain::membership_service::MembershipService;
 use crate::domain::read_service::RgReadService;
 use crate::domain::rg_service::RgService;
-use crate::domain::type_catalog::RgTypeCatalog;
+use crate::domain::tenant_cleanup_service::RgTenantCleanupService;
+use crate::domain::tenant_ownership_service::RgTenantOwnershipService;
+use crate::domain::type_catalog::{RgTypeCatalog, TenantDeletionTypes};
 use crate::infra::storage::group_repo::GroupRepository;
 use crate::infra::storage::membership_repo::MembershipRepository;
-use crate::infra::types_registry::RegistryTypeCatalog;
+use crate::infra::types_registry::{PlatformTenantDeletionTypes, RegistryTypeCatalog};
 
 pub type ConcreteGroupService = GroupService<GroupRepository>;
 pub type ConcreteMembershipService = MembershipService<GroupRepository, MembershipRepository>;
@@ -38,8 +43,11 @@ pub type ConcreteRgService = RgService<GroupRepository, MembershipRepository>;
 /// RG type definitions live only in the types registry: `init` takes its
 /// tenant API (`TypesRegistryApi`, consumed and wired before the application
 /// group, local or remote) and reads definitions under each caller's context.
+/// The tenant-ownership read has no caller, so it reads group-type traits
+/// through the platform API (`PlatformTypesRegistryApi`).
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "resource-group",
     capabilities = [db, rest],
@@ -94,6 +102,11 @@ impl Gear for ResourceGroup {
             .get::<dyn types_registry_sdk::TypesRegistryApi>()
             .map_err(|e| anyhow::anyhow!("failed to get TypesRegistryApi: {e}"))?;
         let types: Arc<dyn RgTypeCatalog> = Arc::new(RegistryTypeCatalog::new(registry));
+        // Group-type traits for the tenant-ownership read, platform-wide.
+        // Resolved per read, like the AuthZ resolver: RG's own init does not
+        // need the platform API, and the read fails closed without it.
+        let deletion_types: Arc<dyn TenantDeletionTypes> =
+            Arc::new(PlatformTenantDeletionTypes::from_hub(ctx.client_hub()));
 
         // Create GroupService with default query profile and PolicyEnforcer
         let profile = QueryProfile::default();
@@ -145,13 +158,30 @@ impl Gear for ResourceGroup {
         ctx.client_hub()
             .register::<dyn ResourceGroupClient>(rg_client);
 
+        // Un-gated, in-process tenant-lifecycle cleanup (hard-delete of a
+        // soft-deleted tenant) -- see `ResourceGroupTenantCleanup`'s doc
+        // comment for why it cannot go through the PEP. Never on the tenant plane.
+        let cleanup_client: Arc<dyn ResourceGroupTenantCleanup> =
+            Arc::new(RgTenantCleanupService::new(group_svc.clone()));
+        ctx.client_hub()
+            .register::<dyn ResourceGroupTenantCleanup>(cleanup_client);
+
+        // Un-gated, in-process tenant-ownership read (the soft-delete
+        // precondition) -- see `ResourceGroupTenantOwnership`'s doc comment for
+        // why it cannot go through the PEP. Never on the tenant plane.
+        let ownership_client: Arc<dyn ResourceGroupTenantOwnership> = Arc::new(
+            RgTenantOwnershipService::new(group_svc.clone(), deletion_types),
+        );
+        ctx.client_hub()
+            .register::<dyn ResourceGroupTenantOwnership>(ownership_client);
+
         let read_client: Arc<dyn ResourceGroupReadHierarchy> =
             Arc::new(RgReadService::new(group_svc, membership_service));
         ctx.client_hub()
             .register::<dyn ResourceGroupReadHierarchy>(read_client);
 
         info!(
-            "Resource Group gear initialized (ClientHub: ResourceGroupClient + ResourceGroupReadHierarchy)"
+            "Resource Group gear initialized (ClientHub: ResourceGroupClient + ResourceGroupReadHierarchy + ResourceGroupTenantCleanup + ResourceGroupTenantOwnership)"
         );
         Ok(())
     }
