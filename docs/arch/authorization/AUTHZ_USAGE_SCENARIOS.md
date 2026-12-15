@@ -2325,7 +2325,7 @@ The constraint acts as a [compare-and-swap](https://en.wikipedia.org/wiki/Compar
 
 ## tr-authz-plugin Decision Matrix
 
-The **`tr-authz-plugin`** implements tenant-based access enforcement backed by `TenantResolverClient`. It does not depend on `resource-group-sdk` directly — all hierarchy queries go through the Tenant Resolver.
+The **`tr-authz-plugin`** implements tenant-based access enforcement backed by `TenantResolverApi`. It does not depend on `resource-group-sdk` directly — all hierarchy queries go through the Tenant Resolver.
 
 The matrix describes tenant scoping. The TR plugin does not evaluate `owner_id`, token scopes, or action-specific permissions for S29–S32. For a LIST such as S30 it can return a tenant-only permit despite the requested owner. A PEP handling S30 must reject a tenant-only permit because it omits the requested owner equality.
 
@@ -2483,7 +2483,7 @@ Subject tenant: t1
 
 The matrix relies on two core capabilities provided by `tr-authz-plugin`:
 
-1. **`is_parent(ancestor, descendant)`** — reflexive ancestor check, implemented in `tr-authz-plugin` as `Service::is_in_subtree` on top of `TenantResolverClient::is_ancestor` (with the reflexive `anchor == candidate` short-circuit returning `true`).
+1. **`is_parent(ancestor, descendant)`** — reflexive ancestor check, implemented in `tr-authz-plugin` as `Service::is_in_subtree` on top of `TenantResolverApi::is_ancestor` (with the reflexive `anchor == candidate` short-circuit returning `true`).
 2. **Reading `context.tenant_context.mode`** — `root_only` / `subtree` selection used to route R1–R8 branches; surfaced through `authz-resolver-sdk::TenantMode` on `TenantContext`.
 
 Test all 8 rules and fail-closed paths (missing subject tenant, `is_parent` returns false, TR error). If the resolved descendants set is empty, R6/R8 deny (fail-closed) rather than return an empty constraint.

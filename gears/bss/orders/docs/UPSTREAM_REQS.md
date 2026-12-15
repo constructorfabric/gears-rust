@@ -853,7 +853,7 @@ Workflow, Subscriptions and Billing owners confirming their consumer grants.
 source, the concrete producer/consumer identities and grants, and passing broker integration
 evidence. No verified identity source or deployed grant configuration has been recorded.
 **S2-08 (2026-10-06):** Orders resolves the root from the platform
-`TenantResolverClient::get_root_tenant` before readiness. It requires an active parentless tenant
+`TenantResolverApi::get_root_tenant` before readiness. It requires an active parentless tenant
 and stamps that UUID on every envelope. The tenant-identity owners still have to confirm that
 call as the authoritative source. Locally, the broker authorized only the root envelope tenant,
 and a missing root grant dead-lettered without changing the order. The bundled rules AuthZ

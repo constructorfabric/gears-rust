@@ -112,10 +112,6 @@ patterns = [
 ]
 
 [[ignore]]
-reason = "Ignore module 'tenant-resolver' (not SDLC-documented yet: missing required PRD/DESIGN)."
-patterns = ["gears/system/tenant-resolver/*"]
-
-[[ignore]]
 reason = "Ignore module 'types' (not SDLC-documented yet: missing required PRD/DESIGN)."
 patterns = ["gears/system/types/*"]
 

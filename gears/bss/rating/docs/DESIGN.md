@@ -1770,7 +1770,7 @@ each owner are owned by [`UPSTREAM_REQS.md`](./UPSTREAM_REQS.md) (last column).
 | Contracts | contract overrides, pools, balances, effects | first-draft PRD only | UNKNOWN / EXTERNAL CONTRACT REQUIRED | — | **deferred, not requested now** (R-11, T-D-81) | [§2.10](./UPSTREAM_REQS.md#210-contracts-and-promotions) |
 | Promotions | promotion snapshots | owned by Pricing and deferred (pricing D-409); `resolve` returns no promotion | UNKNOWN / EXTERNAL CONTRACT REQUIRED | — | **deferred, not requested now** (R-11, T-D-81) | [§2.10](./UPSTREAM_REQS.md#210-contracts-and-promotions) |
 | FX / Finance | rate snapshots | `RateProviderV1::fetch_latest` in the ledger SDK, fed by the `rate-provider` adapter gear; the Ledger is its only consumer | pinnable rate snapshot (J-8) | — | **deferred, not requested now** (R-07, T-D-81) | [§2.9](./UPSTREAM_REQS.md#29-finance-and-fx) |
-| account-management / tenant-resolver | tenant existence (operator plane only) | `AccountManagementClient::get_tenant`, `TenantResolverClient` | unchanged; commercial axes come from Subscriptions | sync SDK | **CONFIRMED** | [§2.13](./UPSTREAM_REQS.md#213-account-management-and-tenant-resolver) |
+| account-management / tenant-resolver | tenant existence (operator plane only) | `AccountManagementClient::get_tenant`, `TenantResolverApi` | unchanged; commercial axes come from Subscriptions | sync SDK | **CONFIRMED** | [§2.13](./UPSTREAM_REQS.md#213-account-management-and-tenant-resolver) |
 
 **Infrastructure dependencies**:
 

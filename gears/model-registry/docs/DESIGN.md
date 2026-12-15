@@ -175,7 +175,7 @@ graph TB
 | Domain | Local client; catalog service (operation flow, authorization calls, validation order, transactions, audit columns); effective-catalog algorithm, approval and sharing rules, PDP scope gate, GTS type and settings checks | Rust in `domain/` (local client included), `#[domain_model]` types, toolkit `PolicyEnforcer` (`cpt-cf-model-registry-tech-toolkit-gear`); settings validated with the workspace JSON Schema validator (`jsonschema`) against schemas from Types Registry (`cpt-cf-model-registry-tech-json-schema-validation`) |
 | Infrastructure | SeaORM entities with `Scopable`, repositories over `DBRunner`, migrations, OData field-to-column mapping, chain cache | SeaORM through `toolkit-db` `SecureConn`; PostgreSQL in production, SQLite in dev/test (`cpt-cf-model-registry-tech-relational-storage`) |
 
-Domain components call dependency SDK traits (`TenantResolverClient`, `AuthZResolverApi` through `PolicyEnforcer`, `TypesRegistryApi`, `CredStoreClientV2`) obtained from ClientHub, and storage through repository traits. These traits are the seams where tests inject mocks.
+Domain components call dependency SDK traits (`TenantResolverApi`, `AuthZResolverApi` through `PolicyEnforcer`, `TypesRegistryApi`, `CredStoreClientV2`) obtained from ClientHub, and storage through repository traits. These traits are the seams where tests inject mocks.
 
 Layer rules follow the [platform gear layout](../../../docs/toolkit_unified_system/02_gear_layout_and_sdk_pattern.md): serde and `ToSchema` derives appear only in `api/rest/` DTOs and in SDK models; domain types carry `#[domain_model]`; all endpoints are versioned. `unsafe` is forbidden and `unwrap`/`expect` are denied in non-test code.
 
@@ -661,7 +661,7 @@ Without it, every resolution calls Tenant Resolver. That wait is outside the in-
 
 ##### Responsibility scope
 
-An in-process map from tenant id to that tenant's ordered ancestor chain (parent first, root last) plus the start time of the Tenant Resolver call that fetched it ([ADR-0003](./ADR/0003-cpt-cf-model-registry-adr-caching-strategy.md)). The chain is read with the default `BarrierMode::Respect` and drives inheritance and shadowing ([ADR-0001](./ADR/0001-cpt-cf-model-registry-adr-inherited-read-scope.md)). On a miss or an expired entry it calls `TenantResolverClient::get_ancestors` once, bounded by `tenant_resolver_deadline_ms`, and stores the result in one entry. Rules:
+An in-process map from tenant id to that tenant's ordered ancestor chain (parent first, root last) plus the start time of the Tenant Resolver call that fetched it ([ADR-0003](./ADR/0003-cpt-cf-model-registry-adr-caching-strategy.md)). The chain is read with the default `BarrierMode::Respect` and drives inheritance and shadowing ([ADR-0001](./ADR/0001-cpt-cf-model-registry-adr-inherited-read-scope.md)). On a miss or an expired entry it calls `TenantResolverApi::get_ancestors` once, bounded by `tenant_resolver_deadline_ms`, and stores the result in one entry. Rules:
 
 1. TTL is `chain_cache_ttl_seconds`, default 30, maximum 300 (checked at gear start). Value 0 disables caching; every request calls Tenant Resolver. Each stored entry gets a TTL reduced by a random jitter of up to 10%, so entries stored together do not expire together. Expiry counts from the start of the Tenant Resolver call, so a slow call does not extend the bound of rule 5; a result already expired on arrival serves its request and is not stored.
 2. An empty chain (the root tenant or a self-managed tenant) is a cached value, not a miss.
@@ -836,13 +836,13 @@ What LLM Gateway and its provider plugins rely on:
 
 | Dependency Gear | Interface Used | Purpose |
 |-------------------|----------------|----------|
-| `tenant-resolver` | `TenantResolverClient::get_ancestors` via ClientHub, once with the default `BarrierMode::Respect` per cache miss | Ancestor chain for inheritance and shadowing |
+| `tenant-resolver` | `TenantResolverApi::get_ancestors` via ClientHub (looked up per call through `HubTenantResolver`), once with the default `BarrierMode::Respect` per cache miss | Ancestor chain for inheritance and shadowing |
 | `authz-resolver` | `AuthZResolverApi` wrapped in `PolicyEnforcer` (`authz-resolver-sdk`) | PDP decisions for every operation |
 | `types-registry` | `TypesRegistryApi::get_type_schema` (authored content and resolved schema selected) under the caller's context; platform GTS publication (provider base type and permission instances) | Provider type checks and settings validation on writes |
 | `credstore` | `CredStoreClientV2::get_record` via ClientHub, under the caller's context | Ownership check of `secret_ref` on model create and on an update that changes it to a non-null value (§4 Credential Binding) |
 | `llm-gateway` (consumer) | Calls `ModelRegistryClientV1` | Resolves models on every inference request; its provider plugins publish provider types derived from `gts.cf.genai.model.provider.v1~` (§3.3 Consumer Contract) |
 
-The gear declares `deps = [tenant_resolver, authz_resolver, types_registry, credstore]` and `capabilities = [db, rest]`. CredStore is called on writes only, never on the resolution path.
+The gear declares `deps = [authz_resolver, types_registry, credstore]` (the tenant resolver is not a `deps` edge: a missing resolver is `ServiceUnavailable` per call) and `capabilities = [db, rest]`. CredStore is called on writes only, never on the resolution path.
 
 **Dependency Rules** (per [platform dependency rules](../../../docs/GEARS.md#dependency-rules)):
 - No circular dependencies
@@ -859,7 +859,7 @@ The gear declares `deps = [tenant_resolver, authz_resolver, types_registry, cred
 
 | Dependency Gear | Interface Used | Purpose |
 |-------------------|---------------|---------|
-| `tenant-resolver` | `get_ancestors(ctx, tenant, GetAncestorsOptions::default())` (`BarrierMode::Respect`), returning the tenant's ancestors from parent up to the nearest isolation barrier | The chain `[T0, parent, …, root or nearest self-managed ancestor]` drives `cpt-cf-model-registry-seq-effective-catalog` |
+| `tenant-resolver` | `get_ancestors(PlatformSecurityContext::outbound_marker(), tenant, GetAncestorsOptions::new())` (`BarrierMode::Respect`), returning the tenant's ancestors from parent up to the nearest isolation barrier | The chain `[T0, parent, …, root or nearest self-managed ancestor]` drives `cpt-cf-model-registry-seq-effective-catalog` |
 
 The gear uses the parent-first, root-last order that Tenant Resolver returns, as the PRD contract states. Under `BarrierMode::Respect`, a self-managed tenant has an empty chain and sees its own rows only. A tenant below a self-managed tenant has a chain that ends at that tenant: it inherits the self-managed tenant's shared providers and models and nothing from above it ([ADR-0001](./ADR/0001-cpt-cf-model-registry-adr-inherited-read-scope.md)). The gear never calls Tenant Resolver with `BarrierMode::Ignore`. Ancestors never read the self-managed subtree's rows; the gear never reads descendant rows. Tenant Resolver errors map as listed in §4 Error Handling. Hierarchy changes take effect within the chain cache TTL (`cpt-cf-model-registry-component-chain-cache` rule 5).
 
@@ -1432,9 +1432,9 @@ Dependency errors map as follows:
 
 | Dependency error | Result |
 |------------------|--------|
-| Tenant Resolver `TenantNotFound` for the caller's own tenant | `NOT_PERMITTED` |
-| Tenant Resolver `Unauthorized` | `NOT_PERMITTED` |
-| Tenant Resolver `NoPluginAvailable`, `ServiceUnavailable`, `Internal`, or `tenant_resolver_deadline_ms` expired | dependency unavailable |
+| Tenant Resolver tenant `NotFound` (`is_tenant_not_found`) for the caller's own tenant | `NOT_PERMITTED` |
+| Tenant Resolver `PermissionDenied` or `Unauthenticated` | `NOT_PERMITTED` |
+| Tenant Resolver `ServiceUnavailable` (including no resolver or plugin registered), `Internal`, any other error, or `tenant_resolver_deadline_ms` expired | dependency unavailable |
 | PDP `EnforcerError::EvaluationFailed`, including an expired `pdp_deadline_ms`, which the enforcer reports as `service_unavailable` | dependency unavailable |
 | Types Registry `NotFound` | `invalid_argument` with `GTS_TYPE_NOT_REGISTERED` (§4 GTS Checks) |
 | Types Registry `permission_denied` (the caller lacks the Types Registry read grant; projected as `TypesRegistryError::Other`) | `NOT_PERMITTED`, with an operator-visible log diagnostic naming the missing grant |

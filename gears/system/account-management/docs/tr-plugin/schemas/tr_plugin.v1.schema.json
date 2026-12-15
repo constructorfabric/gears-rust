@@ -14,7 +14,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {},
-          "description": "No tr-plugin-specific properties in v1. The plugin contract is carried by the SDK TenantResolverPluginClient trait, not by the registered instance payload."
+          "description": "No tr-plugin-specific properties in v1. The plugin contract is carried by the SDK TenantResolverPluginBackend contract, not by the registered instance payload."
         }
       }
     }

@@ -20,7 +20,7 @@ These are the features you reach for while building, and the entry point for eac
 - **Secure ORM** — query through `SecureConn`; entities use `#[derive(Scopable)]`. Empty
   scope yields `WHERE 1=0` (deny-by-default); tenant id is immutable on update. See
   [Add a database](../../build-with-gears/add-a-database/).
-- **Multi-tenancy** — resolve the tenant tree through `TenantResolverClient`; use the
+- **Multi-tenancy** — resolve the tenant tree through `TenantResolverApi`; use the
   `in_tenant_subtree` predicate in policies; raise barriers with `self_managed`. See
   [Security and multi-tenancy](../../concepts/security-and-tenancy/).
 - **OData** — add `.with_odata_filter::<F>()`, `.with_odata_select()`,

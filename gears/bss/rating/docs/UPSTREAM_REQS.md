@@ -1063,7 +1063,7 @@ policy. Rating states what it needs (DESIGN §3.3 event contracts) and defines n
 
 | # | Contract | Evidence | Status |
 |---|---|---|---|
-| G-7 | Tenant directory | `AccountManagementClient::get_tenant` (`account-management-sdk/src/client.rs:127`), `TenantResolverClient` (`tenant-resolver-sdk/src/api.rs:44-127`) | CONFIRMED; commercial axes come from Subscriptions (`fr-tenant-axes`); AM tenant types (`provider/reseller/customer`) differ from ledger seller defaults (`vz.ams.tenants.partner/platform`, `ledger/src/config.rs:42-43`) |
+| G-7 | Tenant directory | `AccountManagementClient::get_tenant` (`account-management-sdk/src/client.rs:127`), `TenantResolverApi` (`tenant-resolver-sdk/src/contract.rs`) | CONFIRMED; commercial axes come from Subscriptions (`fr-tenant-axes`); AM tenant types (`provider/reseller/customer`) differ from ledger seller defaults (`vz.ams.tenants.partner/platform`, `ledger/src/config.rs:42-43`) |
 | G-8 | OrgTier, customer-group membership | pricing taxonomies only (`m20260821_000012/13/17`) | CONFIRMED in pricing; no runtime membership read for Rating (`unresolvable_scope`) |
 
 #### Tenant-deletion signal

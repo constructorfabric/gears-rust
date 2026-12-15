@@ -370,7 +370,9 @@ document content), once per request, and the document content of active versions
 Adapter over `tenant-resolver`: the barrier-respecting ancestor chain for decisions (the only call per request), and for
 management calls reachability (barriers respected, or ignored to tell a tenant behind a barrier from one outside) and the
 caller's subtree (barriers ignored, each tenant with its barrier flag, so barrier-respecting reachability within it is
-derived in memory); each call bounded - by `hierarchy_timeout` on the decision path and by `management_hierarchy_timeout` on the management surface.
+derived in memory; every page of it is read, within one bound); each call bounded - by `hierarchy_timeout` on the decision path and by `management_hierarchy_timeout` on the management surface. Every read is made on the platform plane
+(`PlatformSecurityContext::outbound_marker()`), whatever the request caller; the resolver is looked up in `ClientHub` on
+each call, so the gear starts without it and a read made before it is registered is unavailable.
 
 #### REST API
 

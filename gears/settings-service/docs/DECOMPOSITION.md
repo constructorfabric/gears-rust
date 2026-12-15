@@ -332,7 +332,7 @@ One requirement is counted as covered while being split across releases: `cpt-cf
 
 - **Scope**:
   - Value Resolver operations `resolve`, `resolve_bulk`, and `effective_source`
-  - Scope-class dispatch: `global` reads the root-tenant row or the Schema Default and is served read-only to a tenant whose effective access for the setting is not `hidden`; `cascading` obtains ancestor ids from `TenantResolverClient` — a chain that begins at the root tenant, so platform scope needs no special case — and resolves nearest-first preferring the deepest match; `local` reads only the requested tenant's row with no ancestor walk
+  - Scope-class dispatch: `global` reads the root-tenant row or the Schema Default and is served read-only to a tenant whose effective access for the setting is not `hidden`; `cascading` obtains ancestor ids from `TenantResolverApi` — a chain that begins at the root tenant, so platform scope needs no special case — and resolves nearest-first preferring the deepest match; `local` reads only the requested tenant's row with no ancestor walk
   - `EffectiveValue` computed entity and `EffectiveSource` with the inheritance trail recording which scopes were inspected and which supplied the value
   - Batched resolution sharing one ancestry walk per scope, with independent per-key outcomes so a mixed batch never fails wholesale — the bulk read by category or by key set, a key the caller may not see or that does not exist reported in its own entry
   - Needs-review fallthrough: a flagged override is skipped rather than served, resolution continues to the nearest valid ancestor or the Schema Default, and the flagged override stays visible to administrators
