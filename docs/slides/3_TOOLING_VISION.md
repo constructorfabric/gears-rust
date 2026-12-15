@@ -59,7 +59,7 @@ P7–P9 cost somebody **every working day**.
 
 ## The evidence is in this repository
 
-- `artifacts.toml` holds **37 `[[ignore]]` blocks** — 13 of them record that a module
+- `artifacts.toml` holds **38 `[[ignore]]` blocks** — 14 of them record that a module
   has no PRD or DESIGN. Conformance debt kept as suppressions, because nothing else records it.
 - The `toolkit-pr-review` prompt exists **five times**, once per agent vendor.
   **Four copies no longer match.** Nobody chose that, and nothing reported it.
@@ -134,7 +134,7 @@ A name somebody can move later is not a pin.
 
 > An exception costs **automatic application**, not visibility.
 
-**A suppression is a declaration too.** A skip list holds three different things — an upstream defect, debt with a size, and a decision — and only the third is permanent. Today's dylint `skip` holds four entries — two upstream defects, two unfinished migrations — told apart only by a comment. **A suppression with no reason is indistinguishable from a rule nobody follows**, and a list of those is the `[[ignore]]` file we opened by calling a problem.
+**A suppression is a declaration too.** A skip list holds three different things — an upstream defect, debt with a size, and a decision — and only the third is permanent. Today's dylint `skip` holds four entries — two upstream defects, two unfinished migrations — told apart only by a comment. Every one of the 38 `[[ignore]]` entries in the artifacts file carries a reason; what none of them carries is a closure a tool could read — **a suppression nothing can close is a rule the project has decided to live without, whether or not it says so**.
 
 ---
 

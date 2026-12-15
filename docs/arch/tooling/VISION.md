@@ -122,9 +122,9 @@ Section 3 then shows how far each problem is covered today.
 | **P2** · CI reproduction | reproduce CI | The checks that make Gears code reviewable have no portable form: `dylint` via `cargo gears lint` with a per-project skip list, `cargo-deny` in two configurations, clippy with `cargo-hack` passes, `shear` on a pinned nightly, `nextest` with JUnit enrichment, FIPS and database suites, GTS and API-contract checks | They live across `gears.mk`, `gears-rust.mk`, `Gears.toml` and 30 workflow files, together with every pinned tool version and action SHA. A new project rebuilds all of it, or runs weaker checks and learns later |
 | **P3** · SDLC reproduction | reproduce the SDLC pipeline | `cfs` reproduces the document-first order well — PRD, DESIGN, ADR, DECOMPOSITION, FEATURE, then code with `cpt-*` markers, then design-led review. But that pipeline is one half of a repository | The build, CI and lint configuration are the other half, and nothing carries the two together. A team assembles them separately and must know how they fit first. Agent files `cfs` does not own drift with no signal |
 | **P4** · Staying current | stay current | For almost every part the upgrade path is a person who notices a change in `gears-rust` and copies the files again | `gears.mk` gains targets, lint rules change, pinned tool and action versions move, templates are revised. Projects fall behind with no signal |
-| **P5** · Conformance signal | tell whether a repository is still correct | Nothing reports a repository that moved away: an edited managed file, a deleted workflow, a gear in the wrong place, a missing tool. It still builds, and a reviewer sees one change rather than the whole shape | `artifacts.toml` holds 37 `[[ignore]]` blocks, 13 of them recording that a module has no PRD or DESIGN — conformance debt kept as suppressions. The `toolkit-pr-review` prompt exists five times, once per vendor, and four copies no longer match. `cfs` stopped with an unclear error on an uninitialised `guidelines/DNA`, which is why PR #5326 adds `ensure-dna.py` |
+| **P5** · Conformance signal | tell whether a repository is still correct | Nothing reports a repository that moved away: an edited managed file, a deleted workflow, a gear in the wrong place, a missing tool. It still builds, and a reviewer sees one change rather than the whole shape | `artifacts.toml` holds 38 `[[ignore]]` blocks, 14 of them recording that a module has no PRD or DESIGN — conformance debt kept as suppressions. The `toolkit-pr-review` prompt exists five times, once per vendor, and four copies no longer match. `cfs` stopped with an unclear error on an uninitialised `guidelines/DNA`, which is why PR #5326 adds `ensure-dna.py` |
 | **P6** · All or nothing | take only part of the conventions | Adoption has no declared unit. Copying gives everything; assembling by hand gives whatever the author happened to carry across. No list of conventions, no name for any one, no way to state which a project follows | An application project needs neither the gear document pipeline nor descriptor coverage; a single-gear project needs neither FIPS nor database suites. Each selects a subset by hand and records nothing. This also blocks P5: you cannot check against a standard never stated |
-| **P7** · Gear completeness | state the complete set of parts a gear needs | A gear needs its five documents, the layered crate, the SDK crate, a `gear.gdl` descriptor, two workspace member entries, an alias in `[workspace.dependencies]`, registration in `artifacts.toml`, and publish settings for release-plz. No document holds that list | A developer learns it by reading another gear and copying what that one happens to have. Hence 13 of the `[[ignore]]` blocks, and four example gears with no descriptor. This is the developer's half of P5: nobody states what "complete" means, so intent is not enough |
+| **P7** · Gear completeness | state the complete set of parts a gear needs | A gear needs its five documents, the layered crate, the SDK crate, a `gear.gdl` descriptor, two workspace member entries, an alias in `[workspace.dependencies]`, registration in `artifacts.toml`, and publish settings for release-plz. No document holds that list | A developer learns it by reading another gear and copying what that one happens to have. Hence 14 of the `[[ignore]]` blocks, and four example gears with no descriptor. This is the developer's half of P5: nobody states what "complete" means, so intent is not enough |
 | **P8** · Version alignment | know which gear versions work together | Inside this repository `[workspace.dependencies]` aligns 256 entries. An application outside receives no such file and picks each version alone | Resolution is not the gap. Gearbox resolves gear versions from `path`, `git` and `registry` sources: for a registry source, composition runs `cargo metadata` against a generated seed manifest, so ranges, authentication, mirrors and offline mode come from cargo; and a checkout declared as also published is built from the registry at each crate's exact checkout version, with a `[patch]` back to the checkout only for a crate that differs from what was published (GBX0709). The gap is that **no set of versions known to work together is published**. `product.lock` pins the resolved set of one product; it is not a shared list. Maven has a BOM and Spring publishes one; Rust has neither the mechanism nor the list |
 | **P9** · Portability | leave `gears-rust` and keep any of it | The conventions, kit, rules and documents are written from inside this repository | The kit's facades pointed at this repository's Makefile targets and paths, which is why PR #5326 adds `cf-gears-init` to discover what another project has. An outside repository starts with `cargo gears new` and stops: no make driver, no CI, no statement of which rules apply |
 
@@ -408,7 +408,7 @@ another name.
 **A suppression is a declaration too, and it needs the same discipline.** Taking a convention does
 not mean passing every check it brings, so every convention grows a way to switch one rule off: a
 skip list, an excluded path, a threshold. That route is necessary and it is also where conformance
-debt goes to hide — section 2 names 37 `[[ignore]]` blocks for exactly this reason, and the dylint
+debt goes to hide — section 2 names 38 `[[ignore]]` blocks for exactly this reason, and the dylint
 skip list in `Gears.toml` holds four entries whose own comments say two of them are upstream false
 positives and two are an unfinished migration.
 
@@ -421,9 +421,12 @@ Three different things therefore arrive in one list, and only the third is a dec
 | the project does not accept the rule | a decision, and a permanent one | nothing; it is an exception, declared as one |
 
 The tool cannot tell them apart by looking, so it has to be told. A suppression carries a reason,
-and the first two carry what closes them. **A suppression with neither is indistinguishable from a
-rule nobody follows** — and a list of those is the ignore file this document opened by calling a
-problem.
+and the first two carry what closes them. In the checked-in file the reasons are there — every one
+of the 38 `[[ignore]]` entries in `.cf-studio/config/artifacts.toml` carries one — what is missing
+is the closure: the file has no field a tool could read that says what closes an entry, so the
+first two kinds look exactly like the third. **A suppression nothing can close is a rule the
+project has decided to live without, whether or not it says so** — and that is the part of the
+ignore file this document opened by calling a problem.
 
 **The loop is not a bot either, but a bot must be able to drive it.** That is a requirement, not a
 convenience. Section 2 shows that P4 fails on human attention, so the loop has value only if it runs
@@ -487,7 +490,7 @@ concretely:
 | the kit upgrades; nothing else does | every convention carries a pin, and one job proposes the bumps |
 | the complete set of parts a gear carries is folklore; four example gears have no `gear.gdl` | the gear layout convention names the set, and the check reports what is missing before review |
 | the Rust version has two owners: this repository's `rust-toolchain.toml`, and a constant in Gearbox copied from it by hand | the toolchain convention publishes the version, and Gearbox resolves it instead of copying it |
-| conformance debt collects as 37 `[[ignore]]` blocks | the check reports it where people read it |
+| conformance debt collects as 38 `[[ignore]]` blocks | the check reports it where people read it |
 
 Nothing in that column is new behaviour for the build or for CI. `make` still runs the targets and
 CI still runs the checks; what changes is where the files come from and whether anything notices
