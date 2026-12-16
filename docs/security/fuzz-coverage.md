@@ -67,7 +67,7 @@ uploaded anywhere. Locally, `make fuzz` smoke-runs every target for 30 seconds a
 `make fuzz-run FUZZ_TARGET=<name>` runs one target
 ([.gears-dna/gears.mk:886-898](../../.gears-dna/gears.mk#L886-L898), with
 `FUZZ_DIR := tools/fuzz` at [gears-rust.mk:22](../../gears-rust.mk#L22)). Seed corpora live in
-[`tools/fuzz/corpus/`](../../tools/fuzz/corpus/) for the three OData targets; their contents are
+[`tools/fuzz/corpus/`](../../tools/fuzz/corpus/) for the OData targets (§2); their contents are
 gitignored, and the CI job does not consume them (the build step copies binaries only,
 [build.sh:22-27](../../.clusterfuzzlite/build.sh#L22-L27)) — wiring corpora and longer scheduled
 runs is tracked in [#6445](https://github.com/constructorfabric/gears-rust/issues/6445).
