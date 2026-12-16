@@ -1,6 +1,6 @@
 # gears.mk: shared make rules for projects built on the gears framework.
 #
-# Version: 1.1.0
+# Version: 1.1.1
 # Source:  https://github.com/constructorfabric/gears-rust/blob/main/.gears-dna/gears.mk
 #
 # Do not edit a copy of this file. To update it, replace it with a newer version
@@ -16,7 +16,7 @@
 # for the targets and their parameters. Guide: .gears-dna/docs/GEARS_MK.md in the source.
 
 ifndef GEARS_MK_VERSION
-GEARS_MK_VERSION := 1.1.0
+GEARS_MK_VERSION := 1.1.1
 # This file, as make found it (help reads it first).
 GEARS_MK_FILE := $(lastword $(MAKEFILE_LIST))
 
@@ -103,8 +103,10 @@ GEAR_PKG_DIRS ?= gears,libs
 #          <prefix>-<gear>, <prefix>-<gear>-sdk (e.g. bss-ledger).
 # Override with GEAR_NAME_REGEXP= for non-standard naming.
 GEAR_NAME_REGEXP ?= ^(?:(?:cf-gears-)?(?:[a-z]+-)?)?$(GEAR)(?:-sdk)?$$
+# Deferred (=): resolved only when a recipe uses it, so a missing cargo-gears
+# (before install-tools) does not print "no such command" while make parses.
 ifdef GEAR
-  GEAR_PKGS := $(shell cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' -f cargo-flags)
+  GEAR_PKGS = $(shell cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' -f cargo-flags)
 endif
 
 # --- Derived variables ---
