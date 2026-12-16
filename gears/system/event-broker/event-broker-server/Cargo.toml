@@ -83,6 +83,7 @@ cluster-sdk = { workspace = true, features = ["grpc-client"] }
 # executables. `test-utils` builds the event schemas the fixture Core admits.
 event-broker = { workspace = true, features = ["test-utils"] }
 event-broker-sdk = { workspace = true }
+oop-harness = { workspace = true }
 reqwest = { workspace = true, features = ["json", "stream"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time", "test-util"] }

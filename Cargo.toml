@@ -52,6 +52,7 @@ debug = true
 members = [
     "apps/cf-gears-example-server",
     "apps/cf-gears-flight-control",
+    "testing/e2e/oop-harness",
     "testing/e2e/test-flight-control",
     "tools/gts-analyze",
     "tools/xtask",
@@ -900,6 +901,8 @@ proc-macro-crate = "3"
 # `libs/**` entries because it is only ever a dev-dependency, alongside the
 # `testcontainers` pair it wraps.
 test-containers = { package = "cf-gears-test-containers", path = "libs/test-containers" }
+# Internal, unpublished: shared multi-process harness for OoP topologies (testing/e2e/oop-harness).
+oop-harness = { path = "testing/e2e/oop-harness" }
 trybuild = "1"
 serial_test = { version = "4", features = ["file_locks"] }
 criterion = { version = "0.8", default-features = false }

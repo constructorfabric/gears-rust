@@ -166,7 +166,7 @@ async fn assert_demo_is_usable(
         pair.registry_json(groups).await?,
         json!({"items":[],"page_info":{"limit":25,"next_cursor":null,"prev_cursor":null}})
     );
-    let log = broker.safe_log(&pair.workload)?;
+    let log = broker.safe_log()?;
     let events: Vec<Value> = log
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
@@ -359,7 +359,7 @@ async fn the_default_broker_refuses_tenant_serving_with_a_reachable_directory() 
     let pair = Pair::start().await?;
     let mut broker = pair.broker("ordinary", &["-v"], Some(&pair.grpc))?;
     let status = pair.refusal_exit(&mut broker).await?;
-    let log = broker.safe_log(&pair.workload)?;
+    let log = broker.safe_log()?;
     let refusal = "gear 'event-broker' serves tenant operations but no tenant authenticator is available (link authn-resolver, or set oop_http.auth_disabled for development): ";
     let refusal_line = log
         .lines()
@@ -411,7 +411,7 @@ async fn the_default_broker_refuses_tenant_serving_with_a_reachable_directory() 
         assert_eq!(flagged.exited().await?.code(), Some(2));
         ensure!(
             flagged
-                .safe_log(&pair.workload)?
+                .safe_log()?
                 .contains("unexpected argument '--e2e-flight-control'"),
             "default CLI must reject fixture option"
         );
@@ -425,7 +425,7 @@ async fn the_default_broker_refuses_tenant_serving_with_a_reachable_directory() 
         assert_eq!(flagged.exited().await?.code(), Some(1));
         ensure!(
             flagged
-                .safe_log(&pair.workload)?
+                .safe_log()?
                 .contains("invalid composition configuration field: E2E_FLIGHT_CONTROL_ENDPOINT"),
             "fixture endpoint fails validation"
         );
@@ -480,7 +480,7 @@ async fn the_opted_in_broker_lists_groups_for_the_authenticated_fixture_owner() 
     }
     broker.require_live()?;
     pair.assert_unknown_bearer_refused().await?;
-    broker.safe_log(&pair.workload)?;
+    broker.safe_log()?;
     broker.stop()?;
     pair.finish()
 }

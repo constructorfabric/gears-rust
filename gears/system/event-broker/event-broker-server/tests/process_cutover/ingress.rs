@@ -310,7 +310,7 @@ async fn an_exited_broker_fails_the_acceptance_check_with_its_status_and_logs() 
     broker.terminate()?;
     let status = broker.exited().await?;
     assert_eq!(status.code(), Some(0));
-    let log = broker.safe_log(&pair.workload)?;
+    let log = broker.safe_log()?;
     let broker_first = log.lines().next().context("broker logged a first line")?;
     let Err(failure) = pair.authenticated_page(&mut broker).await else {
         panic!("authenticated_page must fail for an exited broker");
@@ -355,7 +355,7 @@ async fn a_failed_scenario_prints_both_logs_and_returns_its_error_unchanged() ->
         String::from_utf8(out)?,
         format!(
             "owned broker log:\n{}\nCore log:\n{}\n",
-            broker.safe_log(&pair.workload)?,
+            broker.safe_log()?,
             pair.core_log()?
         )
     );
@@ -396,7 +396,7 @@ async fn a_panicking_scenario_prints_both_logs_and_resumes_its_panic_unchanged()
         String::from_utf8(out)?,
         format!(
             "owned broker log:\n{}\nCore log:\n{}\n",
-            broker.safe_log(&pair.workload)?,
+            broker.safe_log()?,
             pair.core_log()?
         )
     );

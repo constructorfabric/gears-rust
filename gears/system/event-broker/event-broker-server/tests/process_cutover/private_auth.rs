@@ -279,19 +279,17 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
     let broker_pid = broker.pid();
     broker.require_owned().context("initial broker ownership")?;
     let (base, ready) = pair.authenticated_page(&mut broker).await?;
-    let broker_addr = broker
-        .bound_http(&pair.workload)?
-        .context("owned broker HTTP listener")?;
+    let broker_addr = broker.bound_http()?.context("owned broker HTTP listener")?;
     assert_eq!(base, format!("http://{broker_addr}"));
     println!("original Core pid={original_core} {listeners} broker pid={broker_pid} http={base}");
 
-    let owned = |broker: &mut Process, pair: &Pair, phase: &str| -> Result<()> {
+    let owned = |broker: &mut Process, phase: &str| -> Result<()> {
         broker
             .require_owned()
             .with_context(|| format!("{phase} broker pid={broker_pid} http={base}"))?;
         assert_eq!(broker.pid(), broker_pid, "{phase} broker PID");
         assert_eq!(
-            broker.bound_http(&pair.workload)?,
+            broker.bound_http()?,
             Some(broker_addr),
             "{phase} broker listener"
         );
@@ -328,7 +326,7 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
     };
     let owner_request = |pair: &Pair| groups(pair, &base, PARENT, REQUEST_ID);
     let probe = async |broker: &mut Process, pair: &Pair, phase: &str| {
-        owned(broker, pair, phase)?;
+        owned(broker, phase)?;
         let health = pair.client.get(format!("{base}/healthz")).send().await?;
         assert_eq!(health.status(), StatusCode::OK, "{phase} liveness");
         assert!(health.text().await? == "ok", "{phase} liveness body");
@@ -336,7 +334,7 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
         let started = Instant::now();
         let (status, mime, retry, body, summary) =
             inspect(pair, owner_request(pair).send().await?).await?;
-        owned(broker, pair, phase)?;
+        owned(broker, phase)?;
         receipt(phase, started, &summary);
         Ok::<_, anyhow::Error>((status, mime, retry, body, summary))
     };
@@ -350,7 +348,7 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
         "instance":GROUPS,"trace_id":TRACE,"context":{"retry_after_seconds":5}
     });
 
-    owned(&mut broker, &pair, "ready")?;
+    owned(&mut broker, "ready")?;
     let (status, mime, _, body, summary) = inspect(&pair, ready).await?;
     assert!(
         (status, mime.as_str(), &body) == owner_ok,
@@ -394,7 +392,7 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
             )
         };
         ensure!(in_window(), "{}", deadline_error(&last_response));
-        owned(&mut broker, &pair, "recovery request")?;
+        owned(&mut broker, "recovery request")?;
         assert_eq!(pair.core_pid()?, replacement_core);
         let started = Instant::now();
         let receive = async {
@@ -409,7 +407,7 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
             .await
             .with_context(|| deadline_error(&last_response))?
             .with_context(|| format!("recovery attempt={attempt} {last_response}"))?;
-        owned(&mut broker, &pair, "recovery response")?;
+        owned(&mut broker, "recovery response")?;
         assert_eq!(pair.core_pid()?, replacement_core);
         ensure!(in_window(), "{}", deadline_error(&summary));
         let recovery_us = recovery_started.elapsed().as_micros();
@@ -450,7 +448,7 @@ async fn the_broker_recovers_authentication_after_flight_control_restarts() -> R
     let (status, mime, _, body, summary) = inspect(&pair, response)
         .await
         .context("rejected credential problem")?;
-    owned(&mut broker, &pair, "rejected credential")?;
+    owned(&mut broker, "rejected credential")?;
     receipt("rejected", started, &summary);
     let unauthenticated = json!({
         "type":"gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
@@ -962,7 +960,7 @@ async fn the_private_fixture_keeps_test_credentials_out_of_broker_responses_and_
         }
     );
     broker.stop()?;
-    let broker_log = broker.safe_log(&pair.workload)?;
+    let broker_log = broker.safe_log()?;
     let core_log = pair.core_log()?;
     let completed = core_log
         .lines()

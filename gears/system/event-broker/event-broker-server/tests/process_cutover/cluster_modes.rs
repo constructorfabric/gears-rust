@@ -346,7 +346,7 @@ impl ReadinessObservation {
     ) -> Result<BTreeSet<(String, String)>> {
         self.check(absent, stage)?;
         let deferred = absent
-            .safe_log(workload)
+            .safe_log()
             .with_context(|| self.describe(stage))?
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -374,7 +374,7 @@ impl ReadinessObservation {
         loop {
             self.check(absent, "bound listener")?;
             if let Some(addr) = absent
-                .bound_http(&pair.workload)
+                .bound_http()
                 .with_context(|| self.describe("bound listener"))?
             {
                 self.http = format!("http://{addr}/readyz");

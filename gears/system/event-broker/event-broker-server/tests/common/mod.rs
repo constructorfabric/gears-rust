@@ -6,7 +6,7 @@
 
 mod cutover;
 
-use cutover::{OWNER, Pair, Process};
+use cutover::{OWNER, Pair, Process, report_log};
 pub use cutover::{OWNER_SUBJECT, OWNER_TENANT};
 
 use std::net::SocketAddr;
@@ -175,12 +175,10 @@ impl TestServer {
             panic!(
                 "wait for refused broker: {error}\nCaptured output:
 {}",
-                broker.safe_log(&pair.workload).unwrap_or_default()
+                broker.safe_log().unwrap_or_default()
             )
         });
-        let logs = broker
-            .safe_log(&pair.workload)
-            .expect("read refused broker output");
+        let logs = broker.safe_log().expect("read refused broker output");
         drop(broker);
         pair.finish_selected()
             .await
@@ -278,7 +276,7 @@ impl TestServer {
                 pair.core_pid()?;
                 broker.require_owned()?;
                 // Only the owned child's bind event supplies a probe address.
-                if let Some(addr) = broker.bound_http(&pair.workload)? {
+                if let Some(addr) = broker.bound_http()? {
                     ensure!(
                         pair.gateway.port_or_known_default() != Some(addr.port()),
                         "Core and broker HTTP listeners must be distinct"
@@ -306,11 +304,11 @@ impl TestServer {
         match bound {
             Ok(Ok(addr)) => Ok(addr),
             Ok(Err(error)) => {
-                let output = broker.safe_log(&pair.workload)?;
+                let output = report_log(broker);
                 Err(error.context(format!("broker failed before readiness:\n{output}")))
             }
             Err(_) => {
-                let output = broker.safe_log(&pair.workload)?;
+                let output = report_log(broker);
                 anyhow::bail!("broker readiness timed out after {STARTUP:?}:\n{output}")
             }
         }
@@ -346,7 +344,7 @@ impl TestServer {
 
     pub fn logs(&self) -> Vec<String> {
         self.broker
-            .safe_log(&self.pair.workload)
+            .safe_log()
             .expect("read broker output")
             .lines()
             .map(str::to_owned)
@@ -415,9 +413,7 @@ impl TestServer {
 
     pub async fn finish(mut self) {
         self.broker.finish().await.expect("stop broker");
-        self.broker
-            .safe_log(&self.pair.workload)
-            .expect("screen broker output");
+        self.broker.safe_log().expect("screen broker output");
         self.pair.finish_selected().await.expect("stop Core");
     }
 }
@@ -425,7 +421,7 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            match self.broker.safe_log(&self.pair.workload) {
+            match self.broker.safe_log() {
                 Ok(output) => eprintln!("Captured broker output:\n{output}"),
                 Err(error) => eprintln!("Broker output unavailable: {error}"),
             }
