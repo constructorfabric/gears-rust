@@ -3,9 +3,10 @@
 Reliable async message production with per-partition ordering guarantees.
 Supports PostgreSQL, MySQL/MariaDB, and SQLite.
 
-Four-stage pipeline: enqueue (inside your transaction, then flush the returned
-handle after commit) -> sequencer (assigns per-partition sequence numbers) ->
-processor (calls your handler) -> vacuum (GC). Two processing modes: transactional (exactly-once) and
+Four-stage pipeline: enqueue (inside your transaction; the toolkit transaction
+fires the returned handle's wake after it commits) -> sequencer (assigns
+per-partition sequence numbers) -> processor (calls your handler) -> vacuum
+(GC). Two processing modes: transactional (exactly-once) and
 leased (at-least-once with lease-based locking and framework-managed
 cancellation).
 
@@ -138,19 +139,22 @@ without the database is checked while it is built, so a rejected submission has
 issued no statement.
 
 Enqueue is atomic with your business logic, but it does **not** wake the
-sequencer on its own: it returns a `Wake` that must be flushed *after*
-the transaction commits. `outbox::in_transaction` owns that contract — it runs
-the closure in a transaction and flushes the handle only if the commit succeeds,
-so no call site holds a handle across the commit boundary:
+sequencer on its own: the enclosing toolkit transaction fires the wake after
+it commits, with no call from the call site. On a connection or a legacy
+`SecureTx` the wake stays live: the caller fires it by hand after the commit
+(`Wake::fire`), or discards it on rollback (`Wake::discard`).
+`outbox::in_transaction` runs that sequence in one call - it commits the
+transaction, and only a successful commit fires the collected wakes, so an
+`in_transaction` call site never holds a handle across the commit boundary:
 
 ```rust
 let outbox = handle.outbox();
 
-// Enqueue inside the closure and hand the resulting handle back; in_transaction
-// flushes it after the commit. Several enqueues in one unit of work combine
+// Enqueue inside the closure and hand the resulting handle back; the transaction
+// fires it after the commit. Several enqueues in one unit of work combine
 // with `+=` into a single handle.
 outbox::in_transaction(&db, |txn| Box::pin(async move {
-    let mut pending = outbox.enqueue(txn, Record::to("orders", partition)
+    let mut wake = outbox.enqueue(txn, Record::to("orders", partition)
         .payload(payload, "application/json")
         .build()?).await?;
 
@@ -203,8 +207,8 @@ batch is the unit: you are told once, not per message.
 // commit, so registering first means nothing can be missed.
 let waiting = outbox.subscribe("import-2026-09-08")?;
 
-// in_transaction flushes after the commit, so the sequencer wakes promptly -
-// otherwise completion would wait on the cold reconciler.
+// in_transaction commits, and the transaction fires the collected wakes, so the
+// sequencer wakes promptly - otherwise completion would wait on the cold reconciler.
 outbox::in_transaction(&db, |txn| Box::pin(async move {
     orders_repo.insert(txn, &orders).await?;
     let pending = outbox.enqueue_batch(txn, Records::to("orders")
