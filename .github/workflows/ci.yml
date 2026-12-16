@@ -89,6 +89,7 @@ jobs:
               - '.cargo/**'
               - 'tools/scripts/check_crypto_facade.py'
               - 'tools/scripts/tests/test_crypto_facade.py'
+              - 'tools/scripts/tests/test_ci_filters.py'
               # Input to `make check-release-config` in the repo-checks job: a config-only
               # edit must still get the release configuration validated.
               - 'release-plz.toml'
