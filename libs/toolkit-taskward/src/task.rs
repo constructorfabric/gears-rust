@@ -193,13 +193,7 @@ impl<A: WorkerAction> WorkerTask<A> {
     /// Run the worker loop until cancellation.
     pub async fn run(mut self) {
         let span = tracing::info_span!("worker", name = %self.name);
-        let result = AssertUnwindSafe(self.run_inner().instrument(span))
-            .catch_unwind()
-            .await;
-
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
+        self.run_inner().instrument(span).await;
     }
 
     fn notify_listeners<F: Fn(&dyn WorkerListener<A::Payload>)>(&self, f: F) {
