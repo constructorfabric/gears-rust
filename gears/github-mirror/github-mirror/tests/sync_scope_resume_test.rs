@@ -4,11 +4,16 @@ mod common;
 
 use std::sync::Arc;
 
-use github_mirror::domain::ports::github::ForceMode;
+use async_trait::async_trait;
+use github_mirror::domain::error::DomainError;
+use github_mirror::domain::ports::credentials::GithubCredentials;
+use github_mirror::domain::ports::github::{ForceMode, GithubPort};
 use github_mirror::domain::repo::{
-    ActiveSyncRepository, SessionStatus, SyncSessionRecord, SyncSessionRepository,
+    ActiveSyncRecord, ActiveSyncRepository, RepoRunStatus, SessionStatus, SyncSessionRecord,
+    SyncSessionRepository,
 };
 use github_mirror::domain::scope::{ScopeConfig, SyncScope};
+use github_mirror::domain::service::{RepoSyncStatusView, Service, SyncRequest};
 use github_mirror::infra::storage::entity::sync_sessions;
 use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmActiveSyncRepository, SeaOrmSyncSessionRepository,
@@ -17,7 +22,8 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait};
 use toolkit_db::secure::SecureUpdateExt;
 use toolkit_db::{DBProvider, Db, DbError};
-use toolkit_security::AccessScope;
+use toolkit_odata::ODataQuery;
+use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
 const OWNER: &str = "rust-lang";
@@ -75,13 +81,73 @@ async fn write_scope_json(db: &Db, scope: &AccessScope, id: Uuid, raw: Option<&s
         .unwrap();
 }
 
-async fn queued_scope(db: &Db, scope: &AccessScope) -> ScopeConfig {
+async fn queued_sync(db: &Db, scope: &AccessScope) -> ActiveSyncRecord {
     SeaOrmActiveSyncRepository::new(Arc::new(DBProvider::<DbError>::new(db.clone())))
         .find(scope, SLUG)
         .await
         .unwrap()
         .expect("the resume must have queued a sync")
-        .scope
+}
+
+async fn queued_scope(db: &Db, scope: &AccessScope) -> ScopeConfig {
+    queued_sync(db, scope).await.scope
+}
+
+struct AnyKey;
+
+#[async_trait]
+impl GithubCredentials for AnyKey {
+    async fn client_for(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &str,
+    ) -> Result<Arc<dyn GithubPort>, DomainError> {
+        Ok(Arc::new(common::FakeGithub { result: None }))
+    }
+}
+
+fn service_taking_any_key(db: Db) -> Arc<Service> {
+    Arc::new(
+        common::build_service(
+            db,
+            "http://unused",
+            Arc::new(common::FakeGithub { result: None }),
+            common::enforcer(),
+            std::time::Duration::from_mins(5),
+        )
+        .with_credentials(Arc::new(AnyKey)),
+    )
+}
+
+async fn fill_the_queue(service: &Service, ctx: &SecurityContext) {
+    for i in 0..1_000 {
+        match service
+            .enqueue_sync(
+                ctx,
+                "tokio-rs",
+                &format!("repo-{i}"),
+                None,
+                ForceMode::None,
+                None,
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(DomainError::Unavailable { .. }) => return,
+            Err(e) => panic!("filling the queue failed: {e:?}"),
+        }
+    }
+    panic!("the sync queue never filled up");
+}
+
+async fn run_status(service: &Service, ctx: &SecurityContext) -> Option<RepoSyncStatusView> {
+    service
+        .list_repo_sync_status(ctx, &ODataQuery::default(), None)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|status| status.repo_full_name == SLUG)
 }
 
 #[tokio::test]
@@ -181,4 +247,137 @@ async fn an_unreadable_stored_scope_reads_as_none() {
     let stored = sessions(&db).find_by_id(&scope, id).await.unwrap().unwrap();
     assert_eq!(stored.scope, None);
     assert_eq!(stored.status, SessionStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn a_request_the_full_queue_refuses_leaves_the_interrupted_sync_to_resume() {
+    let db = common::inmem_db().await;
+    let service = service_taking_any_key(db.clone());
+    let mut pump = common::SyncPump::take(&service).await;
+    let tenant = Uuid::new_v4();
+    let ctx = common::caller_in(tenant);
+
+    let interrupted = service
+        .enqueue_sync_with(
+            &ctx,
+            OWNER,
+            NAME,
+            SyncRequest {
+                scope: Some(narrow_scope()),
+                credential: Some("first".to_owned()),
+                ..SyncRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pump.interrupt(&service).await, 1);
+
+    fill_the_queue(&service, &ctx).await;
+    let refused = service
+        .enqueue_sync_with(
+            &ctx,
+            OWNER,
+            NAME,
+            SyncRequest {
+                credential: Some("second".to_owned()),
+                ..SyncRequest::default()
+            },
+        )
+        .await
+        .expect_err("the full queue must refuse the request");
+    assert!(
+        matches!(refused, DomainError::Unavailable { .. }),
+        "{refused:?}"
+    );
+
+    let status = run_status(&service, &ctx)
+        .await
+        .expect("the interrupted sync keeps its run status");
+    assert_eq!(status.status, RepoRunStatus::InProgress);
+    assert_eq!(status.last_session_id, Some(interrupted.session_id));
+
+    pump.interrupt(&service).await;
+    let resumed = service
+        .resume_incomplete_syncs(&ctx, Some(SLUG), ForceMode::None)
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_ids.len(), 1);
+
+    let queued = queued_sync(&db, &AccessScope::for_tenant(tenant)).await;
+    assert_eq!(
+        queued.scope,
+        narrow_scope(),
+        "the resume takes the interrupted sync's scope, not the refused request's"
+    );
+    assert_eq!(
+        queued.credential_key.as_deref(),
+        Some("first"),
+        "the resume takes the interrupted sync's credential, not the refused request's"
+    );
+}
+
+#[tokio::test]
+async fn a_first_request_the_full_queue_refuses_leaves_no_run_status() {
+    let service = service_taking_any_key(common::inmem_db().await);
+    let _pump = common::SyncPump::take(&service).await;
+    let ctx = common::caller_in(Uuid::new_v4());
+
+    fill_the_queue(&service, &ctx).await;
+    let refused = service
+        .enqueue_sync(
+            &ctx,
+            OWNER,
+            NAME,
+            Some(narrow_scope()),
+            ForceMode::None,
+            None,
+        )
+        .await
+        .expect_err("the full queue must refuse the request");
+    assert!(
+        matches!(refused, DomainError::Unavailable { .. }),
+        "{refused:?}"
+    );
+
+    assert!(
+        run_status(&service, &ctx).await.is_none(),
+        "a repository whose only request was refused has no run status"
+    );
+    let resumed = service
+        .resume_incomplete_syncs(&ctx, Some(SLUG), ForceMode::None)
+        .await
+        .unwrap();
+    assert!(
+        resumed.session_ids.is_empty(),
+        "there is nothing to resume for a request that was never accepted"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_keeps_the_since_the_interrupted_sync_started_with() {
+    let db = common::inmem_db().await;
+    let service = common::service_over(db.clone(), "http://unused");
+    let mut pump = common::SyncPump::take(&service).await;
+    let tenant = Uuid::new_v4();
+    let ctx = common::caller_in(tenant);
+    let since = common::instant("2026-06-01T00:00:00Z");
+
+    service
+        .enqueue_sync(&ctx, OWNER, NAME, None, ForceMode::None, Some(since))
+        .await
+        .unwrap();
+    assert_eq!(pump.interrupt(&service).await, 1);
+
+    let resumed = service
+        .resume_incomplete_syncs(&ctx, None, ForceMode::None)
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_ids.len(), 1);
+
+    assert_eq!(
+        queued_sync(&db, &AccessScope::for_tenant(tenant))
+            .await
+            .since,
+        Some(since)
+    );
 }
