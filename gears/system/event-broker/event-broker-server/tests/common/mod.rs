@@ -7,7 +7,8 @@
 mod cutover;
 
 use cutover::{OWNER, Pair, Process, report_log};
-pub use cutover::{OWNER_SUBJECT, OWNER_TENANT};
+pub use oop_harness::flight_control::OWNER_SUBJECT;
+pub use oop_harness::flight_control::OWNER_TENANT;
 
 use std::net::SocketAddr;
 use std::path::Path;
