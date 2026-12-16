@@ -252,39 +252,44 @@ impl RestHealthcheckRegistry {
     /// Run all checks concurrently, aggregate, and cache for [`REPORT_CACHE_TTL`].
     /// Panics and per-check timeouts map to [`HealthcheckStatus::Unhealthy`]. The cache
     /// lock is held across the compute so concurrent cache-misses coalesce into one fan-out.
+    ///
+    /// A report covers every check registered before it completes, and a later
+    /// [`register`](Self::register) makes the cached one stale at once. Entries are only
+    /// ever appended and each yields one component, so comparing the counts is enough.
     pub async fn report(&self, timeout_per_check: Duration) -> HealthcheckReport {
         let mut guard = self.cached_report.lock().await;
+        let registered = self.entries.read().len();
         if let Some((ts, cached)) = guard.as_ref()
             && ts.elapsed() < REPORT_CACHE_TTL
+            && cached.components.len() == registered
         {
             return cached.clone();
         }
 
-        let entries: Vec<(_, _)> = {
-            let r = self.entries.read();
-            r.iter()
+        let cancel = &self.cancel;
+        let mut components = Vec::new();
+        loop {
+            // The first pass takes every entry; later ones those registered meanwhile.
+            let pending: Vec<_> = self
+                .entries
+                .read()
+                .iter()
+                .skip(components.len())
                 .map(|e| (e.gear.clone(), e.check.clone()))
-                .collect()
-        };
-
-        let report = if entries.is_empty() {
-            HealthcheckReport {
-                status: HealthcheckStatus::Healthy,
-                components: vec![],
+                .collect();
+            if pending.is_empty() {
+                break;
             }
-        } else {
-            let cancel = &self.cancel;
-            let checks = entries
+            let checks = pending
                 .into_iter()
                 .map(|(gear, check)| run_one_check(gear, check, timeout_per_check, cancel));
-            let components = futures_util::future::join_all(checks).await;
-            let aggregate = compute_aggregate(&components);
-            HealthcheckReport {
-                status: aggregate,
-                components,
-            }
-        };
+            components.extend(futures_util::future::join_all(checks).await);
+        }
 
+        let report = HealthcheckReport {
+            status: compute_aggregate(&components),
+            components,
+        };
         *guard = Some((Instant::now(), report.clone()));
         report
     }
@@ -664,6 +669,85 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "second report() within REPORT_CACHE_TTL must reuse the cached result"
+        );
+
+        registry.register("late-gear", Arc::new(AlwaysDegraded));
+        for _ in 0..2 {
+            let report = registry.report(Duration::from_millis(500)).await;
+            assert_eq!(report.status, HealthcheckStatus::Degraded);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a registration must cost one re-run, then the cache applies again"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_registered_after_a_cached_report_is_seen_by_the_next_report() {
+        let registry = RestHealthcheckRegistry::new();
+        let early = registry.report(Duration::from_millis(500)).await;
+        assert!(early.is_ready());
+        assert!(early.components.is_empty());
+
+        registry.register("my-gear", Arc::new(AlwaysUnhealthy));
+
+        let report = registry.report(Duration::from_millis(500)).await;
+        assert_eq!(report.status, HealthcheckStatus::Unhealthy);
+        assert_eq!(report.components.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn check_registered_while_a_report_is_computed_is_not_lost() {
+        struct GatedCheck {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl Healthcheck for GatedCheck {
+            fn name(&self) -> &'static str {
+                "gated-check"
+            }
+            async fn check(&self) -> HealthcheckResult {
+                self.entered.notify_one();
+                self.release.notified().await;
+                HealthcheckResult::healthy()
+            }
+        }
+
+        let registry = Arc::new(RestHealthcheckRegistry::new());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        registry.register(
+            "gated-gear",
+            Arc::new(GatedCheck {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+        );
+
+        let in_flight = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.report(Duration::from_mins(1)).await }
+        });
+        entered.notified().await;
+        registry.register("late-gear", Arc::new(AlwaysUnhealthy));
+        release.notify_one();
+        let in_flight = in_flight.await.expect("report task panicked");
+
+        // Lets a re-run of the gated check finish, should the next report need one.
+        release.notify_one();
+        let next = registry.report(Duration::from_mins(1)).await;
+        assert_eq!(
+            next.status,
+            HealthcheckStatus::Unhealthy,
+            "the cached report must not miss the late check"
+        );
+        assert_eq!(next.components.len(), 2);
+        assert_eq!(
+            in_flight.status,
+            HealthcheckStatus::Unhealthy,
+            "the report in flight must not answer ready without the late check"
         );
     }
 
