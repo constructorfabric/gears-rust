@@ -144,8 +144,9 @@ impl TenantStatus {
         }
     }
 
-    /// Every status, in SMALLINT order.
-    pub const ALL: [Self; 3] = [Self::Active, Self::Suspended, Self::Deleted];
+    /// Every status, in SMALLINT order. A slice, so that a new status does not
+    /// change the type.
+    pub const ALL: &'static [Self] = &[Self::Active, Self::Suspended, Self::Deleted];
 }
 
 impl toolkit_contract::query::QueryScalar for TenantStatus {}
@@ -609,8 +610,9 @@ impl IsAncestorOptions {
     }
 }
 
-/// Response of `is_ancestor`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+/// Response of `is_ancestor`. Not `Copy`, so that a field of any type can be
+/// added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
 pub struct IsAncestorResponse {
     /// `true` when the first tenant is in the parent chain of the second.

@@ -82,7 +82,7 @@ fn an_unknown_tenant_status_fails_to_decode() {
 
 #[test]
 fn tenant_status_smallint_encoding() {
-    for status in TenantStatus::ALL {
+    for &status in TenantStatus::ALL {
         assert_eq!(
             TenantStatus::from_smallint(status.as_smallint()),
             Some(status)
@@ -307,6 +307,37 @@ fn an_unknown_query_parameter_is_ignored() {
     assert_eq!(opts.limit(), 3);
 }
 
+/// A newer peer may send fields this version does not know: a request body to
+/// an older resolver, a response to an older client.
+#[test]
+fn an_unknown_json_field_is_ignored() {
+    let req: GetTenantsRequest = serde_json::from_value(json!({
+        "ids": [ROOT],
+        "status": ["active"],
+        "something_new": {"nested": true},
+    }))
+    .unwrap();
+    assert_eq!(
+        req,
+        GetTenantsRequest::new([tid(ROOT)]).with_status([TenantStatus::Active])
+    );
+
+    let page: GetDescendantsPage = serde_json::from_value(json!({
+        "tenant": {"id": ROOT, "status": "active", "something_new": 1},
+        "descendants": [{"id": CHILD, "status": "deleted", "parent_id": ROOT}],
+        "something_new": "x",
+    }))
+    .unwrap();
+    assert_eq!(
+        page,
+        GetDescendantsPage::new(
+            TenantRef::new(tid(ROOT), TenantStatus::Active),
+            vec![TenantRef::new(tid(CHILD), TenantStatus::Deleted).with_parent_id(tid(ROOT))],
+            None,
+        )
+    );
+}
+
 #[test]
 fn an_unknown_query_value_is_refused() {
     assert!(serde_html_form::from_str::<GetDescendantsOptions>("status=provisioning").is_err());
@@ -350,11 +381,7 @@ fn max_get_tenants_body_bytes_is_the_largest_valid_request() {
     let ids: Vec<TenantId> = (0..MAX_GET_TENANTS_IDS)
         .map(|n| TenantId(Uuid::from_u128(u128::MAX - n as u128)))
         .collect();
-    let largest = GetTenantsRequest::new(ids).with_status([
-        TenantStatus::Active,
-        TenantStatus::Suspended,
-        TenantStatus::Deleted,
-    ]);
+    let largest = GetTenantsRequest::new(ids).with_status(TenantStatus::ALL);
     largest.validate().unwrap();
     assert_eq!(
         serde_json::to_vec(&largest).unwrap().len(),
