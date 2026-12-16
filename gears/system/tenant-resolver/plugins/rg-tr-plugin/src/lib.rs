@@ -16,7 +16,7 @@
 //!       vendor: "constructorfabric"
 //!       priority: 50
 //!       tenant_types:
-//!         - "gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~"
+//!         - "gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~"
 //! ```
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 

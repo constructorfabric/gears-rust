@@ -65,7 +65,9 @@ The deciding question is **"does this operation act within a tenant?"**, not "is
   Example: registering a *global* GTS type in the Types Registry (a workspace-wide operation that pre-dates any tenant).
 
 So "system" is not a synonym for "platform plane": a system actor doing tenant work is on the tenant plane. Only
-genuinely non-tenant (platform-level) work is on the platform plane.
+genuinely non-tenant (platform-level) work is on the platform plane. Cleanup of a tenant that is already soft-deleted
+counts as non-tenant work: it does not act *within* a live tenant, and a deleted tenant has no tenant-plane caller to act
+for.
 
 ### Tenant plane (tenant-scoped flows — user *or* system)
 
@@ -89,7 +91,8 @@ genuinely non-tenant (platform-level) work is on the platform plane.
   factories in account-management, which mitigate exactly this risk by hand). A separate type makes "this call has no
   tenant" unrepresentable-as-a-tenant rather than encoded as `tenant_id = nil`.
 * `PlatformSecurityContext` is **never** evaluated by the tenant `PolicyEnforcer`; platform-level APIs that bypass tenant
-  AuthZ (e.g. resource-group's `ResourceGroupReadHierarchy` unscoped reads, account-management's `am.system` paths)
+  AuthZ (e.g. resource-group's `ResourceGroupReadHierarchy` unscoped reads and `ResourceGroupTenantCleanup` tenant-lifecycle
+  deletes, account-management's `am.system` paths)
   consume it directly. `PeerAuthenticated` and the platform identity are for **workload policy only** — they never
   substitute for tenant-plane JWT validation.
 * **The authentication method is decoupled from the context's structure.** The *context type* is stable from day one;
@@ -251,16 +254,24 @@ is stable regardless of which credential authenticates the platform plane.
 These already-shipped in-process surfaces reuse the tenant `SecurityContext` for system work today. Applying the
 tenant-scoped-vs-non-tenant criterion splits them:
 
-* **account-management `for_gear_init`** (`domain/system_actor.rs`) — registers a *global* RG type (workspace-wide, nil
-  tenant). Genuinely non-tenant → migrate to `PlatformSecurityContext`.
-* **account-management tenant-bound factories** (`for_bootstrap`, `for_provisioning_reaper`, `for_retention_sweep`,
-  `for_user_groups_cascade`) — operate on a specific tenant (including the platform root). These are *tenant-scoped* →
+* **account-management tenant-bound factories** (`for_bootstrap`, `for_provisioning_reaper`) — create, or compensate the
+  creation of, a specific tenant that is not soft-deleted (including the platform root). These are *tenant-scoped* →
   they belong on the **tenant plane** with a real tenant `SecurityContext` (S2S client-credentials), **not**
   `PlatformSecurityContext`. The file's own doc comment already flags the cross-tenant-leak risk of the current nil/real
   tenant shim.
+* **account-management hard-delete pipeline factories** (the retention sweep's `IdP` deprovision and the hard-delete
+  hooks, for example `for_retention_sweep`) — act on a tenant that is
+  already soft-deleted, so the context they build serves audit correlation only. Non-tenant work by the criterion above →
+  `PlatformSecurityContext`. Operations on a tenant that is not soft-deleted stay on the tenant plane. The user-group
+  cleanup hook already follows this: it passes a `PlatformSecurityContext` to `ResourceGroupTenantCleanup` and builds no
+  `am.system` context.
 * **resource-group** — `ResourceGroupReadHierarchy` unscoped reads (`read_service.rs`) use `AccessScope::allow_all()` and
   are explicitly "do NOT expose via REST"; consumed in-process by the AuthZ and tenant-resolver plugins (the PDP cannot
-  evaluate itself). Non-tenant infra read → `PlatformSecurityContext`.
+  evaluate itself). Non-tenant infra read → `PlatformSecurityContext`. `ResourceGroupTenantOwnership`
+  (`tenant_ownership_service.rs`) answers account-management's built-in tenant soft-delete ownership check, whose answer
+  must not depend on the caller → `PlatformSecurityContext`, which it already takes. `ResourceGroupTenantCleanup`
+  (`tenant_cleanup_service.rs`) is the write-side counterpart for tenant hard-delete cleanup: the tenant is already
+  soft-deleted, so it has no tenant-plane caller → `PlatformSecurityContext`, which it already takes.
 
 ## Traceability
 
