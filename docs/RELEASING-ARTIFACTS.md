@@ -21,8 +21,8 @@ This document describes, for each artifact class the repository publishes — **
 
 | Class | What is published | Published to | Built by | Identity of a published artifact |
 |---|---|---|---|---|
-| **Crate** | Every publishable workspace crate under `gears/**` and `libs/**` | crates.io, plus a GitHub Release and git tag per crate ([RELEASING.md, "What gets published"](RELEASING.md#what-gets-published)) | the `release` job of [`release-plz.yml`](../.github/workflows/release-plz.yml) | the SHA-256 checksum the registry records for the `.crate` archive, plus the per-crate git tag `<crate>-v<version>` in this repository |
-| **Container image** | One image per component in [`deploy/components.yaml`](../deploy/components.yaml) | `ghcr.io/constructorfabric/<component>` ([GHCR docs](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)) | the `image` job of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the OCI digest of the image index, a keyless [cosign](https://docs.sigstore.dev/cosign/signing/overview/) signature on that digest, and attached SBOM + provenance attestations |
+| **Crate** | Every publishable workspace crate under `gears/**` and `libs/**` | crates.io ([RELEASING.md, "What gets published"](RELEASING.md#what-gets-published)), plus a git tag per crate and a GitHub Release per `gears/**` crate — the `libs/**` crates share the single `cf-gears-toolkit` Release ([RELEASING.md, "What gets a changelog and a GitHub Release"](RELEASING.md#what-gets-a-changelog-and-a-github-release)) | the `release` job of [`release-plz.yml`](../.github/workflows/release-plz.yml) | the SHA-256 checksum the registry records for the `.crate` archive, plus the per-crate git tag `<crate>-v<version>` in this repository |
+| **Container image** | One image per component with an `image` recipe in [`deploy/components.yaml`](../deploy/components.yaml) | `ghcr.io/constructorfabric/<component>` ([GHCR docs](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)) | the `image` job of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the OCI digest of the image index, a keyless [cosign](https://docs.sigstore.dev/cosign/signing/overview/) signature on that digest, and attached SBOM + provenance attestations |
 | **Helm chart** | One chart per component (gear charts, and the `toolkit-platform` umbrella) | `oci://ghcr.io/constructorfabric/charts/<component>` ([Helm OCI docs](https://helm.sh/docs/topics/registries/)) | the `chart` job of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the OCI digest reported by `helm push`, and a keyless cosign signature on that digest |
 
 The components on record are `flight-control`, `hello`, `api-contracts`, `api-contracts-consumer` (image + chart each) and the `toolkit-platform` umbrella (chart only) ([`deploy/components.yaml`](../deploy/components.yaml), [deploy/README.md, "Adding a gear"](../deploy/README.md#adding-a-gear)). Which crates reach crates.io is decided by the crate manifests alone — `apps/**`, `examples/**` and `tools/**` are configured unpublishable, and `make check-release-config` fails CI if that drifts ([RELEASING.md, "What gets published"](RELEASING.md#what-gets-published)); the four image components' crates are additionally marked `git_only` in [`release-plz.toml`](../release-plz.toml), so release-plz versions and tags them without a crates.io publish, which is what still puts them on the publish pipeline.
@@ -34,7 +34,8 @@ One push to `main` can publish all three classes in a single workflow run
 
 1. **`release` (Publish crates)** — `release-plz release` publishes every crate whose
    manifest version is not yet on crates.io, in dependency order, and creates the git tags
-   and GitHub Releases. The job retries up to three times; a retry-safe tag snapshot and
+   and GitHub Releases. The job makes up to three attempts (one initial run and at most
+   two retries); a retry-safe tag snapshot and
    collection by [`tools/scripts/release_retry.py`](../tools/scripts/release_retry.py)
    makes an interrupted publish self-healing on the next push
    ([RELEASING.md, "How the flow works"](RELEASING.md#how-the-flow-works)). The job
@@ -231,14 +232,21 @@ path ([deploy/README.md, "Verifying signatures"](../deploy/README.md#verifying-s
 The newest release of each class, as of **2026-12-15**, and the checks this document's
 description was verified with. How "newest" was determined:
 
-- **Crate class** — the repository's newest 100 GitHub Releases (release-plz creates one
-  per released crate) break down by day as 94 on 2026-12-09 — the newest
-  2026-12-09T22:50:18Z — and 6 on 2026-12-03, none newer (check:
-  `gh api 'repos/constructorfabric/gears-rust/releases?per_page=100'`, grouping
-  `created_at` by day). Among the 2026-12-09 batch, the newest crates.io publish time is
+- **Crate class** — the repository's newest 100 GitHub Releases break down by day as 94
+  on 2026-12-09 — the newest 2026-12-09T22:50:18Z — and 6 on 2026-12-03, none newer
+  (check: `gh api 'repos/constructorfabric/gears-rust/releases?per_page=100'`, grouping
+  `created_at` by day). GitHub Releases cover the `gears/**` crates one per crate, while
+  every `libs/**` crate is folded into the single `cf-gears-toolkit` release and has no
+  Release of its own ([RELEASING.md, "What gets a changelog and a GitHub Release"](RELEASING.md#what-gets-a-changelog-and-a-github-release)),
+  so the crates.io record of every publishable `libs/**` crate of
+  [`release-plz.toml`](../release-plz.toml) was read too (2026-12-16). The newest
+  crates.io publish time of the batch, and overall, is
   `cf-gears-le-issue-admission-plugin` `0.1.7` at
   2026-12-09T22:50:16Z ([registry metadata](https://crates.io/api/v1/crates/cf-gears-le-issue-admission-plugin/0.1.7)),
-  then the registry metadata per crate.
+  then the registry metadata per crate; the newest `libs/**` publish is
+  `cf-gears-toolkit-durable-execution` `0.2.3` at
+  2026-12-09T22:47:07Z ([registry metadata](https://crates.io/api/v1/crates/cf-gears-toolkit-durable-execution/0.2.3)),
+  earlier than it.
 - **Image and chart classes** — the newest publish run
   ([run 48408614904](https://github.com/constructorfabric/gears-rust/actions/runs/48408614904),
   started 2026-12-09T21:23Z) built the images and charts of `api-contracts` `0.1.9`,
