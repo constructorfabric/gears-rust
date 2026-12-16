@@ -387,15 +387,28 @@ def _tracked(glob):
     return bool(out.stdout.strip())
 
 
-def _commits_since(recorded, globs):
-    """Commit ids on this branch that touch any of `globs` after `recorded` (oldest last)."""
-    out = subprocess.run(
+def _commits_since(recorded, globs, run=subprocess.run):
+    """Commit ids on this branch that touch any of `globs` after `recorded` (oldest last).
+
+    Returns (commits, error): error is a user-facing message when git itself failed - most
+    commonly the recorded commit missing from a shallow clone, which the CI job avoids
+    with `fetch-depth: 0`.
+    """
+    proc = run(
         ["git", "log", "--format=%H", f"{recorded}..HEAD", "--", *globs],
         capture_output=True,
         text=True,
-        check=True,
     )
-    return [line for line in out.stdout.split() if line]
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip().splitlines()
+        detail = stderr[-1] if stderr else f"git log exited {proc.returncode}"
+        if any(
+            marker in detail
+            for marker in ("bad revision", "unknown revision", "Invalid revision range", "Invalid object name")
+        ):
+            detail = f"{detail} - the recorded commit is not in this checkout's history (shallow clone? the CI job checks out with fetch-depth: 0)"
+        return [], detail
+    return [line for line in proc.stdout.split() if line], None
 
 
 def cmd_inventory_review(args):
@@ -450,7 +463,10 @@ def cmd_inventory_review(args):
             if unknown:
                 errors.append(f"row {row['id']}: path prefixes match no tracked file: {', '.join(unknown)}")
                 continue
-            commits = _commits_since(manifest["recorded_commit"], row["globs"])
+            commits, git_error = _commits_since(manifest["recorded_commit"], row["globs"])
+            if git_error:
+                print(f"ERROR: row {row['id']}: {git_error}")
+                sys.exit(1)
             if commits:
                 stale.append(
                     {

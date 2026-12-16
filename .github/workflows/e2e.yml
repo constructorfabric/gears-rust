@@ -66,6 +66,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Full history: the check runs `git log <recorded-commit>..HEAD`, which needs the
+          # recorded commit to exist in the clone (a depth-1 checkout cannot answer it).
+          fetch-depth: 0
 
       - name: Report inventory row staleness
         run: make inventory-review

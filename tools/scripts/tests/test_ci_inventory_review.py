@@ -100,5 +100,37 @@ class TestLoadManifest(unittest.TestCase):
         self.assertTrue(any("r1" in e and "globs" in e for e in errors))
 
 
+class _FakeRun:
+    def __init__(self, stdout="", stderr="", returncode=0):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+
+    def __call__(self, cmd, **_kw):
+        return self
+
+
+class TestCommitsSince(unittest.TestCase):
+    """The git wrapper is faked; the error wording is what the CI job relies on."""
+
+    def test_returns_commit_ids(self):
+        commits, error = ci._commits_since(SHA, ["Cargo.toml"], run=_FakeRun(stdout=f"{OTHER}\n{SHA[:8]}\n"))
+        self.assertIsNone(error)
+        self.assertEqual(commits, [OTHER, SHA[:8]])
+
+    def test_bad_revision_names_the_shallow_clone_fix(self):
+        commits, error = ci._commits_since(
+            SHA, ["Cargo.toml"], run=_FakeRun(returncode=128, stderr="fatal: bad revision 2a0f1c776...\n")
+        )
+        self.assertEqual(commits, [])
+        self.assertIn("fetch-depth: 0", error)
+
+    def test_other_git_failure_keeps_gits_line(self):
+        commits, error = ci._commits_since(
+            SHA, ["Cargo.toml"], run=_FakeRun(returncode=1, stderr="fatal: not a git repository\n")
+        )
+        self.assertEqual(commits, [])
+        self.assertIn("not a git repository", error)
+        self.assertNotIn("fetch-depth", error)
+
+
 if __name__ == "__main__":
     unittest.main()
