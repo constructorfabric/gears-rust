@@ -209,7 +209,7 @@ async fn assert_demo_is_usable(
                 .json(&json!({
                     "id": "00000000-0000-0000-0000-000000000101",
                     "type": "gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~",
-                    "subject_tenant": cutover::OWNER_TENANT,
+                    "subject_tenant": oop_harness::flight_control::OWNER_TENANT,
                     "source": "demo-fixture",
                     "subject": "probe",
                     "subject_type": "gts.cf.core.demo.subject.v1~",

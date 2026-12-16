@@ -20,6 +20,7 @@ use anyhow::{Context, Result, ensure};
 use oop_harness::binary;
 #[cfg(feature = "e2e-flight-control")]
 use oop_harness::failure;
+use oop_harness::flight_control::{self, Listeners};
 use oop_harness::poll::{RECHECK, STARTUP};
 use oop_harness::process::clean_command;
 use oop_harness::readiness::{self, AdmissionChecks};
@@ -33,17 +34,12 @@ use tokio::time::{sleep, timeout};
 pub use oop_harness::Process;
 
 pub const OWNER: &str = "local-cutover-owner-fixture";
-pub const OWNER_SUBJECT: uuid::Uuid = uuid::uuid!("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-pub const OWNER_TENANT: uuid::Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000002");
 pub const UNKNOWN: &str = "local-cutover-unknown-fixture";
 const TOPIC: &str = "gts.cf.core.events.topic.v1~";
 #[cfg(feature = "e2e-flight-control")]
 const EVENT: &str = "gts.cf.core.events.event.v1~";
 #[cfg(feature = "e2e-flight-control")]
 const REGISTRY_ENTITIES: &str = "/types-registry/v2/platform/entities";
-const POLICY: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~cf.e2e.eb_test_policy.plugin.v1";
-const AUTH_PLUGIN: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1";
-const AUTH_SERVICE: &str = "test_flight_control.v1.BearerValidation";
 
 /// Spawns a broker-fixture process whose log must never carry a test credential.
 fn start_process(command: Command, home: &Path, name: &str, workload: &str) -> Result<Process> {
@@ -74,8 +70,7 @@ async fn admitted(core: &mut Process, client: &Client, workload: &str) -> Result
         workload,
         &AdmissionChecks {
             label: "Core",
-            registry_entities: &[POLICY, AUTH_PLUGIN],
-            grpc_services: &[AUTH_SERVICE],
+            ..flight_control::ADMISSION
         },
     )
     .await?;
@@ -118,36 +113,20 @@ pub struct Pair {
     broker_binary: PathBuf,
 }
 
+/// The Core (Flight Control) config: the shared fixture with ephemeral
+/// listeners and the owner bearer.
 fn core_config(home: &Path, auth: &Value) -> Value {
-    let subject = OWNER_SUBJECT;
-    let t0 = "00000000-0000-0000-0000-000000000001";
-    let ta = OWNER_TENANT;
-    let tb = "00000000-0000-0000-0000-000000000003";
-    let tc = "00000000-0000-0000-0000-000000000004";
-    let tx = "00000000-0000-0000-0000-000000000005";
-    json!({
-        "server":{"home_dir":home},
-        "logging":{"default":{"console_level":"debug","console_format":"json"}},
-        "database":{"servers":{"sqlite":{"engine":"sqlite"}}},
-        "gears":{
-            "grpc-hub":{"config":{"listen_addr":"127.0.0.1:0","internal_auth":auth,"internal_auth_enforcement":"required"}},
-            "api-gateway":{"config":{"bind_addr":"127.0.0.1:0","internal_auth":auth,"auth_disabled":false,"require_auth_by_default":true}},
-            "service-discovery":{"config":{"trusted_registrars":["e2e-platform"]}},
-            "types-registry":{"database":{"server":"sqlite","file":"registry.db"},"config":{}},
-            "authn-resolver":{"config":{"vendor":"constructorfabric"}},
-            "static-authn-plugin":{"config":{"vendor":"constructorfabric","mode":"static_tokens","tokens":[
-                {"token":OWNER,"identity":{"subject_id":subject,"subject_tenant_id":ta,"subject_type":"user","token_scopes":[]}}
-            ]}},
-            "tenant-resolver":{"config":{"vendor":"fixture-tenants"}},
-            "static-tr-plugin":{"config":{"vendor":"fixture-tenants","tenants":[{"id":t0,"name":"T0"},
-                {"id":ta,"name":"TA","parent_id":t0},{"id":tb,"name":"TB","parent_id":t0},
-                {"id":tc,"name":"TC","parent_id":ta},{"id":tx,"name":"TX","parent_id":ta,"self_managed":true}]}},
-            "authz-resolver":{"config":{"vendor":"fixture-shipped"}},
-            "tr-authz-plugin":{"config":{"vendor":"fixture-shipped","priority":1}},
-            "eb-test-policy":{"config":{}},
-            "test-flight-control-authn":{"config":{}}
-        }
-    })
+    let any = ports::ephemeral();
+    flight_control::config(
+        home,
+        auth,
+        Listeners {
+            grpc: any,
+            gateway: any,
+        },
+        OWNER,
+        None,
+    )
 }
 
 impl Pair {
@@ -188,7 +167,7 @@ impl Pair {
         let core_home = home.create_dir("flight-control")?;
         let eb_home = home.create_dir("event-broker")?;
         let workload = uuid::Uuid::new_v4().to_string();
-        let auth = json!({"provider":"shared_secret","secret":workload,"peer_name":"e2e-platform"});
+        let auth = flight_control::platform_auth(&workload);
         let config = core_home.join("config.yaml");
         let mut settings = core_config(&core_home, &auth);
         if !documents.is_empty() {
@@ -666,8 +645,7 @@ impl Pair {
     pub async fn remote_cluster(&self) -> Result<(Process, String)> {
         let binary = binary::env_path("E2E_REMOTE_FLIGHT_CONTROL_BINARY", "remote cluster tests")?;
         let home = self.home.create_dir("remote-cluster")?;
-        let auth =
-            json!({"provider":"shared_secret","secret":self.workload,"peer_name":"e2e-platform"});
+        let auth = flight_control::platform_auth(&self.workload);
         let mut cfg = core_config(&home, &auth);
         cfg["gears"]["cluster"] = json!({"config":{"profiles":{
             "orders":{"cache":{"provider":"standalone"}},

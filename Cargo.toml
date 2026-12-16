@@ -53,6 +53,7 @@ members = [
     "apps/cf-gears-example-server",
     "apps/cf-gears-flight-control",
     "testing/e2e/oop-harness",
+    "testing/e2e/oop-matrix",
     "testing/e2e/test-flight-control",
     "tools/gts-analyze",
     "tools/xtask",

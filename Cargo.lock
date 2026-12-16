@@ -9502,6 +9502,24 @@ dependencies = [
  "tempfile",
  "tokio",
  "tonic",
+ "uuid",
+]
+
+[[package]]
+name = "oop-matrix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cf-gears-cluster-sdk",
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-security",
+ "oop-harness",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "uuid",
 ]
 
 [[package]]

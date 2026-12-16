@@ -1290,6 +1290,23 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
 
+## Run the harness unit tests, then the per-gear OoP scenario matrix (testing/e2e/oop-matrix)
+## against Flight Control
+## Each 1.0 gear unit with an out-of-process binary runs the same scenarios on the
+## shared harness: ready and resolvable, consumer call, credential refusals, gear
+## restart, graceful shutdown and Flight Control restart. Loopback only, no Docker.
+## One scenario at a time: listeners are pinned for restarts, and a port released
+## by the harness must not be taken by a concurrent scenario before its child binds it.
+.PHONY: test-oop-matrix
+test-oop-matrix: e2e-event-broker-build
+	cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" -p oop-harness
+	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" -p cf-gears-cluster --bin cluster-oop
+	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+		E2E_EVENT_BROKER_BINARY=$(EB_E2E_BROKER) \
+		E2E_CLUSTER_BINARY="$$EB_E2E_TARGET_DIR/debug/cluster-oop" \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" -p oop-matrix --features process-tests \
+		--test event_broker --test cluster -- --test-threads=1
+
 ## Build the expense-reports example's four binaries and run its process tests against them
 .PHONY: test-event-broker-expense-reports
 test-event-broker-expense-reports:

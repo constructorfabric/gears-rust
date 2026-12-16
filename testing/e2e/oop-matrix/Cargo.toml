@@ -1,0 +1,45 @@
+[package]
+name = "oop-matrix"
+version = "0.1.0"
+description = "Per-gear scenario matrix: each 1.0 gear's out-of-process unit run against Flight Control on the shared multi-process harness"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# One test target per gear unit. Each spawns executables named by environment
+# variables (see `make test-oop-matrix`), so a plain `cargo test --workspace`
+# must not build them: the feature keeps them out of the default run.
+[features]
+default = []
+process-tests = []
+
+[lib]
+name = "oop_matrix"
+path = "src/lib.rs"
+
+[[test]]
+name = "event_broker"
+path = "tests/event_broker.rs"
+required-features = ["process-tests"]
+
+[[test]]
+name = "cluster"
+path = "tests/cluster.rs"
+required-features = ["process-tests"]
+
+[dev-dependencies]
+anyhow = { workspace = true }
+cluster-sdk = { workspace = true, features = ["grpc-client"] }
+event-broker-sdk = { workspace = true, features = ["rest-client"] }
+oop-harness = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tonic = { workspace = true }
+toolkit-contract = { workspace = true }
+toolkit-security = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }

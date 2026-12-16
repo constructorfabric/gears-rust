@@ -3,11 +3,11 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use cf_system_sdks::directory::{
     DirectoryServiceClient, ResolveGrpcServiceRequest, ResolveGrpcServiceResponse,
 };
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use tokio::time::sleep;
 
@@ -22,6 +22,54 @@ pub fn http_client() -> Result<Client> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(CALL)
         .build()?)
+}
+
+async fn get(client: &Client, url: String) -> Result<(StatusCode, String)> {
+    let response = client.get(url).send().await?;
+    Ok((response.status(), response.text().await?))
+}
+
+/// `None` when the `OoP` listener at `base` reports ready (`GET <base>/readyz`
+/// answers `200` with `"ready": true`); otherwise its status and body, or why
+/// there was no answer.
+pub(crate) async fn unready(client: &Client, base: &str) -> Option<String> {
+    match get(client, format!("{base}/readyz")).await {
+        Ok((status, body)) => {
+            let ready = status.is_success()
+                && serde_json::from_str::<Value>(&body).is_ok_and(|report| report["ready"] == true);
+            (!ready).then(|| format!("{status} {body}"))
+        }
+        Err(error) => Some(format!("{error:#}")),
+    }
+}
+
+/// The `/health` answer of the listener at `base`, for a failure message.
+pub(crate) async fn health(client: &Client, base: &str) -> String {
+    match get(client, format!("{base}/health")).await {
+        Ok((status, body)) => format!("{status} {body}"),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+/// Waits until `process` is live and its `OoP` listener at `base` reports
+/// ready ([`unready`]), bounded by [`STARTUP`]. Fails at once if the process
+/// exits.
+pub(crate) async fn until_ready(process: &mut Process, base: &str) -> Result<()> {
+    let client = http_client()?;
+    let until = Instant::now() + STARTUP;
+    loop {
+        process.require_live()?;
+        let Some(last) = unready(&client, base).await else {
+            return process.require_owned();
+        };
+        if Instant::now() >= until {
+            bail!(
+                "{base}/readyz not ready within {STARTUP:?}; last answer: {last}; /health: {}",
+                health(&client, base).await
+            );
+        }
+        sleep(RECHECK).await;
+    }
 }
 
 /// What a flight-control host must have published before it counts as ready.
