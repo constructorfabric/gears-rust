@@ -52,11 +52,17 @@ read under the caller's context.
 | RG's PolicyEnforcer / SecureORM | Enforcement of those constraints on RG operations and database access |
 | Tenant resolver | Interpretation of tenant hierarchy and barrier metadata |
 
-RG exposes two Rust SDK traits through ClientHub:
+RG exposes these Rust SDK traits through ClientHub:
 
 - `ResourceGroupClient`: authorized group, hierarchy and membership operations.
 - `ResourceGroupReadHierarchy`: in-process reads for trusted AuthZ and tenant
   resolver consumers. The consumer owns scoping on this interface.
+- `ResourceGroupTenantOwnership`: in-process, un-gated answer to whether a
+  tenant still owns a group whose type blocks its deletion, for
+  account-management's tenant soft-delete check, whose answer must not depend
+  on the deleting caller.
+- `ResourceGroupTenantCleanup`: in-process, un-gated removal of a hard-deleted
+  tenant's groups of one type, for tenant-lifecycle cleanup paths.
 
 HTTP routes expose group and membership operations under `/resource-group/v1`.
 The host supplies any outer route prefix, such as `/cf`. Type publication and
@@ -176,7 +182,7 @@ metadata; it has no type field.
 - [x] `p1` - **ID**: `cpt-cf-resource-group-principle-tenant-root-uniqueness`
 
 `tenant_type_paths` classifies tenant group types by GTS identifier prefix. The
-default is `gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~`.
+default is `gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~`.
 
 - Creating a tenant-type group opens a tenant scope: `tenant_id = group.id`.
 - Other groups are created in an authorized target tenant. A non-tenant child
@@ -196,11 +202,17 @@ constraints. A caller-supplied target does not confer permission to write there.
 - [x] `p1` - **ID**: `cpt-cf-resource-group-principle-dynamic-types`
 
 An RG type is a GTS Type Schema derived from the abstract
-`gts.cf.core.rg.group.v1~`. RG reads its `content`, `resolved_schema` and `effective_traits` from
+`gts.cf.core.rg.group.v2~`. RG reads its `content`, `resolved_schema` and `effective_traits` from
 Types Registry. The group schema validates `parent_type` and `metadata`.
 A concrete type fixes the required `membership_type` trait with `const` in
-`x-gts-traits-schema` and supplies its value in `x-gts-traits`. A root supplies
-`parent_type: null`. The active membership schema selected by that binding
+`x-gts-traits-schema` and supplies its value in `x-gts-traits`. The optional
+`blocks_tenant_deletion` trait (default `true`) says whether a group of the type
+keeps its tenant from being deleted; a type's publisher sets it to `false` only
+when it removes every group of the type itself at the tenant's hard deletion.
+The base traits schema is closed (`additionalProperties: false`): derived types
+narrow these traits but cannot declare traits of their own, so a later
+optional trait is an additive change to the base rather than a new major.
+A root supplies `parent_type: null`. The active membership schema selected by that binding
 validates the candidate's `resource_type`.
 
 Parent types belong to the RG type family. Member resource types may be any
@@ -355,6 +367,40 @@ Its reads bypass PolicyEnforcer to avoid recursing into a PDP that is itself
 requesting RG data. Consumers must supply the appropriate filters and validate
 tenant ownership. This interface has no separate unscoped HTTP route.
 
+#### Tenant cleanup
+
+`RgTenantCleanupService` implements `ResourceGroupTenantCleanup`. It deletes
+every group of one type owned by a tenant, each root of that set with the same
+force cascade as `delete_group(force = true)` (so descendants of any type go
+with it), without PolicyEnforcer: its
+callers clean up after a tenant that is already soft-deleted, and that cleanup
+must not depend on how a deployment's PDP treats a deleted tenant (a PDP may
+leave non-active tenants out of a subtree grant, or bound how many tenants it
+expands). The type is matched through the
+local `gts_type` dictionary, so cleanup works without the registry and a type no
+group ever used matches nothing. It has no HTTP route, and never a
+tenant-plane one. Its callers run in RG's process; to let them run apart, the
+cleanup is planned to become a tenant-erased event that RG consumes itself
+([#6534](https://github.com/constructorfabric/gears-rust/issues/6534)). It takes a
+`PlatformSecurityContext`, the platform plane of the two-plane model
+([ADR-0008](../../../../docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md)),
+and never consults it.
+
+#### Tenant ownership
+
+`RgTenantOwnershipService` implements `ResourceGroupTenantOwnership`. It reads
+the distinct types of a tenant's groups through the local `gts_type`
+dictionary, then their effective traits through the Types Registry's platform
+API, resolved from ClientHub on each call. A group blocks unless its type is an
+active global type whose `blocks_tenant_deletion` trait is `false`; a type the
+platform read does not return (unknown, deleted, tenant-owned) blocks, and an
+unavailable registry fails the call rather than answering. The answer is a
+yes or no that names no group. It bypasses PolicyEnforcer because the answer
+must not depend on the deleting caller, has no HTTP route today (never a
+tenant-plane one; out of process it becomes a platform-plane route,
+[#6534](https://github.com/constructorfabric/gears-rust/issues/6534)), and takes a
+`PlatformSecurityContext` it never consults.
+
 #### Type catalog adapter and repositories
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-component-type-catalog`
@@ -428,7 +474,7 @@ application `init`. RG publishes its base type; gears that use
 RG publish their own derived types through their own collectors.
 
 Account Management owns the user-group container
-`gts.cf.core.rg.group.v1~cf.core.am.user_group.v1~` and the membership schema
+`gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` and the membership schema
 `gts.cf.core.rg.group_membership.v1~cf.core.am.user_group_member.v1~`. AM also publishes
 `gts.cf.core.am.user.v1~` as the user resource type for membership links.
 Application initialization depends on successful admission of the declarations.
@@ -673,7 +719,7 @@ backends.
 1. Export custom definitions from the old `GET /types-registry/v1/types` route
    by following `page_info.next_cursor` to the last page, or back up the old
    database. The migration cannot recover or publish those definitions.
-2. Replace the leading `gts.cf.core.rg.type.v1~` with `gts.cf.core.rg.group.v1~`
+2. Replace the leading `gts.cf.core.rg.type.v1~` with `gts.cf.core.rg.group.v2~`
    in group codes, schema references, allowed parent group types and client filters.
    For the standard tenant and its descendants, also change the segment immediately
    following the group base from `cf.core._.tenant.v1~` to `cf.core.rg.tenant.v1~`.
@@ -705,7 +751,7 @@ For Rust SDK consumers, update these imports when upgrading:
 | Resource Group | `TENANT_RG_TYPE_PATH` | `TENANT_GROUP_TYPE_ID` |
 | Account Management | `USER_RG_TYPE_CODE` | `USER_RESOURCE_TYPE` (AM user memberships use `gts.cf.core.am.user.v1~` and its descendants) |
 
-The group CRUD authorization target is already `gts.cf.core.rg.group.v1~`.
+The group CRUD authorization target is already `gts.cf.core.rg.group.v2~`.
 A single migration rewrites the group prefix in every matching dictionary entry,
 then the standard tenant prefix and its descendants. Both updates preserve the
 numeric keys and commit together. A destination ID collision or a path longer
@@ -714,7 +760,7 @@ than 1024 characters rolls back both updates and reports the conflicting path.
 Memberships stored under the former Account Management user type
 `gts.cf.core.rg.type.v1~cf.core.am.user.v1~` are not migrated to
 `gts.cf.core.am.user.v1~`. The prefix rename turns their dictionary entry into
-`gts.cf.core.rg.group.v1~cf.core.am.user.v1~`, which user deletion does not
+`gts.cf.core.rg.group.v2~cf.core.am.user.v1~`, which user deletion does not
 clean up. Remove such memberships before upgrading.
 
 Stop writes before upgrading and audit legacy PostgreSQL membership IDs.

@@ -276,6 +276,17 @@ impl FirebaseVerifier {
     /// rules that matter here -- audience, issuer, expiry, and above all the
     /// allowlist -- have nothing to do with where the key came from.
     fn check(&self, token: &str, key: &DecodingKey) -> Result<String, Refusal> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| Refusal::KeysUnavailable(e.to_string()))?
+            .as_secs();
+        self.check_at(token, key, now)
+    }
+
+    /// [`Self::check`] with the clock that `iat` and `auth_time` are compared
+    /// to, in Unix seconds. `exp` and `nbf` are checked by the JWT library,
+    /// which reads the system clock itself.
+    fn check_at(&self, token: &str, key: &DecodingKey, now: u64) -> Result<String, Refusal> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.leeway = 0;
         validation.validate_nbf = true;
@@ -300,10 +311,6 @@ impl FirebaseVerifier {
             },
         )?;
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| Refusal::KeysUnavailable(e.to_string()))?
-            .as_secs();
         let latest = now.saturating_add(CLOCK_SKEW_SECS);
         if data.claims.iat > latest || data.claims.auth_time > latest {
             return Err(Refusal::NotAValidToken(
@@ -903,21 +910,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// Up to [`CLOCK_SKEW_SECS`] ahead is clock drift; well past it is not.
+    /// Up to [`CLOCK_SKEW_SECS`] ahead is clock drift; a second more is not.
+    /// The clock is passed in: a slow run must not move the limit.
     #[test]
     fn issue_times_within_the_clock_skew_are_accepted() {
-        let skew = i64::try_from(CLOCK_SKEW_SECS).unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
         for field in ["iat", "auth_time"] {
-            let near = signed_claims(serde_json::json!({field: now + skew - 15}));
+            let near = signed_claims(serde_json::json!({field: now + CLOCK_SKEW_SECS}));
             assert!(
-                verifier().check(&near, &key()).is_ok(),
+                verifier().check_at(&near, &key(), now).is_ok(),
                 "{field} within skew"
             );
-            let far = signed_claims(serde_json::json!({field: now + skew + 30}));
+            let far = signed_claims(serde_json::json!({field: now + CLOCK_SKEW_SECS + 1}));
             assert!(
                 matches!(
-                    verifier().check(&far, &key()),
+                    verifier().check_at(&far, &key(), now),
                     Err(Refusal::NotAValidToken(_))
                 ),
                 "{field} past skew"

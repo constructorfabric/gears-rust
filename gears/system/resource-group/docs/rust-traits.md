@@ -68,6 +68,19 @@ filters or check the returned `tenant_id`.
 | `get_group(ctx, id)` | `ResourceGroup` |
 | `list_memberships(ctx, &query)` | `Page<ResourceGroupMembership>` |
 
+## Tenant ownership: `ResourceGroupTenantOwnership`
+
+This in-process interface answers account-management's tenant soft-delete
+check. It bypasses PolicyEnforcer, because the answer must not depend on the
+deleting caller. It is never reachable from the tenant plane; out of process
+its remote form would be a platform-plane route with an SDK client. A group blocks unless its
+type sets the `blocks_tenant_deletion` trait to `false` and the Types Registry
+resolves it as an active global type.
+
+| Method | Return type |
+| --- | --- |
+| `has_blocking_groups(&PlatformSecurityContext, tenant_id)` | `bool` |
+
 Each result is wrapped in `Result<_, CanonicalError>`. A subject-membership
 lookup must filter by `resource_id` and, where appropriate, `resource_type`;
 an unfiltered call returns all membership rows. This trusted interface has no

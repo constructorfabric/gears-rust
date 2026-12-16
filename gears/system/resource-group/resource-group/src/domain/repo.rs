@@ -116,6 +116,29 @@ pub trait GroupRepositoryTrait: Send + Sync + 'static {
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, DomainError>;
 
+    /// The id and parent id of every group of type `type_code` that
+    /// `tenant_id` owns, read under the system scope.
+    ///
+    /// The type is matched through the local `gts_type` dictionary, so a type
+    /// the registry has since deleted still matches its groups, and a type no
+    /// group ever used matches nothing. Never use it as an authorization gate.
+    async fn list_tenant_groups_of_type<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, DomainError>;
+
+    /// The GTS type identifiers of every group `tenant_id` owns, each once,
+    /// sorted, read under the system scope through the local `gts_type`
+    /// dictionary (so a type the registry has since deleted is still named).
+    /// Never use it as an authorization gate.
+    async fn list_tenant_group_types<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError>;
+
     async fn get_descendants<C: DBRunner>(
         &self,
         db: &C,

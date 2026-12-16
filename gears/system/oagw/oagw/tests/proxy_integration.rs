@@ -7356,10 +7356,16 @@ async fn circuit_breaker_counts_websocket_handshakes() {
 // Early upstream responses to streamed uploads (#4981)
 // ---------------------------------------------------------------------------
 
-/// An upstream that answers `413` as soon as it has the request head, never
-/// reads the body, and closes the connection soon after. Reports the head
-/// it got.
-async fn start_upstream_refusing_uploads() -> (
+/// An upstream that answers `413` once it has the request head and at least
+/// `read_first` body bytes, reads no further, and closes the connection soon
+/// after. Reports the head it got.
+///
+/// A test with a client socket passes all that its client sends: the gateway
+/// closes the connection after an early answer, and a client that is mid-write
+/// then may see a broken pipe instead of the answer.
+async fn start_upstream_refusing_uploads(
+    read_first: usize,
+) -> (
     std::net::SocketAddr,
     tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
@@ -7373,21 +7379,32 @@ async fn start_upstream_refusing_uploads() -> (
             let heads = heads.clone();
             tokio::spawn(async move {
                 let mut head = Vec::new();
-                let mut buf = [0u8; 1024];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut buf = vec![0u8; 64 * 1024];
+                let body_start = loop {
+                    if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
                     match tcp.read(&mut buf).await {
                         Ok(0) | Err(_) => return,
                         Ok(n) => head.extend_from_slice(&buf[..n]),
                     }
-                }
+                };
+                let mut body_read = head.len() - body_start;
+                head.truncate(body_start);
                 let _ = heads.send(String::from_utf8_lossy(&head).into_owned());
+                while body_read < read_first {
+                    match tcp.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => body_read += n,
+                    }
+                }
                 let _ = tcp
                     .write_all(
                         b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\n\
                           content-length: 8\r\nconnection: close\r\n\r\ntoo big!",
                     )
                     .await;
-                // A lingering close, as servers do: closing with the upload
+                // A lingering close, as servers do: closing with upload bytes
                 // unread would reset the connection and could destroy the
                 // answer in the gateway's receive buffer.
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -7441,15 +7458,20 @@ async fn setup_raw_upload_route(h: &AppHarness, alias: &str, addr: std::net::Soc
         .unwrap();
 }
 
+/// The declared length of the upload.
 const EARLY_UPLOAD_LEN: usize = 8 * 1024 * 1024;
 
-/// A body of `EARLY_UPLOAD_LEN` declared bytes: one 1 MiB chunk, then
-/// nothing until `rx` is dropped. The upstream must answer before it ends.
+/// How much of the upload the client sends before it goes quiet.
+const EARLY_UPLOAD_SENT: usize = 1024 * 1024;
+
+/// A body of `EARLY_UPLOAD_LEN` declared bytes: one chunk of
+/// `EARLY_UPLOAD_SENT`, then nothing until the sender of `hold` is dropped.
+/// The upstream must answer before it ends.
 fn held_open_upload(
     hold: tokio::sync::oneshot::Receiver<()>,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static {
     use futures_util::StreamExt as _;
-    let first = futures_util::stream::iter([Ok(bytes::Bytes::from(vec![b'u'; 1024 * 1024]))]);
+    let first = futures_util::stream::iter([Ok(bytes::Bytes::from(vec![b'u'; EARLY_UPLOAD_SENT]))]);
     let rest = futures_util::stream::once(async move {
         let _ = hold.await;
         Err(std::io::Error::other("client gave up"))
@@ -7457,12 +7479,12 @@ fn held_open_upload(
     first.chain(rest)
 }
 
-/// REST: the upstream answers 413 before reading a large upload and closes.
+/// REST: the upstream answers 413 before a large upload ends and closes.
 /// The client gets the upstream's 413 while its upload is still open, not a
 /// gateway error, and the upstream got the client's `Content-Length`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_rest_early_upstream_response_to_an_upload_is_relayed() {
-    let (upstream_addr, mut heads) = start_upstream_refusing_uploads().await;
+    let (upstream_addr, mut heads) = start_upstream_refusing_uploads(EARLY_UPLOAD_SENT).await;
     let h = AppHarness::builder().build().await;
     setup_raw_upload_route(&h, "early-413-rest", upstream_addr).await;
     let (addr, server) = start_oagw_server(&h).await;
@@ -7510,12 +7532,12 @@ async fn proxy_rest_early_upstream_response_to_an_upload_is_relayed() {
 }
 
 /// SDK: the same early 413 reaches an in-process caller whose stream is
-/// still open.
+/// still open, from an upstream that reads none of the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_sdk_early_upstream_response_to_an_upload_is_relayed() {
     use futures_util::TryStreamExt as _;
 
-    let (upstream_addr, mut heads) = start_upstream_refusing_uploads().await;
+    let (upstream_addr, mut heads) = start_upstream_refusing_uploads(0).await;
     let h = AppHarness::builder().build().await;
     setup_raw_upload_route(&h, "early-413-sdk", upstream_addr).await;
 
@@ -7615,7 +7637,7 @@ impl tokio::io::AsyncWrite for SlowWrites {
 /// broken pipe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_rest_early_upstream_response_reaches_a_client_still_writing() {
-    let (upstream_addr, _heads) = start_upstream_refusing_uploads().await;
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
     let h = AppHarness::builder().build().await;
     setup_raw_upload_route(&h, "early-413-slow", upstream_addr).await;
     let (addr, server) = start_oagw_server(&h).await;
@@ -7659,7 +7681,7 @@ async fn proxy_rest_early_upstream_response_reaches_a_client_still_writing() {
 async fn proxy_rest_early_upstream_response_reaches_a_client_that_reads_last() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (upstream_addr, _heads) = start_upstream_refusing_uploads().await;
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
     let h = AppHarness::builder().build().await;
     setup_raw_upload_route(&h, "early-413-last", upstream_addr).await;
     let (addr, server) = start_oagw_server(&h).await;
@@ -7723,7 +7745,7 @@ async fn start_refused_upload(
 async fn proxy_rest_unfinished_upload_is_let_go_when_the_gateway_stops() {
     use tokio::io::AsyncReadExt;
 
-    let (upstream_addr, _heads) = start_upstream_refusing_uploads().await;
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
     let h = AppHarness::builder().build().await;
     setup_raw_upload_route(&h, "early-413-stop", upstream_addr).await;
     let (addr, server) = start_oagw_server(&h).await;
@@ -7755,7 +7777,7 @@ async fn proxy_rest_unfinished_upload_is_let_go_when_the_gateway_stops() {
 async fn proxy_rest_endless_upload_is_cut_after_an_early_answer() {
     use tokio::io::AsyncWriteExt;
 
-    let (upstream_addr, _heads) = start_upstream_refusing_uploads().await;
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
     let h = AppHarness::builder()
         .with_max_body_size(1024 * 1024)
         .build()
