@@ -340,6 +340,23 @@ FRs define observable guarantees. Architecture and transactional mechanisms are 
 
 ### 6.1 Lifecycle State Machine
 
+#### Subscription number
+
+- [ ] `p1` - **ID**: `cpt-cf-bss-subscriptions-fr-subscription-number`
+
+Every committed subscription MUST have a server-assigned, human-readable number,
+for example `SUB-22244`, in addition to its technical ID. The number MUST be
+unique across subscriptions in the deployment and immutable from initial create
+through archive. Replaying or recovering a create MUST return the same number;
+an issued number MUST NOT be reused. List/detail reads and create recovery MUST
+expose it, and authorized readers MUST be able to search by exact number without
+learning about subscriptions outside their scope. The number MUST NOT replace
+technical IDs, grant authority or be accepted as a caller-assigned value. Gaps
+are allowed. Editable display names and configurable numbering are out of scope.
+
+- **Rationale:** Stable references make subscriptions usable in lists and support conversations.
+- **Actors:** `cpt-cf-bss-subscriptions-actor-platform-operator`, `cpt-cf-bss-subscriptions-actor-partner-admin`.
+
 #### Status enum and terminality
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-subscriptions-fr-status-enum`
@@ -1675,7 +1692,7 @@ S-Q01-S-Q07 remain stable decision identifiers. Product decisions for the retain
 
 ### 17.2 Requirement Allocation
 
-[DECOMPOSITION.md](DECOMPOSITION.md) assigns each of the 56 active functional requirements and seven non-functional requirements to one primary feature. Deferred requirements define refusal boundaries and receive no implementation allocation. The [feature documents](features) specify procedures and acceptance scenarios; provider obligations and their delivery gates are defined in [UPSTREAM_REQS.md](UPSTREAM_REQS.md).
+[DECOMPOSITION.md](DECOMPOSITION.md) assigns each of the 57 active functional requirements and seven non-functional requirements to one primary feature. Deferred requirements define refusal boundaries and receive no implementation allocation. The [feature documents](features) specify procedures and acceptance scenarios; provider obligations and their delivery gates are defined in [UPSTREAM_REQS.md](UPSTREAM_REQS.md).
 
 ### 17.3 Upstream Requirement Coverage
 

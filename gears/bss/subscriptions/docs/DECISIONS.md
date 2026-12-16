@@ -31,6 +31,18 @@ Operational provenance, immutable history, authorization and recoverable domain 
 
 ## Lifecycle and commercial records
 
+**SUB-D-128: Permanent subscription number.** Each new subscription receives a
+server-assigned `subscription_number` such as `SUB-22244`, unique across the
+deployment and immutable for its lifetime. SDK models use `subscriptionNumber`.
+The decimal suffix is allocated by the database; gaps are permitted and issued
+numbers are never reused. Replay returns the existing number. Technical IDs
+remain authoritative for commands and integration; the number is for display
+and scoped exact search. This deliberately uses short decimal references rather
+than Orders' current `ORD-` plus 16 hexadecimal characters. Editable names and
+custom numbering are outside scope. [DESIGN](DESIGN.md#subscription-number)
+defines the contract and the [feature plan](features/0010-cpt-cf-bss-subscriptions-feature-subscription-number.md)
+defines delivery and validation. This is a target, not a shipped capability.
+
 **SUB-D-01: Scheduled lifecycle intents.** Cancellation supports immediate, end-of-term and explicit-date modes. The cancel mode is a typed value of these three: `immediate`, `end_of_term` and `explicit_date`. Only `immediate` applies in this version; the two scheduled modes refuse `capability_closed` (`scheduled_cancel`) before effects, and any other text is an invalid request (SUB-D-105). Pending intents are durable. They can be withdrawn before application and are evaluated by the normal guards at their boundary. Scheduling is planning evidence, not applied service or a billable fact. Scheduled composition and resume are unsupported.
 
 **SUB-D-02: Quantity changes.** Quantity increases and component additions are first-class transitions. One request has one expected revision, one effective instant and one atomic resulting composition. Existing lots retain their terms; the delta receives its own immutable accepted terms and purchase provenance. Decreases and removals are unsupported.

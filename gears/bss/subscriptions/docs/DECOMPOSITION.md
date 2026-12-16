@@ -17,6 +17,7 @@ description: "Feature allocation, implementation order and delivery gates for th
   - [2.7 Tenant ownership and authorization](#27-tenant-ownership-and-authorization)
   - [2.8 Commercial facts, groups and seals](#28-commercial-facts-groups-and-seals)
   - [2.9 Attribution, scope proofs and integration recovery](#29-attribution-scope-proofs-and-integration-recovery)
+  - [2.10 Subscription number](#210-subscription-number)
 - [3. Dependency order and delivery gates](#3-dependency-order-and-delivery-gates)
   - [3.1 Cross-contract acceptance](#31-cross-contract-acceptance)
 - [4. Identifier register](#4-identifier-register)
@@ -273,6 +274,26 @@ DESIGN defines architecture. The features define procedures, UPSTREAM_REQS defin
 - [ ] `p2` - `cpt-cf-bss-subscriptions-nfr-horizontal-partitioning`
 - [ ] `p1` - `cpt-cf-bss-subscriptions-nfr-availability-recovery`
 
+### 2.10 [Subscription number](features/0010-cpt-cf-bss-subscriptions-feature-subscription-number.md)
+
+- [ ] `p1` - **ID**: `cpt-cf-bss-subscriptions-feature-subscription-number`
+
+- **Purpose:** A permanent human-readable reference for subscription reads, support and exact search.
+- **Scope:** Durable allocation, create/replay integration, immutable storage, SDK/REST reads, scoped lookup and rollout acceptance.
+- **Out of scope:** Editable display names, custom numbering, gapless sequences and replacing technical identities.
+- **Depends On:** `cpt-cf-bss-subscriptions-feature-foundation`.
+- **Provider prerequisites / launch gates:** Existing create and read authorization gates still apply; numbering introduces no new cross-owner provider.
+- **Design Components:** `cpt-cf-bss-subscriptions-component-lifecycle-foundation`.
+- **Design Principles Covered:** `cpt-cf-bss-subscriptions-principle-idempotent-ordered`.
+- **Design Constraints Covered:** `cpt-cf-bss-subscriptions-constraint-tenant-isolation`.
+- **Domain Model Entities / Data:** `cpt-cf-bss-subscriptions-entity-subscription-model`, `cpt-cf-bss-subscriptions-db-subscriptions`.
+- **API / Sequences:** Create recovery and list/detail reads; exact equality through the existing authorized list filter.
+- **Acceptance:** Same-origin replay, concurrent allocation, lifetime immutability, tenant isolation, migration and compatibility cases in the linked plan.
+
+**Requirements Covered (primary):**
+
+- [ ] `p1` - `cpt-cf-bss-subscriptions-fr-subscription-number`
+
 ## 3. Dependency order and delivery gates
 
 The dependency graph is acyclic: foundation first; composition second; changes,
@@ -281,10 +302,13 @@ against those contracts. Commercial-fact storage depends on foundation and
 composition; its period-producing renewal integration is a later conformance
 step, not a circular feature dependency. Consumer recovery follows fact storage.
 Trials depend on the agreed renewal and entitlement capabilities and remain gated.
+Subscription numbering follows foundation and adds no dependency on commercial
+facts, renewal or entitlement delivery.
 
 ```mermaid
 flowchart LR
   F[Foundation] --> C[Composition]
+  F --> N[Subscription number]
   C --> CH[Changes]
   C --> R[Renewal and retention]
   C --> E[Entitlement posture]
@@ -360,7 +384,7 @@ These scenarios require producer and consumer contract tests before the correspo
 
 ## 5. Coverage and verification
 
-The allocation above contains **62 active requirements**: 55 FRs and 7 NFRs, each exactly once.
+The allocation above contains **64 active requirements**: 57 FRs and 7 NFRs, each exactly once.
 
 Document checks verify these counts, incoming `Covers` links, requirement allocation, local links/fragments, TOCs and CFS artifact validation. Semantic review
 checks actual operations and the ownership boundaries against the accepted contracts.

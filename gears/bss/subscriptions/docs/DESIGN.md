@@ -71,6 +71,7 @@ S-Q01 defines accepted start conditions and local clock rules; S-Q02 defines cap
 
 | Requirement | Design response |
 | --- | --- |
+| `cpt-cf-bss-subscriptions-fr-subscription-number` | Immutable aggregate number, durable allocation and scoped exact lookup. |
 | `cpt-cf-bss-subscriptions-fr-status-enum`, `cpt-cf-bss-subscriptions-fr-transitions-guards` | One aggregate commit path, ten legal status edges, guarded terminality. |
 | `cpt-cf-bss-subscriptions-fr-transition-request`, `cpt-cf-bss-subscriptions-fr-scheduled-intents` | Durable request identity, replayable receipt, creation business fence, asynchronous effect journal and cancel/settle serialization. |
 | `cpt-cf-bss-subscriptions-fr-effective-dated-composition`, `cpt-cf-bss-subscriptions-fr-snapshot-discipline` | Append-only effective history, immutable accepted bindings and frozen BillingTerms. |
@@ -200,7 +201,7 @@ These are logical entities and invariants; transport DTOs belong to the SDK impl
 
 | Entity | Owned state and identity |
 | --- | --- |
-| Subscription | ID, closed status, monotonic commercial revision, pinned ordering tenant, effective-dated tenant axes, contract/order references, term window and term sequence, commercial postures. |
+| Subscription | ID, immutable human-readable number, closed status, monotonic commercial revision, pinned ordering tenant, effective-dated tenant axes, contract/order references, term window and term sequence, commercial postures. |
 | CompositionRevision | Base/optional items keyed by stable line and item identity; half-open PlanLink/AddOn and quantity intervals with complete effective purchase-lot allocations; effective boundary, accepted target and predecessor lineage. |
 | PurchaseLot | Stable identity within its component, authorized purchase-business origin, accepted-term provenance and effective-dated quantity history. Transport retries and renewed price versions do not create another purchase lot. |
 | AcceptedTerms | Acceptance/hold references and digests, complete AcceptedBinding set, BillingTerms, currency/market and immutable UsageRatingPolicy descriptors; descriptors and money references retained without re-resolving historical facts. |
@@ -218,6 +219,47 @@ These are logical entities and invariants; transport DTOs belong to the SDK impl
 | RetentionDisposition | Service-stop boundary, retained-resource inventory, export/deletion deadlines, legal holds, confirmed delete outcomes and independent archive/evidence timers. |
 
 Every event carries schema version, aggregate/lifecycle sequence, effective and recorded instants, correlation, tenant context and source revision. Full-state commercial facts and attribution replacement segments remain readable without the event broker.
+
+#### Subscription number
+
+**Covers:** `cpt-cf-bss-subscriptions-fr-subscription-number` (SUB-D-128).
+
+The immutable `subscription_number` is an additional display/search key on the
+subscription aggregate. SDK models use `subscriptionNumber`; REST and storage
+use `subscription_number`. Its canonical form is `SUB-` followed by a positive
+decimal integer without leading zeros, starting at `SUB-1` and growing in width
+as needed. The suffix fits a positive signed 64-bit integer; exhaustion refuses
+creation without wrapping. It is unique across this deployment, not just within
+one seller or tenant. UUID/technical IDs remain the command, relationship,
+idempotency and event-correlation keys.
+
+Use a database-owned allocator: a non-cycling sequence on PostgreSQL and an
+atomically updated durable counter on SQLite. Allocate only after create guards
+and replay lookup, under the existing origin/business-identity fence. Persist
+the number with the subscription and its durable outcome in the create
+transaction. Sequence gaps are allowed, and allocation order is not a promise
+of commit order. There is no `MAX + 1`, row-count allocation or process-local
+counter. A unique constraint is the final collision guard; immutable-column
+protection follows the existing aggregate protections. An issued number is one
+attached to a committed subscription; failed candidates are never published.
+
+SDK create/recovery outcomes and subscription list/detail models expose the
+stored number. REST supports exact equality through the existing list filter,
+for example `$filter=subscription_number eq 'SUB-22244'`, and permits the field
+in `$select`. Filter it together with the existing authorized scope, not through
+an unscoped lookup. No new public lookup or create endpoint is needed. A filtered
+list returns no rows for an absent or inaccessible number. Case-insensitive or
+partial-number search is not part of this contract. The field is read-only and
+is not an alternative to `{id}` in existing routes.
+
+Fresh schemas include the number, allocator and constraints before accepting
+writes. If implementation follows a deployed earlier schema, migrate existing
+identities once through a resumable backfill that serializes with new creates;
+retain assigned numbers on retry and rollback. Historical immutable snapshots,
+receipts and events are not rewritten: reads enrich older records through the
+stored identity-to-number mapping. Existing event identities and payload
+versions remain unchanged. The [implementation plan](features/0010-cpt-cf-bss-subscriptions-feature-subscription-number.md)
+defines delivery order and acceptance evidence.
 
 ### 3.2 Component Model
 
@@ -666,7 +708,7 @@ The REST surface is a projection of the control-plane operations and reads of th
 
 | Path | Operation | Notes |
 | --- | --- | --- |
-| `GET /subscriptions/v1/subscriptions` | list | Shared list format (`limit`, `cursor`), OData `$filter` on status, tenant axes, plan and revision, `$select`; authorized by `read` within the caller's scope |
+| `GET /subscriptions/v1/subscriptions` | list | Shared list format (`limit`, `cursor`), OData `$filter` on status, tenant axes, plan and revision, plus exact `subscription_number` equality; `$select` includes `subscription_number`; authorized by `read` within the caller's scope |
 | `GET /subscriptions/v1/subscriptions/{id}` | read | `ETag` is the aggregate revision; includes `serviceActivatedAt` once activated (SUB-D-86), `attributes`, trial episode state, pending-since/original expiry and blocking reason, correlated operation outcome, desired restriction revision and separately observed posture/revocation state; suspension causes with their accepted outcome heads and individual dwell deadlines/holds. `composition` is the typed composition in its canonical form, or, for a subscription stored before compositions were typed, the object as stored (SUB-D-107, SUB-D-109) |
 | `GET /subscriptions/v1/subscriptions/{id}/composition` | composition read | Optional `at`, RFC 3339, now when absent (SUB-D-110). The aggregate revision read, status, tenant axes and `at`; the components held then, each with its lots (before service, the lots the create accepted); the term slice that starts at `at`, whose lots carry each line's accepted binding reference with its state; and the accepted terms they name, each with its `evidence_digest`, not the evidence document. `subscription_read` for the listed scope; a subscription outside it is 404, as an absent one (SUB-D-83). A malformed `at` is 400; a denial 403; a corrupt row 500; an unavailable decision point 503. The cancellation intent state (including pending/failed), the confirmed cutoff and the pending-conversion purchase restriction join as optional members with the features that own them ([feature 03](features/03-changes.md)); Orders checks cancellation and the S-U08 differing-binding capability before approval |
 | `GET /subscriptions/v1/subscriptions/{id}/composition/slices` | composition slices read | Required `from` and `to`, RFC 3339 (SUB-D-110). The half-open UTC term slices of `[from, to)` in order, each with its service state, the composition revision in force and, while served or suspended, its components with each lot and the lot's frozen bindings and their state; and the accepted terms the slices name, each with its `evidence_digest`. A missing or malformed instant, a `to` not after `from` or within its millisecond, or a range of more changes than one answer reads (narrow it) is 400. Authorization and the other answers are those of the composition read |
