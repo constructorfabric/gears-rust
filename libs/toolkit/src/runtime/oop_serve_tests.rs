@@ -1908,6 +1908,48 @@ mod request_limits {
         );
     }
 
+    #[tokio::test]
+    async fn disabled_limits_keep_body_caps_declared_by_operations() {
+        use crate::api::{OpenApiRegistryImpl, OperationBuilder};
+
+        const ROUTE_CAP: usize = 4;
+        let options = options().without_request_limits();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = OpenApiRegistryImpl::new();
+        let seen = Arc::clone(&calls);
+        let gear = OperationBuilder::post("/upload")
+            .anonymous()
+            .handler(move |body: Bytes| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    body
+                }
+            })
+            .text_response(StatusCode::OK, "OK", "text/plain")
+            .body_limit(ROUTE_CAP, &registry)
+            .register(Router::new(), &registry);
+        let policy = OopRoutePolicy::from_specs(registry.operation_specs.iter());
+        let router = layer_gear_router(gear, policy, options.tenant_plane(), drain(), &options);
+
+        for declared in [true, false] {
+            calls.store(0, Ordering::SeqCst);
+            let oversize = upload(Bytes::from(vec![b'x'; ROUTE_CAP + 1]), declared);
+            let (status, _) = read(send(router.clone(), oversize).await).await;
+            assert_eq!(
+                (status, calls.load(Ordering::SeqCst)),
+                (StatusCode::PAYLOAD_TOO_LARGE, 0),
+                "declared={declared}"
+            );
+            let exact = Bytes::from(vec![b'x'; ROUTE_CAP]);
+            assert_eq!(
+                read(send(router.clone(), upload(exact.clone(), declared)).await).await,
+                (StatusCode::OK, exact),
+                "declared={declared}"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disabled_limits_keep_deadlines_declared_by_operations() {
         use crate::runtime::DEFAULT_OOP_REQUEST_TIMEOUT;

@@ -201,7 +201,10 @@ pub mod request_limits_config {
     }
 
     /// The policy used when `request_limits` is not configured.
-    #[allow(clippy::unnecessary_wraps)] // serde `default = "path"` needs the field type
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "serde `default = \"path\"` needs the field type"
+    )]
     pub fn default_value() -> Option<OopRequestLimits> {
         Some(OopRequestLimits::default())
     }
@@ -233,7 +236,7 @@ pub mod request_limits_config {
     ///
     /// # Errors
     /// Returns the serializer's error.
-    #[allow(clippy::ref_option)] // serde `with` passes `&Option<T>`
+    #[expect(clippy::ref_option, reason = "serde `with` passes `&Option<T>`")]
     pub fn serialize<S: Serializer>(
         value: &Option<OopRequestLimits>,
         serializer: S,
