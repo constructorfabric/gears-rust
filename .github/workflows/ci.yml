@@ -482,7 +482,7 @@ jobs:
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-sdk-db
 
       - name: Test quota-enforcement storage plugin (pg integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=quota-enforcement-pg
 
       - name: Test k8s-cluster-plugin (k3s L2+L3 integration)
