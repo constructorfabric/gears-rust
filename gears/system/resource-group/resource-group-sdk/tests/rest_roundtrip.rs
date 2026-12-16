@@ -301,7 +301,13 @@ fn empty_page() -> serde_json::Value {
 async fn tenant_client_sends_the_wire_of_the_public_routes() {
     let seen = Arc::new(Mutex::new(None));
     let base = serve(capture(Arc::clone(&seen), empty_page())).await;
-    let client = ResourceGroupApiRestClient::new(ClientConfig::new(base)).expect("client");
+    // The provider is configured on purpose: the tenant plane must not send the
+    // internal credential even when the client has one.
+    let client =
+        ResourceGroupApiRestClient::new(ClientConfig::new(base).with_internal_token_provider(
+            InternalTokenProvider::from_token(SecretString::from("platform-secret".to_owned())),
+        ))
+        .expect("client");
 
     let query = ODataQuery::default()
         .with_filter(Expr::Compare(

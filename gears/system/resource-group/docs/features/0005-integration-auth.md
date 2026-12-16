@@ -327,7 +327,7 @@ In-source `#[cfg(test)]` tests covering auth-mode decision and tenant-scope enfo
 - [x] Platform-admin provisioning call bypasses caller tenant scoping but still validates data invariants
 - [x] Group with `metadata.self_managed = true` is stored and returned in API responses — RG does not filter based on barrier
 - [x] In a single process, AuthZ plugin uses ClientHub direct call (no network credential)
-- [x] From another process, platform consumers use the generated `PlatformResourceGroupReadApiRestClient` over the platform-plane routes
+- [x] From another process, platform consumers use the generated `PlatformResourceGroupReadApiRestClient` over the platform-plane routes (verified over TCP in one process; the multi-process test is open in [#6289](https://github.com/constructorfabric/gears-rust/issues/6289))
 
 ---
 

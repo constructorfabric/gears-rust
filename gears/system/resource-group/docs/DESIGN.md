@@ -614,12 +614,11 @@ see `testing/e2e/suites/resource_group/e2e.yaml`.
 
 **ID**: `cpt-cf-resource-group-seq-mtls-authz-read`
 
-The PRD's unchecked p2 dual-auth requirement reserves an external,
-certificate-authenticated hierarchy-only path. The platform-plane routes under
-`/resource-group/v1/platform` serve that path for a consumer in another process,
-authenticated by the internal credential; co-located consumers keep using
-ClientHub. Certificate-bound credentials are a deployment concern of the
-platform plane and are not implemented here.
+The PRD's p2 dual-auth requirement asks for a service-to-service read path. The
+platform-plane routes under `/resource-group/v1/platform` serve it for a consumer
+in another process, authenticated by the internal credential; co-located
+consumers keep using ClientHub. Certificate-bound credentials are a deployment
+concern of the platform plane and are not implemented here.
 
 #### Write flows
 

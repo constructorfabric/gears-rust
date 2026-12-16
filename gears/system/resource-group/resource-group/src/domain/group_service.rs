@@ -1032,9 +1032,10 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     /// Get a single group by id without `AuthZ` enforcement.
     ///
-    /// **Internal API** — never expose this through a REST handler. Backs
-    /// `PlatformResourceGroupReadApi::get_group`. Mirrors the pattern of the
-    /// other `*_unscoped` methods.
+    /// **Internal API** — reachable only through
+    /// `PlatformResourceGroupReadApi::get_group` (platform plane); never call it
+    /// from a tenant-plane REST handler. Mirrors the pattern of the other
+    /// `*_unscoped` methods.
     pub async fn get_group_unscoped(&self, group_id: Uuid) -> Result<ResourceGroup, DomainError> {
         let conn = self.db.conn()?;
         let scope = toolkit_security::AccessScope::allow_all();
