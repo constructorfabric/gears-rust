@@ -54,6 +54,22 @@ jobs:
       - name: Check Docker base-image pins
         run: make docker-pins
 
+  # The inventory is a dated snapshot (every table names the commit it was verified at);
+  # this job is its staleness report: which row groups' source paths changed since that
+  # commit. It never asks a PR to edit the doc - revisions happen through the review
+  # record (see docs/security/technology-inventory.md, section 8).
+  inventory-review:
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small' }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report inventory row staleness
+        run: make inventory-review
+
   # Which PRs are worth paying the in-image build for. e2e.yml has no `push`
   # trigger, so gating on pushes would be a no-op; the real gap is a PR that
   # edits the docker lane and merges without it ever being built.

@@ -10,6 +10,7 @@ are driven by `tools/scripts/run_e2e.py`, which calls this script's
 See `testing/e2e/README.md` ("How E2E Is Executed") for the full picture.
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -321,6 +322,178 @@ def cmd_docker_pins(_args):
             print(f"  {problem}")
         sys.exit(1)
     print(f"OK. {checked} Dockerfile(s) checked, {len(warnings)} warning(s)")
+
+
+INVENTORY_DOC = "docs/security/technology-inventory.md"
+INVENTORY_MANIFEST = "docs/security/technology-inventory.json"
+
+
+def _doc_recorded_commit(doc_text):
+    """The commit the inventory's tables were verified at, from its own commit links.
+
+    Every dated table header and the Status line link the same commit; returns None when
+    the document carries no commit link and raises ValueError when the links disagree
+    (a table verified at a different commit than the rest would make the snapshot lie).
+    """
+    shas = set(re.findall(r"commit/([0-9a-f]{40})", doc_text))
+    if not shas:
+        return None
+    if len(shas) > 1:
+        raise ValueError(
+            "the document's commit links disagree: " + ", ".join(sorted(s[:12] for s in shas))
+        )
+    return next(iter(shas))
+
+
+def _load_manifest(path):
+    """Parse and shape-check the inventory register. Returns (manifest, errors)."""
+    errors = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except FileNotFoundError:
+        return None, [f"register file is missing: {path}"]
+    except json.JSONDecodeError as exc:
+        return None, [f"register is not valid JSON: {exc}"]
+    if not isinstance(manifest, dict):
+        return manifest, ["register must be a JSON object"]
+    recorded = manifest.get("recorded_commit")
+    if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{40}", recorded or ""):
+        errors.append("register.recorded_commit must be a 40-hex commit id")
+    rows = manifest.get("rows")
+    if not isinstance(rows, list) or not rows:
+        errors.append("register.rows must be a non-empty list")
+        return manifest, errors
+    seen_ids = set()
+    for i, row in enumerate(rows):
+        rid = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(rid, str) or not rid:
+            errors.append(f"rows[{i}].id must be a non-empty string")
+            continue
+        if rid in seen_ids:
+            errors.append(f"duplicate row id: {rid}")
+        seen_ids.add(rid)
+        globs = row.get("globs")
+        if not isinstance(globs, list) or not globs or not all(isinstance(g, str) and g for g in globs):
+            errors.append(f"row {rid}: globs must be a non-empty list of path prefixes")
+    return manifest, errors
+
+
+def _tracked(glob):
+    """True when at least one tracked file matches the glob prefix (catches typos in the register)."""
+    out = subprocess.run(
+        ["git", "ls-files", "--", glob], capture_output=True, text=True, check=True
+    )
+    return bool(out.stdout.strip())
+
+
+def _commits_since(recorded, globs):
+    """Commit ids on this branch that touch any of `globs` after `recorded` (oldest last)."""
+    out = subprocess.run(
+        ["git", "log", "--format=%H", f"{recorded}..HEAD", "--", *globs],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line for line in out.stdout.split() if line]
+
+
+def cmd_inventory_review(args):
+    """The machine side of the technology inventory's maintenance contract (section 8).
+
+    docs/security/technology-inventory.md is a dated snapshot: every table names the
+    commit it was verified at, and the linked files stay the live source of each value
+    between revisions. This check keeps that contract mechanical:
+
+      * it validates the machine-readable register (docs/security/technology-inventory.json)
+        against the document - the register's recorded commit must be the one the document's
+        own links carry, every path prefix must match tracked files, and the register must be
+        well-formed. A mismatch fails hard, like a stale lockfile: the two describe different
+        snapshots and one of them is wrong.
+      * it reports which row groups' source paths changed since the recorded commit. That
+        report is the review signal, not a demand to edit prose: the maintainers revise the
+        inventory through its review record (at least every six months, or out-of-cycle for
+        an artifact-class change), so the document is not edited at the rate its sources
+        change. `--strict` turns a staleness report into a failure, for a scheduled lane
+        whose red state is the standing reminder that a re-review is due.
+
+    Pure git/JSON work - no build, no network - so it can sit on every PR.
+    """
+    step("Checking the technology inventory's row staleness")
+
+    doc_path = os.path.join(PROJECT_ROOT, INVENTORY_DOC)
+    manifest_path = os.path.join(PROJECT_ROOT, INVENTORY_MANIFEST)
+    with open(doc_path, encoding="utf-8") as fh:
+        doc_text = fh.read()
+    try:
+        doc_commit = _doc_recorded_commit(doc_text)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(1)
+    if doc_commit is None:
+        print(f"ERROR: no verified-commit link in {INVENTORY_DOC}")
+        sys.exit(1)
+
+    manifest, errors = _load_manifest(manifest_path)
+    if manifest is not None and isinstance(manifest.get("recorded_commit"), str):
+        if manifest["recorded_commit"] != doc_commit:
+            errors.append(
+                f"register.recorded_commit {manifest['recorded_commit'][:12]} != the commit the document "
+                f"links ({doc_commit[:12]}) - the two describe different snapshots"
+            )
+
+    rows = manifest.get("rows") if isinstance(manifest, dict) else None
+    stale = []
+    if not errors and rows:
+        for row in rows:
+            unknown = [g for g in row["globs"] if not _tracked(g)]
+            if unknown:
+                errors.append(f"row {row['id']}: path prefixes match no tracked file: {', '.join(unknown)}")
+                continue
+            commits = _commits_since(manifest["recorded_commit"], row["globs"])
+            if commits:
+                stale.append(
+                    {
+                        "id": row["id"],
+                        "table": row.get("table", ""),
+                        "commits_since": len(commits),
+                        "sample": [c[:12] for c in commits[:3]],
+                    }
+                )
+
+    if errors:
+        print("ERROR: technology inventory register check FAILED")
+        for problem in errors:
+            print(f"  {problem}")
+        sys.exit(1)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "recorded_commit": doc_commit,
+                    "rows_checked": len(rows),
+                    "stale_rows": stale,
+                    "stale": bool(stale),
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"recorded commit: {doc_commit[:12]}")
+        for row in rows:
+            hit = next((s for s in stale if s["id"] == row["id"]), None)
+            if hit:
+                print(f"STALE: {hit['table']} ({hit['id']}): {hit['commits_since']} commit(s) since {doc_commit[:12]} touch its sources, e.g. {', '.join(hit['sample'])}")
+            else:
+                print(f"up to date: {row['table']} ({row['id']})")
+        verdict = "stale" if stale else "no row is stale"
+        print(f"OK. {len(rows)} row group(s) checked, {verdict}")
+
+    if args.strict and stale:
+        print("ERROR: inventory is stale (--strict): a re-review is due through the review record")
+        sys.exit(1)
+    print("review signal: revise the inventory through its review record, not per source change")
 
 
 def cmd_check(args):
@@ -1034,6 +1207,19 @@ def build_parser():
         help="Check Dockerfile base images are digest-pinned and match rust-toolchain.toml",
     )
     p_docker_pins.set_defaults(func=cmd_docker_pins)
+
+    # inventory-review
+    p_inventory = subparsers.add_parser(
+        "inventory-review",
+        help="Validate the technology inventory's register and report which row groups' sources changed since its recorded commit",
+    )
+    p_inventory.add_argument("--json", action="store_true", help="Print the staleness report as JSON")
+    p_inventory.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 when any row group is stale (for a scheduled lane; the default report never fails on staleness)",
+    )
+    p_inventory.set_defaults(func=cmd_inventory_review)
 
     p_cfs = subparsers.add_parser("cfs-validate", help="Validate CFS artifacts (specs, code, templates)")
     p_cfs.set_defaults(func=cmd_cfs_validate)

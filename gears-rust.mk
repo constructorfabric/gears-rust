@@ -191,7 +191,7 @@ dylint-oagw-cluster:
 	$(call check_tool_version,cargo-gears,>=$(CARGO_GEARS_VERSION))
 	cargo gears lint --dylint -P cf-gears-oagw -F cluster
 
-.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver
+.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins inventory-review validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver
 
 ## Verify git submodules (e.g. guidelines/DNA) are initialized; fails otherwise.
 ensure-submodules:
@@ -232,6 +232,14 @@ geiger:
 docker-pins:
 	$(call print_target_banner)
 	$(PYTHON_BOOTSTRAP) tools/scripts/ci.py docker-pins
+
+## Validate the technology inventory's register and report which row groups' sources
+# changed since the commit its tables were verified at (see the doc's section 8).
+# Uses PYTHON_BOOTSTRAP, not the venv: this check is stdlib JSON/text parsing plus
+# git log, so it must stay runnable without `make py-env` first.
+inventory-review:
+	$(call print_target_banner)
+	$(PYTHON_BOOTSTRAP) tools/scripts/ci.py inventory-review
 
 ## Validate GTS identifiers in .md and .json files (DE0903)
 # Uses gts-validator binary (install via: cargo install gts-validator)
