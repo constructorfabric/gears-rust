@@ -6,7 +6,7 @@ Record intake for connectors and the profile read for applications and agents. A
 
 **Features:**
 - One authenticated route, `POST /construct/v1/records?tenant=<tenant id>`, with one permission check (`gts.cf.connectors.core.record.v1~` / `send`) for the named tenant
-- The record is checked against its GTS type and every type it derives from, through the types registry. The connector record types ship in the SDK and are registered when the types registry starts
+- The record is checked against its GTS type and every type it derives from, through the types registry. The connector record types ship in the SDK, and the gear publishes them to the types registry before it starts
 - A repeat of a received record identity (tenant, connector, provenance, version) changes nothing; the identity is kept only once processing took the record
 - Records are refused when the connector is off, or when personalization is off or an erasure is under way for the record's subject
 - Errors are RFC 9457 Problem responses

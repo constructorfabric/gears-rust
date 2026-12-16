@@ -466,6 +466,7 @@ pub(crate) fn read_failure(err: DomainError) -> DomainError {
         )),
         err @ (DomainError::Refused(_)
         | DomainError::NotVisible(_)
+        | DomainError::Unauthenticated(_)
         | DomainError::Unavailable(_)
         | DomainError::WriteUnknown(_)
         | DomainError::NotConfigured(_)

@@ -2,10 +2,10 @@
 //! the edge from it. The ids of the node and link kinds carry a per-person prefix, so `linked_schema` builds them.
 //!
 //! Each type is a Rust struct whose GTS type schema `#[gts_type_schema]`
-//! generates and submits to the link-time schema inventory, which the types
-//! registry drains when it starts: the connectors are not Rust and cannot
-//! register their types themselves. This module is the source of truth of
-//! the record types.
+//! generates and submits to this crate's GTS inventory. The Construct gear
+//! publishes them to the types registry before any application `init`: the
+//! connectors are not Rust and cannot register their types themselves. This
+//! module is the source of truth of the record types.
 //!
 //! One rule of the types is not in their schemas: a derived type's schema
 //! can only refine `payload`, so it cannot make the top-level `subject_id`
@@ -32,7 +32,8 @@ use gts::{GtsInstanceId, GtsSchema, GtsTypeId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use toolkit_gts::{GtsTraitsSchema, gts_id, gts_type_schema};
+use toolkit_gts::local::gts_type_schema;
+use toolkit_gts::{GtsTraitsSchema, gts_id};
 use uuid::Uuid;
 
 /// The root of one subject's profile, from which every fact hangs.
