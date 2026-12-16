@@ -117,11 +117,18 @@ jobs:
               # Native FIPS consumers the job builds and tests ("Check FIPS
               # sidecar configuration", "Test native FIPS consumers"): without
               # them a change here plus Cargo.lock loses the macOS lane, and a
-              # source-only change skips FIPS entirely.
+              # source-only change skips FIPS entirely. The sidecar's lib is
+              # tested too ("Test native FIPS consumers" runs --lib --bin
+              # sidecar), so the whole src tree gates the lane.
               - 'gears/file-storage/file-storage/Cargo.toml'
-              - 'gears/file-storage/file-storage/src/bin/**'
+              - 'gears/file-storage/file-storage/src/**'
               - 'gears/credstore/credstore/Cargo.toml'
               - 'gears/credstore/credstore/src/domain/secret/fence.rs'
+              # "FIPS tests (Linux / aws-lc-fips)" builds and tests these two
+              # gears under the fips features; without their sources here a
+              # source-only change to either skips the FIPS matrix entirely.
+              - 'gears/system/oagw/**'
+              - 'gears/system/usage-collector/plugins/clickhouse-usage-collector-plugin/**'
             magika:
               - 'gears/file-parser/**'
             onnx_embedding:

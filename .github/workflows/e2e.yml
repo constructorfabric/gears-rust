@@ -294,6 +294,17 @@ jobs:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/oagw-sqlite.xml -o junit_suite_name=e2e-oagw-sqlite"
         run: tools/scripts/with_rust_annotations.sh make e2e-oagw-sqlite
 
+      # Route-policy / scope-enforcement suite (focused): its e2e.yaml overlays
+      # the shared config with the api-gateway route_policies and scoped static
+      # tokens, and its conftest skips without E2E_SCOPE_ENFORCEMENT. `make
+      # e2e-local` without SUITE collects the suite but skips it on that env
+      # var, so it needs its own step to run at all.
+      - name: Run scope-enforcement E2E tests (route policies, scoped tokens)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/scope-enforcement.xml -o junit_suite_name=e2e-scope-enforcement"
+        run: tools/scripts/with_rust_annotations.sh make e2e-local SUITE=scope-enforcement
+
       # Self-managed suite (launcher: pytest): starts its own server plus a
       # TimescaleDB or ClickHouse container, so it needs a reachable Docker daemon.
       # Two steps, in the order `make e2e-usage-collector` runs them, because
