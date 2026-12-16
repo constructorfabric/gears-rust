@@ -19,7 +19,7 @@ use super::dto::{
 use crate::api::rest::handlers::action_suffix::parse_action_suffixed_id;
 use crate::api::rest::pagination::{eval_filter, paginate_by_key};
 use crate::api::rest::state::HandlerState;
-use crate::domain::delivery::{JoinRequest, SeekTarget};
+use crate::domain::delivery::JoinRequest;
 use crate::domain::error::{DomainError, ErrorCode};
 
 const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 30;
@@ -173,7 +173,8 @@ pub async fn leave_subscription(
 /// Returns the mapped `CanonicalError` for any `DomainError`
 /// `DeliveryService::seek` produces, or a `400` if the path segment isn't
 /// `<uuid>:seek`, the body isn't valid JSON, `positions` names the same topic
-/// more than once, or a `value` sentinel is malformed.
+/// more than once, a `value` sentinel is malformed, or a `fallback` is neither
+/// `earliest` nor `latest`.
 pub async fn seek_subscription(
     Extension(ctx): Extension<SecurityContext>,
     Extension(state): Extension<HandlerState>,
@@ -201,11 +202,7 @@ pub async fn seek_subscription(
     for (raw_topic, entries) in by_topic {
         let topic = crate::domain::id_parse::parse_topic_id(&raw_topic)?;
         for entry in entries {
-            targets.push(SeekTarget {
-                topic: topic.clone(),
-                partition: entry.partition,
-                value: entry.value.into_domain()?,
-            });
+            targets.push(entry.into_target(topic.clone())?);
         }
     }
 

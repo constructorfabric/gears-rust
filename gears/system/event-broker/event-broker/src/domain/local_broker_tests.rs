@@ -8,18 +8,19 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use event_broker_sdk::api::{
-    Ack, EventBrokerApi, IngestOutcome, JoinRequest, ProducerMode, SubscriptionAssignment,
-    SubscriptionInterest, WireFrame,
+    Ack, EventBrokerApi, IngestOutcome, JoinRequest, Position, ProducerMode, SeekPosition,
+    SubscriptionAssignment, SubscriptionInterest, WireFrame,
 };
 use event_broker_sdk::models::{
     ConsumerGroup, ConsumerGroupKind, ConsumerGroupQuery, CreateConsumerGroupRequest,
 };
 use event_broker_sdk::{
-    ConsumerGroupId, EventBrokerError, EventV1, GtsIdPattern, GtsInstanceId, ProducerId, Sequence,
-    SubscriptionId, UnmatchedTypes,
+    ConsumerGroupId, EventBrokerError, EventV1, Fallback, GtsIdPattern, GtsInstanceId, ProducerId,
+    Sequence, SubscriptionId, UnmatchedTypes,
 };
 use toolkit_canonical_errors::Problem;
 
+use crate::domain::repo::CursorRepo;
 use crate::domain::streaming::frames::Frame;
 use crate::test_support::{EventBrokerHarness, StaticTypesRegistry};
 
@@ -132,9 +133,7 @@ async fn three_groups(broker: &dyn EventBrokerApi, ctx: &SecurityContext) -> Vec
 }
 
 /// The wire body a rejection renders as, minus the per-request `instance`.
-fn problem_of(
-    result: Result<event_broker_sdk::models::Page<ConsumerGroup>, EventBrokerError>,
-) -> serde_json::Value {
+fn problem_of<T: std::fmt::Debug>(result: Result<T, EventBrokerError>) -> serde_json::Value {
     let Err(EventBrokerError::Other { canonical }) = result else {
         panic!("expected an `Other` rejection, got {result:?}");
     };
@@ -1315,5 +1314,130 @@ async fn a_local_monotonic_publish_without_sequence_is_refused_as_monotonic_mode
         stored,
         vec![sentinel.id()],
         "a refused publish stores nothing"
+    );
+}
+
+/// The in-process client carries a SEEK `fallback` to the broker. Next to an
+/// integer `value` the broker resolves the integer strictly; next to a sentinel it
+/// refuses the seek with the same `400` body REST answers and leaves the cursor the
+/// earlier seek wrote. Two stored events put the head at 2, so the seeded cursor 1
+/// differs from both 0 (earliest) and 2 (latest).
+#[tokio::test]
+async fn a_local_seek_refuses_a_fallback_on_a_sentinel_and_keeps_the_cursor() {
+    let harness = harness().await;
+    let broker = harness.broker();
+    let persisted = Ack::Persisted {
+        within: std::time::Duration::from_secs(30),
+    };
+    let first = broker
+        .publish(&caller(), &stateless_event(1), persisted)
+        .await
+        .expect("the first publish succeeds");
+    let second = broker
+        .publish(&caller(), &stateless_event(2), persisted)
+        .await
+        .expect("the second publish succeeds");
+    assert_eq!(
+        (first, second),
+        (IngestOutcome::Persisted, IngestOutcome::Persisted)
+    );
+    let group = broker
+        .create_consumer_group(
+            &caller(),
+            CreateConsumerGroupRequest {
+                client_agent: "order-service/1.0".to_owned(),
+                description: None,
+            },
+        )
+        .await
+        .expect("the group is created")
+        .id;
+    let assignment = broker
+        .join(
+            &caller(),
+            JoinRequest {
+                consumer_group: group,
+                client_agent: "order-service/1.0".to_owned(),
+                interests: vec![
+                    SubscriptionInterest::builder()
+                        .topic(GtsInstanceId::try_new(TOPIC).unwrap())
+                        .subject_tenant(TENANT)
+                        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+                        .types([GtsIdPattern::try_new(EVENT_TYPE).unwrap()])
+                        .build()
+                        .expect("the interest builds"),
+                ],
+                session_timeout: None,
+            },
+        )
+        .await
+        .expect("the join succeeds");
+    let topic = GtsInstanceId::try_new(TOPIC).unwrap();
+    let group_id = GtsInstanceId::try_new(&group.to_gts()).unwrap();
+    let seeded = broker
+        .seek(
+            &caller(),
+            assignment.id,
+            assignment.topology_version,
+            &[SeekPosition {
+                topic: topic.clone(),
+                partition: 0,
+                value: Position::Exact(Sequence::assigned(1)),
+                fallback: Some(Fallback::Latest),
+            }],
+        )
+        .await
+        .expect("an integer seek with a fallback is accepted");
+    let [resolved] = seeded.as_slice() else {
+        panic!("expected one resolved position, got {seeded:?}");
+    };
+    assert_eq!(
+        (&resolved.topic, resolved.partition, resolved.offset),
+        (&topic, 0, Sequence::assigned(1))
+    );
+
+    let result = broker
+        .seek(
+            &caller(),
+            assignment.id,
+            assignment.topology_version,
+            &[SeekPosition {
+                topic: topic.clone(),
+                partition: 0,
+                value: Position::Earliest,
+                fallback: Some(Fallback::Latest),
+            }],
+        )
+        .await;
+
+    assert_eq!(
+        problem_of(result),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSeekValue: a SEEK fallback is allowed only with an integer value",
+            "context": {
+                "format": "InvalidSeekValue: a SEEK fallback is allowed only with an integer value",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    let Some(cursor) = harness
+        .repo()
+        .find_cursor(&group_id, &topic, 0)
+        .await
+        .expect("reading the cursor must not fail")
+    else {
+        panic!("the accepted integer seek must have written the cursor");
+    };
+    assert_eq!(
+        (
+            cursor.topic,
+            cursor.consumer_group,
+            cursor.partition,
+            cursor.offset
+        ),
+        (topic, group_id, 0, Sequence::assigned(1))
     );
 }

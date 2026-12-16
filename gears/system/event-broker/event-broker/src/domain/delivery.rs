@@ -22,6 +22,7 @@ use authz_resolver_sdk::{
     ResourceType, TenantMode,
 };
 use chrono::Utc;
+use event_broker_sdk::Fallback;
 use gts::GtsIdPattern;
 use toolkit::domain_model;
 use toolkit_gts::GtsInstanceId;
@@ -178,19 +179,38 @@ pub struct JoinOutcome {
     pub unmatched_types: Vec<(usize, Vec<GtsIdPattern>)>,
 }
 
-/// A SEEK request value (`event-broker-seek-endpoint-shape`): an exact
-/// cursor, or a sentinel the broker resolves against the partition's retained
-/// events.
 /// One SEEK request target. A subscription can span multiple topics, and
 /// assignments/cursors are identified by the full `(topic, partition)`
-/// pair (`DESIGN.md` "Subscription Schema", `assigned`) - keying by `partition` alone would collapse
-/// partition `0` of two different topics into one entry.
+/// pair (`DESIGN.md` "Subscription Schema", `assigned`) - keying by
+/// `partition` alone would collapse partition `0` of two different topics into
+/// one entry.
 #[domain_model]
 #[derive(Debug, Clone)]
 pub struct SeekTarget {
     pub topic: GtsInstanceId,
     pub partition: i32,
     pub value: Position,
+    /// Allowed only with an exact `value`. The broker resolves the exact value
+    /// strictly and does not apply the fallback yet (#6103).
+    pub fallback: Option<Fallback>,
+}
+
+impl SeekTarget {
+    /// Refuses a fallback next to a value that is not an exact offset.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSeekValue` when `fallback` is set and `value` is a sentinel or a
+    /// timestamp.
+    pub fn check_fallback(&self) -> Result<(), DomainError> {
+        if self.fallback.is_some() && !matches!(self.value, Position::Exact(_)) {
+            return Err(DomainError::Validation {
+                code: ErrorCode::InvalidSeekValue,
+                message: "a SEEK fallback is allowed only with an integer value".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One resolved SEEK result - sentinels are already resolved to a concrete
@@ -1566,6 +1586,11 @@ where
         topology_version: i64,
         targets: Vec<SeekTarget>,
     ) -> Result<Vec<SeekPosition>, DomainError> {
+        // Checked on every path in (REST and the in-process broker) and ahead
+        // of authorization, so a malformed request is a `400` whoever sends it.
+        for target in &targets {
+            target.check_fallback()?;
+        }
         // Before the first await: a refused call reads nothing and asks no PDP.
         require_caller_identity(ctx)?;
         let subscription = self

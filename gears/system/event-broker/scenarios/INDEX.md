@@ -184,14 +184,22 @@ Multiple consumer instances share a group by JOINing with the same `consumer_gro
 - [positive-1.2 — SEEK latest](consumer/positions/1.02-positive-seek-latest.md) — `"latest"` → cursor set to HWM; only future events delivered.
 - [positive-1.3 — SEEK exact offset](consumer/positions/1.03-positive-seek-exact-offset.md) — integer last-processed offset from own DB; broker emits from `offset + 1`.
 - [positive-1.4 — Mixed sentinels and integers](consumer/positions/1.04-positive-mixed-sentinels.md) — partitions may mix `"earliest"`, `"latest"`, and exact offsets in one request.
+- [negative-1.5 - Out-of-range offset](consumer/positions/1.05-negative-out-of-range-offset.md) - offset below RF−1 → `400 Invalid Argument`.
+- [negative-1.6 - Offset above HWM](consumer/positions/1.06-negative-offset-above-hwm.md) - offset beyond HWM → `400 Invalid Argument`.
+- [negative-1.7 - SEEK while streaming](consumer/positions/1.07-negative-seek-while-streaming.md) - any SEEK while `:stream` is open → `409 StreamingInProgress` for a caller the identity, tenant, joiner and group checks admit (SEEK is pre-stream-only).
+- [negative-1.8 - SEEK unknown subscription](consumer/positions/1.08-negative-seek-unknown-subscription.md) - `:seek` on a non-existent `subscription_id` → `404 Not Found`.
+- [negative-1.9 - SEEK unassigned partition](consumer/positions/1.09-negative-seek-unassigned-partition.md) - SEEK references a partition not in `assigned[]` → `409 Failed Precondition`.
 - [positive-1.10 — Any value in retention range](consumer/positions/1.10-positive-seek-any-value-in-range.md) — any integer in `[RF−1, HWM]` is accepted.
-- [positive-1.11 — SEEK at timestamp](consumer/positions/1.11-positive-seek-at-timestamp.md) — `"at:<ISO-8601>"` → resolves to first event at or after timestamp; response returns integer.
+- [positive-1.11 - SEEK at timestamp](consumer/positions/1.11-positive-seek-at-timestamp.md) - `"at:<ISO-8601>"` → resolves to the first event the broker stored (`sequence_time`, never `occurred_at`) at or after timestamp; response returns integer.
 - [positive-1.12 — Timestamp before retention](consumer/positions/1.12-positive-seek-at-timestamp-before-retention.md) — timestamp before RF → clamps to RF.
 - [positive-1.13 — Timestamp beyond HWM](consumer/positions/1.13-positive-seek-at-timestamp-beyond-hwm.md) — future timestamp → resolves to HWM (equivalent to `"latest"`).
 - [positive-1.14 — Resume from persisted cursor](consumer/positions/1.14-positive-seek-resume-from-cursor.md) — consumer reads to sequence 40, persists cursor, reconnects with SEEK to 40; first event on resumed stream is sequence 41.
 - [negative-1.15 - SEEK at a stale topology version](consumer/positions/1.15-negative-seek-stale-topology-version.md) - a `topology_version` that differs from the subscription's → `412 Failed Precondition` (`topology_version_mismatch`) with no version or assignment in the body; nothing is seeded, and the client re-reads the subscription and re-seeks.
 - [positive-1.16 - SEEK after a join-triggered rebalance](consumer/positions/1.16-positive-seek-after-join-rebalance.md) - a SEEK at the version observed before another member JOINed → `412`; after re-reading the subscription, the re-seek of a kept partition at the current `topology_version` → `200`.
 - [positive-1.17 - SEEK after a leave-triggered rebalance](consumer/positions/1.17-positive-seek-after-leave-rebalance.md) - a SEEK at the version observed before a member LEAVEs → `412`; after re-reading the subscription, the re-seek of a partition it already held at the current `topology_version` → `200`.
+- [negative-1.18 - SEEK by another principal](consumer/positions/1.18-negative-seek-subscription-not-owned.md) - a principal that did not JOIN the subscription, even one of its tenant, SEEKs it → `403 Permission Denied` (`SubscriptionNotOwned`) before the open-stream check; no cursor is written.
+- [positive-1.19 - SEEK fallback resolves strictly](consumer/positions/1.19-positive-seek-fallback-resolves-strictly.md) - an integer `value` with a `fallback` in range → `200` with `value`; out of range → the same `400 Invalid Argument` (`OffsetOutOfRange`) as without it (applying the fallback is not yet implemented, tracked in #6103).
+- [negative-1.20 - SEEK fallback or value invalid](consumer/positions/1.20-negative-seek-fallback-invalid.md) - a `fallback` next to a sentinel, a `fallback` that is neither `"earliest"` nor `"latest"`, or a `value` that is none of the accepted forms → `400 Invalid Argument` (`InvalidSeekValue`); no cursor is written and no body quotes its input.
 
 #### consumer/stream/ — `GET /v1/events:stream`, `GET /v1/events:sse`
 - [positive-1.1 — Multipart frames](consumer/stream/1.01-positive-stream-multipart-frames.md) — `GET /v1/events:stream` → `200 multipart/mixed`; `event`, `heartbeat`, `advisory`, `topology` frame kinds.
@@ -278,6 +286,7 @@ Multiple consumer instances share a group by JOINing with the same `consumer_gro
 - [negative-1.8 - Event too large](producer/single/1.08-negative-event-too-large.md) - encoding over 60 KiB → `413 Content Too Large` (`event_too_large`); nothing is admitted.
 - [negative-1.9 - Partition key too long](producer/single/1.09-negative-partition-key-too-long.md) - resolved partition key over 1024 bytes → `400 Invalid Argument` (`partition_key_too_long`); nothing is admitted.
 - [negative-1.13 - Nil event tenant](producer/single/1.13-negative-publish-nil-tenant.md) - an event whose `subject_tenant` is the nil UUID → `400 Invalid Argument` (`InvalidTenant`) before any authorization call; nothing is admitted.
+- [negative-1.20 - SEEK fallback or value invalid](consumer/positions/1.20-negative-seek-fallback-invalid.md) - a `fallback` next to `"latest"`, a `fallback` of `by_duration:PT1H`, or a `value` of `yesterday` → `400 Invalid Argument` (`InvalidSeekValue`); nothing is seeded.
 - [negative-1.2 — Mixed-topic batch](producer/batch/1.02-negative-mixed-topic-batch.md) — batch events span different topics → `400 Invalid Argument`.
 - [negative-1.3 - Batch too large](producer/batch/1.03-negative-batch-too-large.md) - over 100 events or 1 MiB → `413 Content Too Large`.
 - [negative-1.4 — Batch late validation failure](producer/batch/1.04-negative-batch-late-validation-failure.md) — later invalid event rejects whole batch → `422 Invalid Argument`.

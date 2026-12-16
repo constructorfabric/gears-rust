@@ -418,10 +418,12 @@ class BrokerFake {
       }
       const values = [];
       for (const entry of perPartition) {
-        // `PositionEntryDto` (`dto.rs:604-611`, `deny_unknown_fields`) with
-        // the untagged `SeekValueDto` (`dto.rs:558-564`): a bare integer
-        // (`Exact`) or a string (`Sentinel`); an object or a boolean matches
-        // neither arm, a non-integer is no `i64` - all extractor `422`s.
+        // `PositionEntryDto` (`deny_unknown_fields`) with the untagged
+        // `SeekValueDto`: a bare integer (`Exact`) or a string (`Sentinel`);
+        // an object or a boolean matches neither arm, a non-integer is no
+        // `i64` - all extractor `422`s.
+        // The fake refuses `fallback` too, since the page never sends it (the
+        // server accepts it).
         if (
           typeof entry !== "object" ||
           entry === null ||

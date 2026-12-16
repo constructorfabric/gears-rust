@@ -1931,6 +1931,8 @@ paths:
                     desired starting position. Values are either an integer
                     (last-processed offset), or one of the string sentinels
                     "earliest", "latest", or "at:<ISO-8601>" (e.g., "at:2026-06-14T10:00:00Z").
+                    An entry may also carry `fallback` (`"earliest"` or `"latest"`) next to an integer
+                    `value`.
                     A partition listed more than once under one topic ends at its last entry's
                     position: entries for the same partition are written in request order. Each
                     entry in a topic's array is still checked, and the response lists one resolved
@@ -1943,6 +1945,17 @@ paths:
                       additionalProperties: false
                       properties:
                         partition: { type: integer, format: int32, minimum: 0 }
+                        fallback:
+                          type: string
+                          enum: ["earliest", "latest"]
+                          description: |
+                            Optional; allowed only next to an integer `value`. A `fallback` next to
+                            `"earliest"`, `"latest"` or `"at:<ISO-8601>"` is refused `400 InvalidSeekValue`
+                            and the whole request writes nothing. The integer is still resolved strictly:
+                            in range, the cursor is `value`; out of range, the answer is the same
+                            `400 OffsetOutOfRange` as without a `fallback`. Applying the fallback to an
+                            out-of-range integer is not yet implemented, tracked in #6103. The SDK
+                            consumer does not send it.
                         value:
                           oneOf:
                             - type: integer
@@ -1955,13 +1968,14 @@ paths:
                               pattern: "^at:.+"
                               description: |
                                 Timestamp sentinel. "at:<ISO-8601>" resolves to the offset of the
-                                first event whose occurred_at >= timestamp. Boundary behaviour:
+                                first event the broker stored (sequence_time) at or after timestamp;
+                                the producer's occurred_at never moves a position. Boundary behaviour:
                                 before retention floor -> retention floor offset; beyond the head -> the head (the last stored event's sequence).
             example:
               topology_version: 3
               positions:
                 "gts.cf.core.events.topic.v1~example.orders.v1":
-                  - { partition: 0, value: 41 }
+                  - { partition: 0, value: 41, fallback: "latest" }
                   - { partition: 1, value: "earliest" }
                   - { partition: 2, value: "at:2026-06-14T10:00:00Z" }
       responses:
@@ -2003,7 +2017,11 @@ paths:
             object that names the same topic key more than once (`InvalidBody`); a string
             `value` that is none of `"earliest"`, `"latest"` or `"at:<ISO-8601>"`
             (`InvalidSeekValue`), or an `at:` value whose timestamp does not parse as
-            RFC 3339 (`InvalidTimestamp`); or an integer `value` outside its partition's
+            RFC 3339 (`InvalidTimestamp`); a `fallback` that is neither `"earliest"` nor
+            `"latest"` (`InvalidSeekValue`, answered by the handler before the call), or a
+            `fallback` next to a `value` that is not an integer (`InvalidSeekValue`, the first
+            check of the broker call: before the nil-caller `403`, any read and any PDP call, so a
+            nil caller sending that combination gets `400`); or an integer `value` outside its partition's
             valid range (`OffsetOutOfRange`: one `positions` field violation per offending
             entry, naming its topic and partition, with reason `below_retention_floor` or
             `above_high_water_mark`). A body that is not valid JSON answers a generic `400`
