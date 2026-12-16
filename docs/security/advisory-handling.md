@@ -159,7 +159,11 @@ admin performs the merge once both are in place. A report that records a
 failed check is not a pass: the check is corrected and a fresh report posted
 before the merge. A report covers the fork pull request head it was run on:
 a commit pushed after it was posted means the checklist runs again and a
-fresh report is posted before the merge. The report speaks for the `main` it
+fresh report is posted before the merge. The approval covers the same head:
+a commit pushed after the review means the maintainer reviewer reviews and
+approves again before the merge — GitHub's dismissal of stale approvals is a
+branch-protection rule, and the merge enforces none ([GitHub
+docs][gh-fork-merge]). The report speaks for the `main` it
 ran against: when an
 affected crate's manifest version on `main` changed after it was posted — a
 Release PR merging, for one — checklist 9 runs again before the merge
