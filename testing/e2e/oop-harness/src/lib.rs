@@ -2,9 +2,10 @@
 //!
 //! The crate owns everything that is not specific to one gear: choosing the
 //! executables under test, allocating loopback ports, spawning and supervising
-//! child processes, capturing their logs, and polling readiness with a bounded
-//! deadline. A gear keeps only its own configuration and assertions in a thin layer
-//! on top. See the crate `README.md` for the extension recipe.
+//! child processes, capturing their logs, polling readiness with a bounded
+//! deadline, and describing a [`topology`] of several executables. A gear keeps
+//! only its own configuration and assertions in a thin layer on top. See the crate
+//! `README.md` for the extension recipe.
 //!
 //! The helpers poll with a deadline instead of sleeping for a fixed time.
 //! Listening on loopback, on addresses from [`ports`], is a convention for the
@@ -23,6 +24,8 @@ pub mod poll;
 pub mod ports;
 pub mod process;
 pub mod readiness;
+pub mod topology;
 
 pub use home::Home;
 pub use process::{Process, ProcessOptions};
+pub use topology::{Context, NodeSpec, Running, Topology};
