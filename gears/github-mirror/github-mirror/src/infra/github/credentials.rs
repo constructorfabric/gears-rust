@@ -152,16 +152,14 @@ impl CredentialClients {
             .ok_or_else(|| DomainError::Validation {
                 field: "credential_key".to_owned(),
                 message: format!(
-                    "the credential store holds no secret `{}` the caller can read",
-                    key
+                    "the credential store holds no secret `{key}` the caller can read"
                 ),
             })?;
         if matches!(found.sharing, SharingMode::Private) {
             return Err(DomainError::Validation {
                 field: "credential_key".to_owned(),
                 message: format!(
-                    "the secret `{}` is private to its owner; a sync needs a secret shared with the tenant",
-                    key
+                    "the secret `{key}` is private to its owner; a sync needs a secret shared with the tenant"
                 ),
             });
         }
@@ -171,8 +169,7 @@ impl CredentialClients {
             .ok_or_else(|| DomainError::Validation {
                 field: "credential_key".to_owned(),
                 message: format!(
-                    "the secret `{}` is empty or not text, so it holds no GitHub token",
-                    key
+                    "the secret `{key}` is empty or not text, so it holds no GitHub token"
                 ),
             })?;
         Ok(SecretString::new(token))

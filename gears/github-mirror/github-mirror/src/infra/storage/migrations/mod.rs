@@ -6,6 +6,7 @@ pub mod m0002_artifacts;
 pub mod m0003_credential_binding;
 pub mod m0004_credential_key_pending;
 pub mod m0005_session_terms;
+pub mod m0006_drop_repo_sync_status;
 
 async fn run_schema(
     manager: &SchemaManager<'_>,
@@ -43,6 +44,33 @@ async fn drop_tables(manager: &SchemaManager<'_>, tables: &[&str]) -> Result<(),
     Ok(())
 }
 
+async fn add_column(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &str,
+    column_type: &str,
+) -> Result<(), DbErr> {
+    if !manager.has_column(table, column).await? {
+        manager
+            .get_connection()
+            .execute_unprepared(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {column_type}"
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn drop_column(manager: &SchemaManager<'_>, table: &str, column: &str) -> Result<(), DbErr> {
+    if manager.has_column(table, column).await? {
+        manager
+            .get_connection()
+            .execute_unprepared(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+            .await?;
+    }
+    Ok(())
+}
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -54,6 +82,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0003_credential_binding::Migration),
             Box::new(m0004_credential_key_pending::Migration),
             Box::new(m0005_session_terms::Migration),
+            Box::new(m0006_drop_repo_sync_status::Migration),
         ]
     }
 }

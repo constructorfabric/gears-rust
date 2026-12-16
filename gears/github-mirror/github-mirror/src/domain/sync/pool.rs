@@ -237,7 +237,6 @@ mod tests {
             telemetry_file: None,
             max_concurrent_tasks: None,
             access_scope: AccessScope::default(),
-            credential_key: None,
             credential_key_is_candidate: false,
             github: None,
             claim: None,

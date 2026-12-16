@@ -107,7 +107,9 @@ async fn first_github_request(
     gear.init(&ctx).await.expect("init must succeed");
     let service = hub.get::<Service>().expect("init registers the service");
     let caller = common::caller();
-    service.rate_limit(&caller, Some("github-token".to_owned())).await
+    service
+        .rate_limit(&caller, Some("github-token".to_owned()))
+        .await
 }
 
 fn rate_limit_body() -> serde_json::Value {

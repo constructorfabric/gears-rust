@@ -69,10 +69,7 @@ impl PagedIssues {
 /// Two pages: the first half with a `next` cursor, then the second half plus
 /// a repeat of a page-one issue, as GitHub does when the list shifts under the
 /// walk.
-fn two_pages(
-    page_from: Option<&str>,
-    mut full: IssueListing,
-) -> Result<IssueListing, DomainError> {
+fn two_pages(page_from: Option<&str>, mut full: IssueListing) -> Result<IssueListing, DomainError> {
     let second = full.issues.split_off(full.issues.len().div_euclid(2));
     let first = std::mem::take(&mut full.issues);
     match page_from {

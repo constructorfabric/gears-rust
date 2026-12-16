@@ -54,7 +54,8 @@ fn session_record(id: Uuid, status: SessionStatus, created_at: &str) -> SyncSess
         updated_at: None,
         scope: None,
         since: None,
-        credential_key_candidate: None,
+        credential_key: None,
+        credential_key_is_candidate: false,
     }
 }
 

@@ -22941,7 +22941,7 @@
             ]
           },
           "last_session_id": {
-            "description": "The run that last wrote this row.",
+            "description": "The newest sync session the queue accepted for the repository.",
             "type": [
               "string",
               "null"

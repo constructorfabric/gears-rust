@@ -33,9 +33,9 @@ use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmIssueRepository, SeaOrmIssueTimelineRepository, SeaOrmLabelRepository,
     SeaOrmMilestoneRepository, SeaOrmPullRequestCommitRepository, SeaOrmPullRequestFileRepository,
     SeaOrmPullRequestRepository, SeaOrmReleaseRepository, SeaOrmRepoRepository,
-    SeaOrmRepoSyncStatusRepository, SeaOrmReviewCommentRepository, SeaOrmReviewRepository,
-    SeaOrmReviewThreadRepository, SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository,
-    SeaOrmSyncWriter, SeaOrmTagRepository, SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository,
+    SeaOrmReviewCommentRepository, SeaOrmReviewRepository, SeaOrmReviewThreadRepository,
+    SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository, SeaOrmSyncWriter,
+    SeaOrmTagRepository, SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository,
     SeaOrmWorkflowRunRepository,
 };
 use toolkit::api::canonical_prelude::CanonicalError;
@@ -606,7 +606,6 @@ pub fn build_service(
         Arc::new(SeaOrmCheckRunRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmIssueTimelineRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmSyncSessionRepository::new(Arc::clone(&db))),
-        Arc::new(SeaOrmRepoSyncStatusRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmActiveSyncRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmSyncWriter::new(Arc::clone(&db))),
         Arc::new(SeaOrmEntityFingerprintRepository::new(Arc::clone(&db))),

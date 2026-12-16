@@ -55,7 +55,8 @@ fn session_with(id: Uuid, scope: Option<ScopeConfig>) -> SyncSessionRecord {
         updated_at: None,
         scope,
         since: None,
-        credential_key_candidate: None,
+        credential_key: None,
+        credential_key_is_candidate: false,
     }
 }
 

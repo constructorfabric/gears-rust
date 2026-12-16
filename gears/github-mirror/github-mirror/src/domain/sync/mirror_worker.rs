@@ -33,7 +33,7 @@ use crate::domain::ports::github::{
 };
 use crate::domain::repo::{
     CommitRecord, ContributorRecord, IssueRecord, PullRequestRecord, PullRequestRepository,
-    RepoSyncStatusRepository, SyncWriter, WorkflowRunRecord,
+    SyncSessionRepository, SyncWriter, WorkflowRunRecord,
 };
 use crate::domain::scope::{CollectionMode, ScopeConfig};
 
@@ -232,37 +232,36 @@ impl RunState {
 /// read it with that credential (gears-rust#5970).
 #[domain_model]
 pub struct CredentialBinding {
-    pub repo_sync_status: Arc<dyn RepoSyncStatusRepository>,
-    /// The scope the run-status row is written in.
+    pub sync_sessions: Arc<dyn SyncSessionRepository>,
+    /// The scope the session row is written in.
     pub scope: AccessScope,
-    /// The credential-store key the repository is bound to.
-    pub credential_key: String,
+    /// The session whose `credential_key` the repository is bound to.
+    pub session_id: Uuid,
 }
 
 impl CredentialBinding {
-    /// Bind `repo_full_name` to the credential.
+    /// Bind `repo_full_name` to the session's credential.
     ///
     /// # Errors
-    /// As the run-status table answers, and `Internal` when it holds no row
-    /// for the repository: the sync was claimed with one, so a missing row
-    /// is a bug or a concurrent delete, and the run must not go on as if the
-    /// repository were bound.
+    /// As the session table answers, and `Internal` when it holds no row for
+    /// the session: a missing row is a bug or a concurrent delete, and the run
+    /// must not go on as if the repository were bound.
     pub async fn write(&self, repo_full_name: &str) -> Result<(), DomainError> {
         let bound = self
-            .repo_sync_status
-            .save_credential_key(&self.scope, repo_full_name, &self.credential_key)
+            .sync_sessions
+            .bind_credential_key(&self.scope, self.session_id)
             .await?;
         if bound {
             return Ok(());
         }
         if self
-            .repo_sync_status
-            .find(&self.scope, repo_full_name)
+            .sync_sessions
+            .find_by_id(&self.scope, self.session_id)
             .await?
             .is_none()
         {
             return Err(DomainError::internal(format!(
-                "no run status for {repo_full_name} to bind its credential to"
+                "no session for {repo_full_name} to bind its credential to"
             )));
         }
         Ok(())

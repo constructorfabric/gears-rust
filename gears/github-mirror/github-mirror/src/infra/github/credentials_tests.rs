@@ -106,20 +106,10 @@ async fn the_map_stays_within_its_bound_dropping_the_client_used_longest_ago() {
 async fn two_keys_to_one_token_share_its_client() {
     let clients = clients_over(store(&[("first", "ghp_same"), ("second", "ghp_same")]), 4);
 
-    clients
-        .client_for(&caller(), "first")
-        .await
-        .unwrap();
-    clients
-        .client_for(&caller(), "second")
-        .await
-        .unwrap();
+    clients.client_for(&caller(), "first").await.unwrap();
+    clients.client_for(&caller(), "second").await.unwrap();
 
-    assert_eq!(
-        clients.len(),
-        1,
-        "GitHub budgets per token, not per key"
-    );
+    assert_eq!(clients.len(), 1, "GitHub budgets per token, not per key");
 }
 
 #[tokio::test]

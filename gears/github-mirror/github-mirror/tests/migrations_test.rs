@@ -43,7 +43,6 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         "gm_sync_sessions",
         "gm_sync_watermarks",
         "gm_entity_fingerprints",
-        "gm_repo_sync_status",
         "gm_http_cache",
         "gm_logical_conversations",
     ] {
@@ -112,11 +111,6 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         ("gm_entity_fingerprints", "child_counts_hash"),
         ("gm_entity_fingerprints", "last_refined_at"),
         ("gm_entity_fingerprints", "refinement_status"),
-        ("gm_repo_sync_status", "repo_full_name"),
-        ("gm_repo_sync_status", "repo_id"),
-        ("gm_repo_sync_status", "status"),
-        ("gm_repo_sync_status", "last_session_id"),
-        ("gm_repo_sync_status", "last_synced_at"),
         ("gm_http_cache", "cache_key"),
         ("gm_http_cache", "url"),
         ("gm_http_cache", "status"),
@@ -138,7 +132,6 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         "gm_sync_sessions",
         "gm_sync_watermarks",
         "gm_entity_fingerprints",
-        "gm_repo_sync_status",
         "gm_http_cache",
         "gm_logical_conversations",
     ] {
@@ -229,43 +222,60 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
         .expect("in-memory database must connect");
     Migrator::up(&conn, None).await.expect("up must succeed");
     let manager = SchemaManager::new(&conn);
+    let session_columns = [
+        "scope_json",
+        "since",
+        "credential_key",
+        "credential_key_is_candidate",
+    ];
 
-    for table in ["gm_repo_sync_status", "gm_active_syncs"] {
+    assert!(
+        manager
+            .has_column("gm_active_syncs", "credential_key")
+            .await
+            .unwrap(),
+        "gm_active_syncs.credential_key must exist after up()"
+    );
+    for column in session_columns {
         assert!(
-            manager.has_column(table, "credential_key").await.unwrap(),
-            "{table}.credential_key must exist after up()"
-        );
-    }
-    for column in ["scope_json", "since", "credential_key_candidate"] {
-        assert!(
-            manager.has_column("gm_sync_sessions", column).await.unwrap(),
+            manager
+                .has_column("gm_sync_sessions", column)
+                .await
+                .unwrap(),
             "gm_sync_sessions.{column} must exist after up()"
         );
     }
     assert!(
-        !manager
-            .has_column("gm_repo_sync_status", "credential_key_pending")
-            .await
-            .unwrap(),
-        "m0005 moves credential_key_pending off gm_repo_sync_status"
+        !manager.has_table("gm_repo_sync_status").await.unwrap(),
+        "m0006 drops gm_repo_sync_status"
     );
 
     Migrator::down(&conn, Some(1))
         .await
-        .expect("m0005 must roll back");
-    assert!(
-        manager
-            .has_column("gm_repo_sync_status", "credential_key_pending")
-            .await
-            .unwrap(),
-        "m0005's down() must put credential_key_pending back on gm_repo_sync_status"
-    );
-    for column in ["scope_json", "since", "credential_key_candidate"] {
+        .expect("m0006 must roll back");
+    for column in ["credential_key", "credential_key_pending"] {
         assert!(
-            !manager.has_column("gm_sync_sessions", column).await.unwrap(),
+            manager
+                .has_column("gm_repo_sync_status", column)
+                .await
+                .unwrap(),
+            "m0006's down() must put gm_repo_sync_status.{column} back"
+        );
+    }
+
+    Migrator::down(&conn, Some(1))
+        .await
+        .expect("m0005 must roll back");
+    for column in session_columns {
+        assert!(
+            !manager
+                .has_column("gm_sync_sessions", column)
+                .await
+                .unwrap(),
             "gm_sync_sessions.{column} must be gone after m0005's down()"
         );
     }
+
     Migrator::down(&conn, Some(1))
         .await
         .expect("m0004 must roll back");
@@ -309,7 +319,7 @@ async fn the_credential_binding_migration_carries_on_after_a_partial_run() {
         .await
         .expect("the column must add");
 
-    Migrator::up(&conn, None)
+    Migrator::up(&conn, Some(1))
         .await
         .expect("the retry must carry on past the column it already added");
     let manager = SchemaManager::new(&conn);

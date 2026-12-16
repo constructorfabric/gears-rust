@@ -942,7 +942,13 @@ mod tests {
     #[tokio::test]
     async fn answers_older_than_the_window_are_dropped() {
         let ctrl = RateLimitController::new();
-        answered(&ctrl, 57, Duration::from_millis(1_500), Duration::from_secs(61)).await;
+        answered(
+            &ctrl,
+            57,
+            Duration::from_millis(1_500),
+            Duration::from_secs(61),
+        )
+        .await;
         assert_eq!(ctrl.answer_room_wait(2).await, None);
         assert!(ctrl.inner.lock().await.answers.is_empty());
     }

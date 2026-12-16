@@ -37,8 +37,8 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::repo::{
     ActiveSyncRecord, ActiveSyncRepository, EntityFingerprintRecord, EntityFingerprintRepository,
-    RepoRunStatus, RepoSyncStatusRecord, RepoSyncStatusRepository, SessionStatus,
-    SyncSessionRecord, SyncSessionRepository, SyncWatermarkRecord, SyncWatermarkRepository,
+    SessionStatus, SyncSessionRecord, SyncSessionRepository, SyncWatermarkRecord,
+    SyncWatermarkRepository,
 };
 use crate::domain::repo::{
     ArtifactRecord, ArtifactRepository, BranchRecord, BranchRepository, CheckRunRecord,
@@ -93,7 +93,6 @@ use super::entity::pull_request_commits::{self, Entity as PullRequestCommitEntit
 use super::entity::pull_request_files::{self, Entity as PullRequestFileEntity};
 use super::entity::pull_requests::{self, Entity as PullRequestEntity};
 use super::entity::releases::{self, Entity as ReleaseEntity};
-use super::entity::repo_sync_status::{self, Entity as RepoSyncStatusEntity};
 use super::entity::repositories::{self, Entity as RepoEntity};
 use super::entity::review_comments::{self, Entity as ReviewCommentEntity};
 use super::entity::review_threads::{self, Entity as ReviewThreadEntity};
@@ -5553,16 +5552,6 @@ impl SyncWriter for SeaOrmSyncWriter {
                             .await
                             .map_err(map_scope_error)?
                             .rows_affected;
-                    removed += RepoSyncStatusEntity::delete_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(sea_orm::Condition::all().add(
-                            repo_sync_status::Column::RepoFullName.eq(repo_full_name.as_str()),
-                        ))
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_error)?
-                        .rows_affected;
                     removed += RepoEntity::delete_many()
                         .secure()
                         .scope_with(&scope)
@@ -5852,51 +5841,10 @@ fn url_below_any(url_prefixes: &[&str]) -> sea_orm::Condition {
     matching
 }
 
-pub struct SeaOrmRepoSyncStatusRepository {
-    db: Arc<DbProvider>,
-}
-
-impl SeaOrmRepoSyncStatusRepository {
-    #[must_use]
-    pub fn new(db: Arc<DbProvider>) -> Self {
-        Self { db }
-    }
-}
-
 fn parse_stored<T: std::str::FromStr>(kind: &str, raw: &str) -> Result<T, DomainError> {
     raw.parse().map_err(|_| {
         DomainError::internal(format!("stored {kind} {raw:?} is not one this build knows"))
     })
-}
-
-fn repo_sync_status_active_model(
-    tenant_id: Uuid,
-    r: &RepoSyncStatusRecord,
-) -> repo_sync_status::ActiveModel {
-    repo_sync_status::ActiveModel {
-        tenant_id: ActiveValue::Set(tenant_id),
-        repo_full_name: ActiveValue::Set(r.repo_full_name.clone()),
-        repo_id: ActiveValue::Set(r.repo_id),
-        status: ActiveValue::Set(r.status.as_str().to_owned()),
-        last_session_id: ActiveValue::Set(r.last_session_id),
-        last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
-        credential_key: ActiveValue::Set(r.credential_key.clone()),
-    }
-}
-
-impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
-    type Error = DomainError;
-
-    fn try_from(m: repo_sync_status::Model) -> Result<Self, DomainError> {
-        Ok(Self {
-            repo_full_name: m.repo_full_name,
-            repo_id: m.repo_id,
-            status: parse_stored("repository run status", &m.status)?,
-            last_session_id: m.last_session_id,
-            last_synced_at: m.last_synced_at,
-            credential_key: m.credential_key,
-        })
-    }
 }
 
 fn readable_sync_scope(repo_full_name: &str, raw: Option<&str>) -> Option<ScopeConfig> {
@@ -5922,144 +5870,6 @@ fn readable_sync_since(repo_full_name: &str, raw: Option<&str>) -> Option<chrono
         })
         .ok()
         .map(|at| at.with_timezone(&Utc))
-}
-
-#[async_trait]
-impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
-    async fn upsert(
-        &self,
-        scope: &AccessScope,
-        tenant_id: Uuid,
-        record: RepoSyncStatusRecord,
-    ) -> Result<RepoSyncStatusRecord, DomainError> {
-        let conn = self.db.conn()?;
-        let on_conflict = SecureOnConflict::<RepoSyncStatusEntity>::columns([
-            repo_sync_status::Column::TenantId,
-            repo_sync_status::Column::RepoFullName,
-        ])
-        .update_columns([
-            repo_sync_status::Column::RepoId,
-            repo_sync_status::Column::Status,
-            repo_sync_status::Column::LastSessionId,
-            repo_sync_status::Column::LastSyncedAt,
-            repo_sync_status::Column::CredentialKey,
-        ])
-        .map_err(map_scope_error)?;
-
-        let model = repo_sync_status_active_model(tenant_id, &record);
-        RepoSyncStatusEntity::insert(model.clone())
-            .secure()
-            .scope_with_model(scope, &model)
-            .map_err(map_scope_error)?
-            .on_conflict(on_conflict)
-            .exec(&conn)
-            .await
-            .map_err(map_scope_error)?;
-
-        Ok(record)
-    }
-
-    async fn find(
-        &self,
-        scope: &AccessScope,
-        repo_full_name: &str,
-    ) -> Result<Option<RepoSyncStatusRecord>, DomainError> {
-        let conn = self.db.conn()?;
-        let row = RepoSyncStatusEntity::find()
-            .secure()
-            .scope_with(scope)
-            .filter(
-                sea_orm::Condition::all()
-                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name)),
-            )
-            .one(&conn)
-            .await
-            .map_err(map_scope_error)?;
-
-        row.map(TryInto::try_into).transpose()
-    }
-
-    async fn complete_if_last_session(
-        &self,
-        scope: &AccessScope,
-        repo_full_name: &str,
-        session_id: Uuid,
-        repo_id: Option<i64>,
-        synced_at: &str,
-    ) -> Result<bool, DomainError> {
-        let conn = self.db.conn()?;
-        let mut update = RepoSyncStatusEntity::update_many()
-            .secure()
-            .scope_with(scope)
-            .filter(
-                sea_orm::Condition::all()
-                    .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name))
-                    .add(repo_sync_status::Column::LastSessionId.eq(session_id)),
-            )
-            .col_expr(
-                repo_sync_status::Column::Status,
-                Expr::value(RepoRunStatus::Complete.as_str()),
-            )
-            .col_expr(
-                repo_sync_status::Column::LastSyncedAt,
-                Expr::value(synced_at),
-            );
-        if let Some(repo_id) = repo_id {
-            update = update.col_expr(repo_sync_status::Column::RepoId, Expr::value(repo_id));
-        }
-        let result = update.exec(&conn).await.map_err(map_scope_error)?;
-        Ok(result.rows_affected > 0)
-    }
-
-    async fn save_credential_key(
-        &self,
-        scope: &AccessScope,
-        repo_full_name: &str,
-        credential_key: &str,
-    ) -> Result<bool, DomainError> {
-        let conn = self.db.conn()?;
-        let result = RepoSyncStatusEntity::update_many()
-            .secure()
-            .scope_with(scope)
-            .filter(repo_sync_status::Column::RepoFullName.eq(repo_full_name))
-            .col_expr(
-                repo_sync_status::Column::CredentialKey,
-                Expr::value(credential_key.to_owned()),
-            )
-            .exec(&conn)
-            .await
-            .map_err(map_scope_error)?;
-        Ok(result.rows_affected > 0)
-    }
-
-    async fn list(
-        &self,
-        scope: &AccessScope,
-        status: Option<RepoRunStatus>,
-        after: Option<&str>,
-        limit: u64,
-    ) -> Result<Vec<RepoSyncStatusRecord>, DomainError> {
-        let conn = self.db.conn()?;
-        let mut condition = sea_orm::Condition::all();
-        if let Some(status) = status {
-            condition = condition.add(repo_sync_status::Column::Status.eq(status.as_str()));
-        }
-        if let Some(after) = after {
-            condition = condition.add(repo_sync_status::Column::RepoFullName.gt(after));
-        }
-
-        let rows = RepoSyncStatusEntity::find()
-            .secure()
-            .scope_with(scope)
-            .filter(condition)
-            .order_by(repo_sync_status::Column::RepoFullName, Order::Asc)
-            .limit(limit)
-            .all(&conn)
-            .await
-            .map_err(map_scope_error)?;
-
-        rows.into_iter().map(TryInto::try_into).collect()
-    }
 }
 
 pub struct SeaOrmSyncSessionRepository {
@@ -6098,7 +5908,8 @@ fn sync_session_active_model(
         updated_at: ActiveValue::Set(r.updated_at.clone()),
         scope_json: ActiveValue::Set(scope_json),
         since: ActiveValue::Set(r.since.map(|at| at.to_rfc3339())),
-        credential_key_candidate: ActiveValue::Set(r.credential_key_candidate.clone()),
+        credential_key: ActiveValue::Set(r.credential_key.clone()),
+        credential_key_is_candidate: ActiveValue::Set(r.credential_key_is_candidate),
     })
 }
 
@@ -6123,7 +5934,8 @@ impl TryFrom<sync_sessions::Model> for SyncSessionRecord {
             updated_at: m.updated_at,
             scope,
             since,
-            credential_key_candidate: m.credential_key_candidate,
+            credential_key: m.credential_key,
+            credential_key_is_candidate: m.credential_key_is_candidate,
         })
     }
 }
@@ -6211,6 +6023,101 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             .map_err(map_scope_error)?;
 
         row.map(TryInto::try_into).transpose()
+    }
+
+    async fn find_latest_complete(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+    ) -> Result<Option<SyncSessionRecord>, DomainError> {
+        let conn = self.db.conn()?;
+        let row = SyncSessionEntity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(
+                sea_orm::Condition::all()
+                    .add(sync_sessions::Column::RepoFullName.eq(repo_full_name))
+                    .add(sync_sessions::Column::Status.eq(SessionStatus::Complete.as_str())),
+            )
+            .order_by(sync_sessions::Column::CreatedAt, Order::Desc)
+            .order_by(sync_sessions::Column::Id, Order::Desc)
+            .one(&conn)
+            .await
+            .map_err(map_scope_error)?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn find_latest_bound(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+    ) -> Result<Option<SyncSessionRecord>, DomainError> {
+        let conn = self.db.conn()?;
+        let row = SyncSessionEntity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(
+                sea_orm::Condition::all()
+                    .add(sync_sessions::Column::RepoFullName.eq(repo_full_name))
+                    .add(sync_sessions::Column::CredentialKeyIsCandidate.eq(false)),
+            )
+            .order_by(sync_sessions::Column::CreatedAt, Order::Desc)
+            .order_by(sync_sessions::Column::Id, Order::Desc)
+            .one(&conn)
+            .await
+            .map_err(map_scope_error)?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
+    async fn bind_credential_key(
+        &self,
+        scope: &AccessScope,
+        session_id: Uuid,
+    ) -> Result<bool, DomainError> {
+        let conn = self.db.conn()?;
+        let result = SyncSessionEntity::update_many()
+            .secure()
+            .scope_with(scope)
+            .filter(sea_orm::Condition::all().add(sync_sessions::Column::Id.eq(session_id)))
+            .col_expr(
+                sync_sessions::Column::CredentialKeyIsCandidate,
+                Expr::value(false),
+            )
+            .exec(&conn)
+            .await
+            .map_err(map_scope_error)?;
+        Ok(result.rows_affected > 0)
+    }
+
+    async fn list_repo_names(
+        &self,
+        scope: &AccessScope,
+        after: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<String>, DomainError> {
+        let conn = self.db.conn()?;
+        let mut condition = sea_orm::Condition::all();
+        if let Some(after) = after {
+            condition = condition.add(sync_sessions::Column::RepoFullName.gt(after));
+        }
+        let rows: Vec<RepoName> = SyncSessionEntity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(condition)
+            .order_by(sync_sessions::Column::RepoFullName, Order::Asc)
+            .project_all(&conn, |select| {
+                select
+                    .select_only()
+                    .column(sync_sessions::Column::RepoFullName)
+                    .distinct()
+                    .limit(limit)
+                    .into_model::<RepoName>()
+            })
+            .await
+            .map_err(map_scope_error)?;
+        Ok(rows.into_iter().map(|row| row.repo_full_name).collect())
     }
 
     async fn record_heartbeat(
@@ -6906,6 +6813,11 @@ fn conversation_from_model(m: logical_conversations::Model) -> LogicalConversati
 #[derive(sea_orm::FromQueryResult)]
 struct ParentNumber {
     number: i64,
+}
+
+#[derive(sea_orm::FromQueryResult)]
+struct RepoName {
+    repo_full_name: String,
 }
 
 #[derive(sea_orm::FromQueryResult)]

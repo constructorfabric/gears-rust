@@ -8,10 +8,11 @@
 //! sync, and no other token is tried.
 //!
 //! A credential a request names is kept on the sync's session
-//! (`gm_sync_sessions.credential_key_candidate`). Discovery binds it
-//! (`gm_repo_sync_status.credential_key`) once it has read the repository
-//! with it, before any later phase runs; a binding that cannot be written
-//! fails the sync. A sync that took its credential from the binding writes
+//! (`gm_sync_sessions.credential_key`) as a candidate
+//! (`credential_key_is_candidate`). Discovery binds it, clearing the flag,
+//! once it has read the repository with it, before any later phase runs; a
+//! binding that cannot be written fails the sync. The repository is bound to
+//! the key of its newest session that is not a candidate. A sync that took its credential from the binding writes
 //! nothing. A later sync that names no credential keeps using the bound one,
 //! so a repository a tenant bound to its own credential is never read without
 //! it, and one not bound syncs without a token, so a secret GitHub refused is
@@ -22,6 +23,7 @@
 use std::sync::Arc;
 
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
 use super::{EnqueueScopes, Service, actions};
 use crate::domain::error::DomainError;
@@ -45,7 +47,7 @@ impl Service {
     /// none, for no token.
     ///
     /// # Errors
-    /// `Forbidden` and `Database` as the run-status table answers.
+    /// `Forbidden` and `Database` as the session table answers.
     pub(super) async fn sync_credential_key(
         &self,
         scopes: &EnqueueScopes,
@@ -56,10 +58,10 @@ impl Service {
             return Ok(requested);
         }
         Ok(self
-            .repo_sync_status
-            .find(&scopes.repo_status, repo_full_name)
+            .sync_sessions
+            .find_latest_bound(&scopes.session, repo_full_name)
             .await?
-            .and_then(|status| status.credential_key))
+            .and_then(|session| session.credential_key))
     }
 
     /// The client that reads GitHub with the secret stored under
@@ -94,25 +96,25 @@ impl Service {
         github.map_or_else(|| Arc::clone(&self.github), Arc::clone)
     }
 
-    /// What Discovery writes once `credential_key` has read the repository,
-    /// so later syncs keep using it; `None` for no token, and for a key the
-    /// request did not name, which binds nothing.
+    /// What Discovery writes once the session's candidate key has read the
+    /// repository, so later syncs keep using it; `None` without a session,
+    /// and for a key that is not a candidate, which binds nothing.
     ///
     /// # Errors
-    /// `Forbidden` and the like when the caller may not write the run status.
+    /// `Forbidden` and the like when the caller may not write the session.
     pub(super) async fn credential_binding(
         &self,
         ctx: &SecurityContext,
-        credential_key: Option<&str>,
+        session_id: Option<Uuid>,
         credential_key_is_candidate: bool,
     ) -> Result<Option<CredentialBinding>, DomainError> {
-        let Some(credential_key) = credential_key.filter(|_| credential_key_is_candidate) else {
+        let Some(session_id) = session_id.filter(|_| credential_key_is_candidate) else {
             return Ok(None);
         };
         Ok(Some(CredentialBinding {
-            repo_sync_status: Arc::clone(&self.repo_sync_status),
-            scope: self.repo_status_scope(ctx, actions::UPSERT).await?,
-            credential_key: credential_key.to_owned(),
+            sync_sessions: Arc::clone(&self.sync_sessions),
+            scope: self.session_scope(ctx, actions::UPSERT).await?,
+            session_id,
         }))
     }
 }
