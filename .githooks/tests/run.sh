@@ -532,10 +532,11 @@ git -C "$r" config --unset diff.interHunkContext
 assert "forbidden-words: diff.interHunkContext does not shift files and lines" grep -q '^::error file=ij.txt,line=1::' "$T/out"
 # a path is a workflow command property: "," and ":" are escaped, and a newline cannot start a new command.
 # The names go into the index only: Windows file systems refuse ":" and newlines, and the check reads commits.
+# Git for Windows refuses them in the index too (core.protectNTFS), so that is turned off for this call.
 # fw_commit_path <name>: commits a file <name> holding a forbidden word without touching the disk
 fw_commit_path() {
     fw_blob=$(echo "fix""me" | git -C "$r" hash-object -w --stdin)
-    git -C "$r" update-index --add --cacheinfo "100644,$fw_blob,$1"
+    git -C "$r" -c core.protectNTFS=false update-index --add --cacheinfo "100644,$fw_blob,$1"
     git -C "$r" commit -qm odd-name
 }
 fw_commit_path 'c,d:e.txt'
