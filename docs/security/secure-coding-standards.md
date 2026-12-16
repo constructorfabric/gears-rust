@@ -24,24 +24,13 @@ linked definition is the one that applies.
   applied to one release and one change in that class, with exceptions.
 
 The standards' enforcement surface is the repository's own CI, and a change that does not pass
-the checks that run for it does not land. On every pull request run the CRLF check
-([crlf-check.yml](../../.github/workflows/crlf-check.yml)), the markdown-links check
-([docs.yml](../../.github/workflows/docs.yml)) and the DCO check. The others run when their
-trigger and path filter match: [ci.yml](../../.github/workflows/ci.yml) does not run at all for
-changes that touch only `**/*.md` or `docs/**` (its `paths-ignore`) — the Architecture Lints job
-has no path gate of its own and runs whenever ci.yml runs — and inside it, the `changes` job
-gates the Clippy job (which also carries the crypto-facade check) and the Repo checks job on
-Rust or CI-configuration changes, and the Security (cargo-deny) job on manifest, lockfile,
-`deny.toml` or CI-configuration changes ([E4](#exceptions)). CodeQL
-([codeql.yml](../../.github/workflows/codeql.yml)) skips draft PRs and picks its scan from the
-changed files: a full Rust scan when non-test `.rs` sources change, a Python/Actions stub scan
-when Python or workflow files change, no scan otherwise; its scheduled runs analyze everything.
-`cargo fmt` ([fmt.yml](../../.github/workflows/fmt.yml)), the forbidden-words scan
-([forbidden-words.yml](../../.github/workflows/forbidden-words.yml)) and ClusterFuzzLite
-([clusterfuzzlite.yml](../../.github/workflows/clusterfuzzlite.yml)) run on pull requests whose
-changed paths match their filters. Those three, like the CRLF and markdown-links checks, have no
-push trigger: pushes to `main` are covered by the CI workflow under the same `paths-ignore` and
-by the scheduled runs.
+the checks that run for it does not land. What runs for a change is decided by each check's own
+workflow definition, not by this page: the workflow-level `on:` block of every workflow linked in
+[Automated checks](#automated-checks), and inside [ci.yml](../../.github/workflows/ci.yml) the
+`changes` job's path filters, which gate its Clippy (with the crypto-facade check), Repo checks
+and Security (cargo-deny) jobs. A check whose paths a change does not touch does not run for that
+change and does not gate it; the cargo-deny skip on a PR that touches no manifest, lockfile or
+`deny.toml` is recorded as [E4](#exceptions).
 
 ## Rust coding standards
 
