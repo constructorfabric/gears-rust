@@ -84,8 +84,13 @@ pub struct AllDescendants {
 }
 
 /// Helpers available on every [`TenantResolverApi`].
+///
+/// Implemented for every [`TenantResolverApi`], `dyn` included, and for nothing
+/// else: the supertrait and the blanket impl leave no other implementation, so
+/// a helper can be added without a breaking change. Keep helpers callable on
+/// `dyn TenantResolverApi`.
 #[async_trait]
-pub trait TenantResolverApiExt {
+pub trait TenantResolverApiExt: TenantResolverApi {
     /// Every page of `get_descendants` of `id`, joined.
     ///
     /// Requests pages of the largest size, so a subtree of up to 5000 tenants
