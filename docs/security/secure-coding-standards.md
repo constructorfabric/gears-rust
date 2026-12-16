@@ -24,8 +24,17 @@ linked definition is the one that applies.
   applied to one release and one change in that class, with exceptions.
 
 The standards' enforcement surface is the repository's own CI: the checks named in
-[Automated checks](#automated-checks) run on every pull request and on pushes to `main`, and a
-change that does not pass them does not land.
+[Automated checks](#automated-checks) run on every pull request and on pushes to `main`, except
+the ones a path filter gates, and a change that does not pass the checks that run for it does not
+land. The gated checks: [ci.yml](../../.github/workflows/ci.yml)'s `changes` job skips the Clippy
+job (which also carries the crypto-facade check) and the Repo checks job unless Rust sources or
+CI configuration changed, and the Security (cargo-deny) job unless a manifest, lockfile or
+`deny.toml` changed ([E4](#exceptions)); `cargo fmt` runs on Rust-source changes
+([fmt.yml](../../.github/workflows/fmt.yml)), the forbidden-words scan on web-docs changes
+([forbidden-words.yml](../../.github/workflows/forbidden-words.yml)), and ClusterFuzzLite on its
+fuzz-target paths ([clusterfuzzlite.yml](../../.github/workflows/clusterfuzzlite.yml)). The CRLF
+check, the markdown-links check, CodeQL, the DCO check and the Architecture Lints job have no
+path gate.
 
 ## Rust coding standards
 
@@ -34,7 +43,7 @@ change that does not pass them does not land.
 | Language and stack practice | Backend stack, data types, error handling (Problem Details), OpenAPI annotations | `guidelines/DNA/languages/RUST.md` (the `guidelines/DNA` submodule), indexed by [guidelines/README.md](../../guidelines/README.md) |
 | Security practices for inputs, secrets, crypto use | Input validation, secrets management, dependency and crypto guidance | [guidelines/SECURITY.md](../../guidelines/SECURITY.md), [guidelines/DEPENDENCIES.md](../../guidelines/DEPENDENCIES.md) |
 | Platform security behavior the code must follow | Language safety, secure ORM tenant scoping, authn/authz chain, credential storage, OAGW egress, FIPS crypto stack | [SECURITY.md §1–§5, §9](./SECURITY.md#1-rust-language-safety) |
-| `unsafe` code | Forbidden workspace-wide: `unsafe_code = "forbid"` in the workspace lint profile ([Cargo.toml L240–L247](../../Cargo.toml#L240-L247)); the one exception is recorded in [Exceptions](#exceptions) | [Cargo.toml](../../Cargo.toml) |
+| `unsafe` code | Forbidden in every crate that inherits the workspace lint profile: `unsafe_code = "forbid"` in the profile ([Cargo.toml L240–L247](../../Cargo.toml#L240-L247)); the crates that do not inherit the profile ([E1](#exceptions), [E3](#exceptions)) or that allow `unsafe` ([E2](#exceptions)) are recorded in [Exceptions](#exceptions) | [Cargo.toml](../../Cargo.toml) |
 | Logging and output | No print/debug macros in production code (dylint `DE1301 no_print_macros`) | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints) |
 | Direct SQL bypasses | Direct SeaORM execution methods disallowed; the `SecureSelect`/`SecureUpdateMany`/`SecureDeleteMany` wrappers are the query path | [clippy.toml](../../clippy.toml) (`disallowed-methods`), [SECURITY.md §2](./SECURITY.md#2-compile-time-tenant-scoping-secure-orm) |
 
@@ -54,7 +63,7 @@ change that does not pass them does not land.
 | Check | What it enforces | Where it runs |
 |---|---|---|
 | Workspace lint profile | `unsafe_code = "forbid"`; clippy with the full `pedantic` group at `deny` plus named `deny` rules (`unwrap_used`, `expect_used`, `await_holding_lock`, cast and float rules, …) and one `allow` (103 named `deny` entries at the 2026-12-16 review records, head `22b9f3659`; the linked table is the source and the count is re-run by the command in [Sources](#sources)); thresholds in `clippy.toml` (cognitive complexity 20, stack size 512 KB, max 2 boolean struct fields); `allow-unwrap-in-tests` / `allow-expect-in-tests` scope the panic-call bans to non-test code | [Cargo.toml L240–L247](../../Cargo.toml#L240-L247) and the `[workspace.lints.clippy]` table, [clippy.toml](../../clippy.toml) |
-| Who carries the profile | Every workspace crate that opts in with `[lints] workspace = true`. As of the 2026-12-16 review records (head `22b9f3659`) 174 of 185 tracked crate manifests inherit it; the 11 that do not are listed in [Exceptions](#exceptions), and every review record re-states its class's coverage | Reproduce: `git ls-files '*Cargo.toml' \| grep -cv '^Cargo.toml$'` → 185; `git ls-files '*Cargo.toml' \| grep -v '^Cargo.toml$' \| xargs grep -A1 '^\[lints\]$' \| grep -c 'workspace = true'` → 174 |
+| Who carries the profile | Every workspace crate that opts in with `[lints] workspace = true`. As of the 2026-12-16 review records (head `22b9f3659`) 174 of 185 tracked crate manifests inherit it; the 11 that do not are listed in [Exceptions](#exceptions), and each review record states the lint-profile coverage of the release it reviews | Reproduce: `git ls-files '*Cargo.toml' \| grep -cv '^Cargo.toml$'` → 185; `git ls-files '*Cargo.toml' \| grep -v '^Cargo.toml$' \| xargs grep -A1 '^\[lints\]$' \| grep -c 'workspace = true'` → 174 |
 | Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf` (`make clippy`); a nightly job runs the full feature matrix | [gears-rust.mk](../../gears-rust.mk) via [.gears-dna/gears.mk](../../.gears-dna/gears.mk), CI job [ci.yml L281–L282](../../.github/workflows/ci.yml#L281-L282), [clippy-nightly.yml](../../.github/workflows/clippy-nightly.yml) |
 | Architecture lints | Dylint rules orchestrated by `cargo-gears` (DE0706 `no_direct_sqlx`, DE0707 `drop_zeroize`, DE0708 `no_non_fips_hasher`, DE1301 `no_print_macros`, layer and API rules); the currently skipped rules and their reasons are in the manifest | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints), [Gears.toml](../../Gears.toml), [dylint.toml](../../dylint.toml) |
 | Formatting and hygiene | `cargo fmt --check`; CRLF check; forbidden-words scan of added lines | [fmt.yml](../../.github/workflows/fmt.yml), [crlf-check.yml](../../.github/workflows/crlf-check.yml), [forbidden-words.yml](../../.github/workflows/forbidden-words.yml) |
@@ -122,8 +131,14 @@ Method, identical for every record:
   standards' banned patterns (`unwrap()`, `expect(`, `unsafe`, print/debug macros) in added
   lines, with test code separated (`allow-unwrap-in-tests`).
 - **Change review** — the most recent security-relevant merged PR in the class, checked for the
-  [review rules](#review-rules) (approvals, review cycle, automated checks at the PR head, DCO,
-  PR description) and scanned like the release.
+  [review rules](#review-rules) (approvals, review cycle, automated checks at the PR head, DCO on
+  every commit, PR description) and scanned like the release.
+- **Security rules** — both reviews are additionally read against the named security rules of
+  [The rule set a review applies](#review-rules) — `RUST-SEC-001` (boundary validation),
+  `RUST-SEC-002` (response headers), `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` (SecureConn,
+  PolicyEnforcer), `RUST-NO-006` (`unsafe` justification), `RUST-DEP-001` (manifest hygiene) —
+  and the record states each rule's outcome, including the rules the reviewed delta does not
+  trigger (recorded as not applicable, with what the delta touches instead).
 
 ### Record: access, identity, tenancy, admission and policy decisions — 2026-12-16
 
@@ -135,6 +150,7 @@ Method, identical for every record:
 | Versioning | `0.6.1` is a patch bump over `0.6.0`; the breaking batch-evaluation change of [PR #6152](https://github.com/constructorfabric/gears-rust/pull/6152) (`feat!`) was released as the `0.x` minor `0.6.0` | pass |
 | Coding standards scan | No `unwrap()`, `expect(`, `unsafe` or print/debug macros in the delta's added lines | pass |
 | Lint profile | The authz-resolver, its SDK and its plugins carry `[lints] workspace = true` | pass |
+| Security rules | `RUST-SEC-001` not triggered — the added lines are serde derive attributes on the constraint models and test assertions, no input boundary ([constraints.rs](../../gears/system/authz-resolver/authz-resolver-sdk/src/constraints.rs)); `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — no database access or policy call in the delta; `RUST-NO-006` pass — no `unsafe`, the crates inherit the profile's `forbid`; `RUST-DEP-001` not triggered — the manifest changes are version fields of workspace path dependencies, no new source, registry or unbounded range | pass |
 
 **Change reviewed: [PR #6152](https://github.com/constructorfabric/gears-rust/pull/6152) — feat(authz-resolver)!: implement batch evaluation** (merged 2026-12-01; 194 files, +7607/−459).
 
@@ -143,8 +159,9 @@ Method, identical for every record:
 | PR description | Names the component and the API it adds, links the design record ([ADR-0006](../arch/authorization/ADR/0006-batch-access-evaluation.md), [DESIGN.md — Batch Evaluation](../arch/authorization/DESIGN.md)), marks the breaking change | pass |
 | Approval by the owner | Approved by @aviator5 — the CODEOWNERS owner of `/gears/system/authz-resolver` ([.github/CODEOWNERS](../../.github/CODEOWNERS)) — plus three more approvals; review comments from @fluiderson, @aviator5, @nonameffh | pass |
 | Automated checks at the PR head | Clippy, Architecture Lints, cargo fmt, CodeQL, cargo-deny, Check Markdown Links, CRLF, Repo checks, API contract checks — all success | pass |
-| DCO | `Signed-off-by` on the branch head commit | pass |
+| DCO | `Signed-off-by` on the PR's only commit; the CI DCO check's per-commit table passed at the head | pass |
 | Coding standards scan | Added `unwrap()`/`expect(` lines sit only in `#[cfg(test)]` modules (e.g. the tests module of `authz-resolver/src/gear.rs`); the one flagged pattern in production code is the `#[expect(clippy::trivially_copy_pass_by_ref, …)]` lint expectation on the batch-options accessor in `authz-resolver-sdk/src/batch.rs`, with its reason recorded inline ("serde `skip_serializing_if` passes a reference") — a suppression under `RUST-LINT-001` hygiene, not an `expect()` call | pass |
+| Security rules | `RUST-SEC-001` pass — the batch API validates at the boundary: a hard item cap whose decoding stops past it (`MAX_BATCH_ITEMS` in [batch.rs](../../gears/system/authz-resolver/authz-resolver-sdk/src/batch.rs)), a per-route body limit from the gear's config (`RestRouteOptions::body_limit` in [gear.rs](../../gears/system/authz-resolver/authz-resolver/src/gear.rs)), the gear config validated at init, typed serde models with schema bounds, and batch concurrency capped by the plugin's `BatchConcurrencyConfig`; `TOOLKIT-SEC-002` pass — the new `PolicyEnforcer` batch methods compile each returned result with the same validation as the single-check path (`require_constraints`, supported properties, negotiated capabilities), so batching cannot widen what the PEP applies ([the rule's definition](../toolkit-pr-review/rules/toolkit.md)); `RUST-SEC-002` not applicable — the routes register through the resolver's existing REST bootstrap, no new server bootstrap or response middleware; `TOOLKIT-SEC-001` not applicable — no database access in the delta; `RUST-NO-006` pass — no `unsafe` in the added lines; `RUST-DEP-001` not triggered — the manifest changes add workspace-path dependency features and dev-dependencies, no new source, registry or unbounded range, and the lockfile gains no new `source` entry | pass |
 
 **Exceptions:** none in this record.
 
@@ -158,6 +175,7 @@ Method, identical for every record:
 | Versioning | Patch bump (`0.9.0` → `0.9.1`) | pass |
 | Coding standards scan | No banned patterns in the delta's added lines | pass |
 | Lint profile | The credstore crates and plugins carry `[lints] workspace = true` | pass |
+| Security rules | `RUST-SEC-001` not triggered — the added lines are derive attributes on the secret model and test assertions, no input boundary ([model.rs](../../gears/credstore/v2/credstore/src/domain/secret/model.rs)); `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — no database access or policy call in the delta; `RUST-NO-006` pass — no `unsafe`, the crates inherit the profile's `forbid`; `RUST-DEP-001` not triggered — the manifest changes are version fields of workspace path dependencies, no new source, registry or unbounded range | pass |
 
 **Change reviewed: [PR #6444](https://github.com/constructorfabric/gears-rust/pull/6444) — fix(github-mirror): resume a sync with the scope it was started with** (merged 2026-12-15; 11 files, +279/−9).
 
@@ -166,8 +184,9 @@ Method, identical for every record:
 | PR description | Names the component, the credential-scope defect it fixes and the measurements before/after | pass |
 | Review cycle | @MikeFalcon77 requested changes; the PR was reworked and then approved by @MikeFalcon77, @Artifizer and @ainetx; CodeRabbit reviewed as the automated pass | pass |
 | Automated checks at the PR head | Clippy, Architecture Lints, cargo fmt, CodeQL, cargo-deny, Check Markdown Links, CRLF, Repo checks, API contract checks — all success | pass |
-| DCO | `Signed-off-by` on the branch head commit | pass |
+| DCO | `Signed-off-by` on every commit of the PR except its merge commit, which the DCO check exempts (4 of 5 commits); the CI DCO check's per-commit table passed at the head | pass |
 | Coding standards scan | Added `expect(`/`unwrap()` lines sit only under `tests/` (`sync_scope_resume_test.rs`, `migrations_test.rs`) | pass |
+| Security rules | `RUST-SEC-001` pass — the delta's credential handling: the stored fields carry the credential-**store key**, not the credential ([entity.rs](../../gears/github-mirror/github-mirror/src/infra/storage/entity.rs), [sea_orm_repo.rs](../../gears/github-mirror/github-mirror/src/infra/storage/sea_orm_repo.rs)); the sync scope round-trips as typed serde JSON, an unreadable stored scope falls back to the configured scope with a warning that names the repository and the parse error, not the scope ([sea_orm_repo.rs](../../gears/github-mirror/github-mirror/src/infra/storage/sea_orm_repo.rs), `readable_sync_scope`); no added log line carries credential material; the delta's only raw SQL is the migration's own DDL with constant identifiers ([m0005_sync_scope.rs](../../gears/github-mirror/github-mirror/src/infra/storage/migrations/m0005_sync_scope.rs)); `TOOLKIT-SEC-001` pass — the query path keeps the repository wrappers, no direct connection in the delta; `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-002` not applicable — no protected-resource access outside the existing authorization path; `RUST-NO-006` pass — no `unsafe` in the added lines; `RUST-DEP-001` not applicable — the delta touches no manifest | pass |
 
 **Exceptions:** none in this record.
 
@@ -181,6 +200,7 @@ Method, identical for every record:
 | Versioning | Patch bump (`0.10.1` → `0.10.2`); the breaking streaming change of [PR #6131](https://github.com/constructorfabric/gears-rust/pull/6131) (`feat!`) was released as the `0.x` minor `0.10.0` line | pass |
 | Coding standards scan | No banned patterns in the delta's added lines | pass |
 | Lint profile | The `oagw` and `oagw-sdk` manifests carry no `[lints]` section, so the workspace clippy profile does not apply to these two crates — recorded as [exception E1](#exceptions) | **exception noted** |
+| Security rules | `RUST-SEC-001` not triggered — the added lines are derive attributes on the error types and test changes, no input boundary; `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — no database access or policy call in the delta; `RUST-NO-006` pass — no `unsafe` in the added lines; `RUST-DEP-001` not triggered — the manifest changes are version fields of workspace path dependencies, no new source, registry or unbounded range | pass |
 
 **Change reviewed: [PR #6131](https://github.com/constructorfabric/gears-rust/pull/6131) — feat(oagw)!: stream REST request bodies with exact Content-Length** (merged 2026-12-02; 41 files, +3476/−415).
 
@@ -189,8 +209,9 @@ Method, identical for every record:
 | PR description | Names the component, the memory and signed-request defects it fixes, marks the breaking change | pass |
 | Approval | Approved by @ainetx and @Artifizer after review comments from @MikeFalcon77 and CodeRabbit | pass |
 | Automated checks at the PR head | Clippy, Architecture Lints, cargo fmt, CodeQL, Check Markdown Links, CRLF, Repo checks, API contract checks — success; `Security (cargo-deny)` was **skipped by its path filter** (no manifest, lockfile or `deny.toml` change in the PR) — recorded as [exception E4](#exceptions) | pass, one check skipped |
-| DCO | `Signed-off-by` on the branch head commit | pass |
+| DCO | `Signed-off-by` on every commit of the PR (2 commits, the merge commit included); the CI DCO check's per-commit table passed at the head | pass |
 | Coding standards scan | Added `unwrap()`/`expect(` lines sit only in `#[cfg(test)]` modules (`service.rs` tests module, `body.rs` tests module) and test files | pass |
+| Security rules | `RUST-SEC-001` pass — the streamed request body is bounded at the gateway: the stream is size-limited and length-checked against its declared `Content-Length` (`limit_body_stream`, `StreamedBodyState` in [request_body.rs](../../gears/system/oagw/oagw/src/infra/proxy/request_body.rs)), a declared length over `max_body_size` is rejected before the body is read and an over-long stream is cut with `413`, a length mismatch fails the request with `400 INVALID_CONTENT_LENGTH`, and upstream responses lose every `x-oagw-*` header so an upstream cannot claim a gateway marker ([toolkit-http-proxy](../../libs/toolkit-http-proxy/src/body.rs)); `RUST-SEC-002` not applicable — the delta changes no router, server bootstrap or response middleware; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — no database access or policy call in the delta; `RUST-NO-006` pass — no `unsafe` in the added lines; `RUST-DEP-001` not applicable — the delta touches no manifest | pass |
 
 **Exceptions:** [E1](#exceptions) (lint profile), [E4](#exceptions) (cargo-deny path filter).
 
@@ -204,6 +225,7 @@ Method, identical for every record:
 | Versioning | Patch bump (`0.2.0` → `0.2.1`) | pass |
 | Coding standards scan | Added `unwrap()` lines sit only in `src/exact_tests.rs` (test file); no banned patterns in production code | pass |
 | Lint profile | The money crate carries `[lints] workspace = true` | pass |
+| Security rules | `RUST-SEC-001` pass — the release's added decimal parsers enforce explicit limits before processing: a byte cap on the input text and digit caps on integer and fraction parts, out-of-range amounts rejected ([exact.rs](../../gears/bss/libs/money/src/exact.rs), `parse_decimal`, `DECIMAL_TEXT_BYTES`/`DECIMAL_INTEGER_DIGITS`/`DECIMAL_FRACTION_DIGITS`); `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — no database access or policy call in the delta; `RUST-NO-006` pass — no `unsafe`, the crate inherits the profile's `forbid`; `RUST-DEP-001` not triggered — the manifest change is the crate's own version field | pass |
 
 The other class members (`gears/bss/ledger`, `gears/bss/pricing`, `gears/bss/orders`,
 `gears/bss/approvals`) are not version-published: their
@@ -219,8 +241,9 @@ gate set as every other crate.
 | PR description | Names the component and the contract change, links the decision record it implements | pass |
 | Approval | Approved by @entropyshift and @ainetx; @diffora — the CODEOWNERS owner of `/gears/bss/` — reviewed and commented; CodeRabbit reviewed | pass |
 | Automated checks at the PR head | Clippy, Architecture Lints, cargo fmt, CodeQL, Check Markdown Links, CRLF, Repo checks, API contract checks — success; `Security (cargo-deny)` skipped by its path filter ([E4](#exceptions)) | pass, one check skipped |
-| DCO | `Signed-off-by: Diffora` on the branch head commit | pass |
+| DCO | `Signed-off-by: Diffora` on every commit of the PR (2 commits); the CI DCO check's per-commit table passed at the head | pass |
 | Coding standards scan | The flagged patterns in production code are `#[expect(...)]` lint-expectation attributes in `orders-sdk/src/commercial/wire.rs` (a suppression under `RUST-LINT-001` hygiene, not an `expect()` call); `unwrap()` lines otherwise only under `tests/` | pass |
+| Security rules | `RUST-SEC-001` pass — the receipt's wire form is deserialized by typed serde models, and the added integer deserializer rejects non-canonical spellings instead of accepting them ([wire.rs](../../gears/bss/orders/orders-sdk/src/commercial/wire.rs), `noncanonical integer`); `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — no database access or policy call in the delta; `RUST-NO-006` pass — no `unsafe` in the added lines; `RUST-DEP-001` not applicable — the delta touches no manifest | pass |
 
 **Exceptions:** [E4](#exceptions) (cargo-deny path filter).
 
@@ -234,6 +257,7 @@ gate set as every other crate.
 | Versioning | Patch bump (`0.19.1` → `0.19.2`) | pass |
 | Coding standards scan | The added `unwrap()`/`expect(` lines sit only in `src/outbox/integration_tests.rs` (test file) | pass |
 | Lint profile | The toolkit-db and toolkit-db-macros manifests carry `[lints] workspace = true` | pass |
+| Security rules | `RUST-SEC-001` not triggered — the added lines are derive attributes, a reconciler pass counter and test changes, no input boundary ([manager.rs](../../libs/toolkit-db/src/outbox/manager.rs)); `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `TOOLKIT-SEC-001`/`TOOLKIT-SEC-002` not applicable — the delta changes no database access path; `RUST-NO-006` pass — no `unsafe`, the crates inherit the profile's `forbid`; `RUST-DEP-001` not triggered — the manifest change is the crate's own version field | pass |
 
 **Change reviewed: [PR #4746](https://github.com/constructorfabric/gears-rust/pull/4746) — refactor(secure-orm)!: one SCOPE_PROPERTIES table instead of two methods that must agree** (merged 2026-11-12; 56 files, +868/−1464).
 
@@ -242,8 +266,9 @@ gate set as every other crate.
 | PR description | Names the component, the invariant it restores (property-to-column mapping described once instead of twice by hand), links the issue and the rework after review | pass |
 | Approval by the owner | @MikeFalcon77 — the CODEOWNERS owner of `/libs/` — requested changes on 2026-11-09; the PR was reworked and approved by @MikeFalcon77 at 2026-11-12T18:52:59Z, 12 seconds before the 18:53:11Z merge; further review comments from @vasylcf and @ainetx | pass |
 | Automated checks at the PR head | Clippy, Architecture Lints, cargo fmt, CodeQL, Check Markdown Links, CRLF, Repo checks, API contract checks — success; `Security (cargo-deny)` skipped by its path filter ([E4](#exceptions)) | pass, one check skipped |
-| DCO | `Signed-off-by` on the branch head commit | pass |
+| DCO | `Signed-off-by` on every commit of the PR (29 commits, its four merge commits included); the CI DCO check's per-commit table passed at the head | pass |
 | Coding standards scan | No `unwrap()`, `expect(`, `unsafe` or print/debug macros anywhere in the added lines | pass |
+| Security rules | `RUST-SEC-001` pass — the change is the tenant data-isolation mechanic itself: an entity's scope is declared once as `ScopableEntity::SCOPE` with a field per dimension, `resolve_property` maps PEP property names onto declared columns, and an invalid, repeated or unrestricted-with-property declaration is rejected at compile/init time (the derive and its compile-time checks in [toolkit-db-macros/src/scopable.rs](../../libs/toolkit-db-macros/src/scopable.rs) and the PR's fix commits, [PR #4746](https://github.com/constructorfabric/gears-rust/pull/4746)); `TOOLKIT-SEC-001` pass — the scoping stays inside `SecureConn`'s query build, no direct connection or raw query in the delta; `TOOLKIT-SEC-002` pass — `SecureConn` generates the `WHERE` from the resolved property, so a PDP constraint cannot address a column the entity did not declare; `RUST-SEC-002` not applicable — no router, server bootstrap or response middleware in the delta; `RUST-NO-006` pass — no `unsafe` in the added lines; `RUST-DEP-001` not applicable — the delta touches no manifest | pass |
 
 **Exceptions:** [E4](#exceptions) (cargo-deny path filter).
 
