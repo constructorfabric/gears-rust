@@ -268,7 +268,10 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: cargo-hack, nextest, cargo-llvm-cov
+          # cargo-gears resolves GEAR=<gear> to -p flags in gears.mk; without it
+          # GEAR_PKGS is empty and fmt/clippy silently check the whole workspace.
+          # Keep in step with CARGO_GEARS_VERSION in .gears-dna/gears.mk.
+          tool: cargo-hack, nextest, cargo-llvm-cov, cargo-gears@0.0.8
 
       # This workflow never runs on a push to main, so it only reads the
       # shared build cache.
