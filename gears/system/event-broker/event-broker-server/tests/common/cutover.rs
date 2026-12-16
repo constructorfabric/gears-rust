@@ -1,6 +1,7 @@
 //! Owns the loopback processes used by the executable cutover tests.
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -60,10 +61,9 @@ impl Process {
 
     #[cfg(feature = "e2e-flight-control")]
     pub fn require_live(&mut self) -> Result<()> {
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "owned broker exited before HTTP acceptance"
-        );
+        if let Some(status) = self.child.try_wait()? {
+            anyhow::bail!("owned broker exited before HTTP acceptance ({status})");
+        }
         Ok(())
     }
 
@@ -1181,27 +1181,110 @@ impl Pair {
         self.core.safe_log(&self.workload)
     }
 
+    /// Attaches the broker's credential-checked log to a startup failure as
+    /// error context; a log that carries a test credential is replaced by the
+    /// one-line redaction notice, never printed.
+    fn with_broker_log(&self, broker: &Process, error: anyhow::Error) -> anyhow::Error {
+        let context = match broker.safe_log(&self.workload) {
+            Ok(log) => format!("owned broker log:\n{log}"),
+            Err(error) => format!("owned broker log withheld: {error}"),
+        };
+        error.context(context)
+    }
+
+    /// Writes the Pair's broker and Core logs to `out` for a failing test.
+    /// Each log is credential-checked; a withheld log becomes a one-line
+    /// notice. A write error is reported on stderr and not returned, so the
+    /// scenario's own failure always reaches the caller.
+    fn print_failure_logs(&self, broker: &Process, out: &mut impl Write) {
+        let sections = [
+            ("owned broker", broker.safe_log(&self.workload)),
+            ("Core", self.core_log()),
+        ]
+        .map(|(name, log)| match log {
+            Ok(log) => format!("{name} log:\n{log}"),
+            Err(error) => format!("{name} log withheld: {error}"),
+        });
+        let report = sections.join("\n");
+        if let Err(error) = writeln!(out, "{report}") {
+            eprintln!("failure logs not written: {error}");
+        }
+    }
+
+    /// Runs a test scenario against `broker` and prints the Pair's logs when
+    /// the scenario fails, so a failed assertion leaves the same evidence as a
+    /// returned error. The logs go to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the scenario's own error, unchanged, after the logs print.
+    ///
+    /// # Panics
+    ///
+    /// Resumes the scenario's own panic, with its original payload, after the
+    /// logs print.
+    pub async fn run_with_failure_logs<T>(
+        &self,
+        broker: &mut Process,
+        out: &mut impl Write,
+        scenario: impl AsyncFnOnce(&mut Process) -> Result<T>,
+    ) -> Result<T> {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        use std::task::Poll;
+
+        let outcome = {
+            let mut running = std::pin::pin!(scenario(&mut *broker));
+            std::future::poll_fn(|cx| {
+                // Holds because a panicked scenario is dropped unpolled and
+                // only the log files are read afterwards.
+                match catch_unwind(AssertUnwindSafe(|| running.as_mut().poll(cx))) {
+                    Ok(Poll::Pending) => Poll::Pending,
+                    Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
+                    Err(payload) => Poll::Ready(Err(payload)),
+                }
+            })
+            .await
+        };
+        match outcome {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                self.print_failure_logs(broker, out);
+                Err(error)
+            }
+            Err(payload) => {
+                self.print_failure_logs(broker, out);
+                resume_unwind(payload)
+            }
+        }
+    }
+
     pub async fn authenticated_page(
         &self,
         broker: &mut Process,
     ) -> Result<(String, reqwest::Response)> {
         let until = Instant::now() + STARTUP;
         loop {
-            broker.require_live()?;
+            if let Err(error) = broker.require_live() {
+                return Err(self.with_broker_log(broker, error));
+            }
             if let Some(addr) = broker.bound_http(&self.workload)? {
                 let base = format!("http://{addr}");
                 let groups = format!("{base}/event-broker/v1/consumer-groups");
                 if let Ok(response) = self.client.get(groups).bearer_auth(OWNER).send().await
                     && response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
                 {
-                    broker.require_live()?;
+                    if let Err(error) = broker.require_live() {
+                        return Err(self.with_broker_log(broker, error));
+                    }
                     return Ok((base, response));
                 }
             }
-            ensure!(
-                Instant::now() < until,
-                "broker did not serve the authenticated route"
-            );
+            if Instant::now() >= until {
+                return Err(self.with_broker_log(
+                    broker,
+                    anyhow::anyhow!("broker did not serve the authenticated route"),
+                ));
+            }
             sleep(RECHECK).await;
         }
     }

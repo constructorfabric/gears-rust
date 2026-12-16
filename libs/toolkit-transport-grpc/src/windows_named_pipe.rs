@@ -8,7 +8,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 /// Wrapper for `NamedPipeServer` that implements the `Connected` trait for `Tonic`.
-pub struct NamedPipeConnection(pub(crate) tokio::net::windows::named_pipe::NamedPipeServer);
+pub struct NamedPipeConnection(
+    /// The accepted pipe instance.
+    pub(crate) tokio::net::windows::named_pipe::NamedPipeServer,
+);
 
 impl tokio::io::AsyncRead for NamedPipeConnection {
     fn poll_read(

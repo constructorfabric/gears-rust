@@ -55,6 +55,11 @@ env:
 jobs:
   shear:
     name: Unused Deps (cargo-shear)
+    # The cache write keys (CI_CACHE_RW_*) live in the ci-trusted environment,
+    # released to main alone; only the scheduled run on main gets them.
+    environment:
+      name: ${{ (github.event_name == 'schedule' && github.ref == 'refs/heads/main') && 'ci-trusted' || '' }}
+      deployment: false
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     # Run time grows with the number of workspace crates: about 0.66 min per
     # crate on a normal night (77m for 118 crates on 2026-09-25, 104m for 153
@@ -84,7 +89,7 @@ jobs:
 
       - name: Install protoc
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: protoc@3.34.1
 
@@ -97,12 +102,15 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}
 
-      # This workflow never runs on a push to main, so it only reads the
-      # shared build cache.
+      # Scheduled runs on main are trusted and write to the shared build cache,
+      # so the next night reuses it; manual and branch runs only read.
       - name: Set up the shared build cache
         id: cache
         uses: ./.github/actions/ci-cache
         with:
+          rw-key-id: ${{ secrets.CI_CACHE_RW_KEY_ID }}
+          rw-secret: ${{ secrets.CI_CACHE_RW_SECRET }}
+          trusted: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
           rust: true
           downloads: |
             ~/.cargo/registry/cache
@@ -124,7 +132,7 @@ jobs:
       # `make shear` and this job reach the same verdict.
       - name: Install cargo-shear
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-shear@1.13.1
 

@@ -111,8 +111,8 @@ HTTP API with the root token.
 `tests/common/mod.rs` provides the fixture.
 
 - **Image**: `hashicorp/vault`, tag `2.1.1` by default; both come from
-  `test_containers::vault()` (`libs/test-containers`, workspace `docs/TESTING.md`
-  section 4.4). Override the tag with `GEARS_TEST_VAULT_TAG` (for example `1.21`).
+  `test_containers::vault()` (`libs/test-containers`, workspace
+  [testing guide](../../../../../../docs/toolkit_unified_system/15_testing_and_ci.md) section 4.4). Override the tag with `GEARS_TEST_VAULT_TAG` (for example `1.21`).
   Pull happens on first use.
 - **Server**: `vault server -dev` with root token `root`, listening on
   `0.0.0.0:8200`, `IPC_LOCK` capability, through `testcontainers`

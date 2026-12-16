@@ -6,7 +6,7 @@ use bss_pricing::infra::{
     commercial_terms::wire,
     storage::repo::{acceptance_repo, commercial_command_repo, hold_repo},
 };
-use commercial_support::{command, held, row};
+use commercial_support::{command, held, labelled_row, row};
 use toolkit_db::{DBProvider, DbError, secure::AccessScope};
 use uuid::Uuid;
 
@@ -194,5 +194,46 @@ async fn postgres_competing_acceptances_reread_one_winner() {
         commercial_command_repo::insert_or_get(&db.conn().unwrap(), &scope, another)
             .await
             .is_err()
+    );
+}
+
+/// The labelled schema-1 document survives Postgres text storage as the same bytes.
+#[tokio::test]
+#[ignore = "requires the PostgreSQL contract harness"]
+async fn postgres_labelled_receipt_bytes_match_the_golden() {
+    let pg = pg_support::Pg::applied().await;
+    let db = DBProvider::<DbError>::new(pg.db().await);
+    let a = labelled_row();
+    let scope = AccessScope::for_tenant(a.tenant_id);
+    acceptance_repo::insert(&db.conn().unwrap(), &scope, a.clone())
+        .await
+        .unwrap();
+    let stored = acceptance_repo::find(&db.conn().unwrap(), &scope, a.tenant_id, a.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.receipt_json, a.receipt_json);
+    assert_eq!(
+        stored.receipt_json,
+        include_str!("commercial_receipts/acceptance-v1-labelled.json")
+    );
+    let receipt = wire::decode_acceptance(&stored.receipt_json).unwrap();
+    assert_eq!(
+        receipt
+            .plan_label
+            .as_ref()
+            .map(|l| (l.code.as_str(), l.name.as_str(), l.revision_no)),
+        Some(("PLAN", "Cloud plan", 1))
+    );
+    assert_eq!(
+        (receipt.request_digest, receipt.terms_digest),
+        (
+            wire::decode_acceptance(include_str!("commercial_receipts/acceptance-v1.json"))
+                .unwrap()
+                .request_digest,
+            wire::decode_acceptance(include_str!("commercial_receipts/acceptance-v1.json"))
+                .unwrap()
+                .terms_digest,
+        )
     );
 }

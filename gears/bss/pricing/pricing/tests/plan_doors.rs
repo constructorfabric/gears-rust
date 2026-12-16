@@ -277,6 +277,63 @@ async fn a_copy_carries_the_published_book_availability_and_items_and_attaches_t
     assert_eq!(plan_now["revisions"].as_array().unwrap().len(), 2);
 }
 
+/// D-565 judges creates of an entry only. A published plan prices a recurring or one-time SKU per
+/// unit while the SKU has no unit, as a plan of before the rule may: its copy is written, and the
+/// attach of the copied item finishes with a live receipt. The checks then name the item.
+#[tokio::test]
+async fn a_copy_attaches_a_per_unit_item_whose_sku_has_no_unit() {
+    for (kind, charge_kind, period) in [
+        (SkuType::Recurring, "recurring", Some("month")),
+        (SkuType::OneTime, "one_time", None),
+    ] {
+        let (f, catalog) = setup().await;
+        let eur = book(&f, "eur").await;
+        let (p, rev1) = plan(&f, "seats", eur).await;
+        let seat = catalog.sku(kind);
+        let e = entry(&f, eur, seat, charge_kind, period).await;
+        item(&f, rev1, seat, Some(e), "paid").await;
+        publish(&f, id_of(&p["id"]), rev1).await;
+        catalog.unit(seat, None);
+
+        let path = format!("/plans/{}/revisions", p["id"].as_str().unwrap());
+        let (s, copy, _) = f.call("POST", &path, json!({}), None, Some("copy")).await;
+        assert_eq!(s, 201, "{kind:?}: {copy}");
+        let rev2 = id_of(&copy["id"]);
+        let copied = items(&f, rev2).await;
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        assert_eq!(copied[0].price_book_entry_id, Some(e));
+        assert_eq!(copied[0].reference_state, "confirmed", "{copied:?}");
+        assert!(copied[0].reservation_id.is_some(), "{copied:?}");
+        let ops = ops_for(&f, copied[0].id).await;
+        assert_eq!(
+            ops.iter()
+                .map(|op| (op.kind.as_str(), op.state.as_str()))
+                .collect::<Vec<_>>(),
+            [("attach", "done")]
+        );
+        let (s, checks, _) = f
+            .call(
+                "GET",
+                &format!("/plan-revisions/{rev2}/checks"),
+                json!({}),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(s, 200, "{checks}");
+        let row = checks["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == "ITEM_SKU_UNIT_MISSING");
+        assert_eq!(
+            row.map(|c| &c["ok"]),
+            Some(&json!(false)),
+            "{kind:?}: {checks}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_copy_needs_a_published_revision_and_no_open_one() {
     let (f, _) = setup().await;

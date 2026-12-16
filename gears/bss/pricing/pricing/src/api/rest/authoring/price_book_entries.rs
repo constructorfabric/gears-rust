@@ -104,8 +104,9 @@ pub(super) async fn stored(
 /// an input refusal is 400 and costs no reservation (D-403). The model is required (D-427): an
 /// unknown one is `MODEL_INVALID` before any read, one the charge kind does not allow is
 /// `MODEL_KIND_CHARGEKIND_MISMATCH` (a bundle SKU is left to the reservation's own refusal, 409
-/// `BUNDLE_SKU_NOT_PRICEABLE`). Tx B judges both again against the type the reservation froze. A
-/// registry that cannot answer is 503 with nothing written; a definite Products refusal is
+/// `BUNDLE_SKU_NOT_PRICEABLE`). `per_unit` on a recurring or one-time SKU without a unit is
+/// `MODEL_NEEDS_SKU_UNIT` (D-565). Tx B judges all three again against the SKU its reservation
+/// froze. A registry that cannot answer is 503 with nothing written; a definite Products refusal is
 /// answered as Products gave it.
 async fn check_sku_rules(
     state: &AuthoringState,
@@ -162,6 +163,9 @@ async fn check_sku_rules(
     match price_book_entry::charge_kind_for(sku.r#type) {
         Ok(kind) if !price_book_entry::model_allowed(kind, model) => {
             Err(support::invalid("model", "MODEL_KIND_CHARGEKIND_MISMATCH"))
+        }
+        Ok(kind) if price_book_entry::needs_sku_unit(kind, model, sku.unit.as_deref()) => {
+            Err(reference_work::model_needs_sku_unit())
         }
         _ => match &policy {
             Some(policy) => {

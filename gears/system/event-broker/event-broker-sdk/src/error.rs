@@ -477,7 +477,13 @@ pub enum EventBrokerError {
     PartitionKeyTooLong { bytes: usize, max: usize },
 
     #[error("subscription recovery exhausted ({attempts} consecutive re-JOIN failures)")]
-    SubscriptionRecoveryExhausted { attempts: u32, detail: String },
+    SubscriptionRecoveryExhausted {
+        attempts: u32,
+        detail: String,
+        /// The last JOIN, SEEK or stream-open error that spent the budget; `None`
+        /// when none was seen.
+        last_error: Option<Box<EventBrokerError>>,
+    },
 
     /// One or more seek entries named a position their partition does not
     /// admit. Every offender is reported, so a caller correcting several does
@@ -560,6 +566,16 @@ impl EventBrokerError {
             field: error.field(),
             detail: error.detail().to_owned(),
             reason: error.rule().as_reason(),
+        }
+    }
+
+    /// The error for an event type id the broker does not list: the id either
+    /// is not a type id at all, or no listing of the broker names it.
+    #[must_use]
+    pub fn unknown_event_type(type_id: &str) -> Self {
+        EventBrokerError::EventTypeUnknown {
+            event_type: type_id.to_owned(),
+            detail: "no such event type".to_owned(),
         }
     }
 

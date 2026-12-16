@@ -83,7 +83,7 @@ Spec §2.2 and §4 are the content authority, with §6 for submit/apply validati
 2. [ ] - `p1` - Resolve using the retained UsageTypeCatalog port: registered catalog, usage-collector adapter, then configured local-development catalog or unconfigured mode, preserving provenance - `inst-sku-meter-port`
 3. [ ] - `p1` - On draft save, check a changed ref when a catalog is configured; definitive unresolved is 400 USAGE_TYPE_UNRESOLVED, while a catalog non-answer does not block the save - `inst-sku-meter-draft`
 4. [ ] - `p1` - At submit and apply, revalidate the proposed usage content and fail closed on unresolved refs; an unreachable configured catalog is 503, not acceptance; a catalog that refuses the caller is 403 USAGE_TYPE_FORBIDDEN (P-D-207) - `inst-sku-meter-publish`
-5. [ ] - `p1` - Refuse usage metering on non-usage types; a bundle with metering yields BUNDLE_HAS_NO_METER - `inst-sku-meter-type`
+5. [ ] - `p1` - Refuse usage metering on a bundle: BUNDLE_HAS_NO_METER. A recurring or one-time SKU may have a unit of its own, which every read serves; once published, a change that renames or removes it is SKU_UNIT_IMMUTABLE on `unit`, 400 at submit and 409 at apply, and a published SKU without one takes it through a change (P-D-286) - `inst-sku-meter-type`
 
 ### bundle-unpriced
 

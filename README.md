@@ -142,7 +142,7 @@ gears:
 
 ### Creating Your First Gear
 
-See [TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [TOOLKIT_PLUGINS.md](docs/TOOLKIT_PLUGINS.md) for details.
+See [TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [ToolKit plugins](docs/toolkit_unified_system/03_clienthub_and_plugins.md#plugins) for details.
 
 Individual gears live under `gears/<name>/`, usually with a gear crate and an SDK crate. The Makefile builds a single gear by selecting those packages, while `make run GEAR=<name>` composes the example server with `--no-default-features` and the gear feature plus the static local development core gears. Runtime settings stay in YAML under `gears:<gear_name>:` with separate `config` and optional gear-owned `database` sections.
 
@@ -150,7 +150,7 @@ Individual gears live under `gears/<name>/`, usually with a gear crate and an SD
 
 - **[Architecture manifest](docs/ARCHITECTURE_MANIFEST.md)** - High-level overview of the architecture
 - **[Gears](docs/GEARS.md)** - List of all gears and their roles
-- **[TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [TOOLKIT_PLUGINS.md](docs/TOOLKIT_PLUGINS.md)** - how to add new gears.
+- **[TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [ToolKit plugins](docs/toolkit_unified_system/03_clienthub_and_plugins.md#plugins)** - how to add new gears.
 - **[Contributing](CONTRIBUTING.md)** - Development workflow and coding standards
 
 ## Security
@@ -161,7 +161,9 @@ See **[Security Overview](docs/security/SECURITY.md)** for the full breakdown, i
 
 ## FIPS 140-3 support
 
-Built with `--features fips`, Gears route every TLS data-path cryptographic operation through a **CMVP-validated cryptographic module** — AWS-LC FIPS (Linux), Apple corecrypto (macOS), or Microsoft Windows CNG (Windows) — behind a single `rustls 0.23` state machine. Gears are *consumers* of those validated modules, not a CMVP-listed module themselves.
+> **Experimental. Release 1.0 makes no FIPS 140-3 claim.**
+
+Built with `--features fips`, Gears route TLS and the application crypto in `toolkit_security::crypto` through the operating system's FIPS cryptographic module — AWS-LC FIPS (Linux), Apple corecrypto (macOS), or Microsoft Windows CNG (Windows) — behind a single `rustls 0.23` state machine. On macOS and Windows `toolkit_security::crypto` has no AES-256-GCM route (`Aes256Gcm::new` returns `UnsupportedAlgorithm`). Certificate coverage depends on the OS version and the module version. Gears are *consumers* of those modules, not a CMVP-listed module themselves.
 
 See **[Security Overview §9 — Cryptographic Stack & FIPS-140-3](docs/security/SECURITY.md#9-cryptographic-stack--fips-140-3)** for algorithm scope, build prerequisites, runtime/verification gates, and the full "what this does and does not claim" breakdown.
 
@@ -268,7 +270,7 @@ cargo install cargo-llvm-cov                    # coverage backend (or run `make
 ```
 
 For the complete test strategy, coverage policy, CI pipeline details, and all
-available commands see **[docs/TESTING.md](docs/TESTING.md)**.
+available commands see **[Testing, Coverage and CI](docs/toolkit_unified_system/15_testing_and_ci.md)**.
 
 ## Contributing
 

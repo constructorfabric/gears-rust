@@ -34,6 +34,7 @@ use toolkit_gts::gts_id;
 use types_registry::gear::TypesRegistryGear;
 use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi, TypesRegistryClient};
 
+#[path = "it/common/mod.rs"]
 mod common;
 
 const REGISTRY: &str = "types-registry";

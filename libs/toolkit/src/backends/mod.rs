@@ -6,6 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -27,6 +28,8 @@ pub struct OopGearConfig {
     pub working_directory: Option<String>,
     pub backend: BackendKind,
     pub version: Option<String>,
+    /// How a crashed instance is restarted (local process backend).
+    pub restart: RestartPolicy,
 }
 
 impl OopGearConfig {
@@ -39,6 +42,7 @@ impl OopGearConfig {
             working_directory: None,
             backend,
             version: None,
+            restart: RestartPolicy::default(),
         }
     }
 }
@@ -73,6 +77,24 @@ pub trait GearRuntimeBackend: Send + Sync {
     async fn list_instances(&self, gear: &str) -> Result<Vec<InstanceHandle>>;
 }
 
+/// Receives the supervision events of a backend that restarts crashed
+/// children (Profile 2). The host installs one through
+/// [`OopBackend::observe_children`] to keep the directory and its readiness
+/// in step with its children.
+#[async_trait]
+pub trait ChildObserver: Send + Sync {
+    /// `instance_id` of `gear` exited without being asked to. Called before
+    /// any restart, which reuses `instance_id`: the host removes the dead
+    /// instance's directory records here rather than waiting for its lease
+    /// to expire. The backend bounds the call; it should not block long.
+    async fn child_exited(&self, gear: &str, instance_id: Uuid);
+
+    /// The restart budget of `instance_id` of `gear` is spent, or restarts
+    /// are off (`max_restarts: 0`): the backend no longer runs it, and the
+    /// host reports itself degraded.
+    fn child_given_up(&self, gear: &str, instance_id: Uuid);
+}
+
 /// Configuration passed to `OopBackend::spawn`
 pub struct OopSpawnConfig {
     pub gear_name: String,
@@ -80,6 +102,9 @@ pub struct OopSpawnConfig {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub working_directory: Option<String>,
+    /// How a crashed instance is restarted; backends that do not supervise
+    /// their children ignore it.
+    pub restart: RestartPolicy,
 }
 
 /// A type-erased backend for spawning `OoP` gears.
@@ -94,12 +119,21 @@ pub trait OopBackend: Send + Sync {
     /// it when startup fails after a spawn, and at shutdown. The runtime waits
     /// at most its shutdown deadline, then stops its in-process gears anyway.
     async fn shutdown_all(&self);
+
+    /// Install the observer of child exits, restarts given up and the like.
+    /// The runtime calls it once, before the first spawn. Backends that do
+    /// not supervise their children ignore it.
+    fn observe_children(&self, observer: Arc<dyn ChildObserver>) {
+        let _ = observer;
+    }
 }
 
 pub mod local;
 pub mod log_forwarder;
+pub mod restart;
 
 pub use local::LocalProcessBackend;
+pub use restart::{MAX_RESTARTS_LIMIT, RestartPolicy};
 
 /// Adapter that implements `OopBackend` trait for `LocalProcessBackend`.
 ///
@@ -112,9 +146,14 @@ impl OopBackend for LocalProcessBackend {
         oop_config.args = config.args;
         oop_config.env = config.env;
         oop_config.working_directory = config.working_directory;
+        oop_config.restart = config.restart;
 
         self.spawn_instance(&oop_config).await?;
         Ok(())
+    }
+
+    fn observe_children(&self, observer: Arc<dyn ChildObserver>) {
+        self.set_observer(observer);
     }
 
     async fn shutdown_all(&self) {

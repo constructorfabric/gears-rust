@@ -268,7 +268,13 @@ impl Catalog {
                 r#type,
                 lifecycle,
                 meter: meter.map(str::to_owned),
-                unit: (r#type == SkuType::Usage).then(|| "VM\u{b7}hour".into()),
+                // The plan fixtures price every SKU per unit, so a recurring or one-time one has
+                // the unit such an entry needs (D-565).
+                unit: match r#type {
+                    SkuType::Usage => Some("VM\u{b7}hour".into()),
+                    SkuType::Recurring | SkuType::OneTime => Some("seat".into()),
+                    SkuType::Bundle => None,
+                },
                 name: format!("sku-{}", &id.to_string()[..8]),
                 gl_code: None,
             },
@@ -277,6 +283,10 @@ impl Catalog {
     /// Change a declared SKU's GL code, as a published `sku_change` would.
     pub fn describe(&self, id: Uuid, gl_code: &str) {
         self.skus.lock().unwrap().get_mut(&id).unwrap().gl_code = Some(gl_code.to_owned());
+    }
+    /// Give a declared SKU another unit, or none, as a build before products P-D-286 served it.
+    pub fn unit(&self, id: Uuid, unit: Option<&str>) {
+        self.skus.lock().unwrap().get_mut(&id).unwrap().unit = unit.map(str::to_owned);
     }
     /// A new published SKU of a type.
     pub fn sku(&self, r#type: SkuType) -> Uuid {

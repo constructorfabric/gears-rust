@@ -19,8 +19,8 @@ use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 
 use event_broker_sdk::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, Page, PartitionRange,
-    ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use event_broker_sdk::{
     Ack, BatchHandler, BatchHandlerOutcome, CommitOffset, ConsumerError, ConsumerGroupId,
@@ -430,8 +430,12 @@ impl EventBrokerApi for SeekFaultBroker {
         }
         self.inner.seek(ctx, id, topology_version, positions).await
     }
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, ConsumerError> {
-        self.inner.list_topics(ctx).await
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, ConsumerError> {
+        self.inner.list_topics(ctx, query).await
     }
     async fn list_topic_segments(
         &self,
@@ -447,15 +451,9 @@ impl EventBrokerApi for SeekFaultBroker {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, ConsumerError> {
-        self.inner.list_event_types(ctx).await
-    }
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, ConsumerError> {
-        self.inner.get_event_type(ctx, id).await
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, ConsumerError> {
+        self.inner.list_event_types(ctx, query).await
     }
 }
 

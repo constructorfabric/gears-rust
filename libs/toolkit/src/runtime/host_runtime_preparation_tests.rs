@@ -31,6 +31,8 @@ pub(super) enum Answer {
     HoldUntil(Arc<Notify>),
     Refuse,
     Expire,
+    /// The publisher's future panics.
+    Panic,
 }
 
 /// A hub-registered fake registry, answering per publisher name.
@@ -106,6 +108,7 @@ fn fake_backend(hub: &ClientHub) -> anyhow::Result<GtsPublicationBackend> {
                     }
                     Answer::Refuse => anyhow::bail!("rejected"),
                     Answer::Expire => Err(crate::gts_publication::GtsPublicationExpired.into()),
+                    Answer::Panic => panic!("publisher bug"),
                 }
             }
         },
@@ -450,12 +453,14 @@ async fn a_pending_publication_holds_back_the_whole_application_group() {
     );
 }
 
-/// Refusal/expiry stops infrastructure and returns without a shutdown signal.
+/// Refusal, expiry or a publisher panic stops infrastructure and returns
+/// without a shutdown signal.
 #[tokio::test]
 async fn failed_publication_stops_the_process_without_a_shutdown_signal() {
     for (answer, cause) in [
         (Answer::Refuse, "GTS publication refused"),
         (Answer::Expire, "budget ran out before admission"),
+        (Answer::Panic, "a: GTS publisher panicked: publisher bug"),
     ] {
         let events: Events = Arc::default();
         let mut builder = RegistryBuilder::default();
@@ -1404,6 +1409,8 @@ struct FakeBackend {
     events: Option<Events>,
     readiness: Option<Arc<crate::runtime::DependencyChecker>>,
     prepared_at_spawn: Mutex<Vec<bool>>,
+    restarts: Mutex<Vec<crate::backends::RestartPolicy>>,
+    observer: Mutex<Option<Arc<dyn crate::backends::ChildObserver>>>,
 }
 
 #[async_trait]
@@ -1425,8 +1432,13 @@ impl crate::backends::OopBackend for Arc<FakeBackend> {
         if let Some(events) = &self.events {
             events.lock().push(format!("spawn:{}", config.gear_name));
         }
+        self.restarts.lock().push(config.restart);
         self.spawned.lock().push(config.gear_name);
         Ok(())
+    }
+
+    fn observe_children(&self, observer: Arc<dyn crate::backends::ChildObserver>) {
+        *self.observer.lock() = Some(observer);
     }
 
     async fn shutdown_all(&self) {
@@ -1490,6 +1502,7 @@ fn child(name: &str) -> crate::runtime::OopGearSpawnConfig {
         env: HashMap::new(),
         working_directory: None,
         rendered_config_json: "{}".to_owned(),
+        restart: crate::backends::RestartPolicy::default(),
     }
 }
 
@@ -1533,6 +1546,34 @@ async fn an_application_init_failure_does_not_spawn_children() {
         !cancel.is_cancelled(),
         "the caller's token is not cancelled"
     );
+}
+
+/// The spawn phase hands each child its restart policy and installs the
+/// observer through which a child given up degrades the host.
+#[tokio::test]
+async fn the_spawn_phase_passes_restart_policies_and_observes_children() {
+    use crate::backends::RestartPolicy;
+    let backend = Arc::new(FakeBackend::default());
+    let cancel = CancellationToken::new();
+    let mut runtime = runtime(
+        RegistryBuilder::default().build_topo_sorted().unwrap(),
+        &FakeRegistry::with(&[]),
+        &cancel,
+    );
+    let mut options = children(&backend);
+    options.gears[1].restart = RestartPolicy::disabled();
+    runtime.oop_options = Some(options);
+
+    runtime.run_oop_spawn_phase().await.unwrap();
+
+    assert_eq!(
+        *backend.restarts.lock(),
+        [RestartPolicy::default(), RestartPolicy::disabled()]
+    );
+    let observer = backend.observer.lock().clone().expect("observer installed");
+    assert!(runtime.dep_checker.failed_children().is_empty());
+    observer.child_given_up("second", Uuid::now_v7());
+    assert_eq!(runtime.dep_checker.failed_children(), ["second"]);
 }
 
 /// A failed application start also holds back its children.

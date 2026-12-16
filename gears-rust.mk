@@ -513,7 +513,7 @@ test-eb-kafka: install-tools
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
 	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis rg-pg settings-service-pg credstore-pg credstore-vault construct-pg \
-	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db quota-enforcement-pg license-enforcement-pg model-registry-pg
+	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db eb-sdk-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
 lane_args_toolkit-db-sqlite = -p cf-gears-toolkit-db --features sqlite,integration
@@ -550,7 +550,7 @@ lane_env_usage-collector-ch = CH_REQUIRE_DOCKER=1
 
 ## types-registry PostgreSQL + MySQL integration tests (Docker required;
 ## each test spins up its own postgres or mysql container via testcontainers).
-lane_args_types-registry-db = -p cf-gears-types-registry --features integration -E 'binary(/_backends_test$$/)'
+lane_args_types-registry-db = -p cf-gears-types-registry --features integration -E 'binary(=it) & test(/^[a-z0-9_]+_backends_test::/)'
 
 ## The event-broker gear database on SQLite, PostgreSQL and MySQL: migrations,
 ## first-publish contention and producer-chain resubmission races (Docker
@@ -560,6 +560,14 @@ lane_args_types-registry-db = -p cf-gears-types-registry --features integration 
 ## it the PostgreSQL and MySQL tests skip.
 lane_args_eb-gear-db = -p cf-gears-event-broker --features integration -E 'binary(/_backends_test$$/)'
 lane_env_eb-gear-db = EB_TEST_REQUIRE_DOCKER=1
+
+## The event-broker SDK's consumer offset store (`LocalDbOffsetManager`) on
+## SQLite and PostgreSQL: its DDL and a commit/load round trip (Docker
+## required; the test starts its own container). EB_TEST_REQUIRE_DOCKER=1
+## turns an unreachable Docker into a failure; without it the PostgreSQL test
+## skips.
+lane_args_eb-sdk-db = -p cf-gears-event-broker-sdk --features db,integration -E 'binary(/_backends_test$$/)'
+lane_env_eb-sdk-db = EB_TEST_REQUIRE_DOCKER=1
 
 ## OAGW's database tier: the repository conformance suite, the
 ## migration tests and the proxy cache tests on PostgreSQL and MySQL, and the
@@ -908,21 +916,26 @@ test-fips: install-tools
 
 GM_PG_TAG := $(shell sed -n 's/^pub const POSTGRES_TAG: &str = "\(.*\)";/\1/p' libs/test-containers/src/lib.rs)
 GM_MARIADB_TAG := $(shell sed -n 's/^pub const MARIADB_TAG: &str = "\(.*\)";/\1/p' libs/test-containers/src/lib.rs)
-GM_PG_URL := postgres://postgres:pass@127.0.0.1:55432/postgres
-GM_MARIADB_URL := mysql://root:root@127.0.0.1:53306/mysql
 
 ## Run the github-mirror gear's suite on PostgreSQL and MariaDB (Docker required)
+##
+## Docker picks the host ports (`127.0.0.1::<port>`), read back with `docker port`.
+## A fixed host port lies in the kernel's ephemeral range and can already be held
+## by a container or connection of an earlier lane on the same runner.
 test-github-mirror-db: install-tools
 	$(call print_target_banner)
 	@docker rm -f gm-test-postgres gm-test-mariadb >/dev/null 2>&1 || true
-	docker run -d --name gm-test-postgres -e POSTGRES_PASSWORD=pass -p 55432:5432 postgres:$(GM_PG_TAG)
-	docker run -d --name gm-test-mariadb -e MARIADB_ROOT_PASSWORD=root -p 53306:3306 mariadb:$(GM_MARIADB_TAG)
+	docker run -d --name gm-test-postgres -e POSTGRES_PASSWORD=pass -p 127.0.0.1::5432 postgres:$(GM_PG_TAG)
+	docker run -d --name gm-test-mariadb -e MARIADB_ROOT_PASSWORD=root -p 127.0.0.1::3306 mariadb:$(GM_MARIADB_TAG)
 	@for i in $$(seq 1 120); do docker exec gm-test-postgres pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 1; done; \
 		docker exec gm-test-postgres pg_isready -h 127.0.0.1 -U postgres
 	@for i in $$(seq 1 120); do docker exec gm-test-mariadb mariadb-admin ping -h 127.0.0.1 -uroot -proot >/dev/null 2>&1 && break; sleep 1; done; \
 		docker exec gm-test-mariadb mariadb-admin ping -h 127.0.0.1 -uroot -proot
-	GM_TEST_DATABASE_URL=$(GM_PG_URL) cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; pg=$$?; \
-	GM_TEST_DATABASE_URL=$(GM_MARIADB_URL) cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; maria=$$?; \
+	pg_addr=$$(docker port gm-test-postgres 5432/tcp) && maria_addr=$$(docker port gm-test-mariadb 3306/tcp) \
+		|| { docker rm -f gm-test-postgres gm-test-mariadb >/dev/null; exit 1; }; \
+	echo "PostgreSQL on $$pg_addr, MariaDB on $$maria_addr"; \
+	GM_TEST_DATABASE_URL=postgres://postgres:pass@$$pg_addr/postgres cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; pg=$$?; \
+	GM_TEST_DATABASE_URL=mysql://root:root@$$maria_addr/mysql cargo nextest run -p cf-gears-github-mirror --features integration --no-fail-fast; maria=$$?; \
 	docker rm -f gm-test-postgres gm-test-mariadb >/dev/null; \
 	test $$pg -eq 0 && test $$maria -eq 0
 
@@ -1061,7 +1074,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1173,12 +1186,15 @@ e2e-orders: py-env
 
 # Keep literal path characters out of Make and shell expansion.
 export EB_E2E_TARGET_DIR := $(if $(filter @/%,$(firstword @$(value CARGO_TARGET_DIR))),,$(CURDIR)/)$(or $(value CARGO_TARGET_DIR),target)
-# Separate Cargo outputs by feature role while sharing intermediate artifacts.
+# Intermediate artifacts are shared through one build dir.
+# Final binaries land per role: the broker and the cutover-current feature variants in eb-e2e,
+# each staged to its consumer path; the event-broker variant builds into the base target dir.
 # Cargo treats braces in an explicit build-dir as templates, so use its defaults for literal brace paths.
 EB_E2E_BUILD_DIR := $(if $(or $(findstring {,$(EB_E2E_TARGET_DIR)),$(findstring },$(EB_E2E_TARGET_DIR))),,CARGO_BUILD_BUILD_DIR="$${CARGO_BUILD_BUILD_DIR:-$$EB_E2E_TARGET_DIR}")
 EB_E2E_BROKER := "$$EB_E2E_TARGET_DIR/eb-e2e/cf-gears-event-broker-server"
 EB_E2E_EXECUTABLES := E2E_BINARY=$(EB_E2E_BROKER) \
-	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control"
+	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+	EVENTCTL_BINARY="$$EB_E2E_TARGET_DIR/debug/eventctl"
 EB_E2E_REMOTE_CORE := "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug/test-flight-control"
 
 .PHONY: e2e-event-broker-build
@@ -1187,6 +1203,8 @@ e2e-event-broker-build:
 		-p cf-gears-event-broker-server --bin cf-gears-event-broker-server --features e2e-flight-control
 	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
 		-p test-flight-control --bin test-flight-control --features event-broker
+	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
+		-p cf-gears-event-broker-cli --bin eventctl
 	# Keep the launcher path stable across Cargo builds.
 	set -e; \
 		dir="$$EB_E2E_TARGET_DIR/eb-e2e"; \
@@ -1218,10 +1236,40 @@ test-event-broker-cutover: e2e-event-broker-build
 ## Run the current-source cutover matrix and the remote Cluster JOIN smoke test
 .PHONY: test-event-broker-cutover-current
 test-event-broker-cutover-current: py-env e2e-event-broker-build
-	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/core-only" \
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --bin test-flight-control --no-default-features --features core
-	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core" \
+	# Each variant build overwrites the shared eb-e2e/debug binary; stage each one
+	# to the consumer path that names its feature set before building the next.
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug"; \
+		bin="$$dir/test-flight-control"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$bin" ]; then \
+			printf 'core-only test-flight-control path is a directory: %s\n' "$$bin" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
+		mv -f "$$staged" "$$bin"; \
+		trap - EXIT
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --bin test-flight-control --features event-broker-remote-cluster
+	set -e; \
+		dir="$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug"; \
+		bin="$$dir/test-flight-control"; \
+		mkdir -p "$$dir"; \
+		if [ -d "$$bin" ]; then \
+			printf 'remote-core test-flight-control path is a directory: %s\n' "$$bin" >&2; \
+			exit 1; \
+		fi; \
+		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
+		trap 'rm -f "$$staged"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
+		mv -f "$$staged" "$$bin"; \
+		trap - EXIT
 	# The historical MIME comparator needs a gateway from outside this checkout.
 	env -u E2E_LEGACY_GATEWAY_BINARY $(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
 		E2E_REMOTE_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
@@ -1229,18 +1277,31 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		--features e2e-flight-control --test process_cutover -- --test-threads=1 --exact \
 		--skip ingress::the_gateway_and_worker_apply_the_route_specific_mime_and_credential_policy
 	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug/test-flight-control" \
-		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/core-only" \
+		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --no-default-features --features core --test core_process_tests
 	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" \
+		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --features event-broker --test policy_process_tests --bin test-flight-control
 	TEST_FLIGHT_CONTROL_TEST_BINARY=$(EB_E2E_REMOTE_CORE) $(EB_E2E_BUILD_DIR) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core" \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --features event-broker-remote-cluster --test policy_process_tests \
 		--bin test-flight-control
 	E2E_BINARY=$(EB_E2E_BROKER) E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
+
+## Build the expense-reports example's four binaries and run its process tests against them
+.PHONY: test-event-broker-expense-reports
+test-event-broker-expense-reports:
+	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p cf-gears-flight-control -p cf-gears-event-broker-server \
+		-p expense-pdp -p reports \
+		--bin flight-control --bin cf-gears-event-broker-server \
+		--bin expense-pdp-oop --bin reports-oop \
+		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn
+	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
+		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
+		-p event-broker-expense-reports-process-tests --features process-tests
 
 ## Run the full Event Broker E2E suite on the default memory backend
 e2e-event-broker: py-env e2e-event-broker-build
@@ -1300,6 +1361,18 @@ e2e-oop: py-env
 	cargo build -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop
 	OOP_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/oop \
 		-o timeout_func_only=true --timeout=30 -vv
+
+## Run the expense-reports example's Compose E2E suite (Docker required)
+# The suite is self-managed and opt-in: its conftest builds the example's image
+# through the example's own compose.yaml, starts the whole stack (Keycloak
+# included) and tears it down, so it runs pytest directly. `timeout_func_only`
+# keeps the per-test timeout from counting the fixture's build and boot. The
+# 420 s per-test cap is a bound for the longest test (a feed that ends at its
+# 240 s lifetime and then reopens), not a latency target.
+e2e-event-broker-expense-reports: py-env
+	$(call print_target_banner)
+	EBXR_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports \
+		-o timeout_func_only=true --timeout=420 -vv
 
 # -------- Code coverage --------
 

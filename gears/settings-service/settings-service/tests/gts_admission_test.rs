@@ -12,6 +12,14 @@
 //! descriptor: the setting-type base, the resource-type stubs, the
 //! value-type catalogue and the permission catalogue. A double of the registry
 //! accepts any document; this is the registry's validator saying yes to each.
+//!
+//! A second fixture publishes a setting declared by its own type, as an owning
+//! gear does, and reads it back through this gear's registry adapter: the
+//! registry checks the type's traits against the base's vocabulary and fills
+//! the defaults in, and that is what the service declares the setting from.
+//! It also pins what the design rests on in the registry's own rules: a value
+//! that is no object is refused, and both a setting's value and the base's
+//! vocabulary grow by a revision under the same identifier.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,7 +27,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cf_gears_settings_service::SettingsService;
+use cf_gears_settings_service::domain::contribution::PublishedSettings as _;
+use cf_gears_settings_service::domain::validation::TypeValidator as _;
+use cf_gears_settings_service::infra::process_published_settings::{
+    Divergence, ProcessPublishedSettings, PublishedTypeWatch,
+};
+use cf_gears_settings_service::infra::published_settings::RegistryPublishedSettings;
+use cf_gears_settings_service::infra::type_validator::GtsTypeValidator;
 use serde_json::{Value, json};
+use settings_service_sdk::gts::SETTING_TYPE_BASE_V2;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use toolkit::GearCtx;
@@ -32,8 +48,10 @@ use toolkit::runtime::{DbOptions, HostRuntime};
 use toolkit_security::PlatformSecurityContext;
 use types_registry::gear::TypesRegistryGear;
 use types_registry_sdk::{
-    BatchGetEntitiesRequest, BatchGetItem, EntityField, EntityKey, EntityLookup, FieldSelection,
-    Origin, PlatformTypesRegistryApi, Projection,
+    AdmissionFailure, AdmissionFailureReason, BatchGetEntitiesRequest, BatchGetItem, EntityField,
+    EntityKey, EntityLookup, FieldSelection, Origin, PlatformTypesRegistryApi,
+    PlatformTypesRegistryApiExt as _, Projection, PublisherContext, ReconcileOptions,
+    ReconcileOutcome, ReconcileReport, TypesRegistryClient,
 };
 
 const REGISTRY: &str = "types-registry";
@@ -136,8 +154,11 @@ impl Gear for Publisher {
     }
 }
 
-#[tokio::test]
-async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
+/// Boot the production registry under `HostRuntime` with one fixture gear that
+/// depends on it, and hand back what the fixture reported from its `init`.
+async fn under_the_real_registry<T: Send + 'static>(
+    fixture: impl FnOnce(mpsc::UnboundedSender<Result<T, String>>) -> Arc<dyn Gear>,
+) -> Result<T, String> {
     let dir = std::env::temp_dir().join(format!("settings-gts-admission-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let dsn = format!("sqlite://{}?mode=rwc", dir.join("registry.db").display());
@@ -162,11 +183,7 @@ async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
         Arc::clone(&lifecycle) as Arc<dyn RunnableCapability>,
     );
     let (reports, mut received) = mpsc::unbounded_channel();
-    builder.register_core_with_meta(
-        PUBLISHER,
-        &[REGISTRY],
-        Arc::new(Publisher(reports)) as Arc<dyn Gear>,
-    );
+    builder.register_core_with_meta(PUBLISHER, &[REGISTRY], fixture(reports));
 
     let cancel = CancellationToken::new();
     let config = Config(HashMap::from([
@@ -187,22 +204,532 @@ async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
     let report = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::select! {
             report = received.recv() => report,
-            boot = &mut host => panic!("the host ended before the publisher ran: {boot:?}"),
+            boot = &mut host => panic!("the host ended before the fixture ran: {boot:?}"),
         }
     })
     .await
-    .expect("the publisher reports within the timeout");
+    .expect("the fixture reports within the timeout");
     cancel.cancel();
     drop(host.await);
     drop(std::fs::remove_dir_all(&dir));
+    report.expect("the fixture ran")
+}
 
-    let published = report
-        .expect("the publisher ran")
-        .expect("every document is admitted");
-    // The base, the resource-type stubs, the value-type catalogue and one
-    // permission per enforced pair.
+#[tokio::test]
+async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
+    let published =
+        under_the_real_registry(|reports| Arc::new(Publisher(reports)) as Arc<dyn Gear>)
+            .await
+            .expect("every document is admitted");
+    // The two setting bases, the resource-type stubs, the value-type
+    // catalogue and one permission per enforced pair.
     assert_eq!(
         published,
-        1 + 3 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
+        2 + 3 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
+    );
+}
+
+const TIMING: &str = "cf.bss.pricing.default_timing.v1~";
+
+fn timing_value() -> Value {
+    json!({
+        "type": "object",
+        "required": ["timing"],
+        "properties": {
+            "timing": { "type": "string", "enum": ["advance", "arrears"], "default": "advance" }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn local() -> Value {
+    json!({ "scope_class": "local", "data_classification": "public" })
+}
+
+/// A setting type as its owning gear authors it: `value` is the schema of its
+/// value, `traits` its own.
+fn setting_type(derived: &str, value: &Value, traits: &Value) -> (gts::GtsId, Value) {
+    let id = format!("{SETTING_TYPE_BASE_V2}{derived}");
+    let document = json!({
+        "$id": format!("gts://{id}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Default billing timing",
+        "description": "Whether a charge is billed in advance or in arrears.",
+        "allOf": [{ "$ref": format!("gts://{SETTING_TYPE_BASE_V2}") }],
+        "properties": { "value": value },
+        "x-gts-traits": traits
+    });
+    (gts::GtsId::try_new(&id).expect("a GTS id"), document)
+}
+
+/// The registry's decision on one document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Verdict {
+    Admitted,
+    Refused(AdmissionFailureReason),
+}
+
+/// What the service reads of a setting its gear declared by publishing a type.
+#[derive(Debug)]
+struct Declared {
+    /// The listed types under the published-setting base that are settings.
+    listed: Vec<String>,
+    /// The traits the registry answers for the published type.
+    traits: Value,
+    /// The default of the type's one field, as the authored document carries it.
+    default: Option<Value>,
+    /// Whether a value of the type passes, and where two others are refused.
+    accepted: bool,
+    refused_at: Vec<String>,
+    bare_refused_at: Vec<String>,
+    /// How the registry answered each type that breaks the base: its name and
+    /// its decision.
+    broken: Vec<(String, Verdict)>,
+    /// How the registry answered each change under an identifier it holds: its
+    /// name and the registry's decision.
+    revisions: Vec<(String, Verdict)>,
+}
+
+/// Publishes the Settings manifest and then, as an owning gear would, one
+/// setting type derived from the published-setting base.
+struct SettingOwner(mpsc::UnboundedSender<Result<Declared, String>>);
+
+impl SettingOwner {
+    async fn submit_as(
+        ctx: &GearCtx,
+        publisher: &str,
+        documents: &[(gts::GtsId, Value)],
+    ) -> Result<(), String> {
+        let platform = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| format!("resolve the platform API: {e}"))?;
+        let publisher = PublisherContext {
+            name: publisher.to_owned(),
+            version: "1.0.0".parse().map_err(|e| format!("version: {e}"))?,
+        };
+        platform
+            .reconcile_entities_and_await(
+                &PlatformSecurityContext::outbound_marker(),
+                &publisher,
+                documents,
+                &ReconcileOptions::default(),
+                ctx.cancellation_token(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e}"))
+    }
+
+    async fn submit(ctx: &GearCtx, documents: &[(gts::GtsId, Value)]) -> Result<(), String> {
+        Self::submit_as(ctx, "bss-pricing", documents).await
+    }
+
+    /// The registry's decision on `document`: admitted, or refused with the
+    /// reason it records for this very identifier. Anything else — an outcome
+    /// still pending, a refusal of another identifier, an error that carries
+    /// no report or no decodable reason — is not an answer, and fails.
+    async fn verdict_as(
+        ctx: &GearCtx,
+        publisher: &str,
+        document: (gts::GtsId, Value),
+    ) -> Result<Verdict, String> {
+        let platform = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| format!("resolve the platform API: {e}"))?;
+        let publisher = PublisherContext {
+            name: publisher.to_owned(),
+            version: "1.0.0".parse().map_err(|e| format!("version: {e}"))?,
+        };
+        let id = document.0.clone();
+        let Err(error) = platform
+            .reconcile_entities_and_await(
+                &PlatformSecurityContext::outbound_marker(),
+                &publisher,
+                &[document],
+                &ReconcileOptions::default(),
+                ctx.cancellation_token(),
+            )
+            .await
+        else {
+            return Ok(Verdict::Admitted);
+        };
+        let report = ReconcileReport::from_canonical(&error)
+            .ok_or_else(|| format!("{id}: no reconciliation report in: {error}"))?;
+        match report.outcomes.get(&id) {
+            Some(ReconcileOutcome::Rejected(refusal)) => AdmissionFailure::from_canonical(refusal)
+                .map(|failure| Verdict::Refused(failure.reason))
+                .ok_or_else(|| format!("{id}: a refusal with no admission failure: {refusal}")),
+            other => Err(format!("{id}: not decided by the registry: {other:?}")),
+        }
+    }
+
+    async fn verdict(ctx: &GearCtx, document: (gts::GtsId, Value)) -> Result<Verdict, String> {
+        Self::verdict_as(ctx, "bss-pricing", document).await
+    }
+
+    async fn declare(ctx: &GearCtx) -> Result<Declared, String> {
+        PreparedGtsPublication::prepare(
+            SettingsService::default().descriptor(),
+            ctx.config_provider(),
+            &ctx.client_hub(),
+        )
+        .map_err(|e| format!("prepare: {e:#}"))?
+        .publish(ctx.cancellation_token(), Arc::new(|_: &str| {}))
+        .await
+        .map_err(|e| format!("publish: {e:#}"))?;
+
+        Self::submit(ctx, &[setting_type(TIMING, &timing_value(), &local())]).await?;
+        // Each breaks the base in one way; the registry, not this service, is
+        // what turns it away.
+        let mut broken = Vec::new();
+        for (name, derived, value, traits) in [
+            (
+                "no scope class",
+                "cf.bss.pricing.no_scope.v1~",
+                timing_value(),
+                json!({ "data_classification": "public" }),
+            ),
+            (
+                "no classification",
+                "cf.bss.pricing.no_class.v1~",
+                timing_value(),
+                json!({ "scope_class": "local" }),
+            ),
+            (
+                "an unknown scope class",
+                "cf.bss.pricing.bad_scope.v1~",
+                timing_value(),
+                json!({ "scope_class": "regional", "data_classification": "public" }),
+            ),
+            (
+                "a trait outside the vocabulary",
+                "cf.bss.pricing.stray_trait.v1~",
+                timing_value(),
+                json!({ "scope_class": "local", "data_classification": "public", "colour": "red" }),
+            ),
+            (
+                "a trait of a catalogue value type",
+                "cf.bss.pricing.value_trait.v1~",
+                timing_value(),
+                json!({ "scope_class": "local", "data_classification": "public", "multiline": true }),
+            ),
+            (
+                "a value that is a bare text",
+                "cf.bss.pricing.bare_text.v1~",
+                json!({ "type": "string", "default": "advance" }),
+                local(),
+            ),
+            (
+                "a value that is a bare list",
+                "cf.bss.pricing.bare_list.v1~",
+                json!({ "type": "array", "items": { "type": "string" }, "default": [] }),
+                local(),
+            ),
+        ] {
+            let admitted = Self::verdict(ctx, setting_type(derived, &value, &traits)).await?;
+            broken.push((name.to_owned(), admitted));
+        }
+
+        // What a published type and the published base may become under the
+        // identifier they have.
+        let mut revisions = Vec::new();
+        let mut wider = timing_value();
+        wider["properties"]["note"] = json!({ "type": "string" });
+        let admitted = Self::verdict(ctx, setting_type(TIMING, &wider, &local())).await?;
+        revisions.push(("a setting gains an optional field".to_owned(), admitted));
+        let mut narrower = wider.clone();
+        narrower["required"] = json!(["timing", "note"]);
+        let admitted = Self::verdict(ctx, setting_type(TIMING, &narrower, &local())).await?;
+        revisions.push(("a setting gains a required field".to_owned(), admitted));
+
+        let base = gts::GtsId::try_new(SETTING_TYPE_BASE_V2).map_err(|e| format!("{e}"))?;
+        let mut grown = settings_service_sdk::gts::setting_type_base_v2_schema();
+        grown["x-gts-traits-schema"]["properties"]["review_period_days"] =
+            json!({ "type": "integer", "default": 0 });
+        let admitted = Self::verdict_as(ctx, SETTINGS, (base.clone(), grown.clone())).await?;
+        revisions.push(("the base gains an optional trait".to_owned(), admitted));
+        let admitted = Self::verdict(ctx, setting_type(
+                "cf.bss.pricing.reviewed.v1~",
+                &timing_value(),
+                &json!({ "scope_class": "local", "data_classification": "public", "review_period_days": 30 }),
+            )).await?;
+        revisions.push(("a setting states the new trait".to_owned(), admitted));
+        let mut demanding = grown;
+        demanding["x-gts-traits-schema"]["required"] =
+            json!(["scope_class", "data_classification", "review_period_days"]);
+        let admitted = Self::verdict_as(ctx, SETTINGS, (base, demanding)).await?;
+        revisions.push(("the base gains a required trait".to_owned(), admitted));
+
+        let platform = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| format!("resolve the platform API: {e}"))?;
+        let adapter = Arc::new(RegistryPublishedSettings::new(platform));
+        let key = format!("{SETTING_TYPE_BASE_V2}{TIMING}");
+        let settings: Vec<_> = adapter
+            .list()
+            .await
+            .map_err(|e| format!("list: {e:?}"))?
+            .into_iter()
+            .filter(|listed| settings_service_sdk::SettingKey::parse(&listed.type_id).is_ok())
+            .collect();
+        let timing = settings
+            .iter()
+            .find(|listed| listed.type_id == key)
+            .ok_or_else(|| format!("`{key}` is not listed"))?;
+
+        // The value check as the service runs it: over the same adapter, the
+        // call-declared types left to the client the registry binds for them.
+        let legacy = ctx
+            .client_hub()
+            .get::<dyn TypesRegistryClient>()
+            .map_err(|e| format!("resolve the registry client: {e}"))?;
+        let validator =
+            GtsTypeValidator::new(legacy).with_published_types(Arc::clone(&adapter) as _);
+        let fields_of =
+            |result: cf_gears_settings_service::domain::validation::ValidationResult| {
+                result
+                    .violations
+                    .into_iter()
+                    .map(|violation| violation.field)
+                    .collect::<Vec<_>>()
+            };
+        let accepted = validator
+            .validate_value(&key, &json!({ "timing": "arrears", "note": "x" }))
+            .await
+            .map_err(|e| format!("validate: {e:?}"))?
+            .is_accepted();
+        let refused_at = fields_of(
+            validator
+                .validate_value(&key, &json!({ "timing": "weekly" }))
+                .await
+                .map_err(|e| format!("validate: {e:?}"))?,
+        );
+        let bare_refused_at = fields_of(
+            validator
+                .validate_value(&key, &json!("arrears"))
+                .await
+                .map_err(|e| format!("validate: {e:?}"))?,
+        );
+
+        Ok(Declared {
+            listed: settings.iter().map(|l| l.type_id.clone()).collect(),
+            traits: timing.effective_traits.clone(),
+            default: timing
+                .content
+                .pointer("/properties/value/properties/timing/default")
+                .cloned(),
+            accepted,
+            refused_at,
+            bare_refused_at,
+            broken,
+            revisions,
+        })
+    }
+}
+
+#[async_trait]
+impl Gear for SettingOwner {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let report = Self::declare(ctx).await;
+        let failure = report.as_ref().err().cloned();
+        drop(self.0.send(report));
+        failure.map_or(Ok(()), |reason| anyhow::bail!("{PUBLISHER}: {reason}"))
+    }
+}
+
+#[tokio::test]
+async fn a_setting_type_is_admitted_against_the_base_and_read_back_with_its_defaults() {
+    let declared =
+        under_the_real_registry(|reports| Arc::new(SettingOwner(reports)) as Arc<dyn Gear>)
+            .await
+            .expect("the setting type is published and read back");
+
+    assert_eq!(
+        declared.listed,
+        [
+            format!("{SETTING_TYPE_BASE_V2}{TIMING}"),
+            format!("{SETTING_TYPE_BASE_V2}cf.bss.pricing.reviewed.v1~"),
+        ],
+        "the admitted setting types, and none of the refused ones"
+    );
+    // Each type that breaks the base is refused by the registry's schema
+    // check, and by nothing else: a pending outcome or a refusal for another
+    // reason would not show that the vocabulary is what turned it away.
+    for (name, verdict) in &declared.broken {
+        assert_eq!(
+            verdict,
+            &Verdict::Refused(AdmissionFailureReason::InvalidSchema),
+            "the registry's decision on a type with {name}"
+        );
+    }
+    // What a setting and the base may become under the identifier they have:
+    // growing by an optional field or trait is admitted, and the revision that
+    // makes either required is refused as incompatible with the one before it.
+    let revisions: Vec<_> = declared
+        .revisions
+        .iter()
+        .map(|(name, verdict)| (name.as_str(), verdict.clone()))
+        .collect();
+    assert_eq!(
+        revisions,
+        [
+            ("a setting gains an optional field", Verdict::Admitted),
+            (
+                "a setting gains a required field",
+                Verdict::Refused(AdmissionFailureReason::IncompatibleWithBaseline)
+            ),
+            ("the base gains an optional trait", Verdict::Admitted),
+            ("a setting states the new trait", Verdict::Admitted),
+            (
+                "the base gains a required trait",
+                Verdict::Refused(AdmissionFailureReason::IncompatibleWithBaseline)
+            ),
+        ]
+    );
+    // What the gear stated, and the base's defaults for what it did not.
+    assert_eq!(declared.traits["scope_class"], json!("local"));
+    assert_eq!(declared.traits["data_classification"], json!("public"));
+    assert_eq!(declared.traits["mode"], json!("standard"));
+    assert_eq!(declared.traits["requires_step_up"], json!(true));
+    assert_eq!(declared.traits["anonymous_exposable"], json!(false));
+    assert_eq!(declared.default, Some(json!("advance")));
+    assert!(
+        declared.accepted,
+        "a value of the type passes, new field included"
+    );
+    assert_eq!(declared.refused_at, ["value/timing"]);
+    assert_eq!(declared.bare_refused_at, ["value"]);
+}
+
+/// What the service declares of a setting after a publisher other than its
+/// owner wrote to the registry under the setting's name.
+#[derive(Debug)]
+struct Overwritten {
+    /// Whether the registry took the second publisher's revision.
+    admitted: Verdict,
+    /// The module the service files the declaration under.
+    owner: String,
+    /// The step-up requirement the service reconciles.
+    requires_step_up: Option<bool>,
+    /// The settings the service declares.
+    declared: Vec<String>,
+    /// What the service reports of the registry's copies.
+    divergences: Vec<(String, Divergence)>,
+}
+
+const TIMING_V2: &str = "cf.bss.pricing.default_timing.v2~";
+
+/// The owning gear (`bss-pricing`), a gear of this process, publishes a
+/// setting that requires step-up. A second publisher then publishes, under its
+/// own name, a revision of the same type without it and a higher major of it.
+struct ForeignRevision(mpsc::UnboundedSender<Result<Overwritten, String>>);
+
+impl ForeignRevision {
+    async fn run(ctx: &GearCtx) -> Result<Overwritten, String> {
+        PreparedGtsPublication::prepare(
+            SettingsService::default().descriptor(),
+            ctx.config_provider(),
+            &ctx.client_hub(),
+        )
+        .map_err(|e| format!("prepare: {e:#}"))?
+        .publish(ctx.cancellation_token(), Arc::new(|_: &str| {}))
+        .await
+        .map_err(|e| format!("publish: {e:#}"))?;
+
+        let guarded = json!({ "scope_class": "local", "data_classification": "public",
+                              "requires_step_up": true });
+        let authored = setting_type(TIMING, &timing_value(), &guarded);
+        SettingOwner::submit_as(ctx, "bss-pricing", std::slice::from_ref(&authored)).await?;
+        let lowered = json!({ "scope_class": "local", "data_classification": "public",
+                              "requires_step_up": false });
+        let admitted = SettingOwner::verdict_as(
+            ctx,
+            "some-other-gear",
+            setting_type(TIMING, &timing_value(), &lowered),
+        )
+        .await?;
+        SettingOwner::submit_as(
+            ctx,
+            "some-other-gear",
+            &[setting_type(TIMING_V2, &timing_value(), &lowered)],
+        )
+        .await?;
+
+        // What the service declares from: the documents the gears of this
+        // process carry, here the owner's one.
+        let process = Arc::new(ProcessPublishedSettings::from_documents([authored]));
+        let listed = process.list().await.map_err(|e| format!("list: {e:?}"))?;
+        let key = format!("{SETTING_TYPE_BASE_V2}{TIMING}");
+        let timing = listed
+            .iter()
+            .find(|listed| listed.type_id == key)
+            .ok_or_else(|| format!("`{key}` is not declared"))?;
+        let parsed = settings_service_sdk::SettingKey::parse(&key).map_err(|e| format!("{e}"))?;
+        let owner = cf_gears_settings_service::domain::contribution::published::owner_of(&parsed);
+        let declared = cf_gears_settings_service::domain::contribution::published::declaration_of(
+            parsed, timing,
+        )
+        .map_err(|(code, why)| format!("{code}: {why}"))?;
+
+        let platform = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| format!("resolve the platform API: {e}"))?;
+        let watch = PublishedTypeWatch::new(
+            Arc::new(RegistryPublishedSettings::new(platform)),
+            Arc::clone(&process),
+        );
+        let divergences = watch
+            .divergences()
+            .await
+            .map_err(|e| format!("compare: {e:?}"))?;
+        Ok(Overwritten {
+            admitted,
+            owner,
+            requires_step_up: declared.requires_step_up,
+            declared: listed.into_iter().map(|listed| listed.type_id).collect(),
+            divergences,
+        })
+    }
+}
+
+#[async_trait]
+impl Gear for ForeignRevision {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let report = Self::run(ctx).await;
+        let failure = report.as_ref().err().cloned();
+        drop(self.0.send(report));
+        failure.map_or(Ok(()), |reason| anyhow::bail!("{PUBLISHER}: {reason}"))
+    }
+}
+
+#[tokio::test]
+async fn a_publisher_other_than_the_owner_cannot_lower_the_access_rules_of_its_setting() {
+    let read =
+        under_the_real_registry(|reports| Arc::new(ForeignRevision(reports)) as Arc<dyn Gear>)
+            .await
+            .expect("the setting is published and declared");
+    // The registry itself still takes the second publisher's revision: it does
+    // not say who published a type. The service does not follow it.
+    assert_eq!(read.admitted, Verdict::Admitted, "{read:?}");
+    assert_eq!(read.owner, "cf.bss");
+    assert_eq!(
+        read.requires_step_up,
+        Some(true),
+        "a publisher other than `cf.bss` dropped the step-up requirement of its setting: {read:?}"
+    );
+    // The higher major the second publisher shipped is no setting here.
+    let key = |derived: &str| format!("{SETTING_TYPE_BASE_V2}{derived}");
+    assert_eq!(read.declared, [key(TIMING)]);
+    // Both are reported.
+    assert_eq!(
+        read.divergences,
+        [
+            (key(TIMING), Divergence::Revised),
+            (key(TIMING_V2), Divergence::NotOfThisProcess),
+        ]
     );
 }

@@ -23,7 +23,13 @@ def entries(api) -> dict:
     _products_quorum_zero(api)
     r = api.post(
         f"{PRODUCTS}/skus",
-        json={"code": f"E2E-MONEY-{run}", "name": f"E2E money {run}", "type": "recurring"},
+        # The per-unit entry counts the SKU's unit (D-565).
+        json={
+            "code": f"E2E-MONEY-{run}",
+            "name": f"E2E money {run}",
+            "type": "recurring",
+            "unit": "seat",
+        },
     )
     assert r.status_code == 201, r.text
     sku = r.json()["id"]

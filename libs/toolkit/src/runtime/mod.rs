@@ -2,6 +2,7 @@ mod client_cleanup;
 mod gear_manager;
 mod grpc_installers;
 mod host_runtime;
+mod oop_children;
 #[cfg(feature = "bootstrap")]
 mod oop_registration;
 #[cfg(feature = "bootstrap")]
@@ -27,7 +28,7 @@ pub use gear_manager::{
 pub use grpc_installers::{GearInstallers, GrpcInstallerData, GrpcInstallerStore, LateBatch};
 pub use host_runtime::{
     DEFAULT_INIT_DEADLINE, DEFAULT_SHUTDOWN_DEADLINE, DbOptions, HostRuntime,
-    TOOLKIT_DIRECTORY_ENDPOINT_ENV, TOOLKIT_MODULE_CONFIG_ENV,
+    TOOLKIT_DIRECTORY_ENDPOINT_ENV, TOOLKIT_INSTANCE_ID_ENV, TOOLKIT_MODULE_CONFIG_ENV,
 };
 // `DynBearerAuthenticator` / `DynInternalAuthenticator` used to be defined
 // here; they now live in `toolkit_security`, so consumers import them from

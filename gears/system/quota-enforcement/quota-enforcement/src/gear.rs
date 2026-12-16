@@ -34,7 +34,7 @@ use toolkit::plugins::bind_plugin_instances;
 use toolkit::{Gear, Healthcheck, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
 use tracing::{info, warn};
-use types_registry_sdk::{GtsId, PlatformTypesRegistryApi};
+use types_registry_sdk::{GtsId, PlatformTypesRegistryApi, TypesRegistryApi};
 
 use crate::api::healthcheck::ReadinessCheck;
 use crate::api::in_process::{
@@ -71,10 +71,12 @@ pub const RESOLVER_PLUGIN_SEGMENT: &str = "cf.core.quota_enforcement.plugin.v1";
 ///
 /// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the
 /// registry's own local client where the registry runs in this process, and its
-/// resolving REST client otherwise. The SDK's plugin specs and the resolver
+/// resolving REST client otherwise. `TypesRegistryApi` serves only the caller
+/// check of a Quota or Policy write. The SDK's plugin specs and the resolver
 /// plugin instance are published before `init`.
 // @cpt-dod:cpt-cf-quota-enforcement-dod-workspace-crates:p1
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "quota-enforcement",
     deps = [authz_resolver],
@@ -416,6 +418,14 @@ impl Gear for QuotaEnforcementGear {
                 )
             })?;
 
+        let tenant_registry: Arc<dyn TypesRegistryApi> =
+            hub.get::<dyn TypesRegistryApi>().with_context(|| {
+                format!(
+                    "{} requires the types-registry tenant client",
+                    Self::MODULE_NAME
+                )
+            })?;
+
         let gauge_cell = Arc::new(LifecycleGaugeCell::default());
         let lease_backlog = Arc::new(LeaseBacklogCell::default());
         let charge_backlog = Arc::new(ChargeBacklogCell::default());
@@ -427,10 +437,10 @@ impl Gear for QuotaEnforcementGear {
         );
         let readiness = Arc::new(Readiness::new());
         let catalog = Arc::new(MetricCatalog::new(
-            Arc::new(PlatformTypeRegistry::new(
-                registry,
-                cfg.catalog.read_timeout(),
-            )),
+            Arc::new(
+                PlatformTypeRegistry::new(registry, cfg.catalog.read_timeout())
+                    .with_tenant(tenant_registry),
+            ),
             Arc::clone(&metrics),
             cfg.catalog.unknown_memory(),
         ));

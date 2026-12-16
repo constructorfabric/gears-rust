@@ -19,8 +19,9 @@ workspace = true
 [dependencies]
 # Local dependencies
 usage-collector-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The published instance's id type. `rest-client` lets the runtime publish to a
+# remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
@@ -49,6 +50,9 @@ inventory = { workspace = true }
 [dev-dependencies]
 # Async test runner for `#[tokio::test]` over the async SPI trait.
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+# `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
+toolkit = { workspace = true, features = ["test-support"] }
 
 # UsageRecord fixtures in `create_usage_records` order-preservation test
 # need to construct the full value type — `Decimal` for `value` and

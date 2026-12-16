@@ -8,7 +8,9 @@ use crate::consumer::{
 use crate::error::{ConsumerError, EventBrokerError};
 use crate::gts::EventV1;
 use crate::ids::ConsumerGroupId;
-use crate::models::{ConsumerGroup, ConsumerGroupKind, CreateConsumerGroupRequest, EventType};
+use crate::models::{
+    ConsumerGroup, ConsumerGroupKind, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+};
 use gts::{GtsIdPattern, GtsInstanceId};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -111,14 +113,20 @@ impl BrokerStub for RecordingBroker {
     async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
+        _query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         self.record(BrokerCall::ListEventTypes);
         if self.refuses_type_lookup {
             return Err(EventBrokerError::Unauthorized {
                 detail: "the caller may not read event types".to_owned(),
             });
         }
-        Ok(Vec::new())
+        Ok(Page {
+            items: Vec::new(),
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
     }
 
     async fn create_consumer_group(
@@ -1044,5 +1052,659 @@ mod tx_typestate {
                 "cf.core.events.event.v1~example.orders.order_created.x.v1~"
             )))
             .batch_handler(NoopTxBatchHandler);
+    }
+}
+
+/// Tests for `run_blocking`: it returns the first slot failure with its cause, and
+/// `Ok(())` only after the caller's cancel.
+mod run_blocking {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio_util::sync::CancellationToken;
+    use toolkit_canonical_errors::CanonicalError;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::api::{AssignedPartition, FrameStream, SeekPosition, SeekResult, WireFrame};
+    use crate::broker_stub::BrokerStub;
+    use crate::gts::StoredPosition;
+    use crate::ids::SubscriptionId;
+    use crate::sequence::Sequence;
+
+    /// How long a `run_blocking` call may take to end. On the paused clock this
+    /// bound is virtual time: a run whose cause arrives ends inside it (the 16
+    /// re-JOIN backoffs of a spent budget sum to about 34 s virtual), and a run
+    /// that would hang makes the outer timer the only pending one, which fires.
+    const RUN_BOUND: Duration = Duration::from_secs(60);
+
+    const ORDERS_TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.route.orders.v1");
+    const ORDER_CREATED: &str =
+        gts_id!("cf.core.events.event.v1~example.mock.route.order_created.v1~");
+    const SUBJECT_TYPE: &str = "gts.x.eb.test.subject.v1~";
+
+    /// What a stream opened on a `RunBlockingBroker` does.
+    #[derive(Clone, Copy)]
+    enum StreamShape {
+        /// Ends before its first frame.
+        Ends,
+        /// Serves one event on the first opened stream, and no frame on any.
+        OneEvent,
+        /// Never sends a frame.
+        Pending,
+    }
+
+    /// A broker double for the `run_blocking` tests: each JOIN (counted from 1)
+    /// hands out the next subscription with the orders partition or is refused
+    /// with `join_error`'s, each SEEK (counted from 1) may fail, and every stream
+    /// follows `streams`. The `run_blocking` tests mirror
+    /// `dispatcher_tests::SeekOrJoinFailsBroker` without wiring doubles between
+    /// the test modules.
+    struct RunBlockingBroker {
+        joins: Mutex<u128>,
+        seek_count: Mutex<usize>,
+        leaves: Mutex<Vec<SubscriptionId>>,
+        streams_opened: Mutex<usize>,
+        join_error: fn(u128) -> Option<EventBrokerError>,
+        seek_fails: fn(usize) -> bool,
+        streams: StreamShape,
+        /// The caller's cancel token to fire while JOIN `n` (counted from 1) is
+        /// being answered, so a test can land the cancel and the slot's later
+        /// failure in one poll of `run_blocking`'s select.
+        cancel_at_join: Option<(u128, CancellationToken)>,
+    }
+
+    impl RunBlockingBroker {
+        fn with(
+            join_error: fn(u128) -> Option<EventBrokerError>,
+            seek_fails: fn(usize) -> bool,
+            streams: StreamShape,
+        ) -> Self {
+            Self {
+                joins: Mutex::new(0),
+                seek_count: Mutex::new(0),
+                leaves: Mutex::new(Vec::new()),
+                streams_opened: Mutex::new(0),
+                join_error,
+                seek_fails,
+                streams,
+                cancel_at_join: None,
+            }
+        }
+
+        /// `with(..)` plus the caller's cancel token, fired by the broker as JOIN
+        /// number `at_join` is refused, before its error is handed back.
+        fn with_cancel_at_join(
+            join_error: fn(u128) -> Option<EventBrokerError>,
+            seek_fails: fn(usize) -> bool,
+            streams: StreamShape,
+            at_join: u128,
+            cancel: CancellationToken,
+        ) -> Self {
+            Self {
+                cancel_at_join: Some((at_join, cancel)),
+                ..Self::with(join_error, seek_fails, streams)
+            }
+        }
+
+        fn join_count(&self) -> u128 {
+            *self.joins.lock().expect("joins lock")
+        }
+
+        fn leaves_seen(&self) -> Vec<SubscriptionId> {
+            self.leaves.lock().expect("leaves lock").clone()
+        }
+    }
+
+    /// The id of the nth JOIN's subscription, counting from 1.
+    fn joined_subscription(n: u128) -> SubscriptionId {
+        SubscriptionId(Uuid::from_u128(0x3000 + n))
+    }
+
+    /// The one partition every JOIN is assigned.
+    fn orders_partition() -> Vec<AssignedPartition> {
+        vec![AssignedPartition {
+            topic: ginst(ORDERS_TOPIC),
+            partition: 0,
+        }]
+    }
+
+    /// The 401 a REST JOIN reads back: a canonical `Unauthenticated` in the `Other`
+    /// form the SDK's error inversion leaves it in.
+    fn unauthenticated_join() -> EventBrokerError {
+        EventBrokerError::Other {
+            canonical: CanonicalError::unauthenticated()
+                .with_reason("AUTHN_FAILED".to_owned())
+                .create(),
+        }
+    }
+
+    /// A JOIN never refused.
+    fn no_join_error(_n: u128) -> Option<EventBrokerError> {
+        None
+    }
+
+    /// Every re-JOIN after the first, refused with the 401.
+    fn every_rejoin_join_refused(n: u128) -> Option<EventBrokerError> {
+        (n > 1).then(unauthenticated_join)
+    }
+
+    /// A SEEK never failing.
+    fn no_seek_failure(_n: usize) -> bool {
+        false
+    }
+
+    /// A SEEK always failing.
+    fn every_seek_fails(_n: usize) -> bool {
+        true
+    }
+
+    /// The SEEK error the double injects, afresh for each failing SEEK.
+    fn injected_seek_error() -> EventBrokerError {
+        EventBrokerError::Transport("injected".to_owned())
+    }
+
+    /// The one event the double serves on its first stream.
+    fn served_event() -> EventV1 {
+        EventV1::builder_for(
+            gts::GtsTypeId::new(ORDER_CREATED),
+            serde_json::json!({ "offset": 10 }),
+        )
+        .id(Uuid::from_u128(10))
+        .subject_tenant(Uuid::nil())
+        .subject("event-10")
+        .subject_type_of(gts::GtsTypeId::new(SUBJECT_TYPE))
+        .occurred_at("2026-01-02T03:04:05Z".parse().expect("valid timestamp"))
+        .build()
+        .expect("the served event builds")
+        .stamp_position(StoredPosition {
+            partition: 0,
+            sequence: Sequence::assigned(10),
+            sequence_time: "2026-01-02T03:04:06Z".parse().expect("valid timestamp"),
+        })
+    }
+
+    /// A stream that never sends a frame.
+    fn pending_stream() -> FrameStream {
+        Box::pin(futures_util::stream::once(std::future::pending::<
+            Result<WireFrame, EventBrokerError>,
+        >()))
+    }
+
+    #[async_trait]
+    impl BrokerStub for RunBlockingBroker {
+        async fn list_event_types(
+            &self,
+            _ctx: &SecurityContext,
+            _query: EventTypeQuery,
+        ) -> Result<Page<EventType>, EventBrokerError> {
+            Ok(Page {
+                items: vec![EventType {
+                    id: gts::GtsTypeId::new(ORDER_CREATED),
+                    topic: ginst(ORDERS_TOPIC),
+                    description: None,
+                    allowed_subject_types: Vec::new(),
+                    partition_key: "/source".to_owned(),
+                    data_schema: serde_json::json!({}),
+                }],
+                next_cursor: None,
+                prev_cursor: None,
+                limit: 25,
+            })
+        }
+
+        async fn create_consumer_group(
+            &self,
+            _ctx: &SecurityContext,
+            _req: CreateConsumerGroupRequest,
+        ) -> Result<ConsumerGroup, EventBrokerError> {
+            Ok(ConsumerGroup {
+                id: ConsumerGroupId(Uuid::from_u128(0x3101)),
+                tenant: Uuid::from_u128(0x1402),
+                owner_principal: Uuid::from_u128(0x1401),
+                kind: ConsumerGroupKind::Anonymous,
+                description: None,
+                created_at: chrono::DateTime::UNIX_EPOCH,
+            })
+        }
+
+        async fn join(
+            &self,
+            _ctx: &SecurityContext,
+            _req: JoinRequest,
+        ) -> Result<SubscriptionAssignment, EventBrokerError> {
+            let n = {
+                let mut joins = self.joins.lock().expect("joins lock");
+                *joins += 1;
+                *joins
+            };
+            if let Some((at_join, token)) = &self.cancel_at_join
+                && *at_join == n
+            {
+                token.cancel();
+            }
+            if let Some(error) = (self.join_error)(n) {
+                return Err(error);
+            }
+            Ok(SubscriptionAssignment {
+                id: joined_subscription(n),
+                topology_version: 1,
+                assigned: orders_partition(),
+                unmatched_types: Vec::new(),
+            })
+        }
+
+        async fn seek(
+            &self,
+            _ctx: &SecurityContext,
+            _id: SubscriptionId,
+            _topology_version: i64,
+            _positions: &[SeekPosition],
+        ) -> Result<Vec<SeekResult>, EventBrokerError> {
+            let n = {
+                let mut seek_count = self.seek_count.lock().expect("seek count lock");
+                *seek_count += 1;
+                *seek_count
+            };
+            if (self.seek_fails)(n) {
+                return Err(injected_seek_error());
+            }
+            Ok(Vec::new())
+        }
+
+        async fn leave(
+            &self,
+            _ctx: &SecurityContext,
+            id: SubscriptionId,
+        ) -> Result<(), EventBrokerError> {
+            self.leaves.lock().expect("leaves lock").push(id);
+            Ok(())
+        }
+
+        async fn stream(
+            &self,
+            _ctx: &SecurityContext,
+            _id: SubscriptionId,
+        ) -> Result<FrameStream, EventBrokerError> {
+            match self.streams {
+                StreamShape::Ends => Ok(Box::pin(futures_util::stream::empty())),
+                StreamShape::OneEvent => {
+                    let opened = {
+                        let mut streams_opened =
+                            self.streams_opened.lock().expect("streams opened lock");
+                        *streams_opened += 1;
+                        *streams_opened
+                    };
+                    if opened == 1 {
+                        Ok(Box::pin(futures_util::StreamExt::chain(
+                            futures_util::stream::iter([Ok(WireFrame::Event(served_event()))]),
+                            pending_stream(),
+                        )))
+                    } else {
+                        Ok(pending_stream())
+                    }
+                }
+                StreamShape::Pending => Ok(pending_stream()),
+            }
+        }
+    }
+
+    /// A handler that panics on its first event.
+    struct PanickingHandler;
+
+    #[async_trait]
+    impl EventHandler<serde_json::Value> for PanickingHandler {
+        async fn handle(
+            &self,
+            _event: EventV1,
+            _delivery: &Delivery,
+        ) -> Result<HandlerOutcome, ConsumerError> {
+            panic!("the handler panicked");
+        }
+    }
+
+    /// Every re-JOIN after the first is refused with the REST 401: the budget is
+    /// spent after 16 refused re-JOINs (the start JOIN succeeded uncounted), and
+    /// `run_blocking` returns the exhausted error with the 401 as its cause.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_returns_the_first_slot_failure_with_its_cause() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            every_rejoin_join_refused,
+            no_seek_failure,
+            StreamShape::Ends,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+        let cancel = CancellationToken::new();
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+            attempts,
+            detail,
+            last_error,
+        }) = result
+        else {
+            panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
+        };
+        assert_eq!(
+            (attempts, detail.as_str()),
+            (17, "max re-JOIN attempts exceeded")
+        );
+        let Some(error) = last_error else {
+            panic!("expected the refused re-JOIN as the last error, got None");
+        };
+        let EventBrokerError::Other { canonical } = *error else {
+            panic!("expected the refused re-JOIN as the last error, got {error:?}");
+        };
+        assert!(
+            matches!(canonical, CanonicalError::Unauthenticated { .. }),
+            "expected a canonical Unauthenticated as the last error, got {canonical:?}"
+        );
+        assert_eq!(broker.join_count(), 17);
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+    }
+
+    /// A first JOIN refused with 403 ends the run at once through the failure
+    /// mailbox, without a re-JOIN and without a LEAVE.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_returns_a_refused_first_join_at_once() {
+        fn forbidden_join(n: u128) -> Option<EventBrokerError> {
+            (n >= 1).then(|| EventBrokerError::Unauthorized {
+                detail: "the caller may not join this group".to_owned(),
+            })
+        }
+        let broker = Arc::new(RunBlockingBroker::with(
+            forbidden_join,
+            no_seek_failure,
+            StreamShape::Pending,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+        let cancel = CancellationToken::new();
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Err(EventBrokerError::Unauthorized { detail }) = result else {
+            panic!("expected Unauthorized, got {result:?}");
+        };
+        assert_eq!(detail, "the caller may not join this group");
+        assert_eq!(broker.join_count(), 1);
+        assert_eq!(broker.leaves_seen(), Vec::<SubscriptionId>::new());
+    }
+
+    /// A healthy run the caller cancels returns `Ok(())` after the stop, which
+    /// left the one subscription the slot joined.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_returns_ok_when_the_caller_cancels_a_healthy_run() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            no_join_error,
+            no_seek_failure,
+            StreamShape::Pending,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+        let cancel = CancellationToken::new();
+        tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel.cancel();
+            }
+        });
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Ok(()) = result else {
+            panic!("expected the cancelled run to end cleanly, got {result:?}");
+        };
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+    }
+
+    /// A run the caller stops on purpose returns `Ok(())` even when a slot's
+    /// failure is already posted: the biased select polls the cancel first, so a
+    /// cancel and a ready failure at one poll end the run with the stop, never
+    /// with the failure. The broker fires the caller's token while refusing the
+    /// last re-JOIN (the 17th), whose error the budget reports as the run's
+    /// exhausted cause; the slot ends and posts that failure in the same poll of
+    /// its task, so the cancel and the failure are both ready at the select's
+    /// next poll.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_wins_over_a_ready_slot_failure_in_one_poll() {
+        let cancel = CancellationToken::new();
+        let broker = Arc::new(RunBlockingBroker::with_cancel_at_join(
+            every_rejoin_join_refused,
+            no_seek_failure,
+            StreamShape::Ends,
+            17,
+            cancel.clone(),
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Ok(()) = result else {
+            panic!("expected the cancelled run to end cleanly, got {result:?}");
+        };
+        assert_eq!(broker.join_count(), 17);
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+    }
+
+    /// The batch form's `run_blocking` (the `ConsumerBatchReady<BrokerOnly, _>`
+    /// impl): the same pin as `cancel_wins_over_a_ready_slot_failure_in_one_poll`
+    /// on the single-event impl - D24 states the same body in all three
+    /// `run_blocking` impls. A run the caller stops on purpose returns `Ok(())`
+    /// even when a slot's failure is already posted: the biased select polls the
+    /// cancel first, so a cancel and a ready failure at one poll end the run with
+    /// the stop, never with the failure. The broker fires the caller's token
+    /// while refusing the last re-JOIN (the 17th), whose error the budget
+    /// reports as the run's exhausted cause; the slot ends and posts that
+    /// failure in the same poll of its task, so the cancel and the failure are
+    /// both ready at the select's next poll.
+    #[tokio::test(start_paused = true)]
+    async fn batch_run_blocking_cancel_wins_over_a_ready_slot_failure_in_one_poll() {
+        let cancel = CancellationToken::new();
+        let broker = Arc::new(RunBlockingBroker::with_cancel_at_join(
+            every_rejoin_join_refused,
+            no_seek_failure,
+            StreamShape::Ends,
+            17,
+            cancel.clone(),
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .batch_handler(NoopBatchHandler);
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Ok(()) = result else {
+            panic!("expected the cancelled run to end cleanly, got {result:?}");
+        };
+        assert_eq!(broker.join_count(), 17);
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+    }
+
+    /// A slot task whose handler panicked ends without an error and without a
+    /// cancel; `run_blocking` reports that as `Internal` and does not propagate
+    /// the panic.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_reports_a_slot_task_that_panicked_without_an_error() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            no_join_error,
+            no_seek_failure,
+            StreamShape::OneEvent,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(PanickingHandler);
+        let cancel = CancellationToken::new();
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Err(EventBrokerError::Internal(detail)) = result else {
+            panic!("expected Internal, got {result:?}");
+        };
+        assert_eq!(
+            detail,
+            "a consumer slot task ended without an error or a cancel"
+        );
+    }
+
+    /// With two slots and one panicked, the failure mailbox keeps a live sender,
+    /// so nothing is returned until the caller cancels: `Ok(())`.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_waits_for_the_caller_when_one_of_two_slots_panics() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            no_join_error,
+            no_seek_failure,
+            StreamShape::OneEvent,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .parallelism(2)
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(PanickingHandler);
+        let cancel = CancellationToken::new();
+        tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel.cancel();
+            }
+        });
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Ok(()) = result else {
+            panic!("expected the cancelled run to end cleanly, got {result:?}");
+        };
+        assert_eq!(broker.join_count(), 2);
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(2)]);
+    }
+
+    /// A SEEK that fails on every attempt spends the budget: the exhausted error
+    /// names the failed SEEK as its cause.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_names_a_failed_seek_as_the_exhausted_cause() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            no_join_error,
+            every_seek_fails,
+            StreamShape::Pending,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+        let cancel = CancellationToken::new();
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+            attempts,
+            detail,
+            last_error,
+        }) = result
+        else {
+            panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
+        };
+        assert_eq!(
+            (attempts, detail.as_str()),
+            (17, "max re-JOIN attempts exceeded")
+        );
+        let Some(error) = last_error else {
+            panic!("expected the failed SEEK as the last error, got None");
+        };
+        let EventBrokerError::Transport(text) = *error else {
+            panic!("expected the failed SEEK as the last error, got {error:?}");
+        };
+        assert_eq!(text, "injected");
+        assert_eq!(broker.join_count(), 17);
+    }
+
+    /// A stream open that fails on every attempt spends the budget: the exhausted
+    /// error names the failed open as its cause.
+    #[tokio::test(start_paused = true)]
+    async fn run_blocking_names_a_failed_stream_open_as_the_exhausted_cause() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            no_join_error,
+            no_seek_failure,
+            StreamShape::Ends,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+        let cancel = CancellationToken::new();
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+
+        let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+            attempts,
+            detail,
+            last_error,
+        }) = result
+        else {
+            panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
+        };
+        assert_eq!(
+            (attempts, detail.as_str()),
+            (17, "max re-JOIN attempts exceeded")
+        );
+        let Some(error) = last_error else {
+            panic!("expected the failed open as the last error, got None");
+        };
+        let EventBrokerError::Transport(text) = *error else {
+            panic!("expected the failed open as the last error, got {error:?}");
+        };
+        assert_eq!(text, "stream ended before its first frame");
+        assert_eq!(broker.join_count(), 17);
     }
 }

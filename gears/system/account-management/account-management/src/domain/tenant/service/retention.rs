@@ -25,7 +25,7 @@ use account_management_sdk::{
 
 use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, AM_TENANT_RETENTION, MetricKind, emit_metric};
 use crate::domain::principal_lifecycle::into_hook_error;
-use crate::domain::system_actor::{for_principal_lifecycle_tenant_hook, for_retention_sweep};
+use crate::domain::system_actor::{for_erasure_redelivery, for_retention_sweep};
 use crate::domain::tenant::hooks::{HookError, TenantHardDeleteHook};
 use crate::domain::tenant::model::erased_tenant_name;
 use crate::domain::tenant::repo::TenantRepo;
@@ -321,7 +321,7 @@ impl<R: TenantRepo> TenantService<R> {
         if !erased {
             return Ok(false);
         }
-        let ctx = for_principal_lifecycle_tenant_hook(tenant_id);
+        let ctx = for_erasure_redelivery(tenant_id);
         let event = PrincipalLifecycleEvent::TenantErased { tenant_id };
         lifecycle
             .notify(&ctx, &event)
@@ -381,7 +381,8 @@ impl<R: TenantRepo> TenantService<R> {
         //     first; after the teardown nothing could deliver it. A
         //     tenant that was never erased gets no `TenantErased`. A
         //     failure defers or parks the row like a cascade hook, before
-        //     any `TenantHardDelete` goes out.
+        //     any cascade hook (the tenant-lifecycle cleanup among them)
+        //     runs.
         let erasure_seen = match self.redeliver_tenant_erased(row.id).await {
             Ok(seen) => seen,
             Err(outcome) => return outcome,
@@ -390,9 +391,11 @@ impl<R: TenantRepo> TenantService<R> {
         // 1. Cascade hooks — run all, surface the strongest non-ok outcome.
         let mut strongest: Option<HookError> = None;
         for hook in hooks {
-            let fut = hook(row.id);
             // Spawn into its own task so a panicking hook cannot kill
-            // the retention loop. A panic is operator-action-required
+            // the retention loop. The hook is called inside the task,
+            // not before it, so a panic in its synchronous body is
+            // contained the same way as a panic while its future runs.
+            // A panic is operator-action-required
             // (the dominant case is a deterministic bug in the hook
             // impl, where retrying just panics again forever), so
             // surface as `Terminal` rather than `Retryable`. The
@@ -407,11 +410,15 @@ impl<R: TenantRepo> TenantService<R> {
             // cancelled variant); we only hold the handle across
             // the immediate `.await`. Panic is therefore the only
             // meaningful case.
-            let result = tokio::spawn(fut).await.unwrap_or_else(|e| {
-                Err(HookError::Terminal {
-                    detail: format!("hook panicked: {e}"),
-                })
-            });
+            let hook = std::sync::Arc::clone(hook);
+            let tenant_id = row.id;
+            let result = tokio::spawn(async move { hook(tenant_id).await })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(HookError::Terminal {
+                        detail: format!("hook panicked: {e}"),
+                    })
+                });
             match result {
                 Ok(()) => {}
                 Err(HookError::Retryable { detail }) => {

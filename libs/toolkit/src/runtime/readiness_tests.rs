@@ -178,3 +178,19 @@ async fn draining_flips_to_not_ready() {
     assert!(!report.ready);
     assert_eq!(report.state, ReadinessLifecycle::Draining);
 }
+
+/// A Profile 2 child given up keeps the process ready, as `degraded`, and
+/// the `/readyz` body names it.
+#[tokio::test]
+async fn a_given_up_child_reports_degraded_and_lists_it() {
+    let state = ReadinessState::new(Vec::<String>::new(), empty_registry());
+    state.mark_startup_complete();
+    state.dependency_checker().mark_child_failed("calculator");
+
+    let report = state.evaluate().await;
+    assert!(report.ready);
+    assert_eq!(report.state, ReadinessLifecycle::Degraded);
+    assert_eq!(report.failed_children, ["calculator".to_owned()]);
+    let body = serde_json::to_value(&report).unwrap();
+    assert_eq!(body["failed_children"], serde_json::json!(["calculator"]));
+}

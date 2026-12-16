@@ -1,7 +1,7 @@
 //! Append-only published content and deterministic date resolution.
 //! @cpt-dod:cpt-cf-bss-products-dod-versions-as-of:p1
 use super::{driver_failure, map_unique};
-use crate::domain::derived;
+use crate::domain::{derived, sku::served_own_unit};
 use crate::infra::storage::{RepoError, RepoRefusal, entity::sku_version};
 use bss_products_sdk::models::{SkuContent, SkuType, SkuVersion};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, Set};
@@ -128,6 +128,7 @@ pub async fn version_as_of(
     Ok(found)
 }
 
+/// Serve each version's unit by the head's rule ([`super::sku_repo::fill_served_units`]).
 async fn fill_version_units(
     runner: &impl DBRunner,
     scope: &AccessScope,
@@ -159,7 +160,12 @@ async fn fill_version_units(
     .await?;
     for version in versions.iter_mut() {
         if version.content.r#type != SkuType::Usage {
-            version.content.unit = None;
+            let content = &mut version.content;
+            content.unit = served_own_unit(
+                content.r#type,
+                content.usage_type_ref.as_deref(),
+                content.unit.take(),
+            );
             continue;
         }
         if let Some(reference) = version

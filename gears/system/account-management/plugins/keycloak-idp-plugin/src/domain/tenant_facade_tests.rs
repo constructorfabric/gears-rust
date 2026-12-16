@@ -1186,6 +1186,45 @@ async fn adopted_against_missing_realm_returns_kc_rest_404() {
 // and Data Protection"; PRD "Explicit Realm Binding")
 // ---------------------------------------------------------------------
 
+/// Id of the `kc-admin-api` client scope in the mocked realm.
+const KC_ADMIN_API_SCOPE_UUID: Uuid = Uuid::from_u128(0x6b63_2d61_646d_696e_2d61_7069_0000_0001);
+
+/// `PUT .../default-client-scopes/{scope}` requests the server received.
+async fn default_scope_puts(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("mock server records requests")
+        .iter()
+        .filter(|r| {
+            r.method == wiremock::http::Method::PUT
+                && r.url.path().contains("/default-client-scopes/")
+        })
+        .map(|r| r.url.path().to_owned())
+        .collect()
+}
+
+/// Realm-admin client scope: the realm lists Keycloak's `kc-admin-api`
+/// (26.8.2+), and the plugin attaches it to the new client. Any other PUT
+/// path answers 404 and fails the saga.
+async fn mount_admin_api_scope(server: &MockServer, realm: &str, admin_client_uuid: Uuid) {
+    Mock::given(method("GET"))
+        .and(path(format!("/admin/realms/{realm}/client-scopes")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": Uuid::new_v4().to_string(), "name": "profile"},
+            {"id": KC_ADMIN_API_SCOPE_UUID.to_string(), "name": "kc-admin-api"},
+        ])))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/admin/realms/{realm}/clients/{admin_client_uuid}/default-client-scopes/{KC_ADMIN_API_SCOPE_UUID}"
+        )))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+}
+
 /// Mount the full happy-path KC choreography for Created mode:
 /// (1) realm probe → 404, (2) realm-create → 201, (3) client-create →
 /// 201, (4) lookup created client by clientId → returns its UUID, (5)
@@ -1256,6 +1295,8 @@ async fn mount_created_downstream(
         ])))
         .mount(server)
         .await;
+
+    mount_admin_api_scope(server, realm, admin_client_uuid).await;
 
     // Step 5: service-account-user lookup.
     Mock::given(method("GET"))
@@ -1506,6 +1547,317 @@ async fn created_saga_remints_bootstrap_token_after_realm_create() {
         );
     })
     .await;
+}
+
+/// Keycloak 26.8.2+ (CVE-2026-19688) answers the Admin REST API with 401 to
+/// a token without the `kc-admin-api` client scope. The Created-mode saga
+/// attaches that scope to its realm-admin client as a default scope, once.
+#[tokio::test]
+async fn created_attaches_kc_admin_api_scope_to_realm_admin_client() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let _ = mount_created_happy_path(&server, tenant_uuid, &realm, "sekret").await;
+        let cs = Arc::new(ConfigurableStubCS::with_entry(
+            &format!("keycloak-idp-realm-admin-{realm}-secret"),
+            "sekret",
+        ));
+        let facade = build_facade_with_cs(&server, cs);
+
+        facade
+            .provision_tenant_inner(
+                &build_system_ctx(Uuid::nil()),
+                &created_request(tenant_uuid),
+            )
+            .await
+            .expect("created provision ok");
+
+        let puts = default_scope_puts(&server).await;
+        assert_eq!(
+            puts.len(),
+            1,
+            "exactly one scope attach expected, got {puts:?}"
+        );
+        assert!(
+            puts[0].ends_with(&format!("/default-client-scopes/{KC_ADMIN_API_SCOPE_UUID}")),
+            "the attached scope must be kc-admin-api, got {puts:?}"
+        );
+
+        // The scope must be on the client before its first token is issued,
+        // or that token lacks the Admin API audience.
+        let requests = server
+            .received_requests()
+            .await
+            .expect("mock server records requests");
+        let position = |is_match: &dyn Fn(&wiremock::Request) -> bool| {
+            requests
+                .iter()
+                .position(is_match)
+                .expect("request was sent")
+        };
+        let attach = position(&|r| {
+            r.method == wiremock::http::Method::PUT
+                && r.url.path().contains("/default-client-scopes/")
+        });
+        let first_realm_admin_token = position(&|r| {
+            r.method == wiremock::http::Method::POST
+                && r.url.path() == format!("/realms/{realm}/protocol/openid-connect/token")
+        });
+        assert!(
+            attach < first_realm_admin_token,
+            "kc-admin-api must be attached before the first realm-admin token"
+        );
+    })
+    .await;
+}
+
+/// Keycloak before 26.8.2 has no `kc-admin-api` scope and needs none: the
+/// saga skips the attach and still provisions the tenant.
+#[tokio::test]
+async fn created_without_kc_admin_api_scope_skips_attach() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}/client-scopes")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": Uuid::new_v4().to_string(), "name": "profile"},
+            ])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let _ = mount_created_happy_path(&server, tenant_uuid, &realm, "sekret").await;
+        let cs = Arc::new(ConfigurableStubCS::with_entry(
+            &format!("keycloak-idp-realm-admin-{realm}-secret"),
+            "sekret",
+        ));
+        let facade = build_facade_with_cs(&server, cs);
+
+        facade
+            .provision_tenant_inner(
+                &build_system_ctx(Uuid::nil()),
+                &created_request(tenant_uuid),
+            )
+            .await
+            .expect("created provision ok without the scope");
+
+        let puts = default_scope_puts(&server).await;
+        assert!(puts.is_empty(), "no scope attach expected, got {puts:?}");
+    })
+    .await;
+}
+
+/// Provision a Created-mode tenant while the request matched by
+/// `http_method` and `path_pattern` gets `response`, `times` times
+/// (`None`: always). Returns the outcome and every request the server saw.
+async fn provision_created_with_fault(
+    http_method: &str,
+    path_pattern: &str,
+    response: ResponseTemplate,
+    times: Option<u64>,
+) -> (
+    Result<TenantIdpMetadataV1, PluginError>,
+    Vec<wiremock::Request>,
+) {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        let mut fault = Mock::given(method(http_method))
+            .and(path_regex(path_pattern))
+            .respond_with(response)
+            .with_priority(1);
+        if let Some(n) = times {
+            fault = fault.up_to_n_times(n);
+        }
+        fault.mount(&server).await;
+        let _ = mount_created_happy_path(&server, tenant_uuid, &realm, "sekret").await;
+        let cs = Arc::new(ConfigurableStubCS::with_entry(
+            &format!("keycloak-idp-realm-admin-{realm}-secret"),
+            "sekret",
+        ));
+        let facade = build_facade_with_cs(&server, cs);
+
+        let result = facade
+            .provision_tenant_inner(
+                &build_system_ctx(Uuid::nil()),
+                &created_request(tenant_uuid),
+            )
+            .await;
+        let requests = server
+            .received_requests()
+            .await
+            .expect("mock server records requests");
+        (result, requests)
+    })
+    .await
+}
+
+/// How many realm-admin clients the saga created.
+fn client_creates(requests: &[wiremock::Request]) -> usize {
+    requests
+        .iter()
+        .filter(|r| {
+            r.method == wiremock::http::Method::POST
+                && r.url.path().starts_with("/admin/realms/realm-")
+                && r.url.path().ends_with("/clients")
+        })
+        .count()
+}
+
+/// True when the bootstrap token was minted between the first two requests
+/// matching `http_method` and `path_pattern`: the retry carried a new token,
+/// not the rejected one. Wiremock ignores the bearer, so a retry with the old
+/// token would pass every other assertion.
+fn reminted_between_attempts(
+    requests: &[wiremock::Request],
+    http_method: &str,
+    path_pattern: &str,
+) -> bool {
+    let pattern = regex::Regex::new(path_pattern).expect("valid path pattern");
+    let attempts: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.method.as_str() == http_method && pattern.is_match(r.url.path()))
+        .map(|(i, _)| i)
+        .collect();
+    attempts.len() >= 2
+        && requests[attempts[0]..attempts[1]].iter().any(|r| {
+            r.method == wiremock::http::Method::POST
+                && r.url.path() == "/realms/master/protocol/openid-connect/token"
+        })
+}
+
+fn assert_ambiguous_at(result: Result<TenantIdpMetadataV1, PluginError>, expected: AmbiguousStage) {
+    let err = result.expect_err("the saga must fail");
+    assert!(
+        matches!(err, PluginError::AmbiguousCreated { stage, .. } if stage == expected),
+        "expected AmbiguousCreated {{ {expected:?} }}, got {err:?}"
+    );
+}
+
+fn assert_scope_attach_ambiguous(result: Result<TenantIdpMetadataV1, PluginError>) {
+    assert_ambiguous_at(result, AmbiguousStage::KcClientScopeAttach);
+}
+
+/// A failed attach happens after the client create, so the outcome is
+/// ambiguous and tagged `kc_client_scope_attach` for the reaper.
+#[tokio::test]
+async fn created_scope_attach_failure_is_ambiguous() {
+    let (result, requests) = provision_created_with_fault(
+        "PUT",
+        r"/default-client-scopes/",
+        ResponseTemplate::new(500).set_body_string("boom"),
+        None,
+    )
+    .await;
+    assert_scope_attach_ambiguous(result);
+    assert_eq!(client_creates(&requests), 1);
+}
+
+/// A failed scope list is ambiguous for the same reason: the client exists.
+#[tokio::test]
+async fn created_scope_list_failure_is_ambiguous() {
+    let (result, _) = provision_created_with_fault(
+        "GET",
+        r"/client-scopes$",
+        ResponseTemplate::new(500).set_body_string("boom"),
+        None,
+    )
+    .await;
+    assert_scope_attach_ambiguous(result);
+}
+
+/// A scope list that is not JSON is ambiguous too.
+#[tokio::test]
+async fn created_scope_list_bad_json_is_ambiguous() {
+    let (result, _) = provision_created_with_fault(
+        "GET",
+        r"/client-scopes$",
+        ResponseTemplate::new(200).set_body_string("not json"),
+        None,
+    )
+    .await;
+    assert_scope_attach_ambiguous(result);
+}
+
+/// A 401 on the scope list reaches the reactive-401 wrapper: the bootstrap
+/// token is re-minted and only the attach step is retried.
+#[tokio::test]
+async fn created_scope_list_401_is_reminted_and_retried() {
+    let (result, requests) = provision_created_with_fault(
+        "GET",
+        r"/client-scopes$",
+        ResponseTemplate::new(401).set_body_string("token expired"),
+        Some(1),
+    )
+    .await;
+    result.expect("a single 401 on the scope list must be retried");
+    assert!(reminted_between_attempts(
+        &requests,
+        "GET",
+        r"/client-scopes$"
+    ));
+    assert_eq!(
+        client_creates(&requests),
+        1,
+        "the retry must not re-create the client"
+    );
+}
+
+/// A 401 on the scope attach reaches the reactive-401 wrapper: the bootstrap
+/// token is re-minted and only the attach step is retried.
+#[tokio::test]
+async fn created_scope_attach_401_is_reminted_and_retried() {
+    let (result, requests) = provision_created_with_fault(
+        "PUT",
+        r"/default-client-scopes/",
+        ResponseTemplate::new(401).set_body_string("token expired"),
+        Some(1),
+    )
+    .await;
+    result.expect("a single 401 on the scope attach must be retried");
+    assert!(reminted_between_attempts(
+        &requests,
+        "PUT",
+        r"/default-client-scopes/"
+    ));
+    assert_eq!(
+        client_creates(&requests),
+        1,
+        "the retry must not re-create the client"
+    );
+}
+
+/// The tenant group is created after the realm, the realm-admin client and
+/// its stored secret exist. A 4xx there must not read as a clean failure:
+/// AM would roll back its side and leave all three behind.
+#[tokio::test]
+async fn created_tenant_group_4xx_is_ambiguous() {
+    let (result, _) = provision_created_with_fault(
+        "GET",
+        r"^/admin/realms/realm-[^/]+/groups$",
+        ResponseTemplate::new(403).set_body_string("forbidden"),
+        None,
+    )
+    .await;
+    assert_ambiguous_at(result, AmbiguousStage::KcTenantGroupCreate);
+}
+
+/// A 401 that survives the re-mint still ends ambiguous: the client exists.
+#[tokio::test]
+async fn created_scope_attach_persistent_401_is_ambiguous() {
+    let (result, requests) = provision_created_with_fault(
+        "PUT",
+        r"/default-client-scopes/",
+        ResponseTemplate::new(401).set_body_string("token expired"),
+        None,
+    )
+    .await;
+    assert_scope_attach_ambiguous(result);
+    assert_eq!(client_creates(&requests), 1);
 }
 
 /// `mode = created` against a realm that already exists → bootstrap
@@ -1928,6 +2280,7 @@ async fn created_kc_role_mapping_5xx_returns_ambiguous_kc_role_mapping() {
         let admin_client_uuid = Uuid::new_v4();
         let sa_user_uuid = Uuid::new_v4();
         let rm_client_uuid = Uuid::new_v4();
+        mount_admin_api_scope(&server, &realm, admin_client_uuid).await;
 
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/{realm}")))
@@ -2090,6 +2443,7 @@ async fn created_client_secret_read_failure_returns_ambiguous_kc_client_secret_r
         let admin_client_uuid = Uuid::new_v4();
         let sa_user_uuid = Uuid::new_v4();
         let rm_client_uuid = Uuid::new_v4();
+        mount_admin_api_scope(&server, &realm, admin_client_uuid).await;
 
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/{realm}")))
@@ -5739,12 +6093,13 @@ async fn the_lifecycle_hook_acts_on_tenant_erased_only() {
 
         hook.on_event(
             &ctx,
-            &PrincipalLifecycleEvent::TenantHardDelete {
+            &PrincipalLifecycleEvent::UserDeprovisioned {
                 tenant_id: tenant_uuid,
+                user_id: Uuid::new_v4(),
             },
         )
         .await
-        .expect("hard delete is handled");
+        .expect("a user deprovision is handled");
         assert!(
             server
                 .received_requests()

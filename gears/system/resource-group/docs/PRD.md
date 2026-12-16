@@ -309,7 +309,7 @@ their behavior now follows registry ownership instead of the removed RG catalog.
 
 **Actors**: `cpt-cf-resource-group-actor-instance-administrator`, `cpt-cf-resource-group-actor-apps`
 
-RG **MUST** resolve group types derived from `gts.cf.core.rg.group.v1~` through
+RG **MUST** resolve group types derived from `gts.cf.core.rg.group.v2~` through
 Types Registry using the caller's SecurityContext. Types Registry owns the
 authored and resolved schemas for group placement, metadata, and membership
 policy. RG **MUST NOT** maintain a local type-definition catalog or expose type
@@ -384,7 +384,7 @@ The gear **MUST** provide API operations for:
 Entity fields (GTS-aligned naming):
 
 - `id` (UUID) — group identifier
-- `type` (GTS chained type path, e.g. `gts.cf.core.rg.group.v1~w.system.org.department.v1~`)
+- `type` (GTS chained type path, e.g. `gts.cf.core.rg.group.v2~w.system.org.department.v1~`)
 - `name` (1..255) — display name
 - `metadata` (object) — type-specific fields defined by the chained RG type schema. Examples: `metadata.self_managed`, `metadata.custom_domain`, `metadata.category`. For types supporting barrier semantics, `metadata.self_managed` (boolean) is included here.
 - `hierarchy` (object) — RG hierarchy context:
@@ -772,7 +772,11 @@ The gear **MUST** expose a stable SDK trait (`ResourceGroupClient`) via ClientHu
 
 **Actors**: `cpt-cf-resource-group-actor-authz-plugin-consumer`
 
-The gear **MUST** expose a narrow read-only contract (`ResourceGroupReadHierarchy`) via ClientHub for in-process plugin consumers (AuthZ resolver plugin, tenant-resolver RG plugin, and an in-process AuthZ PDP). This trait provides hierarchy traversal, flat group listing, single-group existence lookup (`get_group`), and membership listing (`list_memberships`) — but no write operations. Its reads are resolved unscoped (they bypass `PolicyEnforcer`) so a consumer acting as the PDP does not re-enter policy evaluation. General consumers use `ResourceGroupClient` for both read and write operations.
+The gear **MUST** expose a narrow read-only contract (`ResourceGroupReadHierarchy`) via ClientHub for in-process consumers that need group data regardless of a caller's tenant scope (AuthZ resolver plugin, tenant-resolver RG plugin, and an in-process AuthZ PDP). This trait provides hierarchy traversal, flat group listing, single-group existence lookup (`get_group`), and membership listing (`list_memberships`) — but no write operations. Its reads are resolved unscoped (they bypass `PolicyEnforcer`) so a consumer acting as the PDP does not re-enter policy evaluation. General consumers use `ResourceGroupClient` for both read and write operations.
+
+The gear **MUST** also expose an un-gated tenant-lifecycle cleanup contract (`ResourceGroupTenantCleanup`) via ClientHub that removes every group of a given type owned by a given tenant, with its subtree, memberships and closure rows. Its callers clean up after a tenant that is already soft-deleted, and that cleanup must not depend on how a deployment's PDP treats a deleted tenant, so it bypasses `PolicyEnforcer`; it is addressed by tenant id and group type, so each gear selects only its own groups, but every selected group is removed with its whole subtree, including descendants of other types. It **MUST NOT** be reachable from the tenant plane (no bearer-authenticated or gateway-published route). Its callers run in RG's process; to let them run apart, the cleanup is planned to become an event that RG consumes itself ([#6534](https://github.com/constructorfabric/gears-rust/issues/6534)).
+
+The gear **MUST** also expose an un-gated tenant-ownership contract (`ResourceGroupTenantOwnership`) via ClientHub that answers whether a tenant still owns a group whose type blocks tenant deletion. A group type blocks unless its publisher sets the `blocks_tenant_deletion` type trait to `false`, declaring that it removes those groups itself when the tenant is hard-deleted; a type the platform-wide registry read does not resolve as an active global type blocks. The answer **MUST NOT** depend on a caller's scope, **MUST NOT** name a group, and **MUST** be an error, not a "no", when it cannot be determined. It **MUST NOT** be reachable from the tenant plane (no bearer-authenticated or gateway-published route); out of process, its remote form is a platform-plane route (`.platform_authenticated()`) with an SDK client implementing the trait. It stays a synchronous call, since the answer can refuse a delete ([#6534](https://github.com/constructorfabric/gears-rust/issues/6534)).
 
 Both traits are backed by the same implementation, registered in ClientHub. Gear gateway resolves configured provider and either serves from built-in data path or delegates to vendor-selected scoped plugin.
 
@@ -797,8 +801,8 @@ consumes them.
 
 #### Scenario: Use a Published Type
 
-- **GIVEN** a gear published `gts.cf.core.rg.group.v1~vendor.app.branch.v1~` with
-  a `parent_type` constraint allowing `gts.cf.core.rg.group.v1~vendor.app.tenant.v1~` before application `init`
+- **GIVEN** a gear published `gts.cf.core.rg.group.v2~vendor.app.branch.v1~` with
+  a `parent_type` constraint allowing `gts.cf.core.rg.group.v2~vendor.app.tenant.v1~` before application `init`
 - **WHEN** caller creates a group of that type under a group of the tenant type
 - **THEN** RG reads the type from Types Registry and creates the group
 

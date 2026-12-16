@@ -60,6 +60,7 @@ use crate::domain::repo::{
     CommentForGrouping, ConversationRepository, LogicalConversation, ReviewCommentForGrouping,
     ReviewThreadForGrouping,
 };
+use crate::domain::scope::ScopeConfig;
 use crate::infra::github::cache::{CacheKey, CachedResponse, HttpCache};
 use crate::infra::github::compression::{Compression, content_hash};
 
@@ -5871,8 +5872,13 @@ fn parse_stored<T: std::str::FromStr>(kind: &str, raw: &str) -> Result<T, Domain
 fn repo_sync_status_active_model(
     tenant_id: Uuid,
     r: &RepoSyncStatusRecord,
-) -> repo_sync_status::ActiveModel {
-    repo_sync_status::ActiveModel {
+) -> Result<repo_sync_status::ActiveModel, DomainError> {
+    let scope_json = r
+        .scope
+        .map(|s| serde_json::to_string(&s))
+        .transpose()
+        .map_err(|e| DomainError::internal(format!("the sync scope could not be stored: {e}")))?;
+    Ok(repo_sync_status::ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
         repo_full_name: ActiveValue::Set(r.repo_full_name.clone()),
         repo_id: ActiveValue::Set(r.repo_id),
@@ -5881,13 +5887,15 @@ fn repo_sync_status_active_model(
         last_synced_at: ActiveValue::Set(r.last_synced_at.clone()),
         credential_key: ActiveValue::Set(r.credential_key.clone()),
         credential_key_pending: ActiveValue::Set(r.credential_key_pending.clone()),
-    }
+        scope_json: ActiveValue::Set(scope_json),
+    })
 }
 
 impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
     type Error = DomainError;
 
     fn try_from(m: repo_sync_status::Model) -> Result<Self, DomainError> {
+        let scope = readable_sync_scope(&m.repo_full_name, m.scope_json.as_deref());
         Ok(Self {
             repo_full_name: m.repo_full_name,
             repo_id: m.repo_id,
@@ -5896,8 +5904,21 @@ impl TryFrom<repo_sync_status::Model> for RepoSyncStatusRecord {
             last_synced_at: m.last_synced_at,
             credential_key: m.credential_key,
             credential_key_pending: m.credential_key_pending,
+            scope,
         })
     }
+}
+
+fn readable_sync_scope(repo_full_name: &str, raw: Option<&str>) -> Option<ScopeConfig> {
+    serde_json::from_str(raw?)
+        .inspect_err(|e| {
+            tracing::warn!(
+                repository = %repo_full_name,
+                error = %e,
+                "the stored sync scope is unreadable; using the configured scope"
+            );
+        })
+        .ok()
 }
 
 #[async_trait]
@@ -5920,12 +5941,14 @@ impl RepoSyncStatusRepository for SeaOrmRepoSyncStatusRepository {
             repo_sync_status::Column::LastSyncedAt,
             repo_sync_status::Column::CredentialKey,
             repo_sync_status::Column::CredentialKeyPending,
+            repo_sync_status::Column::ScopeJson,
         ])
         .map_err(map_scope_error)?;
 
-        RepoSyncStatusEntity::insert(repo_sync_status_active_model(tenant_id, &record))
+        let model = repo_sync_status_active_model(tenant_id, &record)?;
+        RepoSyncStatusEntity::insert(model.clone())
             .secure()
-            .scope_with_model(scope, &repo_sync_status_active_model(tenant_id, &record))
+            .scope_with_model(scope, &model)
             .map_err(map_scope_error)?
             .on_conflict(on_conflict)
             .exec(&conn)

@@ -43,9 +43,13 @@ pub const INSTANCE_SUFFIX: &str = "cf.builtin.license_enforcement.plugin.v1";
 /// license-resolver plugin instance before `init`; `init` registers the
 /// management contract in `ClientHub` and binds the backend client to that
 /// instance. The registry is consumed, not linked, so it may run in another
-/// process. `start` fails when a type that the evaluator names is not
+/// process: a grant or pack write reads its types through `TypesRegistryApi`
+/// under its caller's context; check-explain and the start check read through
+/// `PlatformTypesRegistryApi`.
+/// `start` fails when a type that the evaluator names is not
 /// registered.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "license-enforcement",
     deps = [authz_resolver, tenant_resolver],

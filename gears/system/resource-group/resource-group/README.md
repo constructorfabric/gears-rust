@@ -11,7 +11,7 @@ The `cf-gears-resource-group` gear provides:
 - **Memberships** — `(resource_type, resource_id)` links to groups
 - **OData listing** — filterable, cursor-paginated reads for groups and memberships
 - **AuthZ enforcement** — every mutation and read goes through `PolicyEnforcer` from `cf-gears-authz-resolver-sdk`
-- **ClientHub integration** — registers `ResourceGroupClient` (full surface) and `ResourceGroupReadHierarchy` (narrow read-only) for in-process consumers
+- **ClientHub integration** — registers `ResourceGroupClient` (full surface), `ResourceGroupReadHierarchy` (narrow read-only), `ResourceGroupTenantOwnership` (un-gated tenant-delete ownership read) and `ResourceGroupTenantCleanup` (un-gated tenant hard-delete cleanup), the last two in-process only today and never on the tenant plane
 
 The gear owns its database schema via `DatabaseCapability` and exposes a REST surface via `RestApiCapability`.
 
@@ -43,7 +43,7 @@ RG publishes its SDK's base schemas. Owners publish derived group schemas and
 member resource types through `gts_publication` before application initialization.
 Dynamic publishers use Types Registry's platform API.
 
-- Derive group types from `gts.cf.core.rg.group.v1~`. Constrain the
+- Derive group types from `gts.cf.core.rg.group.v2~`. Constrain the
   `parent_type` payload field, which receives the actual parent's GTS type or
   `null` at the root. Use `x-gts-type-ref` for parent families.
 - Derive a membership schema from `gts.cf.core.rg.group_membership.v1~`.
@@ -75,9 +75,9 @@ gears:
       # GTS type-path prefixes that make an RG type a tenant type
       # (`tenant_id = group.id`, tenant-root uniqueness). A type is a tenant
       # type when its code starts with ANY of the entries.
-      # Default: [TENANT_GROUP_TYPE_ID] = ["gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~"]
+      # Default: [TENANT_GROUP_TYPE_ID] = ["gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~"]
       tenant_type_paths:
-        - "gts.cf.core.rg.group.v1~acme.core._.tenant.v1~"
+        - "gts.cf.core.rg.group.v2~acme.core._.tenant.v1~"
 ```
 
 Entries must be canonical (trimmed, lowercase). `rg-tr-plugin`'s `tenant_types`

@@ -278,6 +278,35 @@ mod tests {
         );
     }
 
+    /// A Profile 2 host deregisters a crashed child, and the restarted child
+    /// registers again under the same instance id: the second registration
+    /// starts a new generation and is not dropped by the removal's tombstone.
+    #[tokio::test]
+    async fn reregistering_a_deregistered_instance_id_is_visible() {
+        let backend = Arc::new(MemoryDirectoryBackend::default());
+        let manager = Arc::new(GearManager::new());
+        let client = client(Arc::clone(&manager), backend.clone());
+        let id = Uuid::new_v4().to_string();
+        let registration = || {
+            RegisterInstanceInfo::new("restarted", id.clone())
+                .with_reported_state(ReportedState::Serving)
+        };
+
+        client.register_instance(registration()).await.unwrap();
+        let first = backend.load_all(Duration::from_secs(30)).await.unwrap()[0].generation;
+        client.deregister_instance("restarted", &id).await.unwrap();
+        assert!(manager.instances_of("restarted").is_empty());
+
+        client.register_instance(registration()).await.unwrap();
+
+        let records = backend.load_all(Duration::from_secs(30)).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].generation > first, "a new registration lifetime");
+        let visible = manager.instances_of("restarted");
+        assert_eq!(visible.len(), 1, "the replica applied the new generation");
+        assert_eq!(visible[0].instance_id.to_string(), id);
+    }
+
     #[tokio::test]
     async fn backend_diagnostics_are_logged_but_not_returned_to_callers() {
         let client = client(Arc::new(GearManager::new()), Arc::new(FailingBackend));

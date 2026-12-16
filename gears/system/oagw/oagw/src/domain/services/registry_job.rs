@@ -7,6 +7,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures_util::FutureExt;
 use parking_lot::RwLock;
 use tenant_resolver_sdk::TenantResolverClient;
@@ -20,7 +21,9 @@ use super::registry_reconcile::{
 };
 #[cfg(test)]
 use super::registry_state::jitter;
-use super::registry_state::{Gate, RunOutcome, gated_reconcile, log_outcome};
+use super::registry_state::{
+    Gate, InputSource, RegistryInputs, RunOutcome, gated_reconcile, log_outcome,
+};
 use super::system_identity::bootstrap_ctx;
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::provisioning_outcome;
@@ -78,60 +81,61 @@ impl RegistryJob {
     }
 
     async fn run(&self, cancel: &CancellationToken) -> anyhow::Result<RunOutcome> {
-        // Each call is bounded, and a stop does not wait for them.
-        let inputs = async {
-            let upstreams = bounded(
-                "listing the types-registry upstreams",
-                self.provisioning.list_upstreams(),
-            )
-            .await??;
-            let routes = bounded(
-                "listing the types-registry routes",
-                self.provisioning.list_routes(),
-            )
-            .await??;
-            let root_tenant_id = if needs_root_tenant(&upstreams, &routes) {
-                let ctx = bootstrap_ctx()?;
-                let root = bounded(
-                    "resolving the root tenant",
-                    self.tenant_resolver.get_root_tenant(&ctx),
-                )
-                .await?
-                .map_err(|e| anyhow::anyhow!("Failed to resolve root tenant: {e}"))?;
-                Some(root.id.0)
-            } else {
-                None
-            };
-            anyhow::Ok((root_tenant_id, upstreams, routes))
-        };
-        let (root_tenant_id, upstreams, routes) = tokio::select! {
-            () = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
-            inputs = inputs => inputs?,
-        };
         match &self.gate {
-            Some(gate) => {
-                gated_reconcile(
-                    gate,
+            Some(gate) => gated_reconcile(gate, &*self.cp, &*self.metrics, cancel, self).await,
+            None => {
+                // Each call is bounded, and a stop does not wait for them.
+                let inputs = tokio::select! {
+                    () = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
+                    inputs = self.load() => inputs?,
+                };
+                reconcile_registry(
                     &*self.cp,
                     &*self.metrics,
-                    cancel,
-                    &upstreams,
-                    &routes,
-                    root_tenant_id,
+                    &Cancellable(cancel),
+                    &inputs.upstreams,
+                    &inputs.routes,
+                    inputs.root_tenant_id,
                 )
                 .await
+                .map(RunOutcome::Reconciled)
             }
-            None => reconcile_registry(
-                &*self.cp,
-                &*self.metrics,
-                &Cancellable(cancel),
-                &upstreams,
-                &routes,
-                root_tenant_id,
-            )
-            .await
-            .map(RunOutcome::Reconciled),
         }
+    }
+}
+
+#[async_trait]
+impl InputSource for RegistryJob {
+    /// The instances and, when one names no tenant, the root tenant; each
+    /// call bounded.
+    async fn load(&self) -> anyhow::Result<RegistryInputs> {
+        let upstreams = bounded(
+            "listing the types-registry upstreams",
+            self.provisioning.list_upstreams(),
+        )
+        .await??;
+        let routes = bounded(
+            "listing the types-registry routes",
+            self.provisioning.list_routes(),
+        )
+        .await??;
+        let root_tenant_id = if needs_root_tenant(&upstreams, &routes) {
+            let ctx = bootstrap_ctx()?;
+            let root = bounded(
+                "resolving the root tenant",
+                self.tenant_resolver.get_root_tenant(&ctx),
+            )
+            .await?
+            .map_err(|e| anyhow::anyhow!("Failed to resolve root tenant: {e}"))?;
+            Some(root.id.0)
+        } else {
+            None
+        };
+        Ok(RegistryInputs {
+            upstreams,
+            routes,
+            root_tenant_id,
+        })
     }
 }
 

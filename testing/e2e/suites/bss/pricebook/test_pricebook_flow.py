@@ -873,6 +873,18 @@ def test_a_sku_without_a_category_is_priced_in_two_models_and_its_reads_carry_it
             assert r.status_code == 400, r.text
             assert refusal in r.text, r.text
 
+        # A price per unit counts the SKU's unit: without one the create is refused (D-565), and a
+        # change gives the published SKU its unit, which every read then serves (P-D-286).
+        r = _monthly_entry(api, eur, sku, "per_unit")
+        assert r.status_code == 400, r.text
+        assert "MODEL_NEEDS_SKU_UNIT" in r.text, r.text
+        r = api.post(f"{PRODUCTS}/skus/{sku}/changes", json={"unit": "seat"}, headers=_key())
+        assert r.status_code == 200, r.text
+        assert (r.json()["applied"], r.json()["sku"]["unit"]) == (True, "seat"), r.text
+        r = api.post(f"{PRODUCTS}/skus/{sku}/changes", json={"unit": "pack"}, headers=_key())
+        assert r.status_code == 400, r.text
+        assert "SKU_UNIT_IMMUTABLE" in r.text, r.text
+
         # Two models of one SKU x kind x period are two entries of one book (D-427).
         made = [_monthly_entry(api, eur, sku, model) for model in ("flat", "per_unit")]
         assert [m.status_code for m in made] == [201, 201], [m.text for m in made]
