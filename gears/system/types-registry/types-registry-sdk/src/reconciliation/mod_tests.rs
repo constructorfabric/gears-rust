@@ -1021,9 +1021,6 @@ async fn permanent_submission_refusals_stop_before_the_next_batch_or_pass() {
         TypeResource::already_exists("key conflict")
             .with_resource(A)
             .create(),
-        TypeResource::resource_exhausted("quota exceeded")
-            .with_quota_violation("batch", "quota")
-            .create(),
         TypeResource::failed_precondition()
             .with_precondition_violation("request", "refused", "REQUEST_REFUSED")
             .create(),
@@ -1286,6 +1283,122 @@ async fn transport_retries_stop_at_their_bound_under_one_key() {
         submissions.iter().all(|(k, _)| *k == submissions[0].0),
         "every attempt reuses the batch's key"
     );
+}
+
+/// The category a gateway failure must arrive as.
+#[cfg(feature = "rest-client")]
+#[derive(Clone, Copy, Debug)]
+enum Gateway {
+    /// `ResourceExhausted` with no retry hint.
+    Throttled,
+    /// `DeadlineExceeded`.
+    Late,
+}
+
+#[cfg(feature = "rest-client")]
+impl Gateway {
+    fn is(self, error: &CanonicalError) -> bool {
+        match (self, error) {
+            (Self::Throttled, CanonicalError::ResourceExhausted { .. }) => {
+                error.retry_after_seconds().is_none()
+            }
+            (Self::Late, CanonicalError::DeadlineExceeded { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What a remote registry's caller gets when a gateway in front of it answers `status`
+/// with an empty body and no `Retry-After`, or when the client's own deadline passes,
+/// with the category each must arrive as; each was `Internal` before.
+#[cfg(feature = "rest-client")]
+fn gateway_failures() -> [(&'static str, CanonicalError, Gateway); 3] {
+    use toolkit_contract::runtime::transport_error::TransportError;
+
+    let plain = |status| {
+        CanonicalError::from(TransportError::HttpStatus {
+            status,
+            body: String::new(),
+            retry_after: None,
+        })
+    };
+    let failures = [
+        ("an unhinted gateway 429", plain(429), Gateway::Throttled),
+        ("a gateway 504", plain(504), Gateway::Late),
+        (
+            "a client timeout",
+            CanonicalError::from(TransportError::Timeout(Duration::from_secs(5))),
+            Gateway::Late,
+        ),
+    ];
+    for (what, error, expected) in &failures {
+        assert!(expected.is(error), "{what}: {expected:?}, got {error:?}");
+    }
+    failures
+}
+
+/// A gateway's throttling without a hint, its timeout and the client's own are transport
+/// failures: retried under the same key, not a refusal of the batch.
+#[cfg(feature = "rest-client")]
+#[tokio::test(start_paused = true)]
+async fn gateway_failures_are_retried_under_the_same_key() {
+    for (what, error, _) in gateway_failures() {
+        let fake = MockTypesRegistry::new();
+        fake.inject(Fault::on(Call::Register).first(2).fail(error));
+
+        admitted(run_with(&fake, vec![doc(A)], &one_pass()).await);
+
+        let submissions = fake.submissions();
+        assert_eq!(submissions.len(), 3, "{what}");
+        assert!(
+            submissions
+                .iter()
+                .all(|submission| *submission == submissions[0]),
+            "{what}: the same key and request"
+        );
+    }
+}
+
+/// Persistent gateway failures spend the transport attempts and leave the batch
+/// unavailable, never refused: a later pass or call submits it again.
+#[cfg(feature = "rest-client")]
+#[tokio::test(start_paused = true)]
+async fn persistent_gateway_failures_leave_the_batch_unavailable() {
+    for (what, error, expected) in gateway_failures() {
+        let fake = MockTypesRegistry::new();
+        fake.inject(Fault::on(Call::Register).fail(error));
+
+        let outcomes = unsettled_by(
+            run_with(&fake, vec![doc(A)], &one_pass()).await,
+            ReconcileStop::PassesExhausted,
+        );
+
+        let ReconcileOutcome::Pending(ReconcilePendingCause::Unavailable(kept)) = &outcomes[A]
+        else {
+            panic!("{what}: {:?}", outcomes[A]);
+        };
+        assert!(
+            expected.is(kept),
+            "{what}: keeps the error as {expected:?}, got {kept:?}"
+        );
+        assert_eq!(fake.submissions().len(), 3, "{what}: TRANSPORT_ATTEMPTS");
+    }
+}
+
+/// A poll throttled with a hint waits it out, like a throttled submission, and replays
+/// the identical submission under the same key, as every failed poll does.
+#[tokio::test(start_paused = true)]
+async fn a_throttled_poll_waits_the_hint_and_replays_under_the_same_key() {
+    let fake = MockTypesRegistry::new().completing_after(1);
+    fake.inject(Fault::on(Call::GetOperation).first(1).fail(throttled(2)));
+    let started = tokio::time::Instant::now();
+
+    admitted(run_with(&fake, vec![doc(A)], &one_pass()).await);
+
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    let submissions = fake.submissions();
+    assert_eq!(submissions.len(), 2);
+    assert_eq!(submissions[0], submissions[1], "the same key and request");
 }
 
 #[tokio::test(start_paused = true)]

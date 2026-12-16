@@ -111,22 +111,19 @@ impl ReconcileOutcome {
 /// Outcomes so far, by canonical identifier.
 pub type Outcomes = BTreeMap<String, (GtsId, ReconcileOutcome)>;
 
-/// Transport/registry availability failures retain [`ReconcilePendingCause::Unavailable`].
+/// Transport/registry availability failures: they retain
+/// [`ReconcilePendingCause::Unavailable`], and are worth repeating under the same key and
+/// request. A missed deadline (a gateway 504 or a client timeout) and throttling (a gateway
+/// 429, with or without a retry hint) are among them: the registry never answers a
+/// submission with `ResourceExhausted` itself.
 pub(super) fn transport_failure(error: &CanonicalError) -> bool {
-    retryable(error)
-        || matches!(
-            error,
-            CanonicalError::DeadlineExceeded { .. } | CanonicalError::ResourceExhausted { .. }
-        )
-}
-
-/// Transport failures worth repeating under the same key and request.
-pub(super) fn retryable(error: &CanonicalError) -> bool {
     matches!(
         error,
         CanonicalError::Aborted { .. }
             | CanonicalError::ServiceUnavailable { .. }
             | CanonicalError::Internal { .. }
             | CanonicalError::Unknown { .. }
+            | CanonicalError::DeadlineExceeded { .. }
+            | CanonicalError::ResourceExhausted { .. }
     )
 }

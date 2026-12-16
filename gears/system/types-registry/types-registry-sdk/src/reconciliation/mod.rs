@@ -2,8 +2,8 @@
 //! Transport retries reuse the key and request; new passes re-read and use new keys.
 //! Dependencies, conflicts and call refusals stay pending; item refusals are terminal.
 //! Permanent submission refusals stop the call; hinted `ResourceExhausted` waits under the
-//! deadline. Success requires all identifiers admitted. Matching content does not confirm the
-//! publisher version.
+//! deadline, an unhinted one is a transport failure. Success requires all identifiers
+//! admitted. Matching content does not confirm the publisher version.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -31,8 +31,8 @@ pub mod submit;
 use submit::{Failure, Stop, await_registration, bounded, deadline_after, jittered};
 
 mod outcome;
+use outcome::transport_failure;
 pub use outcome::{Outcomes, ReconcileOutcome, ReconcilePendingCause, ReconcileStop};
-use outcome::{retryable, transport_failure};
 
 mod telemetry;
 pub use telemetry::error_fields;
@@ -653,6 +653,8 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
         let mut attempt = 0;
         let mut transport_failures = 0;
         loop {
+            // Our own deadline ends the batch; it is not the registry's to retry.
+            let mut stopped = false;
             attempt += 1;
             tracing::Span::current().record("attempt", attempt);
             let (error, retry_after) = match await_registration(
@@ -675,15 +677,21 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
                     let retry_after = throttle_hint(&error);
                     (error, retry_after)
                 }
-                Ok(Err(failure)) => (failure.into_error(), None),
+                Ok(Err(Failure::Poll(error))) => {
+                    let retry_after = throttle_hint(&error);
+                    (error, retry_after)
+                }
                 Err(Stop::Cancelled) => return Submitted::Cancelled,
-                Err(stop @ Stop::Deadline(_)) => (stop.into_error(), None),
+                Err(stop @ Stop::Deadline(_)) => {
+                    stopped = true;
+                    (stop.into_error(), None)
+                }
             };
             if let Some(operation_id) = operation_id_of(&error) {
                 tracing::Span::current()
                     .record("operation_id", tracing::field::display(operation_id));
             }
-            if retry_after.is_none() && !retryable(&error) {
+            if stopped || (retry_after.is_none() && !transport_failure(&error)) {
                 return Submitted::Unavailable(error, request.items);
             }
             let fields = error_fields(&error);
@@ -717,7 +725,8 @@ fn permanent(error: &CanonicalError) -> bool {
         | CanonicalError::AlreadyExists { .. }
         | CanonicalError::OutOfRange { .. }
         | CanonicalError::Cancelled { .. } => true,
-        CanonicalError::ResourceExhausted { .. } => throttle_hint(error).is_none(),
+        // Throttling, hinted or not, is not: the registry never answers a submission with
+        // `ResourceExhausted`, so it comes from a gateway in front of it.
         _ => false,
     }
 }

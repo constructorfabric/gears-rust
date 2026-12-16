@@ -18,12 +18,25 @@
 //! Fallbacks for peers that don't speak the envelope:
 //! - [`TransportError::HttpStatus`]: resource-scoped statuses (404 / 409 /
 //!   403) construct the matching variant with `resource_type = "unknown"`
-//!   and `resource_name = "unknown"` via a synthetic `Problem`.
+//!   and `resource_name = "unknown"` via a synthetic `Problem`. Gateway
+//!   statuses keep their category: 429 becomes `ResourceExhausted`, with the
+//!   parsed `Retry-After` as the quota violation's retry hint, and 504
+//!   becomes `DeadlineExceeded`. Their public detail is fixed text: the body
+//!   of a gateway response never reaches the caller. Other statuses without
+//!   a dedicated mapping (500, 502, ...) become `Internal`, whose detail is a
+//!   server-side diagnostic only.
 //! - [`TransportError::Grpc`]: resource-scoped codes (`NotFound`,
 //!   `AlreadyExists`, `PermissionDenied`) likewise construct the matching
 //!   variant with synthetic "unknown" resource info.
 //! - Other categories (Internal, Unavailable, Unauthenticated, ...) map
 //!   directly via the canonical category mapping.
+//!
+//! A [`TransportError::Timeout`] (the client's own deadline, on REST and on
+//! gRPC, where a fired channel deadline maps to it) becomes
+//! `DeadlineExceeded`. Whether the request reached the peer is not stated
+//! yet; that is the `dispatch` work of #6495.
+
+use std::time::Duration;
 
 use toolkit_canonical_errors::{CanonicalError, Problem, ProblemCategory};
 
@@ -32,10 +45,15 @@ use crate::runtime::transport_error::TransportError;
 impl From<TransportError> for CanonicalError {
     fn from(err: TransportError) -> Self {
         match err {
-            TransportError::Problem { problem, .. } => problem_to_canonical(*problem),
-            TransportError::HttpStatus { status, body, .. } => {
-                http_status_to_canonical(status, &body)
-            }
+            TransportError::Problem {
+                problem,
+                retry_after,
+            } => problem_to_canonical(*problem, retry_after),
+            TransportError::HttpStatus {
+                status,
+                body,
+                retry_after,
+            } => http_status_to_canonical(status, &body, retry_after),
             #[cfg(feature = "grpc-client")]
             TransportError::Grpc { code, message } => grpc_code_to_canonical(code, message),
             TransportError::Network(_msg) => CanonicalError::service_unavailable().create(),
@@ -57,9 +75,13 @@ impl From<TransportError> for CanonicalError {
                 .with_retry_after_seconds(retry_after.as_secs().max(1))
                 .with_detail("circuit breaker open: recent calls to the provider failed")
                 .create(),
-            TransportError::Timeout(d) => {
-                CanonicalError::internal(format!("timeout after {d:?}")).create()
-            }
+            // The client's own deadline elapsed before the response was
+            // complete: the same category a gateway 504 gets. The duration is
+            // our own configuration, not peer text, so it may stay in the
+            // detail.
+            TransportError::Timeout(d) => deadline_exceeded(&format!(
+                "the provider did not complete the response within {d:?}"
+            )),
             TransportError::Serialization(msg) => {
                 CanonicalError::internal(format!("serialization error: {msg}")).create()
             }
@@ -77,7 +99,7 @@ impl From<TransportError> for CanonicalError {
     }
 }
 
-fn problem_to_canonical(problem: Problem) -> CanonicalError {
+fn problem_to_canonical(problem: Problem, retry_after: Option<Duration>) -> CanonicalError {
     // Falls back to 500 if `try_from` fails on a Problem with no status at
     // all (only reachable from an SSE error event) - the safest guess when
     // nothing else is known.
@@ -86,7 +108,7 @@ fn problem_to_canonical(problem: Problem) -> CanonicalError {
     let detail = problem.detail.clone();
     match CanonicalError::try_from(problem) {
         Ok(err) => err,
-        Err(_) => http_status_to_canonical(status, &format!("{title}: {detail}")),
+        Err(_) => http_status_to_canonical(status, &format!("{title}: {detail}"), retry_after),
     }
 }
 
@@ -123,7 +145,66 @@ fn synth_to_canonical(category: ProblemCategory, detail: &str) -> CanonicalError
         .expect("synthetic problem_type is always a known canonical GTS URI")
 }
 
-fn http_status_to_canonical(status: u16, body: &str) -> CanonicalError {
+/// Builds a category whose context is `context` from a synthetic `Problem`.
+/// The resource fields are left out: a gateway status names no resource.
+#[allow(
+    clippy::expect_used,
+    reason = "callers pass only DeadlineExceeded and ResourceExhausted with a context of their own V1 shape, so CanonicalError::try_from cannot fail."
+)]
+fn synth_with_context(
+    category: ProblemCategory,
+    detail: &str,
+    context: serde_json::Value,
+) -> CanonicalError {
+    CanonicalError::try_from(Problem {
+        problem_type: format!("gts://{}", category.gts_fragment()),
+        title: category.title().to_owned(),
+        status: Some(category.http_status()),
+        detail: detail.to_owned(),
+        instance: None,
+        trace_id: None,
+        context,
+        error_code: None,
+        error_domain: None,
+    })
+    .expect("synthetic problem has a known type and a context of its category's shape")
+}
+
+/// `DeadlineExceeded` with a fixed, caller-safe `detail` and no reason.
+fn deadline_exceeded(detail: &str) -> CanonicalError {
+    synth_with_context(
+        ProblemCategory::DeadlineExceeded,
+        detail,
+        serde_json::json!({}),
+    )
+}
+
+/// `ResourceExhausted` for an HTTP 429 from a peer that does not speak the
+/// canonical envelope. One quota violation stands for the peer's unnamed
+/// limit; it carries the `Retry-After` hint when the response had one, so a
+/// caller can tell throttling with a known window from hard exhaustion.
+fn throttled(retry_after: Option<Duration>) -> CanonicalError {
+    let mut violation = serde_json::json!({
+        "subject": "provider",
+        "description": "the provider is throttling requests",
+    });
+    if let Some(retry_after) = retry_after {
+        // Whole seconds, at least one, as for an open circuit: `Retry-After: 0`
+        // still says the peer is throttling.
+        violation["retry_after_seconds"] = retry_after.as_secs().max(1).into();
+    }
+    synth_with_context(
+        ProblemCategory::ResourceExhausted,
+        "the provider is throttling requests",
+        serde_json::json!({ "violations": [violation] }),
+    )
+}
+
+fn http_status_to_canonical(
+    status: u16,
+    body: &str,
+    retry_after: Option<Duration>,
+) -> CanonicalError {
     // `body` is peer-controlled (arbitrary UTF-8); a raw `&body[..200]` byte
     // slice panics if 200 lands inside a multi-byte character. Floor to the
     // nearest char boundary at or below 200.
@@ -143,7 +224,11 @@ fn http_status_to_canonical(status: u16, body: &str) -> CanonicalError {
         403 => synth_to_canonical(ProblemCategory::PermissionDenied, preview),
         404 => synth_to_canonical(ProblemCategory::NotFound, preview),
         409 => synth_to_canonical(ProblemCategory::AlreadyExists, preview),
+        // The peer's body is dropped for both: the detail of these categories
+        // reaches the caller, and a gateway's text is not for them.
+        429 => throttled(retry_after),
         503 => CanonicalError::service_unavailable().create(),
+        504 => deadline_exceeded("the provider gave no answer in time (HTTP 504)"),
         s => CanonicalError::internal(format!("HTTP {s}: {preview}")).create(),
     }
 }
@@ -211,6 +296,47 @@ mod tests {
         }
         .into();
         assert!(matches!(err, CanonicalError::PermissionDenied { .. }));
+    }
+
+    // The gateway categories are built from synthetic contexts; a context-shape
+    // regression must fail here, not panic in a caller. The REST path to these
+    // is covered end to end in `tests/rest_error_canonical.rs`.
+    #[test]
+    fn http_429_is_resource_exhausted_with_or_without_a_hint() {
+        for (retry_after, hint) in [
+            (Some(std::time::Duration::from_secs(7)), Some(7)),
+            (Some(std::time::Duration::ZERO), Some(1)),
+            (None, None),
+        ] {
+            let err: CanonicalError = TransportError::HttpStatus {
+                status: 429,
+                body: "upstream text".into(),
+                retry_after,
+            }
+            .into();
+            assert!(matches!(err, CanonicalError::ResourceExhausted { .. }));
+            assert_eq!(err.retry_after_seconds(), hint);
+            assert!(!err.detail().contains("upstream"));
+        }
+    }
+
+    #[test]
+    fn http_504_and_client_timeout_are_deadline_exceeded() {
+        for transport in [
+            TransportError::HttpStatus {
+                status: 504,
+                body: "upstream text".into(),
+                retry_after: None,
+            },
+            TransportError::Timeout(std::time::Duration::from_secs(5)),
+        ] {
+            let err: CanonicalError = transport.into();
+            let CanonicalError::DeadlineExceeded { ref ctx, .. } = err else {
+                panic!("expected DeadlineExceeded, got {err:?}");
+            };
+            assert_eq!(ctx.reason, None, "the reason is left to #6495");
+            assert!(!err.detail().contains("upstream"));
+        }
     }
 
     #[test]

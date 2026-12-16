@@ -495,10 +495,12 @@ responses stop as `read_failed`. A terminal item rejection stops further passes 
 pass's batches, reporting `rejected` when other identifiers remain pending. A permanent submission
 refusal stops the call immediately:
 `InvalidArgument`, `FailedPrecondition`, `Unauthenticated`, `PermissionDenied`, `NotFound`,
-`AlreadyExists`, `OutOfRange`, `Cancelled`, or `ResourceExhausted` without a quota
-`retry_after_seconds`. A `ResourceExhausted` with that hint resends the same request under the same
-key after at least the longest hint, within the deadline; `Aborted`, `Internal`, `Unknown` and
-`ServiceUnavailable` allow up to three attempts per batch. The canonical category and context
+`AlreadyExists`, `OutOfRange` or `Cancelled`. The registry does not answer a submission with
+`ResourceExhausted`, so it comes from a gateway in front of it: one with a quota
+`retry_after_seconds`, on a submission or a poll, resends the same request under the same key after
+at least the longest hint, within the deadline; `Aborted`, `Internal`, `Unknown`,
+`ServiceUnavailable`, `DeadlineExceeded` and an unhinted `ResourceExhausted` allow up to three
+attempts per batch. The call's own deadline ends the batch. The canonical category and context
 decide, the same for local and remote clients, never the HTTP status. Unjudged identifiers keep
 earlier outcomes or become `Pending(Skipped)`; accepted writes continue.
 
