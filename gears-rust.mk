@@ -550,7 +550,9 @@ lane_env_usage-collector-ch = CH_REQUIRE_DOCKER=1
 
 ## types-registry PostgreSQL + MySQL integration tests (Docker required;
 ## each test spins up its own postgres or mysql container via testcontainers).
-lane_args_types-registry-db = -p cf-gears-types-registry --features integration -E 'binary(=it) & test(/^[a-z0-9_]+_backends_test::/)'
+## A standalone `tests/*_backends_test.rs` binary is picked up by name and must
+## start with `#![cfg(feature = "integration")]`.
+lane_args_types-registry-db = -p cf-gears-types-registry --features integration -E '(binary(=it) & test(/^[a-z0-9_]+_backends_test::/)) | binary(/_backends_test$$/)'
 
 ## The event-broker gear database on SQLite, PostgreSQL and MySQL: migrations,
 ## first-publish contention and producer-chain resubmission races (Docker
