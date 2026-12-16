@@ -150,7 +150,9 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
         fi
     fi
 
-    # Workspace-wide, as `make dylint` (cargo-gears has no CI-equivalent package filter). `make dylint`
+    # Workspace-wide, as `make dylint`. Not narrowed with -P/--include-dependents: those resolve features
+    # per package and rebuild more than a warm workspace run (18-core Mac, cargo-gears 0.0.10: a changed
+    # leaf crate 3 s workspace-wide vs 32 s with -P; changed toolkit 14 s vs 61 s; cold 110 s). `make dylint`
     # also lints OAGW with -F cluster: do that when OAGW is affected (or unknown, from its changed files).
     if [ -n "$tree_ok" ] \
         && printf '%s\n' "$changed" | grep -Eq '(\.rs|(^|/)Cargo\.toml)$|^(Cargo\.lock|clippy\.toml|rust-toolchain\.toml|\.cargo/config(\.toml)?)$' \

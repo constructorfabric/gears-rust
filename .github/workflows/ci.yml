@@ -289,6 +289,14 @@ jobs:
       - name: cargo clippy
         run: tools/scripts/with_rust_annotations.sh make clippy
 
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Clippy
+          hook: pre-push
+          reproduce: make clippy
+
   # Python checks of repo files. They need no Rust toolchain, so they run in
   # their own short job.
   repo-checks:
@@ -1625,3 +1633,11 @@ jobs:
 
       - name: Run architecture lints
         run: tools/scripts/with_rust_annotations.sh make dylint
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Architecture lints (dylint)
+          hook: pre-push
+          reproduce: make dylint
