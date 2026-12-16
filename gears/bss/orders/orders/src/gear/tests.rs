@@ -938,7 +938,7 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
+    let registry = crate::infra::events::test_support::admitted_registry().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
         .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
@@ -1006,7 +1006,7 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
+    let registry = crate::infra::events::test_support::admitted_registry().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
         .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()

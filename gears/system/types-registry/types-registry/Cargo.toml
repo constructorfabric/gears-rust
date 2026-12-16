@@ -81,6 +81,9 @@ toolkit-utils = { workspace = true }
 heck = { workspace = true }
 
 [features]
+# Isolated SQLite registry for gear publication tests.
+test-util = ["uuid/v4"]
+
 # Gates the container-backed PostgreSQL / MySQL migration, repository,
 # concurrency, compatibility, and quarantine tests. Off by default because they
 # need a Docker daemon; enable with `--features integration`. SQLite coverage
