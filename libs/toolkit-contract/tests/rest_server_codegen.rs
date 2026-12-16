@@ -185,6 +185,9 @@ pub trait EdgeApi: Send + Sync {
 
     #[idempotency(SafeRead)]
     async fn private_thing(&self, ctx: SecurityContext) -> Result<PairResponse, PairError>;
+
+    #[idempotency(IdempotentWrite)]
+    async fn drop_thing(&self, ctx: SecurityContext) -> Result<(), PairError>;
 }
 
 #[rest_contract(base_path = "/api/edge/v1", visibility = "exposed")]
@@ -198,6 +201,9 @@ pub trait EdgeApiRest: EdgeApi {
     #[get("/private")]
     #[internal]
     async fn private_thing(&self, ctx: SecurityContext) -> Result<PairResponse, PairError>;
+
+    #[delete("/thing")]
+    async fn drop_thing(&self, ctx: SecurityContext) -> Result<(), PairError>;
 }
 
 struct EdgeService;
@@ -216,6 +222,10 @@ impl EdgeApi for EdgeService {
             tenant: "priv".to_owned(),
             order: "priv".to_owned(),
         })
+    }
+
+    async fn drop_thing(&self, _ctx: SecurityContext) -> Result<(), PairError> {
+        Ok(())
     }
 }
 
@@ -395,6 +405,24 @@ async fn trait_level_visibility_default_applies_and_is_overridable() {
         visibility("/api/edge/v1/private").is_null(),
         "`#[internal]` must override an `exposed` trait default"
     );
+}
+
+/// A `Result<(), E>` method answers 200 with the JSON literal `null`, and the
+/// document describes that body rather than a free-form object.
+#[tokio::test]
+async fn unit_responses_are_documented_as_the_null_they_return() {
+    let (base_url, spec) = start_generated_server().await;
+
+    let responses = &spec["paths"]["/api/edge/v1/thing"]["delete"]["responses"];
+    assert_eq!(
+        responses["200"]["content"]["application/json"]["schema"],
+        serde_json::json!({ "type": "null" })
+    );
+
+    let client = EdgeApiRestClient::new(plaintext_config(base_url)).unwrap();
+    EdgeApi::drop_thing(&client, SecurityContext::anonymous())
+        .await
+        .unwrap();
 }
 
 /// The auth axis is independent of visibility and no longer hardcoded.

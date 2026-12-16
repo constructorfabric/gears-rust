@@ -17,11 +17,12 @@ use sea_orm::sea_query::{Alias, Expr, Query};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
 use toolkit_db::odata::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{DBRunner, ScopeError, SecureDeleteExt, SecureEntityExt, SecureUpdateExt};
+use toolkit_odata::filter::{FilterField as _, FilterNode, FilterOp, ODataValue};
 use toolkit_odata::{CursorV1, ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use super::odata_filter::prepare_filter;
+use super::odata_filter::{prepare_filter, type_path, validate_filter};
 use crate::domain::error::DomainError;
 use crate::domain::repo::{GroupRecord, GroupRepositoryTrait, GtsTypeKey};
 use crate::infra::storage::FK_RESOURCE_GROUP_PARENT;
@@ -130,10 +131,9 @@ impl GroupRepository {
         db: &impl DBRunner,
         scope: &AccessScope,
         query: &ODataQuery,
+        filter: &HierarchyFilter,
         group_depths: Vec<(Uuid, i32)>,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let (depth_filter, type_filter) = Self::parse_hierarchy_filter(query);
-
         let group_ids: Vec<Uuid> = group_depths.iter().map(|(id, _)| *id).collect();
         if group_ids.is_empty() {
             return Ok(Page {
@@ -177,16 +177,12 @@ impl GroupRepository {
 
         let mut results: Vec<ResourceGroupWithDepth> = Vec::new();
         for (gid, depth) in &group_depths {
-            if let Some(ref df) = depth_filter
-                && !df.matches(*depth)
-            {
+            if !filter.matches_depth(*depth) {
                 continue;
             }
             if let Some(model) = group_map.get(gid) {
                 let code = type_paths.code(GtsTypeKey(model.gts_type_id))?;
-                if let Some(ref tf) = type_filter
-                    && !tf.matches(&code)
-                {
+                if !filter.matches_type(&code) {
                     continue;
                 }
                 results.push(ResourceGroupWithDepth {
@@ -241,124 +237,6 @@ impl GroupRepository {
                 limit: limit_val,
             },
         })
-    }
-
-    /// Parse and extract hierarchy filters from an `OData` query.
-    fn parse_hierarchy_filter(query: &ODataQuery) -> (Option<DepthFilter>, Option<TypeFilter>) {
-        let Some(filter_expr) = query.filter() else {
-            return (None, None);
-        };
-
-        let filter_node = match toolkit_odata::filter::convert_expr_to_filter_node::<
-            HierarchyFilterField,
-        >(filter_expr)
-        {
-            Ok(node) => node,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "hierarchy $filter could not be typed (e.g. Or/Ne/In on hierarchy fields); falling back to superset + in-memory filter"
-                );
-                return (None, None);
-            }
-        };
-
-        let depth = Self::extract_depth_from_node(&filter_node);
-        let type_f = Self::extract_type_from_hierarchy_node(&filter_node);
-        (depth, type_f)
-    }
-
-    fn extract_depth_from_node(
-        node: &toolkit_odata::filter::FilterNode<HierarchyFilterField>,
-    ) -> Option<DepthFilter> {
-        use toolkit_odata::filter::{FilterNode, FilterOp};
-
-        match node {
-            FilterNode::Binary {
-                field: HierarchyFilterField::HierarchyDepth,
-                op,
-                value,
-            } => {
-                let v = match value {
-                    toolkit_odata::filter::ODataValue::Number(n) => {
-                        // BigDecimal to i32
-                        n.to_string().parse::<i32>().ok()?
-                    }
-                    _ => return None,
-                };
-                Some(DepthFilter::Single(*op, v))
-            }
-            FilterNode::Composite {
-                op: FilterOp::And,
-                children,
-            } => {
-                let mut filters = Vec::new();
-                for child in children {
-                    if let Some(f) = Self::extract_depth_from_node(child) {
-                        filters.push(f);
-                    }
-                }
-                if filters.is_empty() {
-                    None
-                } else if filters.len() == 1 {
-                    Some(filters.remove(0))
-                } else {
-                    Some(DepthFilter::And(filters))
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn extract_type_from_hierarchy_node(
-        node: &toolkit_odata::filter::FilterNode<HierarchyFilterField>,
-    ) -> Option<TypeFilter> {
-        use toolkit_odata::filter::{FilterNode, FilterOp};
-
-        match node {
-            FilterNode::Binary {
-                field: HierarchyFilterField::Type,
-                op: FilterOp::Eq,
-                value,
-            } => {
-                if let toolkit_odata::filter::ODataValue::String(s) = value {
-                    Some(TypeFilter::Eq(s.clone()))
-                } else {
-                    None
-                }
-            }
-            FilterNode::InList {
-                field: HierarchyFilterField::Type,
-                values,
-            } => {
-                let types: Vec<String> = values
-                    .iter()
-                    .filter_map(|v| match v {
-                        toolkit_odata::filter::ODataValue::String(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                Some(TypeFilter::In(types))
-            }
-            FilterNode::Composite {
-                op: FilterOp::And,
-                children,
-            } => {
-                // Keep every type predicate of the conjunction: dropping all
-                // but the first would let `type in ('A', 'B') and type eq 'B'`
-                // return `A` rows.
-                let mut filters: Vec<TypeFilter> = children
-                    .iter()
-                    .filter_map(Self::extract_type_from_hierarchy_node)
-                    .collect();
-                match filters.len() {
-                    0 => None,
-                    1 => filters.pop(),
-                    _ => Some(TypeFilter::All(filters)),
-                }
-            }
-            _ => None,
-        }
     }
 }
 
@@ -634,14 +512,12 @@ impl GroupRepositoryTrait for GroupRepository {
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let (depth_filter, _) = Self::parse_hierarchy_filter(query);
+        let filter = HierarchyFilter::parse(query)?;
         let sys = system_scope();
 
         let mut desc_query =
             ClosureEntity::find().filter(closure_entity::Column::AncestorId.eq(group_id));
-        if let Some(max_desc) = depth_filter
-            .as_ref()
-            .and_then(DepthFilter::max_descendant_depth)
+        if let Some(max_desc) = filter.max_descendant_depth()
             && max_desc >= 0
         {
             desc_query = desc_query.filter(closure_entity::Column::Depth.lte(max_desc));
@@ -656,7 +532,7 @@ impl GroupRepositoryTrait for GroupRepository {
         let group_depths: Vec<(Uuid, i32)> =
             rows.iter().map(|r| (r.descendant_id, r.depth)).collect();
 
-        self.build_hierarchy_page(db, scope, query, group_depths)
+        self.build_hierarchy_page(db, scope, query, &filter, group_depths)
             .await
     }
 
@@ -667,7 +543,7 @@ impl GroupRepositoryTrait for GroupRepository {
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let (depth_filter, _) = Self::parse_hierarchy_filter(query);
+        let filter = HierarchyFilter::parse(query)?;
         let sys = system_scope();
 
         // Self-row (depth=0)
@@ -687,9 +563,7 @@ impl GroupRepositoryTrait for GroupRepository {
         let mut anc_query = ClosureEntity::find()
             .filter(closure_entity::Column::DescendantId.eq(group_id))
             .filter(closure_entity::Column::Depth.ne(0));
-        if let Some(max_anc) = depth_filter
-            .as_ref()
-            .and_then(DepthFilter::max_ancestor_depth)
+        if let Some(max_anc) = filter.max_ancestor_depth()
             && max_anc > 0
         {
             anc_query = anc_query.filter(closure_entity::Column::Depth.lte(max_anc));
@@ -704,7 +578,7 @@ impl GroupRepositoryTrait for GroupRepository {
             group_depths.push((row.ancestor_id, -row.depth));
         }
 
-        self.build_hierarchy_page(db, scope, query, group_depths)
+        self.build_hierarchy_page(db, scope, query, &filter, group_depths)
             .await
     }
 
@@ -1418,75 +1292,178 @@ fn map_insert_error(e: &ScopeError, id: Uuid, parent_id: Option<Uuid>) -> Domain
     }
 }
 
-/// Depth filter for hierarchy queries.
-enum DepthFilter {
-    Single(toolkit_odata::filter::FilterOp, i32),
-    And(Vec<DepthFilter>),
+/// `$filter` of a hierarchy read: a conjunction of `hierarchy/depth` and `type`
+/// predicates, applied in memory because depth is relative to the reference
+/// group.
+///
+/// Every predicate of the request is kept or the request is refused: a dropped
+/// predicate would return rows the caller excluded.
+#[derive(Debug, Default)]
+struct HierarchyFilter {
+    depths: Vec<DepthPredicate>,
+    types: Vec<TypePredicate>,
 }
 
-impl DepthFilter {
-    fn matches(&self, depth: i32) -> bool {
-        use toolkit_odata::filter::FilterOp;
-        match self {
-            Self::Single(op, v) => match op {
-                FilterOp::Eq => depth == *v,
-                FilterOp::Ne => depth != *v,
-                FilterOp::Gt => depth > *v,
-                FilterOp::Ge => depth >= *v,
-                FilterOp::Lt => depth < *v,
-                FilterOp::Le => depth <= *v,
-                _ => true, // Unsupported ops pass through
-            },
-            Self::And(filters) => filters.iter().all(|f| f.matches(depth)),
-        }
-    }
-
-    /// Derive the maximum descendant depth (positive) implied by this filter.
-    /// Returns `None` if no upper bound can be derived.
-    fn max_descendant_depth(&self) -> Option<i32> {
-        use toolkit_odata::filter::FilterOp;
-        match self {
-            Self::Single(op, v) => match op {
-                FilterOp::Eq | FilterOp::Le => Some(*v),
-                FilterOp::Lt => Some(*v - 1),
-                _ => None,
-            },
-            Self::And(filters) => filters.iter().filter_map(Self::max_descendant_depth).min(),
-        }
-    }
-
-    /// Derive the maximum ancestor depth (positive closure depth) implied by this filter.
-    /// Since ancestors have negative relative depth, `depth ge -3` means closure depth <= 3.
-    /// Returns `None` if no lower bound can be derived.
-    fn max_ancestor_depth(&self) -> Option<i32> {
-        use toolkit_odata::filter::FilterOp;
-        match self {
-            Self::Single(op, v) => match op {
-                FilterOp::Eq | FilterOp::Ge => Some(v.abs()),
-                FilterOp::Gt => Some((v - 1).abs()),
-                _ => None,
-            },
-            Self::And(filters) => filters.iter().filter_map(Self::max_ancestor_depth).min(),
-        }
-    }
+#[derive(Debug)]
+enum DepthPredicate {
+    Eq(i32),
+    Ne(i32),
+    Gt(i32),
+    Ge(i32),
+    Lt(i32),
+    Le(i32),
 }
 
-/// Type filter for hierarchy queries.
-enum TypeFilter {
-    Eq(String),
+#[derive(Debug)]
+enum TypePredicate {
+    Ne(String),
+    /// `type eq` is a list of one.
     In(Vec<String>),
-    /// Conjunction: every inner filter must match.
-    All(Vec<TypeFilter>),
 }
 
-impl TypeFilter {
-    fn matches(&self, type_path: &str) -> bool {
-        match self {
-            Self::Eq(s) => type_path == s,
-            Self::In(types) => types.iter().any(|t| t == type_path),
-            Self::All(filters) => filters.iter().all(|f| f.matches(type_path)),
+impl HierarchyFilter {
+    /// # Errors
+    ///
+    /// [`DomainError::Validation`] when the filter is not a conjunction of
+    /// predicates the hierarchy fields serve
+    /// ([`FilterField::published_ops`](toolkit_odata::filter::FilterField::published_ops)).
+    fn parse(query: &ODataQuery) -> Result<Self, DomainError> {
+        let mut filter = Self::default();
+        if let Some(ast) = query.filter() {
+            filter.add(validate_filter::<HierarchyFilterField>(ast)?)?;
+        }
+        Ok(filter)
+    }
+
+    fn add(&mut self, node: FilterNode<HierarchyFilterField>) -> Result<(), DomainError> {
+        match node {
+            FilterNode::Composite {
+                op: FilterOp::And,
+                children,
+            } => children.into_iter().try_for_each(|child| self.add(child)),
+            FilterNode::Binary {
+                field: HierarchyFilterField::HierarchyDepth,
+                op,
+                value,
+            } => {
+                self.depths.push(DepthPredicate::new(op, &value)?);
+                Ok(())
+            }
+            FilterNode::Binary {
+                field: HierarchyFilterField::Type,
+                op,
+                value,
+            } => {
+                let code = type_path(&value, HierarchyFilterField::Type.name())?.to_owned();
+                self.types.push(match op {
+                    FilterOp::Eq => TypePredicate::In(vec![code]),
+                    FilterOp::Ne => TypePredicate::Ne(code),
+                    _ => return Err(unsupported_hierarchy_filter(&format!("`{op}` on `type`"))),
+                });
+                Ok(())
+            }
+            FilterNode::InList {
+                field: HierarchyFilterField::Type,
+                values,
+            } => {
+                let codes = values
+                    .iter()
+                    .map(|v| type_path(v, HierarchyFilterField::Type.name()).map(str::to_owned))
+                    .collect::<Result<_, _>>()?;
+                self.types.push(TypePredicate::In(codes));
+                Ok(())
+            }
+            FilterNode::InList {
+                field: HierarchyFilterField::HierarchyDepth,
+                ..
+            } => Err(unsupported_hierarchy_filter("`in` on `hierarchy/depth`")),
+            FilterNode::Composite { op, .. } => {
+                Err(unsupported_hierarchy_filter(&format!("`{op}`")))
+            }
+            FilterNode::Not(_) => Err(unsupported_hierarchy_filter("`not`")),
         }
     }
+
+    fn matches_depth(&self, depth: i32) -> bool {
+        self.depths.iter().all(|p| p.matches(depth))
+    }
+
+    fn matches_type(&self, code: &str) -> bool {
+        self.types.iter().all(|p| match p {
+            TypePredicate::Ne(excluded) => code != excluded,
+            TypePredicate::In(codes) => codes.iter().any(|c| c == code),
+        })
+    }
+
+    /// The maximum descendant depth (positive) implied by this filter, `None`
+    /// when it sets no upper bound.
+    fn max_descendant_depth(&self) -> Option<i32> {
+        self.depths
+            .iter()
+            .filter_map(|p| match p {
+                DepthPredicate::Eq(v) | DepthPredicate::Le(v) => Some(*v),
+                DepthPredicate::Lt(v) => Some(v.saturating_sub(1)),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// The maximum ancestor depth (positive closure depth) implied by this
+    /// filter, `None` when it sets no lower bound. Ancestors have negative
+    /// relative depth, so `depth ge -3` means closure depth <= 3.
+    fn max_ancestor_depth(&self) -> Option<i32> {
+        self.depths
+            .iter()
+            .filter_map(|p| match p {
+                DepthPredicate::Eq(v) | DepthPredicate::Ge(v) => Some(v.saturating_abs()),
+                DepthPredicate::Gt(v) => Some(v.saturating_sub(1).saturating_abs()),
+                _ => None,
+            })
+            .min()
+    }
+}
+
+impl DepthPredicate {
+    fn new(op: FilterOp, value: &ODataValue) -> Result<Self, DomainError> {
+        let depth = match value {
+            ODataValue::Number(n) => n.to_string().parse::<i32>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            DomainError::validation(
+                "invalid $filter: field hierarchy/depth expects a 32-bit integer",
+            )
+        })?;
+        match op {
+            FilterOp::Eq => Ok(Self::Eq(depth)),
+            FilterOp::Ne => Ok(Self::Ne(depth)),
+            FilterOp::Gt => Ok(Self::Gt(depth)),
+            FilterOp::Ge => Ok(Self::Ge(depth)),
+            FilterOp::Lt => Ok(Self::Lt(depth)),
+            FilterOp::Le => Ok(Self::Le(depth)),
+            _ => Err(unsupported_hierarchy_filter(&format!(
+                "`{op}` on `hierarchy/depth`"
+            ))),
+        }
+    }
+
+    fn matches(&self, depth: i32) -> bool {
+        match self {
+            Self::Eq(v) => depth == *v,
+            Self::Ne(v) => depth != *v,
+            Self::Gt(v) => depth > *v,
+            Self::Ge(v) => depth >= *v,
+            Self::Lt(v) => depth < *v,
+            Self::Le(v) => depth <= *v,
+        }
+    }
+}
+
+fn unsupported_hierarchy_filter(what: &str) -> DomainError {
+    DomainError::validation(format!(
+        "invalid $filter: {what} is not supported in a hierarchy read; combine \
+         `hierarchy/depth` and `type` predicates with `and`"
+    ))
 }
 // @cpt-end:cpt-cf-resource-group-dod-entity-hier-hierarchy-engine:p1:inst-full
 

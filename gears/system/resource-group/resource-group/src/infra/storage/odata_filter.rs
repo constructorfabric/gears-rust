@@ -160,7 +160,7 @@ where
     }
 }
 
-fn type_path<'a>(value: &'a Value, field: &str) -> Result<&'a str, DomainError> {
+pub(super) fn type_path<'a>(value: &'a Value, field: &str) -> Result<&'a str, DomainError> {
     let Value::String(raw) = value else {
         return Err(DomainError::validation(format!(
             "invalid $filter: field {field} expects a GTS type path string"

@@ -31,7 +31,9 @@ integration = []
 
 [dependencies]
 # SDK - public API, models, and errors
-resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.4.2", path = "../resource-group-sdk", features = ["odata"] }
+# `rest-client`: the REST clients `#[toolkit::provides]` wires when the
+# provider is configured remote; `rest-server`: the generated route registration.
+resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.4.2", path = "../resource-group-sdk", features = ["odata", "rest-client", "rest-server"] }
 
 # Core dependencies
 anyhow = { workspace = true }
@@ -72,6 +74,7 @@ types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # Local dependencies
 toolkit = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
+toolkit-contract = { workspace = true, features = ["runtime-client", "rest-server"] }
 toolkit-db = { workspace = true, features = ["sqlite", "pg"] }
 toolkit-gts = { workspace = true }
 toolkit-db-macros = { workspace = true }
@@ -101,6 +104,10 @@ testcontainers-modules = { workspace = true }
 test-containers = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
+# tests/rest_contract_test.rs: the production route-auth stack and the
+# credentials the generated REST clients carry.
+toolkit-http-middleware = { workspace = true }
+secrecy = { workspace = true }
 # Enable the SDK `test-util` feature so integration-test fakes can build the
 # canonical-error envelopes via `types_registry_sdk::testing`.
 types-registry-sdk = { workspace = true, features = ["test-util"] }

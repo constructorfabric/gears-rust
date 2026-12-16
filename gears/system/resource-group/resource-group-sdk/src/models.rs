@@ -5,8 +5,11 @@
 //! SDK model types for the resource-group gear.
 //!
 //! These types form the public contract between the resource-group gear
-//! and its consumers. They are transport-agnostic and use string-based
-//! GTS type paths (no surrogate SMALLINT IDs).
+//! and its consumers. They use string-based GTS type paths (no surrogate
+//! SMALLINT IDs). Their serde form is the REST wire form: `snake_case` keys
+//! and `type` for the GTS code, the same JSON the gear's REST routes accept
+//! and return, so the generated REST clients send and decode these types
+//! directly.
 
 use std::fmt;
 
@@ -108,7 +111,7 @@ impl AsRef<str> for GtsTypePath {
 
 /// Hierarchy context for a resource group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub struct GroupHierarchy {
     /// Parent group ID (null for root groups).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,7 +122,7 @@ pub struct GroupHierarchy {
 
 /// Hierarchy context for a resource group with depth information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub struct GroupHierarchyWithDepth {
     /// Parent group ID (null for root groups).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,7 +137,7 @@ pub struct GroupHierarchyWithDepth {
 ///
 /// Group responses do NOT include `created_at`/`updated_at` (per DESIGN).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub struct ResourceGroup {
     /// Group identifier.
     pub id: Uuid,
@@ -152,7 +155,7 @@ pub struct ResourceGroup {
 
 /// A resource group entity with depth information (for hierarchy queries).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub struct ResourceGroupWithDepth {
     /// Group identifier.
     pub id: Uuid,
@@ -179,7 +182,7 @@ pub struct ResourceGroupWithDepth {
 /// (as `tenant_id` was when it was added here) from breaking every existing
 /// call site the way a struct literal would.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub struct CreateGroupRequest {
     /// Optional caller-supplied ID (used by seeding for stable identity).
@@ -266,7 +269,7 @@ impl CreateGroupRequest {
 /// `type` / `code` field. To change semantics, delete the old group and
 /// create a new one. RG type *definitions* are owned by the types registry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub struct UpdateGroupRequest {
     /// Display name (1..255 characters).
     pub name: String,
@@ -283,7 +286,7 @@ pub struct UpdateGroupRequest {
 
 /// A membership link between a resource and a group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub struct ResourceGroupMembership {
     /// Group this resource belongs to.
     pub group_id: Uuid,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use resource_group_sdk::TENANT_GROUP_TYPE_ID;
-use resource_group_sdk::api::ResourceGroupReadHierarchy;
+use resource_group_sdk::api::PlatformResourceGroupReadApi;
 use resource_group_sdk::models::{
     GroupHierarchy, GroupHierarchyWithDepth, ResourceGroup, ResourceGroupMembership,
     ResourceGroupWithDepth,
@@ -14,14 +14,15 @@ use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetTenantsOptions, IsAncestorOptions,
     TenantId, TenantResolverError, TenantResolverPluginClient, TenantStatus,
 };
+use toolkit::api::odata::MAX_FILTER_LEN;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::gts_id;
 use toolkit_odata::ast::{CompareOperator, Expr, Value};
 use toolkit_odata::{ODataQuery, Page, PageInfo};
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
-use crate::domain::service::Service;
+use crate::domain::service::{Service, ids_per_list_request};
 
 // -- Mock RG hierarchy --
 
@@ -71,10 +72,10 @@ impl MockRgHierarchy {
 }
 
 #[async_trait]
-impl ResourceGroupReadHierarchy for MockRgHierarchy {
+impl PlatformResourceGroupReadApi for MockRgHierarchy {
     async fn get_group_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         group_id: Uuid,
         _query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -102,7 +103,7 @@ impl ResourceGroupReadHierarchy for MockRgHierarchy {
 
     async fn get_group_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         group_id: Uuid,
         _query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -127,7 +128,7 @@ impl ResourceGroupReadHierarchy for MockRgHierarchy {
 
     async fn list_groups(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, CanonicalError> {
         // Flatten every `ResourceGroupWithDepth` known to the mock (ancestors
@@ -179,7 +180,7 @@ impl ResourceGroupReadHierarchy for MockRgHierarchy {
 
     async fn get_group(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         _id: Uuid,
     ) -> Result<ResourceGroup, CanonicalError> {
         unimplemented!("MockRgHierarchy models hierarchy reads only")
@@ -187,7 +188,7 @@ impl ResourceGroupReadHierarchy for MockRgHierarchy {
 
     async fn list_memberships(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         _query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
         unimplemented!("MockRgHierarchy models hierarchy reads only")
@@ -418,6 +419,75 @@ async fn get_tenants_skips_not_found() {
         .await
         .unwrap();
     assert!(result.is_empty());
+}
+
+#[tokio::test]
+async fn get_tenants_chunks_large_id_lists() {
+    // 250 stored tenants, requested in storage order with duplicates mixed in.
+    let ids: Vec<Uuid> = (0..250).map(|_| Uuid::now_v7()).collect();
+    let stored = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| make_group(*id, &format!("T{i}"), None, 0, None))
+        .collect();
+    let svc = service_with(MockRgHierarchy::ancestors_only(stored));
+    let mut requested: Vec<TenantId> = ids.iter().copied().map(TenantId).collect();
+    requested.extend(ids.iter().take(10).copied().map(TenantId));
+
+    let result = svc
+        .get_tenants(&ctx(), &requested, &GetTenantsOptions::default())
+        .await
+        .unwrap();
+    let got: Vec<Uuid> = result.iter().map(|t| t.id.0).collect();
+    assert_eq!(got, ids, "every tenant once, chunks merged in input order");
+
+    // Each request carries at most 100 ids and a `$filter` well under 8 KiB.
+    let rg = Arc::new(CapturingRg::default());
+    let svc = Service::new(rg.clone(), vec![TENANT_GROUP_TYPE_ID.to_owned()]);
+    svc.get_tenants(&ctx(), &requested, &GetTenantsOptions::default())
+        .await
+        .unwrap();
+    let filters = rg.filters.lock().unwrap().clone();
+    assert_eq!(filters.len(), 3, "250 unique ids are three requests");
+    for filter in &filters {
+        let text = toolkit_odata::encode_filter(filter).expect("encodable");
+        assert!(text.len() < 4 * 1024, "{} bytes", text.len());
+    }
+}
+
+/// The tenant types share the `$filter` with the ids: the more of them, the
+/// fewer ids per request, and no request exceeds the REST server's limit.
+#[tokio::test]
+async fn get_tenants_chunks_fit_the_filter_limit_with_many_tenant_types() {
+    let requested: Vec<TenantId> = (0..100).map(|_| TenantId(Uuid::now_v7())).collect();
+
+    // The largest list the configuration accepts still leaves room for an id.
+    let largest = (1..=MAX_FILTER_LEN)
+        .take_while(|n| ids_per_list_request(&vec![TENANT_GROUP_TYPE_ID.to_owned(); *n]).is_some())
+        .last()
+        .expect("one type fits");
+
+    for types in [1, 100, largest] {
+        let rg = Arc::new(CapturingRg::default());
+        let svc = Service::new(rg.clone(), vec![TENANT_GROUP_TYPE_ID.to_owned(); types]);
+        svc.get_tenants(&ctx(), &requested, &GetTenantsOptions::default())
+            .await
+            .unwrap();
+        // The single-node lookup, the longest of the other filters.
+        svc.get_tenant(&ctx(), requested[0]).await.unwrap_err();
+
+        let filters = rg.filters.lock().unwrap().clone();
+        let lengths: Vec<usize> = filters
+            .iter()
+            .map(|f| toolkit_odata::encode_filter(f).expect("encodable").len())
+            .collect();
+        assert!(
+            lengths.iter().all(|len| *len <= MAX_FILTER_LEN),
+            "{types} types: {lengths:?}"
+        );
+        // One batch request when everything fits in it, more otherwise.
+        assert_eq!(filters.len() == 2, types == 1, "{types} types: {lengths:?}");
+    }
 }
 
 // -- get_ancestors tests --
@@ -793,10 +863,10 @@ async fn rg_error_propagates() {
     struct FailingRg;
 
     #[async_trait]
-    impl ResourceGroupReadHierarchy for FailingRg {
+    impl PlatformResourceGroupReadApi for FailingRg {
         async fn get_group_descendants(
             &self,
-            _ctx: &SecurityContext,
+            _ctx: &PlatformSecurityContext,
             _group_id: Uuid,
             _query: &ODataQuery,
         ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -805,7 +875,7 @@ async fn rg_error_propagates() {
 
         async fn get_group_ancestors(
             &self,
-            _ctx: &SecurityContext,
+            _ctx: &PlatformSecurityContext,
             _group_id: Uuid,
             _query: &ODataQuery,
         ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -814,7 +884,7 @@ async fn rg_error_propagates() {
 
         async fn list_groups(
             &self,
-            _ctx: &SecurityContext,
+            _ctx: &PlatformSecurityContext,
             _query: &ODataQuery,
         ) -> Result<Page<ResourceGroup>, CanonicalError> {
             Err(CanonicalError::internal("rg backend error").create())
@@ -822,7 +892,7 @@ async fn rg_error_propagates() {
 
         async fn get_group(
             &self,
-            _ctx: &SecurityContext,
+            _ctx: &PlatformSecurityContext,
             _id: Uuid,
         ) -> Result<ResourceGroup, CanonicalError> {
             Err(CanonicalError::internal("rg backend error").create())
@@ -830,7 +900,7 @@ async fn rg_error_propagates() {
 
         async fn list_memberships(
             &self,
-            _ctx: &SecurityContext,
+            _ctx: &PlatformSecurityContext,
             _query: &ODataQuery,
         ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
             Err(CanonicalError::internal("rg backend error").create())
@@ -1124,8 +1194,8 @@ mod group_matches_filter_tests {
 
 #[tokio::test]
 async fn list_groups_honours_tenant_id_eq_filter() {
-    use resource_group_sdk::api::ResourceGroupReadHierarchy;
-    use toolkit_security::SecurityContext;
+    use resource_group_sdk::api::PlatformResourceGroupReadApi;
+    use toolkit_security::PlatformSecurityContext;
 
     let tenant_a = Uuid::now_v7();
     let tenant_b = Uuid::now_v7();
@@ -1154,7 +1224,7 @@ async fn list_groups_honours_tenant_id_eq_filter() {
         Box::new(Expr::Value(Value::Uuid(tenant_a))),
     ));
     let page = mock
-        .list_groups(&SecurityContext::anonymous(), &query)
+        .list_groups(&PlatformSecurityContext::outbound_marker(), &query)
         .await
         .unwrap();
     assert_eq!(
@@ -1170,7 +1240,7 @@ async fn list_groups_honours_tenant_id_eq_filter() {
         vec![Expr::Value(Value::Uuid(tenant_b))],
     ));
     let page = mock
-        .list_groups(&SecurityContext::anonymous(), &query_in)
+        .list_groups(&PlatformSecurityContext::outbound_marker(), &query_in)
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -1179,7 +1249,10 @@ async fn list_groups_honours_tenant_id_eq_filter() {
     // No filter → both groups (sanity check, ensures the new arm is the
     // only thing gating results).
     let page = mock
-        .list_groups(&SecurityContext::anonymous(), &ODataQuery::default())
+        .list_groups(
+            &PlatformSecurityContext::outbound_marker(),
+            &ODataQuery::default(),
+        )
         .await
         .unwrap();
     assert_eq!(page.items.len(), 2);
@@ -1213,10 +1286,10 @@ impl CapturingRg {
 }
 
 #[async_trait]
-impl ResourceGroupReadHierarchy for CapturingRg {
+impl PlatformResourceGroupReadApi for CapturingRg {
     async fn get_group_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         _group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -1226,7 +1299,7 @@ impl ResourceGroupReadHierarchy for CapturingRg {
 
     async fn get_group_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         _group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -1236,7 +1309,7 @@ impl ResourceGroupReadHierarchy for CapturingRg {
 
     async fn list_groups(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, CanonicalError> {
         self.record(query);
@@ -1245,7 +1318,7 @@ impl ResourceGroupReadHierarchy for CapturingRg {
 
     async fn get_group(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         _id: Uuid,
     ) -> Result<ResourceGroup, CanonicalError> {
         unimplemented!("CapturingRg records filters only")
@@ -1253,7 +1326,7 @@ impl ResourceGroupReadHierarchy for CapturingRg {
 
     async fn list_memberships(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         _query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
         unimplemented!("CapturingRg records filters only")
