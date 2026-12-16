@@ -101,7 +101,7 @@ match rg.get_group(&ctx, id).await.map_err(ResourceGroupError::from) {
 ## Features
 
 - `odata` (default) — enables OData filter field definitions and typed query
-  helpers (depends on `toolkit-odata-macros` and `toolkit-sdk`).
+  helpers (depends on `toolkit-sdk`).
 
 ## Versioning notes
 

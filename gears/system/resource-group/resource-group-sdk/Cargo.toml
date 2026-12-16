@@ -20,7 +20,7 @@ workspace = true
 
 [features]
 default = ["odata"]
-odata = ["dep:toolkit-odata-macros"]
+odata = []
 
 [dependencies]
 # Per ADR 0005 the trait boundary is `CanonicalError`; the SDK ships
@@ -36,9 +36,6 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
-
-# OData macros (for #[derive(ODataFilterable)])
-toolkit-odata-macros = { workspace = true, optional = true }
 
 # UUID support
 uuid = { workspace = true }
