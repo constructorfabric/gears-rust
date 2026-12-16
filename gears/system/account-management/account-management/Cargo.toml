@@ -111,6 +111,13 @@ tower = { workspace = true }
 http-body-util = { workspace = true }
 proptest = "1.5"
 tempfile = { workspace = true }
+# The production types-registry gear under HostRuntime for the
+# principal-lifecycle registration test (`tests/principal_lifecycle_registration_test.rs`).
+# Path-only (no version): the release-config check requires dev-dependencies
+# that are not normal dependencies of this crate to carry no version, so
+# `cargo publish` strips them instead of requiring the crate on crates.io.
+types-registry = { package = "cf-gears-types-registry", path = "../../types-registry/types-registry" }
+figment = { workspace = true }
 # The users route driven against the real static IdP plugin
 # (`tests/api_users_test.rs`): what the route admits is what the plugin
 # must be able to evaluate.
