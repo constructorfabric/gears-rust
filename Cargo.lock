@@ -5731,6 +5731,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "temp-env",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
