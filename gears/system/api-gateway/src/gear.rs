@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use anyhow::Result;
 use axum::http::Method;
 use axum::middleware::from_fn_with_state;
-use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn, routing::get};
+use axum::{Extension, Router, middleware::from_fn, routing::get};
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -23,7 +23,6 @@ use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl, RouteAuth};
 use toolkit::lifecycle::ReadySignal;
 use tower_http::{
     catch_panic::CatchPanicLayer,
-    limit::RequestBodyLimitLayer,
     request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
 };
 use tracing::debug;
@@ -152,7 +151,7 @@ impl ApiGateway {
         // present on its DirectoryService polls.
         cfg.validate_proxy_credential()
             .map_err(|e| anyhow::anyhow!(e))?;
-        // Fail fast on a zero request timeout, which would 504 every request.
+        // Validate body limits and deadlines before serving any requests.
         cfg.defaults.validate().map_err(|e| anyhow::anyhow!(e))?;
         self.config.store(Arc::new(cfg.clone()));
 
@@ -439,7 +438,7 @@ impl ApiGateway {
         Ok(result)
     }
 
-    /// Apply all middleware layers to a router (request ID, tracing, timeout, body limit, CORS, rate limiting, error mapping, auth)
+    /// Apply all middleware layers to a router (request ID, tracing, timeout, CORS, body limit, rate limiting, error mapping, auth)
     ///
     /// Returns the router together with the throttling key pruner built from
     /// the same zone instances, so the caller can keep the pair consistent:
@@ -456,7 +455,7 @@ impl ApiGateway {
 
         // Layers run in reverse registration order (outermost first):
         // SetRequestId -> PropagateRequestId -> Trace -> push_req_id_to_extensions
-        // -> Timeout -> BodyLimit -> CORS -> MIME validation -> PreAuthThrottling -> ErrorMapping
+        // -> Timeout -> CORS -> BodyLimit -> MIME validation -> PreAuthThrottling -> ErrorMapping
         // -> Auth -> PlatformGate -> ScopeEnforcement -> PostAuthThrottling -> License -> Router
 
         // 14) Propagate MatchedPath to response extensions (route_layer — innermost).
@@ -615,22 +614,21 @@ impl ApiGateway {
             },
         ));
 
-        // 8) CORS (must be outer to auth/limits so OPTIONS preflight short-circuits)
+        // 8) Per-operation transport limit, then the default extractor limit
+        //    (`.body_limit()` overrides the latter per route).
+        router = middleware::request_body_limit::apply(router, &specs, &config.defaults);
+
+        // 7) CORS handles preflight before auth and adds headers to size-limit rejections.
         if config.cors_enabled {
             router = router.layer(crate::cors::build_cors_layer(&config));
         }
-
-        // 7) Body limit
-        router = router.layer(RequestBodyLimitLayer::new(config.defaults.body_limit_bytes));
-        router = router.layer(DefaultBodyLimit::max(config.defaults.body_limit_bytes));
 
         // 6) Timeout — per-route resolution of `defaults.request_timeout`:
         //    operations declaring `.request_timeout(..)` or
         //    `.no_request_timeout()` override the default, and proxied routes
         //    inherit the deadline their upstream gear published. Emits a
         //    canonical `deadline_exceeded` Problem with an
-        //    `application/problem+json` body when the deadline expires. Layer
-        //    position is unchanged (between BodyLimit and CatchPanic).
+        //    `application/problem+json` body when the deadline expires.
         router = router.layer(from_fn_with_state(
             middleware::request_timeout::build_request_timeout_state(
                 &specs,

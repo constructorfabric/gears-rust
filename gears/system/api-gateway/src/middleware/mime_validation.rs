@@ -171,6 +171,7 @@ mod tests {
             exposed: false,
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
             throttling: None,
             allowed_request_content_types: Some(vec!["multipart/form-data", "application/pdf"]),
             vendor_extensions: VendorExtensions::default(),

@@ -1286,6 +1286,52 @@ async fn an_installed_tenant_authenticator_wins_over_auth_disabled() {
     );
 }
 
+/// Out of process a route's declared body limit is not applied, so start-up says so for
+/// that route only.
+#[test]
+#[tracing_test::traced_test]
+fn a_declared_route_body_limit_is_reported_out_of_process() {
+    use crate::api::{OpenApiRegistryImpl, OperationBuilder};
+
+    async fn ok() -> &'static str {
+        "ok"
+    }
+
+    let registry = OpenApiRegistryImpl::new();
+    let router: Router = OperationBuilder::post("/axis/v1/upload")
+        .operation_id("axis.upload")
+        .authenticated()
+        .no_license_required()
+        .max_request_body(4096)
+        .handler(ok)
+        .text_response(StatusCode::OK, "OK", "text/plain")
+        .register(Router::new(), &registry);
+    let _router = OperationBuilder::post("/axis/v1/plain")
+        .operation_id("axis.plain")
+        .authenticated()
+        .no_license_required()
+        .handler(ok)
+        .text_response(StatusCode::OK, "OK", "text/plain")
+        .register(router, &registry);
+
+    let _policy = OopRoutePolicy::from_specs(registry.operation_specs.iter());
+
+    logs_assert(|lines: &[&str]| {
+        let warned: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("route body limit is not applied out of process"))
+            .collect();
+        match warned.as_slice() {
+            [line] if line.contains("/axis/v1/upload") && line.contains("declared_bytes=4096") => {
+                Ok(())
+            }
+            other => Err(format!(
+                "one warning for /axis/v1/upload expected, got {other:?}"
+            )),
+        }
+    });
+}
+
 /// A worker refuses to start serving tenant operations it cannot check, and says why.
 /// Platform operations without an internal authenticator start: each request fails
 /// closed (`platform_routes_fail_closed_without_an_authenticator`).

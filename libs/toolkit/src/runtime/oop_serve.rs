@@ -633,6 +633,14 @@ impl OopRoutePolicy {
                     .or_default()
                     .insert(spec.path.clone(), spec.request_timeout);
             }
+            if let Some(bytes) = spec.max_request_body {
+                tracing::warn!(
+                    method = %spec.method,
+                    path = %spec.path,
+                    declared_bytes = bytes,
+                    "route body limit is not applied out of process; only oop_http.request_limits, if configured, limits the body"
+                );
+            }
         }
         policy
     }
