@@ -306,6 +306,42 @@ impl AuthZResolverApi for AllowAllAuthZ {
     }
 }
 
+// -- Multi-tenant AuthZ mock --
+
+/// Permits every request and scopes it to a fixed set of tenants, as a
+/// caller whose policy spans several tenants.
+struct TenantSetAuthZ(Vec<Uuid>);
+
+#[async_trait]
+impl AuthZResolverApi for TenantSetAuthZ {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        _request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        Ok(EvaluationResponse {
+            decision: true,
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        pep_properties::OWNER_TENANT_ID,
+                        self.0.clone(),
+                    ))],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
 // -- DenyAll AuthZ mock --
 
 /// Enforcer that denies every request. Used to prove the unscoped reads bypass
@@ -724,6 +760,7 @@ pub fn make_membership_service(
         Arc::new(GroupRepository),
         make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     )
 }
 
@@ -750,6 +787,7 @@ pub fn make_membership_service_deny(
         Arc::new(GroupRepository),
         make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     )
 }
 
@@ -778,6 +816,39 @@ pub fn make_membership_service_with(
         Arc::new(GroupRepository),
         types,
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
+    )
+}
+
+/// A `MembershipService` whose caller's scope spans `tenants`.
+pub fn make_membership_service_for_tenants(
+    db: Arc<DBProvider<DbError>>,
+    types: Arc<dyn RgTypeCatalog>,
+    tenants: &[Uuid],
+) -> MembershipService<GroupRepository, MembershipRepository> {
+    let authz: Arc<dyn AuthZResolverApi> = Arc::new(TenantSetAuthZ(tenants.to_vec()));
+    MembershipService::new(
+        db,
+        PolicyEnforcer::new(authz),
+        Arc::new(GroupRepository),
+        types,
+        Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
+    )
+}
+
+/// A `MembershipService` consulting the given membership-guard dispatcher.
+pub fn make_membership_service_guarded(
+    db: Arc<DBProvider<DbError>>,
+    guards: Arc<dyn resource_group::domain::membership_guard::MembershipGuardDispatcher>,
+) -> MembershipService<GroupRepository, MembershipRepository> {
+    MembershipService::new(
+        db,
+        make_enforcer(),
+        Arc::new(GroupRepository),
+        make_types_catalog(),
+        Arc::new(MembershipRepository),
+        guards,
     )
 }
 

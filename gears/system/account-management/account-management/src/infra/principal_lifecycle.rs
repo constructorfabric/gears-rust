@@ -1,7 +1,9 @@
 //! Production [`PrincipalLifecycleNotifier`]: discovers the registered
 //! principal-lifecycle hooks and delivers an event to each.
 //!
-//! Discovery mirrors plugin resolution elsewhere in AM (see
+//! Discovery is [`types_registry_sdk::list_plugin_instances`] followed by
+//! [`types_registry_sdk::plugin_client`] for each instance, which
+//! mirrors plugin resolution elsewhere in AM (see
 //! [`crate::infra::idp::lazy`]) with one difference: there is no vendor
 //! selection. Every `PluginV1<PrincipalLifecycleHookSpecV1>` instance in the
 //! types registry is a hook, and each one receives each event through the
@@ -17,7 +19,6 @@
 //! something the caller who triggered the deletion is entitled to see or
 //! to narrow.
 
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,13 +27,12 @@ use account_management_sdk::{
     PrincipalLifecycleHookV1,
 };
 use async_trait::async_trait;
-use futures::FutureExt;
 use toolkit::ClientHub;
-use toolkit::client_hub::ClientScope;
-use toolkit::gts::PluginV1;
-use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use toolkit::plugins::{ContainedFailure, call_contained};
+use toolkit_security::SecurityContext;
 use types_registry_sdk::{
-    GtsId, GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
+    GtsInstanceId, PlatformTypesRegistryApi, PluginDiscoveryError, list_plugin_instances,
+    plugin_client,
 };
 
 use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, MetricKind, emit_metric};
@@ -80,71 +80,35 @@ impl HookDispatcher {
     ///   cannot fix it, and it must reach an operator (a 500 on a user
     ///   delete, a parked tenant on a hard-delete) instead of being retried
     ///   forever.
-    async fn resolve(
-        &self,
-    ) -> Result<Vec<(String, Arc<dyn PrincipalLifecycleHookV1>)>, PrincipalLifecycleHookError> {
-        let type_id = PrincipalLifecycleHookSpecV1::gts_type_id();
-        // The pattern is built from the spec's own static type id, so a
-        // rejection is a defect in this crate, not a passing condition.
-        let pattern = GtsIdPattern::try_new(type_id.as_ref()).map_err(|err| {
-            terminal(format!(
-                "hook spec type id {type_id} is not a valid pattern: {err}"
-            ))
-        })?;
-        let ctx = PlatformSecurityContext::outbound_marker();
-        let listing = self
-            .registry
-            .list_instances(&ctx, ListEntitiesRequest::matching(pattern.clone()));
-        let mut instances = match tokio::time::timeout(DISCOVERY_TIMEOUT, listing).await {
-            Ok(Ok(instances)) => instances,
-            Ok(Err(err)) => {
-                return Err(retryable(format!("types-registry unavailable: {err}")));
-            }
-            Err(_elapsed) => {
-                return Err(retryable(format!(
-                    "types-registry gave no answer within {DISCOVERY_TIMEOUT:?}"
-                )));
-            }
-        };
-        // Guard against a registry that ignores the pattern: a foreign
-        // instance must not be mistaken for a hook. The guard must apply the
-        // registry's own GTS matching, not a string prefix: the pattern
-        // `…principal_lifecycle_hook.v1~` also matches compatible minor
-        // versions such as `…principal_lifecycle_hook.v1.0~…`, which a
-        // `starts_with` would drop silently — and a dropped hook is a
-        // deletion that skips that hook's cleanup.
-        instances.retain(|instance| {
-            GtsId::try_new(instance.id.as_ref()).is_ok_and(|id| id.matches_pattern(&pattern))
-        });
-        instances.sort_by(|a, b| a.id.as_ref().cmp(b.id.as_ref()));
+    async fn resolve(&self) -> Result<Hooks, PrincipalLifecycleHookError> {
+        let instances = list_plugin_instances::<PrincipalLifecycleHookSpecV1>(
+            self.registry.as_ref(),
+            DISCOVERY_TIMEOUT,
+        )
+        .await
+        .map_err(hook_error)?;
+        instances
+            .iter()
+            .map(|instance| {
+                plugin_client::<PrincipalLifecycleHookSpecV1, dyn PrincipalLifecycleHookV1>(
+                    &self.hub, instance,
+                )
+                .map(|hook| (instance.id.clone(), hook))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(hook_error)
+    }
+}
 
-        let mut hooks = Vec::with_capacity(instances.len());
-        for instance in instances {
-            let gts_id = instance.id.as_ref().to_owned();
-            // The typed list helper asks for documents, so an instance
-            // without one is a registry defect, not an empty hook.
-            let document = instance.content.ok_or_else(|| {
-                terminal(format!("hook instance {gts_id} came without its document"))
-            })?;
-            let content: PluginV1<PrincipalLifecycleHookSpecV1> = serde_json::from_value(document)
-                .map_err(|err| terminal(format!("hook instance {gts_id} does not parse: {err}")))?;
-            if content.id.as_ref() != gts_id {
-                return Err(terminal(format!(
-                    "hook instance {gts_id} carries mismatched content id {}",
-                    content.id.as_ref()
-                )));
-            }
-            let hook = self
-                .hub
-                .try_get_scoped::<dyn PrincipalLifecycleHookV1>(&ClientScope::gts_id(&gts_id))
-                .ok_or_else(|| {
-                    retryable(format!(
-                        "hook instance {gts_id} is registered but has no scoped client"
-                    ))
-                })?;
-            hooks.push((gts_id, hook));
-        }
-        Ok(hooks)
+/// Every registered hook with its instance id, in instance-id order.
+type Hooks = Vec<(GtsInstanceId, Arc<dyn PrincipalLifecycleHookV1>)>;
+
+/// A discovery failure as a hook-delivery failure: retryable when time can fix
+/// it, terminal otherwise (see [`HookDispatcher::resolve`]).
+fn hook_error(err: PluginDiscoveryError) -> PrincipalLifecycleHookError {
+    match err {
+        PluginDiscoveryError::Unavailable(detail) => retryable(detail),
+        PluginDiscoveryError::Malformed(detail) => terminal(detail),
     }
 }
 
@@ -225,18 +189,14 @@ async fn deliver(
     ctx: &SecurityContext,
     event: &PrincipalLifecycleEvent,
 ) -> Result<(), PrincipalLifecycleHookError> {
-    // `AssertUnwindSafe`: after a panic AM touches nothing the hook may
-    // have left half-updated; it only reports the failure. The hook's own
-    // state is the hook's concern, as with any panic it raises.
-    let call = AssertUnwindSafe(hook.on_event(ctx, event)).catch_unwind();
-    match tokio::time::timeout(HOOK_TIMEOUT, call).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_panic)) => Err(PrincipalLifecycleHookError::Terminal {
+    match call_contained(HOOK_TIMEOUT, hook.on_event(ctx, event)).await {
+        Ok(result) => result,
+        Err(ContainedFailure::Panicked) => Err(PrincipalLifecycleHookError::Terminal {
             detail: "hook panicked".to_owned(),
         }),
         // The hook's future was dropped with the timeout, so it is no
         // longer running.
-        Err(_elapsed) => Err(retryable(format!(
+        Err(ContainedFailure::Elapsed) => Err(retryable(format!(
             "hook gave no answer within {HOOK_TIMEOUT:?} and was cancelled"
         ))),
     }

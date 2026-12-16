@@ -212,6 +212,7 @@ async fn build_test_router_with_enforcer(
         Arc::new(GroupRepository),
         common::make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     ));
 
     let openapi = NoopOpenApiRegistry;
@@ -559,6 +560,7 @@ fn build_shared_router_with_db(db: Arc<DBProvider<DbError>>) -> SharedRouter {
         Arc::new(GroupRepository),
         common::make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     ));
     let router = resource_group::api::rest::routes::register_routes(
         Router::new(),

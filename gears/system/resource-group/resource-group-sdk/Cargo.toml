@@ -53,7 +53,8 @@ toolkit-odata = { workspace = true }
 gts = { workspace = true }
 
 # ToolKit GTS — #[gts_type_schema(...)] wrapper that also submits to the
-# process-wide inventory consumed by types-registry at startup.
+# process-wide inventory consumed by types-registry at startup. Also ships
+# `PluginV1<P>`, the envelope of the membership-guard plugin spec.
 toolkit-gts = { workspace = true }
 
 # JSON Schema (required by struct_to_gts_schema)

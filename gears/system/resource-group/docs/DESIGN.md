@@ -413,6 +413,29 @@ every row.
 `$orderby=type` orders by the stored key (stable, not lexical). UUID literals
 can be quoted or unquoted. Cursor handling and field validation use ToolKit's OData utilities.
 
+Add membership also consults the registered membership guards (below).
+
+**Membership guards.** RG is generic: it does not know what a membership grants
+elsewhere. A gear that needs a say (for example RBAC, when a group holds roles)
+implements `MembershipGuardV1`, publishes a
+`PluginV1<MembershipGuardSpecV1>` instance
+(`gts.cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~...`) and
+registers a scoped `ClientHub` client under the instance id. On every add, after
+authorization and validation and before the write transaction opens, RG lists
+the guard instances from the types registry (never cached), resolves each client
+and calls `check(ctx, MembershipChange::Add { tenant_id, group_id, group_type,
+resource_type, resource_id })` with the caller's `SecurityContext`, in
+instance-id order. The first refusal wins and returns 403 with the guard's
+`reason` as the problem reason (its `detail` is only logged). An unavailable
+guard, a missing scoped client, a registry failure or a timeout returns 503
+(fail closed); a malformed instance returns 500. No registered guards admits. RG's `init`
+seeds the expected guards from the instances the gears of its process published through
+`gts_publication(...)` (admitted before any application `init`; see
+`GearCtx::admitted_plugin_instance_ids`), and every guard listed later is added, even on a check that fails. If an expected
+guard's instance disappears from the registry, additions return 503 until it returns or RG
+restarts without it.
+Removal and listing are unguarded. See the SDK `membership_guard` module.
+
 The [OpenAPI document](openapi.yaml) and [SDK traits](rust-traits.md) describe the
 transport and Rust boundaries respectively.
 

@@ -21,6 +21,17 @@ use crate::domain::error::DomainError;
 #[resource_error(gts_id!("cf.core.rg.group.v1~"))]
 pub struct RgError;
 
+/// Longest reason a guard may put on the wire.
+const MAX_WIRE_REASON_LEN: usize = 64;
+
+/// Whether `reason` is a stable machine code: `UPPER_SNAKE_CASE`, bounded.
+fn is_wire_reason(reason: &str) -> bool {
+    let mut chars = reason.chars();
+    reason.len() <= MAX_WIRE_REASON_LEN
+        && chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
 /// Implement `From<DomainError> for CanonicalError` so `?` works in
 /// handlers that return `ApiResult<T>`.
 impl From<DomainError> for CanonicalError {
@@ -136,6 +147,26 @@ impl From<DomainError> for CanonicalError {
             DomainError::Conflict { message } => RgError::aborted(message)
                 .with_reason(reason::aborted::CONFLICT)
                 .create(),
+            // A membership guard refused: its machine code is the wire
+            // reason; its free-text detail stays in the log.
+            DomainError::MembershipRefused { reason, detail } => {
+                tracing::debug!(%reason, %detail, "membership refused by guard");
+                let wire_reason = if is_wire_reason(&reason) {
+                    reason
+                } else {
+                    // The guard is another gear's code: a reason that is not a
+                    // stable machine code is not put on the wire.
+                    tracing::warn!(
+                        %reason,
+                        "membership guard refused with a malformed reason; \
+                         reporting access denied"
+                    );
+                    reason::permission::ACCESS_DENIED.to_owned()
+                };
+                RgError::permission_denied()
+                    .with_reason(wire_reason)
+                    .create()
+            }
             DomainError::AccessDenied { message } => {
                 tracing::debug!(reason = %message, "resource-group access denied");
                 RgError::permission_denied()

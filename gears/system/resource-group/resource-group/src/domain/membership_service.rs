@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use authz_resolver_sdk::pep::{AccessRequest, PolicyEnforcer, ResourceType};
 use resource_group_sdk::{
-    GROUP_MEMBERSHIP_TYPE_ID, MAX_MEMBERSHIP_RESOURCE_ID_BYTES, models::ResourceGroupMembership,
+    GROUP_MEMBERSHIP_TYPE_ID, MAX_MEMBERSHIP_RESOURCE_ID_BYTES, MembershipChange,
+    models::ResourceGroupMembership,
 };
 use toolkit_db::secure::TxConfig;
 use toolkit_odata::{ODataQuery, Page};
@@ -21,6 +22,7 @@ use tracing::debug;
 
 use crate::domain::DbProvider;
 use crate::domain::error::DomainError;
+use crate::domain::membership_guard::MembershipGuardDispatcher;
 use crate::domain::repo::{GroupRepositoryTrait, MemberTypes, MembershipRepositoryTrait};
 use crate::domain::type_catalog::RgTypeCatalog;
 
@@ -67,11 +69,13 @@ pub struct MembershipService<GR: GroupRepositoryTrait, MR: MembershipRepositoryT
     group_repo: Arc<GR>,
     types: Arc<dyn RgTypeCatalog>,
     membership_repo: Arc<MR>,
+    guards: Arc<dyn MembershipGuardDispatcher>,
 }
 
 impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<GR, MR> {
     /// Create a new `MembershipService` with the given database provider
-    /// and `PolicyEnforcer` for AuthZ-scoped queries.
+    /// and `PolicyEnforcer` for AuthZ-scoped queries. `guards` is consulted
+    /// before every membership addition is written.
     #[must_use]
     pub fn new(
         db: Arc<DbProvider>,
@@ -79,6 +83,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
         group_repo: Arc<GR>,
         types: Arc<dyn RgTypeCatalog>,
         membership_repo: Arc<MR>,
+        guards: Arc<dyn MembershipGuardDispatcher>,
     ) -> Self {
         Self {
             db,
@@ -86,6 +91,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
             group_repo,
             types,
             membership_repo,
+            guards,
         }
     }
 
@@ -98,7 +104,8 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
     /// Add a membership link between a resource and a group.
     ///
     /// Validates group existence, the resource type against the bound membership
-    /// schema, and tenant scope before inserting the membership row.
+    /// schema, and tenant scope, and consults the registered membership
+    /// guards, before inserting the membership row.
     /// The caller's scope is enforced through the owning group: a group
     /// outside the scope is reported as not found.
     pub async fn add_membership(
@@ -168,12 +175,29 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
             .get_membership_rule(ctx, &group.code, resource_type)
             .await?;
         let group_type = group.code;
+        let guarded_tenant_id = group.tenant_id;
         // @cpt-end:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-7
         // @cpt-end:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-6
         // @cpt-end:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-5
         // @cpt-begin:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-8
         rule.validate_member(resource_type)?;
         // @cpt-end:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-8
+        // Registered membership guards (other gears) may veto the change.
+        // This runs after authorization and validation and before the
+        // transaction opens, so a guard's I/O never holds database locks and
+        // a refusal writes nothing.
+        self.guards
+            .check(
+                ctx,
+                &MembershipChange::Add {
+                    tenant_id: guarded_tenant_id,
+                    group_id,
+                    group_type: group_type.clone(),
+                    resource_type: resource_type.to_owned(),
+                    resource_id: resource_id.to_owned(),
+                },
+            )
+            .await?;
         let group_repo = self.group_repo.clone();
         let membership_repo = self.membership_repo.clone();
         let resource_type_owned = resource_type.to_owned();
@@ -196,10 +220,11 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
                     .await?
                     .ok_or(DomainError::GroupNotFound { id: group_id })?;
                 let target_tenant_id = group_model.tenant_id;
-                // The rule above was read for this type; a group deleted
-                // and re-created under the same id with another type does
-                // not inherit it.
-                if group_model.code != group_type {
+                // The rule above was read for this type, and the guards were
+                // consulted for this tenant; a group deleted and re-created
+                // under the same id with another type or tenant inherits
+                // neither.
+                if group_model.code != group_type || group_model.tenant_id != guarded_tenant_id {
                     return Err(DomainError::conflict(format!(
                         "Group {group_id} changed while the membership was being added"
                     )));

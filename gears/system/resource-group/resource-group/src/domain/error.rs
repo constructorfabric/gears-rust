@@ -69,6 +69,12 @@ pub enum DomainError {
     #[error("Tenant incompatibility: {message}")]
     TenantIncompatibility { message: String },
 
+    /// A membership guard registered by another gear refused the change.
+    /// `reason` is the guard's stable machine code and reaches the client as
+    /// the 403 problem's reason; `detail` is for logs only and is never sent.
+    #[error("Membership refused by guard ({reason}): {detail}")]
+    MembershipRefused { reason: String, detail: String },
+
     #[error("Access denied: {message}")]
     AccessDenied { message: String },
 
@@ -196,6 +202,13 @@ impl DomainError {
     ) -> Self {
         Self::TenantRootAlreadyExists {
             existing_root_id,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn membership_refused(reason: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::MembershipRefused {
+            reason: reason.into(),
             detail: detail.into(),
         }
     }

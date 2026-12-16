@@ -66,6 +66,32 @@ keys used for reads and cleanup. It rejects legacy membership identifiers over
 2600 UTF-8 bytes. Registries with the earlier `membership_type` payload field
 also need a schema migration. See [upgrade steps](../docs/DESIGN.md#upgrading-resource-group).
 
+## Membership Guards
+
+Another gear can veto membership additions without RG knowing why (for example,
+RBAC refusing to let a caller indirectly grant roles by adding a user to a group
+that holds them). The gear implements
+`resource_group_sdk::MembershipGuardV1`, registers a
+`PluginV1<MembershipGuardSpecV1>` instance
+(`gts.cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~<instance>`)
+in the types registry, and registers the guard in `ClientHub` as a scoped client
+under the instance id. Contract, in short (full text in the SDK's
+`membership_guard` module docs):
+
+- Every registered guard is consulted on every `add_membership`, with the
+  caller's `SecurityContext`, after RG's own authorization and validation and
+  before anything is written (never inside the DB transaction). All must admit;
+  the first refusal in instance-id order wins. No guards means admit. Guards
+  published by the gears of the same process (and any guard listed since)
+  are expected: if one disappears from the registry, every addition fails
+  with 503 until it returns or resource-group restarts without it.
+- Guards are discovered at call time (never cached), so init order is irrelevant.
+- A refusal is HTTP 403 whose problem reason is the guard's `reason` code; the
+  guard's `detail` is logged only. A guard that cannot decide, a registered
+  instance without a scoped client, a registry failure, or a timeout fails
+  closed as 503. A malformed instance is a 500.
+- Removal and listing are not guarded.
+
 ## Configuration
 
 ```yaml
