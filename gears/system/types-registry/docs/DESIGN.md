@@ -1895,7 +1895,7 @@ Registry and DB available → migrate → publish-gts → Roll out application p
   without running their lifecycle, under one absolute job deadline passed to every publisher.
   SDK retries do not renew it. It requires a platform credential and exits unsuccessfully
   on refusal or timeout. Success means admission, not just request acceptance.
-- Startup defaults to a 120-second publication budget, capped by `gears.<gear>.config.gts_publication.timeout`; an absolute deployment deadline replaces the default but remains capped by configured timeout. Refusal or expiry stops started gears and returns an error without initializing applications, allowing supervisor restart.
+- Startup has a 120-second publication budget; a configured `gears.<gear>.config.gts_publication.timeout` replaces it, longer or shorter. An absolute deployment deadline replaces the budget and a configured timeout caps it, so publication ends at the earlier of the two. Refusal or expiry stops started gears and returns an error without initializing applications, allowing supervisor restart.
 - Job and pods use the same image, publication validation and per-publisher transport settings. `--registry` replaces only the endpoint; required TLS is checked before wiring.
 - Timeout/cancellation reports retain errors and pending details; fallback manifest IDs are explicitly unconfirmed.
 
