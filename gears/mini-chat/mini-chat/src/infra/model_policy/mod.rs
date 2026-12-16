@@ -5,9 +5,37 @@ use mini_chat_sdk::{
     MiniChatModelPolicyPluginClientV1, MiniChatModelPolicyPluginSpecV1, PolicySnapshot,
 };
 use toolkit::client_hub::{ClientHub, ClientScope};
-use toolkit::plugins::{GtsPluginSelector, choose_plugin_instance};
-use types_registry_sdk::{InstanceQuery, TypesRegistryClient};
+use toolkit::plugins::{
+    ChoosePluginError, GtsPluginSelector, choose_registered_plugin_instance, is_discovery_outage,
+};
+use toolkit_security::PlatformSecurityContext;
+use types_registry_sdk::{
+    GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
+};
 use uuid::Uuid;
+
+use super::plugin_discovery::{DISCOVERY_BUDGET, listed_for_vendor, logged_cause};
+
+/// Why the policy plugin could not be discovered. Not cached: the next call
+/// looks again.
+#[derive(Debug)]
+enum DiscoveryError {
+    /// A types-registry outage, the discovery budget spent, or the chosen
+    /// instance not bound in this process yet: retryable.
+    Unavailable(String),
+    /// Anything else (a refused platform credential, a malformed reply, no
+    /// instance for the vendor): a fault.
+    Failed(anyhow::Error),
+}
+
+impl From<DiscoveryError> for DomainError {
+    fn from(error: DiscoveryError) -> Self {
+        match error {
+            DiscoveryError::Unavailable(message) => Self::DependencyUnavailable { message },
+            DiscoveryError::Failed(e) => Self::internal(e.to_string()),
+        }
+    }
+}
 
 use mini_chat_sdk::UserLimits;
 
@@ -37,9 +65,13 @@ impl ModelPolicyGateway {
     ) -> Result<Arc<dyn MiniChatModelPolicyPluginClientV1>, DomainError> {
         let instance_id = self
             .policy_selector
-            .get_or_init(|| self.resolve_policy_plugin())
+            .get_or_init_with_timeout(
+                DISCOVERY_BUDGET,
+                || self.resolve_policy_plugin(),
+                DiscoveryError::Unavailable,
+            )
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?;
+            .map_err(DomainError::from)?;
 
         let scope = ClientScope::gts_id(instance_id.as_ref());
         self.hub
@@ -65,19 +97,58 @@ impl ModelPolicyGateway {
     }
 
     /// Resolve the policy plugin instance from types-registry.
-    async fn resolve_policy_plugin(&self) -> Result<String, anyhow::Error> {
-        let registry = self.hub.get::<dyn TypesRegistryClient>()?;
-        let plugin_type_id = MiniChatModelPolicyPluginSpecV1::gts_type_id().clone();
+    ///
+    /// Plugin discovery serves no caller, so it reads on the platform plane;
+    /// a shared registry lists other hosts' instances, so only an instance
+    /// whose client is bound in this process is chosen. A failure is not
+    /// cached: the next call looks again.
+    async fn resolve_policy_plugin(&self) -> Result<String, DiscoveryError> {
+        let fault = |e: anyhow::Error| DiscoveryError::Failed(e);
+        let registry = self
+            .hub
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| fault(e.into()))?;
+        let pattern =
+            GtsIdPattern::try_new(MiniChatModelPolicyPluginSpecV1::gts_type_id().as_ref())
+                .map_err(|e| fault(e.into()))?;
         let instances = registry
-            .list_instances(InstanceQuery::new().with_pattern(format!("{plugin_type_id}*")))
-            .await?;
+            .list_instances(
+                &PlatformSecurityContext::outbound_marker(),
+                ListEntitiesRequest::matching(pattern),
+            )
+            .await
+            .map_err(|e| {
+                if is_discovery_outage(&e) {
+                    DiscoveryError::Unavailable(format!("policy plugin discovery: {e}"))
+                } else {
+                    fault(anyhow::anyhow!(
+                        "policy plugin discovery: {}",
+                        logged_cause(&e)
+                    ))
+                }
+            })?;
+        let listed = || {
+            instances
+                .iter()
+                .map(|instance| (instance.id.as_ref(), instance.content.as_ref()))
+        };
 
-        let gts_id = choose_plugin_instance::<MiniChatModelPolicyPluginSpecV1>(
-            &self.vendor,
-            instances.iter().map(|e| (e.id.as_ref(), &e.object)),
-        )?;
-
-        Ok(gts_id)
+        match choose_registered_plugin_instance::<
+            MiniChatModelPolicyPluginSpecV1,
+            dyn MiniChatModelPolicyPluginClientV1,
+        >(&self.hub, &self.vendor, listed())
+        {
+            Ok(gts_id) => Ok(gts_id),
+            Err(not_found @ ChoosePluginError::PluginNotFound { .. }) => {
+                match listed_for_vendor::<MiniChatModelPolicyPluginSpecV1>(&self.vendor, listed()) {
+                    Some(gts_id) => Err(DiscoveryError::Unavailable(format!(
+                        "policy plugin instance '{gts_id}' has no client in this process yet"
+                    ))),
+                    None => Err(fault(not_found.into())),
+                }
+            }
+            Err(e) => Err(fault(e.into())),
+        }
     }
 }
 
@@ -328,5 +399,228 @@ mod tests {
             matches!(&err, DomainError::InvalidModel { model } if model == "gpt-gone"),
             "expected InvalidModel, got: {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod discovery_tests {
+    use std::time::Duration;
+
+    use toolkit_canonical_errors::{CanonicalError, Problem};
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    use super::*;
+    use crate::infra::plugins::static_model_policy::config::StaticMiniChatPolicyPluginConfig;
+    use crate::infra::plugins::static_model_policy::service::Service;
+
+    /// A registry listing one policy plugin instance per `(suffix, vendor,
+    /// priority)`, installed in `hub`; the instance ids in that order.
+    fn registry_with(
+        hub: &ClientHub,
+        instances: &[(&str, &str, i16)],
+    ) -> (Arc<MockTypesRegistry>, Vec<String>) {
+        let registry = Arc::new(MockTypesRegistry::new());
+        let mut ids = Vec::new();
+        for (suffix, vendor, priority) in instances {
+            let (id, document) =
+                toolkit::gts::PluginV1::<MiniChatModelPolicyPluginSpecV1>::build_registration(
+                    suffix, *vendor, *priority,
+                )
+                .expect("a plugin instance");
+            registry.seed(id.as_ref(), document);
+            ids.push(id.as_ref().to_owned());
+        }
+        registry.install(hub);
+        (registry, ids)
+    }
+
+    fn bind(hub: &ClientHub, instance_id: &str) -> Arc<dyn MiniChatModelPolicyPluginClientV1> {
+        let cfg = StaticMiniChatPolicyPluginConfig::default();
+        let plugin: Arc<dyn MiniChatModelPolicyPluginClientV1> = Arc::new(Service::new(
+            cfg.model_catalog,
+            cfg.kill_switches,
+            cfg.default_standard_limits,
+            cfg.default_premium_limits,
+        ));
+        hub.register_scoped::<dyn MiniChatModelPolicyPluginClientV1>(
+            ClientScope::gts_id(instance_id),
+            Arc::clone(&plugin),
+        );
+        plugin
+    }
+
+    #[tokio::test]
+    async fn the_policy_plugin_is_discovered_on_the_platform_plane() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.policy.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+        gateway.get_policy_plugin().await.expect("the plugin");
+
+        assert!(registry.platform_calls(Call::List) > 0);
+        assert!(registry.caller_contexts(Call::List).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_instance_without_a_client_in_this_process_is_not_chosen() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(
+            &hub,
+            &[
+                ("acme.test._.elsewhere.v1", "acme", 0),
+                ("acme.test._.here.v1", "acme", 50),
+            ],
+        );
+        let here = bind(&hub, &ids[1]);
+        let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+        let chosen = gateway.get_policy_plugin().await.expect("the bound plugin");
+        assert!(Arc::ptr_eq(&chosen, &here));
+
+        let lists = registry.platform_calls(Call::List);
+        let again = gateway.get_policy_plugin().await.expect("the bound plugin");
+        assert!(Arc::ptr_eq(&again, &here));
+        assert_eq!(
+            registry.platform_calls(Call::List),
+            lists,
+            "the choice is cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_instance_without_a_client_is_unavailable_and_re_resolved() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.late.v1", "acme", 10)]);
+        let gateway = ModelPolicyGateway::new(Arc::clone(&hub), "acme".to_owned());
+
+        for _ in 0..2 {
+            let error = gateway.get_policy_plugin().await.err().expect("not bound");
+            assert!(is_unavailable(&error), "{error:?}");
+        }
+        assert_eq!(registry.platform_calls(Call::List), 2, "not cached");
+
+        bind(&hub, &ids[0]);
+        gateway.get_policy_plugin().await.expect("the late plugin");
+    }
+
+    #[toolkit_canonical_errors::resource_error("gts.cf.core.types_registry.entity.v1~")]
+    struct RegistryError;
+
+    fn is_unavailable(error: &DomainError) -> bool {
+        matches!(error, DomainError::DependencyUnavailable { .. })
+    }
+
+    fn is_internal(error: &DomainError) -> bool {
+        matches!(error, DomainError::InternalError { .. })
+    }
+
+    /// `err` as it arrives over the wire, carrying the registry's own `detail`.
+    fn with_upstream_detail(err: CanonicalError, detail: &str) -> CanonicalError {
+        let mut problem = Problem::from(err);
+        detail.clone_into(&mut problem.detail);
+        CanonicalError::try_from(problem).expect("still canonical")
+    }
+
+    /// The discovery failure `fault` produces, as the gear logs it.
+    async fn logged_failure(fault: CanonicalError) -> String {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.policy.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        registry.inject(Fault::on(Call::List).first(1).fail(fault));
+        let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+        let error = gateway.get_policy_plugin().await.err().expect("a failure");
+        let DomainError::InternalError { message } = &error else {
+            panic!("expected an internal error, got {error:?}");
+        };
+        let message = message.clone();
+        let wire = Problem::from(CanonicalError::from(error));
+        assert!(
+            !format!("{} {} {}", wire.title, wire.detail, wire.context).contains("10.0.0.7"),
+            "{wire:?}"
+        );
+        message
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_refuses_the_platform_is_internal_without_its_text() {
+        for refusal in [
+            CanonicalError::unauthenticated()
+                .with_reason("TOKEN_EXPIRED")
+                .create(),
+            RegistryError::permission_denied()
+                .with_reason("NOT_PLATFORM")
+                .create(),
+        ] {
+            let message =
+                logged_failure(with_upstream_detail(refusal, "token tok-123 at 10.0.0.7")).await;
+            assert!(!message.contains("tok-123"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_fault_is_internal_and_keeps_its_diagnostic() {
+        let message = logged_failure(
+            CanonicalError::internal("store at 10.0.0.7 is corrupt".to_owned()).create(),
+        )
+        .await;
+        assert!(
+            message.contains("store at 10.0.0.7 is corrupt"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_instance_for_the_vendor_is_internal() {
+        let hub = Arc::new(ClientHub::new());
+        let _registry = registry_with(&hub, &[("other.test._.policy.v1", "other", 10)]);
+        let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+        let error = gateway.get_policy_plugin().await.err().expect("no plugin");
+        assert!(is_internal(&error), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_registry_outage_is_unavailable_and_not_cached() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.policy.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        registry.inject(
+            Fault::on(Call::List)
+                .first(1)
+                .fail(CanonicalError::service_unavailable().create()),
+        );
+        let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+        let error = gateway
+            .get_policy_plugin()
+            .await
+            .err()
+            .expect("unavailable");
+        assert!(is_unavailable(&error), "{error:?}");
+        gateway.get_policy_plugin().await.expect("the plugin");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_past_its_budget_is_unavailable_and_not_cached() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.policy.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        registry.inject(
+            Fault::on(Call::List)
+                .first(1)
+                .delay(DISCOVERY_BUDGET + Duration::from_secs(1)),
+        );
+        let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+        let error = gateway
+            .get_policy_plugin()
+            .await
+            .err()
+            .expect("unavailable");
+        assert!(is_unavailable(&error), "{error:?}");
+        gateway.get_policy_plugin().await.expect("the plugin");
     }
 }

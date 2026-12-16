@@ -35,9 +35,9 @@ authz-resolver-sdk = { workspace = true }
 # OAGW SDK — proxy calls, SSE stream, gateway errors
 oagw-sdk = { workspace = true }
 
-# Types registry for plugin discovery
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# Types registry: plugin discovery reads through its SDK on the platform
+# plane, and the gears publish their declarations through it.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver = { workspace = true }
 oagw = { workspace = true }
 
@@ -116,5 +116,13 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 temp-env = { workspace = true }
 # `start_paused` for the usage-handler timeout test.
 tokio = { workspace = true, features = ["test-util"] }
+# The platform-plane mock registry for plugin discovery tests.
+types-registry-sdk = { workspace = true, features = ["test-util"] }
+# tests/gts_publication.rs admits the manifests through the real registry.
+types-registry = { workspace = true }
+sea-orm-migration = { workspace = true }
+toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
+# `GearCtx::with_gts_publication_manifest_for_test` for the plugin init tests.
+toolkit = { workspace = true, features = ["test-support"] }
 
 
