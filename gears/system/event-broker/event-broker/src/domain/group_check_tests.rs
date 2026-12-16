@@ -194,6 +194,7 @@ fn earliest() -> Vec<SeekTarget> {
         topic: GtsInstanceId::try_new(TOPIC).unwrap(),
         partition: 0,
         value: Position::Earliest,
+        fallback: None,
     }]
 }
 
