@@ -497,7 +497,9 @@ jobs:
           result: success
           github-token: ${{ steps.app.outputs.token || github.token }}
 
-  # The four event-broker process steps (~25 min) run as their own job so the
+  # The four event-broker process steps (the job took about 32 of its 45
+  # minutes with these alone, 2026-12-15) and the OoP scenario matrix (#6291,
+  # which shares their builds) run as their own job so the
   # `e2e` job stays under its 75-minute timeout (#6461); setup mirrors the
   # `e2e` job (the moved steps gate on its `setup` step id) and post/nightly
   # steps are duplicated because a failure here no longer fails the `e2e` job.
@@ -558,6 +560,12 @@ jobs:
       - name: Run event-broker split-process Rust tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
+
+      # The per-gear OoP scenario matrix (#6291): reuses the broker and
+      # flight-control builds of the step above, adds cluster-oop.
+      - name: Run the OoP scenario matrix
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-oop-matrix
 
       # Builds flight-control, the broker and the expense-reports example's two
       # binaries, then runs the example's processes together on loopback (no

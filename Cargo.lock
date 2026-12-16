@@ -9506,6 +9506,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oop-matrix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cf-gears-cluster-sdk",
+ "cf-gears-event-broker-sdk",
+ "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-security",
+ "oop-harness",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
