@@ -134,8 +134,12 @@ and gRPC. A client whose long polls take longer needs a larger `timeout`.
   timer of `send_unary` (`timeout` plus the 50 ms grace above) also bounds the body. Both start
   in the attempt layer, so auth and the client's queue do not count; an attempt that has not
   reached the attempt layer is cut off after the same time, counted from the start of the attempt.
-  A stream open is bounded the same way; stream items are bounded by `stream_idle_timeout` (60 s
-  by default).
+  The wait for the headers of a stream open is bounded the same way. If they carry an error status,
+  reading the error body gets a fresh `timeout`, so a failed open attempt can take about twice
+  `timeout`. An open stream is bounded by `stream_idle_timeout` (60 s by default), which limits the
+  silence on the wire, not the wait for an item: any received bytes, an SSE keepalive comment
+  included, restart it. A server that sends only keepalives can hold a consumer without an item
+  for as long as it likes, by design: the stream is quiet but alive.
 * **gRPC**: the generated client's channel (`GrpcChannel`, built by `guard_channel` for `new`,
   `connect` and `connect_lazy` alike) has a deadline layer, `DeadlineChannel`, under the breaker.
   Each attempt has one deadline (`BoundedCall`), `timeout` after the request is built and its
@@ -166,14 +170,15 @@ and gRPC. A client whose long polls take longer needs a larger `timeout`.
   starts no timer. A resolved call therefore takes at most one `timeout` more than its attempts
   and their backoff.
 
-**The one exception: items of a gRPC server stream.** A stream lives as long as its consumer reads
-it, so a total deadline would cut healthy streams; the open is bounded as above, but the generated
-gRPC client has no idle deadline for items yet (`stream_idle_timeout` is REST-only). HTTP/2
-keepalive (30 s interval, 10 s timeout) detects only a dead peer, not a live server that stops
-sending. This is the one gap in the generated clients against a bounded deadline on every remote
-call. Hand-written clients are outside this ADR and set their own deadlines. cluster-sdk's client
-sets none per RPC on purpose (a lock waits on the server, a watch is long-lived); it bounds the
-connect and, through `resolve_within`, the directory lookup, each by 5 s.
+**The one exception: an open gRPC server stream.** A stream lives as long as its consumer reads it,
+so a total deadline would cut healthy streams; the open is bounded as above, but the generated gRPC
+client has no idle deadline yet (`stream_idle_timeout` is REST-only). HTTP/2 keepalive (30 s
+interval, 10 s timeout) detects only a dead peer, not a live server that stops sending. On REST such
+a server is cut off after `stream_idle_timeout` of silence. This is the one gap in the generated
+clients against a bounded deadline on every remote call; no transport bounds the wait for a single
+item of a live stream. Hand-written clients are outside this ADR and set their own deadlines.
+cluster-sdk's client sets none per RPC on purpose (a lock waits on the server, a watch is
+long-lived); it bounds the connect and, through `resolve_within`, the directory lookup, each by 5 s.
 
 Not decided here: a whole-call budget and deadline propagation (see the scope note in the
 Context).
