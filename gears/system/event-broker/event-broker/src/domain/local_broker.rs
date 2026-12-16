@@ -376,6 +376,7 @@ impl TryFrom<&SeekPosition> for DomainSeekTarget {
             topic,
             partition: i32::try_from(position.partition).unwrap_or_default(),
             value: position.value.clone(),
+            fallback: position.fallback,
         })
     }
 }

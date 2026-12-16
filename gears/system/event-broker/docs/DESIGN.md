@@ -1631,11 +1631,12 @@ Each built-in `OffsetManager` (`LocalDbOffsetManager`, `InMemoryOffsetManager`) 
 
 **Sentinel resolution semantics on the broker** (SEEK endpoint):
 
-- Request body carries a required `topology_version` (the value the caller last observed for the subscription) and a `positions` map keyed by topic GTS id, each mapping to an array of `{ partition, value }`, where `value` accepts `int64 | "earliest" | "latest" | "at:<ISO-8601>"`. Integers are last-processed offsets; the broker validates against `[retention_floor - 1, high_water_mark]` and rejects out-of-range with `400 OffsetOutOfRange` (one `positions` field violation per offending position, reason `below_retention_floor` or `above_high_water_mark`).
+- Request body carries a required `topology_version` (the value the caller last observed for the subscription) and a `positions` map keyed by topic GTS id, each mapping to an array of `{ partition, value }` or `{ partition, value, fallback }`, where `value` accepts `int64 | "earliest" | "latest" | "at:<ISO-8601>"` and the optional `fallback` is `"earliest" | "latest"`. Integers are last-processed offsets; the broker validates against `[retention_floor - 1, high_water_mark]` and rejects out-of-range with `400 OffsetOutOfRange` (one `positions` field violation per offending position, reason `below_retention_floor` or `above_high_water_mark`).
 - `"earliest"` → cursor set to `retention_floor - 1` (emit from retention floor onwards).
 - `"latest"` → cursor set to current high-water mark (emit only future events).
 - `"at:<ISO-8601>"` → cursor set to the broker-logical sequence immediately before the first event whose `sequence_time ≥ timestamp`. Timestamp before retention floor → `retention_floor - 1`; timestamp beyond HWM → HWM (consumer will wait for future events). Malformed timestamp → `400 InvalidTimestamp`.
-- Response body returns the resolved integer offsets in the same `positions` map shape (topic GTS id → array of `{ partition, value }`) for audit.
+- `fallback` (optional per entry, `"earliest"` or `"latest"`) is allowed only next to an integer `value`. Any other `fallback` string → `400 InvalidSeekValue` (the handler, before the call); a `fallback` next to `"earliest"`, `"latest"` or `"at:<ISO-8601>"` → `400 InvalidSeekValue`, the whole request refused with no cursor written (the first check of `DeliveryService.seek`, before the nil-caller `403`). The integer is still resolved strictly: in range the cursor is `value`, out of range the answer is the same `400 OffsetOutOfRange` as without a `fallback`. Applying the fallback is not yet implemented, tracked in #6103. The SDK `SeekPosition.fallback` field carries it; the SDK consumer sends none.
+- Response body returns the resolved integer offsets in the same `positions` map shape (topic GTS id → array of `{ partition, value }`) for audit; it carries no `fallback`.
 
 **`:stream` defensive backstop**: `GET /v1/events:stream` rejects with `409 PositionsNotSet` (one `positions_not_set` violation per unseeded partition; see Error Response Format) when any assigned partition has no committed cursor in the subscription's group. A well-behaved SDK seeds positions before opening the stream via `POST /v1/subscriptions/{id}:seek` and never observes this on the happy path; the SDK recovers from it by re-resolving via `position()` and re-SEEKing after a re-JOIN (sharing the `SubscriptionRecoveryExhausted` budget).
 
@@ -1752,6 +1753,7 @@ POST   /v1/subscriptions/{id}:seek               # SEEK (pre-stream, required be
          positions:
            "<topic-GTS-id>":                      # map keyed by topic GTS id
              - partition: <int>
+               fallback: "earliest" | "latest"    # optional; only next to an integer value; applying it is not yet implemented, tracked in #6103
                value: <last-processed-offset>     # int64 from consumer's own DB
                     | "earliest"                   # broker resolves to retention_floor-1
                     | "latest"                     # broker resolves to current HWM
@@ -1761,7 +1763,7 @@ POST   /v1/subscriptions/{id}:seek               # SEEK (pre-stream, required be
            "<topic-GTS-id>":
              - partition: <int>
                value: <resolved-integer-offset>   # sentinels resolved to integers
-       Refusals, in check order (the handler's 400 for an unparsable value comes first):
+       Refusals, in check order (the handler's 400 for an unparsable value or fallback comes first, then the 400 for a fallback next to a non-integer value):
        Returns 403:  TenantIdNotAuthorized - the caller's subject or tenant id is the nil UUID
        Returns 404:  SubscriptionNotFound - the subscription is not a group member
        Returns 403:  TenantIdNotAuthorized - the caller may not consume as the subscription's tenant
@@ -1859,7 +1861,7 @@ All errors follow RFC 9457 Problem Details (`application/problem+json`) using th
 
 | Domain error | HTTP | Canonical category | `type` URI suffix | Retriable | `context` |
 |---|---|---|---|---|---|
-| BadTypePattern, InvalidSeekValue, InvalidTimestamp, InvalidPartition | 400 | `InvalidArgument` | `invalid_argument` | No | `format: <code>: <detail>`; `resource_type: "gts.cf.core.events.request.v1~"`. A JOIN `types` or `subject_types` entry that is not a GTS pattern, or a `types` entry that cannot match any event type; a SEEK value that is none of an integer, `earliest`, `latest` or `at:<timestamp>`, or whose timestamp does not parse; a topic-segments read whose partition is outside the topic's partitions |
+| BadTypePattern, InvalidSeekValue, InvalidTimestamp, InvalidPartition | 400 | `InvalidArgument` | `invalid_argument` | No | `format: <code>: <detail>`; `resource_type: "gts.cf.core.events.request.v1~"`. A JOIN `types` or `subject_types` entry that is not a GTS pattern, or a `types` entry that cannot match any event type; a SEEK value that is none of an integer, `earliest`, `latest` or `at:<timestamp>`, or whose timestamp does not parse; a SEEK fallback that is not `earliest` or `latest`, or a fallback next to a non-integer value; a topic-segments read whose partition is outside the topic's partitions |
 | NamedGroupRequiresRegistry (not yet implemented, tracked in #5702) | 400 | `InvalidArgument` | `invalid_argument` | No | `constraint` |
 | ProducerNotFound | 404 | `NotFound` | `not_found` | No | `resource_type: "gts.cf.core.events.producer.v1~"`, `resource_name: <producer id>`. Names the producer (not the topic): an unknown producer is the producer's own registration to restore, and its outbox recovers by re-registering. The producer id is a validated UUID by the time existence is checked, so it rides in `resource_name`; the detail reproduces no submitted content |
 | SchemaViolation | 422 (`TransportOverride`; category is `InvalidArgument`) | `InvalidArgument` | `invalid_argument` | No | `field_violations: [{field: "(payload)", reason: "schema_validation"}]`, `resource_type: "gts.cf.core.events.topic.v1~"`, `resource_name: <topic>`. Says what is wrong without echoing submitted content |
@@ -2204,8 +2206,9 @@ sequenceDiagram
 ```text
 Consumer → POST /v1/subscriptions/{id}:seek { "topology_version": <v>, "positions": { "T1": [ { "partition": 4, "value": 12345 } ], "T2": [ { "partition": 0, "value": 6789 } ] } }
   → 400 InvalidBody if positions names the same topic key more than once (the handler, before the call)
-  → 400 InvalidSeekValue or InvalidTimestamp for a value that does not parse (the handler, before the call)
+  → 400 InvalidSeekValue or InvalidTimestamp for a value that does not parse, or InvalidSeekValue for a fallback that is neither earliest nor latest (the handler, before the call)
   → DeliveryService.seek(ctx, subscription_id, topology_version, [ ("T1", 4, 12345), ("T2", 0, 6789) ])
+    → 400 InvalidSeekValue if an entry carries a fallback next to a value that is not an integer (before any read or PDP call, so a nil caller gets it too)
     → 403 TenantIdNotAuthorized if the caller's subject or tenant id is the nil UUID (before any read or PDP call)
     → resolve subscription_id → consumer_group via cache
     → 404 SubscriptionNotFound if it is not a group member; 403 TenantIdNotAuthorized if the caller may not consume as its tenant

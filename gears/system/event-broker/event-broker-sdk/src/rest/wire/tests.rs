@@ -337,6 +337,7 @@ fn seek_request_carries_topology_version() {
             topic: gts::GtsInstanceId::new("gts.cf.core.events.topic.v1~acme.orders.v1", ""),
             partition: 0,
             value: crate::api::Position::Earliest,
+            fallback: None,
         }],
     );
     assert_eq!(
@@ -348,6 +349,49 @@ fn seek_request_carries_topology_version() {
                     "partition": 0,
                     "value": "earliest"
                 }]
+            }
+        })
+    );
+}
+
+/// A position's `fallback` goes on the wire as its snake-case name, and a
+/// position without one omits the key rather than writing `null`.
+#[test]
+fn seek_request_sends_a_fallback_only_when_set() {
+    let topic = gts::GtsInstanceId::new("gts.cf.core.events.topic.v1~acme.orders.v1", "");
+    let wire = SeekSubscriptionWire::new(
+        7,
+        &[
+            crate::api::SeekPosition {
+                topic: topic.clone(),
+                partition: 0,
+                value: crate::api::Position::Exact(crate::Sequence::assigned(18)),
+                fallback: Some(crate::Fallback::Latest),
+            },
+            crate::api::SeekPosition {
+                topic: topic.clone(),
+                partition: 1,
+                value: crate::api::Position::Exact(crate::Sequence::assigned(14)),
+                fallback: None,
+            },
+            crate::api::SeekPosition {
+                topic,
+                partition: 2,
+                value: crate::api::Position::Exact(crate::Sequence::assigned(3)),
+                fallback: Some(crate::Fallback::Earliest),
+            },
+        ],
+    );
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap(),
+        json!({
+            "topology_version": 7,
+            "positions": {
+                "gts.cf.core.events.topic.v1~acme.orders.v1": [
+                    { "partition": 0, "value": 18, "fallback": "latest" },
+                    { "partition": 1, "value": 14 },
+                    { "partition": 2, "value": 3, "fallback": "earliest" }
+                ]
             }
         })
     );

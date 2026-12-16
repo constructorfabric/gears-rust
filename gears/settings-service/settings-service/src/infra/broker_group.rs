@@ -540,6 +540,7 @@ async fn open<S: GroupSpec>(
             topic: a.topic.clone(),
             partition: a.partition,
             value: Position::Latest,
+            fallback: None,
         })
         .collect();
     step(

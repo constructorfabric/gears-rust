@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
+use event_broker_sdk::Fallback;
 use gts::{GtsIdPattern, GtsInstanceId};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
-use crate::domain::delivery::{ControlCode, Frame, JoinOutcome, Position};
+use crate::domain::delivery::{ControlCode, Frame, JoinOutcome, Position, SeekTarget};
 use crate::domain::error::{DomainError, ErrorCode};
 use crate::domain::model::{
     Assignment, BarrierMode, ConsumerGroup, ConsumerGroupCreateInput, ConsumerGroupKind, Event,
@@ -581,15 +582,14 @@ impl SeekValueDto {
                     .strip_prefix("at:")
                     .ok_or_else(|| DomainError::Validation {
                         code: ErrorCode::InvalidSeekValue,
-                        message: format!(
-                            "'{s}' is not a valid SEEK value - expected an integer, \"earliest\", \
-                         \"latest\", or \"at:<ISO-8601>\""
-                        ),
+                        message: "a SEEK value must be an integer, \"earliest\", \"latest\" or \
+                                  \"at:<ISO-8601>\""
+                            .to_owned(),
                     })?;
                 let parsed =
                     DateTime::parse_from_rfc3339(ts).map_err(|_| DomainError::Validation {
                         code: ErrorCode::InvalidTimestamp,
-                        message: format!("'{ts}' is not a valid ISO-8601 timestamp"),
+                        message: "a SEEK \"at:\" value must carry an RFC 3339 timestamp".to_owned(),
                     })?;
                 Ok(Position::At(parsed.with_timezone(&Utc)))
             }
@@ -605,6 +605,37 @@ impl SeekValueDto {
 pub struct PositionEntryDto {
     pub partition: i32,
     pub value: SeekValueDto,
+    /// `earliest` or `latest`, allowed only with an integer `value`. Resolved
+    /// strictly for now: an out-of-range integer is refused (#6103).
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+impl PositionEntryDto {
+    /// The domain target for this entry of `topic`.
+    ///
+    /// The fallback is checked here because the domain type cannot hold a
+    /// string other than the two it names.
+    pub(super) fn into_target(self, topic: GtsInstanceId) -> Result<SeekTarget, DomainError> {
+        let value = self.value.into_domain()?;
+        let fallback = match self.fallback.as_deref() {
+            None => None,
+            Some("earliest") => Some(Fallback::Earliest),
+            Some("latest") => Some(Fallback::Latest),
+            Some(_) => {
+                return Err(DomainError::Validation {
+                    code: ErrorCode::InvalidSeekValue,
+                    message: "a SEEK fallback must be \"earliest\" or \"latest\"".to_owned(),
+                });
+            }
+        };
+        Ok(SeekTarget {
+            topic,
+            partition: self.partition,
+            value,
+            fallback,
+        })
+    }
 }
 
 #[derive(Debug)]
