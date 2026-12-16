@@ -379,7 +379,7 @@ jobs:
           retention-days: 7
           path: |
             ${{ github.workspace }}/testing/e2e/logs/**
-            ${{ runner.home }}/.constructorfabric/logs/**
+            ~/.constructorfabric/logs/**
 
       # Own App budget, separate from the shared GITHUB_TOKEN pool (GitHub App per workflow family)
       - name: Mint gears-rust-nightly app token
@@ -611,7 +611,7 @@ jobs:
           retention-days: 7
           path: |
             ${{ github.workspace }}/testing/e2e/logs/**
-            ${{ runner.home }}/.constructorfabric/logs/**
+            ~/.constructorfabric/logs/**
 
       - name: Mint gears-rust-nightly app token
         id: app
