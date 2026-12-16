@@ -7,11 +7,13 @@ on:
       - 'docs/web-docs/**'
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   dco:
+    permissions:
+      contents: write       # pushes the signed-off commits back to the PR branch
+      pull-requests: write
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small-vm' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

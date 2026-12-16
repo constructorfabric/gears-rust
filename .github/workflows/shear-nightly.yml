@@ -32,7 +32,6 @@ on:
 
 permissions:
   contents: read
-  issues: write   # required by the failure/success issue steps below
 
 env:
   CARGO_TERM_COLOR: always
@@ -55,6 +54,9 @@ env:
 jobs:
   shear:
     name: Unused Deps (cargo-shear)
+    permissions:
+      contents: read
+      issues: write   # required by the failure/success issue steps below
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     # Run time grows with the number of workspace crates: about 0.66 min per
     # crate on a normal night (77m for 118 crates on 2026-09-25, 104m for 153
