@@ -115,7 +115,7 @@ The resolver caches reusable results and a plugin may also retain issued tokens.
 ## More Information
 
 Revisit ownership if shared issuance must work independently of plugin support or plugins run in separate
-processes (#6198). A second caching plugin is a reason to consider [sharing code](../DESIGN.md#46-deferred).
+processes ([#6198](https://github.com/constructorfabric/gears-rust/issues/6198)). A second caching plugin is a reason to consider [sharing code](../DESIGN.md#46-deferred).
 
 ## Traceability
 

@@ -165,10 +165,10 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 - Token validation logic and IdP protocols: the plugins.
 - A fleet-wide bound or rate limit on token issuance.
 - Online revocation checks; pushing revocation to consumers.
-- Composition of several plugins in one resolver (issue #6005).
-- Impersonation and delegation through token exchange (RFC 8693, #5643, #5972).
-- Audience zones and target-specific service tokens (#6433). The plugin validates the configured audience.
-- Multi-factor authentication (#2600).
+- Composition of several plugins in one resolver (issue [#6005](https://github.com/constructorfabric/gears-rust/issues/6005)).
+- Impersonation and delegation through token exchange (RFC 8693, [#5643](https://github.com/constructorfabric/gears-rust/issues/5643), [#5972](https://github.com/constructorfabric/gears-rust/issues/5972)).
+- Audience zones and target-specific service tokens ([#6433](https://github.com/constructorfabric/gears-rust/issues/6433)). The plugin validates the configured audience.
+- Multi-factor authentication ([#2600](https://github.com/constructorfabric/gears-rust/issues/2600)).
 - An RFC 7662 introspection endpoint for external resource servers.
 
 ## 5. Functional Requirements
@@ -621,7 +621,7 @@ and blocks direct access to the resolver's port.
 | Replicas each issue their own S2S token | IdP rate limits under scale-out | Per-replica sharing now; a fleet-wide limit is deferred |
 | A token arrives close to expiry | The next hop can reject it in transit | Configure longer token lifetimes. One conditional replacement for ordinary remote calls is pending (§5.3). |
 | A consumer reaches a remote resolver over plaintext | Bearer tokens, client secrets and issued tokens exposed on the network | TLS or a mesh is a production requirement (`cpt-cf-authn-resolver-nfr-transport-security`); AuthN clients require HTTPS by default |
-| Workload authentication grants access to both routes | A workload can submit tokens or test client credentials for any client ID | Keep routes internal and the remote role off by default. Per-caller authorization and limits are deferred (#6440, #6441). |
+| Workload authentication grants access to both routes | A workload can submit tokens or test client credentials for any client ID | Keep routes internal and the remote role off by default. Per-caller authorization and limits are deferred ([#6440](https://github.com/constructorfabric/gears-rust/issues/6440), [#6441](https://github.com/constructorfabric/gears-rust/issues/6441)). |
 
 ## 13. Open Questions
 

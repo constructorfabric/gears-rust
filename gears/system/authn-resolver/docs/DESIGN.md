@@ -192,7 +192,7 @@ non-idempotent. The SDK never replays a consumer's downstream call either.
 
 The generated `consumes` wiring passes only transport tuning to the resolving client, so the cache runs with default
 `AuthNClientOptions`; `with_options` is for manual construction and tests. This holds until the framework carries
-per-dependency options (issue #6106).
+per-dependency options (issue [#6106](https://github.com/constructorfabric/gears-rust/issues/6106)).
 
 ## 3. Technical Architecture
 
@@ -344,7 +344,7 @@ Before application `init`, ToolKit publishes the resolver's plugin schema and ea
 through `gts_publication`. Admission failure prevents startup. In `init` each plugin binds its
 `AuthNResolverPluginBackend` under the admitted GTS instance ID in ClientHub. It implements both operations
 and sets `CachePolicy` on success (section 4.2). See the [OIDC design](../plugins/oidc-authn-plugin/docs/DESIGN.md)
-for JWT validation, key discovery and S2S issuance. Remote plugins are a separate proposal (#6198).
+for JWT validation, key discovery and S2S issuance. Remote plugins are a separate proposal ([#6198](https://github.com/constructorfabric/gears-rust/issues/6198)).
 
 #### Test double
 
@@ -887,19 +887,19 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 
 | Topic | Note |
 |-------|------|
-| Client options through `consumes` | Per-dependency client options are tracked in #6106. |
+| Client options through `consumes` | Per-dependency client options are tracked in [#6106](https://github.com/constructorfabric/gears-rust/issues/6106). |
 | In-process S2S renewal | Reuse SDK refresh logic in the local binding independently of REST and inbound caching. Define first-delivery behaviour inside the safety margin. |
 | Reusable S2S cache implementation | Share storage and coordination code across plugins while preserving per-plugin cache ownership and issuance rules ([ADR-0001](./ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)). |
 | Resolver-managed caching | Reuse completed results under `CachePolicy` for equivalent inputs. Coordinating new issuances requires explicit plugin participation and concurrency rules (§4.2). |
 | Issuance rate limit at the resolver | The fleet-wide bound |
 | Near-expiry S2S delivery | Planned for ordinary misses with S2S caching enabled (section 4.5). |
-| Plugin extensions | Composition (#6005), scoped registration (#6197), trusted client address (#6006) and `VerifiedPrincipal` (ADR-0005) require separate design. |
-| Token exchange (RFC 8693) | Impersonation and delegation (#5643, #5972) require a separately versioned contract or a coordinated upgrade. |
-| Audience zones (#6433) | Neither v1 operation accepts a target. Target-specific issuance and cross-zone exchange need a versioned interface that rejects unsupported targets before returning a token. |
-| Multi-factor authentication (#2600) | Not designed yet |
+| Plugin extensions | Composition ([#6005](https://github.com/constructorfabric/gears-rust/issues/6005)), scoped registration ([#6197](https://github.com/constructorfabric/gears-rust/issues/6197)), trusted client address ([#6006](https://github.com/constructorfabric/gears-rust/issues/6006)) and `VerifiedPrincipal` (ADR-0005) require separate design. |
+| Token exchange (RFC 8693) | Impersonation and delegation ([#5643](https://github.com/constructorfabric/gears-rust/issues/5643), [#5972](https://github.com/constructorfabric/gears-rust/issues/5972)) require a separately versioned contract or a coordinated upgrade. |
+| Audience zones ([#6433](https://github.com/constructorfabric/gears-rust/issues/6433)) | Neither v1 operation accepts a target. Target-specific issuance and cross-zone exchange need a versioned interface that rejects unsupported targets before returning a token. |
+| Multi-factor authentication ([#2600](https://github.com/constructorfabric/gears-rust/issues/2600)) | Not designed yet |
 | RFC 7662 introspection endpoint for external resource servers | A separate exposed adapter over the same contract. `authenticate` is not that endpoint: it returns a mapped platform identity, not token claims |
-| Cache metrics (#5523) | Names to be agreed with the observability catalogue |
-| Workload controls | Authorize routes and client IDs per caller (#6440), limit failures and concurrent work (#6441), and audit caller identity (#6430). |
+| Cache metrics ([#6430](https://github.com/constructorfabric/gears-rust/issues/6430), split from [#5523](https://github.com/constructorfabric/gears-rust/issues/5523)) | Names to be agreed with the observability catalogue |
+| Workload controls | Authorize routes and client IDs per caller ([#6440](https://github.com/constructorfabric/gears-rust/issues/6440)), limit failures and concurrent work ([#6441](https://github.com/constructorfabric/gears-rust/issues/6441)), and audit caller identity ([#6430](https://github.com/constructorfabric/gears-rust/issues/6430)). |
 
 ## 5. Traceability
 
