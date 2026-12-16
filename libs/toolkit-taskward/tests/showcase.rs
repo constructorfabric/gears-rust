@@ -691,8 +691,14 @@ async fn sync_panic_before_future_kills_task_under_propagate() {
 
     let handle = tokio::spawn(worker.run());
 
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    assert!(handle.await.unwrap_err().is_panic());
+    // Bounded wait: if the panic were swallowed the worker would keep running
+    // and a bare `handle.await` would hang instead of failing the test.
+    let joined = tokio::time::timeout(Duration::from_secs(10), handle).await;
+    cancel.cancel();
+    let err = joined
+        .expect("Propagate must end the task on a pre-future panic")
+        .unwrap_err();
+    assert!(err.is_panic());
 }
 
 #[tokio::test(start_paused = true)]
