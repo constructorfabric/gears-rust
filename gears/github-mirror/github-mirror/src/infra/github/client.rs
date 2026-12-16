@@ -69,6 +69,15 @@ fn updated_after_param(updated_after: Option<DateTime<Utc>>) -> String {
     })
 }
 
+fn since_narrows(updated_after: Option<DateTime<Utc>>, since: Option<DateTime<Utc>>) -> bool {
+    since.is_some() && since > updated_after
+}
+
+fn lists_open_only(url: &str) -> bool {
+    url.split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair == "state=open"))
+}
+
 /// One fetched page: the decoded body, the `rel="next"` link if the listing
 /// continues, and the response's `ETag`.
 struct FetchedPage<T> {
@@ -91,7 +100,9 @@ fn stage_of(stages: &[Stage], url: &str) -> Result<usize, DomainError> {
     let path = url.split('?').next().unwrap_or(url);
     stages
         .iter()
-        .position(|stage| path.ends_with(stage.tail))
+        .position(|stage| {
+            path.ends_with(stage.tail) && lists_open_only(&stage.first) == lists_open_only(url)
+        })
         .ok_or_else(|| {
             DomainError::internal(format!(
                 "cannot continue from an unknown listing URL: {}",
@@ -2826,13 +2837,14 @@ impl GithubPort for GithubClient {
         if !options.scope.objects.issues {
             return Ok(IssueListing::default());
         }
-        let bound = updated_after_param(updated_after);
-        let newest_first = if updated_after.is_some() {
+        let stop_at = updated_after.max(options.since);
+        let bound = updated_after_param(stop_at);
+        let newest_first = if stop_at.is_some() {
             "&sort=updated&direction=desc"
         } else {
             ""
         };
-        let stages = [
+        let mut stages = vec![
             Stage {
                 tail: "/issues",
                 first: self.absolute(&format!(
@@ -2852,13 +2864,25 @@ impl GithubPort for GithubClient {
                 )),
             },
         ];
+        if since_narrows(updated_after, options.since) {
+            stages.insert(
+                1,
+                Stage {
+                    tail: "/issues",
+                    first: self.absolute(&format!(
+                        "/repos/{owner}/{name}/issues?state=open&sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}{}",
+                        updated_after_param(updated_after)
+                    )),
+                },
+            );
+        }
         let url = page_from.map_or_else(|| stages[0].first.clone(), str::to_owned);
         let stage = stage_of(&stages, &url)?;
         let bounded = updated_after.is_some() || options.since.is_some();
 
         let mut listing = IssueListing::default();
-        match stage {
-            0 => {
+        match stages[stage].tail {
+            "/issues" => {
                 let page: FetchedPage<Vec<GhIssue>> = self.get_page(&url, options).await?;
                 if page_from.is_none() {
                     listing.page1_etag.clone_from(&page.etag);
@@ -2883,7 +2907,7 @@ impl GithubPort for GithubClient {
                 listing.after_next_url = page.next_url.as_ref().and(page.after_next_url);
                 listing.next_url = continue_after(&stages, stage, page.next_url);
             }
-            1 => {
+            "/issues/comments" => {
                 let page: FetchedPage<Vec<GhComment>> = self.get_page(&url, options).await?;
                 if updated_after.is_some() {
                     listing.stage_etag = stage_etag(&stages[stage], &url, page.etag.as_ref());
@@ -2927,7 +2951,7 @@ impl GithubPort for GithubClient {
                     && listing
                         .issue_events
                         .iter()
-                        .all(|e| older_than(&e.created_at, updated_after));
+                        .all(|e| older_than(&e.created_at, stop_at));
                 let next_page = if all_older_than_last_sync {
                     None
                 } else {
@@ -3020,6 +3044,12 @@ impl GithubPort for GithubClient {
         ));
         let url = page_from.map_or(first, str::to_owned);
         let bounded = updated_after.is_some() || options.since.is_some();
+        let open_walk = lists_open_only(&url);
+        let stop_at = if open_walk {
+            updated_after
+        } else {
+            updated_after.max(options.since)
+        };
 
         let mut listing = PullListing::default();
         let page: FetchedPage<Vec<GhPullRequest>> = self.get_page(&url, options).await?;
@@ -3044,7 +3074,7 @@ impl GithubPort for GithubClient {
         let all_older_than_last_sync = !records.is_empty()
             && records
                 .iter()
-                .all(|p| older_than(&p.updated_at, updated_after));
+                .all(|p| older_than(&p.updated_at, stop_at));
         listing.pull_requests = records
             .into_iter()
             .filter(|p| within_since(&p.state, &p.updated_at, options.since))
@@ -3058,7 +3088,13 @@ impl GithubPort for GithubClient {
             .complete
             .set(Listing::PullRequests, next_page.is_none() && !bounded);
         listing.after_next_url = next_page.as_ref().and(page.after_next_url);
-        listing.next_url = next_page;
+        listing.next_url = next_page.or_else(|| {
+            (!open_walk && since_narrows(updated_after, options.since)).then(|| {
+                self.absolute(&format!(
+                    "/repos/{owner}/{name}/pulls?state=open&sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}"
+                ))
+            })
+        });
         Ok(listing)
     }
 
@@ -3086,7 +3122,7 @@ impl GithubPort for GithubClient {
             tail: "/pulls/comments",
             first: self.absolute(&format!(
                 "/repos/{owner}/{name}/pulls/comments?sort=updated&direction=desc&per_page={FIRST_PAGE_SIZE}{}",
-                updated_after_param(updated_after)
+                updated_after_param(updated_after.max(options.since))
             )),
         };
         let url = page_from.map_or_else(|| stage.first.clone(), str::to_owned);

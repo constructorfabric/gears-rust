@@ -2572,15 +2572,17 @@ async fn a_304_on_page_one_still_walks_to_page_two() {
     );
 }
 
-/// The two bounds a bounded pull sweep carries are not the same bound:
-/// `updated_after` says when to stop turning pages, `since` says which closed
-/// records to keep. Setting them to different instants is the only way to see
-/// that one is not quietly doing the other's job.
 #[tokio::test]
-async fn the_stop_bound_and_the_since_filter_are_applied_separately() {
+async fn since_stops_the_pull_walk_and_open_pulls_are_walked_on_their_own() {
     let server = MockServer::start_async().await;
-    let page_two = format!("{}/repos/rust-lang/rust/pulls?page=2", server.base_url());
-    let page_three = format!("{}/repos/rust-lang/rust/pulls?page=3", server.base_url());
+    let page_two = format!(
+        "{}/repos/rust-lang/rust/pulls?state=all&page=2",
+        server.base_url()
+    );
+    let page_three = format!(
+        "{}/repos/rust-lang/rust/pulls?state=all&page=3",
+        server.base_url()
+    );
 
     let pull = |id: i64, number: i64, state: &str, updated: &str| {
         json!({
@@ -2597,18 +2599,24 @@ async fn the_stop_bound_and_the_since_filter_are_applied_separately() {
 
     let first_page_body = json!([
         pull(1, 101, "closed", "2026-08-25T00:00:00Z"),
-        pull(2, 102, "closed", "2026-08-15T00:00:00Z"),
-        pull(3, 103, "open", "2026-08-12T00:00:00Z"),
+        pull(2, 102, "closed", "2026-08-21T00:00:00Z"),
     ]);
     let second_page_body = json!([
-        pull(4, 104, "open", "2026-08-05T00:00:00Z"),
-        pull(5, 105, "closed", "2026-08-04T00:00:00Z"),
+        pull(3, 103, "open", "2026-08-15T00:00:00Z"),
+        pull(4, 104, "closed", "2026-08-12T00:00:00Z"),
+    ]);
+    let third_page_body = json!([pull(5, 105, "open", "2026-08-05T00:00:00Z")]);
+    let open_page_body = json!([
+        pull(3, 103, "open", "2026-08-15T00:00:00Z"),
+        pull(5, 105, "open", "2026-08-05T00:00:00Z"),
+        pull(6, 106, "open", "2026-07-01T00:00:00Z"),
     ]);
 
     let first_page = server
         .mock_async(move |when, then| {
             when.method("GET")
                 .path("/repos/rust-lang/rust/pulls")
+                .query_param("state", "all")
                 .query_param("sort", "updated")
                 .query_param("direction", "desc")
                 .query_param_exists("per_page");
@@ -2621,6 +2629,7 @@ async fn the_stop_bound_and_the_since_filter_are_applied_separately() {
         .mock_async(move |when, then| {
             when.method("GET")
                 .path("/repos/rust-lang/rust/pulls")
+                .query_param("state", "all")
                 .query_param("page", "2");
             then.status(200)
                 .header("link", format!("<{page_three}>; rel=\"next\""))
@@ -2628,17 +2637,27 @@ async fn the_stop_bound_and_the_since_filter_are_applied_separately() {
         })
         .await;
     let third_page = server
-        .mock_async(|when, then| {
+        .mock_async(move |when, then| {
             when.method("GET")
                 .path("/repos/rust-lang/rust/pulls")
+                .query_param("state", "all")
                 .query_param("page", "3");
-            then.status(200).json_body(json!([]));
+            then.status(200).json_body(third_page_body);
+        })
+        .await;
+    let open_page = server
+        .mock_async(move |when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/pulls")
+                .query_param("state", "open");
+            then.status(200).json_body(open_page_body);
         })
         .await;
     let comments = server
         .mock_async(|when, then| {
             when.method("GET")
-                .path("/repos/rust-lang/rust/pulls/comments");
+                .path("/repos/rust-lang/rust/pulls/comments")
+                .query_param("since", "2026-08-20T00:00:00Z");
             then.status(200).json_body(json!([]));
         })
         .await;
@@ -2666,16 +2685,18 @@ async fn the_stop_bound_and_the_since_filter_are_applied_separately() {
 
     let mut numbers: Vec<i64> = walked.pull_requests.iter().map(|p| p.number).collect();
     numbers.sort_unstable();
+    numbers.dedup();
     assert_eq!(
         numbers,
-        [101, 103, 104],
-        "102 is closed and older than `since`, so the filter drops it even though \
-         the walk went past it; 104 is open, so `since` does not apply to it"
+        [101, 102, 103, 105, 106],
+        "104 is closed and older than `since`, so it is dropped; 105 and 106 are \
+         open, so the open walk brings them although they are older than `since`"
     );
 
     first_page.assert_calls_async(1).await;
     second_page.assert_calls_async(1).await;
     third_page.assert_calls_async(0).await;
+    open_page.assert_calls_async(1).await;
     comments.assert_calls_async(1).await;
 
     assert!(
