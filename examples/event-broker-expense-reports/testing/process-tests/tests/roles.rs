@@ -115,8 +115,8 @@ async fn the_api_role_starts_no_consumer_and_the_worker_role_serves_no_report_ro
     let topology = Topology::new(&binaries, &idp, &bases, &policy).with_running_broker(&broker);
     let api = Service::start(&topology, Role::Api).await;
     let mut worker = Service::start(&topology, Role::Worker).await;
-    // `/readyz` can answer 200 before the worker's own readiness check runs
-    // (a cached report), so the worker's own line is the proof it started.
+    // The worker answered `/readyz` 200, so every consumer has joined; this
+    // waits until the captured output holds the line the checks below read.
     worker.wait_for_event(WORKER_READY).await;
     let alice = idp.token(TestClaims::of(Persona::Alice));
 

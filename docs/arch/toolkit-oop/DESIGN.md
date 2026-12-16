@@ -350,7 +350,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     The OoP bootstrap collects each gear's `healthcheck()` into a shared `RestHealthcheckRegistry` (the same registry
     the `api-gateway` host uses) during router composition. The registry is evaluated on both `/readyz` and `/health`
     requests, with the same run behavior — timeout-bounded, panic-isolated, message-sanitized, and cached (2s) to
-    avoid storm. `ReadinessState` layers the OoP-only concerns (unresolved-deps gating + drain flip) on top. `Unhealthy`
+    avoid storm; a newly registered check makes the cached report stale at once. `ReadinessState` layers the OoP-only concerns (unresolved-deps gating + drain flip) on top. `Unhealthy`
     forces `/readyz → 503`; `Degraded` still returns `200` (`state = degraded`) but the per-component detail stays on
     `/health`. `/health` returns the full per-component report (Spring Boot-style health groups). The per-check timeout is configurable via
     `oop_http.healthcheck_timeout_ms` (default 500ms).
