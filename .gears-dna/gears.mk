@@ -104,7 +104,7 @@ GEAR_PKG_DIRS ?= gears,libs
 # Override with GEAR_NAME_REGEXP= for non-standard naming.
 GEAR_NAME_REGEXP ?= ^(?:(?:cf-gears-)?(?:[a-z]+-)?)?$(GEAR)(?:-sdk)?$$
 # Resolved on first use, then cached (the eval replaces GEAR_PKGS with its value),
-# so parsing never calls cargo gears and fmt/clippy/test share one lookup.
+# so fmt and clippy share one lookup. Tests also need reverse dependencies.
 # A missing cargo-gears or an empty match stops make: falling back to no -p
 # flags would silently check the whole workspace instead of the gear.
 ifdef GEAR
@@ -854,6 +854,10 @@ ifeq ($(GEAR),)
 	cargo nextest run --workspace $(GEAR_FEATURE_ARGS) $(GEAR_TEST_ARGS)
 else
 	@GEAR_SCOPE=$$(cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' --include-rdeps -f cargo-flags) || exit 1; \
+	if [ -z "$$GEAR_SCOPE" ]; then \
+		echo "ERROR: GEAR=$(GEAR): no package under $(GEAR_PKG_DIRS) matches GEAR_NAME_REGEXP" >&2; \
+		exit 1; \
+	fi; \
 	echo "cargo nextest run $$GEAR_SCOPE $(GEAR_FEATURE_ARGS) $(GEAR_TEST_ARGS) $(GEAR_NO_TESTS_FLAG)"; \
 	cargo nextest run $$GEAR_SCOPE $(GEAR_FEATURE_ARGS) $(GEAR_TEST_ARGS) $(GEAR_NO_TESTS_FLAG)
 endif
