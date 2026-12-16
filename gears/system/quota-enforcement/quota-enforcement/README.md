@@ -14,8 +14,10 @@ surface in `api-gateway`.
 - **Plugin binding.** The storage plugin is selected by vendor through the
   types registry, among the instances bound in this process, and resolved as a
   scoped `ClientHub` client. Nothing is cached before bootstrap succeeds.
-- **Registry.** The gear consumes `PlatformTypesRegistryApi`; it does not link
-  types-registry, so the registry may run in this process or in another. The
+- **Registry.** The gear consumes `PlatformTypesRegistryApi`, and
+  `TypesRegistryApi` only to ask the registry, as the caller, for the types a
+  Quota or Policy write names; it does not link types-registry, so the
+  registry may run in this process or in another. The
   runtime publishes the SDK's plugin specs and the resolver plugin instance
   before `init`, and the storage plugin's instance before its `init`.
   - A storage or sink plugin must publish its instance the same way

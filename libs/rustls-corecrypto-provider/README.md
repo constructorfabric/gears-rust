@@ -33,7 +33,7 @@ Keychain-stored / Secure-Enclave private keys (the current
 `load_private_key` path imports from in-memory PKCS#1 / PKCS#8 / SEC1 DER
 bytes — Keychain-store integration is a documented future opt-in in
 ADR 0004). **Minimum macOS version for the FIPS witness: 12 (Monterey)**
-— the OE whitelist in [`oe.rs`](src/oe.rs) covers macOS 12, 13, 14, 15, 26;
+— the OE whitelist in [`oe.rs`](src/oe.rs) covers macOS 12, 13, 14, 15;
 the crate compiles and runs on older macOS but `CryptoProvider::fips()`
 will return `false` on those hosts (no panic — see "Runtime FIPS witness"
 below).
@@ -126,7 +126,7 @@ release — see "Open questions / TODO" below.
 Every `fips()` impl in this crate delegates to a single function,
 [`oe::fips_witness_ok()`](src/oe.rs). It returns `true` iff (a) the
 running macOS major is inside [`oe::SUPPORTED_OE_MACOS_MAJOR`] (today:
-`[12, 13, 14, 15, 26]`), or (b) the override env-var
+`[12, 13, 14, 15]`), or (b) the override env-var
 [`oe::OE_OVERRIDE_ENV`] (`CF_GEARS_FIPS_OE_OVERRIDE`) is set. On any
 other macOS version `fips_witness_ok()` returns `false` and so does
 every `fips()` impl in the crate; downstream `ClientConfig::fips()` /
@@ -151,6 +151,10 @@ Override semantics: `CF_GEARS_FIPS_OE_OVERRIDE=1` forces the witness
 to `true` on a macOS version that is *not* in the whitelist. Intended
 for CI on pre-release macOS while Apple's next corecrypto CMVP cert is
 pending. **Must never be set in production.**
+
+The crate's own tests assert `fips() == true`, so on a macOS major outside
+the whitelist (today: macOS 26, the `macos-latest` CI image) run them with
+`CF_GEARS_FIPS_OE_OVERRIDE=1`. The macOS CI jobs set it.
 
 ### TLS 1.3 signature-scheme filtering
 
@@ -200,31 +204,29 @@ public point embedded.
 A FIPS 140-3 claim under this provider rests on the Apple corecrypto cert
 covering the **exact running macOS version + arch**. Apple submits a new
 corecrypto-module CMVP package for each major macOS release; certificates
-listed at time of writing include (search by "Apple corecrypto Gear" at
-the CMVP search URL below):
+for the user-space module (the one this provider runs in), checked on
+2026-12-08 against Apple's
+[macOS security certifications](https://support.apple.com/guide/certifications/apc35eb3dc4fa/web)
+page and the CMVP certificate pages:
 
-| Apple module version | macOS release | CMVP cert(s) (Intel, Apple silicon — User+Kernel) |
-|---|---|---|
-| v12.x | macOS 12 (Monterey) | **TBD — verify at CMVP search before relying** |
-| v13.0 | macOS 13 (Ventura) | **TBD — verify at CMVP search before relying** |
-| v14.0 / v14.1 | macOS 14 (Sonoma) | **TBD — verify at CMVP search before relying** |
-| v18.3 | macOS 15 (Sequoia) | **TBD — verify at CMVP search before relying** |
-| TBD | macOS 26 (Tahoe) | **TBD — verify at CMVP search before relying** |
+| Apple module version | macOS release | FIPS 140-3 cert, User (Apple silicon / Intel) | In `SUPPORTED_OE_MACOS_MAJOR` |
+|---|---|---|---|
+| v12.0 | macOS 12 (Monterey) | #4817 (historical) / #4951 | yes |
+| v13.0 | macOS 13 (Ventura) | #5065 / #5348 | yes |
+| v14.0 | macOS 14 (Sonoma) | #5216 / #5201 | yes |
+| 18.3 | macOS 15 (Sequoia) | #5184 / #5217 | yes |
+| OS 26 | macOS 26 (Tahoe) | none: Apple lists it as "Review" | no (#5676) |
 
-> Cert numbers intentionally not pinned in this table: Apple publishes /
-> updates the macOS-corecrypto CMVP certificates on its own cadence, and a
-> snapshot copied at PR-time goes stale within weeks. The release runbook
-> (see FIPS PRD §9.3 / §10 TODO-7) MUST verify the exact mapping at the
+> Apple publishes and updates the corecrypto CMVP certificates on its own
+> cadence, so this table goes stale. The release runbook
+> (see FIPS PRD §9.3 / §10 TODO-7) MUST verify the mapping at the
 > [CMVP search](https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search)
 > before each release. The
 > [`SUPPORTED_OE_MACOS_MAJOR`](src/oe.rs) whitelist gates the runtime
-> witness and is the authoritative source of macOS-major support; this
-> table exists only to remind maintainers where to look.
-
-The table is a **snapshot at PR time** and not authoritative — verify the
-exact mapping for your release at
-<https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search>
-before relying on the claim.
+> witness and is the authoritative source of macOS-major support. Add a
+> major there only after its certificate is issued. The list is per major,
+> not per CPU: macOS 12 stays in it for Intel (#4951), although the Apple
+> silicon certificate #4817 is historical.
 
 ## Open questions / TODO
 

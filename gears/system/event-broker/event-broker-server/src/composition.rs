@@ -104,6 +104,16 @@ pub fn validate(config: &AppConfig) -> Result<Plan<'_>, OopCompositionError> {
 }
 
 fn read_config(config: &AppConfig) -> Result<EventBrokerConfig, OopCompositionError> {
+    // The gear sections the gears linked into this process read; any other belongs to the host.
+    #[cfg(not(feature = "oidc-authn"))]
+    const GEAR_SECTIONS: &[&str] = &["event-broker", "cluster-sdk"];
+    #[cfg(feature = "oidc-authn")]
+    const GEAR_SECTIONS: &[&str] = &[
+        "event-broker",
+        "cluster-sdk",
+        "authn-resolver",
+        "oidc-authn-plugin",
+    ];
     let http = config
         .oop_http
         .as_ref()
@@ -114,7 +124,7 @@ fn read_config(config: &AppConfig) -> Result<EventBrokerConfig, OopCompositionEr
     if config
         .gears
         .keys()
-        .any(|gear| !matches!(gear.as_str(), "event-broker" | "cluster-sdk"))
+        .any(|gear| !GEAR_SECTIONS.contains(&gear.as_str()))
     {
         return Err(invalid("gears (move foreign gear sections to the host)"));
     }

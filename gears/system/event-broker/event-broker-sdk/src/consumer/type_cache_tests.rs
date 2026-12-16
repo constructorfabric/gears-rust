@@ -3,14 +3,17 @@
 //!
 //! `ConsumerTypeCache` is `pub(crate)`, so these are in-crate unit tests; the
 //! real broker lives in the gear crate and cannot be reached here (that would be
-//! a dependency cycle). The cache only ever calls `list_event_types` /
-//! `get_event_type`, so a `CannedBroker` that answers just those two - every
+//! a dependency cycle). The cache only ever lists event types (the prime walk
+//! filtered by the declared topics, and one id-filtered listing per unresolved
+//! type), so a `CannedBroker` that answers just `list_event_types` - every
 //! other `EventBrokerApi` method is `unimplemented!()` - is enough to drive it.
 //! A second lookup is proved to make no broker call by passing a *different*
 //! `CannedBroker` that does not know the type: if the lookup still succeeds, it
 //! was served from what the cache already held.
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -23,11 +26,12 @@ use super::type_cache::ConsumerTypeCache;
 use crate::api::EventBrokerApi;
 use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
-use crate::models::EventType;
+use crate::models::{EventType, EventTypeQuery, Page};
 
 const TOPIC: &str = "gts.cf.core.events.topic.v1~example.cache.broker.orders.v1";
 const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~example.cache.broker.audit.v1";
 const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~example.cache.orders.created.v1~";
+const SECOND_TYPE: &str = "gts.cf.core.events.event.v1~example.cache.orders.shipped.v1~";
 const OTHER_TYPE: &str = "gts.cf.core.events.event.v1~example.cache.audit.logged.v1~";
 
 fn ctx() -> SecurityContext {
@@ -42,28 +46,53 @@ fn topic_id(id: &str) -> GtsInstanceId {
     GtsInstanceId::try_new(id).expect("a valid topic instance id")
 }
 
-/// A broker that answers only type lookups from a fixed catalog - the sole
-/// surface `ConsumerTypeCache` touches. Not a broker: every other operation
-/// panics, so a test that leans on one fails loudly rather than passing against
-/// a fake.
+fn event_type_on(topic: &str, type_id: &str) -> EventType {
+    EventType {
+        id: GtsTypeId::try_new(type_id).expect("a valid event type id"),
+        topic: topic_id(topic),
+        description: None,
+        allowed_subject_types: Vec::new(),
+        partition_key: "/subject_tenant".to_owned(),
+        data_schema: json!({ "type": "object" }),
+    }
+}
+
+/// A broker that answers only event-type listings from fixed pages - the sole
+/// surface `ConsumerTypeCache` touches. Each listing is served the next page in
+/// order (the last one repeats once the pages run out), filtered by the ids and
+/// topics the query names, and the query itself is recorded. Not a broker:
+/// every other operation panics, so a test that leans on one fails loudly
+/// rather than passing against a fake.
 struct CannedBroker {
-    event_types: Vec<EventType>,
+    pages: Vec<Vec<EventType>>,
+    served: AtomicUsize,
+    queries: Mutex<Vec<EventTypeQuery>>,
 }
 
 impl CannedBroker {
+    /// One page holding one type per `(topic, type id)` binding.
     fn new(bindings: &[(&str, &str)]) -> Self {
-        let event_types = bindings
-            .iter()
-            .map(|(topic, event_type)| EventType {
-                id: GtsTypeId::try_new(event_type).expect("a valid event type id"),
-                topic: topic_id(topic),
-                description: None,
-                allowed_subject_types: Vec::new(),
-                partition_key: "/subject_tenant".to_owned(),
-                data_schema: json!({ "type": "object" }),
-            })
-            .collect();
-        Self { event_types }
+        Self::with_pages(vec![
+            bindings
+                .iter()
+                .map(|(topic, event_type)| event_type_on(topic, event_type))
+                .collect(),
+        ])
+    }
+
+    /// The pages served in listing order; a page after the first is announced
+    /// by the previous page's `next_cursor`.
+    fn with_pages(pages: Vec<Vec<EventType>>) -> Self {
+        Self {
+            pages,
+            served: AtomicUsize::new(0),
+            queries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `EventTypeQuery` a listing received, in order.
+    fn queries(&self) -> Vec<EventTypeQuery> {
+        self.queries.lock().expect("the query record lock").clone()
     }
 }
 
@@ -76,23 +105,30 @@ impl BrokerStub for CannedBroker {
     async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        Ok(self.event_types.clone())
-    }
-
-    async fn get_event_type(
-        &self,
-        _ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        self.event_types
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        self.queries
+            .lock()
+            .expect("the query record lock")
+            .push(query.clone());
+        let index = self.served.fetch_add(1, Ordering::SeqCst);
+        let items = self.pages[index.min(self.pages.len() - 1)]
             .iter()
-            .find(|event_type| event_type.id.as_ref() == id)
-            .cloned()
-            .ok_or_else(|| EventBrokerError::EventTypeUnknown {
-                event_type: id.to_owned(),
-                detail: "no such event type".to_owned(),
+            .filter(|event_type| {
+                query.ids.is_empty() || query.ids.iter().any(|id| id == &event_type.id)
             })
+            .filter(|event_type| {
+                query.topics.is_empty()
+                    || query.topics.iter().any(|topic| topic == &event_type.topic)
+            })
+            .cloned()
+            .collect();
+        Ok(Page {
+            items,
+            next_cursor: (index + 1 < self.pages.len()).then(|| format!("page-{}", index + 1)),
+            prev_cursor: None,
+            limit: 25,
+        })
     }
 }
 
@@ -200,4 +236,67 @@ async fn an_unresolvable_type_is_reported_with_its_identifier() {
         matches!(err, EventBrokerError::EventTypeUnknown { ref event_type, .. } if event_type == EVENT_TYPE),
         "the failure must name the type it could not resolve: {err:?}"
     );
+}
+
+/// Priming names only the declared topics in its listing, and sends nothing
+/// else: the broker filters, so an undeclared topic's types never arrive.
+#[tokio::test]
+async fn prime_lists_only_the_declared_topics() {
+    let broker = Arc::new(CannedBroker::new(&[
+        (TOPIC, EVENT_TYPE),
+        (OTHER_TOPIC, OTHER_TYPE),
+    ]));
+    let cache = ConsumerTypeCache::default();
+
+    cache
+        .prime(
+            &(Arc::clone(&broker) as Arc<dyn EventBrokerApi>),
+            &ctx(),
+            &[topic_id(TOPIC)],
+        )
+        .await
+        .expect("priming succeeds");
+
+    let queries = broker.queries();
+    assert_eq!(queries.len(), 1, "priming sends one listing");
+    assert_eq!(queries[0].topics, vec![topic_id(TOPIC)]);
+}
+
+/// Priming follows `next_cursor` to every page of the declared topics'
+/// listings, so a type the broker paginates onto a later page still resolves
+/// locally afterwards.
+#[tokio::test]
+async fn prime_reads_every_page_of_the_declared_topics() {
+    let broker = Arc::new(CannedBroker::with_pages(vec![
+        vec![event_type_on(TOPIC, EVENT_TYPE)],
+        vec![event_type_on(TOPIC, SECOND_TYPE)],
+    ]));
+    let cache = ConsumerTypeCache::default();
+
+    cache
+        .prime(
+            &(Arc::clone(&broker) as Arc<dyn EventBrokerApi>),
+            &ctx(),
+            &[topic_id(TOPIC)],
+        )
+        .await
+        .expect("priming succeeds");
+
+    let queries = broker.queries();
+    assert_eq!(queries.len(), 2, "priming walks both pages");
+    assert_eq!(queries[1].cursor.as_deref(), Some("page-1"));
+
+    // Both pages' types resolve locally: a broker that knows nothing would
+    // fail either lookup if its page had been skipped.
+    let empty = broker_with(&[]);
+    for type_id in [EVENT_TYPE, SECOND_TYPE] {
+        assert_eq!(
+            cache
+                .topic_of(&empty, &ctx(), type_id)
+                .await
+                .expect("the type was primed from its page")
+                .as_ref(),
+            TOPIC
+        );
+    }
 }

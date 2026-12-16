@@ -22,8 +22,9 @@ postgres = []
 
 [dependencies]
 usage-collector-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# The published instance's id type. `rest-client` lets the runtime publish to a
+# remote registry when none runs in this process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -71,6 +72,8 @@ inventory = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+# `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
+toolkit = { workspace = true, features = ["test-support"] }
 # Unconditional: [dev-dependencies] can't be optional; usage is #![cfg(feature="postgres")]-gated.
 testcontainers = { workspace = true }
 test-containers = { workspace = true }

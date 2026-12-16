@@ -22,6 +22,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit_macros::domain_model;
+use toolkit_security::SecurityContext;
 use tracing::Instrument as _;
 
 /// Server-owned resolution of the schemas a Policy write is checked against.
@@ -39,6 +40,16 @@ pub trait PolicySchemas: Send + Sync {
         engine: &str,
         inputs: EnvironmentInputs,
     ) -> Result<PolicySchemaSnapshot, DomainError>;
+
+    /// Ask types-registry for the metric type of `scope` as `ctx`, the caller
+    /// of the write, so the registry can authorize that caller.
+    /// # Errors
+    /// The registry's refusal of the caller, or an unavailable registry.
+    async fn authorize_caller(
+        &self,
+        ctx: &SecurityContext,
+        scope: &PolicyScope,
+    ) -> Result<(), DomainError>;
 }
 
 /// Validated operational bounds of policy authoring.
@@ -120,6 +131,9 @@ impl PolicyManagement<'_> {
             .schemas
             .snapshot(&spec.scope, &spec.engine_id, EnvironmentInputs::ALL)
             .await?;
+        if let Some(ctx) = self.admission.caller_context() {
+            self.schemas.authorize_caller(ctx, &spec.scope).await?;
+        }
         // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-snapshot
         // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-validate
         let compiled = self
@@ -200,6 +214,9 @@ impl PolicyManagement<'_> {
             .schemas
             .snapshot(&current.scope, &engine_id, EnvironmentInputs::ALL)
             .await?;
+        if let Some(ctx) = self.admission.caller_context() {
+            self.schemas.authorize_caller(ctx, &current.scope).await?;
+        }
         let compiled = self.compile(&admitted, &engine_id, &config, &full).await?;
         let snapshot = self
             .schemas

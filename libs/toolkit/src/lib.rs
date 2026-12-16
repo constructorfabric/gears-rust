@@ -179,8 +179,8 @@ pub mod gts;
 pub use toolkit_sdk::{Secured, WithSecurityContext};
 
 pub use backends::{
-    BackendKind, GearRuntimeBackend, InstanceHandle, LocalProcessBackend, OopBackend,
-    OopGearConfig, OopSpawnConfig,
+    BackendKind, ChildObserver, GearRuntimeBackend, InstanceHandle, LocalProcessBackend,
+    OopBackend, OopGearConfig, OopSpawnConfig, RestartPolicy,
 };
 pub use lifecycle::{
     DEFAULT_READY_WARN_AFTER, Lifecycle, Runnable, Status, StopReason, WithLifecycle,

@@ -99,6 +99,9 @@ pub struct OopGearSpawnConfig {
     pub working_directory: Option<String>,
     /// Rendered gear configuration JSON, injected as the `TOOLKIT_MODULE_CONFIG` environment variable.
     pub rendered_config_json: String,
+    /// How the backend restarts the gear's process after a crash
+    /// (`runtime.execution.restart`).
+    pub restart: crate::backends::RestartPolicy,
 }
 
 /// Options for spawning `OoP` gears.

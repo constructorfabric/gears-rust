@@ -2398,6 +2398,12 @@ The separate executable requires `gears.event-broker.config.process.cluster.mode
 explicit `gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint`. Shared
 cluster primitives are tracked in #6147.
 
+Built with the `oidc-authn` Cargo feature, the separate executable also links
+authn-resolver and the OIDC AuthN plugin, admits their `gears.authn-resolver`
+and `gears.oidc-authn-plugin` configuration sections, and authenticates tenant
+JWTs in process; without the feature its ordinary run serves no tenant route
+(#5764).
+
 The standalone outbox runs in the broker process. Distributed roles refuse
 SQLite for the gear's metadata database. The shipped standalone configuration
 uses separate SQLite files for gear metadata and the event log.
@@ -2416,6 +2422,13 @@ role determines which backend, routing, publish-wait and consume-scope TTL
 rules apply. For example, the standalone `publish.max_wait_secs` accepts 50
 and refuses 51. Exit 0 confirms configuration validation. Check runtime
 readiness separately once the process starts.
+
+`publish-gts --registry <url>` (with `--timeout`, default `2m`, at most `10m`)
+publishes the GTS documents of every gear the executable links, the broker's
+`gts.cf.core.events.event.v1~` and `gts.cf.core.events.topic.v1~` base types
+among them, to that registry with the `oop_http.internal_auth` credential and
+exits without running a gear, so a deployment registers the bases before any
+service publishes event types derived from them.
 
 The sample's `oop_http.request_limits` sets a positive body cap of 16777216
 bytes and a positive default response timeout of 30 seconds. HTTP method and

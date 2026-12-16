@@ -4,6 +4,9 @@
 # With a reachable Directory and auth enabled it exits 1 before serving tenant
 # routes, including a fixture-enabled build run without its opt-in flag.
 # Remote production tenant authentication is tracked in #5764.
+# A build with --features oidc-authn embeds authn-resolver and the OIDC AuthN
+# plugin and authenticates tenant JWTs itself; its configuration then also
+# carries the gears.authn-resolver and gears.oidc-authn-plugin sections.
 #
 # For the local authenticated demo, run from the repository root with the
 # default Make target paths. The build enables e2e-flight-control on the

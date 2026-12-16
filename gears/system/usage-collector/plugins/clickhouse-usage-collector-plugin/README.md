@@ -29,7 +29,7 @@ gears:
       priority: 11
 ```
 
-The plugin's only gear dependency is `types-registry` (for the registration handshake).
+The plugin has no gear dependency: the runtime publishes its instance (`gts_publication`) before `init`, and `init` binds the storage adapter to it. It never calls `types-registry` itself.
 
 ## Operational requirements
 

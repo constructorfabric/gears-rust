@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use toolkit::Gear;
-use toolkit::client_hub::ClientScope;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
+use toolkit::gts_publication::GtsPublicationInputs;
+use toolkit::plugins::bind_plugin_instances;
 use tracing::info;
-use types_registry_sdk::{RegisterResult, TypesRegistryClient};
+use types_registry_sdk::GtsId;
 use usage_collector_sdk::{UsageCollectorPluginSpecV1, UsageCollectorPluginV1};
 
 use crate::config::ClickHousePluginConfig;
@@ -19,18 +20,46 @@ use crate::infra::storage::pool::{build_client, ensure_retention_ttl, validate_c
 use crate::infra::storage::record_store::ChRecordStore;
 use crate::infra::storage::topology::Topology;
 
+/// GTS instance segment of this plugin's registration.
+pub const INSTANCE_SUFFIX: &str = "cf.core._.clickhouse_usage_collector.v1";
+
 /// `ClickHouse` Usage Collector storage backend plugin module.
 ///
-/// Conforms to the storage Plugin SPI: connects and migrates a `ClickHouse`
-/// database, performs the full GTS registration handshake, then registers
-/// the scoped `StorageAdapter` client so the plugin host resolves it on
-/// first dispatch.
+/// Conforms to the storage Plugin SPI. The runtime publishes the plugin
+/// instance built from the configuration (vendor + priority) before `init`;
+/// `init` connects and migrates a `ClickHouse` database, then binds the
+/// scoped `StorageAdapter` client to the admitted instance so the plugin host
+/// resolves it on first dispatch. Until then the host reports the plugin
+/// unavailable.
 ///
-/// Its only gear dependency is `types_registry` (for the registration
-/// handshake); no cluster or coordination backend is required.
-#[toolkit::gear(name = "clickhouse-usage-collector-plugin", deps = [types_registry])]
+/// It has no gear dependency: the gear never calls the registry itself, so
+/// the registry may run in another process, and no cluster or coordination
+/// backend is required.
+#[toolkit::gear(
+    name = "clickhouse-usage-collector-plugin",
+    gts_publication(entities = Self::plugin_instance),
+)]
 #[derive(Default)]
 pub struct ClickHouseUsageCollectorPlugin;
+
+impl ClickHouseUsageCollectorPlugin {
+    /// The publication's config-only document: the plugin instance. An invalid
+    /// configuration fails here, before anything reaches the registry.
+    fn plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: ClickHousePluginConfig = inputs.config_expanded_or_default()?;
+        cfg.validate().map_err(|e| {
+            anyhow::anyhow!("invalid clickhouse-usage-collector-plugin config: {e}")
+        })?;
+        let (id, document) = PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
+            INSTANCE_SUFFIX,
+            cfg.vendor,
+            cfg.priority,
+        )?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+}
 
 #[async_trait]
 impl Gear for ClickHouseUsageCollectorPlugin {
@@ -40,6 +69,9 @@ impl Gear for ClickHouseUsageCollectorPlugin {
         cfg.validate().map_err(|e| {
             anyhow::anyhow!("invalid clickhouse-usage-collector-plugin config: {e}")
         })?;
+        // The runtime admitted this gear's instance before `init`: with none to
+        // bind, fail before any startup I/O.
+        let manifest = ctx.gts_publication_manifest()?;
 
         // Build the metric inventory once; shared via Arc across all stores.
         // The gear token is bound so the request path stops re-arming the
@@ -170,30 +202,13 @@ impl Gear for ClickHouseUsageCollectorPlugin {
         let service: Arc<dyn UsageCollectorPluginV1> =
             Arc::new(StorageAdapter::new(record_store, catalog_store));
 
-        // --- Four-step GTS / types-registry / ClientHub handshake ---
-
-        // Step 1: build registration payload for this plugin instance.
-        let (instance_id, instance_json) =
-            PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
-                "cf.core._.clickhouse_usage_collector.v1",
-                cfg.vendor.clone(),
-                cfg.priority,
-            )?;
-
-        // Step 2: publish to types-registry.
-        let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
-        let results = registry.register(vec![instance_json]).await?;
-
-        // Step 3: ensure all registrations succeeded.
-        RegisterResult::ensure_all_ok(&results)?;
-
-        // Step 4: register the scoped backend client in ClientHub so the plugin
-        // host resolves it on first dispatch.
-        ctx.client_hub()
-            .register_scoped::<dyn UsageCollectorPluginV1>(
-                ClientScope::gts_id(&instance_id),
-                service,
-            );
+        // Bind the scoped backend client in ClientHub under the admitted
+        // instance so the plugin host resolves it on first dispatch.
+        bind_plugin_instances::<UsageCollectorPluginSpecV1, _>(
+            &ctx.client_hub(),
+            manifest.documents(),
+            &service,
+        )?;
 
         // Signal plugin-local readiness after a successful init. From here on
         // the request path owns the gauge's live value: `tracked_ch_err`
@@ -222,10 +237,9 @@ impl Gear for ClickHouseUsageCollectorPlugin {
         });
 
         info!(
-            instance_id = %instance_id,
             vendor = %cfg.vendor,
             priority = cfg.priority,
-            "Registered ClickHouse usage-collector plugin instance"
+            "ClickHouse usage-collector plugin ready"
         );
         Ok(())
     }

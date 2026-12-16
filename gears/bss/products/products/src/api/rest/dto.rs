@@ -95,6 +95,8 @@ pub struct SkuDto {
     pub invoice_line_template: Option<String>,
     pub billing_timing: Option<ProductsBillingTiming>,
     pub usage_type_ref: Option<String>,
+    /// What the SKU counts (P-D-286): a recurring or one-time SKU's own unit, or the unit of a usage
+    /// SKU's usage type. Null on a bundle, and when the SKU has none.
     pub unit: Option<String>,
     pub type_change_pending: bool,
     pub pending_unit_id: Option<Uuid>,
@@ -404,6 +406,8 @@ pub struct SkuRequest {
     pub invoice_line_template: Option<String>,
     pub billing_timing: Option<String>,
     pub usage_type_ref: Option<String>,
+    /// What a recurring or one-time SKU counts, such as `seat` (P-D-286). Optional, and a price per
+    /// unit needs it; a blank one is stored as none.
     pub unit: Option<String>,
 }
 const fn default_sellable() -> bool {
@@ -428,9 +432,13 @@ impl TryFrom<SkuRequest> for NewSku {
                 .map(|s| parse_token(s, "billing_timing", BillingTiming::parse))
                 .transpose()?,
             usage_type_ref: v.usage_type_ref,
-            unit: v.unit,
+            unit: given_unit(v.unit),
         })
     }
+}
+/// A blank unit is no unit, on a SKU of any type (P-D-232, P-D-286): it is stored as none.
+fn given_unit(unit: Option<String>) -> Option<String> {
+    unit.filter(|unit| crate::domain::derived::named_unit(Some(unit)).is_some())
 }
 #[toolkit_macros::api_dto(request)]
 #[expect(
@@ -503,7 +511,7 @@ impl TryFrom<SkuPatchRequest> for SkuPatch {
             invoice_line_template: v.invoice_line_template,
             billing_timing,
             usage_type_ref: v.usage_type_ref,
-            unit: v.unit,
+            unit: v.unit.map(given_unit),
             lifecycle,
             r#type: kind,
         })

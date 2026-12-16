@@ -119,7 +119,8 @@ where
 ///
 /// # Errors
 /// Returns [`TransportError::UrlBuild`] when a required path parameter is missing,
-/// null, or empty, or when a referenced field is not convertible to a string.
+/// null, empty or a dot segment (`.` or `..`), or when a referenced field is not
+/// convertible to a string.
 pub fn build_request_url(
     base_url: &str,
     base_path: &str,
@@ -140,6 +141,16 @@ pub fn build_request_url(
                 if value.is_empty() {
                     return Err(TransportError::UrlBuild(format!(
                         "required path parameter '{field}' is empty"
+                    )));
+                }
+                // `.` and `..` are unreserved, so they would go out as dot
+                // segments, which a normalizing proxy collapses
+                // (`/tenants/t/accounts/..` becomes `/tenants/t`), sending the
+                // request to another route. RFC 3986 treats `%2E` the same as
+                // `.`, so encoding does not help: refuse them.
+                if value == "." || value == ".." {
+                    return Err(TransportError::UrlBuild(format!(
+                        "path parameter '{field}' must not be a dot segment ('.' or '..')"
                     )));
                 }
                 let encoded = utf8_percent_encode(&value, PATH_SEGMENT).to_string();
@@ -488,6 +499,47 @@ mod tests {
         );
         assert_eq!(parse_retry_after(&date), None);
         assert_eq!(parse_retry_after(&http::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn dot_segment_path_param_returns_url_build_error() {
+        let b = binding(
+            "/tenants/{tenant}/accounts/{id}",
+            vec![
+                HttpFieldBinding::Path {
+                    field: "tenant".into(),
+                    param: "tenant".into(),
+                },
+                HttpFieldBinding::Path {
+                    field: "id".into(),
+                    param: "id".into(),
+                },
+            ],
+        );
+        for dots in [".", ".."] {
+            let err = build_request_url(
+                "https://x.example",
+                "/api",
+                &b,
+                &serde_json::json!({ "tenant": "t1", "id": dots }),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, TransportError::UrlBuild(m) if m.contains("dot segment")),
+                "{dots}: {err:?}"
+            );
+        }
+        // Dots inside a value are an ordinary segment.
+        let url = build_request_url(
+            "https://x.example",
+            "/api",
+            &b,
+            &serde_json::json!({ "tenant": "t1", "id": "a..b" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://x.example/api/tenants/t1/accounts/a..b");
     }
 
     #[test]

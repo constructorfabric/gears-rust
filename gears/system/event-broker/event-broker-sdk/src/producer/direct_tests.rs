@@ -16,18 +16,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
+use toolkit_canonical_errors::resource_error;
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use ::gts::{GtsInstanceId, GtsSchema, GtsTypeId};
 
-use crate::api::{Ack, IngestOutcome, ProducerCursors, ProducerMode, TopicCursors};
+use crate::api::{Ack, EventBrokerApi, IngestOutcome, ProducerCursors, ProducerMode, TopicCursors};
 use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
 use crate::gts::{EventMeta, EventV1};
 use crate::ids::ProducerId;
-use crate::models::{EventType, ResetScope, Topic};
+use crate::models::{EventType, EventTypeQuery, Page, ResetScope, Topic, TopicQuery};
 use crate::sdk::EventBrokerSdk;
 
 use super::direct::{
@@ -50,6 +51,16 @@ const SHIPPED_TYPE: &str =
 const PRODUCER: ProducerId = ProducerId(Uuid::from_u128(0x0190_f1a2_0000_7000_8000_0000_0000_0d01));
 const TENANT: Uuid = Uuid::from_u128(0x0190_f1a2_0000_7000_8000_0000_0000_7e01);
 const READ_ONLY_DETAIL: &str = "broker-stamped and read-only on publish";
+
+/// The broker's `$filter` budget: `MAX_FILTER_LEN` in
+/// `libs/toolkit/src/api/odata.rs` (8 KiB, over-limit answers 400
+/// `FILTER_TOO_LONG`).
+const FILTER_BUDGET_BYTES: usize = 8 * 1024;
+
+/// The GTS-typed error scope the broker's OData query layer answers a too-long
+/// `$filter` on (`OdataError` in `libs/toolkit-odata/src/errors.rs`).
+#[resource_error(gts_id!("cf.core.odata.query.v1~"))]
+struct QueryError;
 
 #[test]
 fn monotonic_batch_advances_sequence_between_prepared_events() {
@@ -213,8 +224,16 @@ fn decoded_order_with(member: &str, value: serde_json::Value) -> EventV1 {
 /// held reset drops the head, reports on `held_reached` and waits for its
 /// release; a failed reset drops the head, then answers a transport fault. A
 /// held cursor read or event-type lookup is counted, reports on
-/// `held_reached` and waits for its release before it answers.
+/// `held_reached` and waits for its release before it answers. `list_topics`
+/// is counted and records each call's `$filter`; it serves the topics set by
+/// `serve_topics` (the orders and invoices topics by default), and answers any
+/// call whose `$filter` is longer than the budget set by `reject_filters_over`
+/// with the broker's 400 `FILTER_TOO_LONG` canonical form.
 struct RecordingBroker {
+    served_topics: StdMutex<Vec<String>>,
+    list_topics_calls: AtomicUsize,
+    list_topics_filters: StdMutex<Vec<Option<String>>>,
+    filter_limit: AtomicUsize,
     head: StdMutex<Option<i64>>,
     fail_next: AtomicBool,
     fail_next_batch: AtomicBool,
@@ -241,6 +260,10 @@ struct RecordingBroker {
 impl RecordingBroker {
     fn new(last_sequence: i64, answers: impl IntoIterator<Item = IngestOutcome>) -> Arc<Self> {
         Arc::new(Self {
+            served_topics: StdMutex::new(Vec::new()),
+            list_topics_calls: AtomicUsize::new(0),
+            list_topics_filters: StdMutex::new(Vec::new()),
+            filter_limit: AtomicUsize::new(0),
             head: StdMutex::new(Some(last_sequence)),
             fail_next: AtomicBool::new(false),
             fail_next_batch: AtomicBool::new(false),
@@ -360,6 +383,30 @@ impl RecordingBroker {
     /// Lookups of one event type, the way a lazy producer prepares a type.
     fn event_type_lookups(&self) -> usize {
         self.event_type_lookups.load(Ordering::SeqCst)
+    }
+
+    /// Serves exactly these topic ids from `list_topics`, instead of the
+    /// orders and invoices topics.
+    fn serve_topics(&self, topics: &[String]) {
+        *self.served_topics.lock().expect("served topics lock") = topics.to_vec();
+    }
+
+    /// Rejects every `list_topics` whose `$filter` is longer than `limit`
+    /// bytes, as the broker's 8 KiB `$filter` budget does.
+    fn reject_filters_over(&self, limit: usize) {
+        self.filter_limit.store(limit, Ordering::SeqCst);
+    }
+
+    fn list_topics_calls(&self) -> usize {
+        self.list_topics_calls.load(Ordering::SeqCst)
+    }
+
+    /// The `$filter` of each `list_topics` call, in order.
+    fn list_topics_filters(&self) -> Vec<Option<String>> {
+        self.list_topics_filters
+            .lock()
+            .expect("list_topics filters lock")
+            .clone()
     }
 
     /// The mode and client agent of each registration, in order.
@@ -524,31 +571,61 @@ impl BrokerStub for RecordingBroker {
         }
         Ok(())
     }
-    async fn list_topics(&self, _ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        Ok(vec![
-            Topic {
-                id: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
-                description: "orders".to_owned(),
+    async fn list_topics(
+        &self,
+        _ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        self.list_topics_calls.fetch_add(1, Ordering::SeqCst);
+        let filter = Self::id_filter("id", &query.ids);
+        self.list_topics_filters
+            .lock()
+            .expect("list_topics filters lock")
+            .push(filter.clone());
+        let limit = self.filter_limit.load(Ordering::SeqCst);
+        if limit > 0 && filter.as_ref().is_some_and(|filter| filter.len() > limit) {
+            return Err(EventBrokerError::Other {
+                canonical: QueryError::invalid_argument()
+                    .with_field_violation("$filter", "Filter too long", "FILTER_TOO_LONG")
+                    .create(),
+            });
+        }
+        let served = {
+            let served = self.served_topics.lock().expect("served topics lock");
+            if served.is_empty() {
+                vec![TOPIC.to_owned(), INVOICE_TOPIC.to_owned()]
+            } else {
+                served.clone()
+            }
+        };
+        let topics = served
+            .iter()
+            .map(|id| Topic {
+                id: GtsInstanceId::try_new(id).expect("a valid served topic id"),
+                description: "served".to_owned(),
                 retention: None,
-            },
-            Topic {
-                id: GtsInstanceId::try_new(INVOICE_TOPIC).expect("a valid topic id"),
-                description: "invoices".to_owned(),
-                retention: None,
-            },
-        ])
+            })
+            .collect::<Vec<_>>();
+        let items = if query.ids.is_empty() {
+            topics
+        } else {
+            topics
+                .into_iter()
+                .filter(|topic| query.ids.iter().any(|id| id == &topic.id))
+                .collect()
+        };
+        Ok(Page {
+            items,
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
     }
     async fn list_event_types(
         &self,
         _ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        Ok(Self::event_types())
-    }
-    async fn get_event_type(
-        &self,
-        _ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
         self.event_type_lookups.fetch_add(1, Ordering::SeqCst);
         let gate = self.lookup_hold.lock().expect("lookup hold lock").take();
         if let Some(gate) = gate {
@@ -556,17 +633,39 @@ impl BrokerStub for RecordingBroker {
             // A dropped sender releases the call too.
             let _ = gate.await;
         }
-        Self::event_types()
-            .into_iter()
-            .find(|event_type| event_type.id == id)
-            .ok_or_else(|| EventBrokerError::EventTypeUnknown {
-                event_type: id.to_owned(),
-                detail: "not served".to_owned(),
-            })
+        let types = Self::event_types();
+        let items = if query.ids.is_empty() {
+            types
+        } else {
+            types
+                .into_iter()
+                .filter(|event_type| query.ids.iter().any(|id| id == &event_type.id))
+                .collect()
+        };
+        Ok(Page {
+            items,
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
     }
 }
 
 impl RecordingBroker {
+    /// Encodes `ids` as `$filter` exactly the way the REST client's `id_filter`
+    /// does (`src/rest/client.rs`), so the double rejects and records the same
+    /// string the wire request would carry.
+    fn id_filter(field: &str, ids: &[GtsInstanceId]) -> Option<String> {
+        match ids {
+            [] => None,
+            [id] => Some(format!("{field} eq '{id}'")),
+            ids => {
+                let quoted: Vec<String> = ids.iter().map(|id| format!("'{id}'")).collect();
+                Some(format!("{field} in ({})", quoted.join(",")))
+            }
+        }
+    }
+
     fn event_types() -> Vec<EventType> {
         vec![
             EventType {
@@ -3176,5 +3275,132 @@ async fn a_partition_key_over_its_cap_is_refused_before_any_publish() {
         (broker.stamps(), broker.batch_calls()),
         (vec![], 0),
         "nothing is published"
+    );
+}
+
+/// A valid GTS instance id of exactly the maximum id length, chained under the
+/// producer topic type, so a filter holding a handful of them passes no
+/// 8 KiB budget. The padded namespace segment sits before the version, which
+/// must stay the segment's last part.
+fn max_length_topic_id(n: usize) -> String {
+    let tail = format!("chunk{n:02}.v1");
+    let mut id = "gts.cf.core.events.topic.v1~example.sdk.".to_owned();
+    while id.len() < gts::GTS_ID_MAX_LENGTH - tail.len() - 1 {
+        id.push('a');
+    }
+    id.push('.');
+    id.push_str(&tail);
+    id
+}
+
+/// A producer declaring more topics than one `$filter` chunk holds chunks its
+/// topic listing: every chunk's filter stays within the broker's 8 KiB budget,
+/// one call runs per chunk, and a declared topic the broker does not serve
+/// still fails with `TopicNotFound` after the chunks are merged.
+#[tokio::test]
+async fn a_producer_with_more_topics_than_one_filter_holds_chunks_its_topic_listing() {
+    assert_eq!(
+        max_length_topic_id(0).len(),
+        gts::GTS_ID_MAX_LENGTH,
+        "the declared topic ids sit at the maximum encoded id length"
+    );
+    // Eight maximum-length ids plus the orders topic: more than one chunk
+    // holds, and a single filter over all of them passes no 8 KiB budget.
+    let mut declared: Vec<String> = (0..8).map(max_length_topic_id).collect();
+    declared.push(TOPIC.to_owned());
+    let expected_chunks = declared
+        .len()
+        .div_ceil(super::schema_cache::IDS_PER_FILTER_CHUNK);
+
+    let broker = RecordingBroker::new(-1, []);
+    broker.serve_topics(&declared);
+    broker.reject_filters_over(FILTER_BUDGET_BYTES);
+    let api: Arc<dyn EventBrokerApi> = broker.clone();
+
+    let producer = DirectProducer::builder()
+        .broker(api)
+        .security_context(SecurityContext::anonymous())
+        .source("order-service")
+        .mode(ProducerMode::Chained)
+        .topics(declared.iter().map(String::as_str))
+        .event_type_patterns([EVENT_TYPE])
+        .build()
+        .await
+        .expect("the producer builds");
+
+    let outcome = producer
+        .publish(order(1), Ack::Accepted)
+        .await
+        .expect("the first publish");
+    assert_eq!(outcome, IngestOutcome::Accepted);
+
+    assert_eq!(
+        broker.list_topics_calls(),
+        expected_chunks,
+        "one list_topics call per chunk of declared ids"
+    );
+    let filters = broker.list_topics_filters();
+    let [first, second] = filters.as_slice() else {
+        panic!(
+            "expected {expected_chunks} recorded filters, got {:?}",
+            filters.len()
+        );
+    };
+    let first = first.as_deref().expect("the first chunk sends a filter");
+    let second = second.as_deref().expect("the second chunk sends a filter");
+    for filter in [first, second] {
+        assert!(
+            filter.len() <= FILTER_BUDGET_BYTES,
+            "a {}-byte filter passes the {}-byte budget",
+            filter.len(),
+            FILTER_BUDGET_BYTES
+        );
+    }
+    let per_chunk = super::schema_cache::IDS_PER_FILTER_CHUNK;
+    let first_chunk = &declared[..per_chunk.min(declared.len())];
+    let last_chunk = &declared[first_chunk.len()..];
+    for id in first_chunk {
+        assert!(
+            first.contains(id.as_str()) && !second.contains(id.as_str()),
+            "every id of the first chunk is filtered by the first call alone: {id}"
+        );
+    }
+    for id in last_chunk {
+        assert!(
+            second.contains(id.as_str()) && !first.contains(id.as_str()),
+            "every id of the last chunk is filtered by the last call alone: {id}"
+        );
+    }
+
+    // A valid declared id the broker does not serve still raises
+    // `TopicNotFound`, after every chunk has run.
+    let mut with_unserved = declared.clone();
+    let unserved = max_length_topic_id(99);
+    with_unserved.push(unserved.clone());
+
+    let unserved_broker = RecordingBroker::new(-1, []);
+    unserved_broker.serve_topics(&declared);
+    unserved_broker.reject_filters_over(FILTER_BUDGET_BYTES);
+
+    let unbuilt = DirectProducer::builder()
+        .broker(unserved_broker.clone())
+        .security_context(SecurityContext::anonymous())
+        .source("order-service")
+        .mode(ProducerMode::Chained)
+        .topics(with_unserved.iter().map(String::as_str))
+        .event_type_patterns([EVENT_TYPE])
+        .build()
+        .await;
+
+    let Err(EventBrokerError::TopicNotFound { topic, .. }) = unbuilt else {
+        panic!("expected TopicNotFound for the unserved topic, got {unbuilt:?}");
+    };
+    assert_eq!(topic, unserved);
+    assert_eq!(
+        unserved_broker.list_topics_calls(),
+        with_unserved
+            .len()
+            .div_ceil(super::schema_cache::IDS_PER_FILTER_CHUNK),
+        "every chunk runs before the TopicNotFound check"
     );
 }

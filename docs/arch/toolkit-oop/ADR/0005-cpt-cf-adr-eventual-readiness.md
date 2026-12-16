@@ -68,6 +68,15 @@ old pods. Deployment publication uses the same policies and transport settings. 
 separate. Configure `grpc_service_owners` to protect embedded application and remote service names before
 registration; unconfigured names retain first-registration ownership until their installers are collected.
 
+### Amendment, 2026-12-13: Profile 2 children given up are a second source of Degraded
+
+A Profile 2 host restarts a crashed child with backoff and gives it up once its restart budget is spent
+(`docs/arch/toolkit-oop/DESIGN.md`, Profile 2). A given-up child degrades its host, never takes it out of
+rotation: the host still serves its own routes and its other children. Its readiness becomes `degraded` (`200`) and
+its directory presence stays `Serving`. In-process, the `readiness` check on `/health` is `Degraded` with code
+`oop_child_failed`. The OoP `/readyz` body also carries `failed_children`, omitted when empty. Unresolved
+dependencies and draining still take precedence.
+
 ### Consequences
 
 * The ToolKit OoP runtime (`toolkit::bootstrap::oop`) must manage a background task that retries registration with Flight

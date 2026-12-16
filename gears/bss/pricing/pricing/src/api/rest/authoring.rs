@@ -480,7 +480,8 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              `actual_quantity_full_thresholds` (D-513). An unknown value is still refused. \
              Refusals: \
              400 MISSING_RATING_POLICY, UNEXPECTED_RATING_POLICY, METER_POLICY_MISMATCH, \
-             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH \
+             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH and MODEL_NEEDS_SKU_UNIT, which is \
+             per_unit on a recurring or one-time SKU without a unit (D-565) \
              (judged at the door and again after the reservation), ENTRY_PERIOD_INVALID, \
              DIM_NOT_DECLARED, or FIELD_TOO_LONG on an override over its cap; 409 ENTRY_KEY_TAKEN \
              (the SKU, charge kind, normalized period, model and policy digest are taken in the book), SKU_DRAFT, \
@@ -832,7 +833,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              receipt's revision says when it was submitted and approved (D-461) and, while it is \
              pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 \
              characters, judged before anything is read, and BODY_UNEXPECTED for any other key; \
-             400 REVISION_CHECKS_RED with the red checks; 409 REVISION_NOT_DRAFT or \
+             400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) among \
+             them; 409 REVISION_NOT_DRAFT or \
              ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' \
              SKU reads.",
         )

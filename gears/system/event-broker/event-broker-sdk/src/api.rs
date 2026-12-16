@@ -9,8 +9,8 @@ use crate::error::EventBrokerError;
 use crate::gts::EventV1;
 use crate::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use crate::models::{
-    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, Page, PartitionRange,
-    ResetScope, Subscription, Topic, TopicSegment,
+    ConsumerGroup, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType, EventTypeQuery, Page,
+    PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use crate::sequence::Sequence;
 
@@ -613,7 +613,11 @@ pub trait EventBrokerApi: Send + Sync {
     ) -> Result<Vec<SeekResult>, EventBrokerError>;
 
     // -- Topic / event-type introspection -------------------------------------
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError>;
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError>;
 
     /// The backend's segment manifest for one `(topic, partition)`. The wire
     /// response is a single manifest object (`docs/openapi.yaml`), not a page.
@@ -628,11 +632,6 @@ pub trait EventBrokerApi: Send + Sync {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError>;
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError>;
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError>;
 }

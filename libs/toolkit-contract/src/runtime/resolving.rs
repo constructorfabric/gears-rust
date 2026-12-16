@@ -174,6 +174,19 @@ pub trait EndpointResolver: Send + Sync {
     /// Forget any memoized answer for `target`: its endpoint just failed. The
     /// default does nothing (a resolver that does not memoize).
     fn invalidate(&self, _target: &ResolveTarget) {}
+
+    /// The fixed address this resolver answers every gRPC lookup with, if it
+    /// has one, read without a lookup.
+    ///
+    /// `Some` for a static override (ADR-0004 `clients.consumes.<dep>.grpc_endpoint`,
+    /// else `endpoint`): [`resolve_grpc_endpoint`](Self::resolve_grpc_endpoint)
+    /// returns this address for any service. The default is `None`: lookups go
+    /// to a directory, or resolve nothing. A hand-written wire fn whose client
+    /// cannot resolve per call can use it to choose between a pinned channel and
+    /// another source synchronously.
+    fn static_grpc_endpoint(&self) -> Option<&str> {
+        None
+    }
 }
 
 type ClientBuilder<C> = dyn Fn(ClientConfig) -> Result<C, TransportError> + Send + Sync;

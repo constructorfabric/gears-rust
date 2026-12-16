@@ -39,7 +39,8 @@ use sdk::api::{
 use sdk::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
 use sdk::models::{
     ConsumerGroup, ConsumerGroupKind, ConsumerGroupQuery, CreateConsumerGroupRequest, EventType,
-    Page, PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicSegment,
+    EventTypeQuery, Page, PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic,
+    TopicQuery, TopicSegment,
 };
 use sdk::{EventV1, StoredPosition};
 
@@ -57,8 +58,9 @@ use crate::domain::ingest::{
 use crate::domain::model::{
     BarrierMode as DomainBarrierMode, ConsumerGroup as DomainConsumerGroup,
     ConsumerGroupCreateInput, ConsumerGroupFilter, ConsumerGroupKind as DomainConsumerGroupKind,
-    Event as DomainEvent, FilterSpec, Interest, OwnershipFilter as DomainOwnershipFilter,
-    Subscription as DomainSubscription, Topic as DomainTopic, TopicSegmentManifest,
+    Event as DomainEvent, EventTypeFilter, FilterSpec, Interest,
+    OwnershipFilter as DomainOwnershipFilter, Subscription as DomainSubscription,
+    Topic as DomainTopic, TopicFilter, TopicSegmentManifest,
 };
 use crate::domain::paging::{PageCursor, PageLimit, PageRequest};
 use crate::domain::producer_reset::ProducerResetScope;
@@ -136,6 +138,65 @@ impl TryFrom<&ConsumerGroupQuery> for PageRequest {
     type Error = DomainError;
 
     fn try_from(query: &ConsumerGroupQuery) -> Result<Self, Self::Error> {
+        let limit = match query.limit {
+            None => PageLimit::default(),
+            Some(raw) => PageLimit::try_from(raw)?,
+        };
+        Ok(match &query.cursor {
+            None => PageRequest::first(limit),
+            Some(token) => PageRequest::at(token.parse::<PageCursor>()?, limit),
+        })
+    }
+}
+
+/// The topics a listing keeps; a query's ids are already typed, so nothing
+/// parses.
+impl TryFrom<&TopicQuery> for TopicFilter {
+    type Error = DomainError;
+
+    fn try_from(query: &TopicQuery) -> Result<Self, Self::Error> {
+        Ok(TopicFilter {
+            ids: query.ids.clone(),
+        })
+    }
+}
+
+/// The event types a listing keeps; a query's ids and topics are already
+/// typed, so nothing parses.
+impl TryFrom<&EventTypeQuery> for EventTypeFilter {
+    type Error = DomainError;
+
+    fn try_from(query: &EventTypeQuery) -> Result<Self, Self::Error> {
+        Ok(EventTypeFilter {
+            ids: query.ids.clone(),
+            topics: query.topics.clone(),
+        })
+    }
+}
+
+/// The page a listing takes: no `limit` is the REST default, and `0` is
+/// rejected; a `cursor` is a token from an earlier page of this client.
+impl TryFrom<&TopicQuery> for PageRequest {
+    type Error = DomainError;
+
+    fn try_from(query: &TopicQuery) -> Result<Self, Self::Error> {
+        let limit = match query.limit {
+            None => PageLimit::default(),
+            Some(raw) => PageLimit::try_from(raw)?,
+        };
+        Ok(match &query.cursor {
+            None => PageRequest::first(limit),
+            Some(token) => PageRequest::at(token.parse::<PageCursor>()?, limit),
+        })
+    }
+}
+
+/// The page a listing takes: no `limit` is the REST default, and `0` is
+/// rejected; a `cursor` is a token from an earlier page of this client.
+impl TryFrom<&EventTypeQuery> for PageRequest {
+    type Error = DomainError;
+
+    fn try_from(query: &EventTypeQuery) -> Result<Self, Self::Error> {
         let limit = match query.limit {
             None => PageLimit::default(),
             Some(raw) => PageLimit::try_from(raw)?,
@@ -880,15 +941,28 @@ impl EventBrokerApi for LocalBroker {
         Ok(resolved.into_iter().map(SeekResult::from).collect())
     }
 
-    async fn list_topics(&self, ctx: &SecurityContext) -> Result<Vec<Topic>, EventBrokerError> {
-        Ok(self
+    async fn list_topics(
+        &self,
+        ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        let filter = TopicFilter::try_from(&query).map_err(to_sdk_err)?;
+        let request = PageRequest::try_from(&query).map_err(to_sdk_err)?;
+        // The filter rides in as the `Selection`, so a topic it drops costs no
+        // PDP call - the same order the REST handler states.
+        let keep = |topic: &DomainTopic| filter.matches(topic);
+        let topics = self
             .ingest
-            .list_topics(ctx, &Selection::all())
+            .list_topics(ctx, &Selection::only(&keep))
             .await
-            .map_err(to_sdk_err)?
-            .into_iter()
-            .map(Topic::from)
-            .collect())
+            .map_err(to_sdk_err)?;
+        let page = request.page(topics, |topic| topic.id.to_string());
+        Ok(Page {
+            items: page.items.into_iter().map(Topic::from).collect(),
+            next_cursor: page.next.map(|cursor| cursor.to_string()),
+            prev_cursor: page.prev.map(|cursor| cursor.to_string()),
+            limit: page.limit.into(),
+        })
     }
 
     async fn list_topic_segments(
@@ -913,31 +987,24 @@ impl EventBrokerApi for LocalBroker {
     async fn list_event_types(
         &self,
         ctx: &SecurityContext,
-    ) -> Result<Vec<EventType>, EventBrokerError> {
-        self.ingest
-            .list_event_types(ctx, &Selection::all())
+        query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        let filter = EventTypeFilter::try_from(&query).map_err(to_sdk_err)?;
+        let request = PageRequest::try_from(&query).map_err(to_sdk_err)?;
+        // The filter rides in as the `Selection`, so a type it drops costs no
+        // PDP call - the same order the REST handler states.
+        let keep = |event_type: &EventType| filter.matches(event_type);
+        let event_types = self
+            .ingest
+            .list_event_types(ctx, &Selection::only(&keep))
             .await
-            .map_err(to_sdk_err)
-    }
-
-    async fn get_event_type(
-        &self,
-        ctx: &SecurityContext,
-        id: &str,
-    ) -> Result<EventType, EventBrokerError> {
-        // A malformed id names no registered type, and a type the caller may
-        // not read answers as a missing one.
-        let unknown = || EventBrokerError::EventTypeUnknown {
-            event_type: id.to_owned(),
-            detail: "no such event type".to_owned(),
-        };
-        let Ok(type_id) = parse_type_id(id) else {
-            return Err(unknown());
-        };
-        self.ingest
-            .get_event_type(ctx, &type_id)
-            .await
-            .map_err(to_sdk_err)?
-            .ok_or_else(unknown)
+            .map_err(to_sdk_err)?;
+        let page = request.page(event_types, |event_type| event_type.id.to_string());
+        Ok(Page {
+            items: page.items,
+            next_cursor: page.next.map(|cursor| cursor.to_string()),
+            prev_cursor: page.prev.map(|cursor| cursor.to_string()),
+            limit: page.limit.into(),
+        })
     }
 }
