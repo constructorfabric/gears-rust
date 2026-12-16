@@ -640,45 +640,53 @@ async def test_retention_by_bytes_keeps_a_suffix_within_the_bound(api, test_env)
     index_by_id = {event["id"]: n for n, event in enumerate(published)}
     delivered = []
     async with api() as client:
-        async with asyncio.timeout_at(deadline):
-            await _publish(client, published)
-            sub_id = await _subscribe(client, TOPIC_BYTES, interest)
-            while (floor := await _resolved(client, sub_id, "earliest", TOPIC_BYTES)) == 0:
-                await asyncio.sleep(0.5)
+        started = clock()
+        phase = "the publish"
+        try:
+            async with asyncio.timeout_at(deadline):
+                await _publish(client, published)
+                phase = f"the wait for a floor, after a publish of {clock() - started:.1f}s,"
+                sub_id = await _subscribe(client, TOPIC_BYTES, interest)
+                while (floor := await _resolved(client, sub_id, "earliest", TOPIC_BYTES)) == 0:
+                    await asyncio.sleep(0.5)
+        except TimeoutError as late:
+            raise AssertionError(
+                f"{phase} did not finish in {clock() - started:.1f}s"
+            ) from late
 
-            read_started = clock()
-            async with _stream(api, sub_id, TOPIC_BYTES, {0: floor}) as stream:
-                last_index = -1
-                sequence = floor
-                while True:
-                    try:
-                        payload = await stream.next_event(min(deadline, clock() + EVENT_WAIT_S))
-                    except (TimeoutError, httpx.ReadTimeout, StopAsyncIteration) as stalled:
-                        raise AssertionError(
-                            f"the read stopped at n={last_index} before {BYTES_EVENTS - 1}: "
-                            f"{len(delivered)} events in {clock() - read_started:.1f}s"
-                        ) from stalled
-                    assert payload["id"] in index_by_id, payload
-                    index = index_by_id[payload["id"]]
-                    assert index > last_index, (last_index, index)
-                    assert payload["sequence"] > sequence, payload
-                    event = published[index]
-                    assert _stream_instant(payload["occurred_at"]) == _stream_instant(
-                        event["occurred_at"]
-                    )
-                    assert payload == {
-                        **event,
-                        "occurred_at": payload["occurred_at"],
-                        "trace_parent": None,
-                        "partition": 0,
-                        "sequence": payload["sequence"],
-                        "sequence_time": payload["sequence_time"],
-                    }
-                    delivered.append(payload)
-                    last_index = index
-                    sequence = payload["sequence"]
-                    if index == BYTES_EVENTS - 1:
-                        break
+        read_started = clock()
+        async with _stream(api, sub_id, TOPIC_BYTES, {0: floor}) as stream:
+            last_index = -1
+            sequence = floor
+            while True:
+                try:
+                    payload = await stream.next_event(min(deadline, clock() + EVENT_WAIT_S))
+                except (TimeoutError, httpx.ReadTimeout, StopAsyncIteration) as stalled:
+                    raise AssertionError(
+                        f"the read stopped at n={last_index} before {BYTES_EVENTS - 1}: "
+                        f"{len(delivered)} events in {clock() - read_started:.1f}s"
+                    ) from stalled
+                assert payload["id"] in index_by_id, payload
+                index = index_by_id[payload["id"]]
+                assert index > last_index, (last_index, index)
+                assert payload["sequence"] > sequence, payload
+                event = published[index]
+                assert _stream_instant(payload["occurred_at"]) == _stream_instant(
+                    event["occurred_at"]
+                )
+                assert payload == {
+                    **event,
+                    "occurred_at": payload["occurred_at"],
+                    "trace_parent": None,
+                    "partition": 0,
+                    "sequence": payload["sequence"],
+                    "sequence_time": payload["sequence_time"],
+                }
+                delivered.append(payload)
+                last_index = index
+                sequence = payload["sequence"]
+                if index == BYTES_EVENTS - 1:
+                    break
 
         floor_sub = await _subscribe(client, TOPIC_BYTES, interest)
         final_floor = await _resolved(client, floor_sub, "earliest", TOPIC_BYTES)

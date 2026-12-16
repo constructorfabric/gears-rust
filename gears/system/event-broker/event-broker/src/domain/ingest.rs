@@ -1,9 +1,13 @@
 //! `IngestService` (`DESIGN.md` "`IngestService`"): producer-facing, owns the write
 //! path.
 
+use std::collections::HashSet;
+
 use crate::domain::model::Sequence;
 use async_trait::async_trait;
-use authz_resolver_sdk::{AccessRequest, BarrierMode, EnforcerError, PolicyEnforcer, TenantMode};
+use authz_resolver_sdk::{
+    AccessRequest, BarrierMode, EnforcerError, PolicyEnforcer, ResourceType, TenantMode,
+};
 use gts::{GtsId, GtsTypeId};
 use toolkit::domain_model;
 use toolkit_gts::GtsInstanceId;
@@ -701,6 +705,10 @@ impl<R> IngestServiceImpl<R> {
     /// A tenant check that fails to evaluate is an outage, not a denial, so it
     /// is returned as is and never retried as the barrier right.
     ///
+    /// `granted` holds what this publish was already allowed; a check it holds is
+    /// not asked again, so a batch costs PDP calls per distinct check, not per
+    /// event.
+    ///
     /// # Errors
     ///
     /// `DomainError::NotFound` (`EventTypeNotFound`) for a non-event type;
@@ -712,39 +720,28 @@ impl<R> IngestServiceImpl<R> {
         &self,
         ctx: &SecurityContext,
         request: &PublishRequest,
+        granted: &mut PublishGrants,
     ) -> Result<(), DomainError> {
         let event_type_resource = event_type_resource(&request.r#type)?;
         let caller_tenant = ctx.subject_tenant_id();
         let event_tenant = request.subject_tenant;
 
-        match self
-            .policy_enforcer
-            .access_scope_with(
-                ctx,
-                &TENANT_SCOPE_RESOURCE,
-                "produce",
-                None,
-                &Self::reach(event_tenant, BarrierMode::Respect),
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(EnforcerError::AccessDenied(_)) => {
-                self.policy_enforcer
-                    .access_scope_with(
-                        ctx,
-                        &event_type_resource,
-                        "produce_ignore_barrier",
-                        None,
-                        &Self::reach(event_tenant, BarrierMode::Ignore)
-                            .resource_property("event_type_id", request.r#type.as_ref()),
-                    )
-                    .await
-                    .map_err(|e| with_forbidden_code(e.into(), ErrorCode::TenantIdNotAuthorized))?;
-            }
-            Err(error) => return Err(error.into()),
+        let reach = (event_tenant, request.r#type.clone());
+        if !granted.reach.contains(&reach) {
+            self.authorize_reach(ctx, request, &event_type_resource)
+                .await?;
+            granted.reach.insert(reach);
         }
 
+        let produce = (
+            request.r#type.clone(),
+            event_tenant,
+            request.subject_type.clone(),
+            request.subject_owner,
+        );
+        if granted.produce.contains(&produce) {
+            return Ok(());
+        }
         let mut type_check = AccessRequest::new()
             .context_tenant_id(caller_tenant)
             .tenant_mode(TenantMode::RootOnly)
@@ -759,7 +756,47 @@ impl<R> IngestServiceImpl<R> {
             .access_scope_with(ctx, &event_type_resource, "produce", None, &type_check)
             .await
             .map_err(|e| with_forbidden_code(e.into(), ErrorCode::NotAuthorizedToProduce))?;
+        granted.produce.insert(produce);
         Ok(())
+    }
+
+    /// The tenant check of [`Self::authorize_publish`] and, when it is denied,
+    /// the barrier right.
+    async fn authorize_reach(
+        &self,
+        ctx: &SecurityContext,
+        request: &PublishRequest,
+        event_type_resource: &ResourceType,
+    ) -> Result<(), DomainError> {
+        let event_tenant = request.subject_tenant;
+        match self
+            .policy_enforcer
+            .access_scope_with(
+                ctx,
+                &TENANT_SCOPE_RESOURCE,
+                "produce",
+                None,
+                &Self::reach(event_tenant, BarrierMode::Respect),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(EnforcerError::AccessDenied(_)) => {
+                self.policy_enforcer
+                    .access_scope_with(
+                        ctx,
+                        event_type_resource,
+                        "produce_ignore_barrier",
+                        None,
+                        &Self::reach(event_tenant, BarrierMode::Ignore)
+                            .resource_property("event_type_id", request.r#type.as_ref()),
+                    )
+                    .await
+                    .map_err(|e| with_forbidden_code(e.into(), ErrorCode::TenantIdNotAuthorized))?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The tenant context and owner a publish's reach requests share: rooted
@@ -804,6 +841,18 @@ impl<R> IngestServiceImpl<R> {
     }
 }
 
+/// The checks of `authorize_publish` the PDP has allowed so far in one publish
+/// request. It lives no longer than the request, so no decision outlives the
+/// call it was made for. A refusal is not kept: it ends the request.
+#[derive(Default)]
+struct PublishGrants {
+    /// Event tenants the caller reaches, by the tenant check or by the event
+    /// type's barrier right.
+    reach: HashSet<(Uuid, GtsTypeId)>,
+    /// Type checks: event type, event tenant, subject type and owner.
+    produce: HashSet<(GtsTypeId, Uuid, GtsTypeId, Option<Uuid>)>,
+}
+
 /// One validated event, ready for the chain check and the enqueue: the
 /// stamped event and what the idempotency guard enqueues for it.
 struct PreparedPublish {
@@ -828,10 +877,11 @@ where
         mut request: PublishRequest,
         index: usize,
         stamp: OutboxStamp,
+        granted: &mut PublishGrants,
     ) -> Result<PreparedPublish, DomainError> {
         // Authorize before topic/schema validation (`docs/DESIGN.md`,
         // Validation Pipeline step 1 and §3.3).
-        self.authorize_publish(ctx, &request).await?;
+        self.authorize_publish(ctx, &request, granted).await?;
 
         // NOTE(perf): most first-level fields are deterministic per type (a few
         // are type-overridden), so they could be checked without full schema
@@ -1066,9 +1116,11 @@ where
         // All-or-nothing: every event is validated before any is enqueued, and
         // the enqueue is one transaction that a chain violation rolls back.
         let mut enqueues = Vec::with_capacity(requests.len());
+        let mut granted = PublishGrants::default();
         for (index, request) in requests.into_iter().enumerate() {
-            let PreparedPublish { enqueue, .. } =
-                self.prepare_publish(ctx, request, index, stamp).await?;
+            let PreparedPublish { enqueue, .. } = self
+                .prepare_publish(ctx, request, index, stamp, &mut granted)
+                .await?;
             enqueues.push(enqueue);
         }
         // Feature 0001 §5.2 R3: each run's own shape, before any chain state
@@ -1099,7 +1151,13 @@ where
         request.check_tenant(0)?;
         request.check_subject_owner(0)?;
         let PreparedPublish { event, enqueue } = self
-            .prepare_publish(ctx, request, 0, OutboxStamp::Async)
+            .prepare_publish(
+                ctx,
+                request,
+                0,
+                OutboxStamp::Async,
+                &mut PublishGrants::default(),
+            )
             .await?;
 
         // `check_and_enqueue` is the one DB transaction spanning the
@@ -1173,7 +1231,13 @@ where
         request.check_tenant(0)?;
         request.check_subject_owner(0)?;
         let PreparedPublish { event, enqueue } = self
-            .prepare_publish(ctx, request, 0, OutboxStamp::Sync(trace))
+            .prepare_publish(
+                ctx,
+                request,
+                0,
+                OutboxStamp::Sync(trace),
+                &mut PublishGrants::default(),
+            )
             .await?;
 
         // Subscribe before the enqueue commits, so the completion can never be

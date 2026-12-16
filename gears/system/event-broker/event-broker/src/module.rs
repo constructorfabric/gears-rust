@@ -28,7 +28,7 @@ use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
 };
-use toolkit_db::outbox::{Outbox, Partitions};
+use toolkit_db::outbox::{Outbox, Partitions, WorkerTuning};
 use uuid::Uuid;
 
 use crate::api::rest::routes;
@@ -881,6 +881,11 @@ impl EventBrokerModule {
         let handle = Outbox::builder(db.db())
             .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
             .map_err(|e| anyhow::anyhow!("ingest outbox table prefix: {e}"))?
+            // Events of one key share an outbox partition, and one partition is
+            // drained by one processor. The default tuning takes 10 messages at
+            // least 100 ms apart, which caps a key at 100 events a second on any
+            // backend.
+            .processor_tuning(WorkerTuning::processor_high_throughput())
             .queue(
                 crate::domain::outbox::INGEST_QUEUE_NAME,
                 Partitions::of(partitions.get()),

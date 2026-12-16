@@ -1222,3 +1222,142 @@ async fn a_batch_with_one_nil_event_tenant_is_refused_before_any_pdp_call() {
     assert_eq!(recorded(&requests), Vec::<Value>::new());
     assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
+
+/// What each PDP call asked: `(action, resource type, event tenant, owner)`.
+fn asked(requests: &Recorded) -> Vec<(String, String, Value, Value)> {
+    recorded(requests)
+        .iter()
+        .map(|req| {
+            let properties = &req["resource"]["properties"];
+            (
+                req["action"]["name"].as_str().unwrap().to_owned(),
+                req["resource"]["type"].as_str().unwrap().to_owned(),
+                properties["owner_tenant_id"].clone(),
+                properties["owner_id"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn ask(
+    action: &str,
+    resource: &str,
+    tenant: Uuid,
+    owner: Option<Uuid>,
+) -> (String, String, Value, Value) {
+    (
+        action.to_owned(),
+        resource.to_owned(),
+        json!(tenant),
+        json!(owner),
+    )
+}
+
+/// A batch asks each distinct check once: events that differ only in what no
+/// check names cost no further PDP call, and a new owner or a new tenant asks
+/// only the checks that name it.
+#[tokio::test]
+async fn a_batch_asks_each_distinct_check_once() {
+    let (enforcer, requests) = recording_enforcer(|_| false);
+    let harness = harness(enforcer).await;
+    let owned = |id, owner| PublishRequest {
+        subject_owner: Some(owner),
+        ..request(id, EVENT_TENANT)
+    };
+
+    let result = harness
+        .ingest()
+        .publish_batch(
+            &caller(),
+            vec![
+                request(0xea_01, EVENT_TENANT),
+                request(0xea_02, EVENT_TENANT),
+                owned(0xea_03, OWNER),
+                owned(0xea_04, OWNER),
+                request(0xea_05, CALLER_TENANT),
+                request(0xea_06, EVENT_TENANT),
+            ],
+        )
+        .await;
+
+    assert!(result.is_ok(), "expected the batch to pass, got {result:?}");
+    assert_eq!(
+        asked(&requests),
+        vec![
+            ask("produce", REQUEST_RESOURCE, EVENT_TENANT, None),
+            ask("produce", EVENT_TYPE, EVENT_TENANT, None),
+            ask("produce", EVENT_TYPE, EVENT_TENANT, Some(OWNER)),
+            ask("produce", REQUEST_RESOURCE, CALLER_TENANT, None),
+            ask("produce", EVENT_TYPE, CALLER_TENANT, None),
+        ]
+    );
+    assert_eq!(harness.outbox_bodies().await, 6, "every event is enqueued");
+}
+
+/// An allowed check says nothing about another one: an owner the type check
+/// refuses is refused after events of the same tenant and type were allowed.
+#[tokio::test]
+async fn a_batch_refuses_an_owner_the_type_check_denies_after_allowed_events() {
+    let (enforcer, requests) =
+        recording_enforcer(|req| req["resource"]["properties"]["owner_id"] == json!(OWNER));
+    let harness = harness(enforcer).await;
+    let owned = PublishRequest {
+        subject_owner: Some(OWNER),
+        ..request(0xeb_02, EVENT_TENANT)
+    };
+
+    let result = harness
+        .ingest()
+        .publish_batch(&caller(), vec![request(0xeb_01, EVENT_TENANT), owned])
+        .await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(DomainError::Forbidden {
+                code: ErrorCode::NotAuthorizedToProduce,
+                ..
+            })
+        ),
+        "expected Forbidden/NotAuthorizedToProduce, got {result:?}"
+    );
+    assert_eq!(
+        asked(&requests),
+        vec![
+            ask("produce", REQUEST_RESOURCE, EVENT_TENANT, None),
+            ask("produce", EVENT_TYPE, EVENT_TENANT, None),
+            ask("produce", EVENT_TYPE, EVENT_TENANT, Some(OWNER)),
+        ]
+    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
+}
+
+/// A barrier right carries its batch as the tenant check does: it is asked once
+/// for a tenant and type, after the one denied tenant check.
+#[tokio::test]
+async fn a_batch_admitted_by_the_barrier_right_asks_it_once() {
+    let (enforcer, requests) = recording_enforcer(is_tenant_check);
+    let harness = harness(enforcer).await;
+
+    let result = harness
+        .ingest()
+        .publish_batch(
+            &caller(),
+            vec![
+                request(0xec_01, EVENT_TENANT),
+                request(0xec_02, EVENT_TENANT),
+            ],
+        )
+        .await;
+
+    assert!(result.is_ok(), "expected the batch to pass, got {result:?}");
+    assert_eq!(
+        asked(&requests),
+        vec![
+            ask("produce", REQUEST_RESOURCE, EVENT_TENANT, None),
+            ask("produce_ignore_barrier", EVENT_TYPE, EVENT_TENANT, None),
+            ask("produce", EVENT_TYPE, EVENT_TENANT, None),
+        ]
+    );
+    assert_eq!(harness.outbox_bodies().await, 2, "every event is enqueued");
+}
