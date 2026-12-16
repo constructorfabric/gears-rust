@@ -5,7 +5,8 @@
 //! - [`TenantResolverApi`]: reads of the tenant hierarchy, for consumer gears;
 //! - [`TenantResolverPluginBackend`]: the tenant source behind the resolver, for
 //!   plugins;
-//! - [`models`]: tenants, options and responses, all `#[non_exhaustive]`;
+//! - [`models`]: tenants, options and responses, all `#[non_exhaustive]`
+//!   except the fixed [`TenantId`] newtype;
 //! - [`error`]: canonical errors and [`is_tenant_not_found`];
 //! - [`paging`]: the opaque cursor of `get_descendants` and [`paginate`] for plugins;
 //! - [`TenantResolverApiExt`]: the bounded drain of every page
@@ -14,7 +15,8 @@
 //!   `TenantTree` and the plugin conformance suite;
 //! - [`HubTenantResolver`]: what a consumer holds; it takes the resolver from
 //!   `ClientHub` on every call (`ServiceUnavailable` while none is registered);
-//! - [`TenantResolverPluginSpecV1`]: GTS schema for plugin discovery.
+//! - [`TenantResolverPluginSpecV1`]: GTS schema for plugin discovery, a fixed
+//!   unit marker; a schema with another shape is a new type.
 //!
 //! Both contracts are on the platform plane: pass
 //! `PlatformSecurityContext::outbound_marker()`.

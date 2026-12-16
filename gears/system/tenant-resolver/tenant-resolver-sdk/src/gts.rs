@@ -9,6 +9,9 @@ use toolkit_gts::local::gts_type_schema;
 
 /// GTS type definition for tenant resolver plugin instances.
 ///
+/// A fixed unit marker that callers construct literally: a plugin spec with
+/// properties gets a new Rust type, not a change of this one.
+///
 /// Each plugin registers an instance of this type with its vendor-specific
 /// instance ID. The gateway discovers plugins by querying types-registry
 /// for instances matching this schema.

@@ -2,7 +2,8 @@
 //!
 //! Every struct and enum except [`TenantId`] is `#[non_exhaustive]`: build it
 //! with its constructor and `with_*` builders, so fields can be added without
-//! a breaking change. Options sent as a query string keep their scalar fields
+//! a breaking change. [`TenantId`] is a fixed newtype over a UUID: its shape
+//! does not change. Options sent as a query string keep their scalar fields
 //! optional on the wire; the accessors apply the defaults.
 
 use std::fmt;
@@ -610,8 +611,8 @@ impl IsAncestorOptions {
     }
 }
 
-/// Response of `is_ancestor`. Not `Copy`, so that a field of any type can be
-/// added.
+/// Response of `is_ancestor`. Not `Copy`, so that an owned field such as a
+/// `String` can be added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
 pub struct IsAncestorResponse {
