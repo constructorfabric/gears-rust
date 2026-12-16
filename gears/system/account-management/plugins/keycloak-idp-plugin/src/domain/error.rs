@@ -418,6 +418,10 @@ pub enum AmbiguousStage {
     /// Client DELETE outcome unknown.
     /// Wire detail: `ambig:kc_client_delete`.
     KcClientDelete,
+    /// Created-mode tenant-group ensure failed after the realm, the
+    /// realm-admin client and its stored secret already exist.
+    /// Wire detail: `ambig:kc_tenant_group_create`.
+    KcTenantGroupCreate,
 }
 
 impl std::fmt::Display for AmbiguousStage {
@@ -434,6 +438,7 @@ impl std::fmt::Display for AmbiguousStage {
             Self::KcClientScopeAttach => "kc_client_scope_attach",
             Self::KcClientSecretRotate => "kc_client_secret_rotate",
             Self::KcClientDelete => "kc_client_delete",
+            Self::KcTenantGroupCreate => "kc_tenant_group_create",
         };
         write!(f, "{AMBIG_PREFIX}{name}")
     }
