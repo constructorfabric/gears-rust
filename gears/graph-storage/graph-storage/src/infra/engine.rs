@@ -27,6 +27,7 @@ use crate::infra::projections::{
     node_ident_columns, type_id_columns, type_name_columns,
 };
 use crate::infra::storage::entity::{edge, gts_type, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::PgGraphStore;
 
 /// What a hop says when a dependency failed it. The dependency's own text is
@@ -159,7 +160,7 @@ async fn edge_type_ids(
     let rows = gts_type::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
+        .filter(Condition::all().add(gts_type::Column::GtsTypeId.among(names)))
         .project_all(runner, |query| {
             type_id_columns(query).into_model::<TypeId>()
         })
@@ -187,6 +188,23 @@ struct Incidence {
     over_edge_budget: bool,
 }
 
+/// The edges of one hop that touch the frontier, in the given direction.
+///
+/// The frontier is bound as one array (`= ANY($1)`, or `= $1` for a single
+/// seed), never as `IN ($1, ..., $N)`: a list whose length varies with the
+/// frontier makes every hop a distinct statement to the server, which defeats
+/// plan caching and fills `pg_stat_statements` with one entry per length.
+fn incidence(direction: Direction, frontier: &[i64]) -> Condition {
+    let condition = Condition::any();
+    match direction {
+        Direction::Outgoing => condition.add(edge::Column::SrcNodeId.among(frontier)),
+        Direction::Incoming => condition.add(edge::Column::DstNodeId.among(frontier)),
+        Direction::Either => condition
+            .add(edge::Column::SrcNodeId.among(frontier))
+            .add(edge::Column::DstNodeId.among(frontier)),
+    }
+}
+
 async fn live_edges(
     ctx: &StoreCtx<'_>,
     runner: &impl DBRunner,
@@ -194,36 +212,21 @@ async fn live_edges(
 ) -> Result<Incidence, GraphEngineError> {
     let type_ids = edge_type_ids(ctx, runner, req.edge_types.as_ref()).await?;
 
-    let mut incidence = Condition::any();
-    match req.direction {
-        Direction::Outgoing => {
-            incidence = incidence.add(edge::Column::SrcNodeId.is_in(req.frontier.clone()));
-        }
-        Direction::Incoming => {
-            incidence = incidence.add(edge::Column::DstNodeId.is_in(req.frontier.clone()));
-        }
-        Direction::Either => {
-            incidence = incidence
-                .add(edge::Column::SrcNodeId.is_in(req.frontier.clone()))
-                .add(edge::Column::DstNodeId.is_in(req.frontier.clone()));
-        }
-    }
-
     let mut select = edge::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(incidence)
+        .filter(incidence(req.direction, &req.frontier))
         .filter(Condition::all().add(edge::Column::DeletedAt.is_null()));
     if let Some(ids) = &type_ids {
         select =
-            select.filter(Condition::all().add(edge::Column::GtsEdgeTypeId.is_in(ids.clone())));
+            select.filter(Condition::all().add(edge::Column::GtsEdgeTypeId.among(ids.clone())));
     }
     // In the scan, not after it: an edge of another relation must not spend
-    // this hop's edge budget, nor reach a node that spends the walk's. `IN`
-    // never matches a NULL discriminator, which is the contract.
+    // this hop's edge budget, nor reach a node that spends the walk's.
+    // `= ANY` never matches a NULL discriminator, which is the contract.
     if let Some(discriminators) = &req.discriminators {
         select = select.filter(
-            Condition::all().add(edge::Column::Discriminator.is_in(discriminators.clone())),
+            Condition::all().add(edge::Column::Discriminator.among(discriminators.clone())),
         );
     }
     // One row past the budget, so the difference between "exactly the budget"
@@ -256,7 +259,7 @@ async fn live_edges(
     let visible: Vec<NodeIdent> = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::Id.is_in(endpoint_ids)))
+        .filter(Condition::all().add(node::Column::Id.among(endpoint_ids)))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(runner, |query| {
             node_ident_columns(query).into_model::<NodeIdent>()
@@ -272,7 +275,7 @@ async fn live_edges(
     let names = gts_type::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(gts_type::Column::Id.is_in(type_names)))
+        .filter(Condition::all().add(gts_type::Column::Id.among(type_names)))
         .project_all(runner, |query| {
             type_name_columns(query).into_model::<TypeName>()
         })
@@ -366,8 +369,8 @@ async fn degrees_of(
         return Ok((vec![0; reached.len()], true));
     }
     let incidence = Condition::any()
-        .add(edge::Column::SrcNodeId.is_in(reached.to_vec()))
-        .add(edge::Column::DstNodeId.is_in(reached.to_vec()));
+        .add(edge::Column::SrcNodeId.among(reached.to_vec()))
+        .add(edge::Column::DstNodeId.among(reached.to_vec()));
     let mut rows = edge::Entity::find()
         .secure()
         .scope_with(ctx.scope)
@@ -433,4 +436,38 @@ fn hop_truncation(req: &ExpandRequest, incidence: &Incidence) -> Option<Truncati
     }
     (incidence.reached.len() as u64 > u64::from(req.budget.max_frontier))
         .then_some(TruncationReason::FrontierCap)
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DbBackend, QueryFilter as _, QueryTrait as _};
+
+    use super::*;
+
+    /// The hop's statement must not change with the frontier's size: one
+    /// array parameter, the same text for two seeds or a thousand.
+    #[test]
+    fn a_hop_binds_its_frontier_as_one_array() {
+        for direction in [Direction::Outgoing, Direction::Incoming, Direction::Either] {
+            let render = |frontier: &[i64]| {
+                edge::Entity::find()
+                    .filter(incidence(direction, frontier))
+                    .build(DbBackend::Postgres)
+            };
+            let few = render(&[7, 8]);
+            let many = render(&(0..1000).collect::<Vec<_>>());
+            assert_eq!(
+                few.sql, many.sql,
+                "{direction:?}: the text varies with the frontier"
+            );
+            assert!(few.sql.contains("= ANY("), "{direction:?}: {}", few.sql);
+            assert!(!few.sql.contains(" IN ("), "{direction:?}: {}", few.sql);
+            let arms = if direction == Direction::Either { 2 } else { 1 };
+            assert_eq!(
+                many.values.map_or(0, |values| values.0.len()),
+                arms,
+                "{direction:?}: one parameter per incidence arm"
+            );
+        }
+    }
 }
