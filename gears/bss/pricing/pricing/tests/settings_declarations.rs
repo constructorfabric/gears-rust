@@ -372,10 +372,10 @@ impl Platform {
 }
 
 fn effective(name: &str, tenant: Uuid) -> GetEffectiveRequest {
-    GetEffectiveRequest {
-        key: SettingKey::parse(&key_of(name)).expect("a setting key"),
-        scope: format!("/tenants/{tenant}"),
-    }
+    GetEffectiveRequest::new(
+        SettingKey::parse(&key_of(name)).expect("a setting key"),
+        format!("/tenants/{tenant}"),
+    )
 }
 
 /// The settings are declared by the time pricing's own `init` runs: the manifest is admitted
