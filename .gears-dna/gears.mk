@@ -103,10 +103,13 @@ GEAR_PKG_DIRS ?= gears,libs
 #          <prefix>-<gear>, <prefix>-<gear>-sdk (e.g. bss-ledger).
 # Override with GEAR_NAME_REGEXP= for non-standard naming.
 GEAR_NAME_REGEXP ?= ^(?:(?:cf-gears-)?(?:[a-z]+-)?)?$(GEAR)(?:-sdk)?$$
-# Deferred (=): resolved only when a recipe uses it, so a missing cargo-gears
-# (before install-tools) does not print "no such command" while make parses.
+# Resolved on first use, then cached (the eval replaces GEAR_PKGS with its value),
+# so parsing never calls cargo gears and fmt/clippy/test share one lookup.
+# A missing cargo-gears or an empty match stops make: falling back to no -p
+# flags would silently check the whole workspace instead of the gear.
 ifdef GEAR
-  GEAR_PKGS = $(shell cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' -f cargo-flags)
+  _GEAR_PKGS_RESOLVE = $(if $(shell command -v cargo-gears 2>/dev/null),$(or $(shell cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' -f cargo-flags),$(error GEAR=$(GEAR): no package under $(GEAR_PKG_DIRS) matches GEAR_NAME_REGEXP)),$(error GEAR=$(GEAR) needs cargo-gears to find the gear's packages. Run: cargo install --locked cargo-gears@$(CARGO_GEARS_VERSION)))
+  GEAR_PKGS = $(eval GEAR_PKGS := $(_GEAR_PKGS_RESOLVE))$(GEAR_PKGS)
 endif
 
 # --- Derived variables ---

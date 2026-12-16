@@ -126,7 +126,10 @@ jobs:
               if not gear_pkg:
                   raise RuntimeError(f"Unable to resolve package metadata for scope {scope_rel}")
 
-              cmd = f"make GEAR={gear} gear-ci"
+              # Scope to every package under the gear's directory: the default
+              # GEAR_NAME_REGEXP matches only <gear> and <gear>-sdk, which would
+              # skip plugins nested in the gear (e.g. account-management/plugins/*).
+              cmd = f"make GEAR={gear} GEAR_PKG_DIRS={scope_rel} GEAR_NAME_REGEXP='.*' gear-ci"
 
               return scope_kind, gear, gear_pkg, cmd
 
