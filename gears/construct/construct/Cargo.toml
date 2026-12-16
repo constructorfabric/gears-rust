@@ -102,7 +102,7 @@ authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1
 graph-storage = { package = "cf-gears-graph-storage", path = "../../graph-storage/graph-storage", features = ["test-support"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # tests/gts_publication.rs admits the manifest through the real registry.
-types-registry = { workspace = true, features = ["test-util"] }
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry", features = ["test-util"] }
 cluster-sdk = { workspace = true, features = ["test-util"] }
 toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
 tower = { workspace = true, features = ["util"] }

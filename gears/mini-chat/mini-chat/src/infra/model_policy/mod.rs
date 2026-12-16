@@ -505,7 +505,7 @@ mod discovery_tests {
         gateway.get_policy_plugin().await.expect("the late plugin");
     }
 
-    #[toolkit_canonical_errors::resource_error("gts.cf.core.types_registry.entity.v1~")]
+    #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.core.types_registry.entity.v1~"))]
     struct RegistryError;
 
     fn is_unavailable(error: &DomainError) -> bool {
