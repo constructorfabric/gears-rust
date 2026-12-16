@@ -1,7 +1,7 @@
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::ConnectionTrait;
+use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseBackend};
 
-use super::run_schema;
+use super::{add_column, drop_column, run_schema};
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -9,6 +9,32 @@ pub struct Migration;
 const SESSIONS: &str = "gm_sync_sessions";
 const RUN_STATUS: &str = "gm_repo_sync_status";
 const SESSIONS_BY_REPO: &str = "idx_gm_sync_sessions_tenant_repo_created";
+
+fn session_columns(backend: DatabaseBackend) -> Result<[(&'static str, &'static str); 4], DbErr> {
+    match backend {
+        DatabaseBackend::Postgres | DatabaseBackend::MySql => Ok([
+            ("scope_json", "TEXT"),
+            ("since", "VARCHAR(64)"),
+            ("credential_key", "VARCHAR(255)"),
+            (
+                "credential_key_is_candidate",
+                "BOOLEAN NOT NULL DEFAULT FALSE",
+            ),
+        ]),
+        DatabaseBackend::Sqlite => Ok([
+            ("scope_json", "TEXT"),
+            ("since", "TEXT"),
+            ("credential_key", "TEXT"),
+            (
+                "credential_key_is_candidate",
+                "BOOLEAN NOT NULL DEFAULT FALSE",
+            ),
+        ]),
+        other => Err(DbErr::Custom(format!(
+            "migration has no DDL for database backend {other:?}"
+        ))),
+    }
+}
 
 const POSTGRES: &str = "
 CREATE TABLE IF NOT EXISTS gm_repo_sync_status (
@@ -20,6 +46,7 @@ CREATE TABLE IF NOT EXISTS gm_repo_sync_status (
     last_synced_at VARCHAR(64),
     credential_key VARCHAR(255),
     credential_key_pending VARCHAR(255),
+    scope_json TEXT,
     PRIMARY KEY (tenant_id, repo_full_name)
 );
 CREATE INDEX IF NOT EXISTS idx_gm_repo_sync_status_tenant_status
@@ -36,6 +63,7 @@ CREATE TABLE IF NOT EXISTS gm_repo_sync_status (
     last_synced_at VARCHAR(64),
     credential_key VARCHAR(255),
     credential_key_pending VARCHAR(255),
+    scope_json TEXT,
     PRIMARY KEY (tenant_id, repo_full_name),
     KEY idx_gm_repo_sync_status_tenant_status (tenant_id, status)
 );
@@ -51,15 +79,67 @@ CREATE TABLE IF NOT EXISTS gm_repo_sync_status (
     last_synced_at TEXT,
     credential_key TEXT,
     credential_key_pending TEXT,
+    scope_json TEXT,
     PRIMARY KEY (tenant_id, repo_full_name)
 );
 CREATE INDEX IF NOT EXISTS idx_gm_repo_sync_status_tenant_status
     ON gm_repo_sync_status (tenant_id, status);
 ";
 
+async fn copy_onto_last_session(
+    manager: &SchemaManager<'_>,
+    column: &str,
+    from: &str,
+    candidate: bool,
+) -> Result<(), DbErr> {
+    if !manager.has_column(RUN_STATUS, from).await? {
+        return Ok(());
+    }
+    let flag = if candidate {
+        ", credential_key_is_candidate = TRUE"
+    } else {
+        ""
+    };
+    manager
+        .get_connection()
+        .execute_unprepared(&format!(
+            "UPDATE {SESSIONS} SET {column} = (\
+                 SELECT r.{from} FROM {RUN_STATUS} r \
+                 WHERE r.tenant_id = {SESSIONS}.tenant_id \
+                 AND r.last_session_id = {SESSIONS}.id){flag} \
+             WHERE EXISTS (\
+                 SELECT 1 FROM {RUN_STATUS} r \
+                 WHERE r.tenant_id = {SESSIONS}.tenant_id \
+                 AND r.last_session_id = {SESSIONS}.id \
+                 AND r.{from} IS NOT NULL)"
+        ))
+        .await?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for (column, column_type) in session_columns(manager.get_database_backend())? {
+            add_column(manager, SESSIONS, column, column_type).await?;
+        }
+        if manager.has_column(RUN_STATUS, "credential_key").await? {
+            manager
+                .get_connection()
+                .execute_unprepared(&format!(
+                    "UPDATE {SESSIONS} SET credential_key = (\
+                         SELECT r.credential_key FROM {RUN_STATUS} r \
+                         WHERE r.tenant_id = {SESSIONS}.tenant_id \
+                         AND r.repo_full_name = {SESSIONS}.repo_full_name)"
+                ))
+                .await?;
+        }
+        copy_onto_last_session(manager, "credential_key", "credential_key_pending", true).await?;
+        copy_onto_last_session(manager, "scope_json", "scope_json", false).await?;
+        manager
+            .get_connection()
+            .execute_unprepared(&format!("DROP TABLE IF EXISTS {RUN_STATUS}"))
+            .await?;
         if !manager.has_index(SESSIONS, SESSIONS_BY_REPO).await? {
             manager
                 .create_index(
@@ -73,10 +153,6 @@ impl MigrationTrait for Migration {
                 )
                 .await?;
         }
-        manager
-            .get_connection()
-            .execute_unprepared(&format!("DROP TABLE IF EXISTS {RUN_STATUS}"))
-            .await?;
         Ok(())
     }
 
@@ -89,7 +165,8 @@ impl MigrationTrait for Migration {
             .get_connection()
             .execute_unprepared(&format!(
                 "INSERT INTO {RUN_STATUS} (tenant_id, repo_full_name, repo_id, status, \
-                     last_session_id, last_synced_at, credential_key, credential_key_pending) \
+                     last_session_id, last_synced_at, credential_key, credential_key_pending, \
+                     scope_json) \
                  SELECT r.tenant_id, r.repo_full_name, \
                      (SELECT s.repo_id FROM {SESSIONS} s WHERE {same_repo} \
                          AND s.repo_id IS NOT NULL {newest}), \
@@ -102,7 +179,9 @@ impl MigrationTrait for Migration {
                      (SELECT s.credential_key FROM {SESSIONS} s WHERE {same_repo} \
                          AND s.credential_key_is_candidate = FALSE {newest}), \
                      (SELECT CASE WHEN s.credential_key_is_candidate THEN s.credential_key END \
-                         FROM {SESSIONS} s WHERE {same_repo} AND {accepted} {newest}) \
+                         FROM {SESSIONS} s WHERE {same_repo} AND {accepted} {newest}), \
+                     (SELECT s.scope_json FROM {SESSIONS} s WHERE {same_repo} \
+                         AND {accepted} {newest}) \
                  FROM (SELECT DISTINCT s.tenant_id, s.repo_full_name FROM {SESSIONS} s \
                      WHERE {accepted}) r"
             ))
@@ -116,6 +195,9 @@ impl MigrationTrait for Migration {
                         .to_owned(),
                 )
                 .await?;
+        }
+        for (column, _) in session_columns(manager.get_database_backend())? {
+            drop_column(manager, SESSIONS, column).await?;
         }
         Ok(())
     }
