@@ -137,6 +137,11 @@ jobs:
               - 'Cargo.lock'
               - 'deny.toml'
               - 'osv-scanner.toml'
+              # The three non-Rust sources the osv-scanner step of the Security
+              # job scans: a change touching only one of them must run that gate.
+              - 'testing/requirements.txt'
+              - 'testing/e2e/requirements.txt'
+              - 'examples/event-broker-expense-reports/ui/package-lock.json'
             ci:
               - '.github/workflows/**'
               - '.github/actions/**'
