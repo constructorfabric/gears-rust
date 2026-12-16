@@ -57,6 +57,14 @@ pub use self::ResourceGroupApi as ResourceGroupClient;
 /// REST the generated client forwards the context's bearer token, so a context
 /// without one (a system actor built in code) is rejected as unauthenticated.
 ///
+/// # Resource ids over REST
+///
+/// The membership operations carry `resource_id` as a URL path segment. The
+/// generated client refuses an empty id, `.` and `..` with an `Internal` error
+/// before it sends anything: a proxy may collapse such a segment and route the
+/// request elsewhere. The in-process binding does not have this limit, so do
+/// not use these values as resource ids.
+///
 /// # Error envelope
 ///
 /// Per [ADR 0005][adr] every fallible method returns
@@ -169,6 +177,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// like a missing one.
     /// The UTF-8 byte length of `resource_id` must not exceed
     /// [`crate::MAX_MEMBERSHIP_RESOURCE_ID_BYTES`].
+    /// See "Resource ids over REST" on the trait for ids the REST client refuses.
     #[idempotency(NonIdempotentWrite)]
     async fn add_membership(
         &self,
@@ -186,6 +195,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// found as "already removed" must enumerate groups under a scope no wider
     /// than its membership `delete` scope, otherwise it reports success while the
     /// row remains.
+    /// See "Resource ids over REST" on the trait for ids the REST client refuses.
     #[idempotency(IdempotentWrite)]
     async fn remove_membership(
         &self,
@@ -198,6 +208,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// Remove links for one resource in one group under the membership delete scope.
     /// Matches the base GTS type and its descendants. Returns `NotFound` if no visible link matches.
     /// Implementations without family-aware deletion report `Unimplemented`.
+    /// See "Resource ids over REST" on the trait for ids the REST client refuses.
     #[idempotency(IdempotentWrite)]
     async fn remove_resource_memberships(
         &self,
