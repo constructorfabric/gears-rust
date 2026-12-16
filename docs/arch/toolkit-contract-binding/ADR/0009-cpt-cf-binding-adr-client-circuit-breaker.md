@@ -125,6 +125,10 @@ Every generated client has a per-attempt deadline, `ClientConfig::timeout`: 30 s
 call: there is no whole-call budget across the attempts and backoff delays of a `#[retryable]`
 call. The deadline is not sent to the server, neither as a REST header nor as gRPC `grpc-timeout`.
 
+`#[circuit_breaker(skip)]` does not lift the deadline. It only takes the call out of the breaker: a
+marked unary call (a long poll, for example) or stream open is still cut off at `timeout`, on REST
+and gRPC. A client whose long polls take longer needs a larger `timeout`.
+
 * **REST**: the `toolkit-http` timeout layer, set to `timeout`, bounds the connect and the wait
   for the response headers, so a timed-out attempt reaches the breaker as a timeout. The outer
   timer of `send_unary` (`timeout` plus the 50 ms grace above) also bounds the body. Both start
