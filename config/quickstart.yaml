@@ -204,6 +204,7 @@ gears:
       s2s_credentials:
         - client_id: "mini-chat"
           client_secret: "mini-chat-dev-secret"
+          bearer_token: "mini-chat-dev-s2s-token"
 
   static-authz-plugin:
     config:

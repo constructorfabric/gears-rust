@@ -8,7 +8,7 @@ use cluster_sdk::grpc::stubs::profile::{
 };
 use gts::GtsId;
 use process_fixture::wire::authenticate_response::Outcome;
-use process_fixture::wire::{AuthenticateResponse, Identity};
+use process_fixture::wire::{AuthenticateResponse, Failure, Identity};
 use process_fixture::{
     CALL, Core, LOG_RECHECK, STARTUP, VENDOR, capture_outcome, events, fixture_config,
 };
@@ -335,7 +335,6 @@ async fn authenticate_identities(core: &mut Core) -> Result<[Identity; 7]> {
         (C_TOKEN, C, TB, Some("user"), &[][..]),
         (A_TB_TOKEN, A, TB, Some("user"), &[][..]),
         (A_TYPED_TOKEN, A, TA, Some("service"), &[][..]),
-        (process_fixture::NIL, NIL_ID, NIL_ID, None, &[][..]),
         (BARRIER_TOKEN, BARRIER, TA, Some("service"), &[][..]),
     ] {
         let actual = process_fixture::authenticate(&mut grpc, core.request(token)).await?;
@@ -356,6 +355,25 @@ async fn authenticate_identities(core: &mut Core) -> Result<[Identity; 7]> {
         };
         identities.push(identity);
     }
+    // AuthN refuses a nil identity, so the policy's own nil-tenant deny is
+    // reached only by an identity built here, never by one it authenticated.
+    let nil = process_fixture::authenticate(&mut grpc, core.request(process_fixture::NIL)).await?;
+    core.check_confidential(&format!("{nil:?}"), "nil identity response")?;
+    assert_eq!(
+        nil,
+        AuthenticateResponse {
+            outcome: Some(Outcome::Failure(Failure::Internal.into())),
+        }
+    );
+    identities.insert(
+        5,
+        Identity {
+            subject_id: NIL_ID.into(),
+            subject_type: None,
+            subject_tenant_id: NIL_ID.into(),
+            token_scopes: Vec::new(),
+        },
+    );
     identities
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected seven static identities"))

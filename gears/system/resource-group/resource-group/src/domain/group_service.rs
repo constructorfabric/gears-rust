@@ -571,9 +571,9 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
     ) -> Result<Page<ResourceGroup>, DomainError> {
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3
         // IF request has JWT bearer token — the SecurityContext arrives here
-        // already authenticated by the API Gateway / AuthNResolverClient.
+        // already authenticated by the API Gateway / AuthNResolverApi.
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3a
-        // Authenticate via AuthNResolverClient → SecurityContext (performed
+        // Authenticate via AuthNResolverApi → SecurityContext (performed
         // upstream by the API Gateway; `ctx` carries the resulting subject).
         // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3a
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3b
