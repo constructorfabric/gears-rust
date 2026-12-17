@@ -3,7 +3,7 @@
 
 # Feature: Integration Read Port & Dual Authentication Modes
 
-- [ ] `p1` - **ID**: `cpt-cf-resource-group-featstatus-integration-auth`
+- [x] `p1` - **ID**: `cpt-cf-resource-group-featstatus-integration-auth`
 
 - [x] `p1` - `cpt-cf-resource-group-feature-integration-auth`
 
@@ -17,16 +17,16 @@
 - [2. Actor Flows (CDSL)](#2-actor-flows-cdsl)
   - [JWT Request to RG REST API](#jwt-request-to-rg-rest-api)
   - [In-Process Hierarchy Read by AuthZ Plugin](#in-process-hierarchy-read-by-authz-plugin)
-  - [MTLS Request from AuthZ Plugin (`p2` — deferred, not implemented yet)](#mtls-request-from-authz-plugin-p2--deferred-not-implemented-yet)
+  - [Platform-Plane Read from Another Process](#platform-plane-read-from-another-process)
   - [Plugin Gateway Routing](#plugin-gateway-routing)
 - [3. Processes / Business Logic (CDSL)](#3-processes--business-logic-cdsl)
   - [Tenant Scope Enforcement for Ownership-Graph Writes](#tenant-scope-enforcement-for-ownership-graph-writes)
-  - [Authentication Mode Decision (`p2` — deferred, not implemented yet)](#authentication-mode-decision-p2--deferred-not-implemented-yet)
+  - [Authentication Mode Decision](#authentication-mode-decision)
 - [4. States (CDSL)](#4-states-cdsl)
 - [5. Definitions of Done](#5-definitions-of-done)
   - [Integration Read Service](#integration-read-service)
   - [JWT Authentication Routing](#jwt-authentication-routing)
-  - [Dual Authentication Mode Routing (`p2` — deferred, not implemented yet)](#dual-authentication-mode-routing-p2--deferred-not-implemented-yet)
+  - [Dual Authentication Mode Routing](#dual-authentication-mode-routing)
   - [Tenant Scope Enforcement for Ownership-Graph Profile](#tenant-scope-enforcement-for-ownership-graph-profile)
   - [Unit Test Coverage for Integration Auth](#unit-test-coverage-for-integration-auth)
 - [6. Acceptance Criteria](#6-acceptance-criteria)
@@ -45,13 +45,13 @@
 
 ### 1.1 Overview
 
-Expose the integration read service (`ResourceGroupReadHierarchy`) for external consumers such as the AuthZ plugin, implement dual authentication modes (JWT with full AuthZ evaluation, MTLS with hierarchy-only bypass for AuthZ plugin), enforce tenant scope for ownership-graph profile, configure plugin gateway routing for vendor-specific providers, and store barrier as data in group metadata without enforcement.
+Expose the integration read service (`PlatformResourceGroupReadApi`) for external consumers such as the AuthZ plugin, implement dual authentication modes (JWT with full AuthZ evaluation on the tenant plane; the platform internal credential on the read-only platform plane, which bypasses AuthZ for platform consumers), enforce tenant scope for ownership-graph profile, configure plugin gateway routing for vendor-specific providers, and store barrier as data in group metadata without enforcement.
 
 ### 1.2 Purpose
 
 This feature bridges RG with the AuthZ ecosystem. The integration read port provides a stable, policy-agnostic data contract for hierarchy reads. Dual auth modes resolve the circular dependency between RG (needs AuthZ for its own endpoints) and AuthZ (needs RG for hierarchy data). Tenant scope enforcement ensures ownership-graph integrity for AuthZ-facing deployments.
 
-**Requirements**: `cpt-cf-resource-group-fr-integration-read-port`, `cpt-cf-resource-group-fr-jwt-auth`, `cpt-cf-resource-group-fr-tenant-scope-ownership-graph`, `cpt-cf-resource-group-fr-dual-auth-modes` _(p2 — deferred, not implemented yet)_
+**Requirements**: `cpt-cf-resource-group-fr-integration-read-port`, `cpt-cf-resource-group-fr-jwt-auth`, `cpt-cf-resource-group-fr-tenant-scope-ownership-graph`, `cpt-cf-resource-group-fr-dual-auth-modes`
 
 **Principles**: `cpt-cf-resource-group-principle-tenant-scope-ownership-graph`, `cpt-cf-resource-group-principle-barrier-as-data`
 
@@ -59,15 +59,15 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
 
 | Actor | Role in Feature |
 |-------|-----------------|
-| `cpt-cf-resource-group-actor-authz-plugin-consumer` | Reads hierarchy data via `ResourceGroupReadHierarchy` (in-process via `ClientHub`; MTLS path is `p2` — deferred / not implemented yet) |
-| `cpt-cf-resource-group-actor-instance-administrator` | Manages tenant hierarchy. _Configures MTLS settings: `p2` — deferred, not implemented yet._ |
+| `cpt-cf-resource-group-actor-authz-plugin-consumer` | Reads hierarchy data via `PlatformResourceGroupReadApi`: in process via `ClientHub`, or from another process over the platform-plane REST routes with the internal credential |
+| `cpt-cf-resource-group-actor-instance-administrator` | Manages tenant hierarchy. Provisions the platform internal credential through the deployment (`oop_http` `internal_auth`) |
 | `cpt-cf-resource-group-actor-tenant-administrator` | Operates within tenant scope; JWT-authenticated requests go through AuthZ |
 | `cpt-cf-resource-group-actor-apps` | General consumers using `ResourceGroupClient` via JWT |
 
 ### 1.4 References
 
 - **PRD**: [PRD.md](../PRD.md) — sections 5.7, 5.9, 3.3, 3.4
-- **Design**: [DESIGN.md](../DESIGN.md) — sections 3.2 (Integration Read Service), 3.3 (API Contracts, Integration Read), 3.6 (sequences: authz-rg-sql-split, auth-modes, mtls-authz-read, jwt-rg-request, e2e-authz-flow)
+- **Design**: [DESIGN.md](../DESIGN.md) — sections 3.2 (Integration Read Service), 3.3 (API Contracts, Integration Read), 3.4 (sequences: authz-rg-sql-split, auth-modes, mtls-authz-read (platform-plane read), jwt-rg-request, e2e-authz-flow)
 - **DECOMPOSITION**: [DECOMPOSITION.md](../DECOMPOSITION.md) entry 2.5
 - **Dependencies**: Features 0003, 0004 — hierarchy data, membership data
 - **Not applicable**: UX (backend API — no user interface); COMPL (internal platform gear — no regulatory data handling); OPS observability and rollout are managed at the gear infrastructure level (DESIGN §3.7 and platform runbooks); PERF targets are set at the system level in PRD.md NFR section.
@@ -94,7 +94,7 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
 2. [x] - `p1` - API Gateway: authenticate JWT via AuthNResolverClient → SecurityContext {subject_id, subject_tenant_id} - `inst-jwt-2`
 3. [x] - `p1` - RG domain service (`GroupService` / `MembershipService`): call PolicyEnforcer.access_scope(ctx, &resource_type, action, resource_id) (or `access_scope_with` when extra resource properties are sent) - `inst-jwt-3`
 4. [x] - `p1` - PolicyEnforcer → AuthZ Resolver: evaluate(EvaluationRequest) - `inst-jwt-4`
-5. [x] - `p1` - AuthZ plugin internally: call ResourceGroupReadHierarchy.list_group_depth() for tenant hierarchy resolution (in-process via `ClientHub` — bypasses AuthZ to break the circular dependency; the MTLS transport variant is `p2` — deferred, not implemented yet) - `inst-jwt-5`
+5. [x] - `p1` - AuthZ plugin internally: call PlatformResourceGroupReadApi.list_group_depth() for tenant hierarchy resolution (in process via `ClientHub`, or over the platform-plane REST routes from another process — bypasses AuthZ to break the circular dependency) - `inst-jwt-5`
 6. [x] - `p1` - AuthZ plugin: produce constraints (e.g., owner_tenant_id IN (...)) - `inst-jwt-6`
 7. [x] - `p1` - PolicyEnforcer: compile_to_access_scope() → AccessScope - `inst-jwt-7`
 8. [x] - `p1` - RG domain service: pass AccessScope to the repository, which applies it to the query via SecureORM (WHERE tenant_id IN (...)) - `inst-jwt-8`
@@ -110,49 +110,43 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
 **Actor**: `cpt-cf-resource-group-actor-authz-plugin-consumer`
 
 **Success Scenarios**:
-- AuthZ plugin reads hierarchy data via the in-process `ResourceGroupReadHierarchy` trait registered in `ClientHub`; AuthZ evaluation is bypassed by construction (the plugin cannot evaluate itself)
+- AuthZ plugin reads hierarchy data via the in-process `PlatformResourceGroupReadApi` trait registered in `ClientHub`; AuthZ evaluation is bypassed by construction (the plugin cannot evaluate itself)
 
 **Error Scenarios**:
 - Group not found (or inaccessible root) → domain not-found error surfaced by `RgReadService` (mirrors `GroupService::get_group_descendants` / `get_group_ancestors`, which perform a scope-aware preflight lookup and map missing/cross-tenant root to `GroupNotFound` → HTTP 404 on the REST path)
 - DB unavailable → infrastructure error surfaced via `DomainError::Database`
 
 **Steps**:
-1. [x] - `p1` - AuthZ plugin resolves `dyn ResourceGroupReadHierarchy` from `ClientHub` - `inst-plugin-read-1`
+1. [x] - `p1` - AuthZ plugin resolves `dyn PlatformResourceGroupReadApi` from `ClientHub` - `inst-plugin-read-1`
 2. [x] - `p1` - Plugin invokes `list_group_depth(system_ctx, group_id, query)` - `inst-plugin-read-2`
 3. [x] - `p1` - `RgReadService` delegates to `GroupService` unscoped read methods (`AccessScope::allow_all()`) — no AuthZ evaluation - `inst-plugin-read-3`
 4. [x] - `p1` - `GroupService` executes the closure-table query against the RG database - `inst-plugin-read-4`
 5. [x] - `p1` - **RETURN** `Page<ResourceGroupWithDepth>` — hierarchy rows with `tenant_id` per group and `metadata` (including `self_managed`); the same narrow trait also exposes `get_group`, `list_groups`, and `list_memberships` for single-group and membership reads, all resolved unscoped (bypassing `PolicyEnforcer`) - `inst-plugin-read-5`
 
-### MTLS Request from AuthZ Plugin (`p2` — deferred, not implemented yet)
+### Platform-Plane Read from Another Process
 
-- [ ] `p2` - **ID**: `cpt-cf-resource-group-flow-integration-auth-mtls-request`
-
-> **Status: `p2` — designed, not implemented yet.** Planned for a future
-> microservice deployment that splits the AuthZ plugin out of the RG
-> process. The current monolith uses the in-process flow above; do not
-> implement this path in the current iteration.
+- [x] `p2` - **ID**: `cpt-cf-resource-group-flow-integration-auth-platform-request`
 
 **Actor**: `cpt-cf-resource-group-actor-authz-plugin-consumer`
 
 **Success Scenarios**:
-- AuthZ plugin reads hierarchy data via MTLS-authenticated request, AuthZ evaluation bypassed
+- A platform consumer in another process (the tenant-resolver RG plugin, the AuthZ plane) reads hierarchy, groups or memberships through the generated `PlatformResourceGroupReadApiRestClient`; AuthZ evaluation is bypassed
 
 **Error Scenarios**:
-- Invalid client certificate → 403 Forbidden
-- Client CN not in allowed_clients → 403 Forbidden
-- Endpoint not in MTLS allowlist → 403 Forbidden
+- No internal credential, or one the server does not validate → 401 Unauthorized
+- A tenant bearer sent to a platform route → 401 Unauthorized (the plane's credential only)
+- The internal credential sent to a tenant route → 401 Unauthorized
+- A route outside the platform set → not served on the platform plane (the tenant routes require a bearer)
 
 **Steps**:
-1. [ ] - `p2` - AuthZ plugin sends GET /api/resource-group/v1/groups/{group_id}/hierarchy with MTLS client certificate - `inst-mtls-1`
-2. [ ] - `p2` - RG Gateway: extract client certificate from TLS handshake - `inst-mtls-2`
-3. [ ] - `p2` - Validate certificate against trusted CA bundle (ca_cert): chain, expiration, revocation - `inst-mtls-3`
-4. [ ] - `p2` - Match client identity (certificate CN/SAN) against allowed_clients list - `inst-mtls-4`
-5. [ ] - `p2` - **IF** client not in allowed_clients → **RETURN** 403 Forbidden - `inst-mtls-5`
-6. [ ] - `p2` - Check endpoint against allowed_endpoints allowlist (method + path) - `inst-mtls-6`
-7. [ ] - `p2` - **IF** endpoint not in allowlist → **RETURN** 403 Forbidden - `inst-mtls-7`
-8. [ ] - `p2` - Create system SecurityContext (no AuthZ evaluation — trusted system principal) - `inst-mtls-8`
-9. [ ] - `p2` - RG Hierarchy Service: execute list_group_depth(system_ctx, group_id, query) directly - `inst-mtls-9`
-10. [ ] - `p2` - **RETURN** Page<ResourceGroupWithDepth> — hierarchy data with tenant_id per group, metadata including `self_managed` - `inst-mtls-10`
+1. [x] - `p2` - Consumer calls a `PlatformResourceGroupReadApi` method; the generated client discards the context value and attaches the process's internal credential (`X-ToolKit-Internal-Token`) - `inst-platform-1`
+2. [x] - `p2` - Consumer sends one of the platform routes: `GET /resource-group/v1/platform/groups`, `/groups/{group_id}`, `/groups/{group_id}/descendants`, `/groups/{group_id}/ancestors` or `/memberships` - `inst-platform-2`
+3. [x] - `p2` - Route-auth stack: the route is `platform_authenticated`; validate the internal credential into a `PlatformSecurityContext`, refuse a tenant bearer - `inst-platform-3`
+4. [x] - `p2` - **IF** the credential is missing or invalid → **RETURN** 401 Unauthorized - `inst-platform-4`
+5. [x] - `p2` - Handler calls `RgReadService` (unscoped, `AccessScope::allow_all()`, no `PolicyEnforcer`) with the parsed `OData` query - `inst-platform-5`
+6. [x] - `p2` - **RETURN** the page or group as RFC 9457-mapped JSON; the client restores the same `CanonicalError` on failure - `inst-platform-6`
+
+Admission is all-or-nothing: any workload holding the internal credential may call every platform route, as for AuthZ resolver's `/evaluate`. See DESIGN `cpt-cf-resource-group-seq-auth-modes` for the reason.
 
 ### Plugin Gateway Routing
 
@@ -164,7 +158,7 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
 - Read request routed to built-in provider or vendor-specific plugin based on configuration
 
 **Steps**:
-1. [x] - `p1` - Integration read request arrives via ResourceGroupReadHierarchy trait - `inst-plugin-1`
+1. [x] - `p1` - Integration read request arrives via PlatformResourceGroupReadApi trait - `inst-plugin-1`
 2. [x] - `p1` - RG Gear resolves configured provider from gear config - `inst-plugin-2`
 3. [x] - `p1` - **IF** built-in provider configured - `inst-plugin-3`
    1. [x] - `p1` - Route to local persistence path: execute query against RG database - `inst-plugin-3a`
@@ -191,27 +185,25 @@ This feature bridges RG with the AuthZ ecosystem. The integration read port prov
 5. [x] - `p1` - **IF** tenant-incompatible → **RETURN** TenantIncompatibility with tenant details - `inst-tenant-enforce-5`
 6. [x] - `p1` - **RETURN** pass - `inst-tenant-enforce-6`
 
-### Authentication Mode Decision (`p2` — deferred, not implemented yet)
+### Authentication Mode Decision
 
-- [ ] `p2` - **ID**: `cpt-cf-resource-group-algo-integration-auth-auth-mode-decision`
+- [x] `p2` - **ID**: `cpt-cf-resource-group-algo-integration-auth-auth-mode-decision`
 
-> **Status: `p2` — applies only when the deferred MTLS path lands in a
-> future microservice deployment. The current monolith only handles the
-> JWT branch (and the in-process plugin read path which does not flow
-> through this decision).**
+The route's declared plane selects the credential (`OperationBuilder`
+`.authenticated()` or `.platform_authenticated()`); the ToolKit route-auth stack
+applies it before the handler runs.
 
 **Input**: Incoming request with authentication credentials
 
-**Output**: Authentication mode (JWT or MTLS) and resulting SecurityContext
+**Output**: Authentication mode (tenant JWT or platform credential) and resulting context
 
 **Steps**:
-1. [ ] - `p2` - Inspect request for authentication method - `inst-auth-decide-1`
-2. [ ] - `p2` - **IF** request has MTLS client certificate - `inst-auth-decide-2`
-   1. [ ] - `p2` - Verify certificate against CA bundle - `inst-auth-decide-2a`
-   2. [ ] - `p2` - Match CN against allowed_clients - `inst-auth-decide-2b`
-   3. [ ] - `p2` - Check endpoint in MTLS allowlist - `inst-auth-decide-2c`
-   4. [ ] - `p2` - **IF** all checks pass → create system SecurityContext, skip AuthZ → **RETURN** MTLS mode - `inst-auth-decide-2d`
-   5. [ ] - `p2` - **ELSE** → **RETURN** 403 Forbidden - `inst-auth-decide-2e`
+1. [x] - `p2` - Look up the matched route's plane - `inst-auth-decide-1`
+2. [x] - `p2` - **IF** the route is a platform-plane route (`/resource-group/v1/platform/...`) - `inst-auth-decide-2`
+   1. [x] - `p2` - Refuse a request presenting a tenant bearer - `inst-auth-decide-2a`
+   2. [x] - `p2` - Validate `X-ToolKit-Internal-Token` with the configured internal authenticator - `inst-auth-decide-2b`
+   3. [x] - `p2` - **IF** valid → insert `PlatformSecurityContext`, skip AuthZ → **RETURN** platform mode - `inst-auth-decide-2c`
+   4. [x] - `p2` - **ELSE** → **RETURN** 401 Unauthorized - `inst-auth-decide-2d`
 3. [x] - `p1` - **IF** request has JWT bearer token - `inst-auth-decide-3`
    1. [x] - `p1` - Authenticate via AuthNResolverClient → SecurityContext - `inst-auth-decide-3a`
    2. [x] - `p1` - Run PolicyEnforcer.access_scope() → AccessScope - `inst-auth-decide-3b`
@@ -228,7 +220,7 @@ Not applicable. This feature configures authentication routing and integration r
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-dod-integration-auth-read-service`
 
-The system **MUST** implement an Integration Read Service that exposes `ResourceGroupReadHierarchy` via ClientHub for in-process plugin consumers (AuthZ resolver plugin, tenant-resolver RG plugin, in-process AuthZ PDP).
+The system **MUST** implement an Integration Read Service that exposes `PlatformResourceGroupReadApi` to plugin consumers (AuthZ resolver plugin, tenant-resolver RG plugin, AuthZ PDP): via ClientHub in process, and over the platform-plane REST routes from another process.
 
 **Required behavior**:
 - Expose `list_group_depth(ctx, group_id, query)` returning `Page<ResourceGroupWithDepth>` with hierarchy data including `tenant_id` per group and `metadata` (including `self_managed` for applicable types)
@@ -239,7 +231,7 @@ The system **MUST** implement an Integration Read Service that exposes `Resource
 - Responses are policy-agnostic: no AuthZ decisions, no SQL fragments, no constraint objects
 - Plugin gateway routing: resolve configured provider (built-in vs vendor-specific), delegate with SecurityContext passthrough
 - In-process mode (monolith): direct ClientHub call, no network auth needed
-- Out-of-process mode (microservices): MTLS-authenticated remote call _(p2 — deferred, not implemented yet)_
+- Out-of-process mode: the generated REST client over `/resource-group/v1/platform/...`, authenticated by the platform internal credential
 - SecurityContext propagated without policy interpretation across gateway layer
 
 **Implements**:
@@ -267,34 +259,27 @@ The system **MUST** authenticate every public RG REST/gRPC endpoint via JWT and 
 **Touches**:
 - API: all RG REST endpoints (JWT)
 
-### Dual Authentication Mode Routing (`p2` — deferred, not implemented yet)
+### Dual Authentication Mode Routing
 
-- [ ] `p2` - **ID**: `cpt-cf-resource-group-dod-integration-auth-dual-auth`
+- [x] `p2` - **ID**: `cpt-cf-resource-group-dod-integration-auth-dual-auth`
 
-> **Status: `p2` — designed, not implemented yet.** Planned for the
-> future microservice split. Do not implement in the current iteration.
+The system **MUST** serve, besides the JWT tenant plane, a read-only platform
+plane for consumers outside the RG process.
 
-The system **WILL** additionally implement an MTLS authentication mode in the RG gateway when the AuthZ plugin is split out of the RG process.
-
-**MTLS mode (hierarchy endpoint only)**:
-- Verify client certificate against trusted CA bundle
-- Match client CN/SAN against `allowed_clients` configuration
-- Check endpoint against `allowed_endpoints` allowlist (only `GET /groups/{group_id}/hierarchy`)
-- All other endpoints return 403 Forbidden in MTLS mode
-- Bypass AuthZ evaluation entirely — trusted system principal
-- Create system SecurityContext for RG service call
-
-**MTLS configuration**:
-- `ca_cert`: path to trusted CA bundle
-- `allowed_clients`: list of allowed client CNs (e.g., `authz-resolver-plugin`)
-- `allowed_endpoints`: list of method+path pairs (e.g., `GET /api/resource-group/v1/groups/{group_id}/hierarchy`)
+**Platform plane (read-only, internal)**:
+- Routes: `GET /resource-group/v1/platform/groups`, `/groups/{group_id}`, `/groups/{group_id}/descendants`, `/groups/{group_id}/ancestors`, `/memberships`
+- Declared `platform_authenticated`: only a validated internal credential is admitted; a tenant bearer is refused, and the internal credential is refused on every tenant route
+- Bypass AuthZ evaluation entirely: the reads run unscoped through `RgReadService`
+- All-or-nothing: any workload holding the internal credential may call every platform route (as AuthZ resolver's `/evaluate`); the platform callers need all five reads
+- Not exposed at the gateway edge
+- A certificate-bound (MTLS) credential is a deployment option of the internal credential, not a separate route
 
 **Implements**:
-- `cpt-cf-resource-group-flow-integration-auth-mtls-request` _(p2)_
-- `cpt-cf-resource-group-algo-integration-auth-auth-mode-decision` _(p2)_
+- `cpt-cf-resource-group-flow-integration-auth-platform-request`
+- `cpt-cf-resource-group-algo-integration-auth-auth-mode-decision`
 
 **Touches**:
-- API: `GET /api/resource-group/v1/groups/{group_id}/hierarchy` (additionally over MTLS)
+- API: `/resource-group/v1/platform/...` (platform plane)
 
 ### Tenant Scope Enforcement for Ownership-Graph Profile
 
@@ -320,29 +305,29 @@ The system **MUST** enforce tenant-hierarchy-compatible writes in ownership-grap
 - [x] `p1` - **ID**: `cpt-cf-resource-group-dod-testing-integration-auth`
 
 In-source `#[cfg(test)]` tests covering auth-mode decision and tenant-scope enforcement:
-- Auth mode decision: JWT path dispatches to PolicyEnforcer (`p1`); MTLS path bypasses AuthZ with system SecurityContext (`p2` — deferred, not implemented yet)
-- MTLS validation (`p2` — deferred, not implemented yet): valid CN in allowed_clients passes; unknown CN returns 403; expired certificate returns 403; endpoint not in allowlist returns 403
+- Auth mode decision: JWT path dispatches to PolicyEnforcer (`p1`); platform path bypasses AuthZ with a `PlatformSecurityContext` (`p2`)
+- Platform credential (`resource-group/tests/rest_contract_test.rs`): valid internal credential is admitted; a missing or wrong one returns 401; a tenant bearer on a platform route returns 401; the internal credential on a tenant route returns 401
 - Tenant-scope enforcement: compatible tenant passes; incompatible tenant returns TenantIncompatibility; platform-admin provisioning exception bypasses caller scope but enforces data invariants
 - Integration read service: policy-agnostic response (no AuthZ fields in output); plugin gateway routes to built-in vs vendor-specific provider
 
 ## 6. Acceptance Criteria
 
-- [x] AuthZ plugin resolves `dyn ResourceGroupReadHierarchy` from ClientHub and successfully calls `list_group_depth`
-- [x] In-process PDP resolves `dyn ResourceGroupReadHierarchy` and calls `get_group(ctx, id)` for scope-existence checks, resolved unscoped (no `PolicyEnforcer` re-entry)
+- [x] AuthZ plugin resolves `dyn PlatformResourceGroupReadApi` from ClientHub and successfully calls `list_group_depth`
+- [x] In-process PDP resolves `dyn PlatformResourceGroupReadApi` and calls `get_group(ctx, id)` for scope-existence checks, resolved unscoped (no `PolicyEnforcer` re-entry)
 - [x] In-process PDP calls `list_memberships(ctx, query)` with a subject-scoped filter (`resource_id eq '<subject_id>'`) for group-membership resolution, resolved unscoped
 - [x] Integration read responses include `tenant_id` per group and `metadata` (including `self_managed`) but no AuthZ decision fields
 - [x] JWT request to any RG endpoint goes through AuthN → AuthZ (PolicyEnforcer) → AccessScope → SecureORM pipeline
-- [ ] _(p2 — deferred, not implemented yet)_ MTLS request to `/groups/{group_id}/hierarchy` bypasses AuthZ and returns hierarchy data
-- [ ] _(p2 — deferred, not implemented yet)_ MTLS request to any other endpoint (e.g., `POST /groups`) returns 403 Forbidden
-- [ ] _(p2 — deferred, not implemented yet)_ MTLS request with invalid certificate returns 403 Forbidden
-- [ ] _(p2 — deferred, not implemented yet)_ MTLS request with valid certificate but client CN not in allowed_clients returns 403 Forbidden
+- [x] Platform-plane request to `/resource-group/v1/platform/groups/{group_id}/descendants` with the internal credential bypasses AuthZ and returns hierarchy data
+- [x] The internal credential on a tenant route (e.g., `GET /resource-group/v1/groups/{group_id}`) returns 401 Unauthorized
+- [x] Platform-plane request without the internal credential, or with an invalid one, returns 401 Unauthorized
+- [x] A tenant bearer on a platform-plane route returns 401 Unauthorized
 - [x] Plugin gateway routes to built-in provider by default; routes to vendor-specific plugin when configured
 - [x] SecurityContext is passed through gateway to provider without policy interpretation
 - [x] Parent-child edge in ownership-graph profile with incompatible tenants is rejected with TenantIncompatibility
 - [x] Platform-admin provisioning call bypasses caller tenant scoping but still validates data invariants
 - [x] Group with `metadata.self_managed = true` is stored and returned in API responses — RG does not filter based on barrier
-- [x] In monolith deployment, AuthZ plugin uses ClientHub direct call (no MTLS needed)
-- [ ] _(p2 — deferred, not implemented yet)_ In microservice deployment, AuthZ plugin uses MTLS-authenticated remote call to hierarchy endpoint
+- [x] In a single process, AuthZ plugin uses ClientHub direct call (no network credential)
+- [x] From another process, platform consumers use the generated `PlatformResourceGroupReadApiRestClient` over the platform-plane routes (verified over TCP in one process; the multi-process test is open in [#6289](https://github.com/constructorfabric/gears-rust/issues/6289))
 
 ---
 
@@ -350,16 +335,12 @@ In-source `#[cfg(test)]` tests covering auth-mode decision and tenant-scope enfo
 
 ### Auth Mode Decision
 
-> TC-AUTH-01..04 are scoped to the deferred MTLS path (`p2` — not
-> implemented yet) and are kept here as a forward-looking specification.
-> Only TC-AUTH-05 and TC-AUTH-06 must pass in the current iteration.
-
 | TC | Priority | Scenario | Assert |
 |----|----------|----------|--------|
-| TC-AUTH-01 | `p2` (deferred) | Request with valid MTLS cert + CN in allowed_clients + endpoint in allowlist | system SecurityContext created, AuthZ bypassed |
-| TC-AUTH-02 | `p2` (deferred) | Request with valid MTLS cert but CN not in allowed_clients | Returns 403 Forbidden |
-| TC-AUTH-03 | `p2` (deferred) | Request with expired MTLS certificate | Returns 403 Forbidden |
-| TC-AUTH-04 | `p2` (deferred) | MTLS request to endpoint not in allowed_endpoints | Returns 403 Forbidden |
+| TC-AUTH-01 | `p2` | Platform route with a valid internal credential | `PlatformSecurityContext` created, AuthZ bypassed |
+| TC-AUTH-02 | `p2` | Platform route without the internal credential, or with a wrong one | Returns 401 Unauthorized |
+| TC-AUTH-03 | `p2` | Platform route with a tenant bearer | Returns 401 Unauthorized |
+| TC-AUTH-04 | `p2` | Tenant route with the internal credential only | Returns 401 Unauthorized |
 | TC-AUTH-05 | `p1` | Request with JWT bearer token | AuthNResolverClient called, PolicyEnforcer evaluated |
 | TC-AUTH-06 | `p1` | Request with no credentials | Returns 401 Unauthorized |
 
@@ -379,7 +360,7 @@ In-source `#[cfg(test)]` tests covering auth-mode decision and tenant-scope enfo
 |----|----------|--------|
 | TC-READ-01 | `list_group_depth` response | Contains `tenant_id` and `metadata` per group; no AuthZ decision fields |
 | TC-READ-02 | Plugin gateway with built-in provider configured | Routes to local persistence path |
-| TC-READ-03 | Plugin gateway with vendor-specific provider configured | Delegates to the vendor's `dyn ResourceGroupReadHierarchy` implementation |
+| TC-READ-03 | Plugin gateway with vendor-specific provider configured | Delegates to the vendor's `dyn PlatformResourceGroupReadApi` implementation |
 
 ---
 

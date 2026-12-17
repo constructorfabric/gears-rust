@@ -36,7 +36,8 @@ use crate::domain::kc::KcAdminClient;
 use crate::domain::kc::factory::{KeycloakAdminClientFactory, SecretSource, TOKEN_PATH_TEMPLATE};
 use crate::domain::kc::transport::truncate_2kb;
 use crate::domain::kc_provisioning::{
-    PROVISIONING_TENANT_ID_ATTR, ambiguous_from_kc_error, encode_component,
+    PROVISIONING_TENANT_ID_ATTR, ambiguous_from_kc_error, attach_default_client_scope,
+    encode_component, list_client_scopes,
 };
 use crate::domain::metadata_codec::{MetadataCodec, RealmBinding, TenantIdpMetadataV1};
 use crate::domain::ports::metrics::{
@@ -177,6 +178,11 @@ struct GroupRep {
 struct ClientRep {
     id: Uuid,
 }
+
+/// Keycloak's built-in client scope for the Admin REST API. Since Keycloak
+/// 26.8.2 (CVE-2026-19688) the Admin REST API answers 401 to a token without
+/// it. Older releases have no such scope and need none.
+const KC_ADMIN_API_SCOPE: &str = "kc-admin-api";
 
 /// Subset of Keycloak's `UserRepresentation` for the service-account-user
 /// endpoint (`GET .../clients/{uuid}/service-account-user`).
@@ -1397,7 +1403,8 @@ impl TenantFacade {
     /// (1) probes that the realm DOES NOT already exist (validation; if it
     /// does, that is a [`PluginError::CreatedRealmExists`] which Phase 15
     /// maps to `CleanFailure`), (2) creates the realm via the bootstrap
-    /// admin, (3) creates the per-realm admin client + grants its service
+    /// admin, (3) creates the per-realm admin client, gives it Keycloak's
+    /// `kc-admin-api` client scope when the realm has one, and grants its service
     /// account the minimum per-realm `realm-management` roles, (4) reads
     /// back the generated `client_secret`, (5) persists it to `OpenBao` under
     /// the templated `SecretRef`, (6) finally uses the realm-admin to
@@ -1454,6 +1461,20 @@ impl TenantFacade {
             })
             .await?;
 
+        // Step 3b: give the realm-admin client the `kc-admin-api` scope, so
+        // Keycloak 26.8.2+ accepts its tokens on the Admin REST API (step 7
+        // and every later realm-admin call). Wrapped on its own: a 401 retry
+        // must not re-run the client create; the attach itself is idempotent.
+        // Classified after the wrapper, so a 401 reaches it and a second 401
+        // or a transport failure still ends ambiguous.
+        self.kc_factory
+            .with_reactive_401_bootstrap(|bootstrap| async move {
+                self.attach_admin_api_scope(&bootstrap, &parsed.realm_name, admin_client_uuid)
+                    .await
+            })
+            .await
+            .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcClientScopeAttach, e))?;
+
         // Step 4: grant the realm-admin client's service account the minimum
         // per-realm `realm-management` roles (PRD "Administrator Credentials" least-privilege
         // table for the per-realm admin).
@@ -1462,7 +1483,8 @@ impl TenantFacade {
                 self.grant_realm_admin_roles(&bootstrap, &parsed.realm_name, admin_client_uuid)
                     .await
             })
-            .await?;
+            .await
+            .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcRoleMapping, e))?;
 
         // Step 5: read back the generated `client_secret` so it can be
         // persisted to OpenBao for subsequent realm-admin token exchanges.
@@ -1476,7 +1498,8 @@ impl TenantFacade {
                 )
                 .await
             })
-            .await?;
+            .await
+            .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcClientSecretRead, e))?;
 
         // Step 6: persist the secret under the templated SecretRef. Anything
         // after this is "KC fully succeeded but OpenBao path may or may not
@@ -1516,7 +1539,11 @@ impl TenantFacade {
         // OpenBao) and ensure the per-tenant group structure exists.
         // Wrapped in reactive-401 — the OpenBao-backed secret may
         // have been rotated by an operator since the most recent
-        // realm-admin token was cached.
+        // realm-admin token was cached. The realm, the client and the
+        // stored secret exist by now, so a failure here, a 4xx included,
+        // is ambiguous, not clean. Steps 4 and 5 classify after their
+        // wrappers for the same reason: a token-endpoint error escapes
+        // the closure's own classification.
         let realm_admin_source = SecretSource::OpenBaoRef(secret_ref);
         let tenant_group_id = self
             .kc_factory
@@ -1529,7 +1556,8 @@ impl TenantFacade {
                         .await
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcTenantGroupCreate, e))?;
 
         // NOTE: `parsed.admin_user_id` is intentionally not acted upon in
         // Created mode. v1: bind only in Shared mode (DESIGN bump required
@@ -1833,6 +1861,35 @@ impl TenantFacade {
             AmbiguousStage::KcClientCreate,
         )
         .await
+    }
+
+    /// Attach Keycloak's `kc-admin-api` client scope to the realm-admin
+    /// client as a default scope. A realm without that scope needs none, and
+    /// the step is skipped. Errors come back bare, a 401 included, so the
+    /// caller's reactive-401 wrapper can retry before it tags them
+    /// [`AmbiguousStage::KcClientScopeAttach`].
+    async fn attach_admin_api_scope(
+        &self,
+        bootstrap: &KcAdminClient,
+        realm_name: &str,
+        admin_client_uuid: Uuid,
+    ) -> Result<(), PluginError> {
+        let realm_url = format!(
+            "{}admin/realms/{}",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+        );
+        let scopes = list_client_scopes(bootstrap, &realm_url).await?;
+        let Some(scope) = scopes.into_iter().find(|s| s.name == KC_ADMIN_API_SCOPE) else {
+            tracing::info!(
+                target: "keycloak_idp_plugin.provision",
+                realm = %realm_name,
+                client_uuid = %admin_client_uuid,
+                "realm has no '{KC_ADMIN_API_SCOPE}' client scope; attach skipped"
+            );
+            return Ok(());
+        };
+        attach_default_client_scope(bootstrap, &realm_url, admin_client_uuid, scope.id).await
     }
 
     /// Find the realm-management client's UUID + the realm-admin SA user's

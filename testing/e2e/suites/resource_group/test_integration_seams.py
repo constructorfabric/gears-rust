@@ -93,14 +93,16 @@ async def test_former_type_catalogue_routes_are_gone(
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
         h = rg_headers
         base = _removed_types(rg_base_url)
-        for method, url, body in [
-            ("GET", base, None),
-            ("POST", base, {"code": code, "can_be_root": True}),
-            ("GET", f"{base}/{code}", None),
-            ("PUT", f"{base}/{code}", {"can_be_root": True}),
-            ("DELETE", f"{base}/{code}", None),
+        # Send no body. A 404/405 can leave it unread, so the server may close
+        # the connection as the client reuses it for the next request.
+        for method, url in [
+            ("GET", base),
+            ("POST", base),
+            ("GET", f"{base}/{code}"),
+            ("PUT", f"{base}/{code}"),
+            ("DELETE", f"{base}/{code}"),
         ]:
-            r = await c.request(method, url, headers=h, json=body)
+            r = await c.request(method, url, headers=h)
             assert r.status_code in (404, 405), (
                 f"{method} {url}: expected the route to be gone, got "
                 f"{r.status_code} {r.text}"

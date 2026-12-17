@@ -44,8 +44,8 @@ oop_http:
   # (config/mod.rs:189; gears/system/event-broker/event-broker-server/src/composition.rs:121-122).
   auth_disabled: false
   # The largest request body and the longest a request on the gear's routes
-  # may take; both must be positive (config/mod.rs:170,
-  # libs/toolkit/src/runtime/oop_serve.rs:81-112, `OopRequestLimits`).
+  # may take; both must be positive (`OopHttpConfig::request_limits`,
+  # libs/toolkit/src/runtime/oop_serve.rs, `OopRequestLimits`).
   request_limits:
     body_limit_bytes: 16777216
     request_timeout: 30s

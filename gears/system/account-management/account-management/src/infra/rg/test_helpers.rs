@@ -1,33 +1,24 @@
 //! Test helpers shared across crate-internal integration tests for the
-//! Resource Group SDK adapter. Promoted to `pub(crate)` (compiled
-//! under `#[cfg(test)]` only) so service-level tests in
+//! Resource Group SDK adapter. Promoted to `pub(crate)` (compiled under
+//! `#[cfg(test)]` only) so service-level tests in
 //! `domain/tenant/service/service_tests.rs` can wire the production
-//! [`super::RgResourceOwnershipChecker`] against a slow / empty fake
-//! without re-stubbing the full ~15-method `ResourceGroupClient`
-//! trait at every call site. The in-file fakes inside
-//! `super::checker::tests` exercise the checker in isolation; this
-//! gear exists for the cross-gear integration use case.
+//! [`super::RgResourceOwnershipChecker`] against a slow fake. The in-file
+//! fake inside `super::checker::tests` exercises the checker in isolation.
 
 #![cfg(test)]
 
 use std::time::Duration;
 
 use async_trait::async_trait;
-use resource_group_sdk::{
-    CreateGroupRequest, ResourceGroup, ResourceGroupClient, ResourceGroupMembership,
-    ResourceGroupWithDepth, UpdateGroupRequest,
-};
+use resource_group_sdk::ResourceGroupTenantOwnership;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_odata::{ODataQuery, Page};
-use toolkit_security::SecurityContext;
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
-/// Minimal `ResourceGroupClient` fake whose `list_groups` sleeps for
-/// `delay` before returning an empty page. Any other trait method is
-/// `unreachable!()` — service-level integration tests exercise only
-/// the soft-delete probe path. Use with
-/// `#[tokio::test(start_paused = true)]` to verify the production
-/// timeout boundary fires deterministically.
+/// Minimal `ResourceGroupTenantOwnership` fake whose answer comes after
+/// `delay` and reports no blocking group. Use with
+/// `#[tokio::test(start_paused = true)]` to verify the production timeout
+/// boundary fires deterministically.
 pub struct SlowRgClient {
     pub delay: Duration,
 }
@@ -39,79 +30,13 @@ impl SlowRgClient {
 }
 
 #[async_trait]
-impl ResourceGroupClient for SlowRgClient {
-    async fn create_group(
+impl ResourceGroupTenantOwnership for SlowRgClient {
+    async fn has_blocking_groups(
         &self,
-        _ctx: &SecurityContext,
-        _request: CreateGroupRequest,
-    ) -> Result<ResourceGroup, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_group(
-        &self,
-        _ctx: &SecurityContext,
-        _id: Uuid,
-    ) -> Result<ResourceGroup, CanonicalError> {
-        unreachable!()
-    }
-    async fn list_groups(
-        &self,
-        _ctx: &SecurityContext,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroup>, CanonicalError> {
+        _ctx: &PlatformSecurityContext,
+        _tenant_id: Uuid,
+    ) -> Result<bool, CanonicalError> {
         tokio::time::sleep(self.delay).await;
-        Ok(Page::empty(1))
-    }
-    async fn update_group(
-        &self,
-        _ctx: &SecurityContext,
-        _id: Uuid,
-        _request: UpdateGroupRequest,
-    ) -> Result<ResourceGroup, CanonicalError> {
-        unreachable!()
-    }
-    async fn delete_group(&self, _ctx: &SecurityContext, _id: Uuid) -> Result<(), CanonicalError> {
-        unreachable!()
-    }
-    async fn get_group_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
-        unreachable!()
-    }
-    async fn get_group_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
-        unreachable!()
-    }
-    async fn add_membership(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _resource_type: &str,
-        _resource_id: &str,
-    ) -> Result<ResourceGroupMembership, CanonicalError> {
-        unreachable!()
-    }
-    async fn remove_membership(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _resource_type: &str,
-        _resource_id: &str,
-    ) -> Result<(), CanonicalError> {
-        unreachable!()
-    }
-    async fn list_memberships(
-        &self,
-        _ctx: &SecurityContext,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
-        unreachable!()
+        Ok(false)
     }
 }

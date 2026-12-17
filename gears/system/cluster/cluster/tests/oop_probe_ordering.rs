@@ -232,14 +232,12 @@ async fn await_status(addr: SocketAddr, path: &str, want: u16, timeout: Duration
 
 /// Poll `path` until it answers `want` **and** the body satisfies `accept`.
 ///
-/// The body predicate is not a convenience. `RestHealthcheckRegistry::report`
-/// caches its aggregate for `REPORT_CACHE_TTL` (2 s, `healthcheck.rs:217`) and
-/// `/readyz` and `/health` both read through that cache, so a probe polled *before*
-/// the router composed keeps serving the pre-composition report - empty components,
-/// trivially `healthy` - for two seconds afterwards. Status alone therefore cannot
-/// distinguish "cluster reported Ready" from "nothing was registered and the empty
-/// report is cached". Found by writing the status-only version first and watching
-/// `/health` come back `{"status":"healthy","components":[]}` in a 0.05 s test run.
+/// The body predicate is not a convenience. A `/health` probe polled *before* the
+/// router composed reports on an empty registry - empty components, trivially
+/// `healthy` - so status alone cannot distinguish "cluster reported Ready" from
+/// "nothing was registered yet". Found by writing the status-only version first and
+/// watching `/health` come back `{"status":"healthy","components":[]}` in a 0.05 s
+/// test run.
 async fn await_body(
     addr: SocketAddr,
     path: &str,

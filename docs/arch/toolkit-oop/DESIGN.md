@@ -350,10 +350,33 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     The OoP bootstrap collects each gear's `healthcheck()` into a shared `RestHealthcheckRegistry` (the same registry
     the `api-gateway` host uses) during router composition. The registry is evaluated on both `/readyz` and `/health`
     requests, with the same run behavior — timeout-bounded, panic-isolated, message-sanitized, and cached (2s) to
-    avoid storm. `ReadinessState` layers the OoP-only concerns (unresolved-deps gating + drain flip) on top. `Unhealthy`
+    avoid storm; a newly registered check makes the cached report stale at once. `ReadinessState` layers the OoP-only concerns (unresolved-deps gating + drain flip) on top. `Unhealthy`
     forces `/readyz → 503`; `Degraded` still returns `200` (`state = degraded`) but the per-component detail stays on
     `/health`. `/health` returns the full per-component report (Spring Boot-style health groups). The per-check timeout is configurable via
     `oop_http.healthcheck_timeout_ms` (default 500ms).
+- **Request limits are on by default.** Published gear routes cap the request body (`oop_http.request_limits.body_limit_bytes`,
+    default 16 MiB, answered `413`) and bound the time to produce a response (`request_limits.request_timeout`, default 30 s,
+    answered `504` with the canonical `deadline_exceeded` problem), the same default values as the `api-gateway`. A partial map
+    fills a missing key from the default (a key present with an empty value is rejected). The deadline covers everything up
+    to the response headers, including authentication and reading a buffered request body; an SSE or streamed response
+    body continues past it.
+    - **A slow route** declares its own deadline on `OperationBuilder`, with `.request_timeout(d)` or
+      `.no_request_timeout()`. This changes only the deadline of that operation; the body cap stays in force. To give every
+      route of the process more time, raise `request_limits.request_timeout`; the body cap stays in force here too.
+    - **No operator cap on declared deadlines.** The `api-gateway` can cap what a route declares with
+      `defaults.max_request_timeout` (unset by default). `request_limits` has no such key, on purpose: an OoP process serves
+      only its own gears, so a declared deadline, including `.no_request_timeout()`, is honoured as written. The gateway cap
+      still bounds traffic that the gateway proxies to the process; it does not bound calls made to the process directly.
+    - **`request_limits: {enabled: false}` also removes the body bound.** It removes the global deadline and the global body
+      cap, including Axum's 2 MiB extractor default, so an extractor that buffers (`Json`, `Bytes`) accepts a body of any
+      size on every route that does not bound it itself with `OperationBuilder::body_limit`. It is not the way to lift
+      the deadline for one route. A deadline an operation declares itself still applies. `enabled: false` cannot be
+      combined with the limit fields; `null`, a sequence and any other value that is not a map are rejected. To
+      disable the limits through the environment
+      (`APP__OOP_HTTP__REQUEST_LIMITS__ENABLED=false`), leave both limit fields out of the YAML: on top of a file that sets
+      them, as the example configs do, start-up fails with "cannot be combined".
+    - Programmatically, `OopServeOptions::with_request_limits` replaces the defaults and `without_request_limits` removes
+      the global limits, with the same effect as `enabled: false`.
 - **Background self-registration** with Flight Control (DirectoryService):
     - Retry `RegisterInstance()` with exponential backoff (100ms → 200ms → ... → 30s cap).
     - Re-register on connection loss or Flight Control restart.
@@ -863,20 +886,24 @@ carries a tenant `SecurityContext` — from a user JWT or an **S2S client-creden
 normal `PolicyEnforcer`. The **root tenant uses the identical AuthZ flow** as any tenant (treat all tenants the same), so
 consumers like the Event Broker do not care whether a tenant-scoped event arrived under a root S2S token or a regular
 tenant token. Only genuinely **non-tenant** operations (e.g. registering a *global* GTS type in the Types Registry) use
-`PlatformSecurityContext` and bypass AuthZ.
+`PlatformSecurityContext` and bypass AuthZ. Cleanup of a tenant that is already soft-deleted counts as non-tenant work:
+it does not act *within* a live tenant, and a deleted tenant has no tenant-plane caller to act for.
 
 **Existing AuthZ-exempt platform surfaces** are the concrete consumers and must migrate off
 the nil-tenant `SecurityContext` shim:
 
 | Surface | Location | Today | Target |
 |---------|----------|-------|--------|
-| account-management — *global* RG type registration | `domain/system_actor.rs` `for_gear_init` (nil tenant, workspace-wide) | Tenant `SecurityContext` with `subject_tenant_id = Uuid::nil()` | `PlatformSecurityContext` (non-tenant) |
-| account-management — *tenant-bound* system flows | `domain/system_actor.rs` `for_bootstrap` / `for_provisioning_reaper` / `for_retention_sweep` / `for_user_groups_cascade` (carry a real tenant id, incl. root) | `am.system` tenant `SecurityContext` | **Tenant plane** — real tenant `SecurityContext` via S2S client-credentials + normal AuthZ (NOT `PlatformSecurityContext`) |
-| resource-group hierarchy reads (PDP self-reference) | `ResourceGroupReadHierarchy` (`read_service.rs`) | `AccessScope::allow_all()`, "do NOT expose via REST" | `PlatformSecurityContext` (non-tenant infra read) |
+| account-management — *tenant-bound* system flows | `domain/system_actor.rs` `for_bootstrap` / `for_provisioning_reaper` (create, or compensate the creation of, a tenant that is not soft-deleted, incl. root; carry its real tenant id) | `am.system` tenant `SecurityContext` | **Tenant plane** — real tenant `SecurityContext` via S2S client-credentials + normal AuthZ (NOT `PlatformSecurityContext`); [#6417](https://github.com/constructorfabric/gears-rust/issues/6417) |
+| account-management — hard-delete pipeline (tenant already soft-deleted) | `domain/system_actor.rs` factories of the retention sweep's `IdP` deprovision and of the hard-delete hooks (e.g. `for_retention_sweep`) | `am.system` `SecurityContext`, nil tenant or the deleted tenant's id; audit correlation only, no AuthZ | `PlatformSecurityContext` (non-tenant: cleanup of a soft-deleted tenant); [#6417](https://github.com/constructorfabric/gears-rust/issues/6417) |
+| account-management — built-in soft-delete ownership check | `infra/rg/checker.rs` (reads through `ResourceGroupTenantOwnership`, `tenant_ownership_service.rs`) | Passes `PlatformSecurityContext` (the outbound marker); RG ignores it, `AccessScope::allow_all()`, never on the tenant plane | Done: `PlatformSecurityContext` (non-tenant: the answer must not depend on the caller) |
+| resource-group hierarchy reads (PDP self-reference) | `PlatformResourceGroupReadApi` (`read_service.rs`) | Migrated: `PlatformSecurityContext`, `AccessScope::allow_all()`; REST routes under `/resource-group/v1/platform` are platform-authenticated (#6284) | `PlatformSecurityContext` (non-tenant infra read) |
+| resource-group tenant cleanup (hard delete) | `ResourceGroupTenantCleanup` (`tenant_cleanup_service.rs`) | Takes `PlatformSecurityContext` (callers pass the outbound marker); `AccessScope::allow_all()`, never on the tenant plane | Done: `PlatformSecurityContext` (cleanup of a soft-deleted tenant) |
 
-Note the split: per the tenant-scoped-vs-non-tenant criterion above, only `for_gear_init` is a genuine platform-plane
-operation. The tenant-bound `am.system` factories are tenant-scoped (a specific tenant, including the platform root) and
-belong on the tenant plane — they are *not* candidates for `PlatformSecurityContext`.
+Note the split: per the tenant-scoped-vs-non-tenant criterion above, the ownership probe (an answer that must not
+depend on the caller) and the hard-delete pipeline factories (cleanup of a tenant that is already soft-deleted) are
+platform-plane operations. The tenant-bound `am.system` factories act on a tenant that is not soft-deleted (including
+the platform root) and belong on the tenant plane — they are *not* candidates for `PlatformSecurityContext`.
 
 ##### Responsibility scope
 
