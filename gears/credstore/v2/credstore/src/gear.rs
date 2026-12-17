@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::HubTenantResolver;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
@@ -42,9 +42,9 @@ use crate::infra::types_registry::GtsSecretTypeResolver;
 // `deps = [credstore-v2]` ensures consumers such as `oagw` find its client during `init`.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::TenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "credstore-v2",
-    deps = [tenant_resolver],
     gts_publication(crates = [crate, credstore_sdk]),
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
@@ -112,14 +112,17 @@ impl Gear for CredStoreGear {
         let enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
         info!("PolicyEnforcer wired to the consumed authz-resolver");
 
-        let tr_client = ctx
-            .client_hub()
-            .get::<dyn TenantResolverClient>()
-            .map_err(|e| anyhow::anyhow!("failed to get TenantResolverClient: {e}"))?;
+        // Tenant-resolver is looked up in the hub on each read, so `init`
+        // does not need it; while none is registered, reads that need the
+        // tenant hierarchy fail as `ServiceUnavailable`.
+        let tenant_resolver = Arc::new(HubTenantResolver::new(&ctx.client_hub()));
 
         let metrics: Arc<dyn CredStoreMetricsPort> = Arc::new(CredStoreMetricsMeter::from_global());
 
-        let dir = Arc::new(TenantResolverDir::new(tr_client, Arc::clone(&metrics)));
+        let dir = Arc::new(TenantResolverDir::new(
+            tenant_resolver,
+            Arc::clone(&metrics),
+        ));
 
         let plugins = Arc::new(GtsCredStorePluginSelector::new(
             ctx.client_hub(),

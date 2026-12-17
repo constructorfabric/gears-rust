@@ -23,7 +23,7 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::pdp_fixtures::{
-    B, InMemoryTenantTree, P, ROOT, StaticAuthz, T234, T999, TREE, TrAuthz, U, caller,
+    B, P, ROOT, StaticAuthz, T234, T999, TREE, TrAuthz, U, caller, tenant_tree,
 };
 use crate::domain::error::{DomainError, ErrorCode};
 use crate::domain::ingest::{BatchAck, PublishAck, PublishRequest};
@@ -70,9 +70,9 @@ impl Pdp {
                 }
                 Arc::new(policy)
             }
-            Self::TrAuthz => Arc::new(TrAuthz(tr_authz_plugin::domain::Service::new(Arc::new(
-                InMemoryTenantTree,
-            )))),
+            Self::TrAuthz => Arc::new(TrAuthz(
+                tr_authz_plugin::domain::Service::new(tenant_tree()),
+            )),
             Self::StaticAuthz => Arc::new(StaticAuthz(static_authz_plugin::domain::Service::new())),
         };
         PolicyEnforcer::new(authz)

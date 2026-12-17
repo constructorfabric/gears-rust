@@ -28,14 +28,16 @@ use model_registry::domain::gts_validator::SchemaSource;
 use model_registry::domain::service::Service;
 use model_registry::infra::chain_cache::ChainCache;
 use model_registry::testing::{
-    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, StaticTenantResolver, model_update,
-    provider_update, security_context,
+    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, model_update, provider_update,
+    security_context,
 };
 use model_registry_sdk::{
     ApprovalState, ContextWindow, CreateModelRequestV1, CreateProviderRequestV1, ModelV1,
     ProviderV1,
 };
 use serde_json::{Value, json};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
 use tokio::sync::Semaphore;
 use toolkit_db::DBProvider;
 use toolkit_gts::gts_id;
@@ -93,7 +95,11 @@ async fn harness() -> Option<Harness> {
     let cfg = ModelRegistryConfig::default();
     let clock = Arc::new(ManualClock::fixed());
     let chain_cache = Arc::new(ChainCache::new(
-        Arc::new(StaticTenantResolver::new().with_chain(tenant, vec![])),
+        Arc::new(MockTenantResolver::with_tenants([TenantInfo::new(
+            TenantId(tenant),
+            "tenant",
+            TenantStatus::Active,
+        )])),
         clock.clone(),
         cfg.chain_cache_ttl(),
         cfg.chain_cache_max_entries,

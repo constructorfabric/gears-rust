@@ -16,7 +16,7 @@ use crate::domain::route_matching::{SeparatorBypass, parse_method, select_route}
 
 use super::ControlPlaneServiceImpl;
 
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 /// What [`ControlPlaneServiceImpl::resolve_alias_sourced`] resolves to: a
@@ -75,11 +75,12 @@ impl ControlPlaneServiceImpl {
         let ancestors_resp = self
             .tenant_resolver
             .get_ancestors(
-                ctx,
+                PlatformSecurityContext::outbound_marker(),
                 tenant_resolver_sdk::TenantId(tenant_id),
-                &tenant_resolver_sdk::GetAncestorsOptions::default(),
+                tenant_resolver_sdk::GetAncestorsOptions::new(),
             )
-            .await?;
+            .await
+            .map_err(DomainError::from_tenant_resolver)?;
 
         let mut chain = Vec::with_capacity(1 + ancestors_resp.ancestors.len());
         chain.push(tenant_id);

@@ -959,7 +959,7 @@ mod restart_tests {
     use sea_orm::ActiveValue;
     use sea_orm_migration::{MigrationTrait, MigratorTrait};
     use serde_json::{Value, json};
-    use tenant_resolver_sdk::TenantId;
+    use tenant_resolver_sdk::{GetTenantOptions, TenantId, TenantResolverPluginBackend};
     use tokio_util::sync::CancellationToken;
     use toolkit::contracts::RunnableCapability;
     use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
@@ -967,7 +967,7 @@ mod restart_tests {
     use toolkit_db::migration_runner::run_migrations_for_testing;
     use toolkit_db::secure::{AccessScope, secure_insert};
     use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
-    use toolkit_security::{PlatformSecurityContext, SecurityContext};
+    use toolkit_security::PlatformSecurityContext;
     use types_registry_sdk::testing_platform::MockTypesRegistry;
     use types_registry_sdk::{
         EntityField, FieldSelection, GtsTypeId, Origin, PlatformTypesRegistryApi,
@@ -1361,20 +1361,21 @@ mod restart_tests {
     }
 
     /// The tenant-resolver core over `booted`'s hub, reading a tenant.
-    async fn resolve_root(booted: &Booted) -> Result<tenant_resolver_sdk::TenantInfo, String> {
+    async fn resolve_root(
+        booted: &Booted,
+    ) -> Result<tenant_resolver_sdk::TenantInfo, CanonicalError> {
         let service = tenant_resolver::domain::Service::new(
             Arc::clone(&booted.hub),
             "constructorfabric".to_owned(),
         );
-        let ctx = SecurityContext::builder()
-            .subject_id(Uuid::from_u128(0xCAFE))
-            .subject_tenant_id(Uuid::parse_str(ROOT_ID).expect("uuid"))
-            .build()
-            .expect("ctx");
         service
-            .get_tenant(&ctx, TenantId(Uuid::parse_str(ROOT_ID).expect("uuid")))
+            .get_tenant(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(Uuid::parse_str(ROOT_ID).expect("uuid")),
+                GetTenantOptions::new(),
+            )
             .await
-            .map_err(|error| format!("{error:?}"))
+            .map(|response| response.tenant)
     }
 
     async fn seed_root(booted: &Booted) {
@@ -1437,7 +1438,10 @@ mod restart_tests {
         let error = resolve_root(&disabled)
             .await
             .expect_err("no running plugin");
-        assert!(error.contains("PluginNotFound"), "{error}");
+        assert!(
+            matches!(error, CanonicalError::ServiceUnavailable { .. }),
+            "{error:?}"
+        );
         assert_eq!(
             tr_instance_revision(&disabled).await,
             Some(published),
@@ -1459,6 +1463,43 @@ mod restart_tests {
             "re-enabling with the same instance writes nothing"
         );
         again.shutdown().await;
+    }
+
+    /// AM does not depend on the tenant-resolver gear: with its plugin
+    /// enabled it boots into a hub that holds no resolver, binds its
+    /// backend under the plugin instance, and the backend answers on its
+    /// own.
+    #[tokio::test]
+    async fn am_boots_without_a_tenant_resolver_and_binds_its_plugin() {
+        let data = DataRoot::new();
+        let hub = Arc::new(ClientHub::new());
+        let booted = data
+            .boot_into(Arc::clone(&hub), am_config(ROOT_TENANT_TYPE, false, true))
+            .await
+            .expect("AM boots without a tenant resolver");
+        assert_eq!(booted.am.status(), toolkit::lifecycle::Status::Running);
+        assert!(
+            hub.try_get_local::<dyn tenant_resolver_sdk::TenantResolverApi>()
+                .is_none(),
+            "no resolver in the hub"
+        );
+
+        seed_root(&booted).await;
+        let backend = hub
+            .try_get_scoped::<dyn TenantResolverPluginBackend>(
+                &toolkit::client_hub::ClientScope::gts_id(tr_instance_id().as_ref()),
+            )
+            .expect("the plugin backend is bound under its instance");
+        let root = backend
+            .get_tenant(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(Uuid::parse_str(ROOT_ID).expect("uuid")),
+                GetTenantOptions::new(),
+            )
+            .await
+            .expect("the backend reads AM's storage");
+        assert_eq!(root.tenant.tenant_type.as_deref(), Some(ROOT_TENANT_TYPE));
+        booted.shutdown().await;
     }
 
     /// A restart under a changed plugin spec revises the stored instance:
@@ -1504,7 +1545,7 @@ mod restart_tests {
         assert!(message.contains(tr_instance_id().as_ref()), "{message}");
         assert!(message.contains("entity_deleted"), "{message}");
         assert!(
-            hub.try_get_scoped::<dyn tenant_resolver_sdk::TenantResolverPluginClient>(
+            hub.try_get_scoped::<dyn TenantResolverPluginBackend>(
                 &toolkit::client_hub::ClientScope::gts_id(tr_instance_id().as_ref()),
             )
             .is_none(),

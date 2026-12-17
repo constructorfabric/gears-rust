@@ -894,8 +894,8 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
         .await;
     let hub = dependencies();
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(harness.broker());
-    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(
-        crate::infra::events::test_support::root(1_000, None),
+    hub.register::<dyn tenant_resolver_sdk::TenantResolverApi>(
+        crate::infra::events::test_support::root(1_000),
     );
     let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
     gear.init(&ctx).await?;
@@ -961,8 +961,8 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
         .await;
     let hub = dependencies();
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(harness.broker());
-    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(
-        crate::infra::events::test_support::root(1_000, None),
+    hub.register::<dyn tenant_resolver_sdk::TenantResolverApi>(
+        crate::infra::events::test_support::root(1_000),
     );
     let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
     gear.init(&ctx).await?;

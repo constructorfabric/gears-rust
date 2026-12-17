@@ -1,17 +1,22 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverError,
-    TenantResolverPluginClient, TenantResolverPluginSpecV1,
+    BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
+    GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions,
+    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorOptions,
+    IsAncestorResponse, MAX_GET_TENANTS_IDS, TenantId, TenantInfo, TenantResolverPluginBackend,
+    TenantResolverPluginSpecV1, TenantStatus, is_tenant_not_found, tenant_not_found,
 };
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::gts::PluginV1;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformIdentity, PlatformSecurityContext};
+use tracing_test::traced_test;
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+use uuid::Uuid;
 
 use super::{DISCOVERY_BUDGET, Service};
 use crate::domain::DomainError;
@@ -20,57 +25,104 @@ use crate::domain::DomainError;
 #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.core.types_registry.entity.v1~"))]
 struct Catalogue;
 
-/// A plugin backend that is only ever selected, never called.
-struct Backend;
+const ROOT: TenantId = TenantId(Uuid::from_u128(1));
+const CHILD: TenantId = TenantId(Uuid::from_u128(2));
+
+/// A plugin backend over a two-tenant tree that answers every call with
+/// `failure` once one is set, and counts the calls it receives.
+#[derive(Default)]
+struct Backend {
+    tree: Option<TenantTree>,
+    failure: Mutex<Option<CanonicalError>>,
+    calls: Mutex<usize>,
+}
+
+impl Backend {
+    fn tree() -> Self {
+        Self {
+            tree: Some(TenantTree::new([
+                TenantInfo::new(ROOT, "root", TenantStatus::Active),
+                TenantInfo::new(CHILD, "child", TenantStatus::Active).with_parent_id(ROOT),
+            ])),
+            ..Self::default()
+        }
+    }
+
+    fn failing(error: CanonicalError) -> Self {
+        let backend = Self::tree();
+        *backend.failure.lock().unwrap() = Some(error);
+        backend
+    }
+
+    fn calls(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+
+    fn serve(&self) -> Result<&TenantTree, CanonicalError> {
+        *self.calls.lock().unwrap() += 1;
+        if let Some(error) = self.failure.lock().unwrap().clone() {
+            return Err(error);
+        }
+        self.tree
+            .as_ref()
+            .ok_or_else(|| CanonicalError::internal("no tree").create())
+    }
+}
 
 #[async_trait]
-impl TenantResolverPluginClient for Backend {
+impl TenantResolverPluginBackend for Backend {
     async fn get_tenant(
         &self,
-        _: &SecurityContext,
-        _: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+        _: PlatformSecurityContext,
+        id: TenantId,
+        _: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
+        self.serve()?.get_tenant(id)
     }
     async fn get_root_tenant(
         &self,
-        _: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+        _: PlatformSecurityContext,
+        _: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
+        self.serve()?.get_root_tenant()
     }
     async fn get_tenants(
         &self,
-        _: &SecurityContext,
-        _: &[TenantId],
-        _: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+        _: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
+        self.serve()?.get_tenants(&req)
     }
     async fn get_ancestors(
         &self,
-        _: &SecurityContext,
-        _: TenantId,
-        _: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+        _: PlatformSecurityContext,
+        id: TenantId,
+        options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
+        self.serve()?.get_ancestors(id, &options)
     }
     async fn get_descendants(
         &self,
-        _: &SecurityContext,
-        _: TenantId,
-        _: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+        _: PlatformSecurityContext,
+        id: TenantId,
+        options: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        self.serve()?.get_descendants(id, &options)
     }
     async fn is_ancestor(
         &self,
-        _: &SecurityContext,
-        _: TenantId,
-        _: TenantId,
-        _: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        Err(TenantResolverError::Unauthorized)
+        _: PlatformSecurityContext,
+        ancestor_id: TenantId,
+        descendant_id: TenantId,
+        options: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
+        self.serve()?
+            .is_ancestor(ancestor_id, descendant_id, &options)
     }
+}
+
+fn local() -> PlatformSecurityContext {
+    PlatformSecurityContext::outbound_marker()
 }
 
 struct Host {
@@ -97,10 +149,20 @@ impl Host {
 
     /// A stored instance whose plugin registered its scoped backend.
     fn running_plugin(&self, segment: &str, vendor: &str, priority: i16) -> String {
+        self.running(segment, vendor, priority, Arc::new(Backend::tree()))
+    }
+
+    /// A stored instance whose plugin is served by `backend`.
+    fn running(
+        &self,
+        segment: &str,
+        vendor: &str,
+        priority: i16,
+        backend: Arc<dyn TenantResolverPluginBackend>,
+    ) -> String {
         let id = self.stored_plugin(segment, vendor, priority);
-        let backend: Arc<dyn TenantResolverPluginClient> = Arc::new(Backend);
         self.hub
-            .register_scoped::<dyn TenantResolverPluginClient>(ClientScope::gts_id(&id), backend);
+            .register_scoped::<dyn TenantResolverPluginBackend>(ClientScope::gts_id(&id), backend);
         id
     }
 
@@ -180,9 +242,9 @@ async fn retries_discovery_once_a_stored_plugin_registers_its_backend() {
         "{error:?}"
     );
 
-    let backend: Arc<dyn TenantResolverPluginClient> = Arc::new(Backend);
+    let backend: Arc<dyn TenantResolverPluginBackend> = Arc::new(Backend::tree());
     host.hub
-        .register_scoped::<dyn TenantResolverPluginClient>(ClientScope::gts_id(&id), backend);
+        .register_scoped::<dyn TenantResolverPluginBackend>(ClientScope::gts_id(&id), backend);
 
     let selected = service
         .selector
@@ -289,19 +351,282 @@ async fn registry_failures_are_outages_only_when_retryable() {
         let summary = format!("{error:?} -> {result:?}");
         let domain_outage = matches!(result, Err(DomainError::TypesRegistryUnavailable(_)));
         let domain_internal = matches!(result, Err(DomainError::Internal(_)));
-        let contract = result.err().map(TenantResolverError::from);
+        let contract = result.err().map(DomainError::into_canonical);
         if outage {
             assert!(domain_outage, "{summary}");
             assert!(
-                matches!(contract, Some(TenantResolverError::ServiceUnavailable(_))),
+                matches!(contract, Some(CanonicalError::ServiceUnavailable { .. })),
                 "{summary} -> {contract:?}"
             );
         } else {
             assert!(domain_internal, "{summary}");
             assert!(
-                matches!(contract, Some(TenantResolverError::Internal(_))),
+                matches!(contract, Some(CanonicalError::Internal { .. })),
                 "{summary} -> {contract:?}"
             );
         }
     }
+}
+
+/// A host whose `acme` plugin is `backend`, and the service over it.
+fn serving(backend: Arc<Backend>) -> (Host, Service) {
+    let host = Host::new();
+    host.running("cf.test.acme.plugin.v1", "acme", 0, backend);
+    let service = host.service();
+    (host, service)
+}
+
+#[tokio::test]
+async fn the_six_operations_reach_the_plugin() {
+    let (_host, service) = serving(Arc::new(Backend::tree()));
+
+    let tenant = service
+        .get_tenant(local(), CHILD, GetTenantOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(tenant.tenant.parent_id, Some(ROOT));
+    let root = service
+        .get_root_tenant(local(), GetRootTenantOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(root.tenant.id, ROOT);
+    let tenants = service
+        .get_tenants(local(), GetTenantsRequest::new(vec![ROOT, CHILD]))
+        .await
+        .unwrap();
+    assert_eq!(tenants.tenants.len(), 2);
+    let ancestors = service
+        .get_ancestors(local(), CHILD, GetAncestorsOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(ancestors.ancestors.len(), 1);
+    let page = service
+        .get_descendants(local(), ROOT, GetDescendantsOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(page.descendants.len(), 1);
+    let is_ancestor = service
+        .is_ancestor(local(), ROOT, CHILD, IsAncestorOptions::new())
+        .await
+        .unwrap();
+    assert!(is_ancestor.is_ancestor);
+}
+
+#[tokio::test]
+async fn a_request_out_of_bounds_is_refused_before_the_plugin() {
+    let backend = Arc::new(Backend::tree());
+    let (_host, service) = serving(backend.clone());
+    let too_many: Vec<TenantId> = (0..=MAX_GET_TENANTS_IDS)
+        .map(|n| TenantId(Uuid::from_u128(n as u128 + 10)))
+        .collect();
+
+    let err = service
+        .get_tenants(local(), GetTenantsRequest::new(too_many))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CanonicalError::InvalidArgument { .. }),
+        "{err:?}"
+    );
+    let err = service
+        .get_descendants(local(), ROOT, GetDescendantsOptions::new().with_limit(0))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CanonicalError::InvalidArgument { .. }),
+        "{err:?}"
+    );
+    let err = service
+        .get_descendants(
+            local(),
+            ROOT,
+            GetDescendantsOptions::new().with_cursor(
+                tenant_resolver_sdk::DescendantsCursor::from_token("not-a-cursor"),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CanonicalError::InvalidArgument { .. }),
+        "{err:?}"
+    );
+    assert_eq!(backend.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_tenant_not_found_of_the_plugin_reaches_the_caller() {
+    let (_host, service) = serving(Arc::new(Backend::tree()));
+    let missing = TenantId(Uuid::from_u128(99));
+
+    let err = service
+        .get_tenant(local(), missing, GetTenantOptions::new())
+        .await
+        .unwrap_err();
+
+    assert!(is_tenant_not_found(&err), "{err:?}");
+    assert_eq!(err.resource_name(), Some(missing.to_string().as_str()));
+}
+
+#[tokio::test]
+#[traced_test]
+async fn an_unexpected_plugin_error_is_internal_with_fixed_text_and_logged_by_reason() {
+    const SECRET: &str = "postgres://admin:hunter2@db";
+    let backend = Arc::new(Backend::failing(CanonicalError::internal(SECRET).create()));
+    let (_host, service) = serving(backend);
+
+    let err = service
+        .get_tenant(local(), ROOT, GetTenantOptions::new())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
+    assert!(!format!("{err:?}").contains("hunter2"), "{err:?}");
+    assert!(logs_contain("reason=\"plugin_error\""));
+    assert!(logs_contain("operation=\"get_tenant\""));
+    assert!(!logs_contain("hunter2"));
+}
+
+#[tokio::test]
+async fn a_plugin_not_found_of_another_resource_is_internal() {
+    let backend = Arc::new(Backend::failing(
+        Catalogue::not_found("entity").with_resource("x").create(),
+    ));
+    let (_host, service) = serving(backend);
+
+    let err = service
+        .get_tenant(local(), ROOT, GetTenantOptions::new())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_plugin_deadline_is_internal_so_504_stays_the_callers() {
+    let backend = Arc::new(Backend::failing(
+        tenant_resolver_sdk::error::deadline_exceeded("backend took too long"),
+    ));
+    let (_host, service) = serving(backend);
+
+    let err = service
+        .get_root_tenant(local(), GetRootTenantOptions::new())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_failed_selection_is_logged_by_reason_code_and_vendor() {
+    let host = Host::new();
+    host.running_plugin("cf.test.foreign.plugin.v1", "other", 0);
+
+    let err = host
+        .service()
+        .get_tenant(local(), ROOT, GetTenantOptions::new())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, CanonicalError::ServiceUnavailable { .. }),
+        "{err:?}"
+    );
+    assert!(logs_contain("reason=\"plugin_not_found\""));
+    assert!(logs_contain("vendor=acme"));
+}
+
+#[tokio::test]
+#[traced_test]
+async fn an_ignore_read_is_audited_with_the_caller() {
+    let (_host, service) = serving(Arc::new(Backend::tree()));
+    let peer = PlatformSecurityContext::new(PlatformIdentity::Shared {
+        name: "billing-worker".to_owned(),
+    });
+
+    service
+        .get_descendants(
+            local(),
+            ROOT,
+            GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
+        )
+        .await
+        .unwrap();
+    service
+        .is_ancestor(
+            peer,
+            ROOT,
+            CHILD,
+            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+        )
+        .await
+        .unwrap();
+
+    logs_assert(|lines: &[&str]| {
+        let audit: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("tenant_resolver.audit"))
+            .collect();
+        match audit.as_slice() {
+            [descendants, ancestor]
+                if descendants.contains("operation=\"get_descendants\"")
+                    && descendants.contains("caller=\"local\"")
+                    && descendants.contains(&ROOT.to_string())
+                    && ancestor.contains("operation=\"is_ancestor\"")
+                    && ancestor.contains("caller=\"billing-worker\"")
+                    && ancestor.contains(&CHILD.to_string()) =>
+            {
+                Ok(())
+            }
+            other => Err(format!("audit lines: {other:?}")),
+        }
+    });
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_refused_ignore_read_is_still_audited() {
+    let backend = Arc::new(Backend::tree());
+    let (_host, service) = serving(backend.clone());
+
+    let err = service
+        .get_descendants(
+            local(),
+            ROOT,
+            GetDescendantsOptions::new()
+                .with_barrier_mode(BarrierMode::Ignore)
+                .with_limit(0),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, CanonicalError::InvalidArgument { .. }),
+        "{err:?}"
+    );
+    assert_eq!(backend.calls(), 0);
+    assert!(logs_contain("tenant_resolver.audit"));
+    assert!(logs_contain("operation=\"get_descendants\""));
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_respect_read_is_not_audited() {
+    let (_host, service) = serving(Arc::new(Backend::tree()));
+
+    service
+        .get_ancestors(local(), CHILD, GetAncestorsOptions::new())
+        .await
+        .unwrap();
+    service
+        .get_descendants(local(), ROOT, GetDescendantsOptions::new())
+        .await
+        .unwrap();
+
+    assert!(!logs_contain("tenant_resolver.audit"));
+}
+
+#[test]
+fn the_tenant_not_found_helper_is_what_the_service_compares_against() {
+    assert!(is_tenant_not_found(&tenant_not_found(ROOT)));
 }

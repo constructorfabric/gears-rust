@@ -28,9 +28,9 @@ use model_registry::domain::error::{Dependency, DomainError, Resource};
 use model_registry::domain::service::Service;
 use model_registry::infra::chain_cache::ChainCache;
 use model_registry::testing::{
-    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, StaticTenantResolver, deny,
-    model_update, own_tenant_constraint, permit_with, provider_update, security_context,
-    security_context_for, subject_tenant,
+    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, deny, model_update,
+    own_tenant_constraint, permit_with, provider_update, security_context, security_context_for,
+    subject_tenant,
 };
 use model_registry_sdk::odata::{
     MODEL_APPROVAL_STATE, MODEL_CANONICAL_ID, MODEL_MODEL_VERSION, MODEL_NAME, MODEL_SORT_ORDER,
@@ -40,7 +40,9 @@ use model_registry_sdk::{
     ApprovalState, ContextWindow, CreateModelRequestV1, CreateProviderRequestV1, ModelCostV1,
     ModelEntryV1, ModelV1, SharingMode, field,
 };
-use tenant_resolver_sdk::BarrierMode;
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::{DBProvider, Db};
 use toolkit_gts::gts_id;
 use toolkit_odata::ODataQuery;
@@ -60,7 +62,7 @@ const STRICT: &str = gts_id!("cf.genai.model.provider.v1~cf.genai._.strict.v1~")
 struct Harness {
     service: Service,
     authz: Arc<StaticAuthz>,
-    resolver: Arc<StaticTenantResolver>,
+    resolver: Arc<MockTenantResolver>,
     schemas: Arc<StaticSchemaSource>,
     secrets: Arc<StaticSecretRefSource>,
     clock: Arc<ManualClock>,
@@ -89,7 +91,7 @@ fn secrets() -> StaticSecretRefSource {
 }
 
 async fn harness_with(
-    resolver: StaticTenantResolver,
+    resolver: MockTenantResolver,
     authz: StaticAuthz,
     schemas: StaticSchemaSource,
     cfg: ModelRegistryConfig,
@@ -98,7 +100,7 @@ async fn harness_with(
 }
 
 async fn harness_full(
-    resolver: StaticTenantResolver,
+    resolver: MockTenantResolver,
     authz: StaticAuthz,
     schemas: StaticSchemaSource,
     secrets: StaticSecretRefSource,
@@ -120,7 +122,7 @@ async fn harness_full(
 fn harness_on(
     raw: Db,
     keep_alive: Option<KeepAlive>,
-    resolver: StaticTenantResolver,
+    resolver: MockTenantResolver,
     authz: StaticAuthz,
     schemas: StaticSchemaSource,
     secrets: StaticSecretRefSource,
@@ -163,7 +165,7 @@ fn harness_on(
     }
 }
 
-async fn harness(resolver: StaticTenantResolver) -> Harness {
+async fn harness(resolver: MockTenantResolver) -> Harness {
     harness_with(
         resolver,
         StaticAuthz::permit_own_tenant(),
@@ -171,6 +173,16 @@ async fn harness(resolver: StaticTenantResolver) -> Harness {
         ModelRegistryConfig::default(),
     )
     .await
+}
+
+/// An active tenant under `parent`; self-managed when listed in `self_managed`.
+fn tenant(id: Uuid, parent: Option<Uuid>, self_managed: &[Uuid]) -> TenantInfo {
+    let info = TenantInfo::new(TenantId(id), format!("tenant-{id}"), TenantStatus::Active)
+        .with_self_managed(self_managed.contains(&id));
+    match parent {
+        Some(parent) => info.with_parent_id(TenantId(parent)),
+        None => info,
+    }
 }
 
 /// DESIGN §3.6 hierarchy: Root → Partner → Customer → Team, Root → Other.
@@ -193,13 +205,20 @@ impl Tenants {
         }
     }
 
-    fn resolver(&self) -> StaticTenantResolver {
-        StaticTenantResolver::new()
-            .with_chain(self.root, vec![])
-            .with_chain(self.partner, vec![self.root])
-            .with_chain(self.other, vec![self.root])
-            .with_chain(self.customer, vec![self.partner, self.root])
-            .with_chain(self.team, vec![self.customer, self.partner, self.root])
+    fn resolver(&self) -> MockTenantResolver {
+        self.resolver_with_barriers(&[])
+    }
+
+    /// The hierarchy with the tenants in `self_managed` as isolation
+    /// barriers.
+    fn resolver_with_barriers(&self, self_managed: &[Uuid]) -> MockTenantResolver {
+        MockTenantResolver::with_tenants([
+            tenant(self.root, None, self_managed),
+            tenant(self.partner, Some(self.root), self_managed),
+            tenant(self.other, Some(self.root), self_managed),
+            tenant(self.customer, Some(self.partner), self_managed),
+            tenant(self.team, Some(self.customer), self_managed),
+        ])
     }
 
     fn all(&self) -> [Uuid; 5] {
@@ -1354,11 +1373,12 @@ async fn every_dependency_fails_closed() {
     ));
 
     // Tenant Resolver down, and refusing the caller's tenant.
-    let h = harness(
-        StaticTenantResolver::new()
-            .failing_with(|| tenant_resolver_sdk::TenantResolverError::Internal("x".into())),
-    )
-    .await;
+    let down = t.resolver();
+    down.fail(
+        Operation::GetAncestors,
+        CanonicalError::internal("x").create(),
+    );
+    let h = harness(down).await;
     assert!(matches!(
         h.resolve(t.root, "openai::gpt-4o").await,
         Err(DomainError::DependencyUnavailable {
@@ -1366,7 +1386,8 @@ async fn every_dependency_fails_closed() {
             ..
         })
     ));
-    let h = harness(StaticTenantResolver::new()).await; // unknown tenant → TenantNotFound
+    // Unknown tenant → a tenant `NotFound`.
+    let h = harness(MockTenantResolver::with_tenants(Vec::new())).await;
     assert!(matches!(
         h.resolve(t.root, "openai::gpt-4o").await,
         Err(DomainError::NotPermitted { .. })
@@ -1613,13 +1634,14 @@ async fn available_and_resolvable(
     catalog: GeneratedCatalog,
 ) -> Vec<(BTreeSet<String>, BTreeSet<String>)> {
     let t = Tenants::new();
-    let mut resolver = t.resolver();
+    let mut barriers = Vec::new();
     if catalog.partner_self_managed {
-        resolver = resolver.with_self_managed(t.partner);
+        barriers.push(t.partner);
     }
     if catalog.customer_self_managed {
-        resolver = resolver.with_self_managed(t.customer);
+        barriers.push(t.customer);
     }
+    let resolver = t.resolver_with_barriers(&barriers);
     let h = harness_on(
         db.clone(),
         None,
@@ -1711,20 +1733,19 @@ fn available_list_equals_resolvable_set_for_any_catalog() {
 // Isolation barriers (ADR-0001)
 // ---------------------------------------------------------------------------
 
-/// Root → Island (self-managed) → Below. The resolver double holds the full
-/// chains and cuts them at the barrier only under `BarrierMode::Respect`.
+/// Root → Island (self-managed) → Below. The resolver mock cuts the chains at
+/// the barrier only under `BarrierMode::Respect`, so this also checks the
+/// barrier mode the chain cache asks for.
 #[tokio::test]
 async fn inheritance_stops_at_a_self_managed_tenant() {
     let root = Uuid::new_v4();
     let island = Uuid::new_v4();
     let below = Uuid::new_v4();
-    let h = harness(
-        StaticTenantResolver::new()
-            .with_chain(root, vec![])
-            .with_chain(island, vec![root])
-            .with_chain(below, vec![island, root])
-            .with_self_managed(island),
-    )
+    let h = harness(MockTenantResolver::with_tenants([
+        tenant(root, None, &[island]),
+        tenant(island, Some(root), &[island]),
+        tenant(below, Some(island), &[island]),
+    ]))
     .await;
     let root_openai = h.provider(root, "openai", SharingMode::Shared, true).await;
     let root_gpt = h
@@ -1886,7 +1907,11 @@ async fn pdp_decision_precedes_the_chain() {
         .delete_provider(&ctx(t.root), provider, None)
         .await
         .unwrap();
-    assert_eq!(h.resolver.calls(), 0, "own-row writes read no chain");
+    assert_eq!(
+        h.resolver.calls(Operation::GetAncestors),
+        0,
+        "own-row writes read no chain"
+    );
 
     let denied = harness_with(
         t.resolver(),
@@ -1905,7 +1930,7 @@ async fn pdp_decision_precedes_the_chain() {
         Err(DomainError::NotPermitted { .. })
     ));
     assert_eq!(
-        denied.resolver.calls(),
+        denied.resolver.calls(Operation::GetAncestors),
         0,
         "a denial makes no resolver call"
     );
@@ -1921,20 +1946,26 @@ async fn chain_cache_serves_the_warm_path_and_respects_barriers() {
     let h = harness(t.resolver()).await;
     let c = seed(&h, &t, true).await;
     h.resolve(t.team, "openai::gpt-4o").await.unwrap();
-    let calls = h.resolver.calls();
+    let calls = h.resolver.calls(Operation::GetAncestors);
     h.resolve(t.team, "openai::gpt-4o").await.unwrap();
     h.available(t.team).await;
     h.managed_models(t.team).await;
     assert_eq!(
-        h.resolver.calls(),
+        h.resolver.calls(Operation::GetAncestors),
         calls,
         "warm chain makes no resolver call"
     );
-    assert_eq!(h.resolver.last_barrier_mode(), Some(BarrierMode::Respect));
+    // The barrier mode asked for (`Respect`) is checked by
+    // `inheritance_stops_at_a_self_managed_tenant` and the chain cache's own
+    // tests.
 
     h.clock.advance(chrono::Duration::seconds(301));
     h.resolve(t.team, "openai::gpt-4o").await.unwrap();
-    assert_eq!(h.resolver.calls(), calls + 1, "expired entry is refreshed");
+    assert_eq!(
+        h.resolver.calls(Operation::GetAncestors),
+        calls + 1,
+        "expired entry is refreshed"
+    );
     let _ = c;
 
     let cfg = ModelRegistryConfig {
@@ -1948,10 +1979,14 @@ async fn chain_cache_serves_the_warm_path_and_respects_barriers() {
         cfg,
     )
     .await;
-    let before = h.resolver.calls();
+    let before = h.resolver.calls(Operation::GetAncestors);
     h.available(t.root).await;
     h.available(t.root).await;
-    assert_eq!(h.resolver.calls(), before + 2, "TTL 0 disables the cache");
+    assert_eq!(
+        h.resolver.calls(Operation::GetAncestors),
+        before + 2,
+        "TTL 0 disables the cache"
+    );
 }
 
 #[tokio::test]

@@ -113,7 +113,7 @@ Plugins implement [`AuthZResolverPluginClient`](authz-resolver-sdk/src/plugin_ap
 
 Gears include two plugins out of the box:
 - [`static_authz_plugin`](plugins/static-authz-plugin/) — Tenant-scoped plugin for development and testing (denies access when no valid tenant is resolved)
-- [`tr_authz_plugin`](plugins/tr-authz-plugin/) — Resolves the tenant hierarchy via `TenantResolverClient`
+- [`tr_authz_plugin`](plugins/tr-authz-plugin/) — Resolves the tenant hierarchy via `TenantResolverApi`
 
 ## Plugin catalogue
 

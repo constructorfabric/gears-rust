@@ -24,9 +24,7 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use crate::domain::gts_helpers::NOOP_AUTH_PLUGIN_ID;
-use crate::domain::test_support::{
-    MockTenantResolverClient, TestCpBuilder, TestDpBuilder, build_test_gateway,
-};
+use crate::domain::test_support::{TestCpBuilder, TestDpBuilder, TestTenants, build_test_gateway};
 
 async fn server() -> u16 {
     let app = axum::Router::new().route("/v1/x", axum::routing::post(|| async { "ok" }));
@@ -84,14 +82,15 @@ async fn a_descendants_requests_do_not_use_up_a_private_limit() {
     let port = server().await;
     let (root, parent, child) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let hub = ClientHub::new();
-    let gw =
-        build_test_gateway(
-            &hub,
-            TestCpBuilder::new().with_tenant_resolver(MockTenantResolverClient::with_hierarchy(
-                vec![TenantId(root), TenantId(parent), TenantId(child)],
-            )),
-            TestDpBuilder::new(),
-        );
+    let gw = build_test_gateway(
+        &hub,
+        TestCpBuilder::new().with_tenant_resolver(Arc::new(TestTenants::hierarchy(vec![
+            TenantId(root),
+            TenantId(parent),
+            TenantId(child),
+        ]))),
+        TestDpBuilder::new(),
+    );
     let (root, parent, child) = (ctx(root), ctx(parent), ctx(child));
 
     let root_upstream = gw
@@ -158,14 +157,15 @@ async fn a_descendants_requests_do_not_reset_a_private_limit_under_a_shared_pool
     let port = server().await;
     let (root, parent, child) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let hub = ClientHub::new();
-    let gw =
-        build_test_gateway(
-            &hub,
-            TestCpBuilder::new().with_tenant_resolver(MockTenantResolverClient::with_hierarchy(
-                vec![TenantId(root), TenantId(parent), TenantId(child)],
-            )),
-            TestDpBuilder::new(),
-        );
+    let gw = build_test_gateway(
+        &hub,
+        TestCpBuilder::new().with_tenant_resolver(Arc::new(TestTenants::hierarchy(vec![
+            TenantId(root),
+            TenantId(parent),
+            TenantId(child),
+        ]))),
+        TestDpBuilder::new(),
+    );
     let (root, parent, child) = (ctx(root), ctx(parent), ctx(child));
 
     // The parent binds first: under an enforcing root its private limit

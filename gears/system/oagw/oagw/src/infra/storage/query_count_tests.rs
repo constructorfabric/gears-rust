@@ -30,7 +30,7 @@ use crate::domain::services::ControlPlaneService;
 use crate::domain::services::management::{ControlPlaneServiceImpl, RegistryProvisionerImpl};
 use crate::domain::ssrf::SsrfGuard;
 use crate::domain::test_support::{
-    MockCredStoreClient, MockTenantResolverClient, allow_all_enforcer,
+    MockCredStoreClient, SingleTenantResolver, TestTenants, allow_all_enforcer,
 };
 
 struct Repos {
@@ -288,9 +288,7 @@ async fn service_resolution(tags: Tags) -> (usize, usize, Vec<String>, Vec<Strin
     let cp = ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::with_hierarchy(vec![TenantId(
-            tenant,
-        )])),
+        Arc::new(TestTenants::hierarchy(vec![TenantId(tenant)])),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -593,7 +591,7 @@ async fn delete_upstream_is_one_statement() {
     let cp = ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -644,7 +642,7 @@ async fn create_and_update_upstream_selects(ancestors: usize) -> (usize, usize) 
     let cp = ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::with_hierarchy(
+        Arc::new(TestTenants::hierarchy(
             chain.iter().copied().map(TenantId).collect(),
         )),
         allow_all_enforcer(),
@@ -742,7 +740,7 @@ fn registry_cp(r: &Repos) -> (Arc<ControlPlaneServiceImpl>, RegistryProvisionerI
     let cp = Arc::new(ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),

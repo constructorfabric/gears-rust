@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use credstore_sdk::CredStoreClientV1;
-use tenant_resolver_sdk::{TenantId, TenantResolverClient};
+use tenant_resolver_sdk::{TenantId, TenantResolverApi};
 use tokio_util::sync::CancellationToken;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
 use toolkit_db::{DBProvider, Db};
@@ -35,8 +35,8 @@ use crate::domain::services::{
 };
 use crate::domain::ssrf::SsrfGuard;
 use crate::domain::test_support::{
-    ErroringCredStore, MockCredStoreClient, MockTenantResolverClient, ProvisioningMetrics,
-    UnauthorizedTenantResolver, UnavailableStorage, allow_all_enforcer,
+    ErroringCredStore, MockCredStoreClient, ProvisioningMetrics, SingleTenantResolver, TestTenants,
+    UnavailableStorage, allow_all_enforcer, unauthorized_tenant_resolver,
 };
 use crate::infra::proxy_cache::testing::CacheMetrics;
 use crate::infra::proxy_cache::{
@@ -216,7 +216,7 @@ impl Stores {
 /// A Control Plane and its registry write path over one store.
 pub(crate) fn planes_over(
     stores: Stores,
-    tenants: Arc<dyn TenantResolverClient>,
+    tenants: Arc<dyn TenantResolverApi>,
     credstore: Arc<dyn CredStoreClientV1>,
 ) -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
     planes_guarded(stores, tenants, credstore, SsrfGuard::disabled())
@@ -225,7 +225,7 @@ pub(crate) fn planes_over(
 /// [`planes_over`] with the SSRF policy `ssrf`.
 fn planes_guarded(
     stores: Stores,
-    tenants: Arc<dyn TenantResolverClient>,
+    tenants: Arc<dyn TenantResolverApi>,
     credstore: Arc<dyn CredStoreClientV1>,
     ssrf: SsrfGuard,
 ) -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
@@ -292,7 +292,7 @@ pub(crate) struct CachedPlanes {
 
 impl CachedPlanes {
     /// On a fresh recorded `SQLite` database, over the tenants `tenants`.
-    pub(crate) async fn new(tenants: Arc<dyn TenantResolverClient>) -> Self {
+    pub(crate) async fn new(tenants: Arc<dyn TenantResolverApi>) -> Self {
         let (db, recorder) = recorded_sqlite().await;
         Self::over(Stores::new(Backend::Db(db)), recorder, tenants)
     }
@@ -301,7 +301,7 @@ impl CachedPlanes {
     pub(crate) fn over(
         stores: Stores,
         recorder: QueryRecorder,
-        tenants: Arc<dyn TenantResolverClient>,
+        tenants: Arc<dyn TenantResolverApi>,
     ) -> Self {
         Self::with_ttl(stores, recorder, tenants, Duration::from_secs(60))
     }
@@ -311,7 +311,7 @@ impl CachedPlanes {
     pub(crate) fn with_ttl(
         stores: Stores,
         recorder: QueryRecorder,
-        tenants: Arc<dyn TenantResolverClient>,
+        tenants: Arc<dyn TenantResolverApi>,
         ttl: Duration,
     ) -> Self {
         Self::with_lifetimes(stores, recorder, tenants, ttl, Duration::ZERO)
@@ -322,7 +322,7 @@ impl CachedPlanes {
     pub(crate) fn with_lifetimes(
         stores: Stores,
         recorder: QueryRecorder,
-        tenants: Arc<dyn TenantResolverClient>,
+        tenants: Arc<dyn TenantResolverApi>,
         ttl: Duration,
         max_stale: Duration,
     ) -> Self {
@@ -430,7 +430,7 @@ pub(crate) async fn resolve(
 pub(crate) fn in_memory_planes() -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
     planes_over(
         Stores::new(Backend::Memory),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
         Arc::new(MockCredStoreClient::empty()),
     )
 }
@@ -447,14 +447,14 @@ impl Fixture {
     fn new(backend: Backend) -> Self {
         Self::with(
             backend,
-            Arc::new(MockTenantResolverClient::single_tenant()),
+            Arc::new(SingleTenantResolver::new()),
             Arc::new(MockCredStoreClient::empty()),
         )
     }
 
     fn with(
         backend: Backend,
-        tenants: Arc<dyn TenantResolverClient>,
+        tenants: Arc<dyn TenantResolverApi>,
         credstore: Arc<dyn CredStoreClientV1>,
     ) -> Self {
         Self::over(Stores::new(backend), tenants, credstore)
@@ -462,7 +462,7 @@ impl Fixture {
 
     fn over(
         stores: Stores,
-        tenants: Arc<dyn TenantResolverClient>,
+        tenants: Arc<dyn TenantResolverApi>,
         credstore: Arc<dyn CredStoreClientV1>,
     ) -> Self {
         let (cp, provisioner) = planes_over(stores, tenants, credstore);
@@ -477,7 +477,7 @@ impl Fixture {
     fn guarded(backend: Backend, ssrf: SsrfGuard) -> Self {
         let (cp, provisioner) = planes_guarded(
             Stores::new(backend),
-            Arc::new(MockTenantResolverClient::single_tenant()),
+            Arc::new(SingleTenantResolver::new()),
             Arc::new(MockCredStoreClient::empty()),
             ssrf,
         );
@@ -650,6 +650,7 @@ reconcile_cases!(
     provisioning_after_a_partial_run_creates_only_what_is_missing,
     a_credstore_outage_aborts_and_a_refusal_skips,
     a_tenant_resolver_refusing_oagw_aborts,
+    a_missing_tenant_resolver_aborts,
     a_stop_inside_the_upstream_pass_leaves_the_rest_to_the_next_run,
     a_stop_between_upstreams_and_routes_leaves_the_routes_to_the_next_run,
     a_stop_inside_the_route_pass_leaves_the_rest_to_the_next_run,
@@ -934,7 +935,7 @@ async fn a_hierarchy_rejection_skips_and_the_old_config_serves(b: Backend) {
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
     let f = Fixture::with(
         b,
-        Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+        Arc::new(TestTenants::hierarchy(vec![
             TenantId(root),
             TenantId(child),
         ])),
@@ -1656,8 +1657,7 @@ fn with_secret(root: Uuid) -> ProvisionedUpstream {
 /// ADR-0018: PERS-PROV-015.
 async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
     let stores = Stores::new(b);
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn TenantResolverApi> = Arc::new(SingleTenantResolver::new());
     let outage = Fixture::over(
         stores.clone(),
         tenants.clone(),
@@ -1708,7 +1708,7 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
 async fn a_tenant_resolver_refusing_oagw_aborts(b: Backend) {
     let f = Fixture::with(
         b,
-        Arc::new(UnauthorizedTenantResolver),
+        Arc::new(unauthorized_tenant_resolver()),
         Arc::new(MockCredStoreClient::empty()),
     );
     let root = Uuid::new_v4();
@@ -1717,6 +1717,32 @@ async fn a_tenant_resolver_refusing_oagw_aborts(b: Backend) {
         .run(&upstreams, &routes, root)
         .await
         .expect_err("an unauthorized tenant resolver aborts the run")
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "Failed to provision upstream {}",
+            id(&upstreams[0])
+        )),
+        "{err}"
+    );
+    assert!(f.failures().is_empty());
+}
+
+/// No tenant resolver registered (yet) fails every write the same way: the
+/// run aborts and is retried, nothing is skipped per instance.
+async fn a_missing_tenant_resolver_aborts(b: Backend) {
+    let hub = Arc::new(toolkit::client_hub::ClientHub::new());
+    let f = Fixture::with(
+        b,
+        Arc::new(tenant_resolver_sdk::HubTenantResolver::new(&hub)),
+        Arc::new(MockCredStoreClient::empty()),
+    );
+    let root = Uuid::new_v4();
+    let (upstreams, routes) = registry_instances(root);
+    let err = f
+        .run(&upstreams, &routes, root)
+        .await
+        .expect_err("a missing tenant resolver aborts the run")
         .to_string();
     assert!(
         err.contains(&format!(
@@ -1887,8 +1913,7 @@ async fn provisioning_accepts_rows_another_replica_just_created() {
     let root = Uuid::new_v4();
     let (upstreams, mut routes) = registry_instances(root);
     let stores = Stores::new(Backend::Memory);
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn TenantResolverApi> = Arc::new(SingleTenantResolver::new());
     let racer = Fixture::over(
         stores.clone(),
         tenants.clone(),
@@ -1919,7 +1944,7 @@ async fn provisioning_fails_when_storage_fails() {
             routes: Arc::new(UnavailableStorage),
             rows: Arc::new(UnavailableStorage),
         },
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
         Arc::new(MockCredStoreClient::empty()),
     );
     let root = Uuid::new_v4();
@@ -2844,8 +2869,7 @@ async fn drop_all_with(
     let stores = Stores::new(Backend::Memory);
     let root = Uuid::new_v4();
     let (upstreams, routes) = registry_instances(root);
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn TenantResolverApi> = Arc::new(SingleTenantResolver::new());
     Fixture::over(
         stores.clone(),
         tenants.clone(),
@@ -2951,7 +2975,7 @@ async fn a_hung_write_aborts_the_run_after_the_call_timeout() {
             )),
             ..stores
         },
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(SingleTenantResolver::new()),
         Arc::new(MockCredStoreClient::empty()),
     );
     let root = Uuid::new_v4();
@@ -2978,7 +3002,7 @@ async fn a_hung_write_aborts_the_run_after_the_call_timeout() {
 #[tokio::test]
 async fn reconcile_writes_are_seen_through_the_proxy_cache() {
     let root = Uuid::new_v4();
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let f = CachedPlanes::new(Arc::new(SingleTenantResolver::new())).await;
     let metrics = ProvisioningMetrics::default();
     let run = async |upstreams: &[ProvisionedUpstream], routes: &[ProvisionedRoute]| {
         let counts = reconcile_registry(

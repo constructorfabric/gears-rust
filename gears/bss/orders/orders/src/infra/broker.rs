@@ -14,9 +14,9 @@ use event_broker_sdk::{
     EventBrokerApi, EventBrokerError, GtsTypeId, OutboxProducerHandle, OutboxRegistration,
     OutboxSetup, ProducerMode,
 };
-use tenant_resolver_sdk::{TenantResolverClient, TenantStatus};
+use tenant_resolver_sdk::{GetRootTenantOptions, TenantInfo, TenantResolverApi, TenantStatus};
 use toolkit_db::outbox::{Outbox, OutboxProfile, Partitions, WorkerTuning};
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 use super::events::payload::{
@@ -45,7 +45,7 @@ pub struct ProducerSettings {
 pub enum BindFailure {
     /// No `EventBrokerApi` provider is registered.
     BrokerUnavailable,
-    /// No `TenantResolverClient` provider is registered.
+    /// No `TenantResolverApi` provider is registered.
     TenantResolverUnavailable,
     /// The platform-root tenant could not be resolved.
     RootTenantUnavailable,
@@ -189,19 +189,27 @@ async fn step<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
-/// Resolve the canonical platform-root tenant from the platform tenant resolver (D-95).
+/// Resolve the canonical platform-root tenant from the platform tenant resolver (D-95), asked
+/// on the platform plane.
 async fn root_tenant(
-    resolver: &dyn TenantResolverClient,
-    ctx: &SecurityContext,
+    resolver: &dyn TenantResolverApi,
     limit: Duration,
 ) -> Result<RootTenant, BindError> {
     let root = step(
         limit,
         BindFailure::RootTenantUnavailable,
         "root tenant lookup",
-        resolver.get_root_tenant(ctx),
+        resolver.get_root_tenant(
+            PlatformSecurityContext::outbound_marker(),
+            GetRootTenantOptions::new(),
+        ),
     )
     .await?;
+    valid_root(&root.tenant)
+}
+
+/// The resolved root as the canonical root tenant: an active, parentless, non-nil tenant.
+fn valid_root(root: &TenantInfo) -> Result<RootTenant, BindError> {
     if root.parent_id.is_some() || root.status != TenantStatus::Active {
         return Err(BindError::new(
             BindFailure::RootTenantInvalid,
@@ -269,7 +277,7 @@ async fn prepare<K: super::events::EventKind>(
 // published by a dropped attempt.
 pub async fn bind(
     broker: Option<Arc<dyn EventBrokerApi>>,
-    tenants: Option<Arc<dyn TenantResolverClient>>,
+    tenants: Option<Arc<dyn TenantResolverApi>>,
     db: toolkit_db::Db,
     settings: &ProducerSettings,
     limit: Duration,
@@ -281,11 +289,11 @@ pub async fn bind(
     let tenants = tenants.ok_or_else(|| {
         BindError::new(
             BindFailure::TenantResolverUnavailable,
-            "no TenantResolverClient provider",
+            "no TenantResolverApi provider",
         )
     })?;
     let ctx = producer_context(settings)?;
-    let root = root_tenant(tenants.as_ref(), &ctx, limit).await?;
+    let root = root_tenant(tenants.as_ref(), limit).await?;
     let built = OutboxSetup::builder()
         .broker(broker)
         .db(db.clone())
@@ -343,3 +351,7 @@ pub async fn bind(
     let sink = EventSink::new(handle.producer().clone(), root);
     Ok(BoundProducer { sink, handle })
 }
+
+#[cfg(test)]
+#[path = "broker_tests.rs"]
+mod broker_tests;

@@ -13,7 +13,7 @@ use cluster_sdk::{ClusterCacheV1, ClusterProfile};
 use credstore_sdk::CredStoreClientV1;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use sea_orm_migration::MigrationTrait;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::{HubTenantResolver, TenantResolverApi};
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::client_hub::ClientHub;
@@ -72,9 +72,10 @@ pub struct AppState {
 /// Outbound API Gateway gear: wires repos, services, and routes.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::TenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "oagw",
-    deps = [credstore, tenant_resolver],
+    deps = [credstore],
     capabilities = [db, rest, stateful],
     gts_publication(crates = [crate]),
 )]
@@ -83,7 +84,9 @@ pub struct OutboundApiGatewayGear {
     /// The hub `init` ran with: the consumed registry client is wired into it
     /// after `init`, before `post_init`.
     hub: OnceLock<Arc<ClientHub>>,
-    tenant_resolver: OnceLock<Arc<dyn TenantResolverClient>>,
+    /// Tenant-resolver, looked up in the hub on each call: `init` does not
+    /// need it, and while none is registered its reads fail.
+    tenant_resolver: OnceLock<Arc<dyn TenantResolverApi>>,
     type_provisioning: OnceLock<Arc<dyn TypeProvisioningService>>,
     registry_provisioner: OnceLock<Arc<dyn RegistryProvisioner>>,
     metrics: OnceLock<Arc<dyn OagwMetricsPort>>,
@@ -337,7 +340,9 @@ impl Gear for OutboundApiGatewayGear {
                  cluster (the example server's `oagw-embedded`, or OAGW's `grpc-client`)"
             );
         }
-        let tenant_resolver = ctx.client_hub().get::<dyn TenantResolverClient>()?;
+        // Looked up in the hub on each call, so `init` does not need it.
+        let tenant_resolver: Arc<dyn TenantResolverApi> =
+            Arc::new(HubTenantResolver::new(&ctx.client_hub()));
 
         let credstore = ctx.client_hub().get::<dyn CredStoreClientV1>()?;
 
@@ -466,7 +471,7 @@ impl Gear for OutboundApiGatewayGear {
 
         self.tenant_resolver
             .set(tenant_resolver)
-            .map_err(|_| anyhow::anyhow!("TenantResolverClient already set"))?;
+            .map_err(|_| anyhow::anyhow!("tenant resolver already set"))?;
 
         self.metrics
             .set(metrics)
@@ -507,7 +512,7 @@ impl OutboundApiGatewayGear {
         let tenant_resolver = self
             .tenant_resolver
             .get()
-            .ok_or_else(|| anyhow::anyhow!("TenantResolverClient not set — init() must run first"))?
+            .ok_or_else(|| anyhow::anyhow!("tenant resolver not set — init() must run first"))?
             .clone();
 
         let provisioning: Arc<dyn TypeProvisioningService> =

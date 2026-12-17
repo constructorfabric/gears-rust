@@ -11,11 +11,16 @@ gdl_version = "1.0"
 
 AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
 
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+
 gear(
     deps = ["credstore", "types-registry"],
     # The authorization resolver is consumed, not linked: local when co-located,
     # REST with the platform token otherwise.
-    consumes = [consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK)],
+    consumes = [
+        consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK),
+        consume(contract = "TenantResolverApi", rust = "tenant_resolver_sdk::TenantResolverApi", sdk = TENANT_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/settings-service/settings-service"),
     maturity = "preview",
     implementation = "in-progress",

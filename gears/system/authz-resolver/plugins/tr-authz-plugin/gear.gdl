@@ -6,11 +6,12 @@ gdl_version = "1.0"
 #
 # Fills authz-resolver's extension point (`AuthZResolverPluginClient`) by
 # walking the tenant hierarchy through tenant-resolver. The point is declared
-# by `implements`; vendor and priority are read from source, and so is the link to
-# tenant-resolver, which the attribute states as `deps = [tenant_resolver]`.
+# by `implements`; vendor and priority are read from source.
+
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../../tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["tenant-resolver"],
+    consumes = [consume(contract = "TenantResolverApi", rust = "tenant_resolver_sdk::TenantResolverApi", sdk = TENANT_SDK)],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/authz-resolver/plugins/tr-authz-plugin"),
     maturity = "preview",
     name = "Tenant-Resolver AuthZ Plugin",

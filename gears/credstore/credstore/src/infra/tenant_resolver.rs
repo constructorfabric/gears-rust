@@ -1,12 +1,15 @@
-//! Infra adapter: `TenantDirectory` backed by `TenantResolverClient` with a TTL cache.
+//! Infra adapter: `TenantDirectory` backed by `TenantResolverApi` with a TTL cache.
+//!
+//! Reads run on the platform plane (`PlatformSecurityContext::outbound_marker`):
+//! the caller's context is not forwarded to tenant-resolver.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tenant_resolver_sdk::{BarrierMode, GetAncestorsOptions, TenantResolverClient};
-use toolkit_security::SecurityContext;
+use tenant_resolver_sdk::{BarrierMode, GetAncestorsOptions, TenantResolverApi};
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -20,16 +23,21 @@ const CACHE_CAP: usize = 4096;
 /// Entry: `(chain, inserted_at)`.
 type CacheEntry = (Vec<Uuid>, Instant);
 
-/// Infra implementation of [`TenantDirectory`] backed by [`TenantResolverClient`].
+/// Infra implementation of [`TenantDirectory`] backed by [`TenantResolverApi`].
+///
+/// In production `client` is a `HubTenantResolver`: it looks the resolver up
+/// in `ClientHub` on each call, so a missing resolver surfaces here as a
+/// failed read (`ServiceUnavailable`), not as a failed `init`.
 pub struct TenantResolverDir {
-    client: Arc<dyn TenantResolverClient>,
+    client: Arc<dyn TenantResolverApi>,
     metrics: Arc<dyn CredStoreMetricsPort>,
     /// Ancestor chains keyed by tenant id. Safe to share across security
     /// contexts: the chain is a pure function of the tenant topology and the
-    /// fixed barrier-ignoring mode — it carries no caller-specific data — and
+    /// fixed barrier-ignoring mode, read on the platform plane — it carries no
+    /// caller-specific data — and
     /// all authorization is enforced downstream (`scope_includes_tenant` +
-    /// `resolve_for_get`). So a chain populated under one caller's `ctx` is
-    /// valid for any caller resolving the same tenant.
+    /// `resolve_for_get`). So a chain populated for one caller is valid for
+    /// any caller resolving the same tenant.
     cache: Mutex<HashMap<Uuid, CacheEntry>>,
     ttl: Duration,
 }
@@ -38,7 +46,7 @@ impl TenantResolverDir {
     /// Construct a new adapter.
     #[must_use]
     pub fn new(
-        client: Arc<dyn TenantResolverClient>,
+        client: Arc<dyn TenantResolverApi>,
         metrics: Arc<dyn CredStoreMetricsPort>,
         ttl_secs: u64,
     ) -> Self {
@@ -55,7 +63,7 @@ impl TenantResolverDir {
 impl TenantDirectory for TenantResolverDir {
     async fn ancestor_chain(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         req: TenantId,
     ) -> Result<Vec<Uuid>, DomainError> {
         // Cache lookup — no metric on hit.
@@ -76,10 +84,12 @@ impl TenantDirectory for TenantResolverDir {
         // (isolation-barrier) boundaries by design — a partner key stays
         // resolvable for customers that manage their own sub-tree. Whether the
         // caller may read at all is the PDP's decision, not the chain's.
-        let opts = GetAncestorsOptions {
-            barrier_mode: BarrierMode::Ignore,
-        };
-        let resp = match self.client.get_ancestors(ctx, req, &opts).await {
+        let opts = GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore);
+        let resp = match self
+            .client
+            .get_ancestors(PlatformSecurityContext::outbound_marker(), req, opts)
+            .await
+        {
             Ok(r) => {
                 self.metrics.dependency(
                     Dep::TenantResolver,

@@ -203,15 +203,12 @@ impl<S: ContentStore> ManagementService<S> {
             return Ok(None);
         };
         let (owner, target) = (assignment.owner_tenant_id, assignment.tenant_id);
-        let owner_reaching = chain.contains(&owner)
-            || self
-                .reachable(ctx, caller, owner, BarrierMode::Respect)
-                .await?;
+        let owner_reaching =
+            chain.contains(&owner) || self.reachable(caller, owner, BarrierMode::Respect).await?;
         let visible = if owner_reaching {
             match &read {
                 Some(read) => {
-                    self.reachable(ctx, caller, target, BarrierMode::Ignore)
-                        .await?
+                    self.reachable(caller, target, BarrierMode::Ignore).await?
                         && self.bundle_readable(&read.scope, assignment).await?
                 }
                 None => false,
@@ -220,14 +217,12 @@ impl<S: ContentStore> ManagementService<S> {
             publish
                 .as_ref()
                 .is_some_and(|auth| auth.covers_tenant(target))
-                && self
-                    .reachable(ctx, caller, target, BarrierMode::Respect)
-                    .await?
+                && self.reachable(caller, target, BarrierMode::Respect).await?
         };
         if !visible {
             return Ok(None);
         }
-        Ok(Some(self.is_dormant(ctx, assignment).await?))
+        Ok(Some(self.is_dormant(assignment).await?))
     }
 
     /// Whether `assignment`'s bundle is within `read`, as the listing's
@@ -490,7 +485,7 @@ impl<S: ContentStore> ManagementService<S> {
             }
             Coverage::Gone => return Err(assignment_not_found(assignment_id)),
         }
-        let dormant = self.is_dormant(ctx, &current).await?;
+        let dormant = self.is_dormant(&current).await?;
         Ok((auth, dormant))
     }
 
@@ -631,7 +626,7 @@ impl<S: ContentStore> ManagementService<S> {
         if from.is_nil() {
             return Ok(None);
         }
-        match self.hierarchy.subtree(ctx, TenantId(from)).await {
+        match self.hierarchy.subtree(TenantId(from)).await {
             Ok(tree) => Ok(Some(tree)),
             Err(PortError::NotFound(_)) => Ok(None),
             Err(err) => Err(error::unavailable(err)),
@@ -646,7 +641,7 @@ impl<S: ContentStore> ManagementService<S> {
     ) -> Result<Option<Vec<Uuid>>, ManagementError> {
         match self
             .hierarchy
-            .ancestors(ctx, TenantId(ctx.subject_tenant_id()))
+            .ancestors(TenantId(ctx.subject_tenant_id()))
             .await
         {
             Ok(chain) => Ok(Some(chain)),
@@ -687,7 +682,7 @@ impl<S: ContentStore> ManagementService<S> {
         ctx: &SecurityContext,
         current: &Assignment,
     ) -> Result<Option<Withdrawal>, ManagementError> {
-        if !self.is_dormant(ctx, current).await?
+        if !self.is_dormant(current).await?
             || self.reach(ctx, current.tenant_id).await? != Reach::Reachable
         {
             return Ok(None);
@@ -744,16 +739,8 @@ impl<S: ContentStore> ManagementService<S> {
 
     /// Whether `current`'s owner no longer reaches its target with barriers
     /// respected: the owner is not in the target's ancestor chain.
-    async fn is_dormant(
-        &self,
-        ctx: &SecurityContext,
-        current: &Assignment,
-    ) -> Result<bool, ManagementError> {
-        match self
-            .hierarchy
-            .ancestors(ctx, TenantId(current.tenant_id))
-            .await
-        {
+    async fn is_dormant(&self, current: &Assignment) -> Result<bool, ManagementError> {
+        match self.hierarchy.ancestors(TenantId(current.tenant_id)).await {
             Ok(chain) => Ok(!chain.contains(&current.owner_tenant_id)),
             Err(PortError::NotFound(_)) => Ok(false),
             Err(err) => Err(error::unavailable(err)),
@@ -774,16 +761,10 @@ impl<S: ContentStore> ManagementService<S> {
         if from.is_nil() {
             return Ok(Reach::Outside);
         }
-        if self
-            .reachable(ctx, from, tenant, BarrierMode::Respect)
-            .await?
-        {
+        if self.reachable(from, tenant, BarrierMode::Respect).await? {
             return Ok(Reach::Reachable);
         }
-        if self
-            .reachable(ctx, from, tenant, BarrierMode::Ignore)
-            .await?
-        {
+        if self.reachable(from, tenant, BarrierMode::Ignore).await? {
             return Ok(Reach::BehindBarrier);
         }
         Ok(Reach::Outside)
@@ -793,14 +774,13 @@ impl<S: ContentStore> ManagementService<S> {
     /// its status; a tenant the provider does not know is not reachable.
     pub(super) async fn reachable(
         &self,
-        ctx: &SecurityContext,
         from: Uuid,
         target: Uuid,
         barrier: BarrierMode,
     ) -> Result<bool, ManagementError> {
         match self
             .hierarchy
-            .is_reachable(ctx, TenantId(from), TenantId(target), barrier)
+            .is_reachable(TenantId(from), TenantId(target), barrier)
             .await
         {
             Ok(reachable) => Ok(reachable),

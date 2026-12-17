@@ -273,7 +273,7 @@ Requirements define target behavior unless marked as an existing dependency. An 
 
 **ID**: `cpt-cf-bss-subscriptions-actor-tenant-resolver`
 
-- **Role**: Supply current tenant identity and ancestry through `TenantResolverClient`. Authorization remains with PolicyEnforcer.
+- **Role**: Supply current tenant identity and ancestry through `TenantResolverApi`. Authorization remains with PolicyEnforcer.
 
 #### Analytics / DWH
 
@@ -1602,7 +1602,7 @@ The status column describes evidence or a required contract, not blanket integra
 | Entitlements | `CommercialPostureV1` out, `ReadinessObservationV1` in; applies posture to QE/LE/resource adapters. | New BSS gear design set; contract versions under S-U04. |
 | Contracts | Bound term versions, governed overrides, grace and Contract-end renewal behavior; ramps are deferred. | Local PRD exists; unsupported or unresolved behavior cannot be inferred. |
 | Payments / credit admission | Trusted authorization/method/retry evidence tied to terms and attempt. | Real provider required for financial admission; fixture is insufficient for production. |
-| Tenant Resolver | Current tenant identity and ancestry through `TenantResolverClient`. | Use the platform SDK; topology alone grants no permission. |
+| Tenant Resolver | Current tenant identity and ancestry through `TenantResolverApi`. | Use the platform SDK; topology alone grants no permission. |
 | Account Management (AM) | Tenant identity and hierarchy, read through Tenant Resolver; no commercial evidence. | AM declares no commercial ownership rule. |
 | Accounts | Account-use authorization, outcome recording and status reads for renewal, quantity increase and transfer; the grant evidence of a purchase; the payer account and debtor of each billing assignment (SUB-D-124). | Proposed; no create depends on it in this version (S-U19). |
 | AuthZ / PolicyEnforcer | Current authorization, PDP-derived tenant scope and verified delegation. | All command, read and recovery surfaces must enforce it. |

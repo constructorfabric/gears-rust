@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -30,7 +30,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.static_tenant_resolver.plugin.v1";
 )]
 #[derive(Default)]
 pub struct StaticTrPlugin {
-    service: OnceLock<Arc<dyn TenantResolverPluginClient>>,
+    service: OnceLock<Arc<dyn TenantResolverPluginBackend>>,
 }
 
 impl StaticTrPlugin {
@@ -58,7 +58,7 @@ impl Gear for StaticTrPlugin {
             tenant_count = cfg.tenants.len(),
             "Loaded plugin configuration"
         );
-        let service: Arc<dyn TenantResolverPluginClient> = Arc::new(Service::from_config(&cfg)?);
+        let service: Arc<dyn TenantResolverPluginBackend> = Arc::new(Service::from_config(&cfg)?);
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

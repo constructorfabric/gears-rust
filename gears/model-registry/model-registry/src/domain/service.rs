@@ -152,7 +152,7 @@ impl Service {
     }
 
     async fn chain(&self, ctx: &SecurityContext) -> Result<Arc<[Uuid]>, DomainError> {
-        self.chain_cache.chain(ctx, ctx.subject_tenant_id()).await
+        self.chain_cache.chain(ctx.subject_tenant_id()).await
     }
 
     /// Runs `f` in one read-only snapshot transaction. Never called while a

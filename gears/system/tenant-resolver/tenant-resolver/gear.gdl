@@ -4,11 +4,17 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the tenant resolver.
 #
-# Projected from #[toolkit::gear]: id, runtime_caps (none). Mirrors
-# authn-resolver exactly, including the `vendor` selector defaulting to
+# Projected from #[toolkit::gear]: id, runtime_caps (rest). Mirrors
+# authn-resolver, including the `vendor` selector defaulting to
 # `constructorfabric`.
 
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
+TENANT_SDK = cargo(
+    crate_name = "cf-gears-tenant-resolver-sdk",
+    lib = "tenant_resolver_sdk",
+    path = "../tenant-resolver-sdk",
+    features = ["rest-client", "rest-server"],
+)
 
 gear(
     deps = [],
@@ -27,17 +33,26 @@ gear(
         path = ".",
     ),
 
-    sdk = cargo(
-        crate_name = "cf-gears-tenant-resolver-sdk",
-        lib = "tenant_resolver_sdk",
-        path = "../tenant-resolver-sdk",
-    ),
+    sdk = TENANT_SDK,
 
     # The point plugins fill, keyed by the GTS spec their instances register
     # under and this gear selects by. Declared, and checked against the sdk: the
     # spec must be a `PluginV1` type it declares, the trait a `pub trait` in it.
     extension_points = [
-        extension_point("cf.core.tenant_resolver.plugin.v1~", trait = "TenantResolverPluginClient"),
+        extension_point("cf.core.tenant_resolver.plugin.v1~", trait = "TenantResolverPluginBackend"),
+    ],
+
+    # Wired local in its own process (a remote `clients.provides` entry for it
+    # fails boot). Served over REST only with `rest.enabled`: the instance that
+    # plays the remote role, reached on the platform plane.
+    provides = [
+        provide(
+            contract = "TenantResolverApi",
+            rust = "tenant_resolver_sdk::TenantResolverApi",
+            sdk = TENANT_SDK,
+            local = "Self::build_local",
+            rest = rest(base_path = "/tenant-resolver/v1", visibility = "internal"),
+        ),
     ],
 
     # A locator plus a curation, and neither half restates the other. The field's

@@ -221,9 +221,9 @@ pub fn resolve_action_scope(
 /// Routine subtree read scope — the DEGRADED FALLBACK seam (architecture §8 /
 /// §G7). Today it returns the caller's OWN tenant scope only: the "resolver
 /// unavailable → own tenant only, flagged degraded" behavior. The drop-in future
-/// is a `TenantResolverClient` (in `BarrierMode::Respect`) that expands the home
-/// tenant to its authorized subtree; that wiring is deliberately omitted here to
-/// keep the gear hermetic (no `tenant-resolver` dependency in tests).
+/// is `TenantResolverApiExt::get_all_descendants` (in `BarrierMode::Respect`)
+/// expanding the home tenant to its authorized subtree; that wiring is
+/// deliberately omitted here to keep the seam hermetic (no resolver in tests).
 #[must_use]
 pub fn subtree_read_scope(home_tenant: Uuid) -> AccessScope {
     AccessScope::for_tenant(home_tenant)

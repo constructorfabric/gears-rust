@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
 use policy_engine_sdk::PolicyManagementClientV1;
 use sea_orm_migration::MigratorTrait;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::{HubTenantResolver, TenantResolverApi};
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::gts_publication::GtsPublicationInputs;
@@ -55,9 +55,10 @@ struct Wired {
 /// The policy-engine gear.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::TenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "policy-engine",
-    deps = [tenant_resolver, authz_resolver],
+    deps = [authz_resolver],
     capabilities = [db, rest],
     gts_publication(crates = [policy_engine_sdk], entities = Self::plugin_instance),
 )]
@@ -148,7 +149,9 @@ struct Clients {
     hub: Arc<ClientHub>,
     types_registry: Arc<dyn TypesRegistryApi>,
     platform_registry: Arc<dyn PlatformTypesRegistryApi>,
-    tenant_resolver: Arc<dyn TenantResolverClient>,
+    /// Looked up in the hub on each read: the resolver may be registered
+    /// after this gear; until it is, hierarchy reads are unavailable.
+    tenant_resolver: Arc<dyn TenantResolverApi>,
     authz: Arc<dyn AuthZResolverApi>,
 }
 
@@ -161,9 +164,7 @@ impl Clients {
         let platform_registry = hub.get::<dyn PlatformTypesRegistryApi>().map_err(|e| {
             anyhow::anyhow!("policy-engine: platform types-registry client unavailable: {e}")
         })?;
-        let tenant_resolver = hub.get::<dyn TenantResolverClient>().map_err(|e| {
-            anyhow::anyhow!("policy-engine: tenant-resolver client unavailable: {e}")
-        })?;
+        let tenant_resolver: Arc<dyn TenantResolverApi> = Arc::new(HubTenantResolver::new(&hub));
         let authz = hub.get::<dyn AuthZResolverApi>().map_err(|e| {
             anyhow::anyhow!("policy-engine: authz-resolver client unavailable: {e}")
         })?;

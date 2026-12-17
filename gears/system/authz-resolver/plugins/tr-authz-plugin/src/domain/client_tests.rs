@@ -11,11 +11,11 @@ use authz_resolver_sdk::{AuthZResolverPluginClient, EvaluationsSemantic};
 use uuid::Uuid;
 
 use crate::domain::service::Service;
-use crate::domain::test_support::{MockTr, setup_svc};
+use crate::domain::test_support::{empty, failing_descendants, setup_svc};
 
 #[tokio::test]
 async fn client_trait_delegates_to_service() {
-    let svc = Arc::new(Service::new(Arc::new(MockTr::empty())));
+    let svc = Arc::new(Service::new(empty()));
     let client: Arc<dyn AuthZResolverPluginClient> = svc;
 
     let req = EvaluationRequest {
@@ -179,7 +179,7 @@ async fn an_unknown_tenant_is_a_denial_not_a_failure() {
 
 #[tokio::test]
 async fn a_tenant_resolver_failure_fails_the_whole_batch() {
-    let svc = Arc::new(Service::new(Arc::new(MockTr::failing_descendants())));
+    let svc = Arc::new(Service::new(failing_descendants()));
     let client: Arc<dyn AuthZResolverPluginClient> = svc;
     let tenant = Uuid::now_v7();
     let err = client

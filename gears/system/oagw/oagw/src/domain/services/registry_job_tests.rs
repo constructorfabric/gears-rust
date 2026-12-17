@@ -18,7 +18,7 @@ use crate::domain::services::ControlPlaneService;
 use crate::domain::services::registry_reconcile::provisioning_ctx;
 use crate::domain::services::registry_reconcile::tests::{in_memory_planes, registry_instances};
 use crate::domain::services::registry_state::{Gate, LEASE_POLL, LEASE_TTL, content_hash};
-use crate::domain::test_support::{MockTenantResolverClient, ProvisioningMetrics};
+use crate::domain::test_support::{ProvisioningMetrics, TestTenants};
 use crate::domain::type_provisioning::{ProvisionedRoute, ProvisionedUpstream};
 use crate::infra::storage::registry_state_in_memory::InMemoryRegistryStateStore;
 
@@ -144,10 +144,7 @@ impl Harness {
         let job = RegistryJob {
             cp: provisioner,
             provisioning: registry.clone(),
-            tenant_resolver: Arc::new(MockTenantResolverClient::with_siblings(
-                TenantId(root),
-                vec![],
-            )),
+            tenant_resolver: Arc::new(TestTenants::siblings(TenantId(root), vec![])),
             metrics: metrics.clone(),
             gate: Some(Gate {
                 state: state.clone(),
@@ -535,12 +532,12 @@ async fn a_losing_pod_polls_until_the_winners_hash_appears() {
 /// ADR-0018: PERS-PROV-019.
 #[tokio::test]
 async fn the_root_tenant_is_resolved_only_for_instances_that_name_none() {
-    use crate::domain::test_support::UnauthorizedTenantResolver;
+    use crate::domain::test_support::unauthorized_tenant_resolver;
 
     for gated in [true, false] {
         let mut h = Harness::new(None, Counted::new());
         let resolver = h.job.tenant_resolver.clone();
-        h.job.tenant_resolver = Arc::new(UnauthorizedTenantResolver);
+        h.job.tenant_resolver = Arc::new(unauthorized_tenant_resolver());
         if !gated {
             h.job.gate = None;
         }

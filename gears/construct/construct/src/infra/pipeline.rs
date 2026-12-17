@@ -235,7 +235,7 @@ pub fn build(
         reviews,
         deletion,
         policy_enforcer,
-        Arc::new(HubTenantStatuses::new(Arc::clone(hub))),
+        Arc::new(HubTenantStatuses::new(hub)),
         schemas,
     )
 }

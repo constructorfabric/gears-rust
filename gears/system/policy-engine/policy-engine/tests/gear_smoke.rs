@@ -5,13 +5,16 @@
 
 mod common;
 
-use admission_control_sdk::{AdmissionEnginePluginClientV1, EngineRequest, EngineResult};
-use common::{TENANT, WIDGET, gear_ctx, tenant_user};
+use admission_control_sdk::{
+    AdmissionEnginePluginClientV1, EngineFailureCondition, EngineRequest, EngineResult,
+};
+use common::{TENANT, WIDGET, gear_ctx, tenant_resolver, tenant_user};
 use policy_engine::PolicyEngine;
 use policy_engine::domain::engine_plugin;
 use policy_engine_sdk::management::{AssignmentSpec, DocumentSpec, NewBundle, VersionContent};
 use policy_engine_sdk::{PolicyManagementClientV1, reason};
 use serde_json::json;
+use tenant_resolver_sdk::TenantResolverApi;
 use toolkit::Gear;
 use toolkit::client_hub::ClientScope;
 use toolkit_gts::gts_id;
@@ -70,6 +73,37 @@ async fn the_plugin_permits_without_content_and_refuses_an_unreachable_tenant() 
         }
         other => panic!("expected a boundary denial, got {other:?}"),
     }
+}
+
+/// The gear starts without the tenant resolver: a decision that needs the
+/// hierarchy fails as unavailable (never a decision) until a resolver is
+/// registered, and then uses it.
+#[tokio::test]
+async fn the_gear_starts_without_a_tenant_resolver_and_uses_one_registered_later() {
+    let (ctx, hub) = gear_ctx(&json!({})).await;
+    hub.remove::<dyn TenantResolverApi>()
+        .expect("the fixture registers a resolver");
+    PolicyEngine::default()
+        .init(&ctx)
+        .await
+        .expect("init needs no tenant resolver");
+    let (plugin_instance_id, _) = engine_plugin::registration("constructorfabric", 100).unwrap();
+    let plugin = hub
+        .get_scoped::<dyn AdmissionEnginePluginClientV1>(&ClientScope::gts_id(&plugin_instance_id))
+        .unwrap();
+
+    let failure = plugin
+        .evaluate(&tenant_user(), &request(TENANT))
+        .await
+        .expect_err("no resolver: the evaluation fails closed");
+    assert_eq!(failure.condition, EngineFailureCondition::Unavailable);
+
+    hub.register::<dyn TenantResolverApi>(tenant_resolver());
+    let permitted = plugin
+        .evaluate(&tenant_user(), &request(TENANT))
+        .await
+        .expect("the resolver registered later answers");
+    assert!(matches!(permitted, EngineResult::Permit { .. }));
 }
 
 fn builtin(id: &str, resource_type: &str, content: &str) -> serde_json::Value {

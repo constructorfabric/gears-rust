@@ -1,4 +1,4 @@
-//! `TenantResolverPluginClient` implementation backed by AM-owned
+//! `TenantResolverPluginBackend` implementation backed by AM-owned
 //! `tenants` + `tenant_closure` via the `TenantHierarchyReadPort` seam.
 //!
 //! Each trait method delegates to the matching free function in
@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverError,
-    TenantResolverPluginClient,
+    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+    GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    TenantResolverPluginBackend,
 };
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::PlatformTypesRegistryApi;
 
 use crate::domain::tenant::hierarchy_read_port::TenantHierarchyReadPort;
@@ -24,13 +26,11 @@ use crate::domain::tenant::hierarchy_read_port::TenantHierarchyReadPort;
 ///
 /// # Trust boundary
 ///
-/// The gateway authorizes calls (DESIGN §4.2). The plugin ignores `_ctx` and
-/// reads through the port, whose adapter centrally uses `AccessScope::allow_all()`.
-/// Registry hydration is a named platform exception to the request-caller rule
-/// (types-registry SPEC §8.4): `tr-authz-plugin`
-/// passes `SecurityContext::anonymous()` (gears-rust#1597), not a forwarded user.
-/// Revisit when callers provide forwarded or S2S contexts; do not send this
-/// anonymous context to the tenant API.
+/// The plugin contract is on the platform plane: the answer never depends on
+/// the caller, so the plugin takes nothing from `ctx` and reads through the
+/// port, whose adapter centrally uses `AccessScope::allow_all()`. Registry
+/// hydration is a platform read too, made with
+/// `PlatformSecurityContext::outbound_marker()`.
 pub struct PluginImpl {
     port: Arc<dyn TenantHierarchyReadPort>,
     types_registry: Arc<dyn PlatformTypesRegistryApi>,
@@ -55,66 +55,72 @@ impl PluginImpl {
 }
 
 #[async_trait]
-impl TenantResolverPluginClient for PluginImpl {
+impl TenantResolverPluginBackend for PluginImpl {
     async fn get_tenant(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        super::queries::get_tenant(&self.port, &self.types_registry, id).await
+        _options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
+        super::queries::get_tenant(&self.port, &self.types_registry, id)
+            .await
+            .map(GetTenantResponse::new)
     }
 
     async fn get_root_tenant(
         &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        super::queries::get_root_tenant(&self.port, &self.types_registry).await
+        _ctx: PlatformSecurityContext,
+        _options: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
+        super::queries::get_root_tenant(&self.port, &self.types_registry)
+            .await
+            .map(GetRootTenantResponse::new)
     }
 
     async fn get_tenants(
         &self,
-        _ctx: &SecurityContext,
-        ids: &[TenantId],
-        options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        super::queries::get_tenants(&self.port, &self.types_registry, ids, &options.status).await
+        _ctx: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
+        req.validate()?;
+        super::queries::get_tenants(&self.port, &self.types_registry, &req.ids, &req.status)
+            .await
+            .map(GetTenantsResponse::new)
     }
 
     async fn get_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        super::queries::get_ancestors(&self.port, &self.types_registry, id, options.barrier_mode)
+        options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
+        super::queries::get_ancestors(&self.port, &self.types_registry, id, options.barrier_mode())
             .await
     }
 
     async fn get_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        super::queries::get_descendants(
-            &self.port,
-            &self.types_registry,
-            id,
-            options.barrier_mode,
-            &options.status,
-            options.max_depth,
-        )
-        .await
+        options: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        super::queries::get_descendants(&self.port, &self.types_registry, id, &options).await
     }
 
     async fn is_ancestor(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         ancestor_id: TenantId,
         descendant_id: TenantId,
-        options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        super::queries::is_ancestor(&self.port, ancestor_id, descendant_id, options.barrier_mode)
-            .await
+        options: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
+        super::queries::is_ancestor(
+            &self.port,
+            ancestor_id,
+            descendant_id,
+            options.barrier_mode(),
+        )
+        .await
+        .map(IsAncestorResponse::new)
     }
 }

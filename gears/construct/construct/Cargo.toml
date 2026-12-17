@@ -49,7 +49,7 @@ cluster-sdk = { workspace = true }
 # Tenant exit asks the platform's tenant resolver whether a tenant is
 # deleted. The SDK only, looked up in the client hub when asked: no `deps`
 # edge, so the gear starts without a resolver.
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # Record types: the types registry resolves a record's type and base types
 types-registry-sdk = { workspace = true }
@@ -94,6 +94,7 @@ toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 toolkit-odata-macros = { workspace = true }
 
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "../../../gears/system/authz-resolver/authz-resolver-sdk", features = ["test-util"] }
 # Path-only: this adds only the test-support feature, so publishing this crate
 # needs no release of graph storage that has it.

@@ -13,12 +13,11 @@
 //!   `resolve_type_id` (single-row results) or a batched
 //!   `resolve_type_ids` (page-style results). Per DESIGN §3.4
 //!   / §5, **any** registry failure (a failed read or one unknown
-//!   uuid in a batch) fails the SDK call with
-//!   [`TenantResolverError::Internal`]; the plugin must not return
-//!   raw UUIDs in place of the public chained `tenant_type`.
-//! - Maps `DomainError` to the SDK error taxonomy through
-//!   [`super::error_map::domain_err_to_tr_err`] so the SDK boundary
-//!   only ever sees `TenantNotFound` or `Internal`.
+//!   uuid in a batch) fails the call with `Internal`; the plugin must
+//!   not return raw UUIDs in place of the public chained `tenant_type`.
+//! - Maps `DomainError` to a neutral `Internal` through
+//!   [`super::error_map::domain_err_to_tr_err`]; a missing tenant is
+//!   the canonical tenant `NotFound` ([`tenant_not_found`]).
 //!
 //! # Pre-order for `get_descendants`
 //!
@@ -26,18 +25,20 @@
 //! depth-from-ancestor column. The DESIGN names a "single subtree
 //! recursive read" implemented as a SQL recursive CTE; the secure
 //! `toolkit-db` extension does not expose raw `ConnectionTrait`
-//! access today, so the v1 implementation here builds the parent
-//! map in-memory from the **barrier-only** closure subtree
-//! (system-invariants only via the port), walks it pre-order on the
-//! client, and applies the caller's `status_filter` as an emission
-//! predicate. Splitting graph construction (system invariants) from
-//! emission (caller predicate) is required for correctness --
-//! folding the caller predicate into the closure scan would prune
-//! whole branches whose intermediate parent fails the filter even
-//! when deeper descendants match (e.g. `Root -> Suspended -> Active`
-//! filtered by `[Active]`). The recursive CTE optimization is
-//! tracked as a follow-up once `toolkit-db` exposes a safe raw-SQL
-//! hook.
+//! access today, so the v1 implementation loads the **barrier-only**
+//! closure subtree (system invariants only, via the port), checks it
+//! against the `parent_id` graph, and hands it to
+//! [`tenant_resolver_sdk::paginate`], which walks it in pre-order with
+//! siblings ordered by id, applies the caller's status filter as an
+//! emission predicate, prunes barriers and `max_depth`, and cuts the
+//! page at the cursor. Splitting graph construction (system
+//! invariants) from emission (caller predicate) is required for
+//! correctness -- folding the caller predicate into the closure scan
+//! would prune whole branches whose intermediate parent fails the
+//! filter even when deeper descendants match (e.g.
+//! `Root -> Suspended -> Active` filtered by `[Active]`). Every page
+//! reloads the subtree; the recursive CTE optimization is tracked as a
+//! follow-up once `toolkit-db` exposes a safe raw-SQL hook.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,9 +46,11 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use tenant_resolver_sdk::{
-    BarrierMode as SdkBarrierMode, GetAncestorsResponse, GetDescendantsResponse, TenantId,
-    TenantInfo, TenantRef, TenantResolverError, TenantStatus as SdkTenantStatus,
+    BarrierMode as SdkBarrierMode, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+    TenantId, TenantInfo, TenantStatus as SdkTenantStatus, paginate, tenant_not_found,
+    validate_descendants_options,
 };
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{PlatformTypesRegistryApi, PlatformTypesRegistryApiExt};
 
@@ -56,21 +59,33 @@ use crate::domain::tenant::hierarchy_read_port::{
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus as DomainTenantStatus};
 
-use super::error_map::domain_err_to_tr_err;
-use super::projection::{map_status_to_sdk, row_to_tenant_info, row_to_tenant_ref};
+use super::error_map::{domain_err_to_tr_err, internal};
+use super::projection::{row_to_tenant_info, row_to_tenant_ref};
 
 /// Projection failure helper. The projection helpers return `None`
 /// when a provisioning row reaches them despite the port's
 /// provisioning-exclusion (defense-in-depth -- should never fire).
 /// Logged server-side rather than embedded in the SDK error so we
 /// don't leak storage shape to plugin consumers.
-fn projection_internal(id: Uuid) -> TenantResolverError {
+fn projection_internal(id: Uuid) -> CanonicalError {
     tracing::warn!(
         target: "tr_plugin",
         tenant_id = %id,
         "TenantModel failed SDK projection (provisioning leak through port)"
     );
-    TenantResolverError::Internal("tenant resolver projection failure".to_owned())
+    internal("tenant resolver projection failure")
+}
+
+/// `Internal` for storage whose hierarchy invariants do not hold. The
+/// specifics are logged by the caller.
+fn hierarchy_internal() -> CanonicalError {
+    internal("tenant resolver hierarchy invariant violated")
+}
+
+/// `Internal` for a failed `tenant_type` hydration. The specifics are
+/// logged by the caller.
+fn hydration_internal() -> CanonicalError {
+    internal("tenant resolver tenant_type hydration failed")
 }
 
 /// Emit a structured audit event when a caller selects
@@ -115,51 +130,54 @@ fn audit_barrier_bypass(
     }
 }
 
-/// Translate SDK `BarrierMode` -> domain `BarrierMode`.
+/// Translate SDK `BarrierMode` -> domain `BarrierMode`. A mode this
+/// build does not know respects barriers (fail closed).
 fn map_barrier_mode(sdk: SdkBarrierMode) -> BarrierMode {
     match sdk {
-        SdkBarrierMode::Respect => BarrierMode::Respect,
         SdkBarrierMode::Ignore => BarrierMode::Ignore,
+        _ => BarrierMode::Respect,
     }
 }
 
 /// Translate SDK `TenantStatus` -> domain `TenantStatus`. The SDK
-/// surface excludes `Provisioning`, so this conversion is total.
-fn map_sdk_status_to_domain(sdk: SdkTenantStatus) -> DomainTenantStatus {
+/// surface excludes `Provisioning`; a status this build does not know
+/// maps to `None` and matches no AM row.
+fn map_sdk_status_to_domain(sdk: SdkTenantStatus) -> Option<DomainTenantStatus> {
     match sdk {
-        SdkTenantStatus::Active => DomainTenantStatus::Active,
-        SdkTenantStatus::Suspended => DomainTenantStatus::Suspended,
-        SdkTenantStatus::Deleted => DomainTenantStatus::Deleted,
+        SdkTenantStatus::Active => Some(DomainTenantStatus::Active),
+        SdkTenantStatus::Suspended => Some(DomainTenantStatus::Suspended),
+        SdkTenantStatus::Deleted => Some(DomainTenantStatus::Deleted),
+        _ => None,
     }
 }
 
 /// Build a [`StatusFilter`] from the caller-supplied SDK status
-/// slice. Empty input -> `VisibleAll`; non-empty -> `VisibleIn(...)`.
-fn sdk_statuses_to_filter(statuses: &[SdkTenantStatus]) -> StatusFilter {
+/// slice. Empty input -> `VisibleAll`; non-empty -> `VisibleIn(...)`;
+/// `None` when the filter names only statuses AM does not hold, so
+/// nothing can match (never widened to `VisibleAll`).
+fn sdk_statuses_to_filter(statuses: &[SdkTenantStatus]) -> Option<StatusFilter> {
     if statuses.is_empty() {
-        StatusFilter::VisibleAll
-    } else {
-        StatusFilter::VisibleIn(
-            statuses
-                .iter()
-                .copied()
-                .map(map_sdk_status_to_domain)
-                .collect(),
-        )
+        return Some(StatusFilter::VisibleAll);
     }
+    let known: Vec<DomainTenantStatus> = statuses
+        .iter()
+        .copied()
+        .filter_map(map_sdk_status_to_domain)
+        .collect();
+    (!known.is_empty()).then_some(StatusFilter::VisibleIn(known))
 }
 
 /// Resolve a single `tenant_type_uuid` to its chained GTS identifier
 /// via the registry's read by UUID.
 ///
 /// Per DESIGN §3.4 / §5: registry unavailable -> fail with
-/// [`TenantResolverError::Internal`]; must not return raw UUIDs in
+/// `Internal`; must not return raw UUIDs in
 /// place of public `tenant_type`. The detailed cause is logged
 /// server-side.
 async fn resolve_tenant_type_one(
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     type_uuid: Uuid,
-) -> Result<String, TenantResolverError> {
+) -> Result<String, CanonicalError> {
     match registry
         .resolve_type_id(&PlatformSecurityContext::outbound_marker(), type_uuid)
         .await
@@ -168,13 +186,12 @@ async fn resolve_tenant_type_one(
         Err(err) => {
             tracing::warn!(
                 target: "tr_plugin",
+                reason = "tenant_type_resolution_failed",
+                category = err.title(),
                 tenant_type_uuid = %type_uuid,
-                error = %err,
                 "tenant_type uuid -> chained-id resolution failed"
             );
-            Err(TenantResolverError::Internal(
-                "tenant resolver tenant_type hydration failed".to_owned(),
-            ))
+            Err(hydration_internal())
         }
     }
 }
@@ -184,11 +201,11 @@ async fn resolve_tenant_type_one(
 /// supplied so latency scales with pages, not rows.
 ///
 /// Per DESIGN §3.4 / §5: any per-UUID resolution failure fails the
-/// entire call with `TenantResolverError::Internal`.
+/// entire call with `Internal`.
 async fn resolve_tenant_types_for_uuids(
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     uuids: impl IntoIterator<Item = Uuid>,
-) -> Result<HashMap<Uuid, String>, TenantResolverError> {
+) -> Result<HashMap<Uuid, String>, CanonicalError> {
     let mut distinct: Vec<Uuid> = uuids.into_iter().collect();
     distinct.sort_unstable();
     distinct.dedup();
@@ -201,10 +218,12 @@ async fn resolve_tenant_types_for_uuids(
         .map_err(|err| {
             tracing::warn!(
                 target: "tr_plugin",
-                error = %err,
+                reason = "tenant_type_batch_resolution_failed",
+                category = err.title(),
+                tenant_type_uuids = ?distinct,
                 "tenant_type uuid -> chained-id batch resolution failed"
             );
-            TenantResolverError::Internal("tenant resolver tenant_type hydration failed".to_owned())
+            hydration_internal()
         })?;
     let mut out: HashMap<Uuid, String> = HashMap::with_capacity(resolved.len());
     for (uuid, type_id) in resolved {
@@ -214,9 +233,7 @@ async fn resolve_tenant_types_for_uuids(
                 tenant_type_uuid = %uuid,
                 "tenant_type uuid is not registered; chained-id resolution failed"
             );
-            return Err(TenantResolverError::Internal(
-                "tenant resolver tenant_type hydration failed".to_owned(),
-            ));
+            return Err(hydration_internal());
         };
         out.insert(uuid, type_id.as_ref().to_owned());
     }
@@ -228,12 +245,12 @@ pub(super) async fn get_tenant(
     port: &Arc<dyn TenantHierarchyReadPort>,
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     id: TenantId,
-) -> Result<TenantInfo, TenantResolverError> {
+) -> Result<TenantInfo, CanonicalError> {
     let row = port
         .get(id.0)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?
-        .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })?;
+        .map_err(domain_err_to_tr_err)?
+        .ok_or_else(|| tenant_not_found(id))?;
     let tenant_type = resolve_tenant_type_one(registry, row.tenant_type_uuid).await?;
     row_to_tenant_info(row, Some(tenant_type)).ok_or_else(|| projection_internal(id.0))
 }
@@ -242,13 +259,10 @@ pub(super) async fn get_tenant(
 pub(super) async fn get_root_tenant(
     port: &Arc<dyn TenantHierarchyReadPort>,
     registry: &Arc<dyn PlatformTypesRegistryApi>,
-) -> Result<TenantInfo, TenantResolverError> {
+) -> Result<TenantInfo, CanonicalError> {
     // Port returns AT MOST 2 rows so the plugin can distinguish
     // 0 / 1 / many without an unbounded scan.
-    let mut roots = port
-        .get_root()
-        .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+    let mut roots = port.get_root().await.map_err(domain_err_to_tr_err)?;
 
     match roots.len() {
         0 => {
@@ -257,9 +271,7 @@ pub(super) async fn get_root_tenant(
                 "am storage has no non-provisioning root tenant \
                  (bootstrap incomplete or hierarchy corrupt)"
             );
-            Err(TenantResolverError::Internal(
-                "tenant resolver root tenant unavailable".to_owned(),
-            ))
+            Err(internal("tenant resolver root tenant unavailable"))
         }
         1 => {
             let row = roots.swap_remove(0);
@@ -273,9 +285,7 @@ pub(super) async fn get_root_tenant(
                 "am storage single-root invariant violated: \
                  found multiple non-provisioning root tenants"
             );
-            Err(TenantResolverError::Internal(
-                "tenant resolver root tenant invariant violated".to_owned(),
-            ))
+            Err(internal("tenant resolver root tenant invariant violated"))
         }
     }
 }
@@ -286,7 +296,7 @@ pub(super) async fn get_tenants(
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     ids: &[TenantId],
     status_filter: &[SdkTenantStatus],
-) -> Result<Vec<TenantInfo>, TenantResolverError> {
+) -> Result<Vec<TenantInfo>, CanonicalError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -298,11 +308,13 @@ pub(super) async fn get_tenants(
         .filter_map(|id| seen.insert(id.0).then_some(id.0))
         .collect();
 
-    let filter = sdk_statuses_to_filter(status_filter);
+    let Some(filter) = sdk_statuses_to_filter(status_filter) else {
+        return Ok(Vec::new());
+    };
     let rows = port
         .get_bulk(&unique_ids, &filter)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+        .map_err(domain_err_to_tr_err)?;
 
     let type_strings =
         resolve_tenant_types_for_uuids(registry, rows.iter().map(|r| r.tenant_type_uuid)).await?;
@@ -321,7 +333,7 @@ pub(super) async fn is_ancestor(
     ancestor_id: TenantId,
     descendant_id: TenantId,
     barrier_mode: SdkBarrierMode,
-) -> Result<bool, TenantResolverError> {
+) -> Result<bool, CanonicalError> {
     // Existence probe of both endpoints. The single-endpoint case
     // uses `port.get` (1 row); the two-endpoint case uses
     // `port.get_bulk` (a single bulk read) so the round-trip count
@@ -331,12 +343,10 @@ pub(super) async fn is_ancestor(
         let exists = port
             .get(ancestor_id.0)
             .await
-            .map_err(|e| domain_err_to_tr_err(&e))?
+            .map_err(domain_err_to_tr_err)?
             .is_some();
         if !exists {
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: ancestor_id,
-            });
+            return Err(tenant_not_found(ancestor_id));
         }
         // Emit audit after the visibility probe and before the
         // self-reference short-circuit so the stream records the
@@ -354,7 +364,7 @@ pub(super) async fn is_ancestor(
     let probes = port
         .get_bulk(&[ancestor_id.0, descendant_id.0], &StatusFilter::VisibleAll)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+        .map_err(domain_err_to_tr_err)?;
     let visible: HashSet<Uuid> = probes.iter().map(|r| r.id).collect();
     if !visible.contains(&ancestor_id.0) || !visible.contains(&descendant_id.0) {
         // SDK contract: `TenantNotFound` when either endpoint is
@@ -365,7 +375,7 @@ pub(super) async fn is_ancestor(
         } else {
             ancestor_id
         };
-        return Err(TenantResolverError::TenantNotFound { tenant_id: missing });
+        return Err(tenant_not_found(missing));
     }
 
     // Both endpoints are visible and distinct -> the bypass actually
@@ -386,7 +396,7 @@ pub(super) async fn is_ancestor(
         map_barrier_mode(barrier_mode),
     )
     .await
-    .map_err(|e| domain_err_to_tr_err(&e))
+    .map_err(domain_err_to_tr_err)
 }
 
 /// `get_ancestors`.
@@ -395,12 +405,12 @@ pub(super) async fn get_ancestors(
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     id: TenantId,
     barrier_mode: SdkBarrierMode,
-) -> Result<GetAncestorsResponse, TenantResolverError> {
+) -> Result<GetAncestorsResponse, CanonicalError> {
     let starting = port
         .get(id.0)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?
-        .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })?;
+        .map_err(domain_err_to_tr_err)?
+        .ok_or_else(|| tenant_not_found(id))?;
     // Emit the bypass audit AFTER the visibility probe so the audit
     // stream records only requests that actually proceed (not
     // those rejected with `TenantNotFound`).
@@ -409,7 +419,7 @@ pub(super) async fn get_ancestors(
     let ancestor_ids = port
         .get_ancestors(id.0, map_barrier_mode(barrier_mode))
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+        .map_err(domain_err_to_tr_err)?;
 
     // Hydrate ancestors via the port. Per AM's invariant
     // (`cpt-cf-account-management-fr-tenant-closure-storage-floor`)
@@ -421,7 +431,7 @@ pub(super) async fn get_ancestors(
     let ancestor_rows = port
         .get_bulk(&ancestor_ids, &StatusFilter::VisibleAll)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+        .map_err(domain_err_to_tr_err)?;
     let hydrated_ids: HashSet<Uuid> = ancestor_rows.iter().map(|r| r.id).collect();
     let closure_ids: HashSet<Uuid> = ancestor_ids.iter().copied().collect();
     if hydrated_ids != closure_ids {
@@ -433,9 +443,7 @@ pub(super) async fn get_ancestors(
             "tenant_closure references ancestor ids that did not resolve to visible tenants rows; \
              AM hierarchy invariant violated"
         );
-        return Err(TenantResolverError::Internal(
-            "tenant resolver hierarchy invariant violated".to_owned(),
-        ));
+        return Err(hierarchy_internal());
     }
 
     // Order: depth DESC (direct parent first, root last) with `id` ASC
@@ -459,58 +467,50 @@ pub(super) async fn get_ancestors(
         let tt = type_strings.get(&row.tenant_type_uuid).cloned();
         ancestors.push(row_to_tenant_ref(row, tt).ok_or_else(|| projection_internal(row.id))?);
     }
-    Ok(GetAncestorsResponse {
-        tenant: starting_ref,
-        ancestors,
-    })
+    Ok(GetAncestorsResponse::new(starting_ref, ancestors))
 }
 
-/// `get_descendants`.
+/// `get_descendants`: one page of the subtree of `id`.
 ///
 /// # Filtering split: graph (system invariants) vs emission (caller predicate)
 ///
-/// The port returns the barrier-bounded SDK-visible subtree
-/// (system invariants only). Caller `status_filter` is applied as
-/// an **emission** predicate during the in-memory walk: the graph
-/// remains coherent even when an intermediate parent fails the
-/// caller's filter (e.g. `Root -> Suspended -> Active` filtered by
-/// `[Active]` correctly yields `Active`).
+/// The port returns the barrier-bounded SDK-visible subtree (system
+/// invariants only). [`paginate`] applies the caller's status filter as
+/// an **emission** predicate, so the graph stays coherent even when an
+/// intermediate parent fails the filter (e.g. `Root -> Suspended ->
+/// Active` filtered by `[Active]` yields `Active`).
 ///
-/// # Cycle protection
+/// # Integrity checks
 ///
-/// A `visited: HashSet<Uuid>` short-circuits any revisit through
-/// the `parent_id` graph. The starting tenant is pre-marked so a
-/// back-edge to it cannot revisit.
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "single linear pipeline (closure scan -> bulk hydrate -> graph build -> \
-              tenant_type batch resolve -> DFS with cycle/depth/emit predicates) whose \
-              stages share state; splitting would only obscure the per-stage docstrings above"
-)]
+/// Before paging, the subtree is checked against AM's invariants and
+/// any violation fails closed with `Internal` rather than a silently
+/// truncated page: every closure descendant hydrates to a visible
+/// `tenants` row, and every closure descendant within the `max_depth`
+/// envelope is reachable from `id` through `parent_id`.
 pub(super) async fn get_descendants(
     port: &Arc<dyn TenantHierarchyReadPort>,
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     id: TenantId,
-    barrier_mode: SdkBarrierMode,
-    status_filter: &[SdkTenantStatus],
-    max_depth: Option<u32>,
-) -> Result<GetDescendantsResponse, TenantResolverError> {
+    options: &GetDescendantsOptions,
+) -> Result<GetDescendantsPage, CanonicalError> {
+    validate_descendants_options(id, options)?;
+    let barrier_mode = options.barrier_mode();
     let starting = port
         .get(id.0)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?
-        .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })?;
+        .map_err(domain_err_to_tr_err)?
+        .ok_or_else(|| tenant_not_found(id))?;
     audit_barrier_bypass("get_descendants", barrier_mode, id.0, None);
 
     let descendant_ids = port
         .get_descendants(id.0, map_barrier_mode(barrier_mode))
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+        .map_err(domain_err_to_tr_err)?;
 
     let descendant_rows = port
         .get_bulk(&descendant_ids, &StatusFilter::VisibleAll)
         .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
+        .map_err(domain_err_to_tr_err)?;
     let hydrated_ids: HashSet<Uuid> = descendant_rows.iter().map(|r| r.id).collect();
     let closure_ids: HashSet<Uuid> = descendant_ids.iter().copied().collect();
     if hydrated_ids != closure_ids {
@@ -523,135 +523,91 @@ pub(super) async fn get_descendants(
              resolve to visible tenants rows; AM hierarchy invariant \
              violated"
         );
-        return Err(TenantResolverError::Internal(
-            "tenant resolver hierarchy invariant violated".to_owned(),
-        ));
+        return Err(hierarchy_internal());
     }
-
-    // Caller's status filter as O(1) emission predicate.
-    let user_statuses: Option<HashSet<SdkTenantStatus>> = if status_filter.is_empty() {
-        None
-    } else {
-        Some(status_filter.iter().copied().collect())
-    };
-    let emit_allowed = |status: SdkTenantStatus| -> bool {
-        user_statuses
-            .as_ref()
-            .is_none_or(|set| set.contains(&status))
-    };
-
-    // Build id->row and parent_id->children maps from the full
-    // barrier-bounded SDK-visible subtree. Sorting children by id
-    // ASC gives a deterministic SDK pre-order without per-node
-    // sorting at walk time.
-    let row_by_id: HashMap<Uuid, TenantModel> =
-        descendant_rows.into_iter().map(|r| (r.id, r)).collect();
-    let mut children_by_parent: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(row_by_id.len());
-    for row in row_by_id.values() {
-        if let Some(parent) = row.parent_id {
-            children_by_parent.entry(parent).or_default().push(row.id);
-        }
-    }
-    for v in children_by_parent.values_mut() {
-        v.sort_unstable();
-    }
+    check_reachable(&starting, &descendant_rows, options.max_depth())?;
 
     let type_strings = resolve_tenant_types_for_uuids(
         registry,
         std::iter::once(starting.tenant_type_uuid)
-            .chain(row_by_id.values().map(|r| r.tenant_type_uuid)),
+            .chain(descendant_rows.iter().map(|r| r.tenant_type_uuid)),
     )
     .await?;
-
-    // Pre-order walk from the starting tenant.
-    let mut emitted: Vec<TenantRef> = Vec::with_capacity(row_by_id.len());
-    let mut stack: Vec<(Uuid, u32)> = Vec::new();
-    let mut visited: HashSet<Uuid> = HashSet::with_capacity(row_by_id.len() + 1);
-    visited.insert(id.0);
-
-    if let Some(initial_children) = children_by_parent.get(&id.0) {
-        for child in initial_children.iter().rev() {
-            stack.push((*child, 1));
-        }
-    }
-    while let Some((node_id, depth)) = stack.pop() {
-        if !visited.insert(node_id) {
-            tracing::warn!(
-                target: "tr_plugin",
-                tenant_id = %node_id,
-                pivot = %id.0,
-                "tenant_closure / parent_id graph revisit detected during pre-order walk; \
-                 hierarchy invariant violated"
-            );
-            return Err(TenantResolverError::Internal(
-                "tenant resolver hierarchy invariant violated".to_owned(),
-            ));
-        }
-        if max_depth.is_some_and(|limit| depth > limit) {
-            continue;
-        }
-        let Some(row) = row_by_id.get(&node_id) else {
-            tracing::warn!(
-                target: "tr_plugin",
-                tenant_id = %node_id,
-                pivot = %id.0,
-                "pre-order walk reached tenant id absent from \
-                 row_by_id; hierarchy invariant violated"
-            );
-            return Err(TenantResolverError::Internal(
-                "tenant resolver hierarchy invariant violated".to_owned(),
-            ));
-        };
-        let Some(sdk_status) = map_status_to_sdk(row.status) else {
-            return Err(projection_internal(node_id));
-        };
-        if emit_allowed(sdk_status) {
-            let tt = type_strings.get(&row.tenant_type_uuid).cloned();
-            emitted.push(row_to_tenant_ref(row, tt).ok_or_else(|| projection_internal(node_id))?);
-        }
-        if let Some(children) = children_by_parent.get(&node_id) {
-            for child in children.iter().rev() {
-                stack.push((*child, depth.saturating_add(1)));
-            }
-        }
-    }
-
-    // Completeness check (see plan / DESIGN). Bounded by max_depth
-    // so closure descendants intentionally outside the walk
-    // envelope (legit depth-bound trim) are not flagged as
-    // corruption.
-    //
-    // `TenantModel.depth` is `u32`, so the bound math runs in `u32`
-    // arithmetic with `saturating_add`.
-    let bound_inclusive: Option<u32> = max_depth.map(|n| starting.depth.saturating_add(n));
-    let unreached: Vec<Uuid> = row_by_id
-        .iter()
-        .filter(|(closure_id, row)| {
-            !visited.contains(*closure_id) && bound_inclusive.is_none_or(|cap| row.depth <= cap)
-        })
-        .map(|(closure_id, _)| *closure_id)
-        .collect();
-    if !unreached.is_empty() {
-        tracing::warn!(
-            target: "tr_plugin",
-            pivot = %id.0,
-            unreached = ?unreached,
-            max_depth = ?max_depth,
-            "tenant_closure descendants not reachable from pivot via parent_id graph; \
-             hierarchy invariant violated"
-        );
-        return Err(TenantResolverError::Internal(
-            "tenant resolver hierarchy invariant violated".to_owned(),
-        ));
-    }
 
     let starting_ref = row_to_tenant_ref(
         &starting,
         type_strings.get(&starting.tenant_type_uuid).cloned(),
     )
     .ok_or_else(|| projection_internal(id.0))?;
-    Ok(GetDescendantsResponse {
-        tenant: starting_ref,
-        descendants: emitted,
-    })
+    let mut subtree = Vec::with_capacity(descendant_rows.len());
+    for row in &descendant_rows {
+        let tt = type_strings.get(&row.tenant_type_uuid).cloned();
+        subtree.push(row_to_tenant_ref(row, tt).ok_or_else(|| projection_internal(row.id))?);
+    }
+    paginate(starting_ref, subtree, options)
+}
+
+/// Checks that the closure subtree of `starting` is a tree hanging
+/// from it through `parent_id`.
+///
+/// Every row is reached at most once (a revisit means the
+/// `parent_id` graph is not a tree), and every row within the
+/// `max_depth` envelope is reached (a closure descendant whose
+/// `parent_id` chain does not lead to `starting` is corruption).
+/// Closure descendants deeper than the envelope are a legitimate
+/// trim and are not checked.
+fn check_reachable(
+    starting: &TenantModel,
+    rows: &[TenantModel],
+    max_depth: Option<u32>,
+) -> Result<(), CanonicalError> {
+    let pivot = starting.id;
+    let mut children_by_parent: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if let Some(parent) = row.parent_id {
+            children_by_parent.entry(parent).or_default().push(row.id);
+        }
+    }
+
+    let mut visited: HashSet<Uuid> = HashSet::with_capacity(rows.len() + 1);
+    visited.insert(pivot);
+    let mut stack: Vec<Uuid> = children_by_parent.get(&pivot).cloned().unwrap_or_default();
+    while let Some(node_id) = stack.pop() {
+        if !visited.insert(node_id) {
+            tracing::warn!(
+                target: "tr_plugin",
+                tenant_id = %node_id,
+                pivot = %pivot,
+                "tenant_closure / parent_id graph revisit detected during subtree walk; \
+                 hierarchy invariant violated"
+            );
+            return Err(hierarchy_internal());
+        }
+        if let Some(children) = children_by_parent.get(&node_id) {
+            stack.extend(children.iter().copied());
+        }
+    }
+
+    // `TenantModel.depth` is `u32`, so the bound math runs in `u32`
+    // arithmetic with `saturating_add`.
+    let bound_inclusive: Option<u32> = max_depth.map(|n| starting.depth.saturating_add(n));
+    let unreached: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| {
+            !visited.contains(&row.id) && bound_inclusive.is_none_or(|cap| row.depth <= cap)
+        })
+        .map(|row| row.id)
+        .collect();
+    if !unreached.is_empty() {
+        tracing::warn!(
+            target: "tr_plugin",
+            pivot = %pivot,
+            unreached = ?unreached,
+            max_depth = ?max_depth,
+            "tenant_closure descendants not reachable from pivot via parent_id graph; \
+             hierarchy invariant violated"
+        );
+        return Err(hierarchy_internal());
+    }
+    Ok(())
 }

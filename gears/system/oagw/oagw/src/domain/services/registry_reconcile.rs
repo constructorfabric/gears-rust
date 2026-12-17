@@ -361,7 +361,8 @@ fn reason_of(error: &DomainError) -> Option<&'static str> {
     use provisioning_reason as why;
     match error {
         // Something every write depends on is down. A Control Plane write
-        // returns only `Internal` of these; the rest would mean the same.
+        // returns only `Internal` and `TenantResolverUnavailable` of these;
+        // the rest would mean the same.
         DomainError::Internal { .. }
         | DomainError::DownstreamError { .. }
         | DomainError::LinkUnavailable { .. }
@@ -373,7 +374,8 @@ fn reason_of(error: &DomainError) -> Option<&'static str> {
         | DomainError::ProtocolError { .. }
         | DomainError::CredentialStoreUnavailable { .. }
         | DomainError::IdpUnavailable { .. }
-        | DomainError::IdpInvalidResponse { .. } => None,
+        | DomainError::IdpInvalidResponse { .. }
+        | DomainError::TenantResolverUnavailable { .. } => None,
         DomainError::Forbidden { reason, .. }
             if reason == reason::permission::TENANT_RESOLVER_UNAUTHORIZED =>
         {

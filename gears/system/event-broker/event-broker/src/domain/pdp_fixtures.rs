@@ -1,5 +1,5 @@
-//! What the tests that run real policy share: the example tenant tree, a
-//! `TenantResolverClient` over it for tr-authz, the real tr-authz and
+//! What the tests that run real policy share: the example tenant tree, the
+//! SDK's `MockTenantResolver` over it for tr-authz, the real tr-authz and
 //! static-authz services wrapped as `AuthZResolverApi`, and the callers.
 //!
 //! The tree is the issue's example: root `0x123` -> `0x234` -> {`0xC`,
@@ -9,10 +9,13 @@
 
 use async_trait::async_trait;
 use authz_resolver_sdk::{AuthZResolverApi, EvaluationRequest, EvaluationResponse};
+use std::sync::Arc;
+
+use tenant_resolver_sdk::testing::MockTenantResolver;
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
-    GetDescendantsResponse, GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantRef,
-    TenantResolverClient, TenantResolverError, TenantStatus,
+    IsAncestorOptions, TenantId, TenantInfo, TenantRef, TenantResolverApi, TenantResolverApiExt,
+    TenantStatus,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
@@ -29,7 +32,7 @@ pub(super) const B1: Uuid = Uuid::from_u128(0xB1);
 pub(super) const T999: Uuid = Uuid::from_u128(0x999);
 
 /// The example tree: each tenant, its parent (none for the root) and whether
-/// it is self-managed. `PolicyAuthZ` and `InMemoryTenantTree` are both built
+/// it is self-managed. `PolicyAuthZ` and [`tenant_tree`] are both built
 /// from it, so the two PDPs walk the same tree.
 pub(super) const TREE: [(Uuid, Option<Uuid>, bool); 6] = [
     (ROOT, None, false),
@@ -40,189 +43,28 @@ pub(super) const TREE: [(Uuid, Option<Uuid>, bool); 6] = [
     (T999, Some(ROOT), false),
 ];
 
-/// An in-memory `TenantResolverClient` over [`TREE`], following the barrier
-/// semantics of the SDK docs for all six methods.
+/// The SDK's in-memory resolver over [`TREE`], with the contract's barrier
+/// semantics for all six methods.
 ///
 /// tr-authz reaches `is_ancestor` through its `is_in_subtree` and
 /// `get_descendants` through its `resolve_subtree`; it never calls
 /// `get_ancestors`. `the_tree_double_follows_the_resolver_barrier_rules`
-/// pins all three against the SDK docs.
-#[derive(Debug)]
-pub(super) struct InMemoryTenantTree;
-
-impl InMemoryTenantTree {
-    fn info(id: TenantId) -> Result<TenantInfo, TenantResolverError> {
-        TREE.iter()
-            .find(|(tenant, _, _)| *tenant == id.0)
-            .map(|&(tenant, parent, self_managed)| TenantInfo {
-                id: TenantId(tenant),
-                name: format!("T-{tenant}"),
-                status: TenantStatus::Active,
-                tenant_type: None,
-                parent_id: parent.map(TenantId),
-                self_managed,
-            })
-            .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })
-    }
-
-    fn reference(info: &TenantInfo) -> TenantRef {
-        TenantRef {
-            id: info.id,
-            status: info.status,
-            tenant_type: info.tenant_type.clone(),
-            parent_id: info.parent_id,
-            self_managed: info.self_managed,
-        }
-    }
-
-    /// The children of `id` that a traversal under `barrier_mode` and the
-    /// status filter enters, in tree order.
-    fn children(
-        id: TenantId,
-        barrier_mode: BarrierMode,
-        status: &[TenantStatus],
-    ) -> Vec<TenantInfo> {
-        TREE.iter()
-            .filter(|(_, parent, _)| *parent == Some(id.0))
-            .filter_map(|&(child, _, _)| Self::info(TenantId(child)).ok())
-            .filter(|child| barrier_mode == BarrierMode::Ignore || !child.self_managed)
-            .filter(|child| status.is_empty() || status.contains(&child.status))
-            .collect()
-    }
-
-    fn collect_descendants(
-        id: TenantId,
-        barrier_mode: BarrierMode,
-        status: &[TenantStatus],
-        depth: u32,
-        max_depth: Option<u32>,
-        into: &mut Vec<TenantRef>,
-    ) {
-        if max_depth.is_some_and(|max| depth > max) {
-            return;
-        }
-        for child in Self::children(id, barrier_mode, status) {
-            into.push(Self::reference(&child));
-            Self::collect_descendants(child.id, barrier_mode, status, depth + 1, max_depth, into);
-        }
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for InMemoryTenantTree {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Self::info(id)
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Self::info(TenantId(ROOT))
-    }
-
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        ids: &[TenantId],
-        options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        let mut found: Vec<TenantInfo> = Vec::new();
-        for id in ids {
-            if let Ok(info) = Self::info(*id)
-                && !found.iter().any(|seen| seen.id == info.id)
-                && (options.status.is_empty() || options.status.contains(&info.status))
-            {
-                found.push(info);
+/// pins all three over this tree.
+pub(super) fn tenant_tree() -> Arc<MockTenantResolver> {
+    Arc::new(MockTenantResolver::with_tenants(TREE.iter().map(
+        |&(tenant, parent, self_managed)| {
+            let info = TenantInfo::new(
+                TenantId(tenant),
+                format!("T-{tenant}"),
+                TenantStatus::Active,
+            )
+            .with_self_managed(self_managed);
+            match parent {
+                Some(parent) => info.with_parent_id(TenantId(parent)),
+                None => info,
             }
-        }
-        Ok(found)
-    }
-
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        let tenant = Self::info(id)?;
-        let mut ancestors = Vec::new();
-        // A barrier hides its own parent chain; an ancestor barrier is listed
-        // and ends the chain.
-        let mut next = if options.barrier_mode == BarrierMode::Respect && tenant.self_managed {
-            None
-        } else {
-            tenant.parent_id
-        };
-        while let Some(parent_id) = next {
-            let parent = Self::info(parent_id)?;
-            ancestors.push(Self::reference(&parent));
-            next = if options.barrier_mode == BarrierMode::Respect && parent.self_managed {
-                None
-            } else {
-                parent.parent_id
-            };
-        }
-        Ok(GetAncestorsResponse {
-            tenant: Self::reference(&tenant),
-            ancestors,
-        })
-    }
-
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        let tenant = Self::info(id)?;
-        let mut descendants = Vec::new();
-        Self::collect_descendants(
-            id,
-            options.barrier_mode,
-            &options.status,
-            1,
-            options.max_depth,
-            &mut descendants,
-        );
-        Ok(GetDescendantsResponse {
-            tenant: Self::reference(&tenant),
-            descendants,
-        })
-    }
-
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        Self::info(ancestor_id)?;
-        let descendant = Self::info(descendant_id)?;
-        if ancestor_id == descendant_id {
-            return Ok(false);
-        }
-        if options.barrier_mode == BarrierMode::Respect && descendant.self_managed {
-            return Ok(false);
-        }
-        let mut next = descendant.parent_id;
-        while let Some(parent_id) = next {
-            if parent_id == ancestor_id {
-                return Ok(true);
-            }
-            let parent = Self::info(parent_id)?;
-            if options.barrier_mode == BarrierMode::Respect && parent.self_managed {
-                return Ok(false);
-            }
-            next = parent.parent_id;
-        }
-        Ok(false)
-    }
+        },
+    )))
 }
 
 /// The real tr-authz service over the example tree.
@@ -280,22 +122,22 @@ pub(super) fn caller(subject: Uuid, tenant: Uuid) -> SecurityContext {
         .expect("valid security context")
 }
 
-/// The SDK docs' barrier rules (`TenantResolverClient`, `is_ancestor`,
-/// `get_descendants`, `get_ancestors`) over the example tree, for both
-/// barrier modes. Descendants are compared sorted by id: the SDK does not
-/// fix their order.
+/// The contract's barrier rules (`is_ancestor`, `get_descendants`,
+/// `get_ancestors`) over the example tree, for both barrier modes.
+/// Descendants are compared sorted by id, as the test is about the set.
 #[tokio::test]
 async fn the_tree_double_follows_the_resolver_barrier_rules() {
-    let ctx = SecurityContext::anonymous();
-    let tree = InMemoryTenantTree;
+    let ctx = PlatformSecurityContext::outbound_marker;
+    let tree = tenant_tree();
     // The expected references, written from `TREE`: every tenant is active
     // and untyped.
-    let reference = |id: Uuid, parent: Option<Uuid>, self_managed: bool| TenantRef {
-        id: TenantId(id),
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: parent.map(TenantId),
-        self_managed,
+    let reference = |id: Uuid, parent: Option<Uuid>, self_managed: bool| {
+        let tenant =
+            TenantRef::new(TenantId(id), TenantStatus::Active).with_self_managed(self_managed);
+        match parent {
+            Some(parent) => tenant.with_parent_id(TenantId(parent)),
+            None => tenant,
+        }
     };
 
     let mut ancestry = Vec::new();
@@ -311,14 +153,14 @@ async fn the_tree_double_follows_the_resolver_barrier_rules() {
     ] {
         let answer = tree
             .is_ancestor(
-                &ctx,
+                ctx(),
                 TenantId(ancestor),
                 TenantId(descendant),
-                &IsAncestorOptions { barrier_mode },
+                IsAncestorOptions::new().with_barrier_mode(barrier_mode),
             )
             .await
             .expect("both tenants are in the tree");
-        ancestry.push((ancestor, descendant, barrier_mode, answer));
+        ancestry.push((ancestor, descendant, barrier_mode, answer.is_ancestor));
     }
     assert_eq!(
         ancestry,
@@ -337,40 +179,48 @@ async fn the_tree_double_follows_the_resolver_barrier_rules() {
 
     let mut descendants = Vec::new();
     for barrier_mode in [BarrierMode::Respect, BarrierMode::Ignore] {
-        let mut response = tree
+        let page = tree
             .get_descendants(
-                &ctx,
+                ctx(),
                 TenantId(T234),
-                &GetDescendantsOptions {
-                    barrier_mode,
-                    ..GetDescendantsOptions::default()
-                },
+                GetDescendantsOptions::new().with_barrier_mode(barrier_mode),
             )
             .await
             .expect("0x234 is in the tree");
-        response.descendants.sort_by_key(|tenant| tenant.id.0);
-        descendants.push((barrier_mode, response));
+        assert_eq!(page.next_cursor, None, "one page");
+        let mut all = tree
+            .get_all_descendants(
+                ctx(),
+                TenantId(T234),
+                tenant_resolver_sdk::GetAllDescendantsOptions::new()
+                    .with_barrier_mode(barrier_mode),
+            )
+            .await
+            .expect("0x234 is in the tree");
+        assert_eq!(all.descendants, page.descendants, "the drain is the page");
+        all.descendants.sort_by_key(|tenant| tenant.id.0);
+        descendants.push((barrier_mode, (all.tenant, all.descendants)));
     }
     assert_eq!(
         descendants,
         vec![
             (
                 BarrierMode::Respect,
-                GetDescendantsResponse {
-                    tenant: reference(T234, Some(ROOT), false),
-                    descendants: vec![reference(C, Some(T234), false)],
-                },
+                (
+                    reference(T234, Some(ROOT), false),
+                    vec![reference(C, Some(T234), false)],
+                ),
             ),
             (
                 BarrierMode::Ignore,
-                GetDescendantsResponse {
-                    tenant: reference(T234, Some(ROOT), false),
-                    descendants: vec![
+                (
+                    reference(T234, Some(ROOT), false),
+                    vec![
                         reference(B, Some(T234), true),
                         reference(C, Some(T234), false),
                         reference(B1, Some(B), false)
                     ],
-                },
+                ),
             ),
         ],
         "get_descendants of 0x234"
@@ -384,9 +234,9 @@ async fn the_tree_double_follows_the_resolver_barrier_rules() {
     ] {
         let response = tree
             .get_ancestors(
-                &ctx,
+                ctx(),
                 TenantId(tenant),
-                &GetAncestorsOptions { barrier_mode },
+                GetAncestorsOptions::new().with_barrier_mode(barrier_mode),
             )
             .await
             .expect("the tenant is in the tree");
@@ -397,28 +247,25 @@ async fn the_tree_double_follows_the_resolver_barrier_rules() {
         vec![
             (
                 BarrierMode::Respect,
-                GetAncestorsResponse {
-                    tenant: reference(B1, Some(B), false),
-                    ancestors: vec![reference(B, Some(T234), true)],
-                },
+                GetAncestorsResponse::new(
+                    reference(B1, Some(B), false),
+                    vec![reference(B, Some(T234), true)],
+                ),
             ),
             (
                 BarrierMode::Respect,
-                GetAncestorsResponse {
-                    tenant: reference(B, Some(T234), true),
-                    ancestors: vec![],
-                },
+                GetAncestorsResponse::new(reference(B, Some(T234), true), vec![]),
             ),
             (
                 BarrierMode::Ignore,
-                GetAncestorsResponse {
-                    tenant: reference(B1, Some(B), false),
-                    ancestors: vec![
+                GetAncestorsResponse::new(
+                    reference(B1, Some(B), false),
+                    vec![
                         reference(B, Some(T234), true),
                         reference(T234, Some(ROOT), false),
                         reference(ROOT, None, false)
                     ],
-                },
+                ),
             ),
         ],
         "get_ancestors"

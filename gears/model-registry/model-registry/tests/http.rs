@@ -20,8 +20,8 @@ use model_registry::domain::local_client::LocalClient;
 use model_registry::domain::service::Service;
 use model_registry::infra::chain_cache::ChainCache;
 use model_registry::testing::{
-    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, StaticTenantResolver, model_update,
-    provider_update, security_context,
+    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, model_update, provider_update,
+    security_context,
 };
 use model_registry_sdk::gts::{MODEL_RESOURCE_TYPE, PROVIDER_RESOURCE_TYPE};
 use model_registry_sdk::{
@@ -29,6 +29,8 @@ use model_registry_sdk::{
     reason::{aborted, permission},
 };
 use serde_json::{Value, json};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
 use toolkit::api::operation_builder::OperationSpec;
 use toolkit::api::{OpenApiRegistry, canonical_error_middleware};
 use toolkit_canonical_errors::{CanonicalError, Problem};
@@ -114,11 +116,11 @@ async fn harness_with(authz: StaticAuthz) -> Harness {
     let cfg = ModelRegistryConfig::default();
     let clock = Arc::new(ManualClock::fixed());
     let chain_cache = Arc::new(ChainCache::new(
-        Arc::new(
-            StaticTenantResolver::new()
-                .with_chain(root, vec![])
-                .with_chain(child, vec![root]),
-        ),
+        Arc::new(MockTenantResolver::with_tenants([
+            TenantInfo::new(TenantId(root), "root", TenantStatus::Active),
+            TenantInfo::new(TenantId(child), "child", TenantStatus::Active)
+                .with_parent_id(TenantId(root)),
+        ])),
         clock.clone(),
         cfg.chain_cache_ttl(),
         cfg.chain_cache_max_entries,

@@ -304,6 +304,21 @@ impl From<DomainError> for CanonicalError {
                     .create()
             }
 
+            // The tenant resolver is not registered (yet) or is down; no
+            // upstream was contacted. No typed reason: nothing about the
+            // upstream request is known yet, as for a guard's 5xx.
+            DomainError::TenantResolverUnavailable {
+                detail,
+                retry_after,
+            } => {
+                tracing::warn!(reason = %detail, "OAGW tenant resolver unavailable");
+                let retry_after_secs =
+                    retry_after.map_or(RETRY_AFTER_TRANSIENT_SECS, retry_after_seconds);
+                CanonicalError::service_unavailable()
+                    .with_retry_after_seconds(retry_after_secs)
+                    .create()
+            }
+
             // The identity provider's token endpoint is down; the upstream
             // was not contacted.
             DomainError::IdpUnavailable { detail, .. } => {
@@ -1062,6 +1077,37 @@ mod tests {
             RETRY_AFTER_TRANSIENT_SECS,
             "IdpUnavailable",
         );
+        assert_retry(
+            DomainError::TenantResolverUnavailable {
+                detail: "x".into(),
+                retry_after: None,
+            },
+            503,
+            RETRY_AFTER_TRANSIENT_SECS,
+            "TenantResolverUnavailable without a hint",
+        );
+        // The resolver's own hint survives the domain mapping and the wire.
+        assert_retry(
+            DomainError::from_tenant_resolver(
+                CanonicalError::service_unavailable()
+                    .with_retry_after_seconds(7)
+                    .create(),
+            ),
+            503,
+            7,
+            "tenant resolver ServiceUnavailable with a hint",
+        );
+        // No resolver registered: HubTenantResolver's ServiceUnavailable.
+        assert_retry(
+            DomainError::from_tenant_resolver(
+                CanonicalError::service_unavailable()
+                    .with_detail("the tenant resolver is not available")
+                    .create(),
+            ),
+            503,
+            RETRY_AFTER_TRANSIENT_SECS,
+            "tenant resolver not available",
+        );
     }
 
     #[test]
@@ -1438,6 +1484,10 @@ mod tests {
             },
             DomainError::Internal {
                 message: "test".into(),
+            },
+            DomainError::TenantResolverUnavailable {
+                detail: "test".into(),
+                retry_after: None,
             },
             DomainError::GuardRejected {
                 status: 400,

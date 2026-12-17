@@ -280,8 +280,10 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
                 self.clear();
                 return Err(TransportError::unresolved(gear));
             }
-            Err(err) => {
-                warn!(gear, target = ?self.target, error = %err, "directory lookup failed");
+            Err(_) => {
+                // The error's text is not logged: a directory backend's error can
+                // carry what its own peer sent, which a client's logs must not.
+                warn!(gear, target = ?self.target, "directory lookup failed");
                 self.clear();
                 return Err(TransportError::unresolved(gear));
             }
@@ -454,6 +456,44 @@ mod tests {
             0,
             "must not build a client on directory failure"
         );
+    }
+
+    /// A log writer into memory only.
+    struct Memory(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Memory {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The lookup warning names the gear, never the lookup error's text: a
+    /// directory backend's error can carry what its peer sent, which a client's
+    /// logs must not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_lookup_log_carries_no_directory_text() {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Memory(Arc::clone(&writer)))
+            .finish();
+        let _scoped = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let (c, _builds) = resolving(vec![Step::Fail]);
+        let err = c.resolved().await.unwrap_err();
+
+        assert!(matches!(err, TransportError::Unresolved { .. }));
+        let captured = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("directory lookup failed"), "{captured}");
+        assert!(captured.contains("billing"), "{captured}");
+        assert!(!captured.contains("directory down"), "{captured}");
     }
 
     #[tokio::test]

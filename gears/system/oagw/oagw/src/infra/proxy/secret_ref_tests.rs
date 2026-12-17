@@ -8,7 +8,6 @@
 //! Partner. "No forward" means the mock upstream recorded no request.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,11 +41,12 @@ use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::{
     CacheEviction, CacheLookup, CacheMap, CacheStale, RateLimitBucket, StreamOutcome,
 };
-use crate::domain::test_support::{DenyingAuthZResolverClient, MockTenantResolverClient};
+use crate::domain::test_support::{DenyingAuthZResolverClient, TestTenants};
 use crate::test_support::{
     APIKEY_AUTH_PLUGIN_ID, AppHarness, AppHarnessBuilder, MockBody, MockGuard, MockResponse,
     RecordedRequest,
 };
+use tenant_resolver_sdk::testing::MockTenantResolver;
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -82,13 +82,17 @@ impl Tree {
         }
     }
 
-    fn resolver(&self) -> MockTenantResolverClient {
-        MockTenantResolverClient::with_hierarchy(vec![
+    fn resolver(&self) -> Arc<MockTenantResolver> {
+        let mut tenants = TestTenants::chain(&[
             TenantId(self.root),
             TenantId(self.partner),
             TenantId(self.tenant),
-        ])
-        .with_child(TenantId(self.other), TenantId(self.partner))
+        ]);
+        tenants.push(TestTenants::child(
+            TenantId(self.other),
+            TenantId(self.partner),
+        ));
+        Arc::new(MockTenantResolver::with_tenants(tenants))
     }
 }
 
@@ -1042,7 +1046,7 @@ async fn hier_004_mode_switch_needs_override_auth() {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
-            Arc::new(t.resolver()),
+            t.resolver(),
             authz_resolver_sdk::PolicyEnforcer::new(Arc::new(pdp)),
             Arc::new({
                 let store = CredStoreSpy::empty();
@@ -1702,11 +1706,10 @@ async fn guard_006_guards_apply_to_default() {
 async fn guard_007_no_extra_tenant_resolver_call() {
     let t = Tree::new();
     let resolver = t.resolver();
-    let calls = resolver.calls();
     let store = Arc::new(CredStoreSpy::empty());
     let h = AppHarness::builder()
         .with_credstore(store.clone() as Arc<dyn CredStoreClientV1>)
-        .with_tenant_resolver(resolver)
+        .with_tenant_resolver(resolver.clone())
         .build()
         .await;
     let fx = Fx {
@@ -1741,13 +1744,13 @@ async fn guard_007_no_extra_tenant_resolver_call() {
         ("partner", Outcome::ok(200)),
         ("root", forbidden(POLICY_DENIED)),
     ] {
-        let before = calls.load(Ordering::SeqCst);
+        let before = resolver.total_calls();
         assert_eq!(
             fx.sdk_outcome(t.tenant, fx.post(&[r])).await,
             expected,
             "{r}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst) - before, 1, "{r}");
+        assert_eq!(resolver.total_calls() - before, 1, "{r}");
     }
 }
 

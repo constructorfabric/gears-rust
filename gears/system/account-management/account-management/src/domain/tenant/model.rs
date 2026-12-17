@@ -212,19 +212,40 @@ pub fn verify_tenant_name(label: &'static str, name: String) -> Result<TenantNam
     Ok(TenantName(trimmed.to_owned()))
 }
 
-/// Lift a SDK [`account_management_sdk::TenantStatus`] (3-variant,
-/// public surface) into the AM-internal 4-variant
-/// [`TenantStatus`]. Infallible because the SDK type cannot represent
-/// `Provisioning`.
-impl From<account_management_sdk::TenantStatus> for TenantStatus {
-    fn from(s: account_management_sdk::TenantStatus) -> Self {
+/// Lift a SDK [`account_management_sdk::TenantStatus`] (public surface,
+/// `#[non_exhaustive]`) into the AM-internal [`TenantStatus`].
+///
+/// # Errors
+///
+/// [`UnknownSdkStatus`] for a public status this build of AM does not
+/// hold (fail closed: never guessed as one of AM's statuses). The SDK
+/// type cannot represent `Provisioning`.
+impl TryFrom<account_management_sdk::TenantStatus> for TenantStatus {
+    type Error = UnknownSdkStatus;
+
+    fn try_from(s: account_management_sdk::TenantStatus) -> Result<Self, Self::Error> {
         match s {
-            account_management_sdk::TenantStatus::Active => Self::Active,
-            account_management_sdk::TenantStatus::Suspended => Self::Suspended,
-            account_management_sdk::TenantStatus::Deleted => Self::Deleted,
+            account_management_sdk::TenantStatus::Active => Ok(Self::Active),
+            account_management_sdk::TenantStatus::Suspended => Ok(Self::Suspended),
+            account_management_sdk::TenantStatus::Deleted => Ok(Self::Deleted),
+            _ => Err(UnknownSdkStatus),
         }
     }
 }
+
+/// Error returned by [`TryFrom<account_management_sdk::TenantStatus>`]
+/// for [`TenantStatus`] when the public status is one AM does not hold.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownSdkStatus;
+
+impl core::fmt::Display for UnknownSdkStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the public tenant status has no Account Management representation")
+    }
+}
+
+impl core::error::Error for UnknownSdkStatus {}
 
 /// Error returned by [`TryFrom<TenantStatus>`] for
 /// [`account_management_sdk::TenantStatus`] when the input is

@@ -25,6 +25,7 @@ types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1
 
 # ToolKit dependencies
 toolkit = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
 
@@ -49,6 +50,7 @@ tracing = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util = { workspace = true }

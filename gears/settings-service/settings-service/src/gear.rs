@@ -66,6 +66,7 @@ pub type ConcreteResolver = crate::domain::resolution::ValueResolver<
 >;
 
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::TenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "settings-service",
     deps = [types_registry, credstore],
@@ -1007,7 +1008,7 @@ impl Gear for SettingsService {
         let read_metrics: Arc<dyn crate::domain::ports::ReadMetrics> =
             Arc::new(crate::infra::read_metrics::OtelReadMetrics::new());
         let platform_scope: Arc<dyn PlatformScope> =
-            Arc::new(crate::infra::platform_scope::HubPlatformScope::new(hub));
+            Arc::new(crate::infra::platform_scope::HubPlatformScope::new(&hub));
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-6
 
         // The audit sink: the gear's own table, written in each mutation's
@@ -1055,7 +1056,7 @@ impl Gear for SettingsService {
             config.cache_max_entries,
         ));
         let hierarchy: Arc<dyn crate::domain::resolution::TenantHierarchy> = Arc::new(
-            crate::infra::tenant_hierarchy::HubTenantHierarchy::new(ctx.client_hub()),
+            crate::infra::tenant_hierarchy::HubTenantHierarchy::new(&ctx.client_hub()),
         );
         self.hierarchy
             .set(Arc::clone(&hierarchy))

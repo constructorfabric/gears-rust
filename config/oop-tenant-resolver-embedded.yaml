@@ -1,0 +1,88 @@
+# Local multi-process: a second tenant resolver process with the REST role left
+# off (`rest.enabled: false`) beside the dedicated one (config/oop-tenant-resolver.yaml),
+# on its own port and home, against the same directory. It must never be listed under
+# `tenant-resolver`: consumers keep reaching the dedicated instance only.
+#
+# Run (flight-control up first):
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-gears-tenant-resolver --features oop_module --bin tenant-resolver-oop \
+#       -- --config config/oop-tenant-resolver-embedded.yaml
+#
+# Both publish the same plugin instance (id, vendor and priority only). The tree is the
+# dedicated instance's plus one tenant (c00e, under the root), so an answer that came
+# from this process instead would differ. Used by the tenant-resolver e2e suite
+# (testing/e2e/suites/tenant_resolver).
+
+server:
+  home_dir: "~/.cf-gears-tenant-resolver-embedded"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-tenant-resolver-embedded.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9098"
+  advertise_uri: "http://127.0.0.1:9098"
+  allow_loopback_advertise: true
+  # The workload credential consumers present (they send the same secret).
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+    peer_name: "tr-e2e-consumer"
+
+gears:
+  tenant-resolver:
+    config:
+      vendor: "constructorfabric"
+      # Left at its default: the embedded role, never listed.
+      rest:
+        enabled: false
+
+  static-tr-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      tenants:
+        - id: "00000000-0000-4000-8000-00000000c001"
+          name: "tr-e2e-root"
+          parent_id: null
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c002"
+          name: "managed-a"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c003"
+          name: "managed-b"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c004"
+          name: "self-managed"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active
+          self_managed: true
+        - id: "00000000-0000-4000-8000-00000000c005"
+          name: "behind-barrier"
+          parent_id: "00000000-0000-4000-8000-00000000c004"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c006"
+          name: "suspended-mid"
+          parent_id: "00000000-0000-4000-8000-00000000c002"
+          status: suspended
+        - id: "00000000-0000-4000-8000-00000000c007"
+          name: "deleted-leaf"
+          parent_id: "00000000-0000-4000-8000-00000000c002"
+          status: deleted
+        - id: "00000000-0000-4000-8000-00000000c008"
+          name: "grandchild"
+          parent_id: "00000000-0000-4000-8000-00000000c003"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c009"
+          name: "under-suspended"
+          parent_id: "00000000-0000-4000-8000-00000000c006"
+          status: active
+        - id: "00000000-0000-4000-8000-00000000c00e"
+          name: "embedded-only"
+          parent_id: "00000000-0000-4000-8000-00000000c001"
+          status: active

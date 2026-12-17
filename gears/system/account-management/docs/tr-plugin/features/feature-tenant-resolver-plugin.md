@@ -47,7 +47,7 @@
 
 ### 1.1 Overview
 
-The Tenant Resolver Plugin (TRP) is the single, read-only, in-process implementation of the `TenantResolverPluginClient` SDK trait behind the Tenant Resolver gateway, exposing six hot-path hierarchy SDK methods — `get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor` — over the parent account-management gear's canonical `tenants` + `tenant_closure` storage via a dedicated read-only database role. Barrier semantics are answered by a single-predicate lookup on the AM-owned `tenant_closure.barrier` column (barrier-as-data), and the internal `provisioning` tenant status is structurally invisible to every SDK response regardless of caller-supplied status filters. Closure ownership is asymmetric: AM writes the canonical `(tenants, tenant_closure)` pair transactionally; the plugin holds only `SELECT` grants and never mutates any AM-owned object.
+The Tenant Resolver Plugin (TRP) is the single, read-only, in-process implementation of the `TenantResolverPluginBackend` SDK trait behind the Tenant Resolver gateway, exposing six hot-path hierarchy SDK methods — `get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor` — over the parent account-management gear's canonical `tenants` + `tenant_closure` storage via a dedicated read-only database role. Barrier semantics are answered by a single-predicate lookup on the AM-owned `tenant_closure.barrier` column (barrier-as-data), and the internal `provisioning` tenant status is structurally invisible to every SDK response regardless of caller-supplied status filters. Closure ownership is asymmetric: AM writes the canonical `(tenants, tenant_closure)` pair transactionally; the plugin holds only `SELECT` grants and never mutates any AM-owned object.
 
 ### 1.2 Purpose
 
@@ -71,7 +71,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 ### 1.4 References
 
 - **PRD**: [PRD.md](../PRD.md) §2 Actors (actor roster); §3.1 Core Boundary (gateway-delegated in-process boundary); §4.1 In Scope / §4.2 Out of Scope; §5.1 SDK Contract Implementation (`fr-plugin-api`, `fr-get-tenant`, `fr-get-root-tenant`, `fr-get-tenants`, `fr-get-ancestors`, `fr-get-descendants`, `fr-is-ancestor`); §5.2 Barrier and Status Semantics (`fr-barrier-semantics`, `fr-status-filtering`, `fr-provisioning-invisibility`); §5.3 Observability (`fr-observability`); §6.1 Query Latency (`nfr-query-latency`); §6.2 Subtree Query Latency (`nfr-subtree-latency`); §6.3 Closure Consistency (`nfr-closure-consistency`); §6.4 Tenant Isolation (`nfr-tenant-isolation`); §6.5 Audit Trail (`nfr-audit-trail`); §6.6 Observability Coverage (`nfr-observability`); §7.2 External Integration Contracts (`contract-am-read-only-role`, `contract-types-registry-reverse-lookup`); §8 Use Cases (`usecase-get-root-tenant`, `usecase-get-tenant`, `usecase-ancestor-query`, `usecase-descendant-query`, `usecase-is-ancestor`, `usecase-barrier-respect`).
-- **Design**: [DESIGN.md](../DESIGN.md) §2.1 Design Principles (`principle-query-facade`, `principle-sdk-source-of-truth`, `principle-barrier-as-data`, `principle-single-store`); §2.2 Constraints (`constraint-am-storage-only`, `constraint-read-only-role`, `constraint-no-am-client`, `constraint-security-context-passthrough`, `constraint-no-wire-api`, `constraint-versioning-policy`, `constraint-scope-exclusions`); §3.2 Component Model — PluginImpl (`component-plugin-impl`); §3.3 API Contracts (`interface-plugin-client` — SDK trait, `interface-plugin-client-contract` — ClientHub/gateway wiring, `interface-am-schema`); §3.6 Interactions & Sequences (`seq-get-tenant`, `seq-get-root-tenant`, `seq-ancestor-query`, `seq-descendant-query`, `seq-is-ancestor`); §3.7 Database Schemas & Tables — read-only index coverage reference (`db-schema`, no plugin-owned DDL); §3.8 Error Codes Reference (SDK-owned `TenantResolverError::TenantNotFound` / `TenantResolverError::ServiceUnavailable`).
+- **Design**: [DESIGN.md](../DESIGN.md) §2.1 Design Principles (`principle-query-facade`, `principle-sdk-source-of-truth`, `principle-barrier-as-data`, `principle-single-store`); §2.2 Constraints (`constraint-am-storage-only`, `constraint-read-only-role`, `constraint-no-am-client`, `constraint-security-context-passthrough`, `constraint-no-wire-api`, `constraint-versioning-policy`, `constraint-scope-exclusions`); §3.2 Component Model — PluginImpl (`component-plugin-impl`); §3.3 API Contracts (`interface-plugin-client` — SDK trait, `interface-plugin-client-contract` — ClientHub/gateway wiring, `interface-am-schema`); §3.6 Interactions & Sequences (`seq-get-tenant`, `seq-get-root-tenant`, `seq-ancestor-query`, `seq-descendant-query`, `seq-is-ancestor`); §3.7 Database Schemas & Tables — read-only index coverage reference (`db-schema`, no plugin-owned DDL); §3.8 Error Codes Reference (SDK-owned tenant `CanonicalError::NotFound` / `CanonicalError::ServiceUnavailable`).
 - **DECOMPOSITION**: [DECOMPOSITION.md](../DECOMPOSITION.md) §2.1 Tenant Resolver Plugin (this feature's sole scope block).
 - **ADR**: [ADR-001 — Tenant Hierarchy Closure Ownership](../ADR/ADR-001-tenant-hierarchy-closure-ownership.md) (`cpt-cf-tr-plugin-adr-p1-tenant-hierarchy-closure-ownership`) — closure-ownership decision that anchors the read-only plugin boundary.
 - **AM-side integration anchors** (consumed read-only; defined upstream): `cpt-cf-account-management-dbtable-tenants`, `cpt-cf-account-management-dbtable-tenant-closure`, and AM's closure-maintenance algorithm (transactional `tenants` + `tenant_closure` writes that maintain `barrier` and `descendant_status`) under `cpt-cf-account-management-feature-tenant-hierarchy-management`.
@@ -91,12 +91,12 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Success Scenarios**:
 
-- Gateway invokes `TenantResolverPluginClient::get_tenant(tenant_id)` via `ClientHub` and the plugin returns a `TenantInfo` for any `tenants` row in `active`, `suspended`, or `deleted` status; provisioning rows are invisible by construction per DESIGN §3.6 `cpt-cf-tr-plugin-seq-get-tenant`. Ordering and barrier mode do not apply.
+- Gateway invokes `TenantResolverPluginBackend::get_tenant(tenant_id)` via `ClientHub` and the plugin returns a `TenantInfo` for any `tenants` row in `active`, `suspended`, or `deleted` status; provisioning rows are invisible by construction per DESIGN §3.6 `cpt-cf-tr-plugin-seq-get-tenant`. Ordering and barrier mode do not apply.
 
 **Error Scenarios**:
 
-- Tenant identifier absent from `tenants` or the matched row is provisioning — plugin returns the canonical `not_found` code (mapped by `cpt-cf-account-management-feature-errors-observability` to `TenantResolverError::TenantNotFound`).
-- Database connection failure, query timeout, or tenant-type reverse-hydration failure — plugin returns `TenantResolverError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side via `tracing::warn!`. `Internal` (not `ServiceUnavailable`) is the chosen surface because these failures do not carry an actionable retry hint — see `tr_plugin/error_map.rs` for the rationale.
+- Tenant identifier absent from `tenants` or the matched row is provisioning — plugin returns the canonical `not_found` code (a tenant `CanonicalError::NotFound` of resource type `gts.cf.core.am.tenant.v1~`).
+- Database connection failure, query timeout, or tenant-type reverse-hydration failure — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side via `tracing::warn!`. `Internal` (not `ServiceUnavailable`) is the chosen surface because these failures do not carry an actionable retry hint — see `tr_plugin/error_map.rs` for the rationale.
 
 **Steps**:
 
@@ -109,7 +109,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
    1. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-tenant-type-reverse-lookup` with the row's `tenant_type_uuid` to resolve the public chained `tenant_type` identifier - `inst-flow-get-tenant-hydrate-type`
    2. [ ] - `p1` - Project the AM row onto `TenantInfo` and **RETURN** it to the gateway - `inst-flow-get-tenant-return-info`
 6. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-tenant-error-branch`
-   1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway with an opaque caller-facing message - `inst-flow-get-tenant-return-unavailable`
+   1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway with an opaque caller-facing message - `inst-flow-get-tenant-return-unavailable`
 
 ### Get Root Tenant
 
@@ -123,8 +123,8 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Error Scenarios**:
 
-- No non-provisioning root present (including the bootstrap window when the sole root candidate is still provisioning) or multiple root rows present — plugin returns `TenantResolverError::Internal`; the single-root invariant is not recoverable by caller retry alone, so `Internal` (the "wrong-state, ops-eyeball" surface) is preferred over `ServiceUnavailable` (which carries a "retry me" hint).
-- Database connection failure or query timeout — plugin returns `TenantResolverError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
+- No non-provisioning root present (including the bootstrap window when the sole root candidate is still provisioning) or multiple root rows present — plugin returns `CanonicalError::Internal`; the single-root invariant is not recoverable by caller retry alone, so `Internal` (the "wrong-state, ops-eyeball" surface) is preferred over `ServiceUnavailable` (which carries a "retry me" hint).
+- Database connection failure or query timeout — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
 
 **Steps**:
 
@@ -132,14 +132,14 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 2. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-provisioning-invisibility-filter` with an absent caller `status_filter` to obtain the effective provisioning-exclusion predicate for the root candidate - `inst-flow-get-root-tenant-provisioning`
 3. [ ] - `p1` - Query AM `tenants` for the unique root candidate (root-marker predicate `parent_id is null`) via the read-only role, applying the effective provisioning-exclusion predicate - `inst-flow-get-root-tenant-lookup`
 4. [ ] - `p1` - **IF** no row is returned (no non-provisioning root present, including bootstrap window) - `inst-flow-get-root-tenant-none-branch`
-   1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-get-root-tenant-return-service-unavailable-none`
+   1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-root-tenant-return-service-unavailable-none`
 5. [ ] - `p1` - **ELSE IF** more than one root candidate is returned (single-root invariant violated) - `inst-flow-get-root-tenant-multiple-branch`
-   1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-get-root-tenant-return-service-unavailable-multiple`
+   1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-root-tenant-return-service-unavailable-multiple`
 6. [ ] - `p1` - **ELSE** exactly one non-provisioning root row is returned - `inst-flow-get-root-tenant-unique-branch`
    1. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-tenant-type-reverse-lookup` with the row's `tenant_type_uuid` - `inst-flow-get-root-tenant-hydrate-type`
    2. [ ] - `p1` - Project the AM row onto `TenantInfo` and **RETURN** it to the gateway - `inst-flow-get-root-tenant-return-info`
 7. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-root-tenant-error-branch`
-   1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-get-root-tenant-return-unavailable`
+   1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-root-tenant-return-unavailable`
 
 ### Get Tenants
 
@@ -149,12 +149,12 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Success Scenarios**:
 
-- Gateway invokes `get_tenants(ids, GetTenantsOptions)`; the plugin deduplicates the identifier set, applies the caller-supplied SDK-visible status filter (empty set means all three visible statuses), drops provisioning rows unconditionally per `fr-provisioning-invisibility`, and returns a `Vec<TenantInfo>` where absent or provisioning identifiers are silently dropped. Response order is not required to match input order.
+- Gateway invokes `get_tenants(GetTenantsRequest { ids, status })`; the plugin deduplicates the identifier set, applies the caller-supplied SDK-visible status filter (empty set means all three visible statuses), drops provisioning rows unconditionally per `fr-provisioning-invisibility`, and returns a `Vec<TenantInfo>` where absent or provisioning identifiers are silently dropped. Response order is not required to match input order.
 
 **Error Scenarios**:
 
-- Caller supplies a malformed `GetTenantsOptions` payload (e.g., a status value outside the SDK-visible domain) — plugin returns `CanonicalError::InvalidArgument`.
-- Database connection failure or query timeout — plugin returns `TenantResolverError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
+- Caller supplies a malformed `GetTenantsRequest` payload (e.g., a status value outside the SDK-visible domain) — plugin returns `CanonicalError::InvalidArgument`.
+- Database connection failure or query timeout — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
 
 **Steps**:
 
@@ -168,7 +168,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 7. [ ] - `p1` - Project each returned AM row onto `TenantInfo`; silently drop identifiers that did not match (absent or filtered out) - `inst-flow-get-tenants-project`
 8. [ ] - `p1` - **RETURN** the resulting `Vec<TenantInfo>` to the gateway - `inst-flow-get-tenants-return-vec`
 9. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-tenants-error-branch`
-   1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-get-tenants-return-unavailable`
+   1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-tenants-return-unavailable`
 
 ### Get Ancestors
 
@@ -183,7 +183,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 **Error Scenarios**:
 
 - Starting tenant absent from `tenants` or in provisioning status — plugin returns the canonical `not_found` code.
-- Database connection failure, query timeout, or tenant-type reverse-hydration failure — plugin returns `TenantResolverError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
+- Database connection failure, query timeout, or tenant-type reverse-hydration failure — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
 
 **Steps**:
 
@@ -200,7 +200,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 9. [ ] - `p1` - Project the starting tenant onto `TenantRef` and each ancestor row onto `TenantRef`, preserving the direct-parent-first order - `inst-flow-get-ancestors-project`
 10. [ ] - `p1` - **RETURN** the assembled `GetAncestorsResponse` to the gateway - `inst-flow-get-ancestors-return-response`
 11. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-ancestors-error-branch`
-    1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-get-ancestors-return-unavailable`
+    1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-ancestors-return-unavailable`
 
 ### Get Descendants
 
@@ -210,13 +210,13 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Success Scenarios**:
 
-- Gateway invokes `get_descendants(tenant_id, GetDescendantsOptions { barrier_mode, max_depth, status_filter })`; the plugin confirms the starting tenant is visible, then returns a `GetDescendantsResponse` whose `tenant` field hydrates the starting tenant and whose `descendants` field lists the bounded subtree in SDK pre-order (parent before that parent's descendants; siblings ordered by tenant identifier), bounded by `max_depth`. The caller-supplied `status_filter` applies to descendants only; the starting tenant is never filtered. Barrier enforcement under `BarrierMode::Respect` is a single-predicate lookup on the closure row, and `BarrierMode::Ignore` bypass is recorded by telemetry. Behavior follows DESIGN §3.6 `cpt-cf-tr-plugin-seq-descendant-query`.
+- Gateway invokes `get_descendants(tenant_id, GetDescendantsOptions { barrier_mode, max_depth, status_filter })`; the plugin confirms the starting tenant is visible, then returns a `GetDescendantsPage` whose `tenant` field hydrates the starting tenant and whose `descendants` field lists the bounded subtree in SDK pre-order (parent before that parent's descendants; siblings ordered by tenant identifier), bounded by `max_depth`. The caller-supplied `status_filter` applies to descendants only; the starting tenant is never filtered. Barrier enforcement under `BarrierMode::Respect` is a single-predicate lookup on the closure row, and `BarrierMode::Ignore` bypass is recorded by telemetry. Behavior follows DESIGN §3.6 `cpt-cf-tr-plugin-seq-descendant-query`.
 
 **Error Scenarios**:
 
 - Starting tenant absent from `tenants` or in provisioning status — plugin returns the canonical `not_found` code.
 - Caller supplies a malformed `GetDescendantsOptions` payload (e.g., negative `max_depth`, or a status value outside the SDK-visible domain) — plugin returns `CanonicalError::InvalidArgument`.
-- Database connection failure, query timeout, or tenant-type reverse-hydration failure — plugin returns `TenantResolverError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
+- Database connection failure, query timeout, or tenant-type reverse-hydration failure — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
 
 **Steps**:
 
@@ -233,9 +233,9 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
    1. [ ] - `p1` - Increment the barrier-bypass telemetry instrument for operator audit per `nfr-audit-trail` - `inst-flow-get-descendants-record-bypass`
 9. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-tenant-type-reverse-lookup` for the descendant rows' and the starting tenant row's `tenant_type_uuid` values in a single batched pass - `inst-flow-get-descendants-hydrate-types`
 10. [ ] - `p1` - Project the starting tenant onto `TenantRef`, then project each descendant row onto `TenantRef` preserving the pre-order returned by the algorithm, excluding the starting tenant from the `descendants` list - `inst-flow-get-descendants-project`
-11. [ ] - `p1` - **RETURN** the assembled `GetDescendantsResponse` to the gateway - `inst-flow-get-descendants-return-response`
+11. [ ] - `p1` - **RETURN** the assembled `GetDescendantsPage` to the gateway - `inst-flow-get-descendants-return-response`
 12. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-descendants-error-branch`
-    1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-get-descendants-return-unavailable`
+    1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-descendants-return-unavailable`
 
 ### Is Ancestor
 
@@ -250,7 +250,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 **Error Scenarios**:
 
 - Either identifier absent from `tenants` or the matching row is in provisioning status — plugin returns the canonical `not_found` code.
-- Database connection failure or query timeout — plugin returns `TenantResolverError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
+- Database connection failure or query timeout — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
 
 **Steps**:
 
@@ -267,7 +267,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
    1. [ ] - `p1` - Increment the barrier-bypass telemetry instrument for operator audit per `nfr-audit-trail` - `inst-flow-is-ancestor-record-bypass`
 9. [ ] - `p1` - **RETURN** the boolean result to the gateway - `inst-flow-is-ancestor-return-bool`
 10. [ ] - `p1` - **IF** any read step raised a transient DB failure - `inst-flow-is-ancestor-error-branch`
-    1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the gateway - `inst-flow-is-ancestor-return-unavailable`
+    1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-is-ancestor-return-unavailable`
 
 ## 3. Processes / Business Logic (CDSL)
 
@@ -310,11 +310,11 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Input**: `tenant_type_uuid` (AM-stored UUIDv5 surrogate observed on a `tenants` row, or a batch of such UUIDs).
 
-**Output**: public chained `tenant_type` identifier for each UUID (for example, the `gts.cf.core.am.tenant_type.v1~` envelope tail), or `TenantResolverError::Internal` when Types Registry cannot resolve a UUID — the plugin MUST NOT return raw UUIDs in place of the public `tenant_type` field per `contract-types-registry-reverse-lookup`.
+**Output**: public chained `tenant_type` identifier for each UUID (for example, the `gts.cf.core.am.tenant_type.v1~` envelope tail), or `CanonicalError::Internal` when Types Registry cannot resolve a UUID — the plugin MUST NOT return raw UUIDs in place of the public `tenant_type` field per `contract-types-registry-reverse-lookup`.
 
 > **Implemented:** `PlatformTypesRegistryApiExt::resolve_type_id` for single rows,
 > `resolve_type_ids` for batches. Deleted types still resolve, preserving tenants'
-> `tenant_type`. Any registry failure returns `TenantResolverError::Internal`
+> `tenant_type`. Any registry failure returns `CanonicalError::Internal`
 > (`inst-algo-tenant-type-return-unavailable`); no partial projection is returned.
 > `ServiceUnavailable` requires a recoverable outage with an operator retry hint,
 > absent from opaque registry/DB failures (see `tr_plugin/error_map.rs`).
@@ -324,7 +324,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 1. [ ] - `p1` - Receive the input `tenant_type_uuid` (single or batch) from the invoking flow step - `inst-algo-tenant-type-receive`
 2. [ ] - `p1` - Resolve each UUID through `PlatformTypesRegistryApi` (batched `resolve_type_ids` when more than one UUID is supplied; single `resolve_type_id` otherwise) per `contract-types-registry-reverse-lookup`; the registry client owns its own bounded TTL-aware cache so the plugin **MUST NOT** maintain a parallel cache of these mappings - `inst-algo-tenant-type-resolve`
 3. [ ] - `p1` - **IF** Types Registry cannot resolve one or more UUIDs - `inst-algo-tenant-type-unresolved-branch`
-   1. [ ] - `p1` - **RETURN** `TenantResolverError::Internal` to the caller without writing a raw UUID into the SDK projection - `inst-algo-tenant-type-return-unavailable`
+   1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the caller without writing a raw UUID into the SDK projection - `inst-algo-tenant-type-return-unavailable`
 4. [ ] - `p1` - **RETURN** the resolved public chained `tenant_type` identifiers to the caller - `inst-algo-tenant-type-return-resolved`
 
 ### Descendant Bounded Pre-Order
@@ -354,7 +354,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-dod-tenant-resolver-plugin-sdk-method-contract`
 
-The plugin **MUST** implement exactly the six hot-path SDK methods declared in DECOMPOSITION §2.1 `Requirements Covered` (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`) with the signatures and return-type projections fixed by DESIGN §3.3 `interface-plugin-client`, and **MUST NOT** expose any additional SDK method, convenience wrapper, or internal helper on the `TenantResolverPluginClient` trait. Every return value **MUST** project AM-owned rows onto the SDK's `TenantInfo`, `TenantRef`, `GetAncestorsResponse`, or `GetDescendantsResponse` shape — the plugin **MUST NOT** invent SDK-visible fields, and **MUST NOT** leak raw database column names, raw `tenant_type_uuid` values, or provisioning rows into any response.
+The plugin **MUST** implement exactly the six hot-path SDK methods declared in DECOMPOSITION §2.1 `Requirements Covered` (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`) with the signatures and return-type projections fixed by DESIGN §3.3 `interface-plugin-client`, and **MUST NOT** expose any additional SDK method, convenience wrapper, or internal helper on the `TenantResolverPluginBackend` trait. Every return value **MUST** project AM-owned rows onto the SDK's `TenantInfo`, `TenantRef`, `GetAncestorsResponse`, or `GetDescendantsPage` shape — the plugin **MUST NOT** invent SDK-visible fields, and **MUST NOT** leak raw database column names, raw `tenant_type_uuid` values, or provisioning rows into any response.
 
 **Implements**:
 
@@ -369,7 +369,7 @@ The plugin **MUST** implement exactly the six hot-path SDK methods declared in D
 
 **Touches**:
 
-- Entities: `TenantInfo`, `TenantRef`, `GetAncestorsResponse`, `GetDescendantsResponse` (SDK projection shapes; not plugin-owned)
+- Entities: `TenantInfo`, `TenantRef`, `GetAncestorsResponse`, `GetDescendantsPage` (SDK projection shapes; not plugin-owned)
 - Data: `cpt-cf-account-management-dbtable-tenants` (read-only)
 - Sibling integration: `cpt-cf-tr-plugin-actor-tenant-resolver-gateway` (sole SDK caller via `ClientHub`)
 - Error taxonomy: delegated to `cpt-cf-account-management-feature-errors-observability` (catalog owner of the public error-category taxonomy, the stable `code` identifier set, and their HTTP status mapping)
@@ -470,7 +470,7 @@ Every SDK method **MUST** structurally exclude rows whose AM-owned `tenants.stat
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-dod-tenant-resolver-plugin-no-wire-api`
 
-The plugin **MUST NOT** expose any REST, gRPC, or other out-of-process transport; it is invoked strictly in-process through the `TenantResolverPluginClient` trait behind the Tenant Resolver gateway via `ClientHub`. The account-management OpenAPI specification **MUST NOT** list any plugin-owned endpoint, and the plugin **MUST NOT** open a listening socket on behalf of its SDK surface. Platform consumers that need hierarchy reads **MUST** reach the plugin transitively through the gateway; direct over-the-wire invocation of plugin methods is a contract violation enforced by the gateway boundary and by the absence of a transport layer in the plugin binary.
+The plugin **MUST NOT** expose any REST, gRPC, or other out-of-process transport; it is invoked strictly in-process through the `TenantResolverPluginBackend` trait behind the Tenant Resolver gateway via `ClientHub`. The account-management OpenAPI specification **MUST NOT** list any plugin-owned endpoint, and the plugin **MUST NOT** open a listening socket on behalf of its SDK surface. Platform consumers that need hierarchy reads **MUST** reach the plugin transitively through the gateway; direct over-the-wire invocation of plugin methods is a contract violation enforced by the gateway boundary and by the absence of a transport layer in the plugin binary.
 
 **Implements**:
 
@@ -485,7 +485,7 @@ The plugin **MUST NOT** expose any REST, gRPC, or other out-of-process transport
 
 **Touches**:
 
-- Entities: `TenantResolverPluginClient` (SDK trait)
+- Entities: `TenantResolverPluginBackend` (SDK trait)
 - Data: (none — surface is in-process only)
 - Sibling integration: `cpt-cf-tr-plugin-actor-tenant-resolver-gateway` (sole in-process caller)
 - Error taxonomy: delegated to `cpt-cf-account-management-feature-errors-observability`
@@ -528,7 +528,7 @@ The plugin **MUST NOT** maintain any process-local cache of any plugin-owned dat
 
 **Touches**:
 
-- Entities: `GetAncestorsResponse`, `GetDescendantsResponse` (SDK projection shapes)
+- Entities: `GetAncestorsResponse`, `GetDescendantsPage` (SDK projection shapes)
 - Data: `cpt-cf-account-management-dbtable-tenants` (depth column, tenant identifier), `cpt-cf-account-management-dbtable-tenant-closure` (ancestor-descendant join)
 - Sibling integration: `cpt-cf-tr-plugin-actor-tenant-resolver-gateway`
 - Error taxonomy: delegated to `cpt-cf-account-management-feature-errors-observability`
@@ -559,7 +559,7 @@ The plugin **MUST** register with the Tenant Resolver gateway via `ClientHub` un
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-dod-tenant-resolver-plugin-closure-consistency-inheritance`
 
-The plugin **MUST** inherit closure consistency transactionally from AM's writer per `cpt-cf-tr-plugin-nfr-closure-consistency`: `tenants` and `tenant_closure` rows (including the `barrier` and `descendant_status` columns) are written together inside AM's single commit, and the plugin's reads therefore observe a consistent snapshot without any cross-row reconciliation on the read side. The plugin **MUST NOT** attempt to recompute closure rows, repair barrier drift, or run integrity checks — any such remediation is exclusively owned by `cpt-cf-account-management-algo-tenant-hierarchy-management-hierarchy-integrity-check` and related AM administrative flows. When a read observes a row shape that would only be possible under a closure-invariant violation (for example, a closure row whose endpoint does not resolve to a visible `tenants` row), the plugin **MUST** surface `TenantResolverError::Internal` rather than patching the row or silently truncating the result, so the anomaly stays visible to operators. `Internal` (no retry hint) is preferred over `ServiceUnavailable` (caller-retry hint) here because invariant violations are not recoverable by caller retry alone.
+The plugin **MUST** inherit closure consistency transactionally from AM's writer per `cpt-cf-tr-plugin-nfr-closure-consistency`: `tenants` and `tenant_closure` rows (including the `barrier` and `descendant_status` columns) are written together inside AM's single commit, and the plugin's reads therefore observe a consistent snapshot without any cross-row reconciliation on the read side. The plugin **MUST NOT** attempt to recompute closure rows, repair barrier drift, or run integrity checks — any such remediation is exclusively owned by `cpt-cf-account-management-algo-tenant-hierarchy-management-hierarchy-integrity-check` and related AM administrative flows. When a read observes a row shape that would only be possible under a closure-invariant violation (for example, a closure row whose endpoint does not resolve to a visible `tenants` row), the plugin **MUST** surface `CanonicalError::Internal` rather than patching the row or silently truncating the result, so the anomaly stays visible to operators. `Internal` (no retry hint) is preferred over `ServiceUnavailable` (caller-retry hint) here because invariant violations are not recoverable by caller retry alone.
 
 **Implements**:
 
@@ -623,13 +623,13 @@ The plugin **MUST** emit OpenTelemetry spans, metrics, and structured logs acros
 - Entities: Telemetry span, metric instrument, audit event
 - Data: (none — emission targets external telemetry pipelines; provisioning rows excluded by construction)
 - Sibling integration: `cpt-cf-tr-plugin-actor-platform-telemetry` (consumer); `cpt-cf-tr-plugin-actor-operator` (threshold owner)
-- Error taxonomy: delegated to `cpt-cf-account-management-feature-errors-observability` (audit envelope owner; the plugin emits the SDK variants `TenantResolverError::TenantNotFound` and `TenantResolverError::Internal` cited by name only in emitted records — `TenantResolverError::ServiceUnavailable` is reserved for retry-hint upstream errors and is not a plugin outcome; cross-tenant denials surface upstream from the gateway/dispatcher and never originate inside the plugin)
+- Error taxonomy: delegated to `cpt-cf-account-management-feature-errors-observability` (audit envelope owner; the plugin emits the SDK variants tenant `CanonicalError::NotFound` and `CanonicalError::Internal` cited by name only in emitted records — `CanonicalError::ServiceUnavailable` is reserved for retry-hint upstream errors and is not a plugin outcome; cross-tenant denials surface upstream from the gateway/dispatcher and never originate inside the plugin)
 
 ### Error-Taxonomy Delegation
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-dod-tenant-resolver-plugin-error-taxonomy-delegation`
 
-The plugin **MUST** delegate every public error-envelope concern — the category taxonomy, the stable canonical category identifier set, and the HTTP status mapping — to `cpt-cf-account-management-feature-errors-observability`, which is the canonical catalog owner. The plugin itself **MUST** surface exactly two SDK variants — `TenantResolverError::TenantNotFound` and `TenantResolverError::Internal` — by their canonical spellings and **MUST NOT** introduce new public categories, redefine existing category semantics, or override the HTTP status returned by the envelope. Absent or provisioning starting-tenant identifiers surface `TenantNotFound`; database failures, Types Registry resolution failures, and observed closure-invariant violations all surface `Internal` (the latter, "wrong-state, ops-eyeball" surface, is preferred over `ServiceUnavailable` because none of these conditions carry an actionable caller-retry hint — see `tr_plugin/error_map.rs` for the rationale shared with DB-side failures). Cross-tenant denials and validation rejections are produced upstream by the gateway/dispatcher and never originate inside this plugin — the plugin performs zero authorization decisions and never constructs its own Problem body.
+The plugin **MUST** delegate every public error-envelope concern — the category taxonomy, the stable canonical category identifier set, and the HTTP status mapping — to `cpt-cf-account-management-feature-errors-observability`, which is the canonical catalog owner. The plugin itself **MUST** surface only three SDK variants — tenant `CanonicalError::NotFound`, `CanonicalError::InvalidArgument` (a `get_descendants` limit or cursor out of bounds, a `get_tenants` request over its bounds; checked before any read) and `CanonicalError::Internal` — by their canonical spellings and **MUST NOT** introduce new public categories, redefine existing category semantics, or override the HTTP status returned by the envelope. Absent or provisioning starting-tenant identifiers surface a tenant `NotFound`; database failures, Types Registry resolution failures, and observed closure-invariant violations all surface `Internal` (the latter, "wrong-state, ops-eyeball" surface, is preferred over `ServiceUnavailable` because none of these conditions carry an actionable caller-retry hint — see `tr_plugin/error_map.rs` for the rationale shared with DB-side failures). Cross-tenant denials are produced upstream by the gateway/dispatcher and never originate inside this plugin — the plugin performs zero authorization decisions and never constructs its own Problem body.
 
 **Implements**:
 
@@ -644,26 +644,26 @@ The plugin **MUST** delegate every public error-envelope concern — the categor
 
 **Touches**:
 
-- Entities: SDK variants the plugin emits (`TenantResolverError::TenantNotFound`, `TenantResolverError::Internal`) referenced by name only; `TenantResolverError::ServiceUnavailable` is reserved for retry-hint upstream errors and is not a plugin outcome; cross-tenant denials and `InvalidArgument` validation rejections are gateway-upstream
+- Entities: SDK variants the plugin emits (tenant `CanonicalError::NotFound`, `CanonicalError::Internal`) referenced by name only; `CanonicalError::ServiceUnavailable` is reserved for retry-hint upstream errors and is not a plugin outcome; cross-tenant denials and `InvalidArgument` validation rejections are gateway-upstream
 - Data: (none — error surfaces carry no AM row)
 - Sibling integration: `cpt-cf-account-management-feature-errors-observability` (canonical catalog owner of the public error-category taxonomy, the stable `code` identifier set, the HTTP status mapping, and the Problem envelope shape)
 - Error taxonomy: delegated in full to `cpt-cf-account-management-feature-errors-observability`
 
 ## 6. Acceptance Criteria
 
-- [ ] `TenantResolverPluginClient` exposes exactly the six SDK methods `get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor` with the signatures and return projections fixed by DESIGN §3.3 `interface-plugin-client`; no additional public method, convenience wrapper, or helper appears on the trait and no return value carries a raw `tenant_type_uuid`, a raw database column, or a provisioning row. Fingerprints `dod-tenant-resolver-plugin-sdk-method-contract`.
+- [ ] `TenantResolverPluginBackend` exposes exactly the six SDK methods `get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor` with the signatures and return projections fixed by DESIGN §3.3 `interface-plugin-client`; no additional public method, convenience wrapper, or helper appears on the trait and no return value carries a raw `tenant_type_uuid`, a raw database column, or a provisioning row. Fingerprints `dod-tenant-resolver-plugin-sdk-method-contract`.
 - [ ] Invoking `get_ancestors`, `get_descendants`, or `is_ancestor` with `BarrierMode::Respect` emits a single structural predicate on `tenant_closure.barrier` (the barrier-as-data form), while invoking the same methods with `BarrierMode::Ignore` emits no barrier predicate; the outcome is captured through query-plan inspection or a recorded query fixture, and `BarrierMode::Ignore` invocations increment the dedicated barrier-bypass telemetry instrument. Fingerprints `dod-tenant-resolver-plugin-barrier-as-data-single-predicate`.
-- [ ] Inserting a synthetic `tenants` row with `status = 'provisioning'` and invoking each of the six SDK methods confirms the row is absent from every response, including invocations that supply `provisioning` in `GetDescendantsOptions.status_filter` or `GetTenantsOptions`, because the algorithm strips `provisioning` from caller input before constructing the query predicate. Fingerprints `dod-tenant-resolver-plugin-provisioning-invisibility`.
+- [ ] Inserting a synthetic `tenants` row with `status = 'provisioning'` and invoking each of the six SDK methods confirms the row is absent from every response, including invocations that supply `provisioning` in `GetDescendantsOptions.status` or `GetTenantsRequest`, because the algorithm strips `provisioning` from caller input before constructing the query predicate. Fingerprints `dod-tenant-resolver-plugin-provisioning-invisibility`.
 - [ ] Plugin startup and the CI privilege-shape check both assert that the configured database role holds `SELECT`-only grants on `tenants` and `tenant_closure` (plus the read-only coverage objects in DESIGN §3.7) and zero `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `GRANT`, or DDL privileges on AM-owned schemas; any attempted mutation through the plugin role is rejected with a database privilege error and plugin bootstrap fails when excess privilege is detected. Fingerprints `dod-tenant-resolver-plugin-read-only-role-enforcement`.
-- [ ] The plugin crate exports zero REST or gRPC handler, opens zero listening socket for its SDK surface, and the account-management OpenAPI specification contains zero plugin-owned endpoint; the sole invocation path is the in-process `TenantResolverPluginClient` trait reached through the Tenant Resolver gateway via `ClientHub`. Fingerprints `dod-tenant-resolver-plugin-no-wire-api`.
+- [ ] The plugin crate exports zero REST or gRPC handler, opens zero listening socket for its SDK surface, and the account-management OpenAPI specification contains zero plugin-owned endpoint; the sole invocation path is the in-process `TenantResolverPluginBackend` trait reached through the Tenant Resolver gateway via `ClientHub`. Fingerprints `dod-tenant-resolver-plugin-no-wire-api`.
 - [ ] Source and runtime inspection confirm the plugin holds zero process-local cache of any plugin-owned data — no cache of tenants, ancestors, descendants, closure rows, barrier decisions, or `tenant_type_uuid → tenant_type` mappings; every hierarchy read re-reads AM rows through the read-only role, and tenant-type reverse-hydration is delegated to `TypesRegistryClient` per `contract-types-registry-reverse-lookup`. Fingerprints `dod-tenant-resolver-plugin-no-hierarchy-cache`.
 - [ ] `get_ancestors(tenant_id, BarrierMode::Respect)` returns rows in direct-parent-first order driven by `tenants.depth` DESC (starting from the direct parent down toward the root) with `tenants.id` ASC as tie-break, with ordering produced inside the database query (no application-layer sort); the same ordering holds for `BarrierMode::Ignore` invocations. Fingerprints `dod-tenant-resolver-plugin-deterministic-ordering`.
 - [ ] `get_descendants(tenant_id, GetDescendantsOptions { max_depth = N, … })` returns SDK pre-order with siblings ordered by `tenants.id` ASC and the result size bounded by `max_depth`; the ordering and bound are produced at query time per `algo-tenant-resolver-plugin-descendant-bounded-preorder`. Fingerprints `dod-tenant-resolver-plugin-deterministic-ordering`.
 - [ ] At gear initialization the plugin registers with the Tenant Resolver gateway through `ClientHub` using its GTS instance identifier as the registration scope, and an observable registration event is emitted on the platform-telemetry channel. Readiness state (`Ready` / `NotReady`) is owned by the gateway / `ClientHub`, not by the plugin (the plugin is stateless per §4); while the gateway has not recorded a successful registration handshake, every inbound SDK call is short-circuited at the gateway/dispatcher with `CanonicalError::ServiceUnavailable` and the plugin's query logic is not reached. Fingerprints `dod-tenant-resolver-plugin-clienthub-registration`.
-- [ ] A concurrent AM write to `tenants` or `tenant_closure` is visible to the plugin only after AM's transaction commits (read-committed or stricter isolation); the plugin performs zero reconciliation, repair, or retry on stale rows, and any invariant violation detected at query time surfaces `TenantResolverError::Internal` rather than a plugin-side fix-up. Fingerprints `dod-tenant-resolver-plugin-closure-consistency-inheritance`.
+- [ ] A concurrent AM write to `tenants` or `tenant_closure` is visible to the plugin only after AM's transaction commits (read-committed or stricter isolation); the plugin performs zero reconciliation, repair, or retry on stale rows, and any invariant violation detected at query time surfaces `CanonicalError::Internal` rather than a plugin-side fix-up. Fingerprints `dod-tenant-resolver-plugin-closure-consistency-inheritance`.
 - [ ] Every SDK invocation propagates the caller-supplied `SecurityContext` onto the emitted OpenTelemetry database span and every downstream span; the plugin performs zero authorization decisions, zero policy evaluation, and zero identity translation — those remain exclusively with the AuthZ Resolver and the PolicyEnforcement Point upstream. Fingerprints `dod-tenant-resolver-plugin-security-context-passthrough`.
 - [ ] The plugin emits OpenTelemetry spans and metrics covering the Performance, Reliability, Security, and Versatility vectors per DESIGN §3.2 observability contract, and every audit event required by `cpt-cf-tr-plugin-nfr-audit-trail` is written through the platform audit envelope owned by `cpt-cf-account-management-feature-errors-observability`; no emitted payload carries PII beyond the stable `SecurityContext` identifiers. Fingerprints `dod-tenant-resolver-plugin-observability-surface`.
-- [ ] Every public error path surfaces one of exactly two SDK variants — `TenantResolverError::TenantNotFound` and `TenantResolverError::Internal` — by reference to the envelope owned by `cpt-cf-account-management-feature-errors-observability`; `TenantResolverError::ServiceUnavailable` is reserved for retry-hint upstream errors (registration races, gateway-side dispatch outages) and is not a plugin outcome; cross-tenant denials and `InvalidArgument` validation rejections originate upstream from the gateway/dispatcher and never inside the plugin; the plugin introduces zero new public categories, redefines zero existing category semantics, and constructs zero Problem body on its own. Fingerprints `dod-tenant-resolver-plugin-error-taxonomy-delegation`.
+- [ ] Every public error path surfaces one of three SDK variants — tenant `CanonicalError::NotFound`, `CanonicalError::InvalidArgument` (request bounds, limit and cursor) and `CanonicalError::Internal` — by reference to the envelope owned by `cpt-cf-account-management-feature-errors-observability`; `CanonicalError::ServiceUnavailable` is reserved for retry-hint upstream errors (registration races, gateway-side dispatch outages) and is not a plugin outcome; cross-tenant denials originate upstream from the gateway/dispatcher and never inside the plugin; the plugin introduces zero new public categories, redefines zero existing category semantics, and constructs zero Problem body on its own. Fingerprints `dod-tenant-resolver-plugin-error-taxonomy-delegation`.
 
 ## 7. Deliberate Omissions
 
@@ -674,7 +674,7 @@ The plugin **MUST** delegate every public error-envelope concern — the categor
 - **Process-local caching of any plugin-owned data** — *Forbidden by `cpt-cf-tr-plugin-principle-single-store`* and `cpt-cf-tr-plugin-principle-sdk-source-of-truth` (DECOMPOSITION §2.1 Out-of-scope). The plugin holds no cache of tenants, ancestors, descendants, closure rows, barrier decisions, or `tenant_type_uuid → tenant_type` mappings; every hierarchy read re-reads AM rows, and tenant-type reverse-hydration is delegated to `TypesRegistryClient`'s built-in cache per `contract-types-registry-reverse-lookup`.
 - **Multi-region reads, read-replica routing, and cross-region latency budgeting** — *Out of v1 scope* (DECOMPOSITION §2.1 Out-of-scope). v1 ships as single-region primary-only; multi-region topology and replica routing are deferred to a future deployment-profile revision.
 - **Standalone-plugin reusability against non-AM storage** — *Out of v1 scope* (DECOMPOSITION §2.1 Out-of-scope). TRP ships inside the `account-management` crate at `gears/system/account-management/account-management/src/tr_plugin/` because its correctness relies on AM-writer invariants beyond the two-table schema; a generalized plugin variant is not in this feature.
-- **Cross-cutting error taxonomy, audit pipeline, metric catalog, and Problem envelope construction** — *Owned by `cpt-cf-account-management-feature-errors-observability`* (DECOMPOSITION §2.1 Depends-On). The canonical categories `CanonicalError::NotFound`, `CanonicalError::ServiceUnavailable`, `CanonicalError::InvalidArgument`, and `CanonicalError::PermissionDenied` are catalogued there; this feature emits only `NotFound` and `Internal` (mapped from `TenantResolverError::TenantNotFound` / `Internal`) by name, references `ServiceUnavailable` as a gateway-upstream short-circuit on registration races, and references `InvalidArgument` / `PermissionDenied` as gateway/dispatcher-upstream outcomes — never constructs a Problem body locally.
+- **Cross-cutting error taxonomy, audit pipeline, metric catalog, and Problem envelope construction** — *Owned by `cpt-cf-account-management-feature-errors-observability`* (DECOMPOSITION §2.1 Depends-On). The canonical categories `CanonicalError::NotFound`, `CanonicalError::ServiceUnavailable`, `CanonicalError::InvalidArgument`, and `CanonicalError::PermissionDenied` are catalogued there; this feature emits only `NotFound` and `Internal` by name, references `ServiceUnavailable` as a gateway-upstream short-circuit on registration races, and references `InvalidArgument` / `PermissionDenied` as gateway/dispatcher-upstream outcomes — never constructs a Problem body locally.
 - **Tenant state machine and tenant-status lifecycle transitions** — *Owned by `cpt-cf-account-management-feature-tenant-hierarchy-management`* (DECOMPOSITION §2.1 Out-of-scope; §4 States). The plugin projects `tenants.status` read-only onto the SDK-visible subset `Active` / `Suspended` / `Deleted`; lifecycle transitions between `provisioning`, `active`, `suspended`, and `deleted` are the parent feature's write-path responsibility.
 - **User-facing UX, accessibility, and human-facing error messaging** — *Not applicable*: the plugin is an in-process SDK behind the Tenant Resolver gateway with zero human-facing surface; every caller is a platform component (gateway, AuthZ Resolver, Policy Enforcement Point). Human-readable error presentation, localization, and accessibility obligations attach to upstream REST/UI surfaces, not to this feature.
 - **Regulatory compliance scope (GDPR, SOC2, HIPAA, etc.) and PII handling** — *Not applicable at this feature's surface*: the plugin stores no user data, performs no authorization, and propagates the caller's `SecurityContext` identifiers read-only onto telemetry spans without transformation. Compliance obligations for tenant data attach to AM's writer (`cpt-cf-account-management-feature-tenant-hierarchy-management`) and to the audit/observability pipeline owned by `cpt-cf-account-management-feature-errors-observability`; this feature emits no PII beyond what the SDK already returns.

@@ -14,8 +14,10 @@
 //!   cancel-token, and reports ready. A panic in any tick cancels the rest so the
 //!   runtime sees an abort, not a clean shutdown.
 //!
-//! Hard dep on tenant-resolver: the in-crate `tr_plugin` publishes the TR
-//! contract from AM's local DB to avoid a cross-gear read fan-out. Trade-off:
+//! No dependency on the tenant-resolver gear: the in-crate `tr_plugin` (opt-in,
+//! `tr_plugin.enabled`) implements the plugin contract of `tenant-resolver-sdk`
+//! from AM's local DB, to avoid a cross-gear read fan-out, and registers it in
+//! `ClientHub`, where the resolver looks it up on each call. Trade-off:
 //! AM-internal `Provisioning` rows are filtered server-side before crossing the
 //! TR boundary.
 //!
@@ -71,7 +73,7 @@ use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
 use crate::infra::types_registry::root_type::desired_root_schema;
 use crate::infra::types_registry::{GtsMetadataSchemaRegistry, GtsTenantTypeChecker};
 use crate::tr_plugin::PluginImpl as TrPluginImpl;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationInputs;
 use types_registry_sdk::GtsId;
@@ -106,7 +108,7 @@ const TR_PLUGIN_SEGMENT: &str = "cf.builtin.account_management_tenant_resolver.p
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "account-management",
-    deps = [authz_resolver, resource_group, tenant_resolver],
+    deps = [authz_resolver, resource_group],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(
@@ -957,7 +959,7 @@ impl Gear for AccountManagementGear {
                 hierarchy_read_adapter,
                 Arc::clone(&platform_registry),
             ));
-            Some(tr_plugin as Arc<dyn TenantResolverPluginClient>)
+            Some(tr_plugin as Arc<dyn TenantResolverPluginBackend>)
         } else {
             info!(
                 "tenant-resolver plugin (AM-co-located) is disabled by config; \

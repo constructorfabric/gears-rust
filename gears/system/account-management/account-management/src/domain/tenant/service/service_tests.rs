@@ -22,6 +22,7 @@ fn list_children_status_eq(status: PublicTenantStatus) -> ODataQuery {
         PublicTenantStatus::Active => "active",
         PublicTenantStatus::Suspended => "suspended",
         PublicTenantStatus::Deleted => "deleted",
+        other => panic!("no OData label for {other:?}"),
     };
     let expr = Expr::Compare(
         Box::new(Expr::Identifier("status".to_owned())),

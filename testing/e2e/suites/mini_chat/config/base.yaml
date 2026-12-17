@@ -102,8 +102,8 @@ gears:
       vendor: "constructorfabric"
       priority: 100
       # Three identities for authorization/isolation tests: user A and user B
-      # share the default tenant, user C lives in another tenant. The
-      # single-tenant resolver treats each tenant as its own root.
+      # share the default tenant, user C lives in tenant B, a self-managed
+      # child of the default tenant (see static-tr-plugin below).
       mode: static_tokens
       tokens:
         - token: "mini-chat-e2e"
@@ -163,8 +163,21 @@ gears:
     config:
       vendor: "constructorfabric"
 
-  single-tenant-tr-plugin:
-    config: {}
+  static-tr-plugin:
+    config:
+      vendor: "constructorfabric"
+      tenants:
+        # The root: the default tenant of users A and B (and the quota users).
+        - id: "00000000-df51-5b42-9538-d2b56b7ee953"
+          name: "mini-chat-default"
+          status: active
+        # Tenant B (user C). Self-managed, so the default tenant does not reach
+        # into it and the two stay isolated.
+        - id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+          name: "mini-chat-tenant-b"
+          status: active
+          parent_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+          self_managed: true
 
   resource-group:
     database:

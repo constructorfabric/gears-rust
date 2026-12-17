@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order};
-use toolkit_db::secure::SecureEntityExt;
+use toolkit_db::secure::{SecureEntityExt, max_bind_params_for};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -42,6 +42,11 @@ impl TenantHierarchyReadAdapter {
     pub fn new(db: Arc<AmDbProvider>) -> Self {
         Self { db }
     }
+
+    /// Bind parameters a `get_bulk` statement carries besides its ids:
+    /// the provisioning exclusion and at most one per status of the
+    /// filter, with room to spare.
+    const GET_BULK_RESERVED_PARAMS: usize = 16;
 
     /// Single named call site for the plugin's trust elevation. Audit
     /// and grep can point at this one function rather than every
@@ -131,15 +136,28 @@ impl TenantHierarchyReadPort for TenantHierarchyReadAdapter {
 
         let scope = Self::plugin_scope();
         let conn = self.db.conn()?;
-        let rows = tenants::Entity::find()
-            .secure()
-            .scope_with(&scope)
-            .filter(Condition::all().add(tenants::Column::Id.is_in(deduped)))
-            .filter(Self::status_filter_to_condition(filter))
-            .all(&conn)
-            .await
-            .map_err(map_scope_err)?;
-        rows.into_iter().map(entity_to_model).collect()
+        // A subtree can hold more ids than one statement may bind
+        // (`SQLite`: 32 766), so the ids are split below the backend's
+        // bind-parameter budget, one statement per chunk.
+        let chunk_size = max_bind_params_for(&conn)
+            .saturating_sub(Self::GET_BULK_RESERVED_PARAMS)
+            .max(1);
+        let status = Self::status_filter_to_condition(filter);
+        let mut models = Vec::with_capacity(deduped.len().min(chunk_size));
+        for chunk in deduped.chunks(chunk_size) {
+            let rows = tenants::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .filter(Condition::all().add(tenants::Column::Id.is_in(chunk.iter().copied())))
+                .filter(status.clone())
+                .all(&conn)
+                .await
+                .map_err(map_scope_err)?;
+            for row in rows {
+                models.push(entity_to_model(row)?);
+            }
+        }
+        Ok(models)
     }
 
     async fn get_ancestors(

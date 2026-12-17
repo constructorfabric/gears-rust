@@ -1,0 +1,32 @@
+# Tenant resolver remote-topology E2E suite — self-managed.
+#
+# Boots flight-control (edge + DirectoryService + types registry), the dedicated
+# tenant resolver (tenant-resolver-oop, rest.enabled: true) and a consumer without a
+# resolver (tr-authz-worker), all on loopback; the mixed scenarios add a second
+# resolver with the REST role off, the hosted ones the resolver beside Account
+# Management in one process. The suite's conftest.py builds those binaries and
+# manages the processes (scenarios/*.md).
+#
+#   make e2e-local SUITE=tenant-resolver
+#
+# The launcher builds the example server with these features first; the hosted
+# topology (TR-AM-*, config/e2e-tenant-resolver-am.yaml) runs that binary, and
+# conftest.py builds it the same way (HOSTED_FEATURES). An explicit list replaces the
+# launcher's base features: no static-tenants, whose plugin would outrank AM's.
+suite: tenant-resolver
+features:
+  - account-management
+  - static-idp
+  - static-authn
+  - static-authz
+launcher: pytest
+env:
+  TR_E2E: "1"
+# Fixture setup (cargo build, process boot) is excluded from the per-test timeout;
+# the lifecycle scenarios restart processes, hence the longer test timeout.
+pytest_args:
+  - -o
+  - timeout_func_only=true
+  - --timeout
+  - "180"
+  - -vv

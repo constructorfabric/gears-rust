@@ -31,7 +31,7 @@ This DECOMPOSITION covers the Tenant Resolver Plugin (`tr-plugin`) sub-system, a
 - **Depends On**: `cpt-cf-account-management-feature-tenant-hierarchy-management` (hard dependency — reads the canonical `tenants` + `tenant_closure` pair this feature owns, including the denormalized `barrier` and `descendant_status` columns). Informational upstream context also flows from `cpt-cf-account-management-feature-managed-self-managed-modes` (defines the semantics encoded in the `barrier` column) and `cpt-cf-account-management-feature-errors-observability` (error taxonomy, telemetry conventions), but hierarchy-management is the sole data-level hard dependency.
 
 - **Scope**:
-  - 6 SDK methods exposed by `TenantResolverPluginClient`: `get_tenant`, `get_root` (`get_root_tenant`), `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`
+  - 6 SDK methods exposed by `TenantResolverPluginBackend`: `get_tenant`, `get_root` (`get_root_tenant`), `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`
   - Barrier-aware reads over AM-owned `tenant_closure` using the canonical single-predicate form on the `barrier` column (`BarrierMode::Respect` vs. `BarrierMode::Ignore`)
   - Dedicated read-only DB role for the plugin: `SELECT`-only grants on AM's `tenants` and `tenant_closure`, with no mutation privileges on any AM-owned object (privilege asserted at plugin startup and in CI)
   - Provisioning-row invisibility filter enforced uniformly across every SDK method — `cpt-cf-tr-plugin-fr-provisioning-invisibility` — so transient `tenants.status = 'provisioning'` rows can never appear in any SDK response regardless of caller-supplied status filter
@@ -98,16 +98,16 @@ This DECOMPOSITION covers the Tenant Resolver Plugin (`tr-plugin`) sub-system, a
 
 - **Design Components**:
 
-  - [ ] `p1` - `cpt-cf-tr-plugin-component-plugin-impl` (sole plugin component — implements the `TenantResolverPluginClient` SDK trait, owns query construction, barrier/status predicate application, provisioning-row exclusion, and ordering guarantees; registers with the Tenant Resolver gateway via `ClientHub`)
+  - [ ] `p1` - `cpt-cf-tr-plugin-component-plugin-impl` (sole plugin component — implements the `TenantResolverPluginBackend` SDK contract, owns query construction, barrier/status predicate application, provisioning-row exclusion, and ordering guarantees; registers with the Tenant Resolver gateway via `ClientHub`)
 
 - **API**:
   - **In-process SDK only (no REST/gRPC wire API)** — the plugin is an in-process Rust module behind the Tenant Resolver gateway; the gateway owns every network-facing contract (`cpt-cf-tr-plugin-constraint-no-wire-api`). SDK methods exposed:
-  - `get_tenant(tenant_id) -> TenantInfo | TenantResolverError`
-  - `get_root_tenant() -> TenantInfo | TenantResolverError`
-  - `get_tenants(ids, GetTenantsOptions) -> Vec<TenantInfo>`
-  - `get_ancestors(tenant_id, BarrierMode) -> GetAncestorsResponse`
-  - `get_descendants(tenant_id, GetDescendantsOptions { barrier_mode, max_depth, status_filter }) -> GetDescendantsResponse`
-  - `is_ancestor(ancestor_id, descendant_id, BarrierMode) -> bool`
+  - `get_tenant(tenant_id, GetTenantOptions) -> GetTenantResponse | CanonicalError`
+  - `get_root_tenant(GetRootTenantOptions) -> GetRootTenantResponse | CanonicalError`
+  - `get_tenants(GetTenantsRequest { ids, status }) -> GetTenantsResponse`
+  - `get_ancestors(tenant_id, GetAncestorsOptions { barrier_mode }) -> GetAncestorsResponse`
+  - `get_descendants(tenant_id, GetDescendantsOptions { status, barrier_mode, max_depth, limit, cursor }) -> GetDescendantsPage`
+  - `is_ancestor(ancestor_id, descendant_id, IsAncestorOptions { barrier_mode }) -> IsAncestorResponse`
   - Plugin registration interface: `cpt-cf-tr-plugin-interface-plugin-client` (SDK trait) and `cpt-cf-tr-plugin-interface-plugin-client-contract` (ClientHub/gateway wiring)
   - AM-owned schema contract consumed read-only: `cpt-cf-tr-plugin-interface-am-schema`
   - External contracts: `cpt-cf-tr-plugin-contract-am-read-only-role`, `cpt-cf-tr-plugin-contract-types-registry-reverse-lookup`

@@ -4,9 +4,9 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for Static Tenant Resolver Plugin.
 #
-# One of three alternatives filling tenant-resolver's extension point. The
-# point is declared by `implements`; this plugin's vendor and priority are read
-# from source.
+# One of three alternatives filling tenant-resolver's extension point
+# (`TenantResolverPluginBackend`). The point is declared by `implements`; this
+# plugin's vendor and priority are read from source.
 
 gear(
     deps = [],

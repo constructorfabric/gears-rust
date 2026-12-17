@@ -7,7 +7,10 @@ gdl_version = "1.0"
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest),
 # colocated_deps (authz-resolver).
 
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+
 gear(
+    consumes = [consume(contract = "TenantResolverApi", rust = "tenant_resolver_sdk::TenantResolverApi", sdk = TENANT_SDK)],
     deps = ["authz-resolver"],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/graph-storage/graph-storage"),
     maturity = "preview",

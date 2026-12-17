@@ -1,190 +1,95 @@
-// Updated: 2026-04-07 by Constructor Tech
+// Updated: 2026-12-15 by Constructor Tech
 //! Client implementation for the single-tenant resolver plugin.
 //!
-//! Implements `TenantResolverPluginClient` using single-tenant (flat) semantics.
-//! In single-tenant mode:
-//! - There is only one tenant (the one from the security context)
-//! - It has no parent and no children
-//! - Hierarchy operations return minimal results
+//! Implements `TenantResolverPluginBackend` with single-tenant (flat)
+//! semantics:
+//! - there is only one tenant, the configured one; any other id does not exist;
+//! - it has no parent and no children;
+//! - nothing is taken from the caller's context.
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantRef, TenantResolverError,
-    TenantResolverPluginClient, TenantStatus, matches_status,
+    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+    GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    TenantRef, TenantResolverPluginBackend, matches_status, paginate,
 };
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 
 use super::service::Service;
 
-// Tenant name for single-tenant mode.
-const TENANT_NAME: &str = "Default";
-
-/// Build tenant info for the single-tenant mode.
-fn build_tenant_info(id: TenantId) -> TenantInfo {
-    TenantInfo {
-        id,
-        name: TENANT_NAME.to_owned(),
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: None,     // Root tenant (no parent)
-        self_managed: false, // Not a barrier
-    }
-}
-
-/// Build tenant ref for hierarchy operations in single-tenant mode.
-fn build_tenant_ref(id: TenantId) -> TenantRef {
-    TenantRef {
-        id,
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: None,     // Root tenant (no parent)
-        self_managed: false, // Not a barrier
-    }
-}
-
 #[async_trait]
-impl TenantResolverPluginClient for Service {
+impl TenantResolverPluginBackend for Service {
     async fn get_tenant(
         &self,
-        ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        let ctx_tenant = TenantId(ctx.subject_tenant_id());
-        // Reject nil UUID (anonymous context)
-        if ctx_tenant.is_nil() {
-            return Err(TenantResolverError::TenantNotFound { tenant_id: id });
-        }
-        // Only return tenant info if ID matches security context
-        if id == ctx_tenant {
-            Ok(build_tenant_info(id))
-        } else {
-            Err(TenantResolverError::TenantNotFound { tenant_id: id })
-        }
+        _options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
+        self.tenant(id).cloned().map(GetTenantResponse::new)
     }
 
     async fn get_root_tenant(
         &self,
-        ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        // In single-tenant mode the sole tenant IS the root by definition.
-        let ctx_tenant = TenantId(ctx.subject_tenant_id());
-        if ctx_tenant.is_nil() {
-            return Err(TenantResolverError::Internal(
-                "single-tenant-tr-plugin: no root tenant -- security context has nil tenant id"
-                    .to_owned(),
-            ));
-        }
-        Ok(build_tenant_info(ctx_tenant))
+        _ctx: PlatformSecurityContext,
+        _options: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
+        // The sole tenant is the root by definition.
+        Ok(GetRootTenantResponse::new(self.tenant.clone()))
     }
 
     async fn get_tenants(
         &self,
-        ctx: &SecurityContext,
-        ids: &[TenantId],
-        options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        let ctx_tenant = TenantId(ctx.subject_tenant_id());
-        // Nil UUID context means no tenant exists
-        if ctx_tenant.is_nil() {
-            return Ok(vec![]);
-        }
-
-        let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        for id in ids {
-            if !seen.insert(id) {
-                continue; // Skip duplicate IDs
-            }
-            // Only the context tenant exists
-            if *id == ctx_tenant {
-                let tenant = build_tenant_info(*id);
-                if matches_status(&tenant, &options.status) {
-                    result.push(tenant);
-                }
-            }
-            // Other IDs are silently skipped (they don't exist)
-        }
-
-        Ok(result)
+        _ctx: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
+        req.validate()?;
+        // Only the configured tenant exists; it is answered once however
+        // often it is asked for, and other ids are skipped.
+        let tenants =
+            if req.ids.contains(&self.tenant.id) && matches_status(&self.tenant, &req.status) {
+                vec![self.tenant.clone()]
+            } else {
+                Vec::new()
+            };
+        Ok(GetTenantsResponse::new(tenants))
     }
 
     async fn get_ancestors(
         &self,
-        ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        let ctx_tenant = TenantId(ctx.subject_tenant_id());
-        // Reject nil UUID (anonymous context)
-        if ctx_tenant.is_nil() {
-            return Err(TenantResolverError::TenantNotFound { tenant_id: id });
-        }
-        // Only the context tenant exists
-        if id != ctx_tenant {
-            return Err(TenantResolverError::TenantNotFound { tenant_id: id });
-        }
-
-        // In single-tenant mode, the tenant is the root (no ancestors)
-        Ok(GetAncestorsResponse {
-            tenant: build_tenant_ref(id),
-            ancestors: vec![], // No ancestors in flat model
-        })
+        _options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
+        // The tenant is the root: no ancestors in either barrier mode.
+        let tenant = self.tenant(id)?;
+        Ok(GetAncestorsResponse::new(tenant.into(), Vec::new()))
     }
 
     async fn get_descendants(
         &self,
-        ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        let ctx_tenant = TenantId(ctx.subject_tenant_id());
-        // Reject nil UUID (anonymous context)
-        if ctx_tenant.is_nil() {
-            return Err(TenantResolverError::TenantNotFound { tenant_id: id });
-        }
-        // Only the context tenant exists
-        if id != ctx_tenant {
-            return Err(TenantResolverError::TenantNotFound { tenant_id: id });
-        }
-
-        // In single-tenant mode, there are no descendants
-        Ok(GetDescendantsResponse {
-            tenant: build_tenant_ref(id),
-            descendants: vec![],
-        })
+        options: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        // No descendants; `paginate` still checks the limit and the cursor.
+        let tenant = self.tenant(id)?;
+        paginate(tenant.into(), std::iter::empty::<TenantRef>(), &options)
     }
 
     async fn is_ancestor(
         &self,
-        ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         ancestor_id: TenantId,
         descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        let ctx_tenant = TenantId(ctx.subject_tenant_id());
-        // Reject nil UUID (anonymous context)
-        if ctx_tenant.is_nil() {
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: ancestor_id,
-            });
-        }
-
-        // Both must be the context tenant (only one tenant exists)
-        if ancestor_id != ctx_tenant {
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: ancestor_id,
-            });
-        }
-        if descendant_id != ctx_tenant {
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: descendant_id,
-            });
-        }
-
-        // Self is NOT an ancestor of self
-        Ok(false)
+        _options: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
+        // The ancestor first: it is the one reported when both are missing.
+        self.tenant(ancestor_id)?;
+        self.tenant(descendant_id)?;
+        // Both are the one tenant, which is not its own ancestor.
+        Ok(IsAncestorResponse::new(false))
     }
 }
 

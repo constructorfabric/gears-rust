@@ -33,14 +33,17 @@ fn is_sdk_visible_excludes_provisioning_only() {
 #[test]
 fn sdk_status_lifts_into_internal() {
     use account_management_sdk::TenantStatus as SdkStatus;
-    assert_eq!(TenantStatus::from(SdkStatus::Active), TenantStatus::Active);
     assert_eq!(
-        TenantStatus::from(SdkStatus::Suspended),
-        TenantStatus::Suspended
+        TenantStatus::try_from(SdkStatus::Active),
+        Ok(TenantStatus::Active)
     );
     assert_eq!(
-        TenantStatus::from(SdkStatus::Deleted),
-        TenantStatus::Deleted
+        TenantStatus::try_from(SdkStatus::Suspended),
+        Ok(TenantStatus::Suspended)
+    );
+    assert_eq!(
+        TenantStatus::try_from(SdkStatus::Deleted),
+        Ok(TenantStatus::Deleted)
     );
 }
 

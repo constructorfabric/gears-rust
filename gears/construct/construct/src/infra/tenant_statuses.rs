@@ -3,16 +3,21 @@
 //! Looked up in the client hub on every question rather than at boot:
 //! Construct asks it for nothing else, so the gear neither waits for it nor
 //! fails to start without it, and a resolver that comes up later is found.
-//! Without one, no tenant exits.
+//! Without one, no tenant exits. It is asked on the platform plane
+//! (`PlatformSecurityContext::outbound_marker()`), not as the job's context.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tenant_resolver_sdk::{TenantResolverClient, TenantResolverError};
+use tenant_resolver_sdk::{
+    GetTenantOptions, GetTenantResponse, HubTenantResolver, TenantId, TenantResolverApi,
+    is_tenant_not_found,
+};
 use toolkit::client_hub::ClientHub;
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -25,7 +30,9 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// @cpt-dod:cpt-cf-construct-dod-retention-tenant-exit:p2
 pub struct HubTenantStatuses {
-    hub: Arc<ClientHub>,
+    /// The hub's resolver, looked up on each question; the hub is not kept
+    /// alive by it.
+    resolver: HubTenantResolver,
     timeout: Duration,
     /// Whether a missing resolver was logged already: it is said once, not
     /// for every tenant on every run.
@@ -34,37 +41,35 @@ pub struct HubTenantStatuses {
 
 impl HubTenantStatuses {
     #[must_use]
-    pub fn new(hub: Arc<ClientHub>) -> Self {
+    pub fn new(hub: &Arc<ClientHub>) -> Self {
         Self {
-            hub,
+            resolver: HubTenantResolver::new(hub),
             timeout: RESOLVER_TIMEOUT,
             missing_said: AtomicBool::new(false),
         }
     }
 
-    /// The same, over `resolver` rather than the hub's, answering within
-    /// `timeout`; the seam a test uses.
+    /// The same, answering within `timeout`; the seam a test uses.
     #[cfg(test)]
-    pub(crate) fn over(resolver: Arc<dyn TenantResolverClient>, timeout: Duration) -> Self {
-        let hub = Arc::new(ClientHub::new());
-        hub.register::<dyn TenantResolverClient>(resolver);
-        Self {
-            hub,
-            timeout,
-            missing_said: AtomicBool::new(false),
-        }
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
 #[async_trait]
 impl TenantStatuses for HubTenantStatuses {
+    /// The resolver is on the platform plane: it is asked as the platform,
+    /// whatever `_ctx` is.
     async fn status(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         tenant_id: Uuid,
     ) -> Result<TenantStatus, DomainError> {
         // @cpt-begin:cpt-cf-construct-algo-retention-tenant-exit:p2:inst-exit-status
-        let Some(resolver) = self.hub.try_get::<dyn TenantResolverClient>() else {
+        // Only a resolver missing from the hub is "not configured"; once one is
+        // registered, its `ServiceUnavailable` is an outage like any other.
+        if self.resolver.resolver().is_err() {
             if !self.missing_said.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     "construct: no tenant resolver is registered, so a tenant the platform \
@@ -74,10 +79,16 @@ impl TenantStatuses for HubTenantStatuses {
             return Err(DomainError::NotConfigured(
                 "no tenant resolver is registered".to_owned(),
             ));
-        };
+        }
+        // Through the checked adapter: an answer about another tenant is
+        // refused, never read as this tenant's status.
         let answer = tokio::time::timeout(
             self.timeout,
-            resolver.get_tenant(ctx, tenant_resolver_sdk::TenantId(tenant_id)),
+            self.resolver.get_tenant(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(tenant_id),
+                GetTenantOptions::new(),
+            ),
         )
         .await
         .map_err(|_| {
@@ -93,22 +104,22 @@ impl TenantStatuses for HubTenantStatuses {
 
 /// The resolver's answer as a status, or as a domain error.
 fn status_of(
-    answer: Result<tenant_resolver_sdk::TenantInfo, TenantResolverError>,
+    answer: Result<GetTenantResponse, CanonicalError>,
 ) -> Result<TenantStatus, DomainError> {
     match answer {
-        // Every status is named, so one the platform adds has to say whether
-        // it starts an exit.
-        Ok(info) => Ok(match info.status {
+        Ok(found) => Ok(match found.tenant.status {
             tenant_resolver_sdk::TenantStatus::Deleted => TenantStatus::Deleted,
-            tenant_resolver_sdk::TenantStatus::Active
-            | tenant_resolver_sdk::TenantStatus::Suspended => TenantStatus::Present,
+            // Active or suspended. A status this build does not know never
+            // starts an exit either: the tenant's data stays until a build
+            // that knows it decides.
+            _ => TenantStatus::Present,
         }),
-        // Never existed, removed for good, or not shown to Construct: the
-        // resolver does not say which, so nothing says it was deleted.
-        Err(TenantResolverError::TenantNotFound { .. }) => Ok(TenantStatus::Unknown),
+        // Never existed or removed for good: the resolver does not say which,
+        // so nothing says it was deleted.
+        Err(error) if is_tenant_not_found(&error) => Ok(TenantStatus::Unknown),
         Err(
-            error @ (TenantResolverError::NoPluginAvailable
-            | TenantResolverError::ServiceUnavailable(_)),
+            error @ (CanonicalError::ServiceUnavailable { .. }
+            | CanonicalError::DeadlineExceeded { .. }),
         ) => Err(DomainError::Unavailable(format!(
             "the tenant resolver is unavailable: {error}"
         ))),

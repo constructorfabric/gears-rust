@@ -224,7 +224,7 @@ pub enum PolicyAuthZError {
 /// Otherwise it walks the candidate's parents up to the anchor. With
 /// `Respect` it is false when the candidate is self-managed or a
 /// self-managed tenant lies strictly between the two (the semantics of
-/// `TenantResolverClient::is_ancestor`); with `Ignore` barriers are skipped.
+/// `TenantResolverApi::is_ancestor`); with `Ignore` barriers are skipped.
 /// A tenant that is not in the tree is reached by nobody.
 ///
 /// Publish. The target is `context.tenant_context.root_id`, and a request

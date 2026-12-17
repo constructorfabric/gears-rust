@@ -1,37 +1,41 @@
-//! Infra adapter: `TenantDirectory` backed by `TenantResolverClient` without a cache.
+//! Infra adapter: `TenantDirectory` backed by `TenantResolverApi` without a cache.
+//!
+//! Reads run on the platform plane (`PlatformSecurityContext::outbound_marker`):
+//! the caller's context is not forwarded to tenant-resolver.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, IsAncestorOptions, TenantResolverClient, TenantResolverError,
+    BarrierMode, GetAncestorsOptions, IsAncestorOptions, TenantResolverApi, is_tenant_not_found,
 };
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
 use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{CredStoreMetricsPort, Dep, DepOp, Outcome};
 use crate::domain::resolver::{AncestorChain, TenantDirectory};
 use credstore_sdk::TenantId;
 
-/// Infra implementation of [`TenantDirectory`] backed by [`TenantResolverClient`].
+/// Infra implementation of [`TenantDirectory`] backed by [`TenantResolverApi`].
+///
+/// In production `client` is a `HubTenantResolver`: it looks the resolver up
+/// in `ClientHub` on each call, so a missing resolver surfaces here as a
+/// failed read (`ServiceUnavailable`), not as a failed `init`.
 ///
 /// Keeps no cache: every call reads the ancestor chain from tenant-resolver, so
 /// a tenant change is followed at once. If this ever becomes slow, a single
 /// shared cache belongs in tenant-resolver (for every gear, with its own
 /// invalidation), not here.
 pub struct TenantResolverDir {
-    client: Arc<dyn TenantResolverClient>,
+    client: Arc<dyn TenantResolverApi>,
     metrics: Arc<dyn CredStoreMetricsPort>,
 }
 
 impl TenantResolverDir {
     /// Construct a new adapter.
     #[must_use]
-    pub fn new(
-        client: Arc<dyn TenantResolverClient>,
-        metrics: Arc<dyn CredStoreMetricsPort>,
-    ) -> Self {
+    pub fn new(client: Arc<dyn TenantResolverApi>, metrics: Arc<dyn CredStoreMetricsPort>) -> Self {
         Self { client, metrics }
     }
 }
@@ -40,7 +44,7 @@ impl TenantResolverDir {
 impl TenantDirectory for TenantResolverDir {
     async fn ancestor_chain(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         req: TenantId,
     ) -> Result<AncestorChain, DomainError> {
         let t0 = Instant::now();
@@ -48,10 +52,12 @@ impl TenantDirectory for TenantResolverDir {
         // (isolation-barrier) boundaries by design — a partner key stays
         // resolvable for customers that manage their own sub-tree. Whether the
         // caller may read at all is the PDP's decision, not the chain's.
-        let opts = GetAncestorsOptions {
-            barrier_mode: BarrierMode::Ignore,
-        };
-        let resp = match self.client.get_ancestors(ctx, req, &opts).await {
+        let opts = GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore);
+        let resp = match self
+            .client
+            .get_ancestors(PlatformSecurityContext::outbound_marker(), req, opts)
+            .await
+        {
             Ok(r) => {
                 self.metrics.dependency(
                     Dep::TenantResolver,
@@ -98,7 +104,7 @@ impl TenantDirectory for TenantResolverDir {
 
     async fn is_ancestor(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         ancestor: TenantId,
         descendant: TenantId,
     ) -> Result<bool, DomainError> {
@@ -106,26 +112,29 @@ impl TenantDirectory for TenantResolverDir {
         // Barriers ignored, like the ancestor walk: a row behind an isolation
         // barrier still holds its reference under the creator's hierarchy
         // (`fr-override-type-consistency`).
-        let opts = IsAncestorOptions {
-            barrier_mode: BarrierMode::Ignore,
-        };
+        let opts = IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore);
         let res = self
             .client
-            .is_ancestor(ctx, ancestor, descendant, &opts)
+            .is_ancestor(
+                PlatformSecurityContext::outbound_marker(),
+                ancestor,
+                descendant,
+                opts,
+            )
             .await;
         match res {
-            Ok(is) => {
+            Ok(resp) => {
                 self.metrics.dependency(
                     Dep::TenantResolver,
                     DepOp::IsAncestor,
                     Outcome::Success,
                     t0.elapsed().as_secs_f64(),
                 );
-                Ok(is)
+                Ok(resp.is_ancestor)
             }
             // A tenant deleted in Account Management while its rows remain:
             // not a descendant of anything.
-            Err(TenantResolverError::TenantNotFound { .. }) => {
+            Err(e) if is_tenant_not_found(&e) => {
                 self.metrics.dependency(
                     Dep::TenantResolver,
                     DepOp::IsAncestor,

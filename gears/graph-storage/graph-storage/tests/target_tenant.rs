@@ -503,69 +503,76 @@ async fn naming_a_tenant_again_replaces_the_first() {
 mod hierarchy {
     use super::*;
     use tenant_resolver_sdk::{
-        GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-        GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverClient,
-        TenantResolverError, TenantResolverPluginClient,
+        GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+        GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
+        GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+        TenantResolverApi, TenantResolverPluginBackend,
     };
 
-    /// The static resolver plugin seen through the client trait the PDP
+    /// The static resolver plugin seen through the consumer trait the PDP
     /// consumes; the two traits are the same six reads.
     struct Tree(static_tr_plugin::domain::Service);
 
     #[async_trait]
-    impl TenantResolverClient for Tree {
+    impl TenantResolverApi for Tree {
         async fn get_tenant(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             id: TenantId,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.0.get_tenant(ctx, id).await
+            options: GetTenantOptions,
+        ) -> Result<GetTenantResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_tenant(&self.0, ctx, id, options).await
         }
 
         async fn get_root_tenant(
             &self,
-            ctx: &SecurityContext,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.0.get_root_tenant(ctx).await
+            ctx: PlatformSecurityContext,
+            options: GetRootTenantOptions,
+        ) -> Result<GetRootTenantResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_root_tenant(&self.0, ctx, options).await
         }
 
         async fn get_tenants(
             &self,
-            ctx: &SecurityContext,
-            ids: &[TenantId],
-            options: &GetTenantsOptions,
-        ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-            self.0.get_tenants(ctx, ids, options).await
+            ctx: PlatformSecurityContext,
+            req: GetTenantsRequest,
+        ) -> Result<GetTenantsResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_tenants(&self.0, ctx, req).await
         }
 
         async fn get_ancestors(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             id: TenantId,
-            options: &GetAncestorsOptions,
-        ) -> Result<GetAncestorsResponse, TenantResolverError> {
-            self.0.get_ancestors(ctx, id, options).await
+            options: GetAncestorsOptions,
+        ) -> Result<GetAncestorsResponse, CanonicalError> {
+            TenantResolverPluginBackend::get_ancestors(&self.0, ctx, id, options).await
         }
 
         async fn get_descendants(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             id: TenantId,
-            options: &GetDescendantsOptions,
-        ) -> Result<GetDescendantsResponse, TenantResolverError> {
-            self.0.get_descendants(ctx, id, options).await
+            options: GetDescendantsOptions,
+        ) -> Result<GetDescendantsPage, CanonicalError> {
+            TenantResolverPluginBackend::get_descendants(&self.0, ctx, id, options).await
         }
 
         async fn is_ancestor(
             &self,
-            ctx: &SecurityContext,
+            ctx: PlatformSecurityContext,
             ancestor_id: TenantId,
             descendant_id: TenantId,
-            options: &IsAncestorOptions,
-        ) -> Result<bool, TenantResolverError> {
-            self.0
-                .is_ancestor(ctx, ancestor_id, descendant_id, options)
-                .await
+            options: IsAncestorOptions,
+        ) -> Result<IsAncestorResponse, CanonicalError> {
+            TenantResolverPluginBackend::is_ancestor(
+                &self.0,
+                ctx,
+                ancestor_id,
+                descendant_id,
+                options,
+            )
+            .await
         }
     }
 

@@ -17,32 +17,51 @@ name = "tenant_resolver"
 [lints]
 workspace = true
 
+[features]
+default = []
+# OoP binary (tenant-resolver-oop): the dedicated remote role with the static
+# plugin. The types registry is the platform's, reached through `consumes` and the
+# directory, never a catalogue embedded in this binary.
+oop_module = [
+    "dep:clap",
+    "dep:mimalloc",
+    "toolkit/bootstrap",
+    "dep:static-tr-plugin",
+]
+
+[[bin]]
+name = "tenant-resolver-oop"
+path = "src/main.rs"
+required-features = ["oop_module"]
+
 [dependencies]
 # Trait boundaries of consumed SDKs are `CanonicalError` (ADR 0005).
 toolkit-canonical-errors = { workspace = true }
 # Local dependencies
-tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.16", path = "../tenant-resolver-sdk" }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
 # Plugin discovery via `consumes`: local registry or resolving REST client.
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../types-registry/types-registry-sdk", features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
+toolkit-contract = { workspace = true, features = ["runtime-client"] }
+# `resource_error` scope of the resolver's own refusals.
+toolkit-gts = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
 
 # Async runtime
 async-trait = { workspace = true }
-# Bounds a cold plugin selection (`DISCOVERY_BUDGET`).
-tokio = { workspace = true, features = ["time"] }
-
-# Data types
-uuid = { workspace = true }
+# Bounds a cold plugin selection (`DISCOVERY_BUDGET`) and the start-up wait.
+tokio = { workspace = true, features = ["time", "macros"] }
+tokio-util = { workspace = true }
+# REST role: `register_rest` and its response layer.
+axum = { workspace = true }
 
 # Error handling and serialization
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Required by toolkit::gear macro
 inventory = { workspace = true }
@@ -50,8 +69,24 @@ inventory = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
+# OoP-only, gated behind `oop_module`.
+clap = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
+static-tr-plugin = { workspace = true, optional = true }
+
 [dev-dependencies]
-# `gts_id!` for the registry error scope the selection tests fail with.
-toolkit-gts = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+# Remote fixture (tests/remote_fixture): the resolver on the production OoP host
+# (`bootstrap`), consumers through the directory, raw HTTP.
+toolkit = { workspace = true, features = ["bootstrap"] }
+toolkit-http = { workspace = true }
+toolkit-contract = { workspace = true, features = ["runtime-client"] }
+secrecy = { workspace = true }
+tokio-util = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "test-util"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }

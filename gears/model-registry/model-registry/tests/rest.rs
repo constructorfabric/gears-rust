@@ -15,14 +15,13 @@ use model_registry::domain::clock::ManualClock;
 use model_registry::domain::error::{Dependency, DomainError, Resource, Violation};
 use model_registry::domain::service::Service;
 use model_registry::infra::chain_cache::ChainCache;
-use model_registry::testing::{
-    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, StaticTenantResolver,
-};
+use model_registry::testing::{StaticAuthz, StaticSchemaSource, StaticSecretRefSource};
 use model_registry_sdk::gts::{MODEL_RESOURCE_TYPE, PROVIDER_RESOURCE_TYPE};
 use model_registry_sdk::{
     ApprovalState, field,
     reason::{aborted, permission},
 };
+use tenant_resolver_sdk::testing::MockTenantResolver;
 use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::{OperationSpec, RouteAuth};
 use toolkit_canonical_errors::{CanonicalError, Problem};
@@ -62,7 +61,8 @@ async fn service() -> Arc<Service> {
     let cfg = ModelRegistryConfig::default();
     let clock = Arc::new(ManualClock::fixed());
     let chain_cache = Arc::new(ChainCache::new(
-        Arc::new(StaticTenantResolver::new()),
+        // No tenants: every chain read is a tenant `NotFound`.
+        Arc::new(MockTenantResolver::with_tenants(Vec::new())),
         clock.clone(),
         cfg.chain_cache_ttl(),
         cfg.chain_cache_max_entries,

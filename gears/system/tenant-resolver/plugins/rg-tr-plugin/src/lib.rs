@@ -11,7 +11,7 @@
 //!
 //! ```yaml
 //! gears:
-//!   rg_tr_plugin:
+//!   rg-tr-plugin:
 //!     config:
 //!       vendor: "constructorfabric"
 //!       priority: 50

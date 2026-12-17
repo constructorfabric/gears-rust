@@ -40,12 +40,15 @@ where
                 // upstream failures from the caller; without this, operators
                 // have no visibility into attempt counts or backoff. Emitted
                 // under whatever span is current (the generated client's
-                // per-method span), so it's attributed to the right call.
+                // per-method span), so it's attributed to the right call. The
+                // error is named by kind and status only: its text can carry
+                // what the peer sent, which a client's logs must not.
                 tracing::warn!(
                     attempt,
                     max_attempts = max,
                     delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                    error = %err,
+                    error_kind = err.kind(),
+                    http_status = err.http_status(),
                     "retrying transient error with backoff"
                 );
                 if !delay.is_zero() {
@@ -258,5 +261,48 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    /// A log writer into memory only.
+    struct Memory(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Memory {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The retry warning names the failure by kind and status, never by the peer's
+    /// text: a body echoed by an upstream must not reach the client's logs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_retry_log_carries_no_peer_text() {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Memory(Arc::clone(&writer)))
+            .finish();
+        let _scoped = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let result = retry_with_backoff(&fast_config(2), || async {
+            Err::<(), _>(TransportError::HttpStatus {
+                status: 502,
+                body: "bad gateway: peer-secret".to_owned(),
+                retry_after: None,
+            })
+        })
+        .await;
+
+        assert!(result.is_err());
+        let captured = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("retrying transient error"), "{captured}");
+        assert!(captured.contains("http_status"), "{captured}");
+        assert!(!captured.contains("peer-secret"), "{captured}");
     }
 }

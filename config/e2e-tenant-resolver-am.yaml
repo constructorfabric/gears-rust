@@ -1,0 +1,140 @@
+# Tenant resolver hosted beside Account Management, AM's resolver plugin as its
+# backend, the REST role on. One process (cf-gears-example-server), its own home
+# and database; no directory. Used by the tenant-resolver e2e suite
+# (testing/e2e/suites/tenant_resolver, TR-AM-*): tenants created through the AM
+# API are read through /tenant-resolver/v1 with the internal workload token.
+#
+# Build (no static-tenants: the static plugin would win the selection, and no
+# single-tenant, which ties with AM's priority):
+#   cargo build --bin cf-gears-example-server --no-default-features \
+#     --features account-management,static-idp,static-authn,static-authz
+# Run:
+#   target/debug/cf-gears-example-server --config config/e2e-tenant-resolver-am.yaml
+#
+# The account-management, resource-group, static-idp-plugin and database blocks
+# follow config/e2e-local.yaml.
+
+server:
+  home_dir: "~/.cf-gears-tr-am-e2e"
+
+database:
+  servers:
+    sqlite_users:
+      engine: "sqlite"
+      params:
+        WAL: "true"
+        synchronous: "NORMAL"
+        busy_timeout: "5000"
+      pool:
+        max_conns: 5
+        acquire_timeout: "30s"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/tr-am-e2e.log"
+    file_level: info
+
+gears:
+  api-gateway:
+    config:
+      bind_addr: "127.0.0.1:8089"
+      enable_docs: false
+      cors_enabled: false
+      auth_disabled: false
+      require_auth_by_default: true
+      # The platform plane: /tenant-resolver/v1 admits this token only.
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
+
+  # Linked unconditionally; its default 127.0.0.1:50051 would collide with the
+  # suite's DirectoryService. Nothing here needs a gRPC listener.
+  grpc-hub:
+    config:
+      listen_addr: "none"
+
+  types-registry:
+    database:
+      server: "sqlite_users"
+      file: "types_registry.db"
+    config:
+      entities:
+        - $id: "gts://gts.cf.core.am.tenant_type.v1~cf.core.am.customer.v1~"
+          $schema: "http://json-schema.org/draft-07/schema#"
+          description: "Customer tenant under the platform root (E2E)."
+          type: "object"
+          allOf:
+            - $ref: "gts://gts.cf.core.am.tenant_type.v1~"
+          x-gts-traits:
+            allowed_parent_types:
+              - "gts.cf.core.am.tenant_type.v1~cf.core.am.platform.v1~"
+              - "gts.cf.core.am.tenant_type.v1~cf.core.am.customer.v1~"
+            idp_provisioning: false
+
+  tenant-resolver:
+    config:
+      vendor: "constructorfabric"
+      rest:
+        enabled: true
+
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  authz-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: static_tokens
+      tokens:
+        # The AM root tenant's caller.
+        - token: "tr-am-e2e-root-token"
+          identity:
+            subject_id: "11111111-6a88-4768-9dfc-6bcd5187d9ed"
+            subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+            subject_type: "gts.cf.core.security.subject_user.v1~"
+            token_scopes: ["*"]
+
+  static-authz-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+
+  static-idp-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+
+  resource-group:
+    database:
+      server: "sqlite_users"
+      file: "resource_group.db"
+    config: {}
+
+  account-management:
+    database:
+      server: "sqlite_users"
+      file: "account_management.db"
+    config:
+      root_tenant_type:
+        gts_id: "gts.cf.core.am.tenant_type.v1~cf.core.am.platform.v1~"
+        idp_provisioning: false
+      bootstrap:
+        root_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+        root_name: "e2e-root"
+        idp_wait_timeout: "5m"
+        idp_retry_backoff_initial: "2s"
+        idp_retry_backoff_max: "30s"
+        strict: false
+      idp:
+        vendor: "constructorfabric"
+        required: true
+      # AM's resolver plugin: the only plugin linked for the resolver's vendor.
+      tr_plugin:
+        enabled: true
+        vendor: "constructorfabric"
