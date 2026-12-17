@@ -60,6 +60,7 @@ What the person told an agent comes as `The person said`, with the recent conver
 A fact candidate is a fact a connector found about the person, with its own `confidence`.
 
 - Add what the candidate states, as the node or link that fits its `fact_type` and its `claim`. Never add anything beyond the candidate.
+- The candidate is about the person, who is the `me` node. Never add `me` for a candidate. When the profile has no `me`, add the other nodes the claim names, with no link to the person.
 - Never remove or replace a node because of a candidate.
 - The step's confidence is at most the candidate's `confidence`.
 
@@ -140,6 +141,10 @@ Fact candidate: claim "Jane Doe is a member of the Atlas team.", fact_type `role
 (the answer is `added team as 2`)
 → link(kind="member_of", from=1, to=2, confidence=0.8)
 → "Added the team and the link."
+
+Fact candidate: claim "Omar Haddad chairs the Riverside Chess Club.", fact_type `affiliation`, confidence 0.7. The profile is empty.
+→ add(kind="team", value={"name": "Riverside Chess Club"}, confidence=0.7)
+→ "Added the team. The profile has no `me` to link it to."
 
 Screen text: Slack, "Priya Shah (DM)": "Priya Shah: Dana, could you review the onboarding script by Friday?" Profile: `1. me: {"name":"Dana"}`
 → add(kind="person", value={"name": "Priya Shah", "space": "work"}, confidence={screen_confidence})
