@@ -9,6 +9,7 @@ use toolkit_canonical_errors::CanonicalError;
 use tracing::Instrument as _;
 use tracing_test::traced_test;
 
+use super::super::CachedAuthNResolver;
 use super::super::fake::{Fake, TestTime, cached, ctx, identity, parked, poison, settle, within};
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
@@ -38,6 +39,24 @@ fn success(outcome: Result<AuthenticationOutcome, CanonicalError>) -> (u128, Cac
             (result.security_context.subject_id.as_u128(), result.cache)
         }
         _ => panic!("expected an authenticated outcome"),
+    }
+}
+
+// Hold the load directly so the transport's own discovery deadline cannot fire first.
+#[tokio::test(start_paused = true)]
+async fn default_inbound_budget_leaves_room_for_the_http_timeout() {
+    for (timeout, budget) in [(None, SECONDS(35)), (Some(SECONDS(45)), SECONDS(50))] {
+        let fake = Fake::new();
+        fake.mock
+            .authenticate_returns(Ok(authenticated(1, CachePolicy::NoStore)));
+        fake.hold();
+        let cache = CachedAuthNResolver::with_defaults(fake, timeout);
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            within(cache.authenticate(ctx(), request("t"))).await,
+            Err(CanonicalError::ServiceUnavailable { .. })
+        ));
+        assert_eq!(start.elapsed(), budget);
     }
 }
 

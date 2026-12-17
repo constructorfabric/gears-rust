@@ -99,7 +99,7 @@ impl EndpointResolver for StalledDirectory {
 }
 
 #[tokio::test(start_paused = true)]
-async fn default_inbound_budget_leaves_room_for_the_http_timeout() {
+async fn stalled_discovery_ends_at_the_transport_timeout() {
     use std::time::Duration;
 
     for timeout in [None, Some(Duration::from_secs(45))] {
@@ -124,7 +124,7 @@ async fn default_inbound_budget_leaves_room_for_the_http_timeout() {
             result,
             Err(CanonicalError::ServiceUnavailable { .. })
         ));
-        assert_eq!(start.elapsed(), http_timeout + Duration::from_secs(5));
+        assert_eq!(start.elapsed(), http_timeout);
     }
 }
 
