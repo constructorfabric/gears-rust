@@ -6,13 +6,14 @@
 //!
 //! 1. **Enqueue** - messages are written atomically within business transactions
 //!    to the `incoming` table via [`Outbox::enqueue()`]. The write returns a
-//!    [`Wake`] and does not wake the sequencer on its own; the wake is
-//!    fired after the transaction commits, which marks the partitions dirty
-//!    against durable rows. [`in_transaction`] owns that commit-then-flush
-//!    contract; a call site driving its own transaction calls
-//!    [`Wake::fire`] on the commit path and [`Wake::discard`] on
-//!    rollback. An unflushed handle is not lost - the cold reconciler eventually
-//!    rediscovers the pending partition - only delayed.
+//!    [`Wake`] and does not wake the sequencer on its own; a toolkit
+//!    transaction fires the wakes of its enqueues after it commits, which
+//!    marks the partitions dirty against durable rows. [`in_transaction`]
+//!    runs that sequence in one call. On a connection, or on a legacy
+//!    `SecureTx`, the wake stays live and a call site fires it after the
+//!    commit ([`Wake::fire`]) or cancels it ([`Wake::discard`]). A wake that
+//!    never fired is not lost - the cold reconciler eventually rediscovers
+//!    the pending partition - only delayed.
 //! 2. **Sequencer** - a background task claims incoming rows, assigns
 //!    per-partition sequence numbers, and writes to the `outgoing` table.
 //! 3. **Processor** - one long-lived task per partition reads from `outgoing`,
@@ -240,6 +241,9 @@ mod integration_tests;
 #[cfg(all(test, feature = "integration", any(feature = "mysql", feature = "pg")))]
 mod registration_tests;
 
+#[cfg(all(test, feature = "integration", feature = "pg"))]
+mod integration_tests_pg;
+
 pub use batch::Batch;
 pub use builder::{LeasedQueueBuilder, QueueBuilder};
 pub use core::Outbox;
@@ -260,3 +264,4 @@ pub use types::{
 pub use wake::Wake;
 
 // Internal re-exports for tests and internal gears
+pub(crate) use wake::OnCommit;

@@ -748,7 +748,9 @@ pub async fn unit_transaction_observed_read<T: Send + 'static>(
 }
 
 /// [`transaction_coded`] through [`events::transaction`]: the same isolation, retries and
-/// exhausted-contention code, with the attempt's [`TxOutbox`] fired after the commit.
+/// exhausted-contention code, with the attempt's [`TxOutbox`] settled after the commit (in a
+/// toolkit transaction the commit already fires the transaction enqueues' wakes; the settle
+/// covers connection-path enqueues).
 async fn events_coded<T: Send + 'static>(
     db: &Db,
     sink: &EventSink,

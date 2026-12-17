@@ -6480,14 +6480,12 @@ Not implemented in P1 and recorded in ADRs:
 - **Platform dependencies**:
   - [Authorization Design](../../../docs/arch/authorization/DESIGN.md) - PDP/PEP model, predicate types, fail-closed rules, constraint compilation
 - **Features**: [features/](./features/) — [Anthropic provider support](./features/anthropic-provider-support.md), [MCP servers support (not implemented)](./features/mcp-servers-support.md)
-- **Internal**: [Outbox Pattern](features/outbox-pattern.md) — transactional outbox pattern specification (P1)
 
 ---
 
 ## References
 
 ### Internal
-- [Outbox Pattern](features/outbox-pattern.md) — transactional outbox pattern specification (P1)
 
 ### External
 - [Model Context Protocol specification](https://modelcontextprotocol.io/specification) — MCP protocol (JSON-RPC 2.0, HTTP Streamable transport); relevant to the deferred [MCP feature](./features/mcp-servers-support.md) only
