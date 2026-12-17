@@ -1,15 +1,55 @@
 # Handling a Private Security Advisory
 
-This page is the how-to that goes with the [security policy](../../SECURITY.md):
-how a private vulnerability report moves from intake to a published advisory.
-It answers the questions maintainers ask in practice — who does what, how a
-fix reaches `main`, what plays the part of CI while the work is still private,
-who confirms a fix is safe to merge, and where pull requests live while the
-advisory is private.
+This page is the operational guide for the [security policy](../../SECURITY.md):
+how a private vulnerability report becomes a published advisory. It covers who
+does what, when an advisory is published, how a fix reaches `main`, and which
+checks replace CI while the work is private.
 
-The intake channels, response targets and disclosure order are the ones the
-[security policy](../../SECURITY.md) publishes; the flow below follows that
-order — the advisory is published before the patch release is created.
+The intake channels, response targets and disclosure order come from the
+[security policy](../../SECURITY.md). This page follows that order: the
+advisory is published before the patch release.
+
+## Optionality and maturity levels
+
+Whether the steps in this page are optional follows a method, not a level or
+field name, so the rule survives a rename of either: they are required for a
+gear whose declared level promises support for production use, or for one that
+products may still depend on (still available); they are recommended for a
+level that promises no stability yet. The method reads what a level promises in
+the [GDL reference][gdl], the live source for the levels and what each
+promises.
+
+The outcome is never optional: the [security policy](../../SECURITY.md) sets the
+response targets, and this page delivers the outcome for every gear at every
+maturity level — every report is acknowledged within the response target and
+gets a severity and a fix decision; every security fix ships within the fix
+target for its severity, and each published advisory names the affected and
+fixed versions.
+
+As of 2026-12-17, every gear with code — and every plugin — declares its
+maturity in `gear.gdl` (`maturity = ...`; [GEARBOX.md](../GEARBOX.md) shows
+one), and the [GDL reference][gdl] defines what each of the field's four
+values — `experimental`, `preview`, `stable` and `deprecated` — promises the
+users of a gear; applying the method gives:
+
+| Maturity | What the gear promises its users | This page's steps |
+|---|---|---|
+| `experimental` | Code exists; the API and the behaviour can change | Recommended |
+| `preview` | Usable, not declared stable | Recommended |
+| `stable` | Supported for usual production use | Required |
+| `deprecated` | Still available, not for new products | Required while it is available |
+
+When the field or its levels are renamed, the method decides the new mapping,
+and this table is updated with that change.
+
+A gear with `implementation = "design"` has no code and declares no maturity;
+this page has nothing to fix for it until its crate exists. For the rest, the
+declared level is visible where it matters: Gearbox tells the product that
+links a gear whose level does not promise production support ([GDL
+reference][gdl]).
+
+The steps can be scaled to the project's size: one person can hold several
+roles.
 
 ## Roles
 
@@ -25,185 +65,194 @@ Anyone with write permission on the advisory can open the fork's pull request
 add collaborators ([GitHub docs][gh-fork-collab]), and only users with admin
 permission on the advisory can merge ([GitHub docs][gh-fork-merge]).
 
-## The flow, end to end
+## When we publish an advisory — and when not
+
+Publish an advisory for every security fix that reaches users through a
+released version. The advisory names the affected and fixed versions — that is
+how users learn which version makes them safe. This includes flaws found
+internally, not only reported ones.
+
+Do not publish an advisory in these cases:
+
+- **The report is not a security vulnerability.** Handle it as a normal bug.
+- **The report duplicates an existing advisory.** Point the reporter to the
+  existing advisory; do not open a second one.
+- **The flaw exists only in unreleased code and is fixed before any release.**
+  No released version was affected, so there is nothing for users to update
+  from.
+
+Decide at triage (step 1), because the decision chooses the path: with an
+advisory, the fix goes through the private fork described below; without one,
+it is a normal bug fix. When unsure, open a draft advisory — it is private,
+and it can be closed with a reason if the report turns out not to be a
+vulnerability. A flaw that was already public before the fix still gets an
+advisory: it records the affected and fixed versions, but there is no embargo.
+
+## The flow, from report to merged fix
 
 1. **Intake and triage.** The report arrives through one of the private
    channels in the [security policy](../../SECURITY.md#reporting-vulnerabilities).
-   Acknowledge it within the published response target, give it a severity and
-   a fix decision, and record the report in the project's intake register with
-   its received and first-response dates. Until the intake register is in
-   place, the draft advisory is that record: a draft advisory exists to
-   privately discuss the vulnerability ([GitHub docs][gh-advisory-create]), so
-   note both dates in its description or as its first comment, where they stay
-   checkable against the published response targets.
+   Acknowledge it within the published response target. Assign a severity and
+   a fix decision, decide whether an advisory is needed (previous section),
+   and record the report in the project's intake register with its received
+   and first-response dates. Until the intake register is in place, the draft
+   advisory is that record — a draft advisory is private
+   ([GitHub docs][gh-advisory-create]) — so put both dates in its description
+   or first comment. If the fix target for the severity cannot be met, record
+   a time-limited risk decision with the reason instead of leaving the report
+   silently overdue.
 
-2. **Temporary private fork.** The temporary private fork is created from the
-   advisory page ([GitHub docs][gh-fork-create]); the advisory admin then adds
-   the reporter, the code owner and the reviewer as collaborators
+2. **Temporary private fork.** Create it from the advisory page
+   ([GitHub docs][gh-fork-create]). The advisory admin adds the reporter, the
+   code owner and the reviewer as collaborators
    ([GitHub docs][gh-fork-collab]).
 
-3. **Fix branch inside the fork.** The reporter pushes the regression test —
-   red without the fix, green with it — and, where one is prepared, the fix
-   itself. The code owner completes and reviews the fix on the same branch.
-   The pull request is opened **inside the temporary private fork against the
-   fork's `main`**, not against the public repository ([GitHub
-   docs][gh-fork-pr]). Nothing here is visible on the public `main`.
+3. **Fix branch inside the fork.** Push the regression test — it fails
+   without the fix and passes with it — and the fix on one branch. Open the
+   pull request **inside the fork, against the fork's `main`**, never against
+   the public repository ([GitHub docs][gh-fork-pr]). Nothing in the fork is
+   public.
 
-4. **Verification — the CI substitute.** CI cannot run in the fork:
-   integrations, including CI, cannot access temporary private forks, and
-   status checks do not run on the fork's pull requests ([GitHub
-   docs][gh-fork-create], [GitHub docs][gh-fork-merge]). The verification
-   checklist below is run locally instead, and the results are posted as a
+4. **Verification.** CI does not run in temporary private forks
+   ([GitHub docs][gh-fork-create], [GitHub docs][gh-fork-merge]), so run the
+   checks in "Verification before merge" locally, and post the results as a
    comment on the fork's pull request.
 
 5. **Approval.** One maintainer reviewer approves the fork's pull request.
-   Approval plus the posted verification report is what the merge decision in
-   the next section relies on.
+   The approval and the posted verification report are the merge decision
+   (see "Who decides a fix is mergeable").
 
-6. **Merge to `main`.** Only users with admin permission on the security
-   advisory can merge its changes ([GitHub docs][gh-fork-merge]). The advisory
-   admin merges from the advisory page with **Merge pull request(s)**. This is
-   the only path from the fork to the upstream `main`; individual pull
-   requests in the fork cannot be merged one by one — the button merges all
-   open fork pull requests at once ([GitHub docs][gh-fork-merge]). Before
-   merging, the advisory admin closes every other open pull request in the
-   fork, so exactly one pull request — the approved one with its verification
-   report — is open to be merged. The fix carries no crate version bump
-   (checklist 8): `release-plz release` publishes every manifest version that
-   is not yet on crates.io on every push to `main`
-   ([RELEASING.md](../RELEASING.md#releasing-automated)), so a bump merged
-   with the fix would publish the fixed crate before the advisory; the fix's
-   own version reaches `main` later, through the Release PR that is the patch
-   release (step 9). The no-bump rule covers the fix's own diff only: a
-   publish that failed leaves its version in the manifests, unpublished, on
-   `main` until a later push retries it
-   ([RELEASING.md](../RELEASING.md#how-the-flow-works)). The merge of the fix
-   is such a push — without a further check it publishes an affected crate's
-   unfixed version, and creates its GitHub Release, while the advisory is
-   still private. Checklist 9 closes this: before merging, every affected
-   crate that release-plz can publish must have its manifest version already
-   on crates.io — a crate release-plz skips (`publish = false`, or no
-   `version` field) is never published, so the merge push cannot publish it
-   ([RELEASING.md](../RELEASING.md#what-gets-published)). When one is not,
-   publish it first — re-running the release workflow publishes whatever the
-   target branch carries
-   ([RELEASING.md](../RELEASING.md#emergency--manual-release)) — and merge
-   only after checklist 9 passes. The check reads the state of `main` the
-   merge will publish: when an affected crate's manifest version on `main`
-   changed after the report was posted — a Release PR merging is one way —
-   checklist 9 runs again before the merge.
+6. **Merge to `main`.** An advisory admin merges from the advisory page with
+   **Merge pull request(s)** — the only path from the fork to `main`
+   ([GitHub docs][gh-fork-merge]). The button merges every open pull request
+   in the fork at once, so close all other open fork pull requests first. The
+   two release checks in "Verification before merge" pass before the merge;
+   they keep the merge from publishing a crate ahead of the advisory.
 
-7. **Publish the advisory.** The merge makes the fix public, so publication
-   follows promptly and does not wait for public CI (step 8). The fixed
-   version is added to the advisory *before the merge* — publishing without
-   it leaves users with no safe version to update to ([GitHub
-   docs][gh-publish]). Publishing deletes the temporary private fork
-   ([GitHub docs][gh-publish]). Publication comes before the patch release in
-   the [disclosure process](../../SECURITY.md#disclosure-process).
+## Verification before merge
 
-8. **Public CI runs.** The merge lands on the public `main` and its CI runs
-   publicly for the first time. A red run is not a publication gate — the fix
-   was already verified and approved (steps 4-5); it is handled with a
-   follow-up pull request against the public `main`. Do not revert:
-   reverting would put the vulnerable code back on the public `main` and
-   publicly flag the merge as a security change.
+CI does not run in temporary private forks ([GitHub docs][gh-fork-create]),
+so run these checks locally in the fork checkout, before the merge. `<gear>`
+is the affected gear and `<test>` the name of the regression test.
 
-9. **Patch release.** The patch release carrying the fix follows the
-   publication; the release automation is described in
-   [RELEASING.md](../RELEASING.md). The remaining steps — notification via
-   GitHub releases, and public disclosure after the update window — are the
-   ones in the [security policy](../../SECURITY.md#disclosure-process).
+- **While iterating:** `make GEAR=<gear> gear-ci` runs the formatting and
+  clippy lanes on the gear's own crates, and the test lane on those crates
+  and on every workspace crate that depends on them (`--include-rdeps`;
+  [gears.mk](../../.gears-dna/gears.mk)). This is the same command
+  [gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml) runs on
+  public pull requests.
+- **Red and green:** `make GEAR=<gear> GEAR_TEST_ARGS='<test>' test` runs the
+  regression test over the gear's crates and their dependents. It fails
+  before the fix and passes after it.
+- **Before approval:** `make check` runs the repository's full local gate:
+  formatting, Constructor Studio validation, Docker pins, clippy, link check,
+  dependency and FIPS policy, architecture lints, GTS docs and the workspace
+  tests. A docs-only change needs only `make lychee`, which is what
+  [docs.yml](../../.github/workflows/docs.yml) runs.
 
-10. **CVE (optional).** If a CVE ID is wanted, request it on the advisory page
-    ([GitHub docs][gh-cve]).
+Two release checks have no make target:
 
-## Verification before merge (the CI substitute)
+- **The fix changes no crate version.** `git diff origin/main...HEAD --
+  '*Cargo.toml'` shows no `version` change.
+- **Every affected crate release-plz can publish already has its manifest
+  version on crates.io.** `cargo info <crate>@<version> --registry crates-io`
+  succeeds for each of them; a version absent from crates.io fails with
+  `could not find`. The `--registry crates-io` flag matters: inside the fork
+  workspace, `cargo info <crate>@<version>` without it resolves a workspace
+  member to its local manifest and prints `(from ./)` instead of querying
+  crates.io. Crates with `publish = false` or no `version` field are never
+  published ([RELEASING.md](../RELEASING.md#what-gets-published)) — record
+  them as skipped, not passed.
 
-Because CI does not run in the fork ([GitHub docs][gh-fork-create]), the
-checks below stand in for it. The commands mirror what public CI runs on
-[ci.yml](../../.github/workflows/ci.yml), [fmt.yml](../../.github/workflows/fmt.yml)
-and [gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml); `<crate>`
-is a touched crate and `<test>` is the regression test.
+Why the release checks: release-plz publishes every manifest version not yet
+on crates.io on every push to `main`
+([RELEASING.md](../RELEASING.md#releasing-automated)). A version bump merged
+with the fix would publish the fixed crate before the advisory. A manifest
+version left on `main` by a failed publish would be published by the merge
+itself, ahead of the advisory
+([RELEASING.md](../RELEASING.md#how-the-flow-works)). So: no bump, and every
+affected publishable crate already on crates.io; publish a missing one first
+([RELEASING.md](../RELEASING.md#emergency--manual-release)), then merge. Rerun
+the second check if an affected crate's manifest version on `main` changed
+after the report was posted — a Release PR merging is one way that happens.
 
-| # | Check | Command | Mirrors |
-|---|---|---|---|
-| 1 | Regression test is red without the fix, green with it | `cargo nextest run -p <crate> <test>` | test lanes in [ci.yml](../../.github/workflows/ci.yml) |
-| 2 | Touched crates' tests | `cargo nextest run -p <crate>` | test lanes in [ci.yml](../../.github/workflows/ci.yml) |
-| 3 | Clippy with the CI flags | `cargo clippy -p <crate> --all-targets --all-features -- -D warnings -D clippy::perf` | clippy job in [ci.yml](../../.github/workflows/ci.yml); flags from [`CLIPPY_FLAGS`](../../.gears-dna/gears.mk) |
-| 4 | Formatting | `cargo fmt --all --check` | `make fmt`, run by [fmt.yml](../../.github/workflows/fmt.yml) |
-| 5 | Dependencies changed | `make security` — `deny` plus the FIPS dependency policy | the blocking `cargo deny check` gate in [ci.yml](../../.github/workflows/ci.yml#L1355); the `deny` target in [gears.mk](../../.gears-dna/gears.mk#L750); the `fips-policy` target, which the repository says to run on every PR that touches dependencies ([gears.mk](../../.gears-dna/gears.mk#L760)) |
-| 6 | Architecture lints | `make dylint` | the "Run architecture lints" step in [ci.yml](../../.github/workflows/ci.yml#L1621); part of the standard CI target set in [gears.mk](../../.gears-dna/gears.mk#L76) |
-| 7 | Change to a shared crate — anything under `libs/` or any crate other workspace crates depend on | `make GEAR= GEAR_TEST_ARGS= test` — the workspace run (`cargo nextest run --workspace`) | the `test` target in [gears.mk](../../.gears-dna/gears.mk#L846). Rows 1-2 scope to `-p <crate>`, which builds the crate and its dependencies but no reverse dependent, and the fork runs no CI. `GEAR` and `GEAR_TEST_ARGS` are `?=` defaults ([gears.mk](../../.gears-dna/gears.mk#L91-L92)), so the empty command-line assignments are what keep the run workspace-wide |
-| 8 | Fix branch changes no crate version | `git diff origin/main...HEAD -- '*Cargo.toml'` shows no `version` change | the release flow in [RELEASING.md](../RELEASING.md#releasing-automated): `release-plz release` publishes every manifest version not yet on crates.io on every push to `main` |
-| 9 | Affected publishable crates' manifest versions are already on crates.io | `cargo info <crate>@<version> --registry crates-io` for each affected crate that release-plz can publish — a `version` in the manifest and no `publish = false`; a version absent from crates.io fails with `could not find`; a bare `cargo info` inside the fork workspace prints the local manifest for a matching member instead of querying, so the flag is load-bearing | the release flow in [RELEASING.md](../RELEASING.md#how-the-flow-works): a failed publish leaves a manifest version on `main` for a later push to publish — the merge is that push (step 6). Crates release-plz skips — `publish = false` or no `version` field — are never published ([RELEASING.md](../RELEASING.md#what-gets-published)) and go into the report as skipped, not passed |
-
-For a change confined to one gear, `make GEAR=<gear> gear-ci` runs the fmt,
-clippy and test lanes scoped to that gear and its reverse dependencies — the
-exact command [gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml)
-runs on public pull requests. Docs changes are covered by `make lychee`
-([docs.yml](../../.github/workflows/docs.yml)).
-
-**Who runs it:** the reporter's team runs the checklist on request or whenever
-a fix is pushed to the fork branch; the code owner may run it too.
-
-**Where the results go:** as a comment on the fork's pull request, before the
-merge — each check with its pass/fail outcome. This comment is the record the
-merge decision rests on, since no CI status can exist for this pull request
-([GitHub docs][gh-fork-merge]).
+**Who runs it:** the code owner, or a collaborator on request, whenever the
+fix branch changes. **Where the results go:** a comment on the fork's pull
+request before the merge, each check with pass/fail. That comment is the
+record the merge decision relies on.
 
 ## Who decides a fix is mergeable
 
-The merge decision is: **the maintainer reviewer's approval + the posted
-verification report, with every applicable check in it passing**. The advisory
-admin performs the merge once both are in place. A report that records a
-failed check is not a pass: the check is corrected and a fresh report posted
-before the merge. A report covers the fork pull request head it was run on:
-a commit pushed after it was posted means the checklist runs again and a
-fresh report is posted before the merge. The approval covers the same head:
-a commit pushed after the review means the maintainer reviewer reviews and
-approves again before the merge — GitHub's dismissal of stale approvals is a
-branch-protection rule, and the merge enforces none ([GitHub
-docs][gh-fork-merge]). The report speaks for the `main` it
-ran against: when an
-affected crate's manifest version on `main` changed after it was posted — a
-Release PR merging, for one — checklist 9 runs again before the merge
-(step 6).
+A fix is mergeable when two things are in place: the maintainer reviewer's
+approval, and a posted verification report in which every applicable check
+passes. The advisory admin then merges. A report that records a failed check
+is not a pass: correct the check and post a fresh report before the merge.
 
-This is deliberately a human gate. GitHub does not run status checks for the
-fork's pull requests and does not enforce branch protection rules on the
-merge, so the usual automated gates are absent by design ([GitHub
-docs][gh-fork-merge]). Approval and the verification report are what stand in
-for them.
+Both cover the current head of the fork's pull request. After a new commit,
+rerun the checks, post a new report and get a fresh approval. GitHub dismisses
+stale approvals only under branch protection, and the advisory merge enforces
+none ([GitHub docs][gh-fork-merge]) — so this is a rule the maintainer
+reviewer follows, not one GitHub enforces. GitHub also runs no status checks
+on the fork's pull requests
+([GitHub docs][gh-fork-create], [GitHub docs][gh-fork-merge]); the approval
+and the report take their place.
 
 Merging is blocked while any open fork pull request has merge conflicts, and
-only one pull request may target the fork's `main` — if more than one does,
-the merge is blocked until the branch is consolidated ([GitHub
-docs][gh-fork-merge]).
+only one pull request can target the fork's `main`
+([GitHub docs][gh-fork-merge]).
 
-## Embargo rules
+## What to do when we publish an advisory
+
+1. **Complete the advisory before the merge.** Affected versions, the patched
+   version, severity, CWE, a description a user can understand, and credit for
+   the reporter if they want it. The fixed version must be on the advisory
+   *before the merge* — publishing without it leaves users with no safe
+   version to update to ([GitHub docs][gh-publish]).
+2. **Merge the fix** (step 6 of the flow). The merge puts the fix on public
+   `main`.
+3. **Publish the advisory** from the advisory page ([GitHub docs][gh-publish]).
+   This is the disclosure, and it comes before the patch release, in the order
+   the [security policy](../../SECURITY.md#disclosure-process) publishes. Do
+   not wait for the first public CI run. Publishing deletes the temporary
+   private fork ([GitHub docs][gh-publish]); after that the fix lives only on
+   public `main`.
+4. **Watch the first public CI run.** It runs on `main` after the merge. If it
+   fails, fix it with a follow-up pull request against `main`. Do not revert
+   the fix: a revert puts the vulnerable code back on `main`.
+5. **Ship the patch release.** The release automation produces the Release PR
+   that carries the fix as the patch release ([RELEASING.md](../RELEASING.md));
+   merge it. The GitHub release notes are the notification in the disclosure
+   process.
+6. **Answer the reporter,** with the published advisory and the fixed version.
+7. **Optional CVE.** Request one from the advisory page
+   ([GitHub docs][gh-cve]) and add the ID to the advisory when it is assigned.
+8. **Corrections later.** Edit the advisory; never delete it.
+
+## While the advisory is private
 
 - Until the advisory is published, nothing public names or hints at the flaw:
-  no public pull request, issue, commit message, or changelog entry. The
-  fork and its pull requests are visible to the advisory's collaborators
+  no public pull request, issue, commit message or changelog entry. The fork
+  and its pull requests are visible only to the advisory's collaborators
   ([GitHub docs][gh-fork-collab]); integrations, including CI, cannot access
   them ([GitHub docs][gh-fork-create]).
-- The regression test is merged only together with the fix, on the same fork
-  branch and in the same merge — never as a standalone public commit.
-- The merge to the public `main` starts the disclosure clock: from that
-  commit onward the fix is public, so publication of the advisory and the
-  release follow promptly, per the [security
-  policy](../../SECURITY.md#disclosure-process).
+- The regression test merges only together with the fix, on the same fork
+  branch and in the same merge — never as a separate public commit.
+- The merge to public `main` makes the fix public. Publication and the patch
+  release follow promptly, in the order the [security
+  policy](../../SECURITY.md#disclosure-process) publishes.
 
 ## Sources
 
+- [GDL reference][gdl] — the four gear maturity levels and what each promises
 - [Collaborating in a temporary private fork to resolve a repository security vulnerability][gh-fork-create] — GitHub Docs (section anchors cited inline above)
 - [Creating a repository security advisory][gh-advisory-create] — GitHub Docs (the draft advisory is private until published; the interim intake record)
 - [Publishing a repository security advisory][gh-publish] — GitHub Docs
 - [Security policy](../../SECURITY.md) — intake channels, response targets, disclosure order
 - [docs/RELEASING.md](../RELEASING.md) — release automation
-- [.github/workflows/ci.yml](../../.github/workflows/ci.yml), [fmt.yml](../../.github/workflows/fmt.yml), [gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml), [docs.yml](../../.github/workflows/docs.yml) — the CI lanes the checklist mirrors
-- [gears-rust.mk](../../gears-rust.mk) and [.gears-dna/gears.mk](../../.gears-dna/gears.mk) — make targets and clippy flags
+- [.github/workflows/gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml), [docs.yml](../../.github/workflows/docs.yml) — the CI lanes the checks mirror
+- [gears-rust.mk](../../gears-rust.mk) and [.gears-dna/gears.mk](../../.gears-dna/gears.mk) — the make targets
 
+[gdl]: https://github.com/constructorfabric/gearbox/blob/main/docs/gdl.md
 [gh-fork-create]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#creating-a-temporary-private-fork
 [gh-advisory-create]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/creating-a-repository-security-advisory#creating-a-security-advisory
 [gh-fork-collab]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#adding-collaborators-to-a-temporary-private-fork
