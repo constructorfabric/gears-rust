@@ -107,6 +107,26 @@ async fn concurrent_s2s_calls_are_one_post_at_the_token_endpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_without_a_previous_token_bypasses_both_sdk_and_plugin_caches() {
+    let idp = MockIdp::spawn(Duration::from_secs(300));
+    let (_resolver, directory, counting) = served(&idp, 100).await;
+    let api = remote_fixture::resolving(&directory, None);
+    let other = remote_fixture::resolving(&directory, None);
+
+    // The first client hits its SDK cache. The second hits the shared plugin cache.
+    for client in [&api, &api, &other] {
+        assert!(exchange(client, request()).await.is_some());
+    }
+    assert_eq!(counting.exchanges(), 2);
+    assert_eq!(idp.posts(), 1);
+
+    // Count issuance attempts because the provider may return identical bytes.
+    assert!(exchange(&api, request().with_fresh(true)).await.is_some());
+    assert_eq!(counting.exchanges(), 3, "the SDK forwarded the request");
+    assert_eq!(idp.posts(), 2, "the plugin requested issuance");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burst_of_rejections_across_caches_is_one_post_and_one_new_token() {
     let idp = MockIdp::spawn(Duration::from_secs(300));
     let (resolver, directory, _counting) = served(&idp, 100).await;

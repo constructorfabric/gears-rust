@@ -1,5 +1,6 @@
 //! Out-of-process SDK cache options (authn-resolver DESIGN §4.1).
-//! `#[toolkit::consumes]` uses [`AuthNClientOptions::default`] until #6106.
+//! `#[toolkit::consumes]` uses the defaults with extra time for longer
+//! inbound HTTP timeouts until per-client options land in #6106.
 //! Manual clients and tests can use `with_options`. Durations use humantime
 //! (`"30s"`, `"1h"`).
 
@@ -56,15 +57,31 @@ pub struct InboundCacheSettings {
     pub negative: NegativeCacheSettings,
     /// Concurrent validations, `1..=4096`, while the cache is on. Default 256.
     pub max_in_flight: usize,
+    /// Bound on discovery and validation together, even with caching off.
+    /// On expiry the load fails with `ServiceUnavailable`. Default 35s.
+    #[serde(with = "humantime_serde")]
+    pub acquisition_timeout: Duration,
 }
 
 impl Default for InboundCacheSettings {
     fn default() -> Self {
+        Self::for_transport(None)
+    }
+}
+
+impl InboundCacheSettings {
+    /// Leave room for discovery so the HTTP timeout can report its own
+    /// `DeadlineExceeded` before the shared load runs out of time.
+    pub(crate) fn for_transport(timeout: Option<Duration>) -> Self {
+        let http = timeout.unwrap_or_default().max(Duration::from_secs(30));
         Self {
             max_ttl: Duration::from_secs(300),
             max_entries: 10_000,
             negative: NegativeCacheSettings::default(),
             max_in_flight: 256,
+            acquisition_timeout: http
+                .saturating_add(Duration::from_secs(5))
+                .min(MAX_DURATION),
         }
     }
 }
@@ -181,6 +198,12 @@ impl AuthNClientOptions {
         }
         if !(1..=MAX_IN_FLIGHT).contains(&inbound.max_in_flight) {
             return Err(invalid("cache.inbound.max_in_flight", "between 1 and 4096"));
+        }
+        if inbound.acquisition_timeout.is_zero() || inbound.acquisition_timeout > MAX_DURATION {
+            return Err(invalid(
+                "cache.inbound.acquisition_timeout",
+                "non-zero, at most 24h",
+            ));
         }
         let s2s = &self.cache.s2s;
         if s2s.max_ttl > MAX_DURATION {

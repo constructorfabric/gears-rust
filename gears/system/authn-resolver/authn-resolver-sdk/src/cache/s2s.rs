@@ -99,14 +99,15 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use lru::LruCache;
+use secrecy::zeroize::Zeroizing;
 use tokio::sync::watch;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use toolkit_security::crypto::mac::HmacSha256;
 
 use super::{
-    Clock, Deadline, Now, expired, expiry_at, expiry_since, load_ended, lock_or_reset, overloaded,
-    spawn_in_caller_context,
+    Clock, Deadline, Now, expired, expired_token, expiry_at, expiry_since, load_ended,
+    lock_or_reset, overloaded, spawn_in_caller_context,
 };
 use crate::contract::AuthNResolverApi;
 use crate::error::Rejection;
@@ -590,9 +591,9 @@ impl S2sCache {
         let mac = if settings.max_ttl.is_zero() {
             None
         } else {
-            let mut key = [0_u8; 32];
-            toolkit_security::crypto::rng::fill(&mut key)
-                .and_then(|()| HmacSha256::new(&key))
+            let mut key = Zeroizing::new([0_u8; 32]);
+            toolkit_security::crypto::rng::fill(&mut key[..])
+                .and_then(|()| HmacSha256::new(&key[..]))
                 .inspect_err(|_| {
                     tracing::error!(
                         "the AuthN client cannot key its S2S cache; S2S calls will fail"
@@ -1208,12 +1209,6 @@ fn delivered_expired(outcome: &Outcome, expiry: Option<Deadline>, now: Now) -> b
         ),
         _ => false,
     }
-}
-
-fn expired_token() -> CanonicalError {
-    CanonicalError::service_unavailable()
-        .with_detail("the AuthN resolver issued an expired token")
-        .create()
 }
 
 fn digest_of(result: &ClientCredentialsResult) -> TokenDigest {

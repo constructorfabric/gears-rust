@@ -1,6 +1,9 @@
 //! Both SDK clients need the typed transport failure before the default
 //! contract conversion folds timeouts and gateway errors into `Internal`.
 //! Use the generated HTTP binding and the same unary runtime as the macro.
+//! See <https://github.com/constructorfabric/gears-rust/issues/6705> and
+//! <https://github.com/constructorfabric/gears-rust/pull/6706>. `AuthN` still
+//! needs to distinguish a local timeout from an unrecognized proxy 502/504.
 
 use std::sync::LazyLock;
 

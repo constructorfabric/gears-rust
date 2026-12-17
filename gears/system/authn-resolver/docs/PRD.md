@@ -183,8 +183,9 @@ The system **MUST** validate a presented bearer token and return either the auth
 token scopes and, when known, the credential's expiry) together with the plugin's cache policy for that result, or a
 rejection.
 
-If a plugin exchanges the presented credential for an access token, the system **MUST** use that token as the
-downstream bearer. Otherwise the `SecurityContext` carries the presented bearer.
+If a plugin exchanges the presented credential for an access token, the system **MUST** reject an empty
+access token as an internal error and use a nonempty one as the downstream bearer. When no exchange occurs,
+the `SecurityContext` carries the presented bearer.
 
 - **Rationale**: Every gear that accepts a request needs a validated identity.
 - **Actors**: `cpt-cf-authn-resolver-actor-consumer-gear`, `cpt-cf-authn-resolver-actor-plugin`

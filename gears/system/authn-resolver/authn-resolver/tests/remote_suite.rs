@@ -194,7 +194,7 @@ async fn a_resolver_slower_than_the_transport_is_deadline_exceeded_and_s2s_falls
         &directory,
     )
     .await;
-    // The transport deadline is far below the default 30s acquisition timeout: the hop's own
+    // The transport deadline is far below both default acquisition timeouts: the hop's own
     // deadline, not the cache's, ends a slow call.
     let tuning = ClientTuning {
         timeout: Some(Duration::from_millis(300)),

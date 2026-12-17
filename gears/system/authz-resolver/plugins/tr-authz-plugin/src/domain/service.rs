@@ -17,7 +17,8 @@
 //! See `docs/arch/authorization/AUTHZ_USAGE_SCENARIOS.md` for the full matrix
 //! and per-rule HTTP examples.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{
@@ -29,9 +30,15 @@ use tenant_resolver_sdk::{
     BarrierMode, GetDescendantsOptions, IsAncestorOptions, TenantId, TenantResolverClient,
     TenantResolverError, TenantStatus,
 };
+use toolkit::tokio::sync::OnceCell;
 use toolkit_security::{SecurityContext, pep_properties};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+/// One lookup per distinct home tenant within a batch. Keep the TR outcome
+/// (including errors) so a concurrent waiter cannot issue a second lookup.
+type HomeTenantLookup = OnceCell<Result<TenantStatus, TenantResolverError>>;
+pub(super) type BatchTenants = Mutex<HashMap<Uuid, Arc<HomeTenantLookup>>>;
 
 /// TR-based `AuthZ` resolver service.
 ///
@@ -72,10 +79,19 @@ impl Service {
     /// A Tenant Resolver failure other than an unknown tenant
     /// (`ServiceUnavailable` when transient, `Internal` otherwise): a technical
     /// failure is never returned as a denial.
-    #[allow(clippy::cognitive_complexity)]
     pub async fn evaluate(
         &self,
         request: &EvaluationRequest,
+    ) -> Result<EvaluationResponse, AuthZResolverError> {
+        self.evaluate_with_tenants(request, None).await
+    }
+
+    /// Only the home-tenant lookup is shared. Each item still runs its own policy.
+    #[allow(clippy::cognitive_complexity)]
+    pub(super) async fn evaluate_with_tenants(
+        &self,
+        request: &EvaluationRequest,
+        tenants: Option<&BatchTenants>,
     ) -> Result<EvaluationResponse, AuthZResolverError> {
         info!(
             action = %request.action.name,
@@ -124,7 +140,10 @@ impl Service {
 
         // Check for deleted or unknown tenants before the same-tenant shortcut,
         // which would otherwise allow access without consulting TR.
-        if let Some(why) = self.subject_tenant_refusal(&ctx, subject_tid).await? {
+        if let Some(why) = self
+            .subject_tenant_refusal(&ctx, subject_tid, tenants)
+            .await?
+        {
             warn!(%subject_tid, why, "tr-authz: subject tenant refused -- deny");
             return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
         }
@@ -335,12 +354,33 @@ impl Service {
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
+        tenants: Option<&BatchTenants>,
     ) -> Result<Option<&'static str>, AuthZResolverError> {
-        match self.tr.get_tenant(ctx, TenantId(tenant)).await {
-            Ok(info) if info.status == TenantStatus::Deleted => Ok(Some("deleted")),
+        let lookup = || async {
+            self.tr
+                .get_tenant(ctx, TenantId(tenant))
+                .await
+                .map(|info| info.status)
+        };
+        let single;
+        let shared;
+        let status = if let Some(tenants) = tenants {
+            shared = {
+                let mut entries = tenants.lock().map_err(|_| {
+                    AuthZResolverError::Internal("home tenant lookup lock poisoned".to_owned())
+                })?;
+                Arc::clone(entries.entry(tenant).or_default())
+            };
+            shared.get_or_init(lookup).await
+        } else {
+            single = lookup().await;
+            &single
+        };
+        match status {
+            Ok(TenantStatus::Deleted) => Ok(Some("deleted")),
             Ok(_) => Ok(None),
             Err(TenantResolverError::TenantNotFound { .. }) => Ok(Some("unknown")),
-            Err(e) => Err(tr_failure("get_tenant", &e)),
+            Err(e) => Err(tr_failure("get_tenant", e)),
         }
     }
 

@@ -82,8 +82,9 @@ gears:
                               # as the SDK clients encode it)
 ```
 
-Plugin selection is automatic based on GTS registration. Use the `static-authn` feature flag to
-compile in the development plugin.
+Plugin selection uses GTS registration. To link the development plugin, enable `static-authn`
+on `cf-gears-example-server` or `cf-gears-flight-control` and set `static-authn-plugin.config.mode`
+under `gears`. The standalone `oop_module` build of this crate already links that plugin.
 
 ## REST surface (remote AuthN role)
 

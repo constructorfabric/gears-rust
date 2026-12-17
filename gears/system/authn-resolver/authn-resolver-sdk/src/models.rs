@@ -246,7 +246,10 @@ pub struct ClientCredentialsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Vec<String>>, min_items = 1)]
     pub scopes: Option<ScopeSet>,
-    /// Obtain a new token, bypassing caches (subject to the SDK's S2S backoff).
+    /// Bypass stored results even without a previous token, for example after
+    /// a change to the client's grants. A replacement could reuse a different
+    /// token issued before the change. S2S backoff still applies. This request
+    /// can join an issuance already in progress, so claims may be unchanged.
     /// [`Self::replace_if_token_sha256`] takes precedence over this flag.
     #[serde(default)]
     #[schema(default = false)]
@@ -285,7 +288,8 @@ impl ClientCredentialsRequest {
         self
     }
 
-    /// Require a new token, bypassing caches.
+    /// Set [`Self::fresh`] to bypass stored tokens at every layer.
+    /// A [`Self::replacing`] request takes precedence.
     #[must_use]
     pub fn with_fresh(mut self, fresh: bool) -> Self {
         self.fresh = fresh;
@@ -514,9 +518,9 @@ pub struct AuthenticationResult {
     pub cache: CachePolicy,
     /// Set when the plugin exchanged the presented credential (for example a
     /// future API key) for an access token: this token, not the presented one,
-    /// travels downstream. Every current plugin leaves it `None`.
+    /// travels downstream. When present it must be nonempty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
+    #[schema(value_type = Option<String>, min_length = 1)]
     pub access_token: Option<WireSecret>,
 }
 
@@ -538,20 +542,27 @@ impl AuthenticationResult {
         self
     }
 
+    /// Refuse a malformed exchange before caching or building a context.
+    pub(crate) fn checked_access_token(&self) -> Result<Option<&SecretString>, CanonicalError> {
+        match &self.access_token {
+            Some(token) if token.is_empty() => {
+                Err(CanonicalError::internal("the AuthN resolver returned an empty token").create())
+            }
+            token => Ok(token.as_ref().map(WireSecret::as_secret)),
+        }
+    }
+
     /// The [`SecurityContext`] for this result: its bearer is
     /// [`Self::access_token`] when present, otherwise `presented`.
     ///
     /// # Errors
     ///
-    /// See [`WireSecurityContext::to_security_context`].
+    /// An empty exchanged token or an invalid identity yields `Internal`.
     pub fn security_context(
         &self,
         presented: &SecretString,
     ) -> Result<SecurityContext, CanonicalError> {
-        let bearer = self
-            .access_token
-            .as_ref()
-            .map_or(presented, WireSecret::as_secret);
+        let bearer = self.checked_access_token()?.unwrap_or(presented);
         self.security_context.to_security_context(Some(bearer))
     }
 }

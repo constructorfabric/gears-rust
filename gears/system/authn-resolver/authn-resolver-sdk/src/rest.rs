@@ -18,7 +18,10 @@ use crate::models::{
     ClientCredentialsRequest,
 };
 
-/// HTTP projection of [`AuthNResolverApi`].
+/// HTTP projection of [`AuthNResolverApi`]. The generated clients stay private
+/// to this module. The crate root exports the clients from `rest_client.rs`
+/// under the names `#[toolkit::consumes]` expects so they can enforce TLS,
+/// classify transport failures and sanitize errors before caching.
 #[toolkit::rest_contract(base_path = "/authn-resolver/v1")]
 pub trait AuthNResolverApiRest: AuthNResolverApi {
     /// `POST /authn-resolver/v1/authenticate`: validate a bearer token.

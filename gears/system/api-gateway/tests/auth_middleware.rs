@@ -1189,6 +1189,7 @@ async fn an_expired_token_is_401_with_an_invalid_token_challenge() {
 /// A workload rejection of the gateway itself is an infrastructure failure:
 /// never a 401 for the user's token.
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn a_resolver_unauthenticated_error_is_500_not_401() {
     let mock = mock_returning_error(|| {
         CanonicalError::unauthenticated()
@@ -1203,6 +1204,8 @@ async fn a_resolver_unauthenticated_error_is_500_not_401() {
     assert!(www_authenticate_all(&response).is_empty());
     let problem = problem_from(response).await;
     assert!(!problem.detail.contains("MISSING_INTERNAL_TOKEN"));
+    assert!(logs_contain("workload_authentication_failed"));
+    assert!(!logs_contain("MISSING_INTERNAL_TOKEN"));
 }
 
 #[tokio::test]

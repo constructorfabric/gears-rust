@@ -13,7 +13,8 @@
 //! of rejected tokens cannot evict authenticated identities. Errors and
 //! `NoStore` answers reach waiters only. Zero `max_ttl` disables sharing too.
 //! At `max_in_flight` we refuse new loads locally with `ServiceUnavailable`
-//! until a load task exits.
+//! until a load task exits. Each load, including discovery, is bounded by
+//! `acquisition_timeout` even with the cache disabled.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -170,9 +171,18 @@ impl Shared {
 
     /// One call to the resolver; an unusable identity is `Internal`.
     async fn call(&self, request: AuthenticationRequest) -> Outcome {
-        self.api
-            .authenticate(PlatformSecurityContext::outbound_marker(), request)
+        // A shared load outlives its callers. Bound discovery and HTTP together
+        // so an abandoned load cannot hold its slot indefinitely.
+        let call = self
+            .api
+            .authenticate(PlatformSecurityContext::outbound_marker(), request);
+        tokio::time::timeout(self.settings.acquisition_timeout, call)
             .await
+            .map_err(|_| {
+                CanonicalError::service_unavailable()
+                    .with_detail("the AuthN client gave up waiting for validation")
+                    .create()
+            })?
             .and_then(usable_authentication)
     }
 }

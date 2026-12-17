@@ -19,7 +19,7 @@ use toolkit_contract::wiring::ClientTuning;
 use toolkit_security::PlatformSecurityContext;
 use transport::Transport;
 
-use crate::cache::CachedAuthNResolver;
+use crate::cache::{CachedAuthNResolver, Now, expired_token};
 use crate::contract::AuthNResolverApi;
 use crate::error::{Rejection, RejectionReason};
 use crate::models::{
@@ -42,7 +42,7 @@ fn deadline_exceeded() -> CanonicalError {
 /// `err` rebuilt with a fixed text: only its category and `retry_after`
 /// survive.
 #[must_use]
-pub fn normalize(err: &CanonicalError) -> CanonicalError {
+fn normalize(err: &CanonicalError) -> CanonicalError {
     let retry_after = err.retry_after_seconds();
     match err {
         CanonicalError::Cancelled { .. } => AuthNResolverCall::cancelled().create(),
@@ -117,16 +117,17 @@ fn unusable_identity() -> CanonicalError {
 ///
 /// # Errors
 ///
-/// `Internal` if the authenticated subject or tenant is nil.
+/// `Internal` if the authenticated subject or tenant is nil or the exchanged token is empty.
 pub fn usable_authentication(
     outcome: AuthenticationOutcome,
 ) -> Result<AuthenticationOutcome, CanonicalError> {
-    match &outcome {
-        AuthenticationOutcome::Authenticated(result) if !result.security_context.is_usable() => {
-            Err(unusable_identity())
+    if let AuthenticationOutcome::Authenticated(result) = &outcome {
+        if !result.security_context.is_usable() {
+            return Err(unusable_identity());
         }
-        _ => Ok(outcome),
+        result.checked_access_token()?;
     }
+    Ok(outcome)
 }
 
 /// Apply [`usable_authentication`] checks to an exchange.
@@ -157,32 +158,28 @@ pub fn usable_issuance(
 /// clock, for the delivery check of the uncached client.
 #[derive(Clone, Copy)]
 struct CallTime {
-    started: UtcDateTime,
-    elapsed: std::time::Duration,
-    now: UtcDateTime,
+    started: Now,
+    now: Now,
 }
 
 impl CallTime {
     /// Run `call`, then read the clocks.
     async fn of<T>(call: impl Future<Output = T>) -> (T, Self) {
-        let (started, monotonic) = (UtcDateTime::now(), std::time::Instant::now());
+        let started = Now::system();
         let output = call.await;
-        let time = Self {
-            started,
-            elapsed: monotonic.elapsed(),
-            now: UtcDateTime::now(),
-        };
-        (output, time)
+        (
+            output,
+            Self {
+                started,
+                now: Now::system(),
+            },
+        )
     }
 
     /// Check both wall time and the lifetime remaining at RPC start
     /// so a clock rollback cannot revive a credential.
     fn expired(self, expires_at: Option<UtcDateTime>) -> bool {
-        expires_at.is_some_and(|expires_at| {
-            expires_at <= self.now
-                || std::time::Duration::try_from(expires_at - self.started)
-                    .map_or(true, |left| left <= self.elapsed)
-        })
+        self.now.expired_since(self.started, expires_at)
     }
 }
 
@@ -210,9 +207,7 @@ fn delivered_issuance(
         ClientCredentialsOutcome::Issued(result)
             if time.expired(result.security_context.expires_at) =>
         {
-            Err(CanonicalError::service_unavailable()
-                .with_detail("the AuthN resolver issued an expired token")
-                .create())
+            Err(expired_token())
         }
         _ => Ok(outcome),
     }
@@ -278,18 +273,24 @@ pub struct AuthNResolverApiRestResolvingClient {
 impl AuthNResolverApiRestResolvingClient {
     /// A client resolving `from_gear` through `resolver`, with
     /// [`AuthNClientOptions::default`], as `#[toolkit::consumes]` builds it.
+    /// For an HTTP timeout above 30s the inbound load budget grows to the
+    /// timeout plus 5s for discovery, up to 24h.
     #[must_use]
     pub fn new(
         resolver: Arc<dyn EndpointResolver>,
         from_gear: impl Into<String>,
         tuning: ClientTuning,
     ) -> Self {
+        let timeout = tuning.timeout;
         Self {
-            inner: CachedAuthNResolver::with_defaults(sanitized(resolver, from_gear, tuning)),
+            inner: CachedAuthNResolver::with_defaults(
+                sanitized(resolver, from_gear, tuning),
+                timeout,
+            ),
         }
     }
 
-    /// As [`Self::new`], with `options`.
+    /// As [`Self::new`], using the exact acquisition timeouts in `options`.
     ///
     /// # Errors
     ///

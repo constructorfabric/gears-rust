@@ -75,7 +75,7 @@ bearer and `503` when a required validation cannot reach the resolver.
 
 | NFR ID | NFR Summary | Allocated To | Design Response | Verification Approach |
 |--------|-------------|--------------|-----------------|----------------------|
-| `cpt-cf-authn-resolver-nfr-fail-closed` | A failure never becomes success, anonymity or "bad token" | Resolver service, REST clients, bearer adapter | Error normalisation at two boundaries; a nil subject or tenant in a success is `Internal`; an unknown outcome is `Internal`; the consumer sees an unreachable resolver as `ServiceUnavailable` and its own expired deadline as `DeadlineExceeded`, and the bearer adapter maps both to "unavailable" | Boundary tests per error category; remote e2e with a stopped resolver |
+| `cpt-cf-authn-resolver-nfr-fail-closed` | A failure never becomes success, anonymity or "bad token" | Resolver service, REST clients, bearer adapter | Error normalisation at two boundaries; a nil subject, nil tenant or empty access token in a success is `Internal`; an unknown outcome is `Internal`; the consumer sees an unreachable resolver as `ServiceUnavailable` and its own expired deadline as `DeadlineExceeded`, and the bearer adapter maps both to "unavailable" | Boundary tests per error category; remote e2e with a stopped resolver |
 | `cpt-cf-authn-resolver-nfr-secret-hygiene` | Tokens, secrets, digests and cache keys never reach diagnostics | All components | Secret types with redacted `Debug`; errors rebuilt from category only; parse errors without input echo; hashed and keyed cache keys | Tests search a synthetic secret in Problems, `Debug`, spans, logs and mock messages |
 | `cpt-cf-authn-resolver-nfr-bounded-resources` | Bounded memory and load under a token flood | SDK cache | LRU entry stores, in-flight limits, single-flight per key, pinned S2S retry delays, jittered backoff | Unit tests on controlled time |
 | `cpt-cf-authn-resolver-nfr-issuance-economy` | About one IdP issuance per key and refresh cycle per replica with shared S2S issuance | SDK cache, OIDC plugin | The SDK sends the token digest. The OIDC cache coordinates replacement per credential and scope set. | Deterministic remote tests counting resolver calls and IdP requests separately |
@@ -214,7 +214,7 @@ per-dependency options (issue [#6106](https://github.com/constructorfabric/gears
 | `TokenSha256` | SHA-256 of exact bearer bytes without the prefix. Encode as 43 canonical unpadded base64url characters in `replace_if_token_sha256`. |
 | `AuthenticationOutcome` / `ClientCredentialsOutcome` | JSON object tagged by `outcome`. Success is `authenticated` or `issued` respectively. Both allow `rejected` with a `reason`. For inbound rejections, optional `cache` defaults to `NoStore`. Unknown outcomes fail decoding. |
 | `RejectionReason` | `invalid`, `expired` for authentication. `invalid_client`, `invalid_scope`, `unauthorized_client` for exchange. Unknown reasons remain rejections. |
-| `AuthenticationResult` / `ClientCredentialsResult` | Success requires `security_context` and `cache` alongside `outcome`. An `issued` outcome requires a nonempty `access_token` string. For `authenticated` the field is optional. |
+| `AuthenticationResult` / `ClientCredentialsResult` | Success requires `security_context` and `cache` alongside `outcome`. An `issued` outcome requires a nonempty `access_token` string. For `authenticated` the field is optional and must be nonempty when present. |
 | `WireSecurityContext` | UUIDs `subject_id` and `subject_tenant_id`, string array `token_scopes` (empty grants nothing, `["*"]` grants all), optional `subject_type` (string) and `expires_at` (RFC 3339, normalize offsets to UTC). |
 | `CachePolicy` | `cache` is `{"mode":"no-store"}` or `{"mode":"max-age","max_age_ms":30000}` for 30 s remaining. Round down to whole milliseconds (u64). Treat unknown modes as `NoStore`. |
 | `AuthNClientOptions` | SDK cache settings for the remote client. |
@@ -226,7 +226,7 @@ per-dependency options (issue [#6106](https://github.com/constructorfabric/gears
   becomes the downstream bearer. Otherwise the SDK uses the presented bearer, which the resolver omits from the response.
 - An S2S success with a missing or null `access_token` fails decoding. The static plugin requires a
   nonempty `bearer_token` without whitespace for each S2S mapping, checked at startup after variable expansion.
-- A nil subject or tenant UUID on either success, or an empty issued token on exchange, yields `Internal`.
+- A nil subject or tenant UUID or an empty `access_token` on either success yields `Internal`.
 - `replace_if_token_sha256` takes precedence over `fresh`. Neither field contributes to the cache key.
 - `expires_at` is an absolute upper bound independent of reuse policy. For OIDC issuance take the earlier of JWT
   `exp` and the deadline derived from `expires_in`, when supplied. Reuse never changes this timestamp.
@@ -662,6 +662,7 @@ positive, with `min_backoff` at most `max_backoff` (see [SDK options](../authn-r
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `cache.inbound.max_ttl` | 300 s | Ceiling of the reuse window; `0` turns the inbound cache off |
+| `cache.inbound.acquisition_timeout` | 35 s | Bound on discovery and validation together |
 | `cache.inbound.max_entries` / `max_in_flight` | 10 000 / 256 | Stored authentications / concurrent loads |
 | `cache.inbound.negative.max_ttl` / `max_entries` | 30 s / 10 000 | Additional time limit and separate LRU capacity for inbound rejections. Zero TTL disables only rejection reuse. |
 | `cache.s2s.max_ttl` | 1 h | Ceiling of the reuse window; `0` turns the S2S cache off |
@@ -748,8 +749,12 @@ refresh until a later hit. Eligible hits and callers joining a running exchange 
 
 **Switches and timeouts.** Setting `max_ttl = 0` disables the selected SDK cache, including call sharing,
 its capacity limits and any background renewal or backoff. A conditional exchange still sends its digest with
-`fresh = true`. The digest takes precedence. Even with caching disabled, the directory-resolving client bounds
-an S2S exchange by `acquisition_timeout` (`ServiceUnavailable`). A shorter transport deadline yields `DeadlineExceeded`.
+`fresh = true` so an implementation that ignores the digest still bypasses stored results. The digest takes
+precedence when supported. Even with caching disabled, the directory-resolving client bounds
+each validation or S2S exchange by its own `acquisition_timeout`, including directory discovery. Exceeding that
+budget yields `ServiceUnavailable`. A transport deadline that fires first yields `DeadlineExceeded`.
+For HTTP timeouts above 30 s, the generated client increases the inbound budget to the HTTP
+timeout plus 5 s for discovery, capped at 24 h. Manual `with_options` clients use the supplied limits.
 
 **Failures (S2S).** The failed load returns its actual rejection or error to the waiting caller.
 Unless a newer load has superseded it, the failure starts a retry delay for the key and the SDK handles

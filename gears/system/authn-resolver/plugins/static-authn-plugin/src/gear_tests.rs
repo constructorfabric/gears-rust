@@ -153,6 +153,27 @@ async fn init_refuses_missing_empty_or_whitespace_in_s2s_bearers_before_binding(
 }
 
 #[tokio::test]
+async fn init_refuses_duplicate_lookup_keys_without_disclosing_them() {
+    for (section, mapping) in [
+        ("tokens", json!({"token":"private-token", "identity":{}})),
+        (
+            "s2s_credentials",
+            json!({"client_id":"private-client", "client_secret":"private-secret", "bearer_token":"private-bearer"}),
+        ),
+    ] {
+        let config = json!({"mode":"static_tokens", (section):[mapping, mapping]});
+        let ctx = ctx(&config, Some(manifest(&config)));
+        let err = StaticAuthNPlugin::default().init(&ctx).await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("duplicates"));
+        assert!(message.contains(&format!("{section}[1]")));
+        assert!(message.contains(&format!("{section}[0]")));
+        assert!(!message.contains("private-"));
+        assert!(!bound(&ctx.client_hub()));
+    }
+}
+
+#[tokio::test]
 async fn init_binds_the_admitted_instance() {
     let config = json!({ "vendor": "cf", "priority": 7, "mode": "static_tokens" });
     let ctx = ctx(&config, Some(manifest(&config)));

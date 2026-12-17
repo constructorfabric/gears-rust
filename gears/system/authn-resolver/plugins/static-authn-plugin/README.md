@@ -24,6 +24,9 @@ Provides a simple, config-driven authentication mechanism so that the platform c
 `mode` is required and has no default: a missing plugin section or `mode` fails
 startup, so an unconfigured plugin never accepts every token.
 
+Startup rejects duplicate `tokens[].token` values or duplicate `s2s_credentials[].client_id`
+values after variable expansion. Diagnostics identify the two entries by index.
+
 Each `s2s_credentials` entry requires a nonempty `bearer_token` with no whitespace. The plugin
 checks this at startup after environment expansion. Matching credentials return that exact string
 as `access_token` with `NoStore`. The plugin cannot rotate it on a replacement request.

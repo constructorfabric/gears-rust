@@ -876,6 +876,7 @@ async fn reconcile_deferred_upstreams_with_retry(
 
     let started = tokio::time::Instant::now();
     let mut warned = false;
+    let rejection_log = toolkit::telemetry::ThrottledLog::new(Duration::from_mins(5));
     let mut backoff = RETRY_INTERVAL_MIN;
     let mut attempt: u32 = 0;
     loop {
@@ -889,25 +890,23 @@ async fn reconcile_deferred_upstreams_with_retry(
 
         attempt = attempt.saturating_add(1);
         let previous_count = deferred.len();
-        deferred = match reconcile_deferred_once(
-            &gateway,
-            &credentials,
-            &providers,
-            deferred,
-            attempt,
-        )
-        .await
+        match reconcile_deferred_once(&gateway, &credentials, &providers, &deferred, attempt).await
         {
-            Ok(pending) => pending,
+            Ok(pending) => deferred = pending,
             Err(reason) => {
-                tracing::error!(
-                    reason = reason.as_str(),
-                    remaining = previous_count,
-                    "AuthN rejected the configured client credentials. OAGW provisioning stopped. Correct the credentials and restart."
-                );
-                return;
+                // The IdP may admit this client later. Keep every pending
+                // provider and retry slowly until then or until shutdown.
+                backoff = RETRY_INTERVAL_MAX;
+                if rejection_log.should_log() {
+                    tracing::error!(
+                        reason = reason.as_str(),
+                        remaining = previous_count,
+                        retry_seconds = backoff.as_secs(),
+                        "AuthN rejected the configured client credentials. OAGW provisioning will retry."
+                    );
+                }
             }
-        };
+        }
         if deferred.is_empty() {
             info!("OAGW reconcile: no deferred providers remain");
             return;
@@ -938,7 +937,7 @@ async fn reconcile_deferred_upstreams_with_retry(
 /// One reconcile attempt: exchange a fresh S2S context and re-register the
 /// still-deferred providers. Returns the ids that remain deferred (the input
 /// unchanged on a transient failure, so the caller keeps retrying).
-/// An explicit credential rejection stops retries for this credential set.
+/// Return an explicit rejection separately so the loop can slow down immediately.
 // Two match arms plus tracing macros push the measured complexity over the
 // threshold; the logic is linear.
 #[allow(clippy::cognitive_complexity)]
@@ -946,7 +945,7 @@ async fn reconcile_deferred_once(
     gateway: &Arc<dyn ServiceGatewayClientV1>,
     credentials: &ServiceCredentials,
     providers: &std::collections::HashMap<String, ProviderEntry>,
-    deferred: Vec<String>,
+    deferred: &[String],
     attempt: u32,
 ) -> Result<Vec<String>, authn_resolver_sdk::RejectionReason> {
     let ctx = match provisioning_context(credentials).await {
@@ -954,19 +953,19 @@ async fn reconcile_deferred_once(
         Err(ServiceCredentialsError::Rejected(rejection)) => return Err(rejection.reason),
         Err(e) => {
             tracing::warn!(error = %e, attempt, "OAGW reconcile: credential exchange failed; will retry");
-            return Ok(deferred);
+            return Ok(deferred.to_vec());
         }
     };
 
     match crate::infra::oagw_provisioning::reconcile_deferred_upstreams(
-        gateway, &ctx, providers, &deferred,
+        gateway, &ctx, providers, deferred,
     )
     .await
     {
         Ok(still_deferred) => Ok(still_deferred),
         Err(e) => {
             tracing::warn!(error = %e, attempt, "OAGW reconcile attempt failed; will retry");
-            Ok(deferred)
+            Ok(deferred.to_vec())
         }
     }
 }
@@ -1092,7 +1091,8 @@ mod credentials_tests {
     use uuid::Uuid;
 
     use super::{
-        provision_at_start, provisioning_context, reconcile_deferred_once, service_credentials,
+        provision_at_start, provisioning_context, reconcile_deferred_once,
+        reconcile_deferred_upstreams_with_retry, service_credentials,
     };
     use crate::config::ClientCredentialsConfig;
     use crate::infra::oagw_provisioning::tests::{CreateOutcome, MockGw, provider};
@@ -1186,7 +1186,7 @@ mod credentials_tests {
     }
 
     #[tokio::test]
-    async fn rejected_credentials_fail_initial_and_deferred_provisioning() {
+    async fn rejected_credentials_fail_startup_and_are_reported_to_the_retry_loop() {
         let mock = MockAuthNResolver::new();
         mock.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
             authn_resolver_sdk::RejectionReason::InvalidClient,
@@ -1204,7 +1204,7 @@ mod credentials_tests {
             &gateway_api,
             &credentials,
             &providers,
-            vec!["openai".to_owned()],
+            &["openai".to_owned()],
             1,
         )
         .await;
@@ -1213,6 +1213,54 @@ mod credentials_tests {
             Err(authn_resolver_sdk::RejectionReason::InvalidClient)
         ));
         assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_provisioning_recovers_a_minute_after_rejection() {
+        use std::time::Duration;
+        let mock = Arc::new(MockAuthNResolver::new());
+        mock.exchange_returns(Err(CanonicalError::service_unavailable().create()));
+        let credentials = service_credentials(&hub_with(Arc::clone(&mock)), &expanded()).unwrap();
+        let gateway = MockGw::new(CreateOutcome::Ok, Vec::new());
+        let api: Arc<dyn oagw_sdk::ServiceGatewayClientV1> = gateway.clone();
+        let mut providers = HashMap::from([("openai".to_owned(), provider("api.openai.com"))]);
+        let pending = provision_at_start(&api, &credentials, &mut providers)
+            .await
+            .unwrap();
+        mock.exchange_returns(Ok(MockAuthNResolver::credentials_rejected(
+            authn_resolver_sdk::RejectionReason::InvalidClient,
+        )));
+        let retry = reconcile_deferred_upstreams_with_retry(
+            api,
+            credentials,
+            providers,
+            pending,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        tokio::pin!(retry);
+        // The first retry at 2 s is rejected. The next is due at 62 s.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), &mut retry)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.exchange_call_count(), 2);
+        assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 0);
+        mock.exchange_returns(Ok(MockAuthNResolver::issued(
+            WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![]),
+            "service-token",
+        )));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(58), &mut retry)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.exchange_call_count(), 2);
+        tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .unwrap();
+        assert_eq!(mock.exchange_call_count(), 3);
+        assert_eq!(gateway.create_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1245,7 +1293,7 @@ mod credentials_tests {
             &gateway_api,
             &credentials,
             &providers,
-            vec!["openai".to_owned()],
+            &["openai".to_owned()],
             1,
         )
         .await
@@ -1276,7 +1324,7 @@ mod credentials_tests {
             .await
             .unwrap();
         assert_eq!(pending, ["openai"]);
-        let still = reconcile_deferred_once(&gateway_api, &credentials, &providers, pending, 1)
+        let still = reconcile_deferred_once(&gateway_api, &credentials, &providers, &pending, 1)
             .await
             .unwrap();
         assert_eq!(still, ["openai"]);
@@ -1286,7 +1334,7 @@ mod credentials_tests {
             WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![]),
             "service-token",
         )));
-        let remaining = reconcile_deferred_once(&gateway_api, &credentials, &providers, still, 2)
+        let remaining = reconcile_deferred_once(&gateway_api, &credentials, &providers, &still, 2)
             .await
             .unwrap();
         assert!(remaining.is_empty());

@@ -165,6 +165,7 @@ mod delivery {
     use uuid::Uuid;
 
     use super::super::{CallTime, delivered_authentication, delivered_issuance, usable_issuance};
+    use crate::cache::Now;
     use crate::error::RejectionReason;
     use crate::models::{
         AuthenticationOutcome, AuthenticationResult, CachePolicy, ClientCredentialsOutcome,
@@ -182,19 +183,22 @@ mod delivery {
 
     /// An instant call answered at `now()`.
     fn at_once() -> CallTime {
+        let at = Now::at(now(), tokio::time::Instant::now());
         CallTime {
-            started: now(),
-            elapsed: std::time::Duration::ZERO,
-            now: now(),
+            started: at,
+            now: at,
         }
     }
 
     /// C-3: a call that took 3s while the wall clock was set back 10s.
     fn rewound() -> CallTime {
+        let start = tokio::time::Instant::now();
         CallTime {
-            started: now(),
-            elapsed: std::time::Duration::from_secs(3),
-            now: now() - time::Duration::seconds(7),
+            started: Now::at(now(), start),
+            now: Now::at(
+                now() - time::Duration::seconds(7),
+                start + std::time::Duration::from_secs(3),
+            ),
         }
     }
 

@@ -242,14 +242,14 @@ impl Service {
         match plugin.authenticate(ctx, req).await {
             Ok(AuthenticationOutcome::Authenticated(mut result)) => {
                 checked_identity(OP, &result.security_context)?;
-                // Omit an identical token. The caller already falls back to the presented bearer.
-                if result.access_token.as_ref().is_some_and(|token| {
-                    toolkit_security::crypto::constant_time_eq(
-                        token.expose_secret().as_bytes(),
-                        presented.expose_secret().as_bytes(),
-                    )
-                }) {
-                    result.access_token = None;
+                if let Some(token) = &result.access_token {
+                    if token.is_empty() {
+                        return Err(unusable(OP));
+                    }
+                    // The caller already falls back to the presented bearer.
+                    if token.same_as(&presented) {
+                        result.access_token = None;
+                    }
                 }
                 if expired(&result.security_context) {
                     let rejection = Rejection::new(RejectionReason::Expired);

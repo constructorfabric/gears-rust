@@ -30,8 +30,12 @@ fn identity(subject: &str, tenant: &str) -> Value {
 
 /// A peer answering both routes `200` with `identity`, counting its calls.
 async fn peer(identity: Value) -> (String, Arc<AtomicUsize>) {
+    peer_with_token(identity, None).await
+}
+
+async fn peer_with_token(identity: Value, token: Option<&str>) -> (String, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let (authenticated, issued) = (
+    let (mut authenticated, issued) = (
         json!({
             "outcome": "authenticated",
             "security_context": identity.clone(),
@@ -44,6 +48,9 @@ async fn peer(identity: Value) -> (String, Arc<AtomicUsize>) {
             "access_token": "issued-token",
         }),
     );
+    if let Some(token) = token {
+        authenticated["access_token"] = json!(token);
+    }
     let (a, b) = (Arc::clone(&calls), Arc::clone(&calls));
     let app = axum::Router::new()
         .route(
@@ -82,6 +89,111 @@ impl EndpointResolver for Fixed {
     }
 }
 
+struct StalledDirectory;
+
+#[async_trait]
+impl EndpointResolver for StalledDirectory {
+    async fn resolve_endpoint(&self, _gear: &str) -> Result<Option<String>, ResolveError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_inbound_budget_leaves_room_for_the_http_timeout() {
+    use std::time::Duration;
+
+    for timeout in [None, Some(Duration::from_secs(45))] {
+        let tuning = ClientTuning {
+            timeout,
+            ..ClientTuning::default()
+        };
+        let http_timeout = tuning.apply_to("https://resolver.test").timeout;
+        let client = AuthNResolverApiRestResolvingClient::new(
+            Arc::new(StalledDirectory),
+            "authn-resolver",
+            tuning,
+        );
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            http_timeout + Duration::from_secs(10),
+            client.authenticate(marker(), AuthenticationRequest::new("presented")),
+        )
+        .await
+        .expect("discovery is bounded");
+        assert!(matches!(
+            result,
+            Err(CanonicalError::ServiceUnavailable { .. })
+        ));
+        assert_eq!(start.elapsed(), http_timeout + Duration::from_secs(5));
+    }
+}
+
+/// A reachable peer that never sends headers must hit the HTTP deadline
+/// before the default acquisition budget runs out.
+#[tokio::test]
+async fn a_silent_peer_hits_the_default_http_deadline() {
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let client = AuthNResolverApiRestResolvingClient::new(
+        Arc::new(Fixed(endpoint)),
+        "authn-resolver",
+        ClientTuning {
+            require_tls: Some(false),
+            ..ClientTuning::default()
+        },
+    );
+    let call = tokio::spawn(async move {
+        client
+            .authenticate(marker(), AuthenticationRequest::new("presented"))
+            .await
+    });
+    // Let real I/O establish the connection before advancing virtual time.
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("client connected")
+        .expect("accept");
+    tokio::time::pause();
+    let result = tokio::time::timeout(Duration::from_secs(36), call)
+        .await
+        .expect("bounded request")
+        .expect("client task");
+    assert!(matches!(
+        result,
+        Err(CanonicalError::DeadlineExceeded { .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_is_bounded_even_when_inbound_caching_is_disabled() {
+    use std::time::Duration;
+    let mut options = AuthNClientOptions::default();
+    options.cache.inbound.max_ttl = Duration::ZERO;
+    options.cache.inbound.acquisition_timeout = Duration::from_secs(2);
+    let client = AuthNResolverApiRestResolvingClient::with_options(
+        Arc::new(StalledDirectory),
+        "authn-resolver",
+        ClientTuning::default(),
+        &options,
+    )
+    .expect("client");
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.authenticate(marker(), AuthenticationRequest::new("presented")),
+    )
+    .await
+    .expect("acquisition timeout must cover discovery");
+    assert!(matches!(
+        result,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+    assert_eq!(start.elapsed(), options.cache.inbound.acquisition_timeout);
+}
+
 /// Both public clients on `endpoint`.
 fn clients(endpoint: &str) -> Vec<(&'static str, Arc<dyn AuthNResolverApi>)> {
     vec![
@@ -110,6 +222,23 @@ fn clients(endpoint: &str) -> Vec<(&'static str, Arc<dyn AuthNResolverApi>)> {
 
 fn marker() -> PlatformSecurityContext {
     PlatformSecurityContext::outbound_marker()
+}
+
+#[tokio::test]
+async fn neither_client_accepts_or_caches_an_empty_exchanged_bearer() {
+    let (endpoint, calls) = peer_with_token(identity(SOME, SOME), Some("")).await;
+    for (name, client) in clients(&endpoint) {
+        for _ in 0..2 {
+            let result = client
+                .authenticate(marker(), AuthenticationRequest::new("presented"))
+                .await;
+            assert!(
+                matches!(result, Err(CanonicalError::Internal { .. })),
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

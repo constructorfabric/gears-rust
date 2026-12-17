@@ -17,6 +17,7 @@ fn the_defaults_are_the_documented_ones() {
 
     assert_eq!(inbound.negative.max_entries, 10_000);
     assert_eq!(inbound.negative.max_ttl, Duration::from_secs(30));
+    assert_eq!(inbound.acquisition_timeout, Duration::from_secs(35));
     assert_eq!(inbound.max_ttl, Duration::from_secs(300));
     assert_eq!((inbound.max_entries, inbound.max_in_flight), (10_000, 256));
     assert_eq!(s2s.max_ttl, Duration::from_secs(3600));
@@ -37,11 +38,15 @@ fn the_defaults_are_the_documented_ones() {
 #[test]
 fn durations_are_humantime() {
     let options = parse(json!({ "cache": {
-        "inbound": { "max_ttl": "45s", "negative": {"max_ttl": "5s", "max_entries": 42} },
+        "inbound": { "max_ttl": "45s", "acquisition_timeout": "6s", "negative": {"max_ttl": "5s", "max_entries": 42} },
         "s2s": { "max_ttl": "2h", "safety_margin": "1m", "min_backoff": "500ms",
                  "max_backoff": "2m", "acquisition_timeout": "10s" },
     } }));
 
+    assert_eq!(
+        options.cache.inbound.acquisition_timeout,
+        Duration::from_secs(6)
+    );
     assert_eq!(options.cache.inbound.max_ttl, Duration::from_secs(45));
     assert_eq!(
         options.cache.inbound.negative.max_ttl,
@@ -100,6 +105,10 @@ fn validation_names_the_invalid_option() {
             "cache.inbound.negative.max_ttl",
         ),
         (
+            json!({ "cache": { "inbound": { "acquisition_timeout": "0s" } } }),
+            "cache.inbound.acquisition_timeout",
+        ),
+        (
             json!({ "cache": { "inbound": { "max_in_flight": 5000 } } }),
             "cache.inbound.max_in_flight",
         ),
@@ -149,6 +158,7 @@ fn validation_names_the_invalid_option() {
 fn every_bound_is_inclusive() {
     let durations = [
         ("inbound", "max_ttl"),
+        ("inbound", "acquisition_timeout"),
         ("s2s", "max_ttl"),
         ("s2s", "safety_margin"),
         ("s2s", "min_backoff"),

@@ -57,8 +57,8 @@ Only the `authn-resolver` plugin axis is relevant to this minimal control plane
 (authz / tenant-resolution plugins live with the AuthZ plane). Plugin
 *availability* is a build-time choice selected via Cargo features; the *active*
 vendor is chosen at runtime from `authn-resolver`'s GTS `vendor` config.
-`static-authn` (the default) is the accept-all dev plugin and boots with zero
-external dependencies; build the production image with
+`static-authn` (the default) links the development plugin. Set its `mode` explicitly
+in `gears.static-authn-plugin.config`. Build the production image with
 `--no-default-features --features oidc-authn` to wire real OIDC. See `Cargo.toml`.
 
 ### Remote AuthN at the gateway

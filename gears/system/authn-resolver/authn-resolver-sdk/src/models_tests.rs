@@ -342,6 +342,13 @@ fn authenticate_result_uses_the_access_token_when_present() {
             == "presented",
         "the credential is the expected one"
     );
+    assert!(matches!(
+        plain
+            .clone()
+            .with_access_token("")
+            .security_context(&presented),
+        Err(CanonicalError::Internal { .. })
+    ));
     let exchanged = plain.with_access_token("exchanged");
     assert!(
         exchanged
@@ -608,6 +615,10 @@ fn openapi_requires_an_access_token_only_for_issuance() {
             .contains(&json!("access_token"))
     );
     let authenticated = schema_of::<AuthenticationResult>();
+    assert_eq!(
+        authenticated["properties"]["access_token"]["minLength"],
+        json!(1)
+    );
     assert!(
         !authenticated["required"]
             .as_array()

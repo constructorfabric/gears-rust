@@ -119,16 +119,16 @@ shared call for the others.
 
 ### Options
 
-> **Not configurable yet.** `#[toolkit::consumes]` builds every client with
-> `AuthNClientOptions::default()` until per-dependency client options land (#6106): the keys below
-> cannot be set in gear configuration. Only clients built by hand (`with_options`) and tests can
-> change them.
+> Until #6106, gear configuration cannot set the cache options below.
+> Generated clients use the defaults and adjust the inbound budget for long HTTP timeouts.
+> Manual clients can set the exact budgets with `with_options`.
 
 `AuthNClientOptions` (serde, durations in humantime, unknown fields refused):
 
 | Field | Default | Bound |
 |---|---|---|
 | `cache.inbound.max_ttl` | `5m` (`0` disables the cache, including call sharing and `max_in_flight`) | ≤ 24h |
+| `cache.inbound.acquisition_timeout` | `35s` for discovery and validation together, even with caching off | non-zero, ≤ 24h |
 | `cache.inbound.max_entries` | `10000` stored authentications | 1–100 000 |
 | `cache.inbound.negative.max_ttl` | `30s` (`0` disables rejection reuse only) | ≤ 24h |
 | `cache.inbound.negative.max_entries` | `10000` stored rejections | 1–100 000 |
@@ -141,6 +141,13 @@ shared call for the others.
 | `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
 | `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
 
+Both acquisition timeouts include directory discovery. Exceeding either budget returns
+`ServiceUnavailable`. If the HTTP timeout fires first, the caller gets `DeadlineExceeded`.
+For a `ClientTuning.timeout` above 30s, `AuthNResolverApiRestResolvingClient::new` raises the
+inbound budget to the HTTP timeout plus 5s for discovery, capped at 24h.
+The S2S acquisition budget stays at 30s regardless of HTTP tuning.
+Use `with_options` to change it.
+
 `validate()` names the offending field. Each LRU evicts its own least recently used entry.
 Rejected tokens cannot evict authenticated identities. S2S rejections only participate in backoff.
 
@@ -149,6 +156,7 @@ This `AuthNClientOptions` example uses the default rejection limits for `with_op
 ```yaml
 cache:
   inbound:
+    acquisition_timeout: 35s
     negative:
       max_ttl: 30s
       max_entries: 10000
@@ -236,7 +244,7 @@ let ctx = match outcome {
 };
 ```
 
-`security_context(..)` refuses a success with a nil subject or tenant (`Internal`).
+`security_context(..)` returns `Internal` for a nil subject, a nil tenant or an empty exchanged `access_token`.
 
 ### `fresh`
 
@@ -345,7 +353,8 @@ decoding, and the resolver and SDK reject an empty token.
 Plugin authors pass the bearer directly to `ClientCredentialsResult::new(identity, cache, token)`.
 For the static development plugin, set `bearer_token` on each `s2s_credentials` entry.
 
-- `.with_fresh(true)` bypasses result reuse. The OIDC plugin makes an issuance attempt, which
+- `.with_fresh(true)` bypasses result reuse. Use it after a change to the client's grants when
+  even a different cached token may predate the change. The OIDC plugin makes an issuance attempt, which
   concurrent callers may share; the static plugin returns its configured token. It does not
   promise a different token.
 - `.replacing(&token)` asks for a replacement of a token a downstream service refused

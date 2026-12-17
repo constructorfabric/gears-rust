@@ -1,5 +1,6 @@
 //! Static `AuthN` resolver plugin gear.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context as _;
@@ -56,7 +57,21 @@ impl Gear for StaticAuthNPlugin {
         let cfg: StaticAuthNPluginConfig = ctx
             .config_expanded()
             .context("invalid static AuthN plugin configuration")?;
+        // Validate the expanded values before collecting mappings into maps.
+        // Only indices are safe to include in a configuration error.
+        let mut tokens = HashMap::new();
+        for (index, mapping) in cfg.tokens.iter().enumerate() {
+            if let Some(first) = tokens.insert(mapping.token.expose_secret(), index) {
+                anyhow::bail!("tokens[{index}].token duplicates tokens[{first}].token");
+            }
+        }
+        let mut clients = HashMap::new();
         for (index, mapping) in cfg.s2s_credentials.iter().enumerate() {
+            if let Some(first) = clients.insert(mapping.client_id.as_str(), index) {
+                anyhow::bail!(
+                    "s2s_credentials[{index}].client_id duplicates s2s_credentials[{first}].client_id"
+                );
+            }
             // HTTP bearer extraction trims outer whitespace and rejects it inside the token.
             let token = mapping.bearer_token.expose_secret();
             anyhow::ensure!(

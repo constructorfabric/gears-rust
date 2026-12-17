@@ -18,9 +18,9 @@ path = "src/main.rs"
 # Plugin availability is a build-time choice (which plugin crates are linked);
 # the active vendor is selected at runtime via GTS `vendor` config. Only the
 # authn-resolver backend is relevant:
-#   * `static-authn` - static/config-driven authn plugin (accept-all); zero
-#                      external dependencies, boots out of the box. The default,
-#                      for CI / demos / on-prem.
+#   * `static-authn` - default development plugin for CI and demos. Set
+#                      gears.static-authn-plugin.config.mode explicitly to
+#                      static_tokens or accept_all.
 #   * `oidc-authn`   - OIDC authn. The real Profile 3 stack.
 # Build the production flight-control image with
 # `--no-default-features --features oidc-authn`.

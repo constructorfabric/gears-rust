@@ -486,7 +486,7 @@ fn infrastructure_failure() -> axum::response::Response {
         .into_response()
 }
 
-/// Map a resolver call failure. Only the category is logged: a failure never
+/// Log only the category and a fixed reason. A resolver failure never
 /// becomes a token rejection, and its text never reaches the client.
 fn authn_error_to_response(err: &CanonicalError) -> axum::response::Response {
     match err {
@@ -498,7 +498,12 @@ fn authn_error_to_response(err: &CanonicalError) -> axum::response::Response {
                 .into_response()
         }
         _ => {
-            tracing::error!(category = err.title(), "AuthN call failed");
+            let reason = if matches!(err, CanonicalError::Unauthenticated { .. }) {
+                "workload_authentication_failed"
+            } else {
+                "resolver_call_failed"
+            };
+            tracing::error!(category = err.title(), reason, "AuthN call failed");
             infrastructure_failure()
         }
     }

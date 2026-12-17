@@ -42,6 +42,36 @@ fn success(outcome: Result<AuthenticationOutcome, CanonicalError>) -> (u128, Cac
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_timed_out_load_wakes_all_waiters_and_releases_its_slot() {
+    let fake = Fake::new();
+    fake.mock
+        .authenticate_returns(Ok(authenticated(1, CachePolicy::MaxAge(SECONDS(60)))));
+    fake.hold();
+    let cache = cached(
+        &fake,
+        &options(&json!({"max_in_flight": 1, "acquisition_timeout": "2s"})),
+        TestTime::start(),
+    );
+    let first = parked(cache.authenticate(ctx(), request("t")));
+    let second = parked(cache.authenticate(ctx(), request("t")));
+    let start = tokio::time::Instant::now();
+    for call in [first, second] {
+        assert!(matches!(
+            within(call).await,
+            Err(CanonicalError::ServiceUnavailable { .. })
+        ));
+    }
+    assert_eq!(start.elapsed(), SECONDS(2));
+    assert_eq!(fake.mock.authenticate_call_count(), 1);
+    fake.release(1);
+    assert_eq!(
+        success(within(cache.authenticate(ctx(), request("t"))).await).0,
+        1
+    );
+    assert_eq!(fake.mock.authenticate_call_count(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_result_is_reused_for_its_max_age_and_answers_the_remainder() {
     let (fake, time) = (Fake::new(), TestTime::start());
     fake.mock

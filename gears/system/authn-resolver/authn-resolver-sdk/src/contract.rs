@@ -39,6 +39,13 @@ pub trait AuthNResolverApi: Send + Sync {
     /// Exchange `OAuth2` client credentials for a token and security context.
     /// The SDK never retries automatically because the `IdP` may issue a token.
     ///
+    /// Set [`ClientCredentialsRequest::fresh`] without a replacement digest
+    /// to bypass every token cache in the SDK, resolver and vendor plugin.
+    /// No previous token is required. S2S backoff still applies. The call
+    /// may join an issuance in progress and the `IdP` may return the same token.
+    /// [`ClientCredentialsRequest::replace_if_token_sha256`] takes precedence
+    /// when supplied and permits reuse of a different cached token.
+    ///
     /// Gears acting as themselves should use [`ServiceCredentials`](crate::ServiceCredentials).
     /// See [`service_credentials`](crate::service_credentials) for reuse and the
     /// single retry after a downstream `401`.
@@ -74,6 +81,11 @@ pub trait AuthNResolverPluginBackend: Send + Sync {
 
     /// Exchange client credentials. See
     /// [`AuthNResolverApi::exchange_client_credentials`].
+    ///
+    /// When [`ClientCredentialsRequest::fresh`] is true and no replacement
+    /// digest is supplied, the plugin must bypass all stored token results,
+    /// including any cached by its provider client. It may share an issuance
+    /// in progress. If issuance fails, it must never fall back to a cached token.
     ///
     /// # Errors
     ///

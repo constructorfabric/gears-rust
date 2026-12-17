@@ -187,6 +187,33 @@ pub(crate) struct Now {
     wall: UtcDateTime,
 }
 
+impl Now {
+    /// Capture the system clocks for a call without a cache.
+    pub(crate) fn system() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: UtcDateTime::now(),
+        }
+    }
+
+    /// Check delivery against the same deadline as a cache load.
+    pub(crate) fn expired_since(self, started: Self, expires_at: Option<UtcDateTime>) -> bool {
+        expired(expiry_since(expires_at, Some(started), self), self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(wall: UtcDateTime, monotonic: Instant) -> Self {
+        Self { monotonic, wall }
+    }
+}
+
+/// A service token that expired before delivery cannot be used or cached.
+pub(crate) fn expired_token() -> CanonicalError {
+    CanonicalError::service_unavailable()
+        .with_detail("the AuthN resolver issued an expired token")
+        .create()
+}
+
 /// When a result stops being usable, on both clocks: either ends reuse, so a
 /// wall-clock jump cannot extend it and a suspended process cannot outlive it.
 #[derive(Clone, Copy, Debug)]
@@ -328,10 +355,13 @@ impl CachedAuthNResolver {
         Self::with_clock(inner, options, Clock::system())
     }
 
-    /// Cache in front of `inner` with [`AuthNClientOptions::default`], which
-    /// are valid (checked by the options tests).
-    pub(crate) fn with_defaults(inner: Arc<dyn AuthNResolverApi>) -> Self {
-        let options = AuthNClientOptions::default();
+    /// Use the default limits, allowing for a longer inbound HTTP timeout.
+    pub(crate) fn with_defaults(
+        inner: Arc<dyn AuthNResolverApi>,
+        timeout: Option<Duration>,
+    ) -> Self {
+        let mut options = AuthNClientOptions::default();
+        options.cache.inbound = crate::options::InboundCacheSettings::for_transport(timeout);
         Self::parts(inner, &options, Clock::system())
     }
 

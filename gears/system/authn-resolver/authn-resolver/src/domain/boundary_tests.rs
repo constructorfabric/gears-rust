@@ -6,8 +6,8 @@ use std::sync::Arc;
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
     AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
-    AuthenticationRequest, CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest,
-    Rejection, RejectionReason, TokenSha256, WireSecurityContext,
+    AuthenticationRequest, AuthenticationResult, CachePolicy, ClientCredentialsOutcome,
+    ClientCredentialsRequest, Rejection, RejectionReason, TokenSha256, WireSecurityContext,
 };
 use secrecy::SecretString;
 use toolkit::ClientHub;
@@ -264,6 +264,18 @@ async fn a_nil_subject_or_tenant_success_is_internal() {
         let err = exchange(&service).await.unwrap_err();
         assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
     }
+}
+
+#[tokio::test]
+async fn an_empty_exchanged_bearer_is_internal() {
+    let plugin = Arc::new(MockAuthNResolver::new());
+    plugin.authenticate_returns(Ok(AuthenticationOutcome::Authenticated(
+        AuthenticationResult::new(identity(), CachePolicy::NoStore).with_access_token(""),
+    )));
+    let err = authenticate(&service_over(&plugin), "presented")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CanonicalError::Internal { .. }));
 }
 
 #[tokio::test]

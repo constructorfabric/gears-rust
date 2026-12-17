@@ -7,8 +7,7 @@
 use crate::config::CommercialIdentityConfig;
 use async_trait::async_trait;
 use authn_resolver_sdk::{
-    AuthNResolverApi, ClientCredentialsConfig, RejectionReason, ServiceCredentials,
-    ServiceCredentialsError,
+    AuthNResolverApi, RejectionReason, ServiceCredentials, ServiceCredentialsError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -168,17 +167,10 @@ impl AuthnAuthority {
         let mut credentials = BTreeMap::new();
         for identity in identities {
             let seller = identity.seller_tenant_id;
-            let mut config = ClientCredentialsConfig::new(
-                identity.client_id.clone(),
-                identity.client_secret.clone(),
-            );
-            // Orders uses an empty list for the provider's default scopes.
-            if !identity.scopes.is_empty() {
-                config = config.with_scopes(identity.scopes.iter().cloned());
-            }
-            let bound = ServiceCredentials::new(Arc::clone(resolver), &config).map_err(|err| {
-                anyhow::anyhow!("bss-orders: gate.commercial_identities[{seller}]: {err}")
-            })?;
+            let bound = ServiceCredentials::new(Arc::clone(resolver), &identity.credentials())
+                .map_err(|err| {
+                    anyhow::anyhow!("bss-orders: gate.commercial_identities[{seller}]: {err}")
+                })?;
             credentials.insert(seller, bound);
         }
         Ok(Self {

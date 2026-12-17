@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
@@ -48,6 +49,7 @@ use crate::domain::service::Service;
 pub struct MockTr {
     pub all: Vec<Uuid>,
     pub parent: HashMap<Uuid, Option<Uuid>>,
+    pub tenant_calls: AtomicUsize,
     pub descendants_error: bool,
     pub statuses: HashMap<Uuid, TenantStatus>,
     pub tenant_unavailable: bool,
@@ -60,6 +62,7 @@ impl MockTr {
         Self {
             all: Vec::new(),
             parent: HashMap::new(),
+            tenant_calls: AtomicUsize::new(0),
             descendants_error: false,
             statuses: HashMap::new(),
             tenant_unavailable: false,
@@ -71,6 +74,7 @@ impl MockTr {
         Self {
             all,
             parent,
+            tenant_calls: AtomicUsize::new(0),
             descendants_error: false,
             statuses: HashMap::new(),
             tenant_unavailable: false,
@@ -83,6 +87,7 @@ impl MockTr {
         Self {
             all: Vec::new(),
             parent: HashMap::new(),
+            tenant_calls: AtomicUsize::new(0),
             descendants_error: true,
             statuses: HashMap::new(),
             tenant_unavailable: false,
@@ -125,6 +130,7 @@ impl TenantResolverClient for MockTr {
         _ctx: &SecurityContext,
         id: TenantId,
     ) -> Result<TenantInfo, TenantResolverError> {
+        self.tenant_calls.fetch_add(1, Ordering::SeqCst);
         if self.tenant_unavailable {
             return Err(TenantResolverError::ServiceUnavailable(
                 "simulated TR outage".to_owned(),
