@@ -355,8 +355,9 @@ impl Drop for EventBrokerHarness {
 }
 
 impl EventBrokerHarness {
-    /// The gear database's DSN, for a test of where its file lives.
-    #[cfg(all(test, unix))]
+    /// The gear database's DSN, for a test that checks where its file lives
+    /// or opens a connection of its own to read rows.
+    #[cfg(test)]
     pub(crate) fn dsn(&self) -> &str {
         &self.dsn
     }
