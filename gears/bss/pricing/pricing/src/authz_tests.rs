@@ -118,12 +118,13 @@ async fn every_request_asks_for_the_callers_tenant_only() {
     );
 }
 
-/// D-526: the catalog is exactly the (label, action) pairs the doors enforce — twenty of them
-/// (3 + 2 + 3 + 3 + 3 + 2 + 4; D-555 added acceptance `service_read`).
+/// D-526: the catalog is exactly the (label, action) pairs the doors enforce — twenty-two of them
+/// (3 + 2 + 4 + 4 + 3 + 2 + 4; D-555 added acceptance `service_read`, D-567 plan and price
+/// `service_read`).
 #[test]
-fn twenty_permissions_cover_exactly_the_enforced_pairs_and_inventory() {
+fn twenty_two_permissions_cover_exactly_the_enforced_pairs_and_inventory() {
     let all = crate::gts::permissions::all();
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 22);
     let actual = all
         .iter()
         .map(|p| (p.resource_type.as_str(), p.action.as_str()))
@@ -137,9 +138,11 @@ fn twenty_permissions_cover_exactly_the_enforced_pairs_and_inventory() {
         (labels::PRICE, actions::READ),
         (labels::PRICE, actions::AUTHOR),
         (labels::PRICE, actions::SUBMIT),
+        (labels::PRICE, actions::SERVICE_READ),
         (labels::PLAN, actions::READ),
         (labels::PLAN, actions::AUTHOR),
         (labels::PLAN, actions::SUBMIT),
+        (labels::PLAN, actions::SERVICE_READ),
         (labels::APPROVAL_UNIT, actions::READ),
         (labels::APPROVAL_UNIT, actions::APPROVE),
         (labels::APPROVAL_UNIT, actions::SUBMIT),
@@ -154,8 +157,8 @@ fn twenty_permissions_cover_exactly_the_enforced_pairs_and_inventory() {
     .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         expected.len(),
-        20,
-        "the expectation itself names twenty pairs"
+        22,
+        "the expectation itself names twenty-two pairs"
     );
     assert_eq!(actual, expected);
     let prefix = gts_id!("cf.toolkit.authz.permission.v1~");
@@ -164,7 +167,7 @@ fn twenty_permissions_cover_exactly_the_enforced_pairs_and_inventory() {
         .into_iter()
         .filter(|(id, _)| id.starts_with(&format!("{prefix}cf.bss.pricing.")))
         .collect::<Vec<_>>();
-    assert_eq!(declared.len(), 20);
+    assert_eq!(declared.len(), 22);
     for p in all {
         let id = p.id.to_string();
         let (_, json) = declared

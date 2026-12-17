@@ -84,9 +84,10 @@
 | P-D-262 | M | Every actor id a read shows carries its current name (twin of pricing D-519) | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends P-D-213, P-D-224, P-D-231; amended 2026-10-03 (one lookup per inbox card); amended 2026-10-04 (a resolved name is reused for five minutes per caller) |
 | P-D-263 | M | A retired SKU or category can be archived, and its list hides it by default (twin of pricing D-522) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); extends P-D-208, P-D-210, P-D-211, P-D-215; amended 2026-10-03 (branch review) |
 | P-D-264 | M | A text function on `lifecycle` filters by the lifecycles it matches | DECIDED 2026-10-03 · Owner, 2026-10-03 ("yes, add it"); amends P-D-249 |
-| P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by P-D-283 |
-| P-D-283 | M | A service principal reads SKU heads in another tenant through the in-process registry (`service_read`) | DECIDED 2026-12-03 · Owner, 2026-12-03 (service credentials: pricing's fulfilment check reads the SKUs as its caller); amends P-D-222, P-D-265 |
+| P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by P-D-283, P-D-287 |
+| P-D-283 | M | A service principal reads SKU heads in another tenant through the in-process registry (`service_read`) | DECIDED 2026-12-03 · Owner, 2026-12-03 (service credentials: pricing's fulfilment check reads the SKUs as its caller); amends P-D-222, P-D-265; extended by P-D-287 |
 | P-D-286 | H | A recurring or one-time SKU may have a unit, and every read serves it | DECIDED 2026-12-13 · Owner, 2026-12-13; twin of pricing D-565; amends P-D-259; extends P-D-258 |
+| P-D-287 | M | A service principal reads a derived usage declaration in another tenant through the in-process `DerivedUsageTypeReadV1` (`sku` `service_read`) | DECIDED 2026-12-17 · Rating, 2026-12-17 (a typed declaration read for one root-homed principal); extends P-D-283; amends P-D-265 for this read; twin of pricing D-567 |
 
 ## Entries
 
@@ -2241,3 +2242,28 @@ A price per unit counts something: a seat, a piece, a licence. The SKU says what
 - **The tests.** `api/rest/sku_unit_tests.rs`: the reads, the rows behind them after a publish, a change and a type change, the change door, the refusals at the three places, the approvals that were pending before, the type changes, the drafts and the blank unit. On Postgres: `tests/postgres_sku_unit.rs`. With pricing: `tests/derived_meter_e2e.rs`, `a_seat_sells_per_unit_through_pricing_on_the_unit_products_serves`.
 
 **Source:** Owner, 2026-12-13. Twin of pricing D-565. Amends P-D-259. Extends P-D-258.
+
+#### P-D-287 [M] A service principal reads a derived usage declaration in another tenant through the in-process `DerivedUsageTypeReadV1` (`sku` `service_read`)
+
+**Status:** DECIDED 2026-12-17.
+
+- **The gap.** Rating evaluates each usage SKU's derived meter (`products.derived/<code>@<n>`, P-D-259), so it needs the stored declaration the meter names: its inputs, folds and formula, and its stored digest. Products served it only over REST, `GET /derived-usage-types/{code}/versions/{n}`, in the caller's own tenant (P-D-265). `UsageMeterSemanticsV1` (P-D-233) carries no inputs and no formula. A consumer acting as one platform service principal homed at the platform root had no read at all.
+- **The read.** `bss_products_sdk::derived_read::DerivedUsageTypeReadV1::declaration(ctx, tenant, &MeterId)` answers `Option<DerivedDeclarationVersion>`. It is registered in the `ClientHub` as `dyn DerivedUsageTypeReadV1`. The answer is the stored version the meter names, by its exact code and version, never another version: the meter as asked, the declaration as the SDK reads it, and the digest stored at the write (decision 3), never recomputed. `None` when the tenant holds no such code or version. The trait has a module of its own, so `derived.rs` stays the declaration and its evaluator.
+- **The gate.** A caller of `tenant` asks `sku:read` there, as every read of a derived usage type does (O-3). A platform service subject (the two types of P-D-283) of another tenant is judged once, on `sku × service_read`, with `tenant` as the decision's context tenant and its single target (`authz::access_scope_in`), under `RootOnly`. The scope must hold `tenant`, else 403. Derived usage types take the SKU's reads, so the SKU's service permission covers them and no permission is added: a principal granted `sku:service_read` reads SKU heads (P-D-283) and declarations, and `derived_usage_type` keeps its one permission, `author`. Any other caller of another tenant, a user or another gear's system subject, is 403 before the PDP is asked. So is a nil subject, subject tenant or `tenant`.
+- **The tenant pin.** `tenant` is the store's key, beside `tenant_only()` of the decided scope (P-D-231). A SKU `resource_id` does not filter a derived row, and a grant that spans several tenants never answers another tenant's declaration.
+- **The refusals.**
+  - 403 on `derived_usage_type` when a caller of another tenant is refused or its scope lacks `tenant`. A refused own-tenant `sku:read` keeps the REST read's 403 on `sku`.
+  - 503 when the PDP or the store cannot answer.
+  - A stored declaration that does not read is P-D-233's data-loss 500, its cause logged and not on the wire. The schema's CHECK keeps every stored digest 64 lowercase hex digits.
+- **The REST door stays.** `GET /derived-usage-types/{code}/versions/{n}` names no tenant: it answers the caller's own (P-D-265) and, like every REST door under P-D-283, takes no service path. A consumer in the same binary uses the typed read.
+- **Where the grant is assigned.** As P-D-283: Products asks only `service_read` in the named tenant. Whether one assignment at the platform root reaches every seller is the decision point's.
+- **The tests.** `infra/derived_read_tests.rs`:
+  - `a_caller_of_the_tenant_reads_the_stored_version_on_sku_read`.
+  - `a_service_principal_of_another_tenant_reads_on_one_sku_service_read_decision`: both subject types.
+  - `a_service_read_without_the_grant_at_the_seller_is_refused`: a root assignment, and a role that names only `read`.
+  - `other_callers_are_refused_before_the_pdp_or_keep_sku_read`.
+  - `the_named_tenant_is_pinned`.
+  - `a_corrupt_row_is_500_and_an_unavailable_store_or_pdp_503`.
+  - `the_hubs_declaration_read_is_products_after_the_gears_init`.
+
+**Source:** Rating, 2026-12-17 (rating's `cpt-cf-bss-rating-upreq-products-derived-declaration-read`, read as one platform service principal homed at the platform root). Extends P-D-283. Amends P-D-265 for this read. Twin of pricing D-567.

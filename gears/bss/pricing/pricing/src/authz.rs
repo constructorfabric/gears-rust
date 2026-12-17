@@ -40,9 +40,10 @@ pub mod actions {
     pub const SUBMIT: &str = "submit";
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
-    /// A service principal's read of one acceptance receipt, or fulfilment check of it, in an
-    /// explicit tenant's catalog, with that catalog tenant as the decision's context tenant
-    /// (D-555).
+    /// A platform service principal's read in an explicit tenant's catalog, which is not its
+    /// own, with that catalog tenant as the decision's context tenant: one acceptance receipt or
+    /// its fulfilment check (D-555), and one price or one revision's resolve of the read contract
+    /// (D-567). Each resource registers its own `service_read` permission.
     pub const SERVICE_READ: &str = "service_read";
 }
 /// Resource descriptors retain tenant and resource constraints.

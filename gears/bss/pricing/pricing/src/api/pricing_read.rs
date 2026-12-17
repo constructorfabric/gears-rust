@@ -47,6 +47,10 @@ impl PricingReadProvider {
     pub fn new(state: Arc<AuthoringState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
+    /// The `read` gate of a single-resource read at the caller's own tenant (D-523), for every
+    /// caller: `current_revision`, the new-sale check's plan and price reads, and the fulfilment
+    /// check's price reads off its service path (on it, the receipt's scope reads them, D-555).
+    /// `price` and `resolve` ask [`Self::read_scope`], which adds the service read path (D-567).
     pub(crate) async fn scope(
         &self,
         ctx: &SecurityContext,
@@ -66,13 +70,40 @@ impl PricingReadProvider {
             Some(ResourceRef(id)),
         )
         .await
-        .map_err(|e| {
-            if resource.name() == resource_types::PRICE.name() {
-                pricing_reads::price_denied(e)
-            } else {
-                pricing_reads::plan_denied(e)
-            }
-        })
+        .map_err(|e| read_denied(resource, e))
+    }
+    /// The gate of the two reads a platform service principal makes in a seller's catalog,
+    /// `price` (`price`) and `resolve` (`plan`), D-567.
+    ///
+    /// A caller of the catalog's tenant, and any caller that is not a platform service subject,
+    /// asks `read` through [`Self::scope`] (D-523), unchanged. A platform service subject of
+    /// another tenant ([`service_read_path`]) takes the service read path instead: one decision on
+    /// `resource × service_read`, with `tenant` as the decision's context tenant under `RootOnly`
+    /// and as the single target, with the resource's id ([`authz::service_access_scope`]). The
+    /// scope must hold `tenant`, else the read is refused. The read then filters by that scope and
+    /// `tenant`, as every read does. Nothing is trusted in-process: the subject type only chose
+    /// this question, and a role that names only `read` does not reach it.
+    async fn read_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Uuid,
+    ) -> Result<AccessScope, CanonicalError> {
+        authenticate(ctx)?;
+        if !service_read_path(ctx, tenant) {
+            return self.scope(ctx, tenant, resource, id).await;
+        }
+        authz::service_access_scope(
+            &self.enforcer,
+            ctx,
+            resource,
+            actions::SERVICE_READ,
+            OwnerTenant(tenant),
+            ResourceRef(id),
+        )
+        .await
+        .map_err(|e| read_denied(resource, e))
     }
     /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
     /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
@@ -95,6 +126,27 @@ impl PricingReadProvider {
         .map_err(pricing_reads::plan_denied)
     }
 }
+/// Whether a read of `tenant`'s catalog by `ctx` takes the service read path (D-567): the caller
+/// is a platform service subject ([`authz::is_service_subject`]) homed in another tenant. A
+/// service subject of the catalog's own tenant keeps the `read` gate there, as every caller of
+/// that tenant does (D-523). A nil subject, subject tenant or catalog tenant never takes the path:
+/// it keeps the `read` gate, which refuses it.
+fn service_read_path(ctx: &SecurityContext, tenant: Uuid) -> bool {
+    authz::is_service_subject(ctx)
+        && !ctx.subject_id().is_nil()
+        && !ctx.subject_tenant_id().is_nil()
+        && !tenant.is_nil()
+        && ctx.subject_tenant_id() != tenant
+}
+/// A refused gate of a single-resource read, as the resource it asked about: `price` for a price,
+/// `plan` for a revision or a plan. An unreachable PDP stays 503.
+fn read_denied(resource: &ResourceType, error: authz::AuthzError) -> CanonicalError {
+    if resource.name() == resource_types::PRICE.name() {
+        pricing_reads::price_denied(error)
+    } else {
+        pricing_reads::plan_denied(error)
+    }
+}
 /// Every read refuses a caller with no authenticated subject before it asks the PDP.
 fn authenticate(ctx: &SecurityContext) -> Result<(), CanonicalError> {
     if support::authenticated(ctx) {
@@ -113,7 +165,7 @@ impl PricingReadV1 for PricingReadProvider {
         query: PriceQuery,
     ) -> Result<ImmutablePrice, CanonicalError> {
         let scope = self
-            .scope(
+            .read_scope(
                 ctx,
                 query.catalog.tenant_id,
                 &resource_types::PRICE,
@@ -135,8 +187,11 @@ impl PricingReadV1 for PricingReadProvider {
         ctx: &SecurityContext,
         query: ResolveQuery,
     ) -> Result<ResolvedBindings, CanonicalError> {
+        // On the service read path the SKU versions and the tenant settings are still read as
+        // pricing's system actor for the catalog's tenant (D-424, D-557): no grant of the caller's
+        // is needed in Products or in the Settings Service.
         let scope = self
-            .scope(
+            .read_scope(
                 ctx,
                 query.catalog.tenant_id,
                 &resource_types::PLAN,

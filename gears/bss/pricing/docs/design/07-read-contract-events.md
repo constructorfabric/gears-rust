@@ -126,7 +126,10 @@ Every query carries `catalog: CatalogRef { tenant_id }`. This is the target cata
 assertion of permission or a replacement for the caller's tenant. The provider authenticates the
 context and obtains PDP constraints for `plan:read` (resolve/current revision) or `price:read`.
 The gate checks the explicit catalog tenant against those constraints; unknown/nonapproved/foreign
-price IDs disclose no price. A system-looking subject has no authorization bypass. Configured PDP
+price IDs disclose no price. A platform service subject homed in another tenant takes the service
+read path on `resolve` and `price` instead (D-567): one decision on `plan:service_read` or
+`price:service_read` with the catalog tenant as the decision's context tenant, whose scope must hold
+that tenant; `current_revision` and the two plan lists keep `plan:read` at the caller's tenant. A system-looking subject has no authorization bypass. Configured PDP
 or Products unavailability remains 503; definite Products denials retain their canonical error.
 
 `ResolveQuery` names revision, date, optional item and `PricePin { item_id, dimension_value,
