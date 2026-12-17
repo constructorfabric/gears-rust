@@ -60,7 +60,7 @@ What the person told an agent comes as `The person said`, with the recent conver
 A fact candidate is a fact a connector found about the person, with its own `confidence`.
 
 - Add what the candidate states, as the node or link that fits its `fact_type` and its `claim`. Never add anything beyond the candidate.
-- The candidate is about the person, who is the `me` node. Never add `me` for a candidate. When the profile has no `me`, add the other nodes the claim names, with no link to the person.
+- The candidate is about the person, who is the `me` node, but its value can name other people. Add `me` for a candidate only when its field describes the person themself (`bio`, `current_job_title`, `linkedin_headline`) and the value gives the person's name. A fact about anything else (an affiliation, a board, an award, the news) adds that thing, linked to `me` only when the profile holds `me`.
 - Never remove or replace a node because of a candidate.
 - The step's confidence is at most the candidate's `confidence`.
 
