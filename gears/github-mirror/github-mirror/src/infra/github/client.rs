@@ -3071,10 +3071,8 @@ impl GithubPort for GithubClient {
         // `since`, so the bound is applied here: once a whole page sits
         // below the watermark, every later page does too and the walk
         // moves on to the next stage.
-        let all_older_than_last_sync = !records.is_empty()
-            && records
-                .iter()
-                .all(|p| older_than(&p.updated_at, stop_at));
+        let all_older_than_last_sync =
+            !records.is_empty() && records.iter().all(|p| older_than(&p.updated_at, stop_at));
         listing.pull_requests = records
             .into_iter()
             .filter(|p| within_since(&p.state, &p.updated_at, options.since))

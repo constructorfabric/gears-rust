@@ -496,7 +496,10 @@ async fn phases_drain_in_order_with_three_tasks_in_flight() {
 #[tokio::test(start_paused = true)]
 async fn above_the_backlog_bound_refinement_still_fills_every_lane() {
     let per_index = usize::try_from(BACKPRESSURE_HIGH).unwrap();
-    let worker = Arc::new(ScriptedWorker::new(per_index, None));
+    let worker = Arc::new(ScriptedWorker::new(
+        per_index,
+        Some(Duration::from_millis(1)),
+    ));
     let runner = runner_over(Arc::clone(&worker), 3, CancellationToken::new());
 
     let report = runner.run().await;
