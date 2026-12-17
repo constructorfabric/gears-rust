@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use strum::IntoEnumIterator;
@@ -179,9 +179,6 @@ pub struct IssueListing {
     pub comments: Vec<CommentRecord>,
     pub issue_events: Vec<IssueEventRecord>,
     pub contributors: Vec<ContributorRecord>,
-    /// The validator page one of the issues listing carried, for the next
-    /// sweep to compare against.
-    pub page1_etag: Option<String>,
     pub stage_etag: Option<(String, String)>,
     /// Page one of the listing this call reached matched the validator the
     /// caller passed, so that listing was skipped and every vector above is
@@ -197,15 +194,6 @@ pub struct IssueListing {
     /// as `page_from` to get the page after this one.
     pub next_url: Option<String>,
     pub after_next_url: Option<String>,
-}
-
-/// Which per-issue sub-resources a refinement should fetch, decided by the
-/// collection scope and the issue's state.
-#[domain_model]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct IssueDetailWants {
-    pub reactions: bool,
-    pub timeline: bool,
 }
 
 /// The per-issue sub-resources: reactions and the timeline.
@@ -225,9 +213,6 @@ pub struct PullListing {
     pub pull_requests: Vec<PullRequestRecord>,
     pub review_comments: Vec<ReviewCommentRecord>,
     pub contributors: Vec<ContributorRecord>,
-    /// The validator page one of the pull-request listing carried, for the
-    /// next sweep to compare against.
-    pub page1_etag: Option<String>,
     pub stage_etag: Option<(String, String)>,
     /// Page one of the listing this call reached matched the validator the
     /// caller passed, so that listing was skipped and every vector above is
@@ -273,9 +258,7 @@ pub struct CommitListing {
     pub commits: Vec<CommitRecord>,
     pub commit_comments: Vec<CommitCommentRecord>,
     pub contributors: Vec<ContributorRecord>,
-    /// The validator page one of the commits listing carried, for the next
-    /// sweep to compare against.
-    pub page1_etag: Option<String>,
+    pub stage_etag: Option<(String, String)>,
     pub head_sha: Option<String>,
     /// Page one matched the validator the caller passed, so no page was
     /// walked and every vector above is empty.
@@ -323,7 +306,7 @@ pub struct MetadataListing {
 
 /// The GitHub Actions listings: workflows, workflow runs, deployments and
 /// artifacts. Jobs are only reachable per run, so they come from
-/// [`GithubPort::refine_workflow_run`].
+/// [`GithubPort::get_workflow_run_jobs`].
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ActionsListing {
@@ -382,42 +365,9 @@ pub struct RepoRef<'a> {
     pub repo_id: i64,
 }
 
-/// Where a paged listing picks up: the bound below which entities are too
-/// old to fetch, the validator page one carried last time, and the page to
-/// continue from (`None` starts at page one).
-#[domain_model]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ListCursor<'a> {
-    pub updated_after: Option<DateTime<Utc>>,
-    pub page1_etag: Option<&'a str>,
-    pub stage_etags: Option<&'a BTreeMap<String, String>>,
-    pub last_head_sha: Option<&'a str>,
-    pub page_from: Option<&'a str>,
-}
-
 /// Outbound port to GitHub's REST API (implemented in `infra/github`).
-///
-/// One method per sync task: the listings an Indexing task walks, and the
-/// per-entity detail a Refinement task fetches. A method for an object type
-/// the scope switched off returns an empty value without a GitHub call - the
-/// point of the scope is the request budget, not the size of the result.
-///
-/// The issue, pull-request and commit listings are served one page per call
-/// so a repository of any size is never held in memory whole (PRD
-/// `fr-memory-efficiency`). A call with no `page_from` serves the first
-/// page; each result says in `next_url` where to continue from, and `None` there
-/// means the family has been walked to its end. Completeness flags are reported on the
-/// page that finishes each listing, and `swept_to_end` on the last page.
 #[async_trait]
 pub trait GithubPort: Send + Sync {
-    /// The repository itself (Discovery).
-    async fn fetch_repository_metadata(
-        &self,
-        owner: &str,
-        name: &str,
-        options: &FetchOptions,
-    ) -> Result<RepoRecord, DomainError>;
-
     async fn wait_for_answer_room(
         &self,
         _requests: u32,
@@ -425,82 +375,6 @@ pub trait GithubPort: Send + Sync {
     ) -> Result<(), DomainError> {
         Ok(())
     }
-
-    async fn list_issues(
-        &self,
-        repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
-        options: &FetchOptions,
-    ) -> Result<IssueListing, DomainError>;
-
-    async fn refine_issue(
-        &self,
-        repo: RepoRef<'_>,
-        number: i64,
-        wants: IssueDetailWants,
-        options: &FetchOptions,
-    ) -> Result<IssueDetail, DomainError>;
-
-    async fn list_pull_requests(
-        &self,
-        repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
-        options: &FetchOptions,
-    ) -> Result<PullListing, DomainError>;
-
-    async fn list_pull_request_comments(
-        &self,
-        _repo: RepoRef<'_>,
-        _cursor: ListCursor<'_>,
-        _options: &FetchOptions,
-    ) -> Result<PullListing, DomainError> {
-        Ok(PullListing {
-            swept_to_end: true,
-            ..PullListing::default()
-        })
-    }
-
-    async fn refine_pull_request(
-        &self,
-        repo: RepoRef<'_>,
-        number: i64,
-        options: &FetchOptions,
-    ) -> Result<PullDetail, DomainError>;
-
-    async fn list_commits(
-        &self,
-        repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
-        options: &FetchOptions,
-    ) -> Result<CommitListing, DomainError>;
-
-    /// `with_ci` adds the commit's statuses and check runs.
-    async fn refine_commit(
-        &self,
-        repo: RepoRef<'_>,
-        sha: &str,
-        with_ci: bool,
-        options: &FetchOptions,
-    ) -> Result<CommitDetail, DomainError>;
-
-    async fn list_metadata(
-        &self,
-        repo: RepoRef<'_>,
-        options: &FetchOptions,
-    ) -> Result<MetadataListing, DomainError>;
-
-    async fn list_actions(
-        &self,
-        repo: RepoRef<'_>,
-        options: &FetchOptions,
-    ) -> Result<ActionsListing, DomainError>;
-
-    async fn refine_workflow_run(
-        &self,
-        repo: RepoRef<'_>,
-        run_id: i64,
-        options: &FetchOptions,
-    ) -> Result<Vec<WorkflowJobRecord>, DomainError>;
 
     /// Drop cached responses for one owner, or one `owner/name` repository,
     /// and report how many entries went (DESIGN §4 `clear_cache`). `repo_ids`
@@ -548,4 +422,207 @@ pub trait GithubPort: Send + Sync {
     /// # Errors
     /// `Internal` when GitHub cannot be reached or answers something else.
     async fn rate_limit(&self) -> Result<Vec<RateLimitQuota>, DomainError>;
+
+    async fn get_issues_page(
+        &self,
+        repo: RepoRef<'_>,
+        state: &str,
+        since: Option<DateTime<Utc>>,
+        next_url: Option<&str>,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError>;
+
+    async fn get_issue_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<DateTime<Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError>;
+
+    async fn get_issue_events_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError>;
+
+    async fn get_pull_requests_page(
+        &self,
+        repo: RepoRef<'_>,
+        state: &str,
+        since: Option<DateTime<Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError>;
+
+    async fn get_pull_request_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<DateTime<Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError>;
+
+    async fn get_commits_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<DateTime<Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError>;
+
+    async fn get_commit_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError>;
+
+    async fn get_comparison_page(
+        &self,
+        repo: RepoRef<'_>,
+        base: &str,
+        head: &str,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<Option<CommitListing>, DomainError>;
+
+    async fn get_labels(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<LabelRecord>, DomainError>;
+
+    async fn get_milestones(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<MilestoneRecord>, DomainError>;
+
+    async fn get_releases(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ReleaseRecord>, DomainError>;
+
+    async fn get_branches(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<BranchRecord>, DomainError>;
+
+    async fn get_tags(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<TagRecord>, DomainError>;
+
+    async fn get_workflows(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRecord>, DomainError>;
+
+    async fn get_newest_workflow_runs(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRunRecord>, DomainError>;
+
+    async fn get_deployments(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<DeploymentRecord>, DomainError>;
+
+    async fn get_newest_artifacts(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ArtifactRecord>, DomainError>;
+
+    async fn get_issue_reactions(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<IssueReactionRecord>, DomainError>;
+
+    async fn get_issue_timeline(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<IssueTimelineEventRecord>, DomainError>;
+
+    async fn get_pull_request(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError>;
+
+    async fn get_pull_request_reviews(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError>;
+
+    async fn get_pull_request_files(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestFileRecord>, DomainError>;
+
+    async fn get_pull_request_commits(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestCommitRecord>, DomainError>;
+
+    async fn get_review_threads(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError>;
+
+    async fn get_commit(
+        &self,
+        repo: RepoRef<'_>,
+        sha: &str,
+        options: &FetchOptions,
+    ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError>;
+
+    async fn get_commit_statuses(
+        &self,
+        repo: RepoRef<'_>,
+        sha: &str,
+        options: &FetchOptions,
+    ) -> Result<Vec<CommitStatusRecord>, DomainError>;
+
+    async fn get_commit_check_runs(
+        &self,
+        repo: RepoRef<'_>,
+        sha: &str,
+        options: &FetchOptions,
+    ) -> Result<Vec<CheckRunRecord>, DomainError>;
+
+    async fn get_workflow_run_jobs(
+        &self,
+        repo: RepoRef<'_>,
+        run_id: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowJobRecord>, DomainError>;
+
+    async fn get_repository(
+        &self,
+        owner: &str,
+        name: &str,
+        options: &FetchOptions,
+    ) -> Result<RepoRecord, DomainError>;
 }

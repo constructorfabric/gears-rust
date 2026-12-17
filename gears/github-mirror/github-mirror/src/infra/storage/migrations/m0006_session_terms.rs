@@ -9,6 +9,18 @@ pub struct Migration;
 const SESSIONS: &str = "gm_sync_sessions";
 const RUN_STATUS: &str = "gm_repo_sync_status";
 const SESSIONS_BY_REPO: &str = "idx_gm_sync_sessions_tenant_repo_created";
+const WATERMARKS: &str = "gm_sync_watermarks";
+const PAGE1_ETAG: &str = "page1_etag";
+
+fn page1_etag_type(backend: DatabaseBackend) -> Result<&'static str, DbErr> {
+    match backend {
+        DatabaseBackend::Postgres | DatabaseBackend::MySql => Ok("VARCHAR(255)"),
+        DatabaseBackend::Sqlite => Ok("TEXT"),
+        other => Err(DbErr::Custom(format!(
+            "migration has no DDL for database backend {other:?}"
+        ))),
+    }
+}
 
 fn session_columns(backend: DatabaseBackend) -> Result<[(&'static str, &'static str); 4], DbErr> {
     match backend {
@@ -153,10 +165,17 @@ impl MigrationTrait for Migration {
                 )
                 .await?;
         }
-        Ok(())
+        drop_column(manager, WATERMARKS, PAGE1_ETAG).await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        add_column(
+            manager,
+            WATERMARKS,
+            PAGE1_ETAG,
+            page1_etag_type(manager.get_database_backend())?,
+        )
+        .await?;
         run_schema(manager, POSTGRES, MYSQL, SQLITE).await?;
         let same_repo = "s.tenant_id = r.tenant_id AND s.repo_full_name = r.repo_full_name";
         let accepted = "(s.status <> 'failed' OR s.started_at IS NOT NULL)";

@@ -2,11 +2,14 @@
 
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    CommitListing, FetchOptions, FetchedRepository, ForceMode, GithubPort, IssueDetailWants,
-    IssueListing, ListCursor, Listing, ListingCompleteness, PullListing, RepoRef,
+    ActionsListing, CommitListing, FetchOptions, FetchedRepository, ForceMode, GithubPort,
+    IssueListing, Listing, ListingCompleteness, MetadataListing, PullDetail, PullListing, RepoRef,
 };
 use github_mirror::domain::ports::telemetry_sink::TelemetrySink;
-use github_mirror::domain::repo::ContributorRecord;
+use github_mirror::domain::repo::{
+    CheckRunRecord, CommitFileRecord, CommitRecord, CommitStatusRecord, ContributorRecord,
+    IssueReactionRecord, IssueRecord, IssueTimelineEventRecord,
+};
 use github_mirror::domain::scope::{CollectionMode, ScopeConfig};
 use github_mirror::domain::sync::{SessionTelemetry, TelemetryLine};
 use github_mirror::infra::github::cache::{CacheKey, CachedResponse, HttpCache};
@@ -476,106 +479,165 @@ fn full_scope() -> ScopeConfig {
     scope
 }
 
-/// Everything the sync's tasks would fetch for one repository, gathered into
-/// the one-value shape these tests assert on: the port is called the way the
-/// phases call it — listings first, then one refinement per entity.
+fn absorb_issue_page(all: &mut IssueListing, page: IssueListing) {
+    all.complete.absorb(&page.complete);
+    all.issues.extend(page.issues);
+    all.comments.extend(page.comments);
+    all.issue_events.extend(page.issue_events);
+    all.contributors.extend(page.contributors);
+    all.swept_to_end |= page.swept_to_end;
+    if all.stage_etag.is_none() {
+        all.stage_etag = page.stage_etag;
+    }
+}
+
+async fn walk_issue_pages(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    state: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    options: &FetchOptions,
+    all: &mut IssueListing,
+) -> Result<(), DomainError> {
+    let mut next_url: Option<String> = None;
+    loop {
+        let mut page = client
+            .get_issues_page(repo, state, since, next_url.as_deref(), options)
+            .await?;
+        next_url = page.next_url.take();
+        absorb_issue_page(all, page);
+        if next_url.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 /// Every page of the issue family, merged, the way the worker's loop sees it.
-#[allow(clippy::too_many_arguments)]
 async fn walk_issues(
     client: &GithubClient,
     owner: &str,
     name: &str,
     repo_id: i64,
     updated_after: Option<chrono::DateTime<chrono::Utc>>,
-    page1_etag: Option<&str>,
     options: &FetchOptions,
 ) -> Result<IssueListing, DomainError> {
+    let repo = RepoRef {
+        owner,
+        name,
+        repo_id,
+    };
+    let stop_at = updated_after.max(options.since);
     let mut all = IssueListing::default();
-    let mut page_from: Option<String> = None;
+    walk_issue_pages(client, repo, "all", stop_at, options, &mut all).await?;
+    if options.since > updated_after {
+        walk_issue_pages(client, repo, "open", updated_after, options, &mut all).await?;
+    }
+    let mut page_number = 1;
     loop {
         let page = client
-            .list_issues(
-                RepoRef {
-                    owner,
-                    name,
-                    repo_id,
-                },
-                ListCursor {
-                    updated_after,
-                    page1_etag,
-                    stage_etags: None,
-                    last_head_sha: None,
-                    page_from: page_from.as_deref(),
-                },
-                options,
-            )
+            .get_issue_comments_page(repo, stop_at, page_number, options)
             .await?;
-        all.complete.absorb(&page.complete);
-        all.issues.extend(page.issues);
-        all.comments.extend(page.comments);
-        all.issue_events.extend(page.issue_events);
-        all.contributors.extend(page.contributors);
-        all.swept_to_end |= page.swept_to_end;
-        all.unchanged |= page.unchanged;
-        if all.page1_etag.is_none() {
-            all.page1_etag = page.page1_etag;
+        let last_page = page.swept_to_end;
+        absorb_issue_page(&mut all, page);
+        if last_page {
+            break;
         }
-        match page.next_url {
-            Some(next) => page_from = Some(next),
-            None => return Ok(all),
+        page_number += 1;
+    }
+    page_number = 1;
+    loop {
+        let page = client
+            .get_issue_events_page(repo, page_number, options)
+            .await?;
+        let all_older = !page.issue_events.is_empty()
+            && page
+                .issue_events
+                .iter()
+                .all(|e| stop_at.is_some_and(|bound| instant(&e.created_at) < bound));
+        let last_page = page.swept_to_end || all_older;
+        absorb_issue_page(&mut all, page);
+        if last_page {
+            return Ok(all);
         }
+        page_number += 1;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn absorb_pull_page(all: &mut PullListing, page: PullListing) {
+    all.complete.absorb(&page.complete);
+    all.pull_requests.extend(page.pull_requests);
+    all.review_comments.extend(page.review_comments);
+    all.contributors.extend(page.contributors);
+    all.swept_to_end |= page.swept_to_end;
+    if all.stage_etag.is_none() {
+        all.stage_etag = page.stage_etag;
+    }
+}
+
+async fn walk_pull_pages(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    state: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    options: &FetchOptions,
+    all: &mut PullListing,
+) -> Result<(), DomainError> {
+    let mut page_number = 1;
+    loop {
+        let page = client
+            .get_pull_requests_page(repo, state, since, page_number, options)
+            .await?;
+        let last_page = page.swept_to_end;
+        absorb_pull_page(all, page);
+        if last_page {
+            return Ok(());
+        }
+        page_number += 1;
+    }
+}
+
 async fn walk_pulls(
     client: &GithubClient,
     owner: &str,
     name: &str,
     repo_id: i64,
     updated_after: Option<chrono::DateTime<chrono::Utc>>,
-    page1_etag: Option<&str>,
     options: &FetchOptions,
 ) -> Result<PullListing, DomainError> {
+    let repo = RepoRef {
+        owner,
+        name,
+        repo_id,
+    };
+    let stop_at = updated_after.max(options.since);
     let mut all = PullListing::default();
-    for comments in [false, true] {
-        let mut page_from: Option<String> = None;
-        loop {
-            let repo = RepoRef {
-                owner,
-                name,
-                repo_id,
-            };
-            let cursor = ListCursor {
-                updated_after,
-                page1_etag,
-                stage_etags: None,
-                last_head_sha: None,
-                page_from: page_from.as_deref(),
-            };
-            let page = if comments {
-                client
-                    .list_pull_request_comments(repo, cursor, options)
-                    .await?
-            } else {
-                client.list_pull_requests(repo, cursor, options).await?
-            };
-            all.complete.absorb(&page.complete);
-            all.pull_requests.extend(page.pull_requests);
-            all.review_comments.extend(page.review_comments);
-            all.contributors.extend(page.contributors);
-            all.swept_to_end |= page.swept_to_end;
-            all.unchanged |= page.unchanged;
-            if all.page1_etag.is_none() {
-                all.page1_etag = page.page1_etag;
-            }
-            match page.next_url {
-                Some(next) => page_from = Some(next),
-                None => break,
-            }
-        }
+    walk_pull_pages(client, repo, "all", stop_at, options, &mut all).await?;
+    if options.since > updated_after {
+        walk_pull_pages(client, repo, "open", updated_after, options, &mut all).await?;
     }
-    Ok(all)
+    let mut page_number = 1;
+    loop {
+        let page = client
+            .get_pull_request_comments_page(repo, stop_at, page_number, options)
+            .await?;
+        let last_page = page.swept_to_end;
+        absorb_pull_page(&mut all, page);
+        if last_page {
+            return Ok(all);
+        }
+        page_number += 1;
+    }
+}
+
+fn absorb_commit_page(all: &mut CommitListing, page: CommitListing) {
+    all.complete.absorb(&page.complete);
+    all.commits.extend(page.commits);
+    all.commit_comments.extend(page.commit_comments);
+    all.contributors.extend(page.contributors);
+    all.swept_to_end |= page.swept_to_end;
+    if all.stage_etag.is_none() {
+        all.stage_etag = page.stage_etag;
+    }
 }
 
 async fn walk_commits(
@@ -584,80 +646,110 @@ async fn walk_commits(
     name: &str,
     repo_id: i64,
     updated_after: Option<chrono::DateTime<chrono::Utc>>,
-    page1_etag: Option<&str>,
     options: &FetchOptions,
 ) -> Result<CommitListing, DomainError> {
+    let repo = RepoRef {
+        owner,
+        name,
+        repo_id,
+    };
     let mut all = CommitListing::default();
-    let mut page_from: Option<String> = None;
+    let mut page_number = 1;
     loop {
         let page = client
-            .list_commits(
-                RepoRef {
-                    owner,
-                    name,
-                    repo_id,
-                },
-                ListCursor {
-                    updated_after,
-                    page1_etag,
-                    stage_etags: None,
-                    last_head_sha: None,
-                    page_from: page_from.as_deref(),
-                },
-                options,
-            )
+            .get_commits_page(repo, updated_after, page_number, options)
             .await?;
-        all.complete.absorb(&page.complete);
-        all.commits.extend(page.commits);
-        all.commit_comments.extend(page.commit_comments);
-        all.contributors.extend(page.contributors);
-        all.swept_to_end |= page.swept_to_end;
-        all.unchanged |= page.unchanged;
-        if all.page1_etag.is_none() {
-            all.page1_etag = page.page1_etag;
+        let last_page = page.swept_to_end;
+        absorb_commit_page(&mut all, page);
+        if last_page {
+            break;
         }
-        match page.next_url {
-            Some(next) => page_from = Some(next),
-            None => return Ok(all),
+        page_number += 1;
+    }
+    page_number = 1;
+    loop {
+        let page = client
+            .get_commit_comments_page(repo, page_number, options)
+            .await?;
+        let last_page = page.swept_to_end;
+        absorb_commit_page(&mut all, page);
+        if last_page {
+            return Ok(all);
         }
+        page_number += 1;
     }
 }
 
+async fn fetch_pull_detail(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    number: i64,
+    options: &FetchOptions,
+) -> Result<PullDetail, DomainError> {
+    let (mut pull_request, declared) = client.get_pull_request(repo, number, options).await?;
+    let (reviews, contributors) = client
+        .get_pull_request_reviews(repo, number, options)
+        .await?;
+    let files = client.get_pull_request_files(repo, number, options).await?;
+    if pull_request.lines_added == 0 {
+        pull_request.lines_added = files.iter().map(|f| f.additions).sum();
+    }
+    if pull_request.lines_removed == 0 {
+        pull_request.lines_removed = files.iter().map(|f| f.deletions).sum();
+    }
+    let commits = client
+        .get_pull_request_commits(repo, number, options)
+        .await?;
+    let (review_threads, review_threads_complete) =
+        client.get_review_threads(repo, number, options).await?;
+    Ok(PullDetail {
+        pull_request,
+        reviews,
+        files,
+        commits,
+        review_threads,
+        review_threads_complete,
+        declared,
+        contributors,
+    })
+}
+
+/// Everything the sync's tasks would fetch for one repository, gathered into
+/// the one-value shape these tests assert on: the port is called the way the
+/// phases call it — listings first, then one refinement per entity.
 async fn fetch_repository(
     client: &GithubClient,
     owner: &str,
     name: &str,
     options: &FetchOptions,
 ) -> Result<FetchedRepository, DomainError> {
-    let repository = client
-        .fetch_repository_metadata(owner, name, options)
-        .await?;
+    let repository = client.get_repository(owner, name, options).await?;
     let repo_id = repository.id;
+    let repo = RepoRef {
+        owner,
+        name,
+        repo_id,
+    };
+    let objects = options.scope.objects;
     let collection = options.scope.collection;
 
-    let issues = walk_issues(client, owner, name, repo_id, None, None, options).await?;
-    let pulls = walk_pulls(client, owner, name, repo_id, None, None, options).await?;
-    let commits = walk_commits(client, owner, name, repo_id, None, None, options).await?;
-    let meta = client
-        .list_metadata(
-            RepoRef {
-                owner,
-                name,
-                repo_id,
-            },
-            options,
-        )
-        .await?;
-    let actions = client
-        .list_actions(
-            RepoRef {
-                owner,
-                name,
-                repo_id,
-            },
-            options,
-        )
-        .await?;
+    let issues = if objects.issues {
+        walk_issues(client, owner, name, repo_id, None, options).await?
+    } else {
+        IssueListing::default()
+    };
+    let pulls = if objects.pull_requests {
+        walk_pulls(client, owner, name, repo_id, None, options).await?
+    } else {
+        PullListing::default()
+    };
+    let commits = if objects.commits {
+        walk_commits(client, owner, name, repo_id, None, options).await?
+    } else {
+        CommitListing::default()
+    };
+    let meta = fetch_metadata(client, repo, options).await?;
+    let actions = fetch_actions(client, repo, options).await?;
 
     let mut complete = ListingCompleteness::none();
     for part in [
@@ -673,47 +765,14 @@ async fn fetch_repository(
     people.extend(pulls.contributors);
     people.extend(commits.contributors);
 
-    let (mut issue_reactions, mut issue_timeline) = (Vec::new(), Vec::new());
-    for issue in &issues.issues {
-        let open = issue.state == "open";
-        let wants = IssueDetailWants {
-            reactions: collection.reactions.includes(open),
-            timeline: collection.timeline.includes(open),
-        };
-        if !(wants.reactions || wants.timeline) {
-            continue;
-        }
-        let detail = client
-            .refine_issue(
-                RepoRef {
-                    owner,
-                    name,
-                    repo_id,
-                },
-                issue.number,
-                wants,
-                options,
-            )
-            .await?;
-        issue_reactions.extend(detail.reactions);
-        issue_timeline.extend(detail.timeline.into_iter().flatten());
-    }
+    let (issue_reactions, issue_timeline) =
+        fetch_issue_details(client, repo, &issues.issues, options).await?;
 
     let mut pull_requests = Vec::new();
     let (mut reviews, mut pull_request_files, mut pull_request_commits, mut review_threads) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for pull in &pulls.pull_requests {
-        let detail = client
-            .refine_pull_request(
-                RepoRef {
-                    owner,
-                    name,
-                    repo_id,
-                },
-                pull.number,
-                options,
-            )
-            .await?;
+        let detail = fetch_pull_detail(client, repo, pull.number, options).await?;
         pull_requests.push(detail.pull_request);
         reviews.extend(detail.reviews);
         pull_request_files.extend(detail.files);
@@ -723,44 +782,13 @@ async fn fetch_repository(
     }
 
     let with_ci = collection.actions != CollectionMode::None;
-    let mut commit_records = Vec::new();
-    let (mut commit_files, mut commit_statuses, mut check_runs) =
-        (Vec::new(), Vec::new(), Vec::new());
-    for commit in &commits.commits {
-        let detail = client
-            .refine_commit(
-                RepoRef {
-                    owner,
-                    name,
-                    repo_id,
-                },
-                &commit.sha,
-                with_ci,
-                options,
-            )
-            .await?;
-        commit_records.push(detail.commit);
-        commit_files.extend(detail.files);
-        commit_statuses.extend(detail.statuses);
-        check_runs.extend(detail.check_runs);
-    }
+    let commit_details =
+        fetch_commit_details(client, repo, &commits.commits, with_ci, options).await?;
 
     let mut workflow_jobs = Vec::new();
     if with_ci {
         for run in &actions.workflow_runs {
-            workflow_jobs.extend(
-                client
-                    .refine_workflow_run(
-                        RepoRef {
-                            owner,
-                            name,
-                            repo_id,
-                        },
-                        run.id,
-                        options,
-                    )
-                    .await?,
-            );
+            workflow_jobs.extend(client.get_workflow_run_jobs(repo, run.id, options).await?);
         }
     }
 
@@ -769,7 +797,7 @@ async fn fetch_repository(
         complete,
         issues: issues.issues,
         pull_requests,
-        commits: commit_records,
+        commits: commit_details.records,
         comments: issues.comments,
         review_comments: pulls.review_comments,
         reviews,
@@ -781,18 +809,126 @@ async fn fetch_repository(
         workflow_runs: actions.workflow_runs,
         pull_request_files,
         tags: meta.tags,
-        commit_files,
+        commit_files: commit_details.files,
         review_threads,
         commit_comments: commits.commit_comments,
         issue_events: issues.issue_events,
         deployments: actions.deployments,
         pull_request_commits,
-        commit_statuses,
+        commit_statuses: commit_details.statuses,
         workflow_jobs,
         issue_reactions,
-        check_runs,
+        check_runs: commit_details.check_runs,
         issue_timeline,
     })
+}
+
+async fn fetch_metadata(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    options: &FetchOptions,
+) -> Result<MetadataListing, DomainError> {
+    let objects = options.scope.objects;
+    let mut meta = MetadataListing::default();
+    if objects.labels {
+        meta.labels = client.get_labels(repo, options).await?;
+        meta.complete.set(Listing::Labels, true);
+    }
+    if objects.milestones {
+        meta.milestones = client.get_milestones(repo, options).await?;
+        meta.complete.set(Listing::Milestones, true);
+    }
+    if objects.releases {
+        meta.releases = client.get_releases(repo, options).await?;
+        meta.complete.set(Listing::Releases, true);
+    }
+    if objects.branches {
+        meta.branches = client.get_branches(repo, options).await?;
+        meta.complete.set(Listing::Branches, true);
+        meta.tags = client.get_tags(repo, options).await?;
+        meta.complete.set(Listing::Tags, true);
+    }
+    Ok(meta)
+}
+
+async fn fetch_actions(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    options: &FetchOptions,
+) -> Result<ActionsListing, DomainError> {
+    if !options.scope.objects.github_actions {
+        return Ok(ActionsListing::default());
+    }
+    Ok(ActionsListing {
+        workflows: client.get_workflows(repo, options).await?,
+        workflow_runs: client.get_newest_workflow_runs(repo, options).await?,
+        deployments: client.get_deployments(repo, options).await?,
+        artifacts: client.get_newest_artifacts(repo, options).await?,
+    })
+}
+
+async fn fetch_issue_details(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    issues: &[IssueRecord],
+    options: &FetchOptions,
+) -> Result<(Vec<IssueReactionRecord>, Vec<IssueTimelineEventRecord>), DomainError> {
+    let collection = options.scope.collection;
+    let (mut reactions, mut timeline) = (Vec::new(), Vec::new());
+    for issue in issues {
+        let open = issue.state == "open";
+        if collection.reactions.includes(open) {
+            reactions.extend(
+                client
+                    .get_issue_reactions(repo, issue.number, options)
+                    .await?,
+            );
+        }
+        if collection.timeline.includes(open) {
+            timeline.extend(
+                client
+                    .get_issue_timeline(repo, issue.number, options)
+                    .await?,
+            );
+        }
+    }
+    Ok((reactions, timeline))
+}
+
+#[derive(Default)]
+struct CommitDetails {
+    records: Vec<CommitRecord>,
+    files: Vec<CommitFileRecord>,
+    statuses: Vec<CommitStatusRecord>,
+    check_runs: Vec<CheckRunRecord>,
+}
+
+async fn fetch_commit_details(
+    client: &GithubClient,
+    repo: RepoRef<'_>,
+    commits: &[CommitRecord],
+    with_ci: bool,
+    options: &FetchOptions,
+) -> Result<CommitDetails, DomainError> {
+    let mut details = CommitDetails::default();
+    for commit in commits {
+        let (record, files) = client.get_commit(repo, &commit.sha, options).await?;
+        details.records.push(record);
+        details.files.extend(files);
+        if with_ci {
+            details.statuses.extend(
+                client
+                    .get_commit_statuses(repo, &commit.sha, options)
+                    .await?,
+            );
+            details.check_runs.extend(
+                client
+                    .get_commit_check_runs(repo, &commit.sha, options)
+                    .await?,
+            );
+        }
+    }
+    Ok(details)
 }
 
 /// One record per person across families: roles unioned and sorted, the
@@ -1356,11 +1492,7 @@ async fn a_server_error_followed_by_success_is_retried() {
     let request = {
         let client = std::sync::Arc::clone(&client);
         let options = options.clone();
-        tokio::spawn(async move {
-            client
-                .fetch_repository_metadata("rust-lang", "rust", &options)
-                .await
-        })
+        tokio::spawn(async move { client.get_repository("rust-lang", "rust", &options).await })
     };
 
     wait_for_calls(&unavailable, 1).await;
@@ -1415,17 +1547,17 @@ async fn a_graphql_server_error_followed_by_success_is_retried() {
         let client = std::sync::Arc::clone(&client);
         let options = options.clone();
         tokio::spawn(async move {
-            client
-                .refine_pull_request(
-                    RepoRef {
-                        owner: "rust-lang",
-                        name: "rust",
-                        repo_id: 42,
-                    },
-                    13,
-                    &options,
-                )
-                .await
+            fetch_pull_detail(
+                &client,
+                RepoRef {
+                    owner: "rust-lang",
+                    name: "rust",
+                    repo_id: 42,
+                },
+                13,
+                &options,
+            )
+            .await
         })
     };
 
@@ -1489,7 +1621,7 @@ async fn a_redirect_to_another_host_is_refused() {
 
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
     let result = client
-        .fetch_repository_metadata("rust-lang", "rust", &opts(ScopeConfig::default()))
+        .get_repository("rust-lang", "rust", &opts(ScopeConfig::default()))
         .await;
 
     assert!(
@@ -1518,7 +1650,7 @@ async fn a_redirect_on_the_api_host_is_followed() {
 
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
     client
-        .fetch_repository_metadata("rust-lang", "old-name", &opts(ScopeConfig::default()))
+        .get_repository("rust-lang", "old-name", &opts(ScopeConfig::default()))
         .await
         .expect("a renamed repository answers with a redirect on the same host");
     renamed.assert_calls_async(1).await;
@@ -1798,11 +1930,11 @@ async fn every_call_leaves_a_telemetry_line_with_its_status_size_and_validator()
     };
 
     client
-        .fetch_repository_metadata("rust-lang", "rust", &options)
+        .get_repository("rust-lang", "rust", &options)
         .await
         .expect("first fetch");
     client
-        .fetch_repository_metadata("rust-lang", "rust", &options)
+        .get_repository("rust-lang", "rust", &options)
         .await
         .expect("second fetch");
 
@@ -1957,11 +2089,7 @@ async fn served_after_one_rate_limited_answer(server: &MockServer, limited: http
     let options = opts(ScopeConfig::default());
     let request = {
         let client = std::sync::Arc::clone(&client);
-        tokio::spawn(async move {
-            client
-                .fetch_repository_metadata("acme", "limited", &options)
-                .await
-        })
+        tokio::spawn(async move { client.get_repository("acme", "limited", &options).await })
     };
 
     wait_for_calls(&limited, 1).await;
@@ -2076,14 +2204,13 @@ async fn an_unchanged_first_page_stops_the_issue_sweep_before_page_two() {
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
     let options = opts(ScopeConfig::default());
 
-    let walked = walk_issues(&client, "rust-lang", "rust", 42, None, None, &options)
+    let walked = walk_issues(&client, "rust-lang", "rust", 42, None, &options)
         .await
         .expect("the first sweep must walk");
 
-    assert!(!walked.unchanged);
+    let stored = Some(("/issues".to_owned(), "W/\"issues-page-one\"".to_owned()));
     assert_eq!(
-        walked.page1_etag.as_deref(),
-        Some("W/\"issues-page-one\""),
+        walked.stage_etag, stored,
         "the sweep must carry page one's validator back for next time"
     );
     assert!(
@@ -2094,23 +2221,24 @@ async fn an_unchanged_first_page_stops_the_issue_sweep_before_page_two() {
     comments.assert_calls_async(1).await;
 
     let skipped = client
-        .list_issues(
+        .get_issues_page(
             RepoRef {
                 owner: "rust-lang",
                 name: "rust",
                 repo_id: 42,
             },
-            ListCursor {
-                page1_etag: Some("W/\"issues-page-one\""),
-                ..ListCursor::default()
-            },
+            "all",
+            None,
+            None,
             &options,
         )
         .await
         .expect("the second sweep must succeed");
 
-    assert!(skipped.unchanged, "page one's validator did not change");
-    assert!(skipped.issues.is_empty());
+    assert_eq!(
+        skipped.stage_etag, stored,
+        "page one's validator did not change, so the caller stops before page two"
+    );
     assert_eq!(
         first_page.calls_async().await,
         2,
@@ -2149,7 +2277,7 @@ async fn a_walk_bounded_by_the_watermark_is_swept_to_its_end_but_never_complete(
     let options = opts(ScopeConfig::default());
     let watermark = Some(instant("2026-08-19T23:55:00Z"));
 
-    let unbounded = walk_issues(&client, "rust-lang", "rust", 42, None, None, &options)
+    let unbounded = walk_issues(&client, "rust-lang", "rust", 42, None, &options)
         .await
         .expect("the unbounded walk must succeed");
     assert!(
@@ -2157,7 +2285,7 @@ async fn a_walk_bounded_by_the_watermark_is_swept_to_its_end_but_never_complete(
         "with no bound, a walk that ran out of pages saw every issue there is"
     );
 
-    let issues = walk_issues(&client, "rust-lang", "rust", 42, watermark, None, &options)
+    let issues = walk_issues(&client, "rust-lang", "rust", 42, watermark, &options)
         .await
         .expect("the bounded walk must succeed");
     assert!(issues.swept_to_end, "the bounded walk ran out of pages too");
@@ -2168,7 +2296,7 @@ async fn a_walk_bounded_by_the_watermark_is_swept_to_its_end_but_never_complete(
     );
     assert!(!issues.complete.is_complete(Listing::Comments));
 
-    let commits = walk_commits(&client, "rust-lang", "rust", 42, watermark, None, &options)
+    let commits = walk_commits(&client, "rust-lang", "rust", 42, watermark, &options)
         .await
         .expect("the bounded commits walk must succeed");
     assert!(commits.swept_to_end);
@@ -2188,7 +2316,8 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
             when.method("GET")
                 .path("/repos/rust-lang/rust/pulls")
                 .query_param("sort", "updated")
-                .query_param_exists("per_page");
+                .query_param_exists("per_page")
+                .query_param("page", "1");
             then.status(200)
                 .header("etag", "W/\"pulls-page-one\"")
                 .header("link", format!("<{pulls_page_two}>; rel=\"next\""))
@@ -2207,7 +2336,8 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
         .mock_async(|when, then| {
             when.method("GET")
                 .path("/repos/rust-lang/rust/commits")
-                .query_param_exists("per_page");
+                .query_param_exists("per_page")
+                .query_param("page", "1");
             then.status(200)
                 .header("etag", "W/\"commits-page-one\"")
                 .header("link", format!("<{commits_page_two}>; rel=\"next\""))
@@ -2237,61 +2367,57 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
     let options = opts(ScopeConfig::default());
 
-    let pulls = walk_pulls(&client, "rust-lang", "rust", 42, None, None, &options)
+    let pulls = walk_pulls(&client, "rust-lang", "rust", 42, None, &options)
         .await
         .expect("the first pull sweep must walk");
-    assert_eq!(pulls.page1_etag.as_deref(), Some("W/\"pulls-page-one\""));
+    let stored_pulls = Some(("/pulls".to_owned(), "W/\"pulls-page-one\"".to_owned()));
+    assert_eq!(pulls.stage_etag, stored_pulls);
     pulls_second.assert_calls_async(1).await;
-    let commits = walk_commits(&client, "rust-lang", "rust", 42, None, None, &options)
+    let commits = walk_commits(&client, "rust-lang", "rust", 42, None, &options)
         .await
         .expect("the first commit sweep must walk");
-    assert_eq!(
-        commits.page1_etag.as_deref(),
-        Some("W/\"commits-page-one\"")
-    );
+    let stored_commits = Some(("/commits".to_owned(), "W/\"commits-page-one\"".to_owned()));
+    assert_eq!(commits.stage_etag, stored_commits);
     commits_second.assert_calls_async(1).await;
 
     let pulls_again = client
-        .list_pull_requests(
+        .get_pull_requests_page(
             RepoRef {
                 owner: "rust-lang",
                 name: "rust",
                 repo_id: 42,
             },
-            ListCursor {
-                page1_etag: Some("W/\"pulls-page-one\""),
-                ..ListCursor::default()
-            },
+            "all",
+            None,
+            1,
             &options,
         )
         .await
         .expect("the second pull sweep must succeed");
-    assert!(
-        pulls_again.unchanged,
-        "page one of the pulls did not change"
+    assert_eq!(
+        pulls_again.stage_etag, stored_pulls,
+        "page one of the pulls did not change, so the caller stops before page two"
     );
     assert!(
         !pulls_again.complete.is_complete(Listing::PullRequests),
         "an unwalked listing must never count as complete"
     );
     let commits_again = client
-        .list_commits(
+        .get_commits_page(
             RepoRef {
                 owner: "rust-lang",
                 name: "rust",
                 repo_id: 42,
             },
-            ListCursor {
-                page1_etag: Some("W/\"commits-page-one\""),
-                ..ListCursor::default()
-            },
+            None,
+            1,
             &options,
         )
         .await
         .expect("the second commit sweep must succeed");
-    assert!(
-        commits_again.unchanged,
-        "page one of the commits did not change"
+    assert_eq!(
+        commits_again.stage_etag, stored_commits,
+        "page one of the commits did not change, so the caller stops before page two"
     );
     assert!(!commits_again.complete.is_complete(Listing::Commits));
 
@@ -2337,11 +2463,7 @@ async fn a_rate_limit_seen_by_one_request_pauses_every_other_request() {
     let limited_request = {
         let client = std::sync::Arc::clone(&client);
         let options = options.clone();
-        tokio::spawn(async move {
-            client
-                .fetch_repository_metadata("acme", "limited", &options)
-                .await
-        })
+        tokio::spawn(async move { client.get_repository("acme", "limited", &options).await })
     };
 
     let mut waited = std::time::Duration::ZERO;
@@ -2350,7 +2472,7 @@ async fn a_rate_limit_seen_by_one_request_pauses_every_other_request() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
         client
-            .fetch_repository_metadata("acme", "free", &options)
+            .get_repository("acme", "free", &options)
             .await
             .expect("the free request must succeed once the cooldown has passed");
         waited = started.elapsed();
@@ -2405,17 +2527,13 @@ async fn a_request_waiting_for_the_only_slot_waits_out_a_cooldown_set_meanwhile(
     let limited_request = {
         let client = std::sync::Arc::clone(&client);
         let options = options.clone();
-        tokio::spawn(async move {
-            client
-                .fetch_repository_metadata("acme", "limited", &options)
-                .await
-        })
+        tokio::spawn(async move { client.get_repository("acme", "limited", &options).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     let started = std::time::Instant::now();
     client
-        .fetch_repository_metadata("acme", "free", &options)
+        .get_repository("acme", "free", &options)
         .await
         .expect("the free request must succeed once the cooldown has passed");
     let waited = started.elapsed();
@@ -2451,7 +2569,7 @@ async fn a_request_waiting_for_a_slot_stops_when_its_run_is_cancelled() {
         let client = std::sync::Arc::clone(&client);
         tokio::spawn(async move {
             client
-                .fetch_repository_metadata("acme", "slow", &opts(ScopeConfig::default()))
+                .get_repository("acme", "slow", &opts(ScopeConfig::default()))
                 .await
         })
     };
@@ -2464,11 +2582,7 @@ async fn a_request_waiting_for_a_slot_stops_when_its_run_is_cancelled() {
     };
     let waiter = {
         let client = std::sync::Arc::clone(&client);
-        tokio::spawn(async move {
-            client
-                .fetch_repository_metadata("acme", "other", &options)
-                .await
-        })
+        tokio::spawn(async move { client.get_repository("acme", "other", &options).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     cancel.cancel();
@@ -2619,7 +2733,8 @@ async fn since_stops_the_pull_walk_and_open_pulls_are_walked_on_their_own() {
                 .query_param("state", "all")
                 .query_param("sort", "updated")
                 .query_param("direction", "desc")
-                .query_param_exists("per_page");
+                .query_param_exists("per_page")
+                .query_param("page", "1");
             then.status(200)
                 .header("link", format!("<{page_two}>; rel=\"next\""))
                 .json_body(first_page_body);
@@ -2671,17 +2786,9 @@ async fn since_stops_the_pull_walk_and_open_pulls_are_walked_on_their_own() {
         .parse()
         .expect("the stop bound must parse");
 
-    let walked = walk_pulls(
-        &client,
-        "rust-lang",
-        "rust",
-        42,
-        Some(stop_at),
-        None,
-        &options,
-    )
-    .await
-    .expect("the bounded sweep must walk");
+    let walked = walk_pulls(&client, "rust-lang", "rust", 42, Some(stop_at), &options)
+        .await
+        .expect("the bounded sweep must walk");
 
     let mut numbers: Vec<i64> = walked.pull_requests.iter().map(|p| p.number).collect();
     numbers.sort_unstable();
@@ -2749,7 +2856,8 @@ async fn the_issue_events_walk_stops_at_the_first_page_older_than_the_last_sync(
         .mock_async(move |when, then| {
             when.method("GET")
                 .path("/repos/rust-lang/rust/issues/events")
-                .query_param_exists("per_page");
+                .query_param_exists("per_page")
+                .query_param("page", "1");
             then.status(200)
                 .header("link", format!("<{page_two}>; rel=\"next\""))
                 .json_body(first_page_body);
@@ -2777,7 +2885,7 @@ async fn the_issue_events_walk_stops_at_the_first_page_older_than_the_last_sync(
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
     let options = opts(ScopeConfig::default());
 
-    let first_sync = walk_issues(&client, "rust-lang", "rust", 42, None, None, &options)
+    let first_sync = walk_issues(&client, "rust-lang", "rust", 42, None, &options)
         .await
         .expect("the first sync must walk");
     let ids: Vec<i64> = first_sync.issue_events.iter().map(|e| e.id).collect();
@@ -2789,7 +2897,7 @@ async fn the_issue_events_walk_stops_at_the_first_page_older_than_the_last_sync(
     third_page.assert_calls_async(1).await;
 
     let last_sync = Some(instant("2026-08-20T00:00:00Z"));
-    let repeat_sync = walk_issues(&client, "rust-lang", "rust", 42, last_sync, None, &options)
+    let repeat_sync = walk_issues(&client, "rust-lang", "rust", 42, last_sync, &options)
         .await
         .expect("the repeat sync must walk");
     let ids: Vec<i64> = repeat_sync.issue_events.iter().map(|e| e.id).collect();
@@ -2838,18 +2946,18 @@ async fn a_refused_graphql_answer_leaves_the_rest_of_the_refinement_standing() {
         .await;
 
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
-    let detail = client
-        .refine_pull_request(
-            RepoRef {
-                owner: "rust-lang",
-                name: "rust",
-                repo_id: 42,
-            },
-            13,
-            &opts(ScopeConfig::default()),
-        )
-        .await
-        .expect("a refused GraphQL answer must not fail the refinement");
+    let detail = fetch_pull_detail(
+        &client,
+        RepoRef {
+            owner: "rust-lang",
+            name: "rust",
+            repo_id: 42,
+        },
+        13,
+        &opts(ScopeConfig::default()),
+    )
+    .await
+    .expect("a refused GraphQL answer must not fail the refinement");
 
     graphql.assert_calls_async(1).await;
     assert_eq!(
@@ -2917,18 +3025,18 @@ async fn a_partial_graphql_answer_keeps_its_threads_and_marks_them_incomplete() 
         .await;
 
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
-    let detail = client
-        .refine_pull_request(
-            RepoRef {
-                owner: "rust-lang",
-                name: "rust",
-                repo_id: 42,
-            },
-            13,
-            &opts(ScopeConfig::default()),
-        )
-        .await
-        .expect("a partial GraphQL answer must not fail the refinement");
+    let detail = fetch_pull_detail(
+        &client,
+        RepoRef {
+            owner: "rust-lang",
+            name: "rust",
+            repo_id: 42,
+        },
+        13,
+        &opts(ScopeConfig::default()),
+    )
+    .await
+    .expect("a partial GraphQL answer must not fail the refinement");
 
     graphql.assert_calls_async(1).await;
     let ids: Vec<&str> = detail
@@ -2972,18 +3080,18 @@ async fn an_enterprise_base_sends_graphql_to_its_api_graphql_path() {
 
     let client = GithubClient::new(format!("{}/api/v3", server.base_url()), None)
         .expect("client must build");
-    let detail = client
-        .refine_pull_request(
-            RepoRef {
-                owner: "rust-lang",
-                name: "rust",
-                repo_id: 42,
-            },
-            13,
-            &opts(ScopeConfig::default()),
-        )
-        .await
-        .expect("the refinement must succeed against an enterprise base");
+    let detail = fetch_pull_detail(
+        &client,
+        RepoRef {
+            owner: "rust-lang",
+            name: "rust",
+            repo_id: 42,
+        },
+        13,
+        &opts(ScopeConfig::default()),
+    )
+    .await
+    .expect("the refinement must succeed against an enterprise base");
 
     graphql.assert_calls_async(1).await;
     let ids: Vec<&str> = detail
@@ -3008,7 +3116,7 @@ async fn a_rest_answer_past_the_body_cap_is_refused() {
 
     let client = GithubClient::new(server.base_url(), None).expect("client must build");
     let error = client
-        .fetch_repository_metadata("acme", "huge", &opts(ScopeConfig::default()))
+        .get_repository("acme", "huge", &opts(ScopeConfig::default()))
         .await
         .expect_err("a body past the cap must be refused");
 
@@ -3053,7 +3161,6 @@ async fn a_next_link_to_another_host_is_refused() {
         "rust-lang",
         "rust",
         42,
-        None,
         None,
         &opts(ScopeConfig::default()),
     )
@@ -3148,50 +3255,4 @@ async fn check_rate_limit_reads_every_pool_with_core_and_graphql_first() {
         read[0].reset_at.map(|at| at.timestamp()),
         Some(1_700_003_600)
     );
-}
-
-#[tokio::test]
-async fn a_page_with_a_last_link_names_the_page_after_next() {
-    let server = MockServer::start_async().await;
-    let base = server.base_url();
-    for tail in ["issues", "pulls", "commits"] {
-        let link = format!(
-            "<{base}/repositories/42/{tail}?page=2>; rel=\"next\", \
-             <{base}/repositories/42/{tail}?page=5>; rel=\"last\""
-        );
-        server
-            .mock_async(move |when, then| {
-                when.method("GET")
-                    .path(format!("/repos/rust-lang/rust/{tail}"));
-                then.status(200).header("link", link).json_body(json!([]));
-            })
-            .await;
-    }
-
-    let client = GithubClient::new(base.clone(), None).expect("client must build");
-    let options = opts(ScopeConfig::default());
-    let repo = RepoRef {
-        owner: "rust-lang",
-        name: "rust",
-        repo_id: 42,
-    };
-    let page_three = |tail: &str| Some(format!("{base}/repositories/42/{tail}?page=3"));
-
-    let issues = client
-        .list_issues(repo, ListCursor::default(), &options)
-        .await
-        .expect("issues must list");
-    assert_eq!(issues.after_next_url, page_three("issues"));
-
-    let pulls = client
-        .list_pull_requests(repo, ListCursor::default(), &options)
-        .await
-        .expect("pulls must list");
-    assert_eq!(pulls.after_next_url, page_three("pulls"));
-
-    let commits = client
-        .list_commits(repo, ListCursor::default(), &options)
-        .await
-        .expect("commits must list");
-    assert_eq!(commits.after_next_url, page_three("commits"));
 }

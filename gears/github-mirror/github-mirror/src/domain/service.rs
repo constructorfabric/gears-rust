@@ -4574,9 +4574,17 @@ impl Service {
             let claim = ClaimRelease {
                 active_syncs: Arc::clone(&self.active_syncs),
                 scope: scopes.repo_status.clone(),
-                repo_full_name: key.1,
+                repo_full_name: key.1.clone(),
                 session_id: id,
             };
+            if !credential_key_is_candidate
+                && self.sync_credential_key(scopes, &key.1, None).await? != session.credential_key
+            {
+                return Err(DomainError::Conflict(format!(
+                    "the credential bound to {} changed while this request was read; try again",
+                    key.1
+                )));
+            }
             self.sync_sessions
                 .upsert(scope, tenant_id, session.clone())
                 .await?;
@@ -5573,12 +5581,17 @@ impl Service {
             return Err(DomainError::internal(message));
         }
 
-        for family in Family::SWEPT {
+        for family in [Family::Issues, Family::PullRequests] {
             if let Some(end) = run.swept_end(family) {
                 self.sweep_watermark
                     .promote(&run.scope, run.tenant_id, run.repo_id()?, family, end)
                     .await?;
             }
+        }
+        if let Some(end) = run.commit_swept_end() {
+            self.sweep_watermark
+                .promote_commits(&run.scope, run.tenant_id, run.repo_id()?, end)
+                .await?;
         }
 
         let stale_rows_deleted = self

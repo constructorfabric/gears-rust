@@ -6500,7 +6500,6 @@ fn sync_watermark_active_model(
         repo_id: ActiveValue::Set(r.repo_id),
         family: ActiveValue::Set(r.family.clone()),
         last_seen_updated_at: ActiveValue::Set(r.last_seen_updated_at.clone()),
-        page1_etag: ActiveValue::Set(r.page1_etag.clone()),
         stage_etags: ActiveValue::Set(
             serde_json::to_string(&r.stage_etags)
                 .ok()
@@ -6518,7 +6517,6 @@ impl From<sync_watermarks::Model> for SyncWatermarkRecord {
             repo_id: m.repo_id,
             family: m.family,
             last_seen_updated_at: m.last_seen_updated_at,
-            page1_etag: m.page1_etag,
             stage_etags: m
                 .stage_etags
                 .and_then(|text| serde_json::from_str(&text).ok())
@@ -6546,7 +6544,6 @@ impl SyncWatermarkRepository for SeaOrmSyncWatermarkRepository {
         ])
         .update_columns([
             sync_watermarks::Column::LastSeenUpdatedAt,
-            sync_watermarks::Column::Page1Etag,
             sync_watermarks::Column::StageEtags,
             sync_watermarks::Column::LastHeadSha,
             sync_watermarks::Column::SweepInProgress,

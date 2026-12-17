@@ -8,11 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, FetchOptions, ForceMode, GithubPort, IssueDetail,
-    IssueDetailWants, IssueListing, ListCursor, MetadataListing, PullDetail, PullListing, RepoRef,
+    CommitListing, DeclaredCounts, FetchOptions, ForceMode, GithubPort, IssueListing, PullListing,
+    RepoRef,
 };
 use github_mirror::domain::repo::{
-    PageWindow, RepoRecord, RepoRunStatus, SessionStatus, WorkflowJobRecord,
+    ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
+    CommitStatusRecord, ContributorRecord, DeploymentRecord, IssueReactionRecord,
+    IssueTimelineEventRecord, LabelRecord, MilestoneRecord, PageWindow, PullRequestCommitRecord,
+    PullRequestFileRecord, PullRequestRecord, ReleaseRecord, RepoRecord, RepoRunStatus,
+    ReviewRecord, ReviewThreadRecord, SessionStatus, TagRecord, WorkflowJobRecord, WorkflowRecord,
+    WorkflowRunRecord,
 };
 use github_mirror_sdk::SyncSummary;
 use tokio_util::sync::CancellationToken;
@@ -29,97 +34,288 @@ struct StopsAfterDiscovery {
 
 #[async_trait]
 impl GithubPort for StopsAfterDiscovery {
-    async fn fetch_repository_metadata(
-        &self,
-        owner: &str,
-        name: &str,
-        options: &FetchOptions,
-    ) -> Result<RepoRecord, DomainError> {
-        self.inner
-            .fetch_repository_metadata(owner, name, options)
-            .await
-    }
-
-    async fn list_issues(
+    async fn get_issues_page(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        state: &str,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        next_url: Option<&str>,
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError> {
         self.cancel.cancel();
-        self.inner.list_issues(repo, cursor, options).await
+        self.inner
+            .get_issues_page(repo, state, since, next_url, options)
+            .await
     }
 
-    async fn refine_issue(
+    async fn get_issue_comments_page(
         &self,
         repo: RepoRef<'_>,
-        number: i64,
-        wants: IssueDetailWants,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
         options: &FetchOptions,
-    ) -> Result<IssueDetail, DomainError> {
-        self.inner.refine_issue(repo, number, wants, options).await
+    ) -> Result<IssueListing, DomainError> {
+        self.inner
+            .get_issue_comments_page(repo, since, page, options)
+            .await
     }
 
-    async fn list_pull_requests(
+    async fn get_issue_events_page(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        self.inner.get_issue_events_page(repo, page, options).await
+    }
+
+    async fn get_pull_requests_page(
+        &self,
+        repo: RepoRef<'_>,
+        state: &str,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {
-        self.inner.list_pull_requests(repo, cursor, options).await
+        self.inner
+            .get_pull_requests_page(repo, state, since, page, options)
+            .await
     }
 
-    async fn refine_pull_request(
+    async fn get_pull_request_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        self.inner
+            .get_pull_request_comments_page(repo, since, page, options)
+            .await
+    }
+
+    async fn get_commits_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        self.inner
+            .get_commits_page(repo, since, page, options)
+            .await
+    }
+
+    async fn get_commit_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        self.inner
+            .get_commit_comments_page(repo, page, options)
+            .await
+    }
+
+    async fn get_comparison_page(
+        &self,
+        repo: RepoRef<'_>,
+        base: &str,
+        head: &str,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<Option<CommitListing>, DomainError> {
+        self.inner
+            .get_comparison_page(repo, base, head, page, options)
+            .await
+    }
+
+    async fn get_labels(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<LabelRecord>, DomainError> {
+        self.inner.get_labels(repo, options).await
+    }
+
+    async fn get_milestones(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<MilestoneRecord>, DomainError> {
+        self.inner.get_milestones(repo, options).await
+    }
+
+    async fn get_releases(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ReleaseRecord>, DomainError> {
+        self.inner.get_releases(repo, options).await
+    }
+
+    async fn get_branches(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<BranchRecord>, DomainError> {
+        self.inner.get_branches(repo, options).await
+    }
+
+    async fn get_tags(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<TagRecord>, DomainError> {
+        self.inner.get_tags(repo, options).await
+    }
+
+    async fn get_workflows(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRecord>, DomainError> {
+        self.inner.get_workflows(repo, options).await
+    }
+
+    async fn get_newest_workflow_runs(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRunRecord>, DomainError> {
+        self.inner.get_newest_workflow_runs(repo, options).await
+    }
+
+    async fn get_deployments(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<DeploymentRecord>, DomainError> {
+        self.inner.get_deployments(repo, options).await
+    }
+
+    async fn get_newest_artifacts(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ArtifactRecord>, DomainError> {
+        self.inner.get_newest_artifacts(repo, options).await
+    }
+
+    async fn get_issue_reactions(
         &self,
         repo: RepoRef<'_>,
         number: i64,
         options: &FetchOptions,
-    ) -> Result<PullDetail, DomainError> {
-        self.inner.refine_pull_request(repo, number, options).await
+    ) -> Result<Vec<IssueReactionRecord>, DomainError> {
+        self.inner.get_issue_reactions(repo, number, options).await
     }
 
-    async fn list_commits(
+    async fn get_issue_timeline(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        number: i64,
         options: &FetchOptions,
-    ) -> Result<CommitListing, DomainError> {
-        self.inner.list_commits(repo, cursor, options).await
+    ) -> Result<Vec<IssueTimelineEventRecord>, DomainError> {
+        self.inner.get_issue_timeline(repo, number, options).await
     }
 
-    async fn refine_commit(
+    async fn get_pull_request(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
+        self.inner.get_pull_request(repo, number, options).await
+    }
+
+    async fn get_pull_request_reviews(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError> {
+        self.inner
+            .get_pull_request_reviews(repo, number, options)
+            .await
+    }
+
+    async fn get_pull_request_files(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestFileRecord>, DomainError> {
+        self.inner
+            .get_pull_request_files(repo, number, options)
+            .await
+    }
+
+    async fn get_pull_request_commits(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestCommitRecord>, DomainError> {
+        self.inner
+            .get_pull_request_commits(repo, number, options)
+            .await
+    }
+
+    async fn get_review_threads(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError> {
+        self.inner.get_review_threads(repo, number, options).await
+    }
+
+    async fn get_commit(
         &self,
         repo: RepoRef<'_>,
         sha: &str,
-        with_ci: bool,
         options: &FetchOptions,
-    ) -> Result<CommitDetail, DomainError> {
-        self.inner.refine_commit(repo, sha, with_ci, options).await
+    ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError> {
+        self.inner.get_commit(repo, sha, options).await
     }
 
-    async fn list_metadata(
+    async fn get_commit_statuses(
         &self,
         repo: RepoRef<'_>,
+        sha: &str,
         options: &FetchOptions,
-    ) -> Result<MetadataListing, DomainError> {
-        self.inner.list_metadata(repo, options).await
+    ) -> Result<Vec<CommitStatusRecord>, DomainError> {
+        self.inner.get_commit_statuses(repo, sha, options).await
     }
 
-    async fn list_actions(
+    async fn get_commit_check_runs(
         &self,
         repo: RepoRef<'_>,
+        sha: &str,
         options: &FetchOptions,
-    ) -> Result<ActionsListing, DomainError> {
-        self.inner.list_actions(repo, options).await
+    ) -> Result<Vec<CheckRunRecord>, DomainError> {
+        self.inner.get_commit_check_runs(repo, sha, options).await
     }
 
-    async fn refine_workflow_run(
+    async fn get_workflow_run_jobs(
         &self,
         repo: RepoRef<'_>,
         run_id: i64,
         options: &FetchOptions,
     ) -> Result<Vec<WorkflowJobRecord>, DomainError> {
-        self.inner.refine_workflow_run(repo, run_id, options).await
+        self.inner
+            .get_workflow_run_jobs(repo, run_id, options)
+            .await
+    }
+
+    async fn get_repository(
+        &self,
+        owner: &str,
+        name: &str,
+        options: &FetchOptions,
+    ) -> Result<RepoRecord, DomainError> {
+        self.inner.get_repository(owner, name, options).await
     }
 
     async fn clear_cache(
@@ -367,108 +563,295 @@ struct ListingWithEtag {
 
 #[async_trait]
 impl GithubPort for ListingWithEtag {
-    async fn fetch_repository_metadata(
-        &self,
-        owner: &str,
-        name: &str,
-        options: &FetchOptions,
-    ) -> Result<RepoRecord, DomainError> {
-        self.inner
-            .fetch_repository_metadata(owner, name, options)
-            .await
-    }
-
-    async fn list_issues(
+    async fn get_issues_page(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        state: &str,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        next_url: Option<&str>,
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError> {
-        if cursor.page1_etag == Some(self.etag) {
-            return Ok(IssueListing {
-                page1_etag: Some(self.etag.to_owned()),
-                unchanged: true,
-                ..IssueListing::default()
-            });
+        let mut listing = self
+            .inner
+            .get_issues_page(repo, state, since, next_url, options)
+            .await?;
+        if next_url.is_none() {
+            listing.stage_etag = Some(("/issues".to_owned(), self.etag.to_owned()));
         }
-        let mut listing = self.inner.list_issues(repo, cursor, options).await?;
-        listing.page1_etag = Some(self.etag.to_owned());
         Ok(listing)
     }
 
-    async fn refine_issue(
+    async fn get_issue_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        self.inner
+            .get_issue_comments_page(repo, since, page, options)
+            .await
+    }
+
+    async fn get_issue_events_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        self.inner.get_issue_events_page(repo, page, options).await
+    }
+
+    async fn get_pull_requests_page(
+        &self,
+        repo: RepoRef<'_>,
+        state: &str,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        self.inner
+            .get_pull_requests_page(repo, state, since, page, options)
+            .await
+    }
+
+    async fn get_pull_request_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        self.inner
+            .get_pull_request_comments_page(repo, since, page, options)
+            .await
+    }
+
+    async fn get_commits_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        self.inner
+            .get_commits_page(repo, since, page, options)
+            .await
+    }
+
+    async fn get_commit_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        self.inner
+            .get_commit_comments_page(repo, page, options)
+            .await
+    }
+
+    async fn get_comparison_page(
+        &self,
+        repo: RepoRef<'_>,
+        base: &str,
+        head: &str,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<Option<CommitListing>, DomainError> {
+        self.inner
+            .get_comparison_page(repo, base, head, page, options)
+            .await
+    }
+
+    async fn get_labels(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<LabelRecord>, DomainError> {
+        self.inner.get_labels(repo, options).await
+    }
+
+    async fn get_milestones(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<MilestoneRecord>, DomainError> {
+        self.inner.get_milestones(repo, options).await
+    }
+
+    async fn get_releases(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ReleaseRecord>, DomainError> {
+        self.inner.get_releases(repo, options).await
+    }
+
+    async fn get_branches(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<BranchRecord>, DomainError> {
+        self.inner.get_branches(repo, options).await
+    }
+
+    async fn get_tags(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<TagRecord>, DomainError> {
+        self.inner.get_tags(repo, options).await
+    }
+
+    async fn get_workflows(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRecord>, DomainError> {
+        self.inner.get_workflows(repo, options).await
+    }
+
+    async fn get_newest_workflow_runs(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRunRecord>, DomainError> {
+        self.inner.get_newest_workflow_runs(repo, options).await
+    }
+
+    async fn get_deployments(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<DeploymentRecord>, DomainError> {
+        self.inner.get_deployments(repo, options).await
+    }
+
+    async fn get_newest_artifacts(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ArtifactRecord>, DomainError> {
+        self.inner.get_newest_artifacts(repo, options).await
+    }
+
+    async fn get_issue_reactions(
         &self,
         repo: RepoRef<'_>,
         number: i64,
-        wants: IssueDetailWants,
         options: &FetchOptions,
-    ) -> Result<IssueDetail, DomainError> {
+    ) -> Result<Vec<IssueReactionRecord>, DomainError> {
         if self.fail_first_refine.swap(false, Ordering::SeqCst) {
             return Err(DomainError::internal("GitHub answered 502 once"));
         }
-        self.inner.refine_issue(repo, number, wants, options).await
+        self.inner.get_issue_reactions(repo, number, options).await
     }
 
-    async fn list_pull_requests(
-        &self,
-        repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
-        options: &FetchOptions,
-    ) -> Result<PullListing, DomainError> {
-        self.inner.list_pull_requests(repo, cursor, options).await
-    }
-
-    async fn refine_pull_request(
+    async fn get_issue_timeline(
         &self,
         repo: RepoRef<'_>,
         number: i64,
         options: &FetchOptions,
-    ) -> Result<PullDetail, DomainError> {
-        self.inner.refine_pull_request(repo, number, options).await
+    ) -> Result<Vec<IssueTimelineEventRecord>, DomainError> {
+        self.inner.get_issue_timeline(repo, number, options).await
     }
 
-    async fn list_commits(
+    async fn get_pull_request(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        number: i64,
         options: &FetchOptions,
-    ) -> Result<CommitListing, DomainError> {
-        self.inner.list_commits(repo, cursor, options).await
+    ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
+        self.inner.get_pull_request(repo, number, options).await
     }
 
-    async fn refine_commit(
+    async fn get_pull_request_reviews(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError> {
+        self.inner
+            .get_pull_request_reviews(repo, number, options)
+            .await
+    }
+
+    async fn get_pull_request_files(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestFileRecord>, DomainError> {
+        self.inner
+            .get_pull_request_files(repo, number, options)
+            .await
+    }
+
+    async fn get_pull_request_commits(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestCommitRecord>, DomainError> {
+        self.inner
+            .get_pull_request_commits(repo, number, options)
+            .await
+    }
+
+    async fn get_review_threads(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError> {
+        self.inner.get_review_threads(repo, number, options).await
+    }
+
+    async fn get_commit(
         &self,
         repo: RepoRef<'_>,
         sha: &str,
-        with_ci: bool,
         options: &FetchOptions,
-    ) -> Result<CommitDetail, DomainError> {
-        self.inner.refine_commit(repo, sha, with_ci, options).await
+    ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError> {
+        self.inner.get_commit(repo, sha, options).await
     }
 
-    async fn list_metadata(
+    async fn get_commit_statuses(
         &self,
         repo: RepoRef<'_>,
+        sha: &str,
         options: &FetchOptions,
-    ) -> Result<MetadataListing, DomainError> {
-        self.inner.list_metadata(repo, options).await
+    ) -> Result<Vec<CommitStatusRecord>, DomainError> {
+        self.inner.get_commit_statuses(repo, sha, options).await
     }
 
-    async fn list_actions(
+    async fn get_commit_check_runs(
         &self,
         repo: RepoRef<'_>,
+        sha: &str,
         options: &FetchOptions,
-    ) -> Result<ActionsListing, DomainError> {
-        self.inner.list_actions(repo, options).await
+    ) -> Result<Vec<CheckRunRecord>, DomainError> {
+        self.inner.get_commit_check_runs(repo, sha, options).await
     }
 
-    async fn refine_workflow_run(
+    async fn get_workflow_run_jobs(
         &self,
         repo: RepoRef<'_>,
         run_id: i64,
         options: &FetchOptions,
     ) -> Result<Vec<WorkflowJobRecord>, DomainError> {
-        self.inner.refine_workflow_run(repo, run_id, options).await
+        self.inner
+            .get_workflow_run_jobs(repo, run_id, options)
+            .await
+    }
+
+    async fn get_repository(
+        &self,
+        owner: &str,
+        name: &str,
+        options: &FetchOptions,
+    ) -> Result<RepoRecord, DomainError> {
+        self.inner.get_repository(owner, name, options).await
     }
 
     async fn clear_cache(

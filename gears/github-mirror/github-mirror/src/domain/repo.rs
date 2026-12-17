@@ -1843,7 +1843,6 @@ pub struct SyncWatermarkRecord {
     pub repo_id: i64,
     pub family: String,
     pub last_seen_updated_at: Option<String>,
-    pub page1_etag: Option<String>,
     pub stage_etags: BTreeMap<String, String>,
     pub last_head_sha: Option<String>,
     pub sweep_in_progress: bool,

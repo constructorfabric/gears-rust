@@ -13,35 +13,40 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
-use chrono::Utc;
-use futures::FutureExt as _;
+use chrono::{DateTime, Utc};
 use github_mirror_sdk::{CountDrift, SyncSummary};
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::change_gate::{self, ChangeGate, GateInputs};
-use super::read_ahead::{PageRequestFetcher, fetch_batch};
 use super::sweep_watermark::{SweepStart, SweepWatermark, high_water, is_stale};
 use super::task::{Entity, ExtractionTask, Family, NewTask, RunIdentity, TaskKind, TaskPriority};
 use super::verification::{CountGap, GapOutcome, pull_gaps};
 use super::worker::{Worker, WorkerContext};
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::{
-    CommitListing, FetchOptions, GithubPort, IssueDetailWants, IssueListing, ListCursor,
-    ListingCompleteness, PullListing, RepoRef,
+    ActionsListing, CommitDetail, CommitListing, FetchOptions, GithubPort, IssueDetail, Listing,
+    ListingCompleteness, MetadataListing, PullDetail, RepoRef,
 };
 use crate::domain::repo::{
     CommitRecord, ContributorRecord, IssueRecord, PullRequestRecord, PullRequestRepository,
-    SyncSessionRepository, SyncWriter, WorkflowRunRecord,
+    RepoRecord, SyncSessionRepository, SyncWriter, WorkflowRunRecord,
 };
 use crate::domain::scope::{CollectionMode, ScopeConfig};
+
+const PAGES_AT_ONCE: u32 = 2;
 
 #[domain_model]
 #[derive(Debug, Clone, Default)]
 pub struct SweptEnd {
-    pub page1_etag: Option<String>,
     pub stage_etags: BTreeMap<String, String>,
+}
+
+#[domain_model]
+#[derive(Debug, Clone, Default)]
+pub struct CommitSweptEnd {
+    pub swept: SweptEnd,
     pub head_sha: Option<String>,
 }
 
@@ -61,6 +66,7 @@ pub struct RunState {
     repo_id: OnceLock<i64>,
     complete: Mutex<ListingCompleteness>,
     swept: Mutex<HashMap<Family, SweptEnd>>,
+    commit_swept: Mutex<Option<CommitSweptEnd>>,
     summary: Mutex<SyncSummary>,
     drift: Mutex<Vec<CountDrift>>,
     contributors: Mutex<HashMap<i64, ContributorRecord>>,
@@ -90,6 +96,7 @@ impl RunState {
             repo_id: OnceLock::new(),
             complete: Mutex::new(ListingCompleteness::none()),
             swept: Mutex::new(HashMap::new()),
+            commit_swept: Mutex::new(None),
             summary: Mutex::new(SyncSummary {
                 repository: format!("{owner}/{name}"),
                 ..SyncSummary::default()
@@ -173,6 +180,21 @@ impl RunState {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&family)
             .cloned()
+    }
+
+    fn mark_commit_swept(&self, end: CommitSweptEnd) {
+        *self
+            .commit_swept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(end);
+    }
+
+    #[must_use]
+    pub fn commit_swept_end(&self) -> Option<CommitSweptEnd> {
+        self.commit_swept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn accept_drift(&self, drift: CountDrift) {
@@ -411,10 +433,19 @@ impl MirrorWorker {
 
     async fn discover(&self, ctx: &WorkerContext) -> Result<(), DomainError> {
         let run = &self.run;
-        let repository = self
-            .github
-            .fetch_repository_metadata(&run.owner, &run.name, &run.options)
+        let github = &self.github;
+        let repository = github
+            .get_repository(&run.owner, &run.name, &run.options)
             .await?;
+        self.store_discovered_repository(ctx, repository).await
+    }
+
+    async fn store_discovered_repository(
+        &self,
+        ctx: &WorkerContext,
+        repository: RepoRecord,
+    ) -> Result<(), DomainError> {
+        let run = &self.run;
         let stored = self
             .writer
             .write_repository(&run.scope, run.tenant_id, repository)
@@ -462,205 +493,241 @@ impl MirrorWorker {
         Ok(())
     }
 
-    fn issue_pages<'a>(
-        &'a self,
-        start: &'a SweepStart,
-    ) -> Result<PageRequestFetcher<'a, IssueListing>, DomainError> {
-        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
-        Ok(Box::new(move |page_from: Option<String>| {
-            async move {
-                let cursor = ListCursor {
-                    updated_after: start.updated_after,
-                    page1_etag: start.page1_etag.as_deref(),
-                    stage_etags: Some(&start.stage_etags),
-                    last_head_sha: None,
-                    page_from: page_from.as_deref(),
-                };
-                github.list_issues(repo, cursor, options).await
-            }
-            .boxed()
-        }))
-    }
-
-    fn pull_pages<'a>(
-        &'a self,
-        start: &'a SweepStart,
-    ) -> Result<PageRequestFetcher<'a, PullListing>, DomainError> {
-        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
-        Ok(Box::new(move |page_from: Option<String>| {
-            async move {
-                let cursor = ListCursor {
-                    updated_after: start.updated_after,
-                    page1_etag: start.page1_etag.as_deref(),
-                    stage_etags: Some(&start.stage_etags),
-                    last_head_sha: None,
-                    page_from: page_from.as_deref(),
-                };
-                github.list_pull_requests(repo, cursor, options).await
-            }
-            .boxed()
-        }))
-    }
-
-    fn pull_comment_pages<'a>(
-        &'a self,
-        start: &'a SweepStart,
-    ) -> Result<PageRequestFetcher<'a, PullListing>, DomainError> {
-        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
-        Ok(Box::new(move |page_from: Option<String>| {
-            async move {
-                let cursor = ListCursor {
-                    updated_after: start.updated_after,
-                    page1_etag: start.page1_etag.as_deref(),
-                    stage_etags: Some(&start.stage_etags),
-                    last_head_sha: None,
-                    page_from: page_from.as_deref(),
-                };
-                github
-                    .list_pull_request_comments(repo, cursor, options)
-                    .await
-            }
-            .boxed()
-        }))
-    }
-
-    fn commit_pages<'a>(
-        &'a self,
-        start: &'a SweepStart,
-    ) -> Result<PageRequestFetcher<'a, CommitListing>, DomainError> {
-        let (github, repo, options) = (&*self.github, self.run.repo_ref()?, &self.run.options);
-        Ok(Box::new(move |page_from: Option<String>| {
-            async move {
-                let cursor = ListCursor {
-                    updated_after: None,
-                    page1_etag: start.page1_etag.as_deref(),
-                    stage_etags: None,
-                    last_head_sha: start.last_head_sha.as_deref(),
-                    page_from: page_from.as_deref(),
-                };
-                github.list_commits(repo, cursor, options).await
-            }
-            .boxed()
-        }))
-    }
-
     async fn index_issues(&self, ctx: &WorkerContext) -> Result<(), DomainError> {
         let run = &self.run;
         let repo_id = run.repo_id()?;
+        let options = &run.options;
+        if !options.scope.objects.issues {
+            return Ok(());
+        }
         let start = self
             .watermark
             .start_sweep(
                 &run.scope,
                 repo_id,
                 Family::Issues,
-                run.options.force.refetches_all(),
+                options.force.refetches_all(),
             )
             .await?;
         let updated_after = start.updated_after;
-        let collection = run.options.scope.collection;
-        let mut high = updated_after;
-        let mut page1_etag: Option<String> = None;
-        let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
+        let stop_at = updated_after.max(options.since);
         let mut swept: HashSet<i64> = HashSet::new();
-        let mut next_urls: Vec<Option<String>> = vec![None];
-        let fetch_page = self.issue_pages(&start)?;
-        let (github, options) = (&*self.github, &run.options);
+        let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
 
-        'walk: while !ctx.cancel.is_cancelled() {
-            let batch = fetch_batch(github, options, &next_urls, &fetch_page).await?;
-            for listing in batch {
-                let mut listing = listing?;
-                run.mark_complete(&listing.complete);
-                if page1_etag.is_none() {
-                    page1_etag.clone_from(&listing.page1_etag);
-                }
-                stage_etags.extend(listing.stage_etag.take());
-                if listing.swept_to_end && self.moves_watermarks() {
-                    run.mark_swept(
-                        Family::Issues,
-                        SweptEnd {
-                            page1_etag: page1_etag.clone(),
-                            stage_etags: stage_etags.clone(),
-                            head_sha: None,
-                        },
-                    );
-                }
-                let seen: Vec<&str> = listing
-                    .issues
-                    .iter()
-                    .map(|i| i.updated_at.as_str())
-                    .collect();
-                high = high_water(&seen, high);
-
-                let mut candidates = Vec::new();
-                for issue in &listing.issues {
-                    if !swept.insert(issue.number)
-                        || is_stale(Some(&issue.updated_at), updated_after)
-                    {
-                        continue;
-                    }
-                    let open = issue.state == "open";
-                    if !collection.wants_issue_detail(open) {
-                        continue;
-                    }
-                    candidates.push(RefinementCandidate {
-                        entity_id: issue.number.to_string(),
-                        inputs: issue_inputs(issue),
-                        priority: if open {
-                            TaskPriority::OPEN_ISSUE
-                        } else {
-                            TaskPriority::CLOSED_ISSUE
-                        },
-                    });
-                }
-                self.seed_refinements(ctx, Entity::Issue, candidates)
-                    .await?;
-
-                run.absorb_contributors(std::mem::take(&mut listing.contributors));
-                let (issues, comments, events) = (
-                    count(&listing.issues),
-                    count(&listing.comments),
-                    count(&listing.issue_events),
-                );
-                let next = listing.next_url.clone();
-                let after_next = listing.after_next_url.clone();
-                self.writer
-                    .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
-                    .await?;
-                run.tally(|s| {
-                    s.issues_synced += issues;
-                    s.comments_synced += comments;
-                    s.issue_events_synced += events;
-                });
-                let Some(next) = next else {
-                    break 'walk;
-                };
-                next_urls = vec![Some(next)];
-                next_urls.extend(after_next.map(Some));
-            }
+        let mut high = self
+            .walk_issues(ctx, "all", stop_at, &start, &mut swept, &mut stage_etags)
+            .await?;
+        if options.since > updated_after {
+            let open_high = self
+                .walk_issues(
+                    ctx,
+                    "open",
+                    updated_after,
+                    &start,
+                    &mut swept,
+                    &mut stage_etags,
+                )
+                .await?;
+            high = high.max(open_high);
         }
+        self.walk_issue_comments(ctx, stop_at, &start, &mut stage_etags)
+            .await?;
+        self.walk_issue_events(ctx, stop_at, &start, &mut stage_etags)
+            .await?;
 
+        if !ctx.cancel.is_cancelled() && self.moves_watermarks() {
+            run.mark_swept(Family::Issues, SweptEnd { stage_etags });
+        }
         self.watermark
             .stage(&run.scope, run.tenant_id, repo_id, Family::Issues, high)
             .await?;
         Ok(())
     }
 
-    async fn refine_issue(&self, task: &ExtractionTask) -> Result<(), DomainError> {
+    async fn walk_issues(
+        &self,
+        ctx: &WorkerContext,
+        state: &str,
+        since: Option<DateTime<Utc>>,
+        start: &SweepStart,
+        swept: &mut HashSet<i64>,
+        stage_etags: &mut BTreeMap<String, String>,
+    ) -> Result<Option<DateTime<Utc>>, DomainError> {
+        let mut high = start.updated_after;
+        let github = &self.github;
         let run = &self.run;
         let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let mut next_url: Option<String> = None;
+        while !ctx.cancel.is_cancelled() {
+            self.github.wait_for_answer_room(1, options).await?;
+            let mut listing = github
+                .get_issues_page(repo, state, since, next_url.as_deref(), options)
+                .await?;
+            if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                break;
+            }
+            run.mark_complete(&listing.complete);
+            let seen: Vec<&str> = listing
+                .issues
+                .iter()
+                .map(|i| i.updated_at.as_str())
+                .collect();
+            high = high_water(&seen, high);
+
+            let candidates = self.issue_candidates(&listing.issues, start.updated_after, swept);
+            self.seed_refinements(ctx, Entity::Issue, candidates)
+                .await?;
+
+            run.absorb_contributors(std::mem::take(&mut listing.contributors));
+            let issues = count(&listing.issues);
+            next_url = listing.next_url.take();
+            self.writer
+                .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                .await?;
+            run.tally(|s| s.issues_synced += issues);
+            if next_url.is_none() {
+                break;
+            }
+        }
+        Ok(high)
+    }
+
+    fn issue_candidates(
+        &self,
+        issues: &[IssueRecord],
+        updated_after: Option<DateTime<Utc>>,
+        swept: &mut HashSet<i64>,
+    ) -> Vec<RefinementCandidate> {
+        let collection = self.run.options.scope.collection;
+        let mut candidates = Vec::new();
+        for issue in issues {
+            if !swept.insert(issue.number) || is_stale(Some(&issue.updated_at), updated_after) {
+                continue;
+            }
+            let open = issue.state == "open";
+            if !collection.wants_issue_detail(open) {
+                continue;
+            }
+            candidates.push(RefinementCandidate {
+                entity_id: issue.number.to_string(),
+                inputs: issue_inputs(issue),
+                priority: if open {
+                    TaskPriority::OPEN_ISSUE
+                } else {
+                    TaskPriority::CLOSED_ISSUE
+                },
+            });
+        }
+        candidates
+    }
+
+    async fn walk_issue_comments(
+        &self,
+        ctx: &WorkerContext,
+        since: Option<DateTime<Utc>>,
+        start: &SweepStart,
+        stage_etags: &mut BTreeMap<String, String>,
+    ) -> Result<(), DomainError> {
+        let github = &self.github;
+        let run = &self.run;
+        let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let mut page = 1;
+        'walk: while !ctx.cancel.is_cancelled() {
+            self.github
+                .wait_for_answer_room(PAGES_AT_ONCE, options)
+                .await?;
+            let requests = (page..page + PAGES_AT_ONCE)
+                .map(|p| github.get_issue_comments_page(repo, since, p, options));
+            for listing in futures::future::join_all(requests).await {
+                let mut listing = listing?;
+                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                    break 'walk;
+                }
+                run.mark_complete(&listing.complete);
+                run.absorb_contributors(std::mem::take(&mut listing.contributors));
+                let comments = count(&listing.comments);
+                let last_page = listing.swept_to_end;
+                self.writer
+                    .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                run.tally(|s| s.comments_synced += comments);
+                if last_page {
+                    break 'walk;
+                }
+            }
+            page += PAGES_AT_ONCE;
+        }
+        Ok(())
+    }
+
+    async fn walk_issue_events(
+        &self,
+        ctx: &WorkerContext,
+        stop_at: Option<DateTime<Utc>>,
+        start: &SweepStart,
+        stage_etags: &mut BTreeMap<String, String>,
+    ) -> Result<(), DomainError> {
+        let github = &self.github;
+        let run = &self.run;
+        let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let mut page = 1;
+        'walk: while !ctx.cancel.is_cancelled() {
+            self.github
+                .wait_for_answer_room(PAGES_AT_ONCE, options)
+                .await?;
+            let requests = (page..page + PAGES_AT_ONCE)
+                .map(|p| github.get_issue_events_page(repo, p, options));
+            for listing in futures::future::join_all(requests).await {
+                let mut listing = listing?;
+                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                    break 'walk;
+                }
+                let all_older = !listing.issue_events.is_empty()
+                    && listing
+                        .issue_events
+                        .iter()
+                        .all(|e| is_stale(Some(&e.created_at), stop_at));
+                let events = count(&listing.issue_events);
+                let last_page = listing.swept_to_end || all_older;
+                self.writer
+                    .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                run.tally(|s| s.issue_events_synced += events);
+                if last_page {
+                    break 'walk;
+                }
+            }
+            page += PAGES_AT_ONCE;
+        }
+        Ok(())
+    }
+
+    async fn refine_issue(&self, task: &ExtractionTask) -> Result<(), DomainError> {
+        let run = &self.run;
+        let github = &self.github;
+        let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
         let number = entity_number(task)?;
         let open = task.priority.is_open_tier();
-        let collection = run.options.scope.collection;
+        let collection = options.scope.collection;
 
-        let wants = IssueDetailWants {
-            reactions: collection.reactions.includes(open),
-            timeline: collection.timeline.includes(open),
+        let mut detail = IssueDetail {
+            issue_number: number,
+            ..IssueDetail::default()
         };
-        let detail = self
-            .github
-            .refine_issue(run.repo_ref()?, number, wants, &run.options)
-            .await?;
+        if collection.reactions.includes(open) {
+            detail.reactions = github.get_issue_reactions(repo, number, options).await?;
+        }
+        if collection.timeline.includes(open) {
+            detail.timeline = Some(github.get_issue_timeline(repo, number, options).await?);
+        }
         let (reactions, timeline) = (
             count(&detail.reactions),
             count(detail.timeline.as_deref().unwrap_or_default()),
@@ -678,92 +745,46 @@ impl MirrorWorker {
     async fn index_pull_requests(&self, ctx: &WorkerContext) -> Result<(), DomainError> {
         let run = &self.run;
         let repo_id = run.repo_id()?;
+        let options = &run.options;
+        if !options.scope.objects.pull_requests {
+            return Ok(());
+        }
         let start = self
             .watermark
             .start_sweep(
                 &run.scope,
                 repo_id,
                 Family::PullRequests,
-                run.options.force.refetches_all(),
+                options.force.refetches_all(),
             )
             .await?;
         let updated_after = start.updated_after;
-        let mut high = updated_after;
-        let mut page1_etag: Option<String> = None;
-        let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
+        let stop_at = updated_after.max(options.since);
         let mut swept: HashSet<i64> = HashSet::new();
-        let (github, options) = (&*self.github, &run.options);
-        for fetch_page in [self.pull_pages(&start)?, self.pull_comment_pages(&start)?] {
-            let mut next_urls: Vec<Option<String>> = vec![None];
-            'walk: while !ctx.cancel.is_cancelled() {
-                let batch = fetch_batch(github, options, &next_urls, &fetch_page).await?;
-                for listing in batch {
-                    let mut listing = listing?;
-                    run.mark_complete(&listing.complete);
-                    if page1_etag.is_none() {
-                        page1_etag.clone_from(&listing.page1_etag);
-                    }
-                    stage_etags.extend(listing.stage_etag.take());
-                    if listing.swept_to_end && self.moves_watermarks() {
-                        run.mark_swept(
-                            Family::PullRequests,
-                            SweptEnd {
-                                page1_etag: page1_etag.clone(),
-                                stage_etags: stage_etags.clone(),
-                                head_sha: None,
-                            },
-                        );
-                    }
-                    let seen: Vec<&str> = listing
-                        .pull_requests
-                        .iter()
-                        .map(|p| p.updated_at.as_str())
-                        .collect();
-                    high = high_water(&seen, high);
+        let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
 
-                    let mut candidates = Vec::new();
-                    for pull in &listing.pull_requests {
-                        if !swept.insert(pull.number)
-                            || is_stale(Some(&pull.updated_at), updated_after)
-                        {
-                            continue;
-                        }
-                        candidates.push(RefinementCandidate {
-                            entity_id: pull.number.to_string(),
-                            inputs: pull_inputs(pull),
-                            priority: if pull.state == "open" {
-                                TaskPriority::OPEN_PR
-                            } else {
-                                TaskPriority::CLOSED_PR
-                            },
-                        });
-                    }
-                    self.seed_refinements(ctx, Entity::PullRequest, candidates)
-                        .await?;
-
-                    run.absorb_contributors(std::mem::take(&mut listing.contributors));
-                    let (pulls, comments) = (
-                        count(&listing.pull_requests),
-                        count(&listing.review_comments),
-                    );
-                    let next = listing.next_url.clone();
-                    let after_next = listing.after_next_url.clone();
-                    self.writer
-                        .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
-                        .await?;
-                    run.tally(|s| {
-                        s.pull_requests_synced += pulls;
-                        s.review_comments_synced += comments;
-                    });
-                    let Some(next) = next else {
-                        break 'walk;
-                    };
-                    next_urls = vec![Some(next)];
-                    next_urls.extend(after_next.map(Some));
-                }
-            }
+        let mut high = self
+            .walk_pulls(ctx, "all", stop_at, &start, &mut swept, &mut stage_etags)
+            .await?;
+        if options.since > updated_after {
+            let open_high = self
+                .walk_pulls(
+                    ctx,
+                    "open",
+                    updated_after,
+                    &start,
+                    &mut swept,
+                    &mut stage_etags,
+                )
+                .await?;
+            high = high.max(open_high);
         }
+        self.walk_pull_comments(ctx, stop_at, &start, &mut stage_etags)
+            .await?;
 
+        if !ctx.cancel.is_cancelled() && self.moves_watermarks() {
+            run.mark_swept(Family::PullRequests, SweptEnd { stage_etags });
+        }
         self.watermark
             .stage(
                 &run.scope,
@@ -776,6 +797,103 @@ impl MirrorWorker {
         Ok(())
     }
 
+    async fn walk_pulls(
+        &self,
+        ctx: &WorkerContext,
+        state: &str,
+        since: Option<DateTime<Utc>>,
+        start: &SweepStart,
+        swept: &mut HashSet<i64>,
+        stage_etags: &mut BTreeMap<String, String>,
+    ) -> Result<Option<DateTime<Utc>>, DomainError> {
+        let mut high = start.updated_after;
+        let github = &self.github;
+        let run = &self.run;
+        let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let mut page = 1;
+        'walk: while !ctx.cancel.is_cancelled() {
+            self.github
+                .wait_for_answer_room(PAGES_AT_ONCE, options)
+                .await?;
+            let requests = (page..page + PAGES_AT_ONCE)
+                .map(|p| github.get_pull_requests_page(repo, state, since, p, options));
+            for listing in futures::future::join_all(requests).await {
+                let mut listing = listing?;
+                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                    break 'walk;
+                }
+                run.mark_complete(&listing.complete);
+                listing.pull_requests.retain(|p| swept.insert(p.number));
+                let seen: Vec<&str> = listing
+                    .pull_requests
+                    .iter()
+                    .map(|p| p.updated_at.as_str())
+                    .collect();
+                high = high_water(&seen, high);
+
+                let candidates = pull_candidates(&listing.pull_requests, start.updated_after);
+                self.seed_refinements(ctx, Entity::PullRequest, candidates)
+                    .await?;
+
+                run.absorb_contributors(std::mem::take(&mut listing.contributors));
+                let pulls = count(&listing.pull_requests);
+                let last_page = listing.swept_to_end;
+                self.writer
+                    .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                run.tally(|s| s.pull_requests_synced += pulls);
+                if last_page {
+                    break 'walk;
+                }
+            }
+            page += PAGES_AT_ONCE;
+        }
+        Ok(high)
+    }
+
+    async fn walk_pull_comments(
+        &self,
+        ctx: &WorkerContext,
+        since: Option<DateTime<Utc>>,
+        start: &SweepStart,
+        stage_etags: &mut BTreeMap<String, String>,
+    ) -> Result<(), DomainError> {
+        let github = &self.github;
+        let run = &self.run;
+        let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let mut page = 1;
+        'walk: while !ctx.cancel.is_cancelled() {
+            self.github
+                .wait_for_answer_room(PAGES_AT_ONCE, options)
+                .await?;
+            let requests = (page..page + PAGES_AT_ONCE)
+                .map(|p| github.get_pull_request_comments_page(repo, since, p, options));
+            for listing in futures::future::join_all(requests).await {
+                let mut listing = listing?;
+                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                    break 'walk;
+                }
+                run.mark_complete(&listing.complete);
+                run.absorb_contributors(std::mem::take(&mut listing.contributors));
+                let comments = count(&listing.review_comments);
+                let last_page = listing.swept_to_end;
+                self.writer
+                    .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                run.tally(|s| s.review_comments_synced += comments);
+                if last_page {
+                    break 'walk;
+                }
+            }
+            page += PAGES_AT_ONCE;
+        }
+        Ok(())
+    }
+
     async fn refine_pull_request(
         &self,
         ctx: &WorkerContext,
@@ -784,10 +902,8 @@ impl MirrorWorker {
         let run = &self.run;
         let repo_id = run.repo_id()?;
         let number = entity_number(task)?;
-        let mut detail = self
-            .github
-            .refine_pull_request(run.repo_ref()?, number, &run.options)
-            .await?;
+        let mut detail = self.fetch_pull_detail(number).await?;
+
         let gaps = pull_gaps(&detail);
         let threads_complete = detail.review_threads_complete;
         run.absorb_contributors(std::mem::take(&mut detail.contributors));
@@ -820,6 +936,38 @@ impl MirrorWorker {
         }
         self.mark_refined(Entity::PullRequest, &number.to_string())
             .await
+    }
+
+    async fn fetch_pull_detail(&self, number: i64) -> Result<PullDetail, DomainError> {
+        let github = &self.github;
+        let repo = self.run.repo_ref()?;
+        let options = &self.run.options;
+        let (mut pull_request, declared) = github.get_pull_request(repo, number, options).await?;
+        let (reviews, contributors) = github
+            .get_pull_request_reviews(repo, number, options)
+            .await?;
+        let files = github.get_pull_request_files(repo, number, options).await?;
+        if pull_request.lines_added == 0 {
+            pull_request.lines_added = files.iter().map(|f| f.additions).sum();
+        }
+        if pull_request.lines_removed == 0 {
+            pull_request.lines_removed = files.iter().map(|f| f.deletions).sum();
+        }
+        let commits = github
+            .get_pull_request_commits(repo, number, options)
+            .await?;
+        let (review_threads, review_threads_complete) =
+            github.get_review_threads(repo, number, options).await?;
+        Ok(PullDetail {
+            pull_request,
+            reviews,
+            files,
+            commits,
+            review_threads,
+            review_threads_complete,
+            declared,
+            contributors,
+        })
     }
 
     fn report_gap(&self, ctx: &WorkerContext, number: i64, gap: &CountGap, attempt: u32) {
@@ -871,95 +1019,197 @@ impl MirrorWorker {
     async fn index_commits(&self, ctx: &WorkerContext) -> Result<(), DomainError> {
         let run = &self.run;
         let repo_id = run.repo_id()?;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let github = &self.github;
+        if !options.scope.objects.commits {
+            return Ok(());
+        }
         let start = self
             .watermark
-            .start_sweep(
-                &run.scope,
-                repo_id,
-                Family::Commits,
-                run.options.force.refetches_all(),
-            )
+            .start_commit_sweep(&run.scope, repo_id, options.force.refetches_all())
             .await?;
-        let with_ci = run.options.scope.collection.actions == CollectionMode::All;
-        let mut page1_etag: Option<String> = None;
-        let mut head_sha: Option<String> = None;
+        let since = start.sweep.updated_after;
+        let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
         let mut swept: HashSet<String> = HashSet::new();
-        let mut next_urls: Vec<Option<String>> = vec![None];
-        let fetch_page = self.commit_pages(&start)?;
-        let (github, options) = (&*self.github, &run.options);
 
-        'walk: while !ctx.cancel.is_cancelled() {
-            let batch = fetch_batch(github, options, &next_urls, &fetch_page).await?;
-            for listing in batch {
-                let mut listing = listing?;
-                run.mark_complete(&listing.complete);
-                if page1_etag.is_none() {
-                    page1_etag.clone_from(&listing.page1_etag);
+        self.github.wait_for_answer_room(1, options).await?;
+        let mut first_page = github.get_commits_page(repo, since, 1, options).await?;
+        let head_sha = first_page.head_sha.clone();
+        if !page_one_unchanged(&start.sweep, first_page.stage_etag.take(), &mut stage_etags) {
+            let compared = match (start.last_head_sha.as_deref(), head_sha.as_deref()) {
+                (Some(base), Some(head)) => {
+                    self.walk_comparison(ctx, base, head, &mut swept).await?
                 }
-                if head_sha.is_none() {
-                    head_sha.clone_from(&listing.head_sha);
-                }
-                if listing.swept_to_end && self.moves_watermarks() {
-                    run.mark_swept(
-                        Family::Commits,
-                        SweptEnd {
-                            page1_etag: page1_etag.clone(),
-                            stage_etags: BTreeMap::new(),
-                            head_sha: head_sha.clone(),
-                        },
-                    );
-                }
-                let mut candidates = Vec::new();
-                for commit in &listing.commits {
-                    if !swept.insert(commit.sha.clone()) {
-                        continue;
-                    }
-                    candidates.push(RefinementCandidate {
-                        entity_id: commit.sha.clone(),
-                        inputs: commit_inputs(commit, with_ci),
-                        priority: TaskPriority::NORMAL,
-                    });
-                }
-                self.seed_refinements(ctx, Entity::Commit, candidates)
+                _ => false,
+            };
+            if !compared {
+                let last_page = first_page.swept_to_end;
+                self.save_commit_listing(ctx, first_page, &mut swept)
                     .await?;
-
-                run.absorb_contributors(std::mem::take(&mut listing.contributors));
-                let (commits, comments) =
-                    (count(&listing.commits), count(&listing.commit_comments));
-                let next = listing.next_url.clone();
-                let after_next = listing.after_next_url.clone();
-                self.writer
-                    .write_commit_listing(&run.scope, run.tenant_id, repo_id, listing)
-                    .await?;
-                run.tally(|s| {
-                    s.commits_synced += commits;
-                    s.commit_comments_synced += comments;
-                });
-                let Some(next) = next else {
-                    break 'walk;
-                };
-                next_urls = vec![Some(next)];
-                next_urls.extend(after_next.map(Some));
+                if !last_page {
+                    self.walk_commits(ctx, since, 2, &mut swept).await?;
+                }
             }
         }
+        self.walk_commit_comments(ctx, &mut swept).await?;
 
+        if !ctx.cancel.is_cancelled() && self.moves_watermarks() {
+            run.mark_commit_swept(CommitSweptEnd {
+                swept: SweptEnd { stage_etags },
+                head_sha,
+            });
+        }
         self.watermark
             .stage(&run.scope, run.tenant_id, repo_id, Family::Commits, None)
             .await?;
         Ok(())
     }
 
+    async fn walk_commits(
+        &self,
+        ctx: &WorkerContext,
+        since: Option<DateTime<Utc>>,
+        from_page: u32,
+        swept: &mut HashSet<String>,
+    ) -> Result<(), DomainError> {
+        let github = &self.github;
+        let repo = self.run.repo_ref()?;
+        let options = &self.run.options;
+        let mut page = from_page;
+        'walk: while !ctx.cancel.is_cancelled() {
+            self.github
+                .wait_for_answer_room(PAGES_AT_ONCE, options)
+                .await?;
+            let requests = (page..page + PAGES_AT_ONCE)
+                .map(|p| github.get_commits_page(repo, since, p, options));
+            for listing in futures::future::join_all(requests).await {
+                let listing = listing?;
+                let last_page = listing.swept_to_end;
+                self.save_commit_listing(ctx, listing, swept).await?;
+                if last_page {
+                    break 'walk;
+                }
+            }
+            page += PAGES_AT_ONCE;
+        }
+        Ok(())
+    }
+
+    async fn walk_comparison(
+        &self,
+        ctx: &WorkerContext,
+        base: &str,
+        head: &str,
+        swept: &mut HashSet<String>,
+    ) -> Result<bool, DomainError> {
+        let github = &self.github;
+        let repo = self.run.repo_ref()?;
+        let options = &self.run.options;
+        let mut page = 1;
+        while !ctx.cancel.is_cancelled() {
+            self.github.wait_for_answer_room(1, options).await?;
+            let Some(listing) = github
+                .get_comparison_page(repo, base, head, page, options)
+                .await?
+            else {
+                return Ok(false);
+            };
+            let last_page = listing.swept_to_end;
+            self.save_commit_listing(ctx, listing, swept).await?;
+            if last_page {
+                break;
+            }
+            page += 1;
+        }
+        Ok(true)
+    }
+
+    async fn walk_commit_comments(
+        &self,
+        ctx: &WorkerContext,
+        swept: &mut HashSet<String>,
+    ) -> Result<(), DomainError> {
+        let github = &self.github;
+        let repo = self.run.repo_ref()?;
+        let options = &self.run.options;
+        let mut page = 1;
+        'walk: while !ctx.cancel.is_cancelled() {
+            self.github
+                .wait_for_answer_room(PAGES_AT_ONCE, options)
+                .await?;
+            let requests = (page..page + PAGES_AT_ONCE)
+                .map(|p| github.get_commit_comments_page(repo, p, options));
+            for listing in futures::future::join_all(requests).await {
+                let listing = listing?;
+                let last_page = listing.swept_to_end;
+                self.save_commit_listing(ctx, listing, swept).await?;
+                if last_page {
+                    break 'walk;
+                }
+            }
+            page += PAGES_AT_ONCE;
+        }
+        Ok(())
+    }
+
+    async fn save_commit_listing(
+        &self,
+        ctx: &WorkerContext,
+        mut listing: CommitListing,
+        swept: &mut HashSet<String>,
+    ) -> Result<(), DomainError> {
+        let run = &self.run;
+        let repo_id = run.repo_id()?;
+        let with_ci = run.options.scope.collection.actions == CollectionMode::All;
+        run.mark_complete(&listing.complete);
+        let candidates: Vec<RefinementCandidate> = listing
+            .commits
+            .iter()
+            .filter(|commit| swept.insert(commit.sha.clone()))
+            .map(|commit| RefinementCandidate {
+                entity_id: commit.sha.clone(),
+                inputs: commit_inputs(commit, with_ci),
+                priority: TaskPriority::NORMAL,
+            })
+            .collect();
+        self.seed_refinements(ctx, Entity::Commit, candidates)
+            .await?;
+        run.absorb_contributors(std::mem::take(&mut listing.contributors));
+        let (commits, comments) = (count(&listing.commits), count(&listing.commit_comments));
+        self.writer
+            .write_commit_listing(&run.scope, run.tenant_id, repo_id, listing)
+            .await?;
+        run.tally(|s| {
+            s.commits_synced += commits;
+            s.commit_comments_synced += comments;
+        });
+        Ok(())
+    }
+
     async fn refine_commit(&self, task: &ExtractionTask) -> Result<(), DomainError> {
         let run = &self.run;
+        let github = &self.github;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
         let sha = task
             .entity_id
             .as_deref()
             .ok_or_else(|| DomainError::internal("commit task without a SHA"))?;
-        let with_ci = run.options.scope.collection.actions == CollectionMode::All;
-        let detail = self
-            .github
-            .refine_commit(run.repo_ref()?, sha, with_ci, &run.options)
-            .await?;
+        let with_ci = options.scope.collection.actions == CollectionMode::All;
+
+        let (commit, files) = github.get_commit(repo, sha, options).await?;
+        let (mut statuses, mut check_runs) = (Vec::new(), Vec::new());
+        if with_ci {
+            statuses = github.get_commit_statuses(repo, sha, options).await?;
+            check_runs = github.get_commit_check_runs(repo, sha, options).await?;
+        }
+        let detail = CommitDetail {
+            commit,
+            files,
+            statuses,
+            check_runs,
+        };
         let (files, statuses, checks) = (
             count(&detail.files),
             count(&detail.statuses),
@@ -978,10 +1228,29 @@ impl MirrorWorker {
 
     async fn index_metadata(&self) -> Result<(), DomainError> {
         let run = &self.run;
-        let listing = self
-            .github
-            .list_metadata(run.repo_ref()?, &run.options)
-            .await?;
+        let github = &self.github;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        let objects = &options.scope.objects;
+        let mut listing = MetadataListing::default();
+        if objects.labels {
+            listing.labels = github.get_labels(repo, options).await?;
+            listing.complete.set(Listing::Labels, true);
+        }
+        if objects.milestones {
+            listing.milestones = github.get_milestones(repo, options).await?;
+            listing.complete.set(Listing::Milestones, true);
+        }
+        if objects.releases {
+            listing.releases = github.get_releases(repo, options).await?;
+            listing.complete.set(Listing::Releases, true);
+        }
+        if objects.branches {
+            listing.branches = github.get_branches(repo, options).await?;
+            listing.complete.set(Listing::Branches, true);
+            listing.tags = github.get_tags(repo, options).await?;
+            listing.complete.set(Listing::Tags, true);
+        }
         run.mark_complete(&listing.complete);
         let (labels, milestones, releases, branches, tags) = (
             count(&listing.labels),
@@ -1017,12 +1286,20 @@ impl MirrorWorker {
 
     async fn index_actions(&self, ctx: &WorkerContext) -> Result<(), DomainError> {
         let run = &self.run;
-        let listing = self
-            .github
-            .list_actions(run.repo_ref()?, &run.options)
-            .await?;
+        let github = &self.github;
+        let options = &run.options;
+        if !options.scope.objects.github_actions {
+            return Ok(());
+        }
+        let repo = run.repo_ref()?;
+        let listing = ActionsListing {
+            workflows: github.get_workflows(repo, options).await?,
+            workflow_runs: github.get_newest_workflow_runs(repo, options).await?,
+            deployments: github.get_deployments(repo, options).await?,
+            artifacts: github.get_newest_artifacts(repo, options).await?,
+        };
 
-        let mode = run.options.scope.collection.actions;
+        let mode = options.scope.collection.actions;
         let open_heads = self.open_pull_heads(mode).await?;
         let candidates = listing
             .workflow_runs
@@ -1054,10 +1331,10 @@ impl MirrorWorker {
 
     async fn refine_workflow_run(&self, task: &ExtractionTask) -> Result<(), DomainError> {
         let run = &self.run;
+        let github = &self.github;
         let run_id = entity_number(task)?;
-        let jobs = self
-            .github
-            .refine_workflow_run(run.repo_ref()?, run_id, &run.options)
+        let jobs = github
+            .get_workflow_run_jobs(run.repo_ref()?, run_id, &run.options)
             .await?;
         let count = count(&jobs);
         self.writer
@@ -1193,6 +1470,38 @@ fn entity_number(task: &ExtractionTask) -> Result<i64, DomainError> {
                 task.kind, task.entity_id
             ))
         })
+}
+
+fn pull_candidates(
+    pulls: &[PullRequestRecord],
+    updated_after: Option<DateTime<Utc>>,
+) -> Vec<RefinementCandidate> {
+    pulls
+        .iter()
+        .filter(|pull| !is_stale(Some(&pull.updated_at), updated_after))
+        .map(|pull| RefinementCandidate {
+            entity_id: pull.number.to_string(),
+            inputs: pull_inputs(pull),
+            priority: if pull.state == "open" {
+                TaskPriority::OPEN_PR
+            } else {
+                TaskPriority::CLOSED_PR
+            },
+        })
+        .collect()
+}
+
+fn page_one_unchanged(
+    start: &SweepStart,
+    stage_etag: Option<(String, String)>,
+    stage_etags: &mut BTreeMap<String, String>,
+) -> bool {
+    let Some((list, etag)) = stage_etag else {
+        return false;
+    };
+    let unchanged = start.stage_etags.get(&list) == Some(&etag);
+    stage_etags.entry(list).or_insert(etag);
+    unchanged
 }
 
 fn count<T>(items: &[T]) -> u64 {

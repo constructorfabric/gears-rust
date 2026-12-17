@@ -99,7 +99,7 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         ("gm_sync_watermarks", "repo_id"),
         ("gm_sync_watermarks", "family"),
         ("gm_sync_watermarks", "last_seen_updated_at"),
-        ("gm_sync_watermarks", "page1_etag"),
+        ("gm_sync_watermarks", "stage_etags"),
         ("gm_sync_watermarks", "sweep_in_progress"),
         ("gm_sync_watermarks", "candidate_high_water"),
         ("gm_entity_fingerprints", "repo_id"),
@@ -249,10 +249,24 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
         !manager.has_table("gm_repo_sync_status").await.unwrap(),
         "m0006 drops gm_repo_sync_status"
     );
+    assert!(
+        !manager
+            .has_column("gm_sync_watermarks", "page1_etag")
+            .await
+            .unwrap(),
+        "m0006 drops gm_sync_watermarks.page1_etag"
+    );
 
     Migrator::down(&conn, Some(1))
         .await
         .expect("m0006 must roll back");
+    assert!(
+        manager
+            .has_column("gm_sync_watermarks", "page1_etag")
+            .await
+            .unwrap(),
+        "m0006's down() must put gm_sync_watermarks.page1_etag back"
+    );
     for column in ["credential_key", "credential_key_pending", "scope_json"] {
         assert!(
             manager

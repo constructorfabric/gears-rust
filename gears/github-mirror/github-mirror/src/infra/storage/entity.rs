@@ -932,8 +932,6 @@ pub mod sync_watermarks {
         pub family: String,
         /// RFC3339 last promoted high-water mark; absent on first run.
         pub last_seen_updated_at: Option<String>,
-        /// `ETag` of page 1 from the last successful sweep (short-circuit).
-        pub page1_etag: Option<String>,
         pub stage_etags: Option<String>,
         pub last_head_sha: Option<String>,
         /// Crash-safety flag: a sweep is currently running.

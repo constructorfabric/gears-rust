@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -16,6 +17,15 @@ use uuid::Uuid;
 
 const REPO: i64 = 42;
 const FAMILY: &str = "issues";
+
+fn page_one(etag: Option<&str>) -> BTreeMap<String, String> {
+    etag.map(|etag| BTreeMap::from([("/issues".to_owned(), etag.to_owned())]))
+        .unwrap_or_default()
+}
+
+fn page_one_of(etags: &BTreeMap<String, String>) -> Option<&str> {
+    etags.get("/issues").map(String::as_str)
+}
 
 struct Fixture {
     store: Arc<SeaOrmSyncWatermarkRepository>,
@@ -50,8 +60,7 @@ impl Fixture {
                     repo_id: REPO,
                     family: FAMILY.to_owned(),
                     last_seen_updated_at: last_seen.map(ToOwned::to_owned),
-                    page1_etag: etag.map(ToOwned::to_owned),
-                    stage_etags: std::collections::BTreeMap::new(),
+                    stage_etags: page_one(etag),
                     last_head_sha: None,
                     sweep_in_progress: false,
                     candidate_high_water: None,
@@ -90,8 +99,7 @@ impl Fixture {
                 REPO,
                 Family::Issues,
                 SweptEnd {
-                    page1_etag: etag.map(ToOwned::to_owned),
-                    ..SweptEnd::default()
+                    stage_etags: page_one(etag),
                 },
             )
             .await
@@ -116,7 +124,7 @@ async fn a_first_sweep_starts_unbounded_and_without_a_validator() {
         .unwrap();
 
     assert_eq!(start.updated_after, None);
-    assert_eq!(start.page1_etag, None);
+    assert_eq!(page_one_of(&start.stage_etags), None);
 }
 
 #[tokio::test]
@@ -131,7 +139,7 @@ async fn a_later_sweep_starts_five_minutes_below_the_watermark_unless_forced() {
         .await
         .unwrap();
     assert_eq!(start.updated_after, Some(at("2026-09-01T09:55:00Z")));
-    assert_eq!(start.page1_etag.as_deref(), Some("W/\"one\""));
+    assert_eq!(page_one_of(&start.stage_etags), Some("W/\"one\""));
 
     let forced = f
         .sweep
@@ -139,7 +147,11 @@ async fn a_later_sweep_starts_five_minutes_below_the_watermark_unless_forced() {
         .await
         .unwrap();
     assert_eq!(forced.updated_after, None, "force ignores the watermark");
-    assert_eq!(forced.page1_etag, None, "force ignores the validator too");
+    assert_eq!(
+        page_one_of(&forced.stage_etags),
+        None,
+        "force ignores the validator too"
+    );
 }
 
 #[tokio::test]
@@ -160,7 +172,7 @@ async fn staging_parks_the_candidate_and_leaves_the_watermark_alone() {
         Some("2026-09-01T10:00:00Z"),
         "the watermark only moves when the family finishes"
     );
-    assert_eq!(row.page1_etag.as_deref(), Some("W/\"one\""));
+    assert_eq!(page_one_of(&row.stage_etags), Some("W/\"one\""));
     assert!(row.sweep_in_progress);
 }
 
@@ -178,7 +190,7 @@ async fn promoting_moves_the_watermark_forward_and_closes_the_sweep() {
         row.last_seen_updated_at.as_deref(),
         Some("2026-09-01T11:00:00Z")
     );
-    assert_eq!(row.page1_etag.as_deref(), Some("W/\"two\""));
+    assert_eq!(page_one_of(&row.stage_etags), Some("W/\"two\""));
     assert!(!row.sweep_in_progress);
     assert_eq!(row.candidate_high_water, None);
 }
@@ -234,7 +246,7 @@ async fn a_family_with_nothing_in_it_still_closes_its_row() {
         Some("2026-09-01T10:00:00Z"),
         "the watermark it already had stays"
     );
-    assert_eq!(row.page1_etag.as_deref(), Some("W/\"two\""));
+    assert_eq!(page_one_of(&row.stage_etags), Some("W/\"two\""));
 }
 
 #[tokio::test]
