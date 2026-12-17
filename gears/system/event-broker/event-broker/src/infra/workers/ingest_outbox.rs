@@ -38,9 +38,13 @@ use crate::infra::metrics::{IngestMetrics, NO_BACKEND, RetryCause};
 /// instance holds the partition's lease, that processor ends its pass with
 /// nothing, and the holder reads again only after a full batch. An event
 /// enqueued meanwhile would wait for the next publish to the partition, or for
-/// the outbox's default of 10 minutes. The cost is one short pass per idle
-/// partition and interval.
-const IDLE_INTERVAL: Duration = Duration::from_secs(5);
+/// the outbox's default of 10 minutes.
+///
+/// The same timer also ends a retry pause, so it is no shorter than the
+/// longest one, a minute: a shorter interval would retry a failing backend at
+/// the interval instead of backing off. The cost is one short pass per idle
+/// partition, interval and instance.
+const IDLE_INTERVAL: Duration = Duration::from_mins(1);
 
 /// The processor tuning of the ingest outbox: the default batch, without the
 /// default pause between batches.
@@ -748,12 +752,23 @@ mod tests {
         }
     }
 
+    /// The idle timer also ends a retry pause, so it must not be shorter than
+    /// the longest one.
+    #[test]
+    fn the_idle_interval_does_not_cut_a_retry_pause_short() {
+        let tuning = processor_tuning();
+        assert_eq!(tuning.idle_interval, IDLE_INTERVAL);
+        assert!(tuning.idle_interval >= tuning.retry_max);
+    }
+
     /// Two instances on one database. An event the second one enqueues while
-    /// the first holds the partition's lease is drained within
-    /// [`IDLE_INTERVAL`], though neither instance is woken for it again.
+    /// the first holds the partition's lease is drained within the idle
+    /// interval, though neither instance is woken for it again. The interval
+    /// is shortened here so the test does not wait a minute.
     #[tokio::test]
     async fn an_event_enqueued_while_another_instance_holds_the_lease_is_drained() {
         use toolkit_db::outbox::{Outbox, OutboxHandle, Partitions, Record};
+        const IDLE: Duration = Duration::from_secs(2);
 
         let scratch = test_db().await;
         let db = scratch.db();
@@ -763,7 +778,7 @@ mod tests {
             Outbox::builder(db.db())
                 .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
                 .expect("the default group's prefix is valid")
-                .processor_tuning(processor_tuning())
+                .processor_tuning(processor_tuning().idle_interval(IDLE))
                 .queue(INGEST_QUEUE_NAME, Partitions::of(1))
                 .leased(GatedHandler {
                     started: started.clone(),
@@ -787,7 +802,7 @@ mod tests {
         let (first, second) = (start().await, start().await);
 
         enqueue(&first).await;
-        let wait = IDLE_INTERVAL * 3;
+        let wait = IDLE * 3;
         let seq = tokio::time::timeout(wait, handled.recv()).await;
         assert_eq!(seq, Ok(Some(1)), "the first event's pass holds the lease");
         enqueue(&second).await;
