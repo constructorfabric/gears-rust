@@ -28,7 +28,7 @@ use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
 };
-use toolkit_db::outbox::{Outbox, Partitions, WorkerTuning};
+use toolkit_db::outbox::{Outbox, Partitions};
 use uuid::Uuid;
 
 use crate::api::rest::routes;
@@ -830,8 +830,9 @@ impl EventBrokerModule {
 
     /// Builds and starts the ingest outbox pipeline (design.md D5) for the
     /// `default` outbox group (feature 0005 §2.5):
-    /// `Outbox::builder(db).table_prefix(OUTBOX_TABLE_PREFIX).queue(
-    /// INGEST_QUEUE_NAME, ..).leased(handler).start()`, then wires the resulting `Arc<Outbox>` into `Storage` via
+    /// `Outbox::builder(db).table_prefix(OUTBOX_TABLE_PREFIX)
+    /// .processor_tuning(..).queue(INGEST_QUEUE_NAME, ..).leased(handler)
+    /// .start()`, then wires the resulting `Arc<Outbox>` into `Storage` via
     /// [`Storage::set_outbox`] so `IdempotencyGuard::check_and_enqueue` has
     /// somewhere to insert - done before the handle is handed to the worker,
     /// since the enqueue path needs it immediately.
@@ -881,11 +882,7 @@ impl EventBrokerModule {
         let handle = Outbox::builder(db.db())
             .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
             .map_err(|e| anyhow::anyhow!("ingest outbox table prefix: {e}"))?
-            // Events of one key share an outbox partition, and one partition is
-            // drained by one processor. The default tuning takes 10 messages at
-            // least 100 ms apart, which caps a key at 100 events a second on any
-            // backend.
-            .processor_tuning(WorkerTuning::processor_high_throughput())
+            .processor_tuning(crate::infra::workers::ingest_outbox::processor_tuning())
             .queue(
                 crate::domain::outbox::INGEST_QUEUE_NAME,
                 Partitions::of(partitions.get()),

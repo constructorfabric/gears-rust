@@ -36,7 +36,9 @@ use crate::test_support::{
 const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
 const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.pubauthz.topic.v1";
 const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.pubauthz.foo.v1~";
+const OTHER_EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.pubauthz.bar.v1~";
 const SUBJECT_TYPE: &str = "gts.x.eb.pubauthz.subject.v1~";
+const OTHER_SUBJECT_TYPE: &str = "gts.x.eb.pubauthz.other.v1~";
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const CALLER_TENANT: Uuid = Uuid::from_u128(0x123);
@@ -211,6 +213,11 @@ async fn harness(enforcer: PolicyEnforcer) -> EventBrokerHarness {
             { "id": TOPIC, "partitions": 1 },
             {
                 "id": EVENT_TYPE,
+                "topic": TOPIC,
+                "allowed_subject_types": [SUBJECT_TYPE, OTHER_SUBJECT_TYPE],
+            },
+            {
+                "id": OTHER_EVENT_TYPE,
                 "topic": TOPIC,
                 "allowed_subject_types": [SUBJECT_TYPE],
             },
@@ -1360,4 +1367,106 @@ async fn a_batch_admitted_by_the_barrier_right_asks_it_once() {
         ]
     );
     assert_eq!(harness.outbox_bodies().await, 2, "every event is enqueued");
+}
+
+fn of_type(id: u128, event_type: &str) -> PublishRequest {
+    PublishRequest {
+        r#type: crate::test_support::event_type_id(event_type),
+        ..request(id, EVENT_TENANT)
+    }
+}
+
+/// The tenant check names no event type, so a second type of one tenant asks
+/// only its own type check.
+#[tokio::test]
+async fn a_batch_of_two_event_types_asks_the_tenant_check_once() {
+    let (enforcer, requests) = recording_enforcer(|_| false);
+    let harness = harness(enforcer).await;
+
+    let result = harness
+        .ingest()
+        .publish_batch(
+            &caller(),
+            vec![
+                of_type(0xed_01, EVENT_TYPE),
+                of_type(0xed_02, OTHER_EVENT_TYPE),
+            ],
+        )
+        .await;
+
+    assert!(result.is_ok(), "expected the batch to pass, got {result:?}");
+    assert_eq!(
+        asked(&requests),
+        vec![
+            ask("produce", REQUEST_RESOURCE, EVENT_TENANT, None),
+            ask("produce", EVENT_TYPE, EVENT_TENANT, None),
+            ask("produce", OTHER_EVENT_TYPE, EVENT_TENANT, None),
+        ]
+    );
+    assert_eq!(harness.outbox_bodies().await, 2, "every event is enqueued");
+}
+
+/// Publishes `batch`, whose last event the PDP refuses through `deny`, and
+/// asserts the refusal's code and that nothing is enqueued.
+async fn assert_batch_refused(
+    deny: fn(&Value) -> bool,
+    batch: Vec<PublishRequest>,
+    expected: ErrorCode,
+) {
+    let (enforcer, _) = recording_enforcer(deny);
+    let harness = harness(enforcer).await;
+
+    let result = harness.ingest().publish_batch(&caller(), batch).await;
+
+    assert!(
+        matches!(&result, Err(DomainError::Forbidden { code, .. }) if *code == expected),
+        "expected Forbidden/{expected:?}, got {result:?}"
+    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
+}
+
+/// A barrier right is the event type's: one type's right admits no other type.
+#[tokio::test]
+async fn a_batch_refuses_an_event_type_without_the_barrier_right_after_one_with_it() {
+    assert_batch_refused(
+        |req| {
+            is_tenant_check(req)
+                || (is_barrier_check(req) && req["resource"]["type"] == OTHER_EVENT_TYPE)
+        },
+        vec![
+            of_type(0xee_01, EVENT_TYPE),
+            of_type(0xee_02, OTHER_EVENT_TYPE),
+        ],
+        ErrorCode::TenantIdNotAuthorized,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_batch_refuses_an_event_type_the_type_check_denies_after_an_allowed_one() {
+    assert_batch_refused(
+        |req| is_type_check(req) && req["resource"]["type"] == OTHER_EVENT_TYPE,
+        vec![
+            of_type(0xef_01, EVENT_TYPE),
+            of_type(0xef_02, OTHER_EVENT_TYPE),
+        ],
+        ErrorCode::NotAuthorizedToProduce,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_batch_refuses_a_subject_type_the_type_check_denies_after_an_allowed_one() {
+    assert_batch_refused(
+        |req| req["resource"]["properties"]["event_subject_type"] == OTHER_SUBJECT_TYPE,
+        vec![
+            request(0xf0_01, EVENT_TENANT),
+            PublishRequest {
+                subject_type: gts::GtsTypeId::new(OTHER_SUBJECT_TYPE),
+                ..request(0xf0_02, EVENT_TENANT)
+            },
+        ],
+        ErrorCode::NotAuthorizedToProduce,
+    )
+    .await;
 }

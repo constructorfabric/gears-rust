@@ -726,19 +726,15 @@ impl<R> IngestServiceImpl<R> {
         let caller_tenant = ctx.subject_tenant_id();
         let event_tenant = request.subject_tenant;
 
-        let reach = (event_tenant, request.r#type.clone());
-        if !granted.reach.contains(&reach) {
-            self.authorize_reach(ctx, request, &event_type_resource)
-                .await?;
-            granted.reach.insert(reach);
-        }
+        self.authorize_reach(ctx, request, &event_type_resource, granted)
+            .await?;
 
-        let produce = (
-            request.r#type.clone(),
-            event_tenant,
-            request.subject_type.clone(),
-            request.subject_owner,
-        );
+        let produce = ProduceGrant {
+            event_type: request.r#type.clone(),
+            tenant: event_tenant,
+            subject_type: request.subject_type.clone(),
+            owner: request.subject_owner,
+        };
         if granted.produce.contains(&produce) {
             return Ok(());
         }
@@ -767,8 +763,16 @@ impl<R> IngestServiceImpl<R> {
         ctx: &SecurityContext,
         request: &PublishRequest,
         event_type_resource: &ResourceType,
+        granted: &mut PublishGrants,
     ) -> Result<(), DomainError> {
         let event_tenant = request.subject_tenant;
+        let barrier = BarrierGrant {
+            tenant: event_tenant,
+            event_type: request.r#type.clone(),
+        };
+        if granted.tenants.contains(&event_tenant) || granted.barrier.contains(&barrier) {
+            return Ok(());
+        }
         match self
             .policy_enforcer
             .access_scope_with(
@@ -780,7 +784,10 @@ impl<R> IngestServiceImpl<R> {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                granted.tenants.insert(event_tenant);
+                Ok(())
+            }
             Err(EnforcerError::AccessDenied(_)) => {
                 self.policy_enforcer
                     .access_scope_with(
@@ -793,6 +800,7 @@ impl<R> IngestServiceImpl<R> {
                     )
                     .await
                     .map_err(|e| with_forbidden_code(e.into(), ErrorCode::TenantIdNotAuthorized))?;
+                granted.barrier.insert(barrier);
                 Ok(())
             }
             Err(error) => Err(error.into()),
@@ -846,11 +854,27 @@ impl<R> IngestServiceImpl<R> {
 /// call it was made for. A refusal is not kept: it ends the request.
 #[derive(Default)]
 struct PublishGrants {
-    /// Event tenants the caller reaches, by the tenant check or by the event
-    /// type's barrier right.
-    reach: HashSet<(Uuid, GtsTypeId)>,
-    /// Type checks: event type, event tenant, subject type and owner.
-    produce: HashSet<(GtsTypeId, Uuid, GtsTypeId, Option<Uuid>)>,
+    /// Event tenants the tenant check allows, whatever the event type.
+    tenants: HashSet<Uuid>,
+    barrier: HashSet<BarrierGrant>,
+    produce: HashSet<ProduceGrant>,
+}
+
+/// An allowed barrier right. One event type's right says nothing about
+/// another's.
+#[derive(PartialEq, Eq, Hash)]
+struct BarrierGrant {
+    tenant: Uuid,
+    event_type: GtsTypeId,
+}
+
+/// An allowed type check: every property of the event its request names.
+#[derive(PartialEq, Eq, Hash)]
+struct ProduceGrant {
+    event_type: GtsTypeId,
+    tenant: Uuid,
+    subject_type: GtsTypeId,
+    owner: Option<Uuid>,
 }
 
 /// One validated event, ready for the chain check and the enqueue: the

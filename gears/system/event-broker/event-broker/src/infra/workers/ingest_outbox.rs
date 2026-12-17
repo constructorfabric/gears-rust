@@ -18,10 +18,11 @@
 //! acknowledged.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use event_broker_sdk::backend::{AppendRequest, Appended, Fence, FenceSeq, Flush, KeyedEvent};
-use toolkit_db::outbox::{LeasedMessageHandler, MessageResult, OutboxMessage};
+use toolkit_db::outbox::{LeasedMessageHandler, MessageResult, OutboxMessage, WorkerTuning};
 use toolkit_gts::GtsInstanceId;
 use tracing::{error, warn};
 
@@ -30,6 +31,34 @@ use crate::domain::model::Topic;
 use crate::domain::outbox::{IngestPayload, OutboxId, fence_key};
 use crate::domain::specification::SpecificationManager;
 use crate::infra::metrics::{IngestMetrics, NO_BACKEND, RetryCause};
+
+/// How often a processor looks at an ingest partition nobody woke it for.
+///
+/// A publish wakes only the processor of its own instance. When another
+/// instance holds the partition's lease, that processor ends its pass with
+/// nothing, and the holder reads again only after a full batch. An event
+/// enqueued meanwhile would wait for the next publish to the partition, or for
+/// the outbox's default of 10 minutes. The cost is one short pass per idle
+/// partition and interval.
+const IDLE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The processor tuning of the ingest outbox: the default batch, without the
+/// default pause between batches.
+///
+/// Events of one key share an outbox partition, and one processor drains a
+/// partition. The default tuning takes 10 messages at least 100 ms apart, which
+/// caps a key at 100 events a second on any backend.
+///
+/// The batch stays small because a pass is acknowledged as a whole: a
+/// synchronous publish is released only after the rest of its batch is
+/// appended, and a batch a slow backend cannot finish within the lease has its
+/// last append interrupted and retried.
+#[must_use]
+pub fn processor_tuning() -> WorkerTuning {
+    WorkerTuning::processor_high_throughput()
+        .batch_size(10)
+        .idle_interval(IDLE_INTERVAL)
+}
 
 pub struct IngestOutboxHandler {
     spec_manager: Arc<dyn SpecificationManager>,
@@ -702,5 +731,74 @@ mod tests {
                 90.0
             )]
         );
+    }
+
+    /// Reports each message it is handed, then holds its pass until released.
+    struct GatedHandler {
+        started: tokio::sync::mpsc::UnboundedSender<i64>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl LeasedMessageHandler for GatedHandler {
+        async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
+            self.started.send(msg.seq).unwrap();
+            self.gate.acquire().await.unwrap().forget();
+            MessageResult::Ok
+        }
+    }
+
+    /// Two instances on one database. An event the second one enqueues while
+    /// the first holds the partition's lease is drained within
+    /// [`IDLE_INTERVAL`], though neither instance is woken for it again.
+    #[tokio::test]
+    async fn an_event_enqueued_while_another_instance_holds_the_lease_is_drained() {
+        use toolkit_db::outbox::{Outbox, OutboxHandle, Partitions, Record};
+
+        let scratch = test_db().await;
+        let db = scratch.db();
+        let (started, mut handled) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let start = || async {
+            Outbox::builder(db.db())
+                .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
+                .expect("the default group's prefix is valid")
+                .processor_tuning(processor_tuning())
+                .queue(INGEST_QUEUE_NAME, Partitions::of(1))
+                .leased(GatedHandler {
+                    started: started.clone(),
+                    gate: Arc::clone(&gate),
+                })
+                .start()
+                .await
+                .expect("outbox start")
+        };
+        let enqueue = |instance: &OutboxHandle| {
+            let outbox = Arc::clone(instance.outbox());
+            async move {
+                let conn = db.conn().expect("connection");
+                let record = Record::to(INGEST_QUEUE_NAME, 0)
+                    .payload(b"{}".to_vec(), INGEST_PAYLOAD_TYPE)
+                    .build()
+                    .expect("record");
+                outbox.enqueue(&conn, record).await.expect("enqueue").fire();
+            }
+        };
+        let (first, second) = (start().await, start().await);
+
+        enqueue(&first).await;
+        let wait = IDLE_INTERVAL * 3;
+        let seq = tokio::time::timeout(wait, handled.recv()).await;
+        assert_eq!(seq, Ok(Some(1)), "the first event's pass holds the lease");
+        enqueue(&second).await;
+        // Let the second instance find the lease held and go idle.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        gate.add_permits(2);
+
+        let seq = tokio::time::timeout(wait, handled.recv()).await;
+        assert_eq!(seq, Ok(Some(2)), "the second event is stranded");
+
+        first.stop().await;
+        second.stop().await;
     }
 }
