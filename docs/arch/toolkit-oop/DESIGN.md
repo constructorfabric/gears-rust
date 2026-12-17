@@ -354,6 +354,29 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     forces `/readyz → 503`; `Degraded` still returns `200` (`state = degraded`) but the per-component detail stays on
     `/health`. `/health` returns the full per-component report (Spring Boot-style health groups). The per-check timeout is configurable via
     `oop_http.healthcheck_timeout_ms` (default 500ms).
+- **Request limits are on by default.** Published gear routes cap the request body (`oop_http.request_limits.body_limit_bytes`,
+    default 16 MiB, answered `413`) and bound the time to produce a response (`request_limits.request_timeout`, default 30 s,
+    answered `504` with the canonical `deadline_exceeded` problem), the same default values as the `api-gateway`. A partial map
+    fills a missing key from the default (a key present with an empty value is rejected). The deadline covers everything up
+    to the response headers, including authentication and reading a buffered request body; an SSE or streamed response
+    body continues past it.
+    - **A slow route** declares its own deadline on `OperationBuilder`, with `.request_timeout(d)` or
+      `.no_request_timeout()`. This changes only the deadline of that operation; the body cap stays in force. To give every
+      route of the process more time, raise `request_limits.request_timeout`; the body cap stays in force here too.
+    - **No operator cap on declared deadlines.** The `api-gateway` can cap what a route declares with
+      `defaults.max_request_timeout` (unset by default). `request_limits` has no such key, on purpose: an OoP process serves
+      only its own gears, so a declared deadline, including `.no_request_timeout()`, is honoured as written. The gateway cap
+      still bounds traffic that the gateway proxies to the process; it does not bound calls made to the process directly.
+    - **`request_limits: {enabled: false}` also removes the body bound.** It removes the global deadline and the global body
+      cap, including Axum's 2 MiB extractor default, so an extractor that buffers (`Json`, `Bytes`) accepts a body of any
+      size on every route that does not bound it itself with `OperationBuilder::body_limit`. It is not the way to lift
+      the deadline for one route. A deadline an operation declares itself still applies. `enabled: false` cannot be
+      combined with the limit fields; `null`, a sequence and any other value that is not a map are rejected. To
+      disable the limits through the environment
+      (`APP__OOP_HTTP__REQUEST_LIMITS__ENABLED=false`), leave both limit fields out of the YAML: on top of a file that sets
+      them, as the example configs do, start-up fails with "cannot be combined".
+    - Programmatically, `OopServeOptions::with_request_limits` replaces the defaults and `without_request_limits` removes
+      the global limits, with the same effect as `enabled: false`.
 - **Background self-registration** with Flight Control (DirectoryService):
     - Retry `RegisterInstance()` with exponential backoff (100ms → 200ms → ... → 30s cap).
     - Re-register on connection loss or Flight Control restart.

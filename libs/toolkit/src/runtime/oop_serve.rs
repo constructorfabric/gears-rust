@@ -75,28 +75,176 @@ const STARTING_RETRY_AFTER_SECONDS: u64 = 1;
 // Serve options
 // ---------------------------------------------------------------------------
 
+/// Default request body cap for published `OoP` gear routes (16 MiB, as the `api-gateway`).
+pub const DEFAULT_OOP_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default time to produce a response on published `OoP` gear routes (30 s, as the `api-gateway`).
+pub const DEFAULT_OOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Request body and response deadline policy for published `OoP` gear routes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(try_from = "RawOopRequestLimits")]
+///
+/// The policy is on by default with [`DEFAULT_OOP_BODY_LIMIT_BYTES`] and
+/// [`DEFAULT_OOP_REQUEST_TIMEOUT`]. Deserialization accepts a partial policy: a missing
+/// field takes its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct OopRequestLimits {
     body_limit_bytes: usize,
     #[serde(with = "toolkit_utils::humantime_serde")]
     request_timeout: Duration,
 }
 
+impl Default for OopRequestLimits {
+    fn default() -> Self {
+        Self {
+            body_limit_bytes: DEFAULT_OOP_BODY_LIMIT_BYTES,
+            request_timeout: DEFAULT_OOP_REQUEST_TIMEOUT,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawOopRequestLimits {
-    body_limit_bytes: usize,
-    #[serde(with = "toolkit_utils::humantime_serde")]
-    request_timeout: Duration,
+    #[serde(default, deserialize_with = "present_usize")]
+    body_limit_bytes: Option<usize>,
+    #[serde(default, deserialize_with = "present_duration")]
+    request_timeout: Option<Duration>,
 }
 
-impl TryFrom<RawOopRequestLimits> for OopRequestLimits {
-    type Error = OopRequestLimitsError;
+/// A key that is present must carry a value: `null` (an empty YAML value) is an error, only an
+/// absent key takes the default.
+fn present_usize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
+}
 
-    fn try_from(raw: RawOopRequestLimits) -> Result<Self, Self::Error> {
-        Self::new(raw.body_limit_bytes, raw.request_timeout)
+fn present_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    #[derive(Deserialize)]
+    struct Wrapper(#[serde(with = "toolkit_utils::humantime_serde")] Duration);
+    Wrapper::deserialize(d).map(|w| Some(w.0))
+}
+
+/// Deserializes `T` from a map only. A derived struct also accepts a sequence of its fields
+/// in order, so `[]` would silently mean the defaults and `[false]` would disable the limits.
+fn deserialize_map_only<'de, T, D>(d: D, expecting: &'static str) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct MapOnly<T> {
+        expecting: &'static str,
+        target: std::marker::PhantomData<T>,
+    }
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.expecting)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(MapOnly {
+        expecting,
+        target: std::marker::PhantomData,
+    })
+}
+
+impl<'de> Deserialize<'de> for OopRequestLimits {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw: RawOopRequestLimits = deserialize_map_only(
+            d,
+            "a map with optional `body_limit_bytes` and `request_timeout`",
+        )?;
+        Self::from_parts(raw.body_limit_bytes, raw.request_timeout)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serde support for `oop_http.request_limits`, a `Option<OopRequestLimits>` where `None`
+/// means "disabled".
+///
+/// Accepted shapes: absent (the default policy), `{}` or a partial map (missing keys take
+/// their defaults), and `{enabled: false}` (no global body cap, no global deadline). A key
+/// that is present with a `null` value, and `null` or a sequence for the whole map, are
+/// rejected so such a value does not silently change the limits. `enabled: false` cannot be combined
+/// with limit fields.
+pub mod request_limits_config {
+    use super::{OopRequestLimits, deserialize_map_only, present_duration, present_usize};
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    const EXPECTING: &str = "a map with optional `enabled`, `body_limit_bytes` and `request_timeout`; omit the key for the defaults or write `enabled: false` to disable the limits";
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        #[serde(default = "enabled")]
+        enabled: bool,
+        #[serde(default, deserialize_with = "present_usize")]
+        body_limit_bytes: Option<usize>,
+        #[serde(default, deserialize_with = "present_duration")]
+        request_timeout: Option<Duration>,
+    }
+
+    const fn enabled() -> bool {
+        true
+    }
+
+    #[derive(Serialize)]
+    struct Disabled {
+        enabled: bool,
+    }
+
+    /// The policy used when `request_limits` is not configured.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "serde `default = \"path\"` needs the field type"
+    )]
+    pub fn default_value() -> Option<OopRequestLimits> {
+        Some(OopRequestLimits::default())
+    }
+
+    /// Reads `request_limits`: `enabled: false` alone gives `None` (no limits);
+    /// otherwise the configured or default body and timeout limits.
+    ///
+    /// # Errors
+    /// Fails when `enabled: false` is combined with a limit, or a limit is invalid.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<OopRequestLimits>, D::Error> {
+        let raw: Raw = deserialize_map_only(deserializer, EXPECTING)?;
+        if !raw.enabled {
+            if raw.body_limit_bytes.is_some() || raw.request_timeout.is_some() {
+                return Err(D::Error::custom(
+                    "request_limits.enabled=false cannot be combined with body_limit_bytes or request_timeout",
+                ));
+            }
+            return Ok(None);
+        }
+        OopRequestLimits::from_parts(raw.body_limit_bytes, raw.request_timeout)
+            .map(Some)
+            .map_err(D::Error::custom)
+    }
+
+    /// Writes `request_limits` back in the form [`deserialize`] reads:
+    /// the limits, or `enabled: false` for `None`.
+    ///
+    /// # Errors
+    /// Returns the serializer's error.
+    #[expect(clippy::ref_option, reason = "serde `with` passes `&Option<T>`")]
+    pub fn serialize<S: Serializer>(
+        value: &Option<OopRequestLimits>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(limits) => limits.serialize(serializer),
+            None => Disabled { enabled: false }.serialize(serializer),
+        }
     }
 }
 
@@ -132,6 +280,22 @@ impl OopRequestLimits {
             body_limit_bytes,
             request_timeout,
         })
+    }
+
+    /// Create a policy from optional parts; a missing part takes its default
+    /// ([`DEFAULT_OOP_BODY_LIMIT_BYTES`], [`DEFAULT_OOP_REQUEST_TIMEOUT`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], for a zero part.
+    pub fn from_parts(
+        body_limit_bytes: Option<usize>,
+        request_timeout: Option<Duration>,
+    ) -> Result<Self, OopRequestLimitsError> {
+        Self::new(
+            body_limit_bytes.unwrap_or(DEFAULT_OOP_BODY_LIMIT_BYTES),
+            request_timeout.unwrap_or(DEFAULT_OOP_REQUEST_TIMEOUT),
+        )
     }
 
     /// Maximum number of request body bytes.
@@ -189,7 +353,8 @@ pub struct OopServeOptions {
     /// [`Healthcheck`](crate::healthcheck::Healthcheck) that exceeds this is
     /// reported `Unhealthy`. Mirrors the `api-gateway` `healthcheck_timeout_ms`.
     pub healthcheck_timeout: Duration,
-    /// Optional body and response deadline policy for published gear routes.
+    /// Body and response deadline policy for published gear routes. `Some` by default
+    /// ([`OopRequestLimits::default`]); `None` removes the body cap and the global deadline; per-route deadlines still apply.
     pub request_limits: Option<OopRequestLimits>,
     /// Directory client used for self-registration and dependency resolution.
     pub directory: Arc<dyn DirectoryClient>,
@@ -212,7 +377,7 @@ impl OopServeOptions {
     /// Create `OopServeOptions` with the fields that have no meaningful default;
     /// every optional field defaults to the bootstrap config layer's own default
     /// (`drain_timeout` 30s, `heartbeat_interval` 5s, `healthcheck_timeout`
-    /// 500ms). Add optional request limits, probe sidecar, authenticators, and labels
+    /// 500ms, request limits 16 MiB / 30 s). Change request limits, add a probe sidecar, authenticators, and labels
     /// with the `with_*` builders.
     #[must_use]
     pub fn new(
@@ -232,7 +397,7 @@ impl OopServeOptions {
             drain_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(5),
             healthcheck_timeout: Duration::from_millis(500),
-            request_limits: None,
+            request_limits: Some(OopRequestLimits::default()),
             directory,
             bearer_authenticator: None,
             internal_authenticator: None,
@@ -294,10 +459,22 @@ impl OopServeOptions {
         self
     }
 
-    /// Apply request limits to published gear routes.
+    /// Replace the default request limits (16 MiB body, 30 s deadline) on published gear routes.
     #[must_use]
     pub fn with_request_limits(mut self, limits: OopRequestLimits) -> Self {
         self.request_limits = Some(limits);
+        self
+    }
+
+    /// Remove the request body cap (including Axum's 2 MiB extractor default) and the global
+    /// response deadline on published gear routes. A deadline an operation declares with
+    /// `request_timeout(..)` still applies to that route.
+    ///
+    /// To lift the deadline for one slow route, declare `.request_timeout(..)` or
+    /// `.no_request_timeout()` on its operation instead: the body cap then stays in force.
+    #[must_use]
+    pub fn without_request_limits(mut self) -> Self {
+        self.request_limits = None;
         self
     }
 
@@ -676,20 +853,26 @@ fn layer_serving(
     timeouts: RouteTimeouts,
 ) -> Router {
     let drain = from_fn_with_state(drain_guard, drain_guard_middleware);
+    let default_timeout = options.request_limits.map(|l| l.request_timeout());
     let gear = match options.request_limits {
         Some(limits) => {
             let body_limit = limits.body_limit_bytes();
-            let deadlines = Arc::new(RequestDeadlines {
-                default: limits.request_timeout(),
-                timeouts,
-            });
-            // Both layers use the same cap so opting in can raise Axum's extractor default.
+            // Both layers use the same cap so the policy can raise Axum's extractor default.
             gear.layer(DefaultBodyLimit::max(body_limit))
                 .layer(RequestBodyLimitLayer::new(body_limit))
-                .layer(drain)
-                .layer(from_fn_with_state(deadlines, RequestDeadlines::apply))
         }
-        None => gear.layer(drain),
+        None => gear.layer(DefaultBodyLimit::disable()),
+    };
+    let gear = gear.layer(drain);
+    // Disabled limits still honour deadlines that operations declare themselves.
+    let gear = if default_timeout.is_some() || !timeouts.is_empty() {
+        let deadlines = Arc::new(RequestDeadlines {
+            default: default_timeout,
+            timeouts,
+        });
+        gear.layer(from_fn_with_state(deadlines, RequestDeadlines::apply))
+    } else {
+        gear
     };
 
     // Canonical errors use the outer request span to fill the wire trace ID.
@@ -701,7 +884,7 @@ fn layer_serving(
 struct RequestDeadlineError;
 
 struct RequestDeadlines {
-    default: Duration,
+    default: Option<Duration>,
     timeouts: RouteTimeouts,
 }
 
@@ -714,7 +897,7 @@ impl RequestDeadlines {
         match declared {
             Some(RouteTimeout::Custom(timeout)) => Some(*timeout),
             Some(RouteTimeout::Disabled) => None,
-            Some(RouteTimeout::Inherit) | None => Some(self.default),
+            Some(RouteTimeout::Inherit) | None => self.default,
         }
     }
 
