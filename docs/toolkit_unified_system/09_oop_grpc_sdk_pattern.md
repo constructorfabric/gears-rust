@@ -210,7 +210,7 @@ For a tenant-plane contract (methods take `SecurityContext`) the client sends on
 
 - set `internal_auth_enforcement: permissive` on a hub that has `internal_auth`, or it refuses every call;
 - `permissive` applies to every service on the process's one hub (a call without an internal token reaches platform-plane services too; a present but invalid token is still refused), so serve only tenant-plane services there and keep platform-plane services (cluster, the directory) in processes whose hub is `required`;
-- authenticate the bearer in the server, for example with the in-process `AuthNResolverClient` wrapped in `AuthNResolverBearerAuthenticator`.
+- authenticate the bearer in the server, for example with the in-process `AuthNResolverApi` wrapped in `AuthNResolverBearerAuthenticator`.
 
 Why: [binding ADR-0008 § Known asymmetries with the REST projection](../arch/toolkit-contract-binding/ADR/0008-cpt-cf-binding-adr-grpc-projection.md#known-asymmetries-with-the-rest-projection).
 

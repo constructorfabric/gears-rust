@@ -4,9 +4,8 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthenticationResult, ClientCredentialsRequest,
-};
+use authn_resolver_sdk::testing::MockAuthNResolver;
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason, WireSecurityContext};
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
@@ -31,7 +30,6 @@ use toolkit::{
     config::ConfigProvider,
     contracts::{ApiGatewayCapability, OpenApiRegistry},
 };
-use toolkit_security::SecurityContext;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -220,39 +218,27 @@ fn body_error_status(error: &axum::Error) -> StatusCode {
 }
 
 /// Accepts only [`TOKEN`].
-struct TokenAuthn;
-
-#[async_trait]
-impl AuthNResolverClient for TokenAuthn {
-    async fn authenticate(
-        &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        if bearer_token != TOKEN {
-            return Err(AuthNResolverError::Unauthorized("invalid token".to_owned()));
-        }
-        Ok(AuthenticationResult {
-            security_context: SecurityContext::builder()
-                .subject_id(Uuid::new_v4())
-                .subject_tenant_id(Uuid::new_v4())
-                .build()
-                .unwrap(),
+fn token_authn() -> MockAuthNResolver {
+    let mock = MockAuthNResolver::new();
+    mock.on_authenticate(|request| {
+        Ok(if request.bearer_token.expose_secret() == TOKEN {
+            MockAuthNResolver::authenticated(WireSecurityContext::new(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                vec![],
+            ))
+        } else {
+            MockAuthNResolver::rejected(RejectionReason::Invalid)
         })
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Internal("not used".to_owned()))
-    }
+    });
+    mock
 }
 
 async fn finalized_router(prefix: &str, defaults: serde_json::Value) -> (Router, Arc<AtomicUsize>) {
     finalize(prefix, defaults, false).await
 }
 
-/// With `auth`, requests authenticate through [`TokenAuthn`].
+/// With `auth`, requests authenticate through [`token_authn`].
 async fn finalize(
     prefix: &str,
     defaults: serde_json::Value,
@@ -268,7 +254,7 @@ async fn finalize(
     }));
     let hub = Arc::new(toolkit::ClientHub::new());
     if auth {
-        hub.register::<dyn AuthNResolverClient>(Arc::new(TokenAuthn));
+        hub.register::<dyn AuthNResolverApi>(Arc::new(token_authn()));
     }
     let ctx = GearCtx::new(
         "api-gateway",
@@ -279,6 +265,7 @@ async fn finalize(
     );
     let gateway = api_gateway::ApiGateway::default();
     gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     let gear = BodyLimitTestGear::default();
     let router = gear.register_rest(&ctx, Router::new(), &gateway).unwrap();
     let router = gateway

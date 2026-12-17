@@ -27,7 +27,7 @@ use tower_http::{
 };
 use tracing::debug;
 
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 
 use cf_system_sdks::directory::{DirectoryClient, DirectoryGrpcClient};
 
@@ -47,10 +47,11 @@ use crate::web;
 
 /// Main API Gateway gear — owns the HTTP server (`rest_host`) and collects
 /// typed operation specs to emit a single `OpenAPI` document.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
 	name = "api-gateway",
 	capabilities = [rest_host, rest, stateful],
-    deps = [grpc_hub, authn_resolver],
+	deps = [grpc_hub],
 	lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
 )]
 pub struct ApiGateway {
@@ -62,8 +63,8 @@ pub struct ApiGateway {
     pub(crate) router_cache: RouterCache<axum::Router>,
     /// Store the finalized router from REST phase for serving
     pub(crate) final_router: Mutex<Option<axum::Router>>,
-    /// `AuthN` Resolver client (resolved during init, `None` when `auth_disabled`)
-    pub(crate) authn_client: Mutex<Option<Arc<dyn AuthNResolverClient>>>,
+    /// `AuthN` Resolver client (resolved during `post_init`, `None` when `auth_disabled`)
+    pub(crate) authn_client: Mutex<Option<Arc<dyn AuthNResolverApi>>>,
     /// Inbound platform-plane authenticator (built in init from
     /// `config.internal_auth`, None in Profile 1). When present, the stack layers
     /// `internal_auth_middleware` ahead of the tenant plane so co-hosted internal
@@ -447,7 +448,7 @@ impl ApiGateway {
     pub(crate) fn apply_middleware_stack(
         &self,
         mut router: Router,
-        authn_client: Option<Arc<dyn AuthNResolverClient>>,
+        authn_client: Option<Arc<dyn AuthNResolverApi>>,
         bootstrap: bool,
     ) -> Result<(Router, middleware::throttling::ThrottleKeyPruner)> {
         // Build route policy once
@@ -575,7 +576,7 @@ impl ApiGateway {
         } else {
             return Err(anyhow::anyhow!(
                 "auth is enabled but no AuthN Resolver client is available; \
-                 ensure `authn_resolver` gear is loaded or set `auth_disabled: true`"
+                 check the AuthNResolverApi binding"
             ));
         }
 
@@ -1407,15 +1408,19 @@ impl toolkit::Gear for ApiGateway {
         if self.bootstrap.cancellation_token().is_none() {
             self.configure_transport(ctx).await?;
         }
-        let cfg = self.get_cached_config();
-        if cfg.auth_disabled {
+        Ok(())
+    }
+
+    async fn post_init(&self, ctx: &toolkit::context::GearCtx) -> anyhow::Result<()> {
+        // Both local providers and remote proxies are registered by this point.
+        // Directory readiness is tracked separately, so startup never waits for a peer.
+        if self.get_cached_config().auth_disabled {
             tracing::info!(
                 tenant_id = %DEFAULT_TENANT_ID,
                 "Auth-disabled mode enabled with default tenant"
             );
         } else {
-            // Resolve AuthN Resolver client from ClientHub
-            let authn_client = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
+            let authn_client = ctx.client_hub().get::<dyn AuthNResolverApi>()?;
             *self.authn_client.lock() = Some(authn_client);
             tracing::info!("AuthN Resolver client resolved from ClientHub");
         }

@@ -6,7 +6,7 @@ decision-makers: Constructor Fabric Steering Committee
 
 # AuthN Resolver Minimalist Interface
 
-> **Amended:** `exchange_client_credentials` was added later to `AuthNResolverClient` and `AuthNResolverPluginClient` (`authn-resolver-sdk`, `api.rs` and `plugin_api.rs`) for service-to-service credential exchange. Token validation is still the single `authenticate` method described here.
+> **Amended:** `exchange_client_credentials` was added later to `AuthNResolverApi` and `AuthNResolverPluginBackend` (`authn-resolver-sdk`, `contract.rs`) for service-to-service credential exchange. Token validation is still the single `authenticate` method described here.
 
 ## Context and Problem Statement
 
@@ -46,6 +46,13 @@ pub trait AuthNResolverPluginClient: Send + Sync {
     async fn authenticate(&self, bearer_token: &str) -> Result<AuthenticationResult, AuthNResolverError>;
 }
 ```
+
+> **Note (2026-12).** The trait is now `AuthNResolverPluginBackend` (`#[toolkit::contract]`):
+> `authenticate(ctx, AuthenticationRequest) -> Result<AuthenticationOutcome, CanonicalError>`, plus
+> `exchange_client_credentials`. A rejected token is an outcome (`AuthenticationOutcome::Rejected`), and a
+> `CanonicalError` reports only a call that failed; the result also carries the plugin's `CachePolicy`. The decision
+> recorded here — one method, protocol details inside the plugin — is unchanged. See the
+> [AuthN Resolver design](../../../../gears/system/authn-resolver/docs/DESIGN.md).
 
 **What the gear specifies:**
 

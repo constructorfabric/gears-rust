@@ -1,7 +1,6 @@
 //! What the stock broker refuses before it publishes, registers or joins
 //! anything: tokens the OIDC plugin does not accept, each with its whole 401
-//! body, and callers whose tenant or subject is the nil UUID, each with its
-//! whole 403 body. The same calls with a good token succeed first, so a broker
+//! body, among them callers whose tenant or subject is the nil UUID. The same calls with a good token succeed first, so a broker
 //! that refuses everything fails there.
 //!
 //! The broker runs out of process after both jobs, with the policy running:
@@ -267,8 +266,8 @@ async fn every_bent_token_is_refused_at_the_broker() {
     );
 
     let alice = || TestClaims::of(Persona::Alice);
-    // Each case's plugin error below becomes the authn resolver's
-    // `Unauthorized`, which the listener maps to `AUTHN_FAILED`.
+    // The OIDC plugin rejects each token below, which the listener maps to
+    // `AUTHN_FAILED`.
     let bent = [
         // `TokenExpired`.
         (
@@ -342,13 +341,10 @@ async fn every_bent_token_is_refused_at_the_broker() {
     }
 }
 
-/// The OIDC plugin accepts a nil `tenant_id` or `sub`, as any UUID; the
-/// broker never acts for such a caller. Publish and producer registration are
-/// refused by the example's policy (registration has no identity check of its
-/// own in the broker), JOIN by the broker's identity check before any read.
-/// Worker-a's own token makes the same calls first and each succeeds.
+/// A nil `tenant_id` or `sub` fails OIDC authentication before the broker
+/// or policy sees it. First verify all three operations with worker-a's token.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_nil_tenant_or_subject_is_never_accepted_at_the_broker() {
+async fn a_nil_tenant_or_subject_is_refused_at_authentication() {
     let binaries = Binaries::from_env();
     let idp = TestIdp::spawn("expense-reports").await;
     let flight_control = FlightControl::start(&binaries, &idp, PLATFORM_SECRET).await;
@@ -456,37 +452,18 @@ async fn a_nil_tenant_or_subject_is_never_accepted_at_the_broker() {
         )
     );
 
-    // Publish and registration: the policy denies a nil caller before any
-    // rule, so the broker's domain error is `Forbidden` with
-    // `TenantIdNotAuthorized`.
-    let denied_by_policy = |instance: &str| {
+    // Authentication refuses the token, before the broker or the policy is asked.
+    let refused = |instance: &str| {
         json!({
-            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.permission_denied.v1~",
-            "title": "Permission Denied",
-            "status": 403,
-            "detail": "You do not have permission to perform this operation",
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
+            "title": "Unauthenticated",
+            "status": 401,
+            "detail": "Authentication required",
             "instance": instance,
             "trace_id": TRACE_ID,
-            "context": {
-                "reason": "access denied by policy",
-                "resource_type": "gts.cf.core.events.request.v1~",
-            },
+            "context": { "reason": "AUTHN_FAILED" },
         })
     };
-    // JOIN: the broker's identity check, `Forbidden` with
-    // `TenantIdNotAuthorized`, before any PDP call.
-    let no_identity = json!({
-        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.permission_denied.v1~",
-        "title": "Permission Denied",
-        "status": 403,
-        "detail": "You do not have permission to perform this operation",
-        "instance": "/event-broker/v1/subscriptions",
-        "trace_id": TRACE_ID,
-        "context": {
-            "reason": "the caller has no identity: its subject or tenant is the nil UUID",
-            "resource_type": "gts.cf.core.events.request.v1~",
-        },
-    });
 
     let nil_callers = [
         (
@@ -513,10 +490,10 @@ async fn a_nil_tenant_or_subject_is_never_accepted_at_the_broker() {
             (
                 caller,
                 "publish",
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
                 Vec::new(),
                 Vec::new(),
-                Some(denied_by_policy("/event-broker/v1/events"))
+                Some(refused("/event-broker/v1/events"))
             )
         );
 
@@ -527,10 +504,10 @@ async fn a_nil_tenant_or_subject_is_never_accepted_at_the_broker() {
             (
                 caller,
                 "register",
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
                 Vec::new(),
                 Vec::new(),
-                Some(denied_by_policy("/event-broker/v1/producers"))
+                Some(refused("/event-broker/v1/producers"))
             )
         );
 
@@ -541,10 +518,10 @@ async fn a_nil_tenant_or_subject_is_never_accepted_at_the_broker() {
             (
                 caller,
                 "join",
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
                 Vec::new(),
                 Vec::new(),
-                Some(no_identity.clone())
+                Some(refused("/event-broker/v1/subscriptions"))
             )
         );
     }

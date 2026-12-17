@@ -456,8 +456,12 @@ impl Outbox {
     /// queue, a partition out of range, and the database itself.
     ///
     /// Returns a [`Wake`]: the write does not wake the sequencers on its
-    /// own. Call [`Wake::flush`] once the enclosing transaction has
-    /// committed so the partition is marked dirty against durable rows.
+    /// own. On a toolkit transaction the wake is deferred: it fires after that
+    /// transaction commits, with no call from the caller, and `discard()` on
+    /// the returned handle cancels the fire at commit. Afterwards
+    /// `partitions()` reads empty and `ids()` still reports the ids. On a
+    /// connection, or on a legacy `SecureTx`, the wake stays live, and `fire()`
+    /// after the write marks the partition dirty against durable rows.
     ///
     /// # Errors
     ///
@@ -485,11 +489,12 @@ impl Outbox {
         )
         .await?;
 
-        Ok(Wake::new(
+        let wake = Wake::new(
             vec![OutboxMessageId(incoming_id)],
             vec![partition_id],
             self.prioritizer.get().cloned(),
-        ))
+        );
+        Ok(crate::secure::defer_to_commit(&runner, wake))
     }
 
     /// Enqueue a batch of entities for a single queue.
@@ -498,10 +503,12 @@ impl Outbox {
     /// entity rejects the whole batch, matching the validation the
     /// [`Records`] already performed as a whole.
     ///
-    /// Returns a [`Wake`] like [`enqueue`](Self::enqueue): the write does
-    /// not wake the sequencers on its own. Call [`Wake::flush`] once the
-    /// enclosing transaction has committed so the partitions are marked dirty
-    /// against durable rows.
+    /// Returns a [`Wake`] like [`enqueue`](Self::enqueue): on a toolkit
+    /// transaction it fires after that transaction commits, with no call from
+    /// the caller; `discard()` cancels the fire at commit, leaving
+    /// `partitions()` empty. On a connection, or on a legacy `SecureTx`, it
+    /// stays live until `fire()` marks the partitions dirty against durable
+    /// rows.
     ///
     /// # Errors
     ///
@@ -534,12 +541,13 @@ impl Outbox {
         }
         let ids = Self::insert_batch(&runner, self.statements(), &resolved, &items, trace).await?;
 
-        // Distinct partitions touched by the batch, to be marked dirty on flush.
+        // Distinct partitions touched by the batch, to be marked dirty when the wake fires.
         let mut partitions = resolved;
         partitions.sort_unstable();
         partitions.dedup();
 
-        Ok(Wake::new(ids, partitions, self.prioritizer.get().cloned()))
+        let wake = Wake::new(ids, partitions, self.prioritizer.get().cloned());
+        Ok(crate::secure::defer_to_commit(&runner, wake))
     }
 
     /// Insert a batch of body + incoming rows using multi-row INSERTs.
