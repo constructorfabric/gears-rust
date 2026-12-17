@@ -1,12 +1,14 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
+use construct_sdk::gts::SCREEN_TEXT_TYPE;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::catalog::{Catalog, Catalogs};
 use super::draft::PlanDraft;
+use super::processing::ADDING_TYPES;
 use super::prompt::{UnusableRecord, instructions, message_input, record_input};
 use crate::domain::model_client::{
     AnswerKind, Message, ModelClient, ModelError, ModelOutput, ModelRequest,
@@ -25,6 +27,9 @@ const BYTES_PER_TOKEN: u64 = 4;
 /// The most tokens one round may answer with: tool calls or one line, with room for reasoning before them. A model
 /// service may refuse a larger limit, so the token cap of a record does not reach the answer of one round.
 const MAX_ANSWER_TOKENS: u32 = 16_384;
+
+/// The highest confidence a step of a screen text carries: what the person saw is less sure than what they said.
+pub(super) const SCREEN_TEXT_CONFIDENCE: f32 = 0.7;
 
 /// The planner's caps for one record: rounds of model calls, and tokens summed over all rounds.
 #[domain_model]
@@ -242,8 +247,12 @@ impl Planner {
                 subject_id,
             })
             .await?;
-        let draft = PlanDraft::new(&catalog, profile)
-            .for_message(&record.connector, &record.envelope.provenance);
+        let draft = PlanDraft::new(&catalog, profile);
+        let draft = if ADDING_TYPES.contains(&record.envelope.type_id.as_str()) {
+            draft.for_guess()
+        } else {
+            draft.for_message(&record.connector, &record.envelope.provenance)
+        };
         let input = record_input(record, &draft.numbered_profile()).map_err(Failure::Unusable)?;
         let mut plan = self
             .converse(ctx, subject_id, &catalog, draft, input)
@@ -326,9 +335,12 @@ impl Planner {
     }
 }
 
-/// The highest confidence a step may carry for `record`: the record's own `confidence`, when its payload has one, as a
-/// fact candidate does.
+/// The highest confidence a step may carry for `record`: [`SCREEN_TEXT_CONFIDENCE`] for a screen text, else the
+/// record's own `confidence`, when its payload has one, as a fact candidate does.
 fn confidence_cap(record: &ReceivedRecord) -> Option<f32> {
+    if record.envelope.type_id == SCREEN_TEXT_TYPE {
+        return Some(SCREEN_TEXT_CONFIDENCE);
+    }
     record
         .record
         .pointer("/payload/confidence")

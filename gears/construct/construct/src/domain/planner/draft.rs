@@ -21,6 +21,19 @@ pub(super) enum NodeRef {
     New(usize),
 }
 
+/// Which nodes the person forgot a plan does not add again.
+#[domain_model]
+#[derive(Debug)]
+enum NotAgain {
+    /// None: the plan comes from no message.
+    Nothing,
+    /// Those the person forgot from this message of this tool.
+    FromMessage { tool: String, message: String },
+    /// Every one with a mark, whatever message taught it: the plan is a guess, which does not add again what the
+    /// person forgot from a connector's message.
+    Any,
+}
+
 #[domain_model]
 #[derive(Debug)]
 pub(super) enum DraftStep {
@@ -75,9 +88,9 @@ pub struct PlanDraft<'a> {
     cascaded: HashSet<NodeKey>,
     links: Vec<Link>,
     taken_links: HashSet<usize>,
-    /// What the person forgot, and the tool and message this plan comes from, if it comes from one.
+    /// What the person forgot, and which of it this plan does not add again.
     marks: Vec<Mark>,
-    source: Option<(String, String)>,
+    not_again: NotAgain,
     pub(super) version: Option<u64>,
     pub(super) steps: Vec<DraftStep>,
 }
@@ -94,7 +107,7 @@ impl<'a> PlanDraft<'a> {
             links: profile.links,
             taken_links: HashSet::new(),
             marks: profile.marks,
-            source: None,
+            not_again: NotAgain::Nothing,
             version: profile.version,
             steps: Vec::new(),
         }
@@ -104,7 +117,18 @@ impl<'a> PlanDraft<'a> {
     /// from that message is not added again.
     #[must_use]
     pub fn for_message(mut self, tool: &str, message: &str) -> Self {
-        self.source = Some((tool.to_owned(), message.chars().take(500).collect()));
+        self.not_again = NotAgain::FromMessage {
+            tool: tool.to_owned(),
+            message: message.chars().take(500).collect(),
+        };
+        self
+    }
+
+    /// The draft of a plan that only guesses what to add: a node the person forgot from any message is not added
+    /// again.
+    #[must_use]
+    pub fn for_guess(mut self) -> Self {
+        self.not_again = NotAgain::Any;
         self
     }
 
@@ -543,19 +567,21 @@ impl<'a> PlanDraft<'a> {
             .map(|(number, _)| number)
     }
 
-    /// Whether the person forgot a node of this kind and name that this plan's message taught.
+    /// Whether the person forgot a node of this kind and name that this plan does not add again.
     fn forgotten(&self, category: Category, value: &Value) -> bool {
-        let (Some((tool, message)), Some(key)) = (
-            &self.source,
-            Mark::identity(self.catalog.node(category).key, value),
-        ) else {
+        let Some(key) = Mark::identity(self.catalog.node(category).key, value) else {
             return false;
         };
         self.marks.iter().any(|mark| {
             mark.kind == category.name()
                 && mark.key == key
-                && &mark.tool == tool
-                && &mark.message == message
+                && match &self.not_again {
+                    NotAgain::Nothing => false,
+                    NotAgain::FromMessage { tool, message } => {
+                        &mark.tool == tool && &mark.message == message
+                    }
+                    NotAgain::Any => true,
+                }
         })
     }
 

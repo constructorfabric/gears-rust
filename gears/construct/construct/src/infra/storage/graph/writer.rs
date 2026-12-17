@@ -612,7 +612,8 @@ fn with_owned(stored: &Stored, node: &NodeKey) -> Vec<NodeKey> {
 }
 
 /// The marks the root holds after `plan`: what it held, and, for a person's own forget, a mark for each node it
-/// removes and each message the node was learned from, so the same message does not create the node again. The
+/// removes and each message the node was learned from, so neither that message nor any fact candidate or screen
+/// text creates the node again. The
 /// newest [`MAX_MARKS`].
 fn marks_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Mark> {
     let mut marks = stored.root.marks.clone();

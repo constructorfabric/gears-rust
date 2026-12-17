@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use super::{
     CHAT_MESSAGE_TYPE, ChatMessageV1, ChatRole, ENRICHMENT_FACT_CANDIDATE_TYPE, FactCandidateV1,
     FactField, MASTERY_COURSE_CATALOG_TYPE, RECORD_BASE_TYPE, RECORD_TYPES, RecordV1,
-    SUBJECT_REQUIRED_TRAIT, TypeRule, TypeRuleViolation, check_type_rules, record_base_schema,
-    record_type_schema,
+    SCREEN_TEXT_TYPE, SUBJECT_REQUIRED_TRAIT, TypeRule, TypeRuleViolation, check_type_rules,
+    record_base_schema, record_type_schema,
 };
 
 /// The schema of `type_id` as the link-time inventory submits it.
@@ -285,17 +285,71 @@ fn every_field_takes_the_value_form_its_kind_says() {
 }
 
 #[test]
-fn the_type_rules_apply_only_to_the_fact_candidate() {
-    let record = json!({ "provenance": "not a digest", "payload": { "value": 1 } });
+fn the_type_rules_apply_only_to_the_fact_candidate_and_the_screen_text() {
+    let record =
+        json!({ "provenance": "not a digest", "version": "v1", "payload": { "value": 1 } });
     assert_eq!(check_type_rules(CHAT_MESSAGE_TYPE, &record), Ok(()));
     assert_eq!(check_type_rules(RECORD_BASE_TYPE, &record), Ok(()));
-    assert_eq!(
-        check_type_rules(ENRICHMENT_FACT_CANDIDATE_TYPE, &record),
-        Err(TypeRuleViolation {
-            place: "/provenance".to_owned(),
-            rule: TypeRule::Pattern
+    for (type_id, place) in [
+        (ENRICHMENT_FACT_CANDIDATE_TYPE, "/provenance"),
+        (SCREEN_TEXT_TYPE, "/version"),
+    ] {
+        assert_eq!(
+            check_type_rules(type_id, &record),
+            Err(TypeRuleViolation {
+                place: place.to_owned(),
+                rule: TypeRule::Pattern
+            }),
+            "{type_id}"
+        );
+    }
+}
+
+/// The SHA-256 digest of "Dana, could you review the script?", as `sha256sum` gives it.
+const SCREEN_TEXT_VERSION: &str =
+    "sha256:92fa008557a7ca9b2b2e2343af689236d78264b9cf21b7c8d410106cd43aee32";
+
+#[test]
+fn a_screen_text_version_is_the_digest_of_its_text_and_ends_its_provenance() {
+    let screen_text = |provenance: &str, version: &str| {
+        json!({
+            "provenance": provenance,
+            "version": version,
+            "payload": { "application": "Slack", "title": "", "text": "Dana, could you review the script?" }
         })
+    };
+    let window = format!("screen/8f2c41d0/{SCREEN_TEXT_VERSION}");
+    assert_eq!(
+        check_type_rules(SCREEN_TEXT_TYPE, &screen_text(&window, SCREEN_TEXT_VERSION)),
+        Ok(())
     );
+    let other_digest = format!("sha256:{}", "a".repeat(64));
+    let upper = SCREEN_TEXT_VERSION.to_uppercase();
+    for (provenance, version, place) in [
+        (window.as_str(), other_digest.as_str(), "/version"),
+        (window.as_str(), upper.as_str(), "/version"),
+        (window.as_str(), "2026-09-10T09:20:05Z", "/version"),
+        ("screen/8f2c41d0", SCREEN_TEXT_VERSION, "/provenance"),
+        (
+            &format!("/{SCREEN_TEXT_VERSION}"),
+            SCREEN_TEXT_VERSION,
+            "/provenance",
+        ),
+        (
+            &format!("screen/8f2c41d0{SCREEN_TEXT_VERSION}"),
+            SCREEN_TEXT_VERSION,
+            "/provenance",
+        ),
+    ] {
+        assert_eq!(
+            check_type_rules(SCREEN_TEXT_TYPE, &screen_text(provenance, version)),
+            Err(TypeRuleViolation {
+                place: place.to_owned(),
+                rule: TypeRule::Pattern
+            }),
+            "{provenance} {version}"
+        );
+    }
 }
 
 #[test]

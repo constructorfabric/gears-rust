@@ -1,0 +1,51 @@
+{
+  "$id": "gts://gts.cf.connectors.core.record.v1~cf.construct.screen.text.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.connectors.core.record.v1~"
+    },
+    {
+      "properties": {
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "description": "The address of the browser tab, when the window is a browser's: http or https, with no query and no fragment.",
+              "minLength": 1,
+              "pattern": "^https?://[^\\s?#]+$",
+              "type": "string"
+            },
+            "application": {
+              "description": "The application the window belongs to.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "text": {
+              "description": "What is new in the window since it was last read.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "title": {
+              "description": "The window's title; empty when it has none.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "application",
+            "title",
+            "text"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    }
+  ],
+  "description": "Text the person saw in a window on their computer, not words of their own. It can hold messages and comments of other people, a page, a document or a tracker issue. text is only what is new in the window since it was last read, so a window read again carries the lines it did not show before. application is the application the window belongs to, title the window's title, empty when it has none, and address the address of the browser tab when the window is a browser's: http or https, with no query and no fragment. The record's version is sha256: plus the 64 lower-case hex digits of the SHA-256 digest of the UTF-8 bytes of text. Its provenance is an opaque id or a hash of the window that the reader forms, never the window's title, address or text, then / and the version; it never holds the time of the read, so the same text read again from the same window is the same record. Intake checks the version and the end of the provenance, which this schema cannot express. The record's subject_id is always set: it is the person who saw the window.",
+  "type": "object",
+  "x-gts-traits": {
+    "subject_required": true
+  }
+}

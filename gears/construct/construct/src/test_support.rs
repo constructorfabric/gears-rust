@@ -482,6 +482,18 @@ pub fn example_records() -> Vec<serde_json::Value> {
                 ]
             }
         }),
+        serde_json::json!({
+            "type": construct_sdk::gts::SCREEN_TEXT_TYPE,
+            "provenance": "screen/8f2c41d0/sha256:58f368ea7dc714e7b191ca99d9a60e0a037fa8dc7a5b64916fead853cbf29c6f",
+            "version": "sha256:58f368ea7dc714e7b191ca99d9a60e0a037fa8dc7a5b64916fead853cbf29c6f",
+            "observed_at": "2026-09-10T09:20:05Z",
+            "subject_id": subject,
+            "payload": {
+                "application": "Slack",
+                "title": "Priya Shah (DM)",
+                "text": "Priya Shah: Dana, could you review the onboarding script by Friday?"
+            }
+        }),
     ]
 }
 

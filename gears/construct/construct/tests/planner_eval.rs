@@ -15,7 +15,9 @@ use construct::domain::planner::catalog::Catalog;
 use construct::domain::profile::{Fact, Profile};
 use construct::domain::record_intake::{DropEvent, Envelope, IntakeEvents, ReceivedRecord};
 use construct::infra::model::chat_completions::{ChatCompletionsModel, ChatCompletionsSettings};
-use construct_sdk::gts::{CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, record_type_schema};
+use construct_sdk::gts::{
+    CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, SCREEN_TEXT_TYPE, record_type_schema,
+};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use oagw_sdk::{Body, ServiceGatewayClientV1};
 use serde::Deserialize;
@@ -64,6 +66,7 @@ struct Held {
 enum CaseRecord {
     UserSays(String),
     FactCandidate(Value),
+    ScreenText(Value),
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +136,7 @@ fn received(case: &Case) -> ReceivedRecord {
             ENRICHMENT_FACT_CANDIDATE_TYPE,
             payload.clone(),
         ),
+        CaseRecord::ScreenText(payload) => ("screen", SCREEN_TEXT_TYPE, payload.clone()),
     };
     let provenance = format!("eval/{}", case.name);
     let now = OffsetDateTime::now_utc();

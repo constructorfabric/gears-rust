@@ -173,4 +173,4 @@ A subject without facts answers `{"subject_id":"…","categories":[]}`; a subjec
 | The profile read answers `501` | No `processing_identity` is configured. |
 | The profile read answers `503` | Graph storage, the settings service or the policy service cannot answer. |
 | `404` on `/cf/construct/...` | The example server was started without `--features construct`. |
-| Every record is `UNKNOWN_TYPE` | The record's `type` is not one of the registered connector record types; the SDK registers the base and four derived types. |
+| Every record is `UNKNOWN_TYPE` | The record's `type` is not one of the registered connector record types; the SDK registers the base and five derived types. |
