@@ -738,18 +738,14 @@ impl<R> IngestServiceImpl<R> {
         if granted.produce.contains(&produce) {
             return Ok(());
         }
-        let mut type_check = AccessRequest::new()
-            .context_tenant_id(caller_tenant)
-            .tenant_mode(TenantMode::RootOnly)
-            .resource_property("event_type_id", request.r#type.as_ref())
-            .resource_property(pep_properties::OWNER_TENANT_ID, event_tenant)
-            .resource_property(EVENT_SUBJECT_TYPE, request.subject_type.as_ref())
-            .require_constraints(false);
-        if let Some(owner) = request.subject_owner {
-            type_check = type_check.resource_property(pep_properties::OWNER_ID, owner);
-        }
         self.policy_enforcer
-            .access_scope_with(ctx, &event_type_resource, "produce", None, &type_check)
+            .access_scope_with(
+                ctx,
+                &event_type_resource,
+                "produce",
+                None,
+                &produce.request(caller_tenant),
+            )
             .await
             .map_err(|e| with_forbidden_code(e.into(), ErrorCode::NotAuthorizedToProduce))?;
         granted.produce.insert(produce);
@@ -780,7 +776,7 @@ impl<R> IngestServiceImpl<R> {
                 &TENANT_SCOPE_RESOURCE,
                 "produce",
                 None,
-                &Self::reach(event_tenant, BarrierMode::Respect),
+                &tenant_request(event_tenant),
             )
             .await
         {
@@ -795,8 +791,7 @@ impl<R> IngestServiceImpl<R> {
                         event_type_resource,
                         "produce_ignore_barrier",
                         None,
-                        &Self::reach(event_tenant, BarrierMode::Ignore)
-                            .resource_property("event_type_id", request.r#type.as_ref()),
+                        &barrier.request(),
                     )
                     .await
                     .map_err(|e| with_forbidden_code(e.into(), ErrorCode::TenantIdNotAuthorized))?;
@@ -805,17 +800,6 @@ impl<R> IngestServiceImpl<R> {
             }
             Err(error) => Err(error.into()),
         }
-    }
-
-    /// The tenant context and owner a publish's reach requests share: rooted
-    /// at the event's tenant alone, with the given barrier mode.
-    fn reach(event_tenant: Uuid, barrier_mode: BarrierMode) -> AccessRequest {
-        AccessRequest::new()
-            .context_tenant_id(event_tenant)
-            .tenant_mode(TenantMode::RootOnly)
-            .barrier_mode(barrier_mode)
-            .resource_property(pep_properties::OWNER_TENANT_ID, event_tenant)
-            .require_constraints(false)
     }
 
     // Each argument is a distinct, fully-required dependency and this is the
@@ -860,12 +844,40 @@ struct PublishGrants {
     produce: HashSet<ProduceGrant>,
 }
 
+// Each request below is built from its key alone, so a property the PDP sees
+// is a property a remembered grant is keyed on. A new property goes into the
+// key first.
+
+/// The tenant check of an event's tenant; its grant is keyed on the tenant.
+fn tenant_request(tenant: Uuid) -> AccessRequest {
+    reach(tenant, BarrierMode::Respect)
+}
+
+/// The tenant context and owner a publish's reach requests share: rooted at
+/// the event's tenant alone, with the given barrier mode.
+fn reach(tenant: Uuid, barrier_mode: BarrierMode) -> AccessRequest {
+    AccessRequest::new()
+        .context_tenant_id(tenant)
+        .tenant_mode(TenantMode::RootOnly)
+        .barrier_mode(barrier_mode)
+        .resource_property(pep_properties::OWNER_TENANT_ID, tenant)
+        .require_constraints(false)
+}
+
 /// An allowed barrier right. One event type's right says nothing about
 /// another's.
 #[derive(PartialEq, Eq, Hash)]
 struct BarrierGrant {
     tenant: Uuid,
     event_type: GtsTypeId,
+}
+
+impl BarrierGrant {
+    /// The barrier-right request this grant answers.
+    fn request(&self) -> AccessRequest {
+        reach(self.tenant, BarrierMode::Ignore)
+            .resource_property("event_type_id", self.event_type.as_ref())
+    }
 }
 
 /// An allowed type check: every property of the event its request names.
@@ -875,6 +887,25 @@ struct ProduceGrant {
     tenant: Uuid,
     subject_type: GtsTypeId,
     owner: Option<Uuid>,
+}
+
+impl ProduceGrant {
+    /// The type-check request this grant answers, rooted at the caller's own
+    /// tenant. The caller is the same for every event of a request, so it is
+    /// not part of the key.
+    fn request(&self, caller_tenant: Uuid) -> AccessRequest {
+        let request = AccessRequest::new()
+            .context_tenant_id(caller_tenant)
+            .tenant_mode(TenantMode::RootOnly)
+            .resource_property("event_type_id", self.event_type.as_ref())
+            .resource_property(pep_properties::OWNER_TENANT_ID, self.tenant)
+            .resource_property(EVENT_SUBJECT_TYPE, self.subject_type.as_ref())
+            .require_constraints(false);
+        match self.owner {
+            Some(owner) => request.resource_property(pep_properties::OWNER_ID, owner),
+            None => request,
+        }
+    }
 }
 
 /// One validated event, ready for the chain check and the enqueue: the

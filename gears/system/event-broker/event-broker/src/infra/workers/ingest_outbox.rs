@@ -40,14 +40,19 @@ use crate::infra::metrics::{IngestMetrics, NO_BACKEND, RetryCause};
 /// enqueued meanwhile would wait for the next publish to the partition, or for
 /// the outbox's default of 10 minutes.
 ///
-/// The same timer also ends a retry pause, so it is no shorter than the
-/// longest one, a minute: a shorter interval would retry a failing backend at
-/// the interval instead of backing off. The cost is one short pass per idle
-/// partition, interval and instance.
+/// A minute bounds that wait, but does not remove it: a synchronous publish
+/// on the instance without the lease can still wait its whole hold and be
+/// answered 202, and its event is stored up to a minute later.
+///
+/// The timer ticks on its own schedule, and a tick also ends a retry pause
+/// (until toolkit-db stops that). An interval no shorter than the longest
+/// pause, a minute, cuts a pause by at most one interval; a shorter one would
+/// retry a failing backend at the interval. The cost is one short pass per
+/// idle partition, interval and instance.
 const IDLE_INTERVAL: Duration = Duration::from_mins(1);
 
-/// The processor tuning of the ingest outbox: the default batch, without the
-/// default pause between batches.
+/// The processor tuning of the ingest outbox: the default, without its pause
+/// between batches, and with [`IDLE_INTERVAL`].
 ///
 /// Events of one key share an outbox partition, and one processor drains a
 /// partition. The default tuning takes 10 messages at least 100 ms apart, which
@@ -59,8 +64,10 @@ const IDLE_INTERVAL: Duration = Duration::from_mins(1);
 /// last append interrupted and retried.
 #[must_use]
 pub fn processor_tuning() -> WorkerTuning {
-    WorkerTuning::processor_high_throughput()
-        .batch_size(10)
+    WorkerTuning::processor_default()
+        .min_interval(Duration::from_millis(1))
+        .active_interval(Duration::from_millis(20))
+        .ramp_step(Duration::from_millis(2))
         .idle_interval(IDLE_INTERVAL)
 }
 
@@ -737,83 +744,108 @@ mod tests {
         );
     }
 
-    /// Reports each message it is handed, then holds its pass until released.
-    struct GatedHandler {
-        started: tokio::sync::mpsc::UnboundedSender<i64>,
-        gate: Arc<tokio::sync::Semaphore>,
-    }
+    /// Reports each message it is handed.
+    struct ReportingHandler(tokio::sync::mpsc::UnboundedSender<i64>);
 
     #[async_trait]
-    impl LeasedMessageHandler for GatedHandler {
+    impl LeasedMessageHandler for ReportingHandler {
         async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
-            self.started.send(msg.seq).unwrap();
-            self.gate.acquire().await.unwrap().forget();
+            self.0.send(msg.seq).unwrap();
             MessageResult::Ok
         }
     }
 
-    /// The idle timer also ends a retry pause, so it must not be shorter than
-    /// the longest one.
+    /// An idle tick also ends a retry pause, so the interval is no shorter
+    /// than the longest pause: a pause is then cut by at most one interval.
     #[test]
-    fn the_idle_interval_does_not_cut_a_retry_pause_short() {
+    fn the_idle_interval_is_no_shorter_than_the_longest_retry_pause() {
         let tuning = processor_tuning();
-        assert_eq!(tuning.idle_interval, IDLE_INTERVAL);
         assert!(tuning.idle_interval >= tuning.retry_max);
     }
 
-    /// Two instances on one database. An event the second one enqueues while
-    /// the first holds the partition's lease is drained within the idle
-    /// interval, though neither instance is woken for it again. The interval
-    /// is shortened here so the test does not wait a minute.
-    #[tokio::test]
-    async fn an_event_enqueued_while_another_instance_holds_the_lease_is_drained() {
-        use toolkit_db::outbox::{Outbox, OutboxHandle, Partitions, Record};
-        const IDLE: Duration = Duration::from_secs(2);
+    /// Another instance holds the partition's lease, as a row in the database
+    /// says, while this instance enqueues an event. The publish wakes this
+    /// instance's processor, which finds the lease held and goes idle. Once
+    /// the lease is released, with nothing to wake the processor again,
+    /// returns the sequence it drains within `window`, if any.
+    async fn drained_after_a_held_lease(idle: Duration, window: Duration) -> Option<i64> {
+        use sea_orm::ConnectionTrait;
+        use toolkit_db::outbox::{Outbox, Partitions, Record};
 
         let scratch = test_db().await;
-        let db = scratch.db();
-        let (started, mut handled) = tokio::sync::mpsc::unbounded_channel();
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        let start = || async {
-            Outbox::builder(db.db())
-                .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
-                .expect("the default group's prefix is valid")
-                .processor_tuning(processor_tuning().idle_interval(IDLE))
-                .queue(INGEST_QUEUE_NAME, Partitions::of(1))
-                .leased(GatedHandler {
-                    started: started.clone(),
-                    gate: Arc::clone(&gate),
-                })
-                .start()
-                .await
-                .expect("outbox start")
-        };
-        let enqueue = |instance: &OutboxHandle| {
-            let outbox = Arc::clone(instance.outbox());
-            async move {
-                let conn = db.conn().expect("connection");
-                let record = Record::to(INGEST_QUEUE_NAME, 0)
-                    .payload(b"{}".to_vec(), INGEST_PAYLOAD_TYPE)
-                    .build()
-                    .expect("record");
-                outbox.enqueue(&conn, record).await.expect("enqueue").fire();
-            }
-        };
-        let (first, second) = (start().await, start().await);
+        let lease = sea_orm::Database::connect(scratch.dsn())
+            .await
+            .expect("connect");
+        let processors = format!("{}_processor", crate::domain::outbox::OUTBOX_TABLE_PREFIX);
+        let (reported, mut handled) = tokio::sync::mpsc::unbounded_channel();
+        let instance = Outbox::builder(scratch.db().db())
+            .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
+            .expect("the default group's prefix is valid")
+            .processor_tuning(processor_tuning().idle_interval(idle))
+            .queue(INGEST_QUEUE_NAME, Partitions::of(1))
+            .leased(ReportingHandler(reported))
+            .start()
+            .await
+            .expect("outbox start");
 
-        enqueue(&first).await;
-        let wait = IDLE * 3;
-        let seq = tokio::time::timeout(wait, handled.recv()).await;
-        assert_eq!(seq, Ok(Some(1)), "the first event's pass holds the lease");
-        enqueue(&second).await;
-        // Let the second instance find the lease held and go idle.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        gate.add_permits(2);
+        lease
+            .execute_unprepared(&format!(
+                "UPDATE {processors} SET locked_by = 'another-instance', \
+                 locked_until = datetime('now', '+1 hour')"
+            ))
+            .await
+            .expect("hold the lease");
+        let conn = scratch.db().conn().expect("connection");
+        let record = Record::to(INGEST_QUEUE_NAME, 0)
+            .payload(b"{}".to_vec(), INGEST_PAYLOAD_TYPE)
+            .build()
+            .expect("record");
+        instance
+            .outbox()
+            .enqueue(&conn, record)
+            .await
+            .expect("enqueue")
+            .fire();
+        let held = tokio::time::timeout(Duration::from_secs(1), handled.recv()).await;
+        assert!(held.is_err(), "the held lease keeps the event back");
+        lease
+            .execute_unprepared(&format!(
+                "UPDATE {processors} SET locked_by = NULL, locked_until = NULL"
+            ))
+            .await
+            .expect("release the lease");
 
-        let seq = tokio::time::timeout(wait, handled.recv()).await;
-        assert_eq!(seq, Ok(Some(2)), "the second event is stranded");
+        let drained = tokio::time::timeout(window, handled.recv())
+            .await
+            .ok()
+            .flatten();
+        instance.stop().await;
+        drained
+    }
 
-        first.stop().await;
-        second.stop().await;
+    /// The idle interval drains an event that a publish woke this instance
+    /// for while another instance held the lease. The interval is shortened so
+    /// the test does not wait a minute.
+    #[tokio::test]
+    async fn an_event_enqueued_while_another_instance_holds_the_lease_is_drained() {
+        let idle = Duration::from_secs(1);
+        assert_eq!(
+            drained_after_a_held_lease(idle, idle * 4).await,
+            Some(1),
+            "the event is stranded"
+        );
+    }
+
+    /// The control of the test above: with an idle interval too long to fire,
+    /// nothing drains the event. If the publish's own wake-up came after the
+    /// release, this test would fail, so the test above cannot pass for that
+    /// reason.
+    #[tokio::test]
+    async fn without_the_idle_interval_the_event_stays_stranded() {
+        assert_eq!(
+            drained_after_a_held_lease(Duration::from_hours(1), Duration::from_secs(4)).await,
+            None,
+            "only the idle interval may drain the event"
+        );
     }
 }
