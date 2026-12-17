@@ -1005,7 +1005,6 @@ ignored-paths = ["**/tests/ui/**", "**/tests/trybuild/**"]
 # cargo-shear cannot trace usage through proc-macro expansion, so these appear unused.
 ignored = [
     "account-management",
-    "authn-resolver",
     "authz-resolver",
     "credstore",
     "grpc_hub",
