@@ -30,7 +30,8 @@ gears:
 ### AuthN resolver
 
 The gateway obtains `AuthNResolverApi` in `post_init`, after ToolKit registers local
-providers and remote clients. The middleware calls the contract directly. A linked
+providers and remote clients. The middleware calls the SDK's `bearer::authenticate_bearer`
+and maps its failures to HTTP responses, including bearer challenges and retry headers. A linked
 resolver takes precedence. Without one, configure the outbound workload credential
 in `oop_http.internal_auth` and run a resolver with `rest.enabled: true` in the
 directory. See the [Flight Control example](../../../apps/cf-gears-flight-control/README.md#remote-authn-at-the-gateway).

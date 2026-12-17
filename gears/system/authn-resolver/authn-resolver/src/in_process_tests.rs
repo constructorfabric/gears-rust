@@ -20,10 +20,11 @@ use toolkit::contracts::Gear as _;
 use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ConfigProvider, GearCtx};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{
     AuthNError, BearerAuthenticator as _, DynBearerAuthenticator, PlatformSecurityContext,
 };
-use types_registry_sdk::testing_platform::MockTypesRegistry;
+use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 use uuid::Uuid;
 
 use super::AuthNResolver;
@@ -121,8 +122,8 @@ async fn static_platform() -> Arc<ClientHub> {
     hub
 }
 
-/// The resolver gear over the SDK mock as the only (selected) plugin.
-async fn mock_platform(plugin: &Arc<MockAuthNResolver>) -> Arc<ClientHub> {
+/// A registry and a single bound SDK mock for vendor `cf`.
+fn mock_backend(plugin: &Arc<MockAuthNResolver>) -> (Arc<ClientHub>, Arc<MockTypesRegistry>) {
     let (hub, registry) = hub_with_registry();
     let (id, content) = PluginV1::<AuthNResolverPluginSpecV1>::build_registration(
         "cf.builtin.mock.plugin.v1",
@@ -135,8 +136,60 @@ async fn mock_platform(plugin: &Arc<MockAuthNResolver>) -> Arc<ClientHub> {
         ClientScope::gts_id(id.as_ref()),
         Arc::clone(plugin) as Arc<dyn AuthNResolverPluginBackend>,
     );
+    (hub, registry)
+}
+
+/// The resolver gear over the SDK mock as the only (selected) plugin.
+async fn mock_platform(plugin: &Arc<MockAuthNResolver>) -> Arc<ClientHub> {
+    let (hub, _) = mock_backend(plugin);
     init_resolver(&hub).await;
     hub
+}
+
+/// Enabling REST must not move selection into startup. A failed selection
+/// ends that call, and the next operation can recover without a restart.
+#[tokio::test(start_paused = true)]
+async fn both_roles_select_on_demand_and_share_only_a_successful_selection() {
+    for enabled in [false, true] {
+        let plugin = Arc::new(MockAuthNResolver::new());
+        plugin.authenticate_returns(Ok(MockAuthNResolver::authenticated(identity())));
+        plugin.exchange_returns(Ok(MockAuthNResolver::issued(identity(), "service-token")));
+        let (hub, registry) = mock_backend(&plugin);
+        registry.inject(
+            Fault::on(Call::List)
+                .first(1)
+                .fail(CanonicalError::service_unavailable().create()),
+        );
+        let config = json!({"vendor": "cf", "rest": {"enabled": enabled}});
+        let ctx = ctx("authn-resolver", &config, &hub);
+        let gear = AuthNResolver::default();
+        gear.init(&ctx).await.unwrap();
+        gear.post_init(&ctx).await.unwrap();
+        assert_eq!(registry.calls(Call::List), 0, "selection must stay lazy");
+
+        let api = api(&hub);
+        let first = api
+            .authenticate(marker(), AuthenticationRequest::new("token"))
+            .await;
+        assert!(matches!(
+            first,
+            Err(CanonicalError::ServiceUnavailable { .. })
+        ));
+        assert_eq!(registry.calls(Call::List), 1, "no retry loop");
+        plugin.assert_authenticate_not_called();
+
+        let issued = api
+            .exchange_client_credentials(marker(), ClientCredentialsRequest::new("svc", "secret"))
+            .await;
+        assert!(matches!(issued, Ok(ClientCredentialsOutcome::Issued(_))));
+        assert_eq!(registry.calls(Call::List), 2, "retry on the next call");
+
+        let next = api
+            .authenticate(marker(), AuthenticationRequest::new("token"))
+            .await;
+        assert!(matches!(next, Ok(AuthenticationOutcome::Authenticated(_))));
+        assert_eq!(registry.calls(Call::List), 2, "reuse the selected plugin");
+    }
 }
 
 /// Whether `context` carries `expected` as its bearer; a boolean, so a failure never prints a

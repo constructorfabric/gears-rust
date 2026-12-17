@@ -284,10 +284,19 @@ impl Drop for Resolver {
 
 /// The dedicated remote `AuthN` role: `rest.enabled: true`.
 pub async fn dedicated(backend: Backend, directory: &Arc<Directory>) -> Resolver {
+    dedicated_for_vendor(backend, directory, "cf").await
+}
+
+/// Enable REST with a resolver vendor independent of the plugin's vendor.
+pub async fn dedicated_for_vendor(
+    backend: Backend,
+    directory: &Arc<Directory>,
+    vendor: &str,
+) -> Resolver {
     let resolver = serve(
         backend,
         directory,
-        json!({ "vendor": "cf", "rest": { "enabled": true } }),
+        json!({ "vendor": vendor, "rest": { "enabled": true } }),
     )
     .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

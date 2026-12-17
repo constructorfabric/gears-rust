@@ -218,7 +218,9 @@ routes, `401` **MUST** mean only that workload authentication failed.
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-fr-plugin-delegation`
 
 The system **MUST** select the locally registered plugin with the lowest priority value for the configured vendor
-and delegate both operations to it. An invocation of an unsupported operation **MUST** return "not implemented".
+and delegate both operations to it. Selection **MUST** occur on the first call that needs a plugin
+in either topology. A failed selection **MUST** fail that call and allow a later call to retry.
+An invocation of an unsupported operation **MUST** return "not implemented".
 
 - **Rationale**: Authentication is vendor-specific; the gear stays vendor-neutral.
 - **Actors**: `cpt-cf-authn-resolver-actor-plugin-author`, `cpt-cf-authn-resolver-actor-operator`
@@ -587,6 +589,8 @@ and blocks direct access to the resolver's port.
 - [ ] With the remote role off, the resolver mounts no routes and makes no directory announcement.
 - [ ] With the role explicitly enabled, a dedicated or embedded resolver serves authenticated workloads and
   advertises as `authn-resolver`. Local callers continue to use the in-process binding.
+- [ ] Enabling REST leaves selection lazy. With no matching plugin, both operations return
+  `503` even when the endpoint is discoverable.
 - [ ] Workload authentication failure prevents delegation. During inbound validation, the receiving HTTP gear
   maps the resolver's workload `401` to `500`.
 - [ ] Both REST clients refuse plaintext by default and with `require_tls: true` before sending a request body.

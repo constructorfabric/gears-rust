@@ -77,24 +77,33 @@ async fn an_unusable_success_is_other_not_anonymous() {
 #[test]
 fn errors_map_by_category_with_fixed_text() {
     let sentinel = "detail-SENTINEL-77";
-    let unavailable = [
-        CanonicalError::service_unavailable()
-            .with_detail(sentinel)
-            .create(),
-        CanonicalError::internal(sentinel).create(),
-    ];
-    assert!(matches!(
-        map_error(&unavailable[0]),
-        AuthNError::Unavailable
-    ));
-    assert!(matches!(map_error(&unavailable[1]), AuthNError::Other(ref m) if m == OTHER_FAILURE));
-    let unauthenticated = CanonicalError::unauthenticated()
+    let unavailable = CanonicalError::service_unavailable()
+        .with_detail(sentinel)
+        .create();
+    assert_eq!(
+        map_error(&unavailable),
+        BearerFailure::Unavailable(unavailable.title())
+    );
+    let internal = CanonicalError::internal(sentinel).create();
+    let workload = CanonicalError::unauthenticated()
         .with_reason("MIXED_CREDENTIALS")
         .create();
-    assert!(
-        matches!(map_error(&unauthenticated), AuthNError::Other(ref m) if m == OTHER_FAILURE),
-        "a workload rejection never becomes an invalid user token"
-    );
+    for (error, reason) in [
+        (internal, "resolver_call_failed"),
+        (workload, "workload_authentication_failed"),
+    ] {
+        let failure = map_error(&error);
+        assert_eq!(
+            failure,
+            BearerFailure::CallFailed {
+                category: error.title(),
+                reason
+            }
+        );
+        assert!(
+            matches!(AuthNError::from(failure), AuthNError::Other(ref m) if m == OTHER_FAILURE)
+        );
+    }
 }
 
 #[test]
@@ -103,7 +112,10 @@ fn deadline_exceeded_is_unavailable() {
     struct Resolver;
 
     let deadline = Resolver::deadline_exceeded("resolver deadline elapsed").create();
-    assert!(matches!(map_error(&deadline), AuthNError::Unavailable));
+    assert!(matches!(
+        AuthNError::from(map_error(&deadline)),
+        AuthNError::Unavailable
+    ));
 }
 
 #[test]

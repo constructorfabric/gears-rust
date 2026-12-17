@@ -1,7 +1,7 @@
 //! Domain service for the `AuthN` resolver.
 //!
-//! Plugin discovery is lazy: resolved on the first API call, over the
-//! database-backed catalogue of `PlatformTypesRegistryApi`.
+//! Both bindings select a plugin on the first call that needs one, using
+//! the platform catalogue. Only successful selections are cached.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,6 @@ use authn_resolver_sdk::{
     AuthenticationRequest, ClientCredentialsOutcome, ClientCredentialsRequest, Rejection,
     RejectionReason, WireSecurityContext,
 };
-use tokio_util::sync::CancellationToken;
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::plugins::{GtsPluginSelector, choose_registered_plugin_instance, is_discovery_outage};
 use toolkit::telemetry::ThrottledLog;
@@ -28,13 +27,6 @@ use super::error::{DomainError, normalize_backend_error};
 
 /// Throttle interval for unavailable plugin warnings.
 const UNAVAILABLE_LOG_THROTTLE: Duration = Duration::from_secs(10);
-
-/// Why the start-up selection check ended without a plugin on shutdown.
-const SELECTION_CANCELLED: &str = "the AuthN resolver stopped before a plugin was selected";
-
-/// The start-up selection check's retry delays.
-const SELECTION_RETRY_MIN: Duration = Duration::from_secs(1);
-const SELECTION_RETRY_MAX: Duration = Duration::from_secs(10);
 
 /// Bounds cold catalogue listing and concurrent selection waits, including REST
 /// page retries. Expiry returns a retryable registry outage without caching.
@@ -87,52 +79,6 @@ impl Service {
             );
         }
         canonical
-    }
-
-    /// Wait until a plugin can be selected, for the dedicated role's start-up:
-    /// a registry outage is retried (capped backoff) until `cancel`; a
-    /// configuration mismatch fails at once.
-    ///
-    /// # Errors
-    ///
-    /// No bound plugin of the configured vendor, an invalid plugin instance or
-    /// an internal fault: named by reason code and vendor, never by the
-    /// registry's text. Cancellation before a selection is an error too, so
-    /// start-up never goes on as if a plugin had been selected.
-    pub async fn await_selection(&self, cancel: &CancellationToken) -> anyhow::Result<()> {
-        let mut delay = SELECTION_RETRY_MIN;
-        loop {
-            let selection = tokio::select! {
-                () = cancel.cancelled() => anyhow::bail!(SELECTION_CANCELLED),
-                selection = self.get_plugin() => selection,
-            };
-            let Err(err) = selection else {
-                return Ok(());
-            };
-            let reason = err.reason();
-            if !matches!(
-                err,
-                DomainError::TypesRegistryUnavailable(_) | DomainError::PluginUnavailable { .. }
-            ) {
-                anyhow::bail!(
-                    "the AuthN resolver cannot serve: {reason} for vendor '{}' (check \
-                     `gears.authn-resolver.config.vendor` and the linked AuthN plugins)",
-                    self.vendor
-                );
-            }
-            if self.selection_log_throttle.should_log() {
-                tracing::warn!(
-                    vendor = %self.vendor,
-                    reason,
-                    "authn_resolver: waiting for an AuthN plugin before serving"
-                );
-            }
-            tokio::select! {
-                () = cancel.cancelled() => anyhow::bail!(SELECTION_CANCELLED),
-                () = tokio::time::sleep(delay) => {}
-            }
-            delay = (delay * 2).min(SELECTION_RETRY_MAX);
-        }
     }
 
     /// Lazily resolves and returns the plugin client.

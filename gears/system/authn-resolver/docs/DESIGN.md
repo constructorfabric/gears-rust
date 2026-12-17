@@ -308,6 +308,10 @@ ToolKit authenticates tenant requests through `DynBearerAuthenticator` and must 
 `publish_bearer_authenticator` publishes it into the process-wide ClientHub unless an authenticator is already
 configured. Only a `Rejected` outcome becomes "invalid token"; a workload rejection or an unknown outcome never does.
 
+The adapter and API Gateway call the SDK's `bearer::authenticate_bearer`. It builds the effective
+security context or returns a `BearerFailure` with safe diagnostic labels. The adapter translates
+that failure to `AuthNError`. The gateway owns HTTP challenges, retry headers and logging.
+
 #### Resolver service
 
 - [ ] `p1` - **ID**: `cpt-cf-authn-resolver-component-resolver-service`
@@ -322,9 +326,11 @@ Plugin selection follows three steps:
    scoped backend in ClientHub.
 3. Select the lowest numeric priority, breaking ties by catalogue order.
 
-The service remembers the selected ID and looks up the scoped backend on each call. Local-only resolvers
-select on first use and retry failed selection on the next call. Resolvers serving remote callers select during startup
-(section 3.8).
+The first call that needs a plugin triggers selection, regardless of `rest.enabled`.
+Both operations share one `GtsPluginSelector`. Its 30 s discovery budget covers waiting
+for a concurrent lookup and listing the catalogue pages. The service caches a successful
+instance ID and looks up its scoped client on each call. If selection fails, the call fails
+and the next call can try again. There is no background retry loop.
 
 #### REST surface
 
@@ -626,15 +632,14 @@ deployment and its replicas. This mounts the [internal routes](#33-api-contracts
 
 **Startup and transport**
 
-- Local-only resolvers select their plugin on the first call. With the remote role enabled, selection runs in `post_init`,
-  after plugins register their clients in `init` and before serving requests or advertising in the directory.
-
-  | Condition | Startup behaviour |
-  |---|---|
-  | Valid plugin selected | Start serving and advertise in the directory |
-  | No bound plugin for the configured vendor or invalid plugin instance | Fail startup and log the reason code and vendor |
-  | Registry unavailable or selected plugin client unavailable | Retry with capped backoff, remaining unadvertised |
-  | Shutdown during retry | Abort startup with an error |
+- The host publishes the GTS manifests and plugins bind their clients during initialization
+  (section 3.2). The resolver does not query the catalogue to select a plugin during startup.
+  Enabling REST adds the internal routes and directory advertisement.
+- Directory discovery can satisfy a worker's readiness check before any plugin has been selected.
+  If no bound plugin matches the vendor or the registry is unavailable during selection, the
+  resolver returns `ServiceUnavailable` (HTTP 503). A malformed bound instance yields `Internal`
+  (HTTP 500). Neither failure admits the request or falls back to another vendor.
+  Verify plugin configuration with a request that reaches the backend.
 
 - For the dedicated example, set `TOOLKIT_DIRECTORY_ENDPOINT` on both processes to the deployment's Flight Control directory endpoint.
   With `oop_http.internal_auth.provider: shared_secret`, set matching `oop_http.internal_auth.secret` values.
@@ -704,6 +709,9 @@ An inbound or S2S load superseded by a newer check or cache reset can only deliv
 The resolver and SDK clear reuse permission on S2S rejections. Only exchange backoff can repeat them.
 
 **Kinds of load.**
+
+S2S callers request ordinary, forced or conditional exchanges. Only the cache can start a background
+load, while serving an ordinary hit.
 
 | Kind | Trigger | Sent to the plugin | Callers meanwhile |
 |------|---------|--------------------|-------------------|

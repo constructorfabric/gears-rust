@@ -7,12 +7,11 @@ use std::{
 
 use crate::middleware::common;
 
-use authn_resolver_sdk::{AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest};
-use secrecy::SecretString;
+use authn_resolver_sdk::bearer::{BearerFailure, authenticate_bearer};
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gateway::ProxyRegistry;
 use toolkit_http_middleware::{SecurityContextHttpError, admit_platform, retain_route_plane};
-use toolkit_security::PlatformSecurityContext;
 use toolkit_security::{RouteAuth, SecurityContext};
 
 /// Route matcher for a specific HTTP method (authenticated routes).
@@ -377,50 +376,13 @@ async fn authenticate_required(
             return invalid_bearer();
         }
     };
-    let outcome = state
-        .authn_client
-        .authenticate(
-            PlatformSecurityContext::outbound_marker(),
-            AuthenticationRequest::new(presented.clone()),
-        )
-        .await;
-    match security_context_of(outcome, &presented) {
+    match authenticate_bearer(state.authn_client.as_ref(), &presented).await {
         Ok(security_context) => {
             log_auth_succeeded(req.method(), path, &security_context);
             req.extensions_mut().insert(security_context);
             next.run(req).await
         }
-        Err(response) => *response,
-    }
-}
-
-/// The request's context from the resolver's answer, or the response that
-/// refuses the request.
-fn security_context_of(
-    outcome: Result<AuthenticationOutcome, CanonicalError>,
-    presented: &SecretString,
-) -> Result<SecurityContext, Box<axum::response::Response>> {
-    match outcome {
-        // The context's bearer is the effective one: the access token when
-        // the resolver returned one, else the presented token.
-        Ok(AuthenticationOutcome::Authenticated(result)) => {
-            result.security_context(presented).map_err(|_| {
-                tracing::error!("AuthN returned an unusable identity");
-                Box::new(infrastructure_failure())
-            })
-        }
-        Ok(AuthenticationOutcome::Rejected(rejection)) => {
-            tracing::debug!(
-                reason = rejection.reason.as_str(),
-                "AuthN rejected the bearer"
-            );
-            Err(Box::new(token_rejected()))
-        }
-        Ok(_) => {
-            tracing::error!("AuthN returned an unknown outcome");
-            Err(Box::new(infrastructure_failure()))
-        }
-        Err(err) => Err(Box::new(authn_error_to_response(&err))),
+        Err(failure) => bearer_failure_response(failure),
     }
 }
 
@@ -460,7 +422,8 @@ fn log_auth_succeeded(method: &Method, path: &str, security_context: &SecurityCo
 /// `instance` / `trace_id` are filled by the canonical error middleware
 /// (`toolkit::api::canonical_error_middleware`) on the way out — this
 /// middleware sits inside its layer.
-fn token_rejected() -> axum::response::Response {
+fn token_rejected(reason: RejectionReason) -> axum::response::Response {
+    tracing::debug!(reason = reason.as_str(), "AuthN rejected the bearer");
     let mut response = CanonicalError::unauthenticated()
         .with_reason("AUTHN_FAILED")
         .create()
@@ -480,32 +443,39 @@ fn invalid_bearer() -> axum::response::Response {
     response
 }
 
+fn authn_unavailable(category: &'static str) -> axum::response::Response {
+    tracing::error!(category, "AuthN unavailable");
+    CanonicalError::service_unavailable()
+        .with_retry_after_seconds(5)
+        .create()
+        .into_response()
+}
+
 fn infrastructure_failure() -> axum::response::Response {
     CanonicalError::internal("authentication infrastructure failure")
         .create()
         .into_response()
 }
 
-/// Log only the category and a fixed reason. A resolver failure never
-/// becomes a token rejection, and its text never reaches the client.
-fn authn_error_to_response(err: &CanonicalError) -> axum::response::Response {
-    match err {
-        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
-            tracing::error!(category = err.title(), "AuthN unavailable");
-            CanonicalError::service_unavailable()
-                .with_retry_after_seconds(5)
-                .create()
-                .into_response()
-        }
-        _ => {
-            let reason = if matches!(err, CanonicalError::Unauthenticated { .. }) {
-                "workload_authentication_failed"
-            } else {
-                "resolver_call_failed"
-            };
-            tracing::error!(category = err.title(), reason, "AuthN call failed");
+fn invalid_authn_result(message: &'static str) -> axum::response::Response {
+    tracing::error!("{message}");
+    infrastructure_failure()
+}
+
+/// Only a rejected user bearer gets a challenge. Resolver failures never
+/// disclose their category or diagnostics in the response.
+fn bearer_failure_response(failure: BearerFailure) -> axum::response::Response {
+    match failure {
+        BearerFailure::Rejected(reason) => token_rejected(reason),
+        BearerFailure::Unavailable(category) => authn_unavailable(category),
+        BearerFailure::CallFailed { category, reason } => {
+            tracing::error!(category, reason, "AuthN call failed");
             infrastructure_failure()
         }
+        BearerFailure::UnusableIdentity => {
+            invalid_authn_result("AuthN returned an unusable identity")
+        }
+        _ => invalid_authn_result("AuthN returned an unknown outcome"),
     }
 }
 

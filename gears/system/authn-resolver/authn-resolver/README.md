@@ -41,16 +41,18 @@ publication capability. None depends on the registry gear crate or declares it i
   schemas and the plugins' configured instances; runtime publication precedes application `init`.
 - Plugins build and bind their scoped `AuthNResolverPluginBackend` in `init`, after admission.
   Refusal or publication-budget expiry prevents application initialization.
-- First authentication lists the platform catalogue, retains locally bound clients and selects
-  by vendor/lowest priority. Failures are uncached; legacy is never consulted.
+- The first `authenticate` or `exchange_client_credentials` call that needs a plugin lists
+  the platform catalogue and selects the locally bound plugin with the lowest priority value
+  for the configured vendor. Both operations share the selected ID. Each lookup has a 30 s
+  budget. If selection fails, the next call tries again.
 - Publication uses the local platform API or a remote endpoint with platform credentials.
   An embedded full registry needs a database even in a resolver-only `auth_disabled` host;
   the resolver itself publishes its plugin specification.
 
 ## Usage
 
-The primary consumer is the API Gateway's authentication middleware, which calls `AuthNResolverApi` directly. ToolKit
-middleware of other gears goes through the published `DynBearerAuthenticator`. A gear calling the contract directly:
+API Gateway and the ToolKit bearer adapter both use the SDK's `bearer::authenticate_bearer`.
+Other gears can use the published `DynBearerAuthenticator` or call the contract directly.
 
 ```rust
 use authn_resolver_sdk::{AuthNResolverApi, AuthenticationRequest};
@@ -85,6 +87,11 @@ gears:
 Plugin selection uses GTS registration. To link the development plugin, enable `static-authn`
 on `cf-gears-example-server` or `cf-gears-flight-control` and set `static-authn-plugin.config.mode`
 under `gears`. The standalone `oop_module` build of this crate already links that plugin.
+
+Plugin selection is lazy in both modes. `rest.enabled` controls route registration
+and directory advertisement only. A healthy endpoint can still return `503` if no
+bound plugin matches the configured vendor. Verify the deployment with an authenticated
+request that exercises the plugin.
 
 ## REST surface (remote AuthN role)
 

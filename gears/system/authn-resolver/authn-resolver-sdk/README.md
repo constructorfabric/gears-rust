@@ -65,6 +65,8 @@ resolves.
 Only a resolver with `rest.enabled: true` serves `/authn-resolver/v1` and advertises itself in the
 directory. The operator can enable this role on Flight Control or a dedicated deployment.
 Local callers keep using the in-process binding. The role is off by default.
+In both modes the resolver selects a plugin on first use. A discoverable endpoint
+can still return `ServiceUnavailable` if no plugin matches the configured vendor.
 
 | Client | Endpoint | Cache |
 |---|---|---|
@@ -366,11 +368,13 @@ For the static development plugin, set `bearer_token` on each `s2s_credentials` 
 ## Bearer adapter
 
 `AuthNResolverBearerAuthenticator` is the `BearerAuthenticator` an `OoP` host's tenant-plane
-middleware (`security_context_middleware`) calls, over any `AuthNResolverApi`. The API gateway
-does not use it: it calls `AuthNResolverApi` directly. Mapping: `Authenticated` → the security context
-(its bearer is the `access_token` when the plugin exchanged one, otherwise the presented token);
-`Rejected` → `InvalidToken`; `ServiceUnavailable` / `DeadlineExceeded` → `Unavailable`; any other
-error → `Other` with fixed text. No path turns a failure into success or anonymity.
+middleware (`security_context_middleware`) calls, over any `AuthNResolverApi`. The adapter and
+API Gateway use `bearer::authenticate_bearer` to validate a parsed bearer. The resulting context
+carries the exchanged access token if present, otherwise the presented token.
+
+On failure, `bearer::BearerFailure` retains safe diagnostic labels for the gateway. The adapter
+maps a rejected user bearer to `InvalidToken`, unavailability or a deadline to `Unavailable`,
+and any other failure (including a workload rejection) to `Other` with fixed text.
 
 ### Bootstrap: publishing the authenticator
 

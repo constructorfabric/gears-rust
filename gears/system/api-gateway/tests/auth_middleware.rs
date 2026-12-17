@@ -1247,6 +1247,7 @@ async fn the_context_carries_the_presented_token_or_the_exchanged_one() {
 
 /// A success the gateway cannot use (nil subject) never admits the request.
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn an_unusable_identity_is_500() {
     let mock = mock_accepting(
         "token",
@@ -1257,6 +1258,8 @@ async fn an_unusable_identity_is_500() {
     let response = get_with_bearer(router, "/tests/v1/api/protected", "token").await;
 
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(www_authenticate_all(&response).is_empty());
+    assert!(logs_contain("AuthN returned an unusable identity"));
 }
 
 #[tokio::test]

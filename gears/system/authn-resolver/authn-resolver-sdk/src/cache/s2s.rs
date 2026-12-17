@@ -139,25 +139,52 @@ struct Key {
     scopes: Option<ScopeSet>,
 }
 
+/// The caller can request a token or a replacement. Only the cache can
+/// start a background refresh.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+enum RequestKind {
     Ordinary,
-    Background,
     Forced,
     Conditional(TokenDigest),
 }
 
-impl Kind {
+impl RequestKind {
+    fn of(req: &ClientCredentialsRequest) -> Self {
+        match req.replace_if_token_sha256 {
+            Some(rejected) => Self::Conditional(rejected),
+            None if req.fresh => Self::Forced,
+            None => Self::Ordinary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    Requested(RequestKind),
+    Background,
+}
+
+impl LoadKind {
     const fn is_plain(self) -> bool {
-        matches!(self, Self::Ordinary | Self::Background)
+        matches!(
+            self,
+            Self::Requested(RequestKind::Ordinary) | Self::Background
+        )
     }
 
     const fn is_conditional(self) -> bool {
-        matches!(self, Self::Conditional(_))
+        matches!(self, Self::Requested(RequestKind::Conditional(_)))
+    }
+
+    const fn is_forced(self) -> bool {
+        matches!(self, Self::Requested(RequestKind::Forced))
     }
 
     const fn raises_floor(self) -> bool {
-        matches!(self, Self::Forced | Self::Conditional(_))
+        matches!(
+            self,
+            Self::Requested(RequestKind::Forced | RequestKind::Conditional(_))
+        )
     }
 }
 
@@ -254,7 +281,7 @@ struct Basis {
 
 struct Flight {
     id: u64,
-    kind: Kind,
+    kind: LoadKind,
     delivery: Waiter,
     /// Background loads only.
     basis: Option<Basis>,
@@ -282,7 +309,7 @@ struct Loads {
 impl Loads {
     /// The newest running load a new caller may join: never one below the
     /// generation floor.
-    fn joinable(&self, matches: impl Fn(Kind) -> bool) -> Option<&Flight> {
+    fn joinable(&self, matches: impl Fn(LoadKind) -> bool) -> Option<&Flight> {
         self.flights
             .iter()
             .rev()
@@ -476,7 +503,7 @@ impl State {
         }
     }
 
-    fn joinable(&self, key: &Key, matches: impl Fn(Kind) -> bool) -> Option<&Flight> {
+    fn joinable(&self, key: &Key, matches: impl Fn(LoadKind) -> bool) -> Option<&Flight> {
         self.loads.get(key)?.joinable(matches)
     }
 
@@ -649,11 +676,7 @@ impl S2sCache {
             secret,
             scopes: req.scopes.clone(),
         };
-        let kind = match req.replace_if_token_sha256 {
-            Some(rejected) => Kind::Conditional(rejected),
-            None if req.fresh => Kind::Forced,
-            None => Kind::Ordinary,
-        };
+        let kind = RequestKind::of(&req);
         let mut must_issue = false;
         for _ in 0..MAX_ROUNDS {
             let (mut delivery, recheck) = match self.step(&key, kind, &req, must_issue) {
@@ -705,8 +728,10 @@ impl S2sCache {
                 // Stepped again above, before the delivery was taken.
                 Recheck::Step => {}
                 Recheck::Compare => {
-                    let (Kind::Conditional(rejected), Ok(ClientCredentialsOutcome::Issued(result))) =
-                        (kind, &outcome)
+                    let (
+                        RequestKind::Conditional(rejected),
+                        Ok(ClientCredentialsOutcome::Issued(result)),
+                    ) = (kind, &outcome)
                     else {
                         return hand_out(outcome, reuse, now);
                     };
@@ -729,7 +754,7 @@ impl S2sCache {
     fn step(
         &self,
         key: &Key,
-        kind: Kind,
+        kind: RequestKind,
         req: &ClientCredentialsRequest,
         must_issue: bool,
     ) -> Step {
@@ -751,7 +776,7 @@ impl S2sCache {
         }
 
         match kind {
-            Kind::Ordinary | Kind::Background => {
+            RequestKind::Ordinary => {
                 // A live entry inside a backoff window implies an outage or a
                 // failed background refresh: every other failure drops it.
                 if let Some((hit, due)) = state
@@ -770,30 +795,30 @@ impl S2sCache {
                     if !refresh {
                         return Step::Done(hit);
                     }
-                    let launch = launch(state, shared, key, Kind::Background, req);
+                    let launch = launch(state, shared, key, LoadKind::Background, req);
                     return Step::Refresh(hit, launch);
                 }
                 if let Some(backoff) = state.stores.in_backoff(key, now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
-                if let Some(flight) = state.joinable(key, |kind| !kind.is_conditional()) {
+                if let Some(flight) = state.joinable(key, |load| !load.is_conditional()) {
                     return Step::Wait(flight.delivery.clone(), Recheck::No);
                 }
                 // Wait and recheck. A newer plain load could fetch the old token
                 // and overwrite the replacement.
-                if let Some(flight) = state.joinable(key, Kind::is_conditional) {
+                if let Some(flight) = state.joinable(key, LoadKind::is_conditional) {
                     return Step::Wait(flight.delivery.clone(), Recheck::Step);
                 }
             }
-            Kind::Forced => {
+            RequestKind::Forced => {
                 if let Some(backoff) = state.stores.in_backoff(key, now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
-                if let Some(flight) = state.joinable(key, |kind| kind == Kind::Forced) {
+                if let Some(flight) = state.joinable(key, LoadKind::is_forced) {
                     return Step::Wait(flight.delivery.clone(), Recheck::No);
                 }
             }
-            Kind::Conditional(rejected) => {
+            RequestKind::Conditional(rejected) => {
                 if let Some(backoff) = state.stores.in_backoff(key, now) {
                     return Step::Done(last_outcome(backoff, now));
                 }
@@ -804,20 +829,19 @@ impl S2sCache {
                 {
                     return Step::Done(hit(entry, now));
                 }
-                if let Some(flight) =
-                    state.joinable(key, |kind| kind == Kind::Conditional(rejected))
+                if let Some(flight) = state.joinable(key, |load| load == LoadKind::Requested(kind))
                 {
                     return Step::Wait(flight.delivery.clone(), Recheck::No);
                 }
                 if !must_issue {
                     let plain = state
-                        .joinable(key, |kind| kind == Kind::Forced)
-                        .or_else(|| state.joinable(key, Kind::is_plain));
+                        .joinable(key, LoadKind::is_forced)
+                        .or_else(|| state.joinable(key, LoadKind::is_plain));
                     if let Some(flight) = plain {
                         return Step::Wait(flight.delivery.clone(), Recheck::Compare);
                     }
                 }
-                if let Some(flight) = state.joinable(key, Kind::is_conditional) {
+                if let Some(flight) = state.joinable(key, LoadKind::is_conditional) {
                     return Step::Wait(flight.delivery.clone(), Recheck::Step);
                 }
             }
@@ -827,7 +851,7 @@ impl S2sCache {
         if let Err(refused) = state.admission(settings) {
             return Step::Done(Err(refused));
         }
-        Step::Launch(launch(state, shared, key, kind, req))
+        Step::Launch(launch(state, shared, key, LoadKind::Requested(kind), req))
     }
 
     /// Retire the generation `id` of an expired delivery, and count the
@@ -879,7 +903,7 @@ fn launch(
     state: &mut State,
     shared: &Arc<Shared>,
     key: &Key,
-    kind: Kind,
+    kind: LoadKind,
     req: &ClientCredentialsRequest,
 ) -> Launch {
     state.next_id += 1;
@@ -889,11 +913,11 @@ fn launch(
     // Replace the token the entry holds: a plugin that already holds a
     // newer one returns it, otherwise one replacement is issued.
     let basis = match kind {
-        Kind::Background => state.stores.entries.peek(key).map(|entry| Basis {
+        LoadKind::Background => state.stores.entries.peek(key).map(|entry| Basis {
             token: entry.token,
             reuse: entry.reuse,
         }),
-        Kind::Ordinary | Kind::Forced | Kind::Conditional(_) => None,
+        LoadKind::Requested(_) => None,
     };
     let set_aside = if kind.raises_floor() {
         state.stores.entries.pop(key)
@@ -918,9 +942,9 @@ fn launch(
             .with_scopes(req.scopes.clone())
             .with_fresh(kind.raises_floor());
     request.replace_if_token_sha256 = match kind {
-        Kind::Conditional(rejected) => Some(rejected),
-        Kind::Background => basis.map(|basis| basis.token),
-        Kind::Ordinary | Kind::Forced => None,
+        LoadKind::Requested(RequestKind::Conditional(rejected)) => Some(rejected),
+        LoadKind::Background => basis.map(|basis| basis.token),
+        LoadKind::Requested(RequestKind::Ordinary | RequestKind::Forced) => None,
     };
     Launch {
         guard: FlightGuard {
@@ -983,8 +1007,8 @@ struct RefreshFailed {
 
 impl RefreshFailed {
     /// For a background load whose outcome is an error or a rejection.
-    fn of(kind: Option<Kind>, outcome: &Outcome) -> Option<Self> {
-        if kind != Some(Kind::Background) {
+    fn of(kind: Option<LoadKind>, outcome: &Outcome) -> Option<Self> {
+        if kind != Some(LoadKind::Background) {
             return None;
         }
         let category = match outcome {
@@ -1113,7 +1137,7 @@ fn record(
         }
         _ => None,
     };
-    let background = kind == Some(Kind::Background);
+    let background = kind == Some(LoadKind::Background);
     let failure = match &outcome {
         Ok(ClientCredentialsOutcome::Issued(result)) => {
             state.stores.clear_backoff(key);

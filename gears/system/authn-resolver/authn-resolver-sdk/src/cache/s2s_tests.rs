@@ -267,6 +267,19 @@ async fn fresh_closes_the_entry_and_joins_only_a_forced_load() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_replacement_digest_takes_precedence_over_fresh() {
+    let (fake, time) = (Fake::new(), TestTime::start());
+    issuing(&fake, SECONDS(300));
+    let cache = cached(&fake, &AuthNClientOptions::default(), time);
+    let first = cache.exchange_client_credentials(ctx(), request()).await;
+    let replacement = cache
+        .exchange_client_credentials(ctx(), replacing("tok-0").with_fresh(true))
+        .await;
+    assert!(token(first) == 1 && token(replacement) == 1);
+    assert_eq!(sent(&fake), vec![(false, None)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn compare_and_refresh_returns_a_different_stored_token_without_a_load() {
     let (fake, time) = (Fake::new(), TestTime::start());
     issuing(&fake, SECONDS(300));

@@ -29,10 +29,90 @@ use toolkit_security::{
 };
 
 use crate::contract::AuthNResolverApi;
+use crate::error::RejectionReason;
 use crate::models::{AuthenticationOutcome, AuthenticationRequest};
 
 /// The one text an unexpected failure carries across the trust boundary.
 const OTHER_FAILURE: &str = "authentication failed";
+
+/// A bearer failure with only the information safe to log. A rejected
+/// workload credential is a resolver call failure, never a user rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BearerFailure {
+    /// The resolver rejected the presented bearer.
+    #[error("bearer rejected")]
+    Rejected(RejectionReason),
+    /// The resolver was unavailable or timed out. Carries the category title.
+    #[error("authentication unavailable")]
+    Unavailable(&'static str),
+    /// The resolver reported success but the context could not be built.
+    #[error("unusable authentication result")]
+    UnusableIdentity,
+    /// Other resolver failures. Both fields are fixed diagnostic labels.
+    #[error("authentication failed")]
+    CallFailed {
+        /// Canonical category title.
+        category: &'static str,
+        /// Stable reason for operators.
+        reason: &'static str,
+    },
+}
+
+impl From<BearerFailure> for AuthNError {
+    fn from(failure: BearerFailure) -> Self {
+        match failure {
+            BearerFailure::Rejected(_) => Self::InvalidToken,
+            BearerFailure::Unavailable(_) => Self::Unavailable,
+            BearerFailure::UnusableIdentity | BearerFailure::CallFailed { .. } => {
+                Self::Other(OTHER_FAILURE.to_owned())
+            }
+        }
+    }
+}
+
+/// Validate a parsed bearer and build the context with the exchanged token
+/// when present. Used by both the gateway and the bearer adapter.
+///
+/// # Errors
+///
+/// [`BearerFailure`] distinguishes a rejected bearer from a failed call
+/// without exposing resolver diagnostics or credentials.
+pub async fn authenticate_bearer(
+    resolver: &dyn AuthNResolverApi,
+    presented: &SecretString,
+) -> Result<SecurityContext, BearerFailure> {
+    let request = AuthenticationRequest::new(presented.clone());
+    match resolver
+        .authenticate(PlatformSecurityContext::outbound_marker(), request)
+        .await
+    {
+        Ok(AuthenticationOutcome::Authenticated(result)) => result
+            .security_context(presented)
+            .map_err(|_| BearerFailure::UnusableIdentity),
+        Ok(AuthenticationOutcome::Rejected(rejection)) => {
+            Err(BearerFailure::Rejected(rejection.reason))
+        }
+        Err(err) => Err(map_error(&err)),
+    }
+}
+
+fn map_error(err: &CanonicalError) -> BearerFailure {
+    let category = err.title();
+    match err {
+        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
+            BearerFailure::Unavailable(category)
+        }
+        CanonicalError::Unauthenticated { .. } => BearerFailure::CallFailed {
+            category,
+            reason: "workload_authentication_failed",
+        },
+        _ => BearerFailure::CallFailed {
+            category,
+            reason: "resolver_call_failed",
+        },
+    }
+}
 
 /// Wraps an [`AuthNResolverApi`] so it satisfies [`BearerAuthenticator`].
 ///
@@ -69,28 +149,10 @@ impl BearerAuthenticator for AuthNResolverBearerAuthenticator {
         let inner = Arc::clone(&self.inner);
         let presented = SecretString::from(token.to_owned());
         async move {
-            let request = AuthenticationRequest::new(presented.clone());
-            match inner
-                .authenticate(PlatformSecurityContext::outbound_marker(), request)
+            authenticate_bearer(inner.as_ref(), &presented)
                 .await
-            {
-                Ok(AuthenticationOutcome::Authenticated(result)) => result
-                    .security_context(&presented)
-                    .map_err(|_| AuthNError::Other(OTHER_FAILURE.to_owned())),
-                Ok(AuthenticationOutcome::Rejected(_)) => Err(AuthNError::InvalidToken),
-                Err(err) => Err(map_error(&err)),
-            }
+                .map_err(AuthNError::from)
         }
-    }
-}
-
-/// Map a call failure onto [`AuthNError`]. Never carries the error's text.
-fn map_error(err: &CanonicalError) -> AuthNError {
-    match err {
-        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
-            AuthNError::Unavailable
-        }
-        _ => AuthNError::Other(OTHER_FAILURE.to_owned()),
     }
 }
 

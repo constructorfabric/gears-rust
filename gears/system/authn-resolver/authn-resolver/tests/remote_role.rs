@@ -101,6 +101,35 @@ async fn only_the_dedicated_resolver_is_registered_and_reached() {
     assert_eq!(embedded_backend.exchange_call_count(), 0, "never reached");
 }
 
+/// Readiness and registration cover the endpoint. A vendor mismatch must
+/// fail both operations without delegating to a plugin of another vendor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_advertised_resolver_without_a_matching_plugin_fails_closed_on_first_use() {
+    let directory = Arc::new(Directory::default());
+    let plugin = backend();
+    let resolver =
+        remote_fixture::dedicated_for_vendor(double(&plugin), &directory, "missing-vendor").await;
+    for (path, body) in [
+        (AUTHENTICATE, json!({"bearer_token": "presented"})),
+        (
+            "/authn-resolver/v1/exchange-client-credentials",
+            json!({"client_id": "svc", "client_secret": "secret"}),
+        ),
+    ] {
+        let reply = remote_fixture::post(
+            &resolver.base_url,
+            path,
+            Credentials::Token(INTERNAL_TOKEN),
+            &body,
+        )
+        .await;
+        assert!(reply.is_problem(503), "{path} returned {}", reply.status);
+        assert!(!reply.mentions("missing-vendor"));
+    }
+    plugin.assert_authenticate_not_called();
+    plugin.assert_exchange_not_called();
+}
+
 /// The real static plugin behind the production listener: its fixture vendor, manifest and
 /// credentials configuration answer both operations end to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

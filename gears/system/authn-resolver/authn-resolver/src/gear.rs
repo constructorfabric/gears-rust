@@ -24,9 +24,9 @@ use crate::domain::{AuthNResolverLocalClient, Service};
 /// The registry is consumed, not linked: `PlatformTypesRegistryApi` is the registry's own
 /// local client where the registry runs in this process, and its resolving REST client
 /// otherwise. This gear publishes the SDK's `AuthNResolverPluginSpecV1` schema
-/// (`gts_publication(...)`), admitted before any application `init`. Plugin discovery is lazy:
-/// it happens on the first API call, after every plugin bound its client in `init`. The
-/// remote role (`rest.enabled`) selects in `post_init` instead, before it serves.
+/// (`gts_publication(...)`), admitted before any application `init`. Both bindings
+/// select a plugin on the first call that requires one, after plugins have bound
+/// their clients in `init`. Directory advertisement does not trigger discovery.
 ///
 /// `#[toolkit::provides]` exposes `AuthNResolverApi` through an
 /// [`AuthNResolverLocalClient`] backed by the [`Service`] built in `init`.
@@ -108,7 +108,7 @@ impl Gear for AuthNResolver {
             );
         }
         self.rest
-            .set(cfg.rest.clone())
+            .set(cfg.rest)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
         let hub = ctx.client_hub();
@@ -121,23 +121,6 @@ impl Gear for AuthNResolver {
         // The tenant-plane bearer bridge for the OoP runtime to pick up
         // (if-absent, so an explicitly supplied authenticator wins).
         authn_resolver_sdk::publish_bearer_authenticator(&hub)?;
-        Ok(())
-    }
-
-    /// The remote role (`rest.enabled`) is checked before it serves:
-    /// `post_init` runs after every plugin bound its client and after proxy
-    /// wiring, and before the routes go live and the directory advertises this
-    /// instance. Local-only resolvers keep the lazy selection.
-    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        if !self.advertised_in_directory() {
-            return Ok(());
-        }
-        let service = self
-            .service
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("authn-resolver post_init runs only after init"))?;
-        service.await_selection(ctx.cancellation_token()).await?;
-        info!("the dedicated AuthN resolver has a plugin and starts serving");
         Ok(())
     }
 }

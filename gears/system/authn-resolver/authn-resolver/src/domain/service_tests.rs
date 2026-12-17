@@ -55,7 +55,7 @@ fn hub_with(registry: &Arc<MockTypesRegistry>) -> Arc<ClientHub> {
     hub
 }
 
-/// The plugin `service` selected, by the name it refused the token with.
+/// The plugin `service` selected, identified by the subject type it returned.
 async fn selected(service: &Service) -> Result<String, DomainError> {
     let plugin = service.get_plugin().await?;
     match plugin
@@ -116,6 +116,33 @@ async fn no_running_plugin_is_not_found_and_is_retried_once_one_runs() {
 
     run(&hub, &id, "late");
     assert_eq!(selected(&service).await.unwrap(), "late");
+}
+
+/// A malformed instance must not poison later selections after a catalogue repair.
+#[tokio::test]
+async fn a_malformed_bound_instance_fails_closed_until_the_catalogue_is_corrected() {
+    let registry = Arc::new(MockTypesRegistry::new());
+    let hub = hub_with(&registry);
+    let segment = "cf.builtin.broken.plugin.v1";
+    let id = publish(&registry, segment, "cf", 0);
+    run(&hub, &id, "recovered");
+    registry.seed(
+        &id,
+        serde_json::json!({"vendor": "cf", "priority": "invalid"}),
+    );
+
+    let service = Service::new(hub, "cf".to_owned());
+    let result = service
+        .authenticate(
+            PlatformSecurityContext::outbound_marker(),
+            AuthenticationRequest::new("token"),
+        )
+        .await;
+    assert!(matches!(result, Err(CanonicalError::Internal { .. })));
+
+    publish(&registry, segment, "cf", 0);
+    assert_eq!(selected(&service).await.unwrap(), "recovered");
+    assert_eq!(registry.calls(Call::List), 2);
 }
 
 /// Every page is read: a selection over the first page alone would miss the winner.
@@ -266,79 +293,4 @@ async fn a_failed_selection_is_logged_by_reason_without_the_registry_text() {
     }
     assert!(logs_contain("vendor=cf"));
     assert!(!logs_contain("registry-sentinel-91d0"));
-}
-
-/// The dedicated role's start-up check: a configuration mismatch fails at
-/// once, by reason code and vendor.
-#[tokio::test]
-async fn the_start_up_check_fails_on_a_missing_plugin() {
-    let registry = Arc::new(MockTypesRegistry::new());
-    let hub = hub_with(&registry);
-    // Bound and running, but of another vendor.
-    let other = publish(&registry, "cf.builtin.other.plugin.v1", "acme", 0);
-    run(&hub, &other, "other");
-    let service = Service::new(hub, "cf".to_owned());
-
-    let err = service
-        .await_selection(&tokio_util::sync::CancellationToken::new())
-        .await
-        .expect_err("no plugin of the vendor");
-
-    let text = err.to_string();
-    assert!(
-        text.contains("plugin_not_found") && text.contains("'cf'"),
-        "{text}"
-    );
-}
-
-/// A registry outage is retried until a plugin can be selected.
-#[tokio::test(start_paused = true)]
-async fn the_start_up_check_waits_out_a_registry_outage() {
-    let registry = Arc::new(MockTypesRegistry::new());
-    let hub = hub_with(&registry);
-    let id = publish(&registry, "cf.builtin.late.plugin.v1", "cf", 0);
-    run(&hub, &id, "late");
-    registry.inject(
-        Fault::on(Call::List)
-            .first(2)
-            .fail(CanonicalError::service_unavailable().create()),
-    );
-    let service = Service::new(hub, "cf".to_owned());
-
-    service
-        .await_selection(&tokio_util::sync::CancellationToken::new())
-        .await
-        .expect("selected after the outage");
-
-    assert_eq!(selected(&service).await.unwrap(), "late");
-}
-
-/// Cancellation ends the wait with an error, also while a discovery is
-/// stalled: start-up never goes on as if a plugin had been selected.
-#[tokio::test(start_paused = true)]
-async fn the_start_up_check_ends_on_cancellation() {
-    let registry = Arc::new(MockTypesRegistry::new());
-    let hub = hub_with(&registry);
-    registry.inject(Fault::on(Call::List).delay(Duration::from_secs(3600)));
-    let service = Service::new(hub, "cf".to_owned());
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let started = tokio::time::Instant::now();
-
-    let wait = service.await_selection(&cancel);
-    let cancelled = async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        cancel.cancel();
-    };
-    let (outcome, ()) = tokio::join!(wait, cancelled);
-
-    let err = outcome.expect_err("cancellation is not a selection");
-    assert!(
-        err.to_string()
-            .contains("stopped before a plugin was selected")
-    );
-    assert_eq!(
-        started.elapsed(),
-        Duration::from_secs(5),
-        "not the discovery budget"
-    );
 }

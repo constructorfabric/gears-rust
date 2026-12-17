@@ -66,7 +66,9 @@ in `gears.static-authn-plugin.config`. Build the production image with
 Build with `--no-default-features` and omit both AuthN plugins to use a dedicated
 resolver. Start Flight Control first, then register the resolver with its directory.
 The directory and types registry serve the resolver during startup. The gateway's
-`/readyz` stays at `503` until the resolver is discovered.
+`/readyz` stays at `503` until the resolver is discovered. The resolver selects
+its plugin on first use. Check a protected route with a known bearer as well,
+since a vendor mismatch can cause `503` after discovery succeeds.
 
 Run the loopback example from the workspace root in two terminals.
 
