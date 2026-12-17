@@ -31,7 +31,7 @@ This DECOMPOSITION covers the Tenant Resolver Plugin (`tr-plugin`) sub-system, a
 - **Depends On**: `cpt-cf-account-management-feature-tenant-hierarchy-management` (hard dependency — reads the canonical `tenants` + `tenant_closure` pair this feature owns, including the denormalized `barrier` and `descendant_status` columns). Informational upstream context also flows from `cpt-cf-account-management-feature-managed-self-managed-modes` (defines the semantics encoded in the `barrier` column) and `cpt-cf-account-management-feature-errors-observability` (error taxonomy, telemetry conventions), but hierarchy-management is the sole data-level hard dependency.
 
 - **Scope**:
-  - 6 SDK methods exposed by `TenantResolverPluginBackend`: `get_tenant`, `get_root` (`get_root_tenant`), `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`
+  - All read operations defined by `TenantResolverPluginBackend`
   - Barrier-aware reads over AM-owned `tenant_closure` using the canonical single-predicate form on the `barrier` column (`BarrierMode::Respect` vs. `BarrierMode::Ignore`)
   - Dedicated read-only DB role for the plugin: `SELECT`-only grants on AM's `tenants` and `tenant_closure`, with no mutation privileges on any AM-owned object (privilege asserted at plugin startup and in CI)
   - Provisioning-row invisibility filter enforced uniformly across every SDK method — `cpt-cf-tr-plugin-fr-provisioning-invisibility` — so transient `tenants.status = 'provisioning'` rows can never appear in any SDK response regardless of caller-supplied status filter

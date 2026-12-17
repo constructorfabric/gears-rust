@@ -52,12 +52,14 @@ root, which tenants lie above or below a tenant, and whether one tenant is an an
 [tenant model](../../../../docs/arch/authorization/TENANT_MODEL.md) defines the hierarchy and its barriers; the
 resolver is how gears read it without knowing where the tenants are stored.
 
-The tenants live in a vendor system (Account Management, resource-group, a configuration file). A vendor plugin
-behind the resolver reads that source, and every gear calls one contract, whether the resolver runs in its own
-process or in another one. Where the resolver runs is the operator's choice, made by configuration: in each host,
-with no service to run and no network hop, or as a [remote resolver](./DESIGN.md#38-deployment-topology) that keeps
-the tenant source and its access in one place, gives its consumers one tree, audits remote callers by their workload
-identity, and takes plugin changes without rebuilding consumers.
+Gears is vendor-agnostic. Vendors can keep tenants in their existing system or use the built-in
+[Account Management gear](../../account-management/docs/PRD.md). A plugin maps the chosen source to the Gears
+tenant model. For example, a vendor could write a plugin that reads tenant IDs and names from Microsoft Entra ID
+and applies the vendor's rules for hierarchy, lifecycle status and self-management.
+
+Every gear calls the same contract. Operators can run the resolver in each host to avoid a network hop or deploy a
+[remote resolver](./DESIGN.md#38-deployment-topology) to centralize access to the tenant source, serve one tree to
+all consumers, audit callers by workload identity and update the plugin without rebuilding consumers.
 
 ### 1.2 Background / Problem Statement
 
@@ -78,8 +80,7 @@ without anyone noticing.
 
 ### 1.3 Goals (Business Outcomes)
 
-- A vendor brings its own tenant store by writing a plugin; no consumer changes when the store does. In this release
-  four plugins (static, single-tenant, resource-group, Account Management) pass one conformance suite.
+- Vendors can switch tenant sources without changing consumer gears or the answers they receive for the same tree.
 - Every gear reads the hierarchy through one contract, without knowing whether the resolver runs in its process or
   in another one. In this release every consumer gear uses that contract and none depends on the resolver's crate.
 - An operator can move the resolver into its own process, or into a service that also hosts other gears, by
@@ -95,7 +96,7 @@ without anyone noticing.
 | Root tenant | The one tenant without a parent; the platform has a single root. |
 | Self-managed tenant | A tenant that manages itself; it is a barrier between its parents and its own subtree. |
 | Barrier mode | Whether a hierarchy read stops at self-managed tenants (`respect`, the default) or passes through them (`ignore`). |
-| Tenant source | The vendor system that holds the tenants, read by a plugin. |
+| Tenant source | The system from which a plugin reads tenant data. |
 | Platform plane | Calls between platform workloads; no end-user identity is involved. Remote calls are authenticated by a workload credential; in-process calls carry no identity. |
 | Workload credential | The platform credential by which one process authenticates to another. |
 | Remote role | A resolver instance that serves the contract to other processes and is listed in the service directory. |
@@ -118,8 +119,7 @@ without anyone noticing.
 **ID**: `cpt-cf-tenant-resolver-actor-plugin-author`
 
 - **Role**: Connects a tenant source to the platform by implementing the plugin contract.
-- **Needs**: A small contract, shared helpers for paging, and a test suite that tells whether the plugin behaves like
-  the others.
+- **Needs**: A small contract, shared helpers for paging, and a test suite that checks conformance to the contract.
 
 ### 2.2 System Actors
 
@@ -127,16 +127,15 @@ without anyone noticing.
 
 **ID**: `cpt-cf-tenant-resolver-actor-consumer-gear`
 
-- **Role**: A gear that reads tenant data or the hierarchy: the authorization plugin of the policy decision point,
-  settings-service, policy-engine, license-enforcement, oagw, credstore, model-registry, construct, graph-storage,
-  ledger, orders.
+- **Role**: Reads tenant data or the hierarchy through the resolver's public contract. Consumers include the policy
+  decision point, settings-service, policy-engine, license-enforcement, oagw, credstore, model-registry, construct,
+  graph-storage, ledger and orders.
 
 #### Tenant resolver plugin
 
 **ID**: `cpt-cf-tenant-resolver-actor-plugin`
 
-- **Role**: Reads one tenant source and answers the resolver's operations from it (static configuration, single
-  tenant, resource-group, Account Management).
+- **Role**: Maps one tenant source to the Gears tenant model and implements the resolver's read contract.
 
 #### Service directory
 
@@ -167,25 +166,28 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 
 - Reads of tenant data and of the hierarchy through one consumer contract: a tenant, the root, a batch of tenants,
   ancestors, descendants (paged), ancestry.
-- Barrier handling and status filtering in hierarchy reads.
 - Plugin selection and delegation; the plugin contract.
 - In-process and remote operation, including the remote role and its discovery through the directory.
 - Helpers for consumers: whole-subtree reads, a shared test double, and the plugin conformance suite.
 
 ### 4.2 Out of Scope
 
-- Writing tenants: creating, suspending, converting or deleting them is Account Management's job.
+- Creating, suspending, converting or deleting tenants. The tenant source handles these changes.
 - Deciding who may see a tenant: the resolver answers any authenticated platform workload; gating
-  `ignore` by workload or action is planned separately (issue #5830, workload controls #6440, #6441,
-  #6430).
-- Reuse of hierarchy reads: an opt-in cache in the SDK comes in the next change (issue #6529). Gears that need reuse
-  today keep their own caches.
+  `ignore` by workload or action is planned separately
+  ([issue #5830](https://github.com/constructorfabric/gears-rust/issues/5830), related AuthN workload controls
+  [#6440](https://github.com/constructorfabric/gears-rust/issues/6440),
+  [#6441](https://github.com/constructorfabric/gears-rust/issues/6441)).
+- Reuse of hierarchy reads: an opt-in cache in the SDK comes in the next change
+  ([issue #6529](https://github.com/constructorfabric/gears-rust/issues/6529)). Gears that need reuse today
+  keep their own caches.
 - Native paging in the tenant sources; every page is answered from the whole subtree.
 - A check that every resolver instance of a deployment serves the same tree.
-- A gRPC projection of the contract.
-- The Account Management plugin as a separate crate (issue #6532).
-- Metrics of the resolver.
-- A container image and Helm chart for the dedicated resolver (issue #6307).
+- A gRPC projection of the contract ([issue #6688](https://github.com/constructorfabric/gears-rust/issues/6688)).
+- Per-operation metrics and trace correlation across embedded and remote reads
+  ([issue #6689](https://github.com/constructorfabric/gears-rust/issues/6689)).
+- A container image and Helm chart for the dedicated resolver
+  ([issue #6307](https://github.com/constructorfabric/gears-rust/issues/6307)).
 
 ## 5. Functional Requirements
 
@@ -216,9 +218,8 @@ source does not hold are skipped; duplicates are answered once.
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-ancestors`
 
-The system **MUST** return the chain of a tenant's ancestors from its parent up. Under `respect` the chain stops at
-the first self-managed tenant (included), and a self-managed tenant has no visible ancestors; under `ignore` the chain
-reaches the root.
+The system **MUST** return the chain of a tenant's ancestors from its parent up, subject to the requested
+[barrier mode](#uniform-plugin-behaviour).
 
 - **Rationale**: Inheritance (settings, policies) walks up the hierarchy and must not cross a barrier unless the
   caller asks to.
@@ -229,9 +230,7 @@ reaches the root.
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-descendants`
 
 The system **MUST** return the descendants of a tenant in pages, in pre-order with siblings ordered by id, down to an
-optional depth. Under `respect` a self-managed descendant and its subtree are left out; a self-managed tenant sees its
-own subtree. A status filter selects which tenants are returned, not which subtrees are walked, and never applies to
-the starting tenant.
+optional depth. Callers can specify a [barrier mode and status filter](#uniform-plugin-behaviour).
 
 - **Rationale**: Authorization and budget checks work on subtrees; the order and the filter must be the same for
   every tenant source so that the answer does not depend on the plugin.
@@ -253,9 +252,9 @@ exactly once; a tenant created, deleted, moved or changing status meanwhile may 
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-is-ancestor`
 
-The system **MUST** answer whether one tenant is an ancestor of another. A tenant is not its own ancestor, and under
-`respect` the answer is `false` when the descendant is self-managed or a barrier lies between the two. A tenant the
-source does not hold is reported as absent; when both are missing, the ancestor is the one reported.
+The system **MUST** answer whether one tenant is an ancestor of another under the requested
+[barrier mode](#uniform-plugin-behaviour). A tenant is never its own ancestor. A tenant the source does not hold
+is reported as absent. When both are missing, the ancestor is the one reported.
 
 - **Rationale**: Access checks ask this question directly; consumers must not re-implement the barrier rules over
   ancestor chains.
@@ -315,21 +314,33 @@ serve.
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-plugin-delegation`
 
-The system **MUST** select one plugin among those registered for the configured vendor, the one with the lowest
-priority value, and answer every operation from it.
+The resolver **MUST** select the plugin with the lowest priority value for the configured vendor and delegate
+every read to it. The resolver and SDK clients **MUST** forward the requested hierarchy options unchanged and
+**MUST NOT** filter the plugin's results.
 
-- **Rationale**: The tenant source is a vendor choice; the resolver keeps the rules that are the same for every source.
+- **Rationale**: The plugin knows how to query the vendor's tenant source and which tenants belong on each page.
 - **Actors**: `cpt-cf-tenant-resolver-actor-plugin`, `cpt-cf-tenant-resolver-actor-operator`
 
 #### Uniform plugin behaviour
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-uniform-plugins`
 
-On the same visible tree (the tenants a source exposes; Account Management, for example, hides tenants still being
-provisioned), every plugin **MUST** give the same answers: the same hierarchy reads in the same order, the same set of
-tenants for a batch, the same barriers, status filter, depth and paging. A plugin holds one root, and its answers do not
-vary with the caller. The system **MUST** give plugin authors the paging and its cursor, so that no plugin implements
-them itself.
+Given the same visible tenant tree, every plugin **MUST** return the same hierarchy in the same order and the same
+set of tenants for a batch. Each plugin exposes one root and gives the same answers to every caller.
+
+The plugin **MUST** enforce the following rules, either directly or through its tenant source.
+
+- Under `respect` (the default), `get_ancestors` stops at and includes the first self-managed ancestor.
+  A self-managed tenant has no visible ancestors.
+- Under `respect`, `get_descendants` skips each self-managed descendant and its subtree. A self-managed starting
+  tenant can still see its own descendants.
+- Under `respect`, `is_ancestor` returns `false` if the descendant is self-managed or a barrier separates the tenants.
+- Under `ignore`, all hierarchy reads cross self-managed boundaries. The ancestor chain reaches the root.
+- The `get_descendants` status filter applies only to returned descendants. The starting tenant is exempt, and
+  children of a non-matching tenant remain eligible.
+
+Plugins **MUST** honour the requested depth and page limits. The system **MUST** provide shared paging and cursor
+handling for all plugins.
 
 - **Rationale**: Changing the tenant source must not change what consumers see.
 - **Actors**: `cpt-cf-tenant-resolver-actor-plugin`, `cpt-cf-tenant-resolver-actor-plugin-author`
@@ -363,7 +374,7 @@ The system **MUST NOT** turn a failure into an answer: an unreachable resolver o
 
 - **Threshold**: Zero failure paths that return absence, an empty list or a default status; a missing resolver is
   `ServiceUnavailable`, and only a tenant-typed `NotFound` counts as absence. A source that holds no status for a
-  tenant may define a documented default (resource-group: active); a status the system does not know is an error.
+  tenant may define a documented default. An unrecognized status is always an error.
 - **Rationale**: A wrong "absent" or a wrong subtree changes authorization and billing without notice.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -415,12 +426,10 @@ The system **MUST** allow new optional fields in requests and answers without br
 - **Threshold**: After optional fields are added, consumers and plugins built against the earlier version keep
   working without changes, an older resolver serves requests that carry fields it does not know, and released wire
   forms do not change. A new operation or a new tenant status is a coordinated change of all parties.
-- **This version**: It is itself a breaking change, migrated in the same release: the earlier consumer and plugin
-  interfaces are replaced and every consumer moves to the new contract; the status filter of `get_descendants`
-  selects which tenants are returned instead of pruning subtrees, so a subtree read for `active` now includes active
-  tenants below a suspended one; single-tenant-tr-plugin serves one configured tenant instead of the caller's, and a
-  deployment with several subject tenants moves to static-tr-plugin; resource-group tenants with an unknown status
-  are an error instead of `active`.
+- **This version**: This release replaces the consumer and plugin interfaces. All consumers migrate in the same
+  release. The resolver serves the same tree to every caller. The status filter in `get_descendants` applies only
+  to the tenants returned, so a query for `active` includes active descendants of suspended tenants. An unknown
+  tenant status causes an error.
 - **Rationale**: Consumers, resolvers and plugins are released separately.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -448,14 +457,11 @@ Not applicable:
   returns, not the work behind it: a page of one tenant still loads the whole subtree. The cost of a whole-subtree read
   is stated by `cpt-cf-tenant-resolver-nfr-drain-cost`.
 - Availability and recovery targets of its own: the gear is stateless and restarts without recovery. Its availability
-  is that of its host and of the tenant source. A failure is never an answer (`cpt-cf-tenant-resolver-nfr-fail-closed`),
-  but its category depends on the plugin: an unavailable resource-group is `ServiceUnavailable` for rg-tr-plugin,
-  while Account Management's plugin reports a storage failure or timeout as `Internal`; static and single-tenant
-  serve from memory.
+  depends on its host and the tenant source. The error category may vary by plugin, but a failed read always
+  returns an error (`cpt-cf-tenant-resolver-nfr-fail-closed`).
 
 Delegated:
-- Tenant data, its retention and its deletion: owned by the tenant source (Account Management, resource-group, the
-  configuration); the resolver only reads it.
+- The tenant source owns tenant data and controls its retention and deletion. The resolver only reads it.
 - Retention of and access to audit records: the audit is written to the platform's log pipeline, and its retention
   and access are owned by the platform's logging operations.
 - Tenant-scoped access control: the gear runs on the platform plane and serves every tenant's hierarchy by design
@@ -490,7 +496,7 @@ Delegated:
 
 - **Type**: Rust trait `TenantResolverPluginBackend` (contract version `v1`)
 - **Stability**: unstable
-- **Description**: The same six operations, implemented by a plugin and selected through its plugin specification.
+- **Description**: The selected plugin implements the read operations defined by `TenantResolverApi`.
 - **Breaking Change Policy**: A new method breaks every plugin and is a major change.
 
 #### Internal REST API
@@ -592,7 +598,7 @@ Delegated:
 
 **Contract and answers**
 
-- [ ] All six operations give the same answers in process and through a remote resolver, on the same tree.
+- [ ] Every read returns the same result in process and through a remote resolver for the same tree and options.
 - [ ] The contract tells a missing tenant, an unavailable resolver and an invalid request apart, and no consumer turns
       a failure into absence or an empty answer.
 - [ ] A whole-subtree read returns, exactly once, every tenant that stays eligible and keeps its place for the whole
@@ -630,7 +636,7 @@ Delegated:
 | Types registry | Holds the plugin instances the resolver selects from | p1 |
 | Service directory | Lists resolvers in the remote role for consumers in other processes | p1 |
 | REST host (api-gateway or the out-of-process host) | Required in every resolver's process; serves the routes of the remote role and validates workload credentials | p1 |
-| Tenant source (Account Management, resource-group, configuration) | Holds the tenants, read by the selected plugin | p1 |
+| Tenant source | Provides tenant data to the selected plugin | p1 |
 
 ## 11. Assumptions
 
@@ -645,12 +651,12 @@ Delegated:
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| Any platform workload can bypass barriers | A compromised or careless workload reads every tenant's hierarchy | Remote calls need a workload credential; every bypass is audited; gating is planned (#5830) |
+| Any platform workload can bypass barriers | A compromised or careless workload reads every tenant's hierarchy | Remote calls need a workload credential; every bypass is audited; gating is planned ([#5830](https://github.com/constructorfabric/gears-rust/issues/5830)) |
 | A whole-subtree read of a large tree is slow | Policy decisions on large tenants slow down | Pages of 5000, so up to 5000 tenants is one source load; every further page loads the whole subtree again (`cpt-cf-tenant-resolver-nfr-drain-cost`); native paging in the sources is a later step |
 | Instances of one deployment serve different trees | Consumers disagree on the hierarchy | Operators configure one plugin and source per deployment; a check is a later step |
 | A resolver hosted inside an out-of-process service is not discoverable | Remote consumers cannot reach it | Use a server host or the dedicated out-of-process binary |
 | Every replica of a remote resolver becomes unreachable | Remote consumers' hierarchy reads fail; neither the SDK nor the resolver caches answers in this version, and only a gear's own cache (credstore v1, model-registry) can answer within its window | Run several replicas; keep latency- or availability-critical consumers on an embedded resolver beside the source |
-| Behaviour changes for existing deployments (`cpt-cf-tenant-resolver-nfr-compatibility`) | Policy subtrees differ when a tenant in the middle is suspended; a single-tenant deployment with several subject tenants stops serving them | Consumers move in the same change; the plugin READMEs describe the migration; the commit messages state every behaviour change |
+| Behaviour changes for existing deployments (`cpt-cf-tenant-resolver-nfr-compatibility`) | Policies may now include active descendants of suspended tenants. Deployments that inferred tenants from caller identities may omit tenants from the shared tree. | Migrate consumers together, verify that the tree includes all expected tenants and document the behaviour changes in migration guides and commit messages. |
 
 ## 13. Open Questions
 

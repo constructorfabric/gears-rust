@@ -68,7 +68,7 @@ the id of the plugin instance it selected.
 | `cpt-cf-tenant-resolver-fr-get-tenant` | `get_tenant` and `get_root_tenant` delegate to the plugin; absence is a `NotFound` of the tenant resource type (section 3.3). |
 | `cpt-cf-tenant-resolver-fr-get-tenants` | `get_tenants` takes a request struct of at most 1000 ids, validated by the resolver and by the REST client before it is sent. |
 | `cpt-cf-tenant-resolver-fr-ancestors` | `get_ancestors` with `BarrierMode`; the barrier rules are part of the plugin rules and the conformance suite (section 4.2). |
-| `cpt-cf-tenant-resolver-fr-descendants` | `get_descendants` answers one page; order, filter and paging are defined once in the SDK (`paginate`, section 4.1). |
+| `cpt-cf-tenant-resolver-fr-descendants` | The plugin returns one ordered page for `get_descendants` using the requested barrier mode, status filter and depth limit (sections 4.1 and 4.2). |
 | `cpt-cf-tenant-resolver-fr-whole-subtree` | `TenantResolverApiExt::get_all_descendants` requests the largest pages and fails on any inconsistency (section 4.1). |
 | `cpt-cf-tenant-resolver-fr-is-ancestor` | `is_ancestor` returns a response struct; a missing tenant is a tenant `NotFound`. |
 | `cpt-cf-tenant-resolver-fr-caller-independent` | Platform-plane contracts; plugins take nothing from the context (section 4.3). |
@@ -121,7 +121,7 @@ graph TD
 |-------|---------------|------------|
 | SDK (`cf-gears-tenant-resolver-sdk`) | Contracts, models, paging and cursor, drain helper, errors, REST projection and sanitized clients, test double, conformance suite | Rust, `#[toolkit::contract]`, `#[toolkit::rest_contract]`, Tokio |
 | Resolver (`cf-gears-tenant-resolver`) | Plugin selection, validation, delegation, error normalisation, audit, REST routes, the out-of-process binary | Rust gear, ClientHub, Types Registry platform API |
-| Plugins (`plugins/*`, Account Management's `tr_plugin`) | Read the tenant source and answer the six operations | Rust gears registered under a GTS instance scope |
+| Plugins (`plugins/*`, Account Management's `tr_plugin`) | Implement the read contract over a tenant source and enforce hierarchy rules | Rust gears registered under a GTS instance scope |
 
 ## 2. Principles & Constraints
 
@@ -260,7 +260,7 @@ Consumers, the resolver and plugins share one vocabulary and one evolution polic
 
 **Scope.**
 
-`TenantResolverApi` and `TenantResolverPluginBackend` (the same six methods), the models of section 3.1, the error
+`TenantResolverApi` and `TenantResolverPluginBackend` (the same read operations), the models of section 3.1, the error
 helpers (`tenant_not_found`, `is_tenant_not_found`), the request bounds and their validation, and the GTS plugin
 specification `TenantResolverPluginSpecV1`. `HubTenantResolver` is the handle a consumer keeps: it takes the resolver
 from ClientHub on every call (`ServiceUnavailable` while none is registered) and refuses with `Internal` a
@@ -286,11 +286,11 @@ Every plugin must page alike; one implementation keeps the cursor format, the re
 **Scope.**
 
 `DescendantsCursor` (encode, decode, query binding, size and depth bounds), `validate_descendants_options`, and
-`paginate`, which turns a plugin's pre-order walk of a subtree into one page (section 4.1).
+`paginate`, which plugins call to build a page from a subtree (section 4.1).
 
 **Boundaries.**
 
-It does not read tenants; the plugin supplies the walk.
+The plugin supplies the tenant data. Only the plugin calls `paginate` on the production read path.
 
 **Related components.**
 
@@ -371,7 +371,8 @@ The rules that are the same for every tenant source live in one place, not in ev
 
 **Boundaries.**
 
-It keeps no tenant data and no answer cache, and does not decide who may read what.
+The resolver forwards hierarchy options to the plugin unchanged. Neither the resolver nor SDK clients filter the
+plugin's response. The resolver keeps no tenant data or answer cache and does not decide who may read what.
 
 **Related components.**
 
@@ -388,7 +389,7 @@ Gears in other processes reach the resolver over REST.
 
 **Scope.**
 
-Mounts the six routes of section 3.3 when `rest.enabled` is true, on a client owned by the gear (not the one in
+Mounts the routes of section 3.3 when `rest.enabled` is true, on a client owned by the gear (not the one in
 ClientHub), with the body limit of `rest.max_body_bytes`; the gear is advertised in the directory only then.
 
 **Boundaries.**
@@ -471,7 +472,7 @@ Development dependency only.
 Interfaces from the PRD: `cpt-cf-tenant-resolver-interface-consumer-api`,
 `cpt-cf-tenant-resolver-interface-plugin-backend`, `cpt-cf-tenant-resolver-interface-rest`.
 
-All six operations are safe reads. Ids that are part of the path are arguments; everything else is in the options or
+All operations are safe reads. Ids that are part of the path are arguments; everything else is in the options or
 request struct.
 
 **Endpoints Overview** (base path `/tenant-resolver/v1`):
@@ -531,7 +532,7 @@ deadline. The REST clients then rebuild every error from its category and retry 
   `TENANT_RESOLVER_CALL_UNAUTHENTICATED` and `TENANT_RESOLVER_CALL_DENIED`;
 - an undecodable answer, including an unknown status, is `Internal`, logged with the operation and category only;
 - a network failure, a missing endpoint or an open circuit breaker is `ServiceUnavailable`; a transport timeout is
-  whatever the toolkit reports: `Internal` today, `DeadlineExceeded` once the toolkit change of #6448 lands.
+  whatever the toolkit reports: `Internal` today, `DeadlineExceeded` once the toolkit change of [#6448](https://github.com/constructorfabric/gears-rust/pull/6448) lands.
 
 A Problem from the resolver is an answer for the client's circuit breaker, not a transport failure.
 
@@ -690,7 +691,7 @@ operator's. "Remote" below means a hosted or dedicated resolver.
 | Plugin updates | Rebuild, test and roll out every host that bundles the plugin | A wire-compatible plugin change rolls out with the resolver alone; a consumer need not link the plugin (one that links the source's gear for its own reasons, as ledger links account-management, still carries it) |
 | Access to the source | Every host needs the source: Account Management's plugin needs account-management (and its database) in the host, rg-tr-plugin needs resource-group, static-tr-plugin needs the tree in every host's config | Only the resolver's host needs the source and its access |
 | One tree | Each instance reads its own source or config; static trees configured per host can drift apart | Consumers of one resolver read one tree; several replicas must still serve the same one |
-| Latency | No network call: the local client calls the resolver in process; the plugin still reads its source (for Account Management, its database) | Every call is also a network call to the resolver: neither the SDK nor the resolver caches answers in this version (#6529); a whole-subtree read is one call per page of 5000 tenants, without retries |
+| Latency | No network call: the local client calls the resolver in process; the plugin still reads its source (for Account Management, its database) | Every call is also a network call to the resolver: neither the SDK nor the resolver caches answers in this version ([#6529](https://github.com/constructorfabric/gears-rust/issues/6529)); a whole-subtree read is one call per page of 5000 tenants, without retries |
 | Availability | A resolver failure affects its own host; the source must still be reachable | If every replica is unreachable, remote reads fail (`ServiceUnavailable`; a transport timeout is `Internal` today). Neither the SDK nor the resolver serves a cached answer; only a gear's own cache (credstore v1, model-registry) can answer within its window |
 | Load on the source | Each host loads the subtree for its own reads | Consumers share a replica; each replica loads the subtree per page |
 | Audit | Each host logs its `ignore` reads as `local`, with no caller identity | Remote callers are logged with their workload identity; gears co-hosted with a hosted resolver call it in process and are logged as `local`. Each replica writes its own log, so one view needs log aggregation |
@@ -770,11 +771,13 @@ static-tr-plugin, so an Account Management or resource-group tree is served remo
 
 ### 4.2 Rules for plugins
 
-Rules for every plugin:
+Each plugin is responsible for honouring the requested barrier mode and descendant status filter. It can apply
+these rules itself or delegate them to its tenant source. The current plugins use the SDK's `paginate` helper
+inside `get_descendants` to build the filtered page before returning it to the resolver.
 
 - Take nothing from the context: the answer is the same for every caller.
 - Hold one root; more than one is `Internal` (ADR-0004).
-- Page `get_descendants` with `paginate`: pass the starting tenant and its descendants in any order, linked by
+- When using `paginate`, pass the starting tenant and its descendants in any order, linked by
   `parent_id`; `paginate` orders siblings by id, walks in pre-order, applies barriers, depth and the status filter,
   and resumes after the cursor. Pass every descendant, including those the status filter will not emit: a filtered
   parent still links its children.
@@ -792,7 +795,7 @@ Plugin specifics, where a plugin departs from or adds to the rules:
 |--------|-------|
 | static-tr-plugin | Validates the configured tree at start-up (one root, unique ids, known parents, no cycles) |
 | single-tenant-tr-plugin | Serves exactly one tenant, `tenant_id` and `name` from its [config](../plugins/single-tenant-tr-plugin/src/config.rs) (defaults: the platform's `DEFAULT_TENANT_ID`, `"Default"`); any other id does not exist |
-| rg-tr-plugin | Finds the root as the only tenant-typed group without a parent and names the count when there are more; maps `status` metadata (absent is active, unknown is `Internal`); reads resource-group with an anonymous context until resource-group's hierarchy reads take a platform context (#6416) |
+| rg-tr-plugin | Finds the root as the only tenant-typed group without a parent and names the count when there are more; maps `status` metadata (absent is active, unknown is `Internal`); reads resource-group with an anonymous context until resource-group's hierarchy reads take a platform context ([#6416](https://github.com/constructorfabric/gears-rust/issues/6416)) |
 | Account Management `tr_plugin` | Opt-in (`tr_plugin.enabled`); its vendor must equal the resolver's; hides tenants still being provisioned; reads at most two roots to detect a second one; answers a storage failure with `Internal`, not `ServiceUnavailable`; hydrates large subtrees in chunks below the database's bind-parameter limit |
 
 ### 4.3 Plane and audit
@@ -827,7 +830,7 @@ These decisions are recorded here rather than in ADRs.
 | Decision | Why | Consequence |
 |----------|-----|-------------|
 | Both contracts on the platform plane | Every consumer calls as a trusted service; many calls (policy evaluation, background jobs) have no end-user bearer; a tenant-plane contract would make every remote call `401` and the answer would depend on the caller | Plugins drop tenant-from-context logic (single-tenant serves one configured tenant; rg finds the root without a context tenant); gating `ignore` per workload is a separate change |
-| No cache of tenant answers in this version | The gears that need reuse keep their own chain caches, which work for both bindings; a cache in front of the remote client only would not replace them, could not hold credstore's `ignore` reads without hiding them from the audit, and would stack its window under a gear's own cache | Every call reaches the plugin unless refused first; an opt-in cache in the SDK comes in the next change (#6529). The contract is ready for it: a response field that states reuse means "do not store" when absent, and options can gain `fresh` |
+| No cache of tenant answers in this version | The gears that need reuse keep their own chain caches, which work for both bindings; a cache in front of the remote client only would not replace them, could not hold credstore's `ignore` reads without hiding them from the audit, and would stack its window under a gear's own cache | Every call reaches the plugin unless refused first; an opt-in cache in the SDK comes in the next change ([#6529](https://github.com/constructorfabric/gears-rust/issues/6529)). The contract is ready for it: a response field that states reuse means "do not store" when absent, and options can gain `fresh` |
 | The status filter emits, it does not prune | Account Management already behaved so; pruning would hide an active tenant below a suspended one | static and rg changed; a PDP subtree with `[active]` now includes active tenants under a suspended one |
 | One root per plugin | Platform topology (ADR-0004) | single-tenant serves one configured tenant; a deployment with several subject tenants moves to static-tr-plugin |
 | Paging in the SDK, not in plugins | One cursor format and resume rule | Every page rebuilds the subtree; native keyset paging is later |
@@ -841,7 +844,7 @@ Caches of hierarchy reads that consumers keep in this version, all over the new 
 | model-registry | `chain_cache`: ancestor chains read with `respect`; LRU, single flight, 10 % jitter, TTL 30 s |
 | credstore v2 | None, deliberately |
 
-The SDK cache of the next change (#6529) is meant to replace the first two.
+The SDK cache of the next change ([#6529](https://github.com/constructorfabric/gears-rust/issues/6529)) is meant to replace the first two.
 
 ### 4.5 Testing approach
 
@@ -855,8 +858,8 @@ The SDK cache of the next change (#6529) is meant to replace the first two.
   without `test-util`; its REST tests run with all three features.
 - `gearbox validate` is compared with the recorded baseline: a new diagnostic is fixed or acknowledged with its reason
   in the change.
-- Remote integration tests run the resolver on a real out-of-process host found through the directory: all six
-  operations, equivalence of the local and REST bindings on one tree, the remote role against an embedded instance,
+- Remote integration tests run the resolver on a real out-of-process host found through the directory. They cover
+  all operations, equivalence of the local and REST bindings on one tree, the remote role against an embedded instance,
   and a diagnostics gate in which failing peers and a failing directory send a marker that must not appear in any
   error or log line.
 - The e2e suite `testing/e2e/suites/tenant_resolver` runs four topologies (dedicated, a consumer worker without a
@@ -890,20 +893,20 @@ The SDK cache of the next change (#6529) is meant to replace the first two.
 
 | Topic | Note |
 |-------|------|
-| SDK cache (#6529) | The next change: an opt-in cache in the SDK for both bindings, from model-registry's chain cache; credstore v1 and model-registry move to it |
-| Gating `ignore` and workload controls (#5830, #6440, #6441, #6430) | Per workload or action, before the plugin is called |
-| Account Management plugin as its own crate (#6532) | Over a read-only role, so the AM tree can be served from `tenant-resolver-oop` |
+| SDK cache ([#6529](https://github.com/constructorfabric/gears-rust/issues/6529)) | The next change: an opt-in cache in the SDK for both bindings, from model-registry's chain cache; credstore v1 and model-registry move to it |
+| Gating `ignore` ([#5830](https://github.com/constructorfabric/gears-rust/issues/5830), related AuthN workload controls [#6440](https://github.com/constructorfabric/gears-rust/issues/6440), [#6441](https://github.com/constructorfabric/gears-rust/issues/6441)) | Per workload or action, before the plugin is called |
+| Account Management plugin as its own crate ([#6532](https://github.com/constructorfabric/gears-rust/issues/6532)) | Over a read-only role, so the AM tree can be served from `tenant-resolver-oop` |
 | Native keyset paging in the sources; a drain latency budget | Replaces one load per page |
 | A check that every instance serves one tree | For example an expected root id |
-| Resolver metrics | With the observability catalogue |
-| Image and chart for `tenant-resolver-oop` (#6307) | |
-| gRPC projection | |
+| Resolver observability ([#6689](https://github.com/constructorfabric/gears-rust/issues/6689)) | Define the telemetry catalogue, then add operation counts, latency and trace correlation for embedded and remote reads |
+| Image and chart for `tenant-resolver-oop` ([#6307](https://github.com/constructorfabric/gears-rust/issues/6307)) | |
+| gRPC projection ([#6688](https://github.com/constructorfabric/gears-rust/issues/6688)) | |
 | Advertising co-hosted application providers from an out-of-process host | A toolkit change |
 | Cache invalidation from Account Management tenant events | No such events yet |
 | A hierarchy revision for subtree moves | Needed once `parent_id` can change |
-| A product check (Gearbox) that a deployment serves one tree (#5766) | |
-| Gear ordering derived from `consumes` (#6285) | Not needed here: consumers take the resolver lazily |
-| Out-of-tree plugins (#6277) | |
+| A product check (Gearbox) that a deployment serves one tree ([#5766](https://github.com/constructorfabric/gears-rust/issues/5766)) | |
+| Gear ordering derived from `consumes` ([#6285](https://github.com/constructorfabric/gears-rust/issues/6285)) | Not needed here: consumers take the resolver lazily |
+| Out-of-tree plugins ([#6277](https://github.com/constructorfabric/gears-rust/issues/6277)) | |
 
 ### 4.8 Not covered by this design
 

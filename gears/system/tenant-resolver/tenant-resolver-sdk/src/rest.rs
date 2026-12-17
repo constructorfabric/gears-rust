@@ -8,7 +8,7 @@
 //! Every route is internal and platform-authenticated: the caller presents its
 //! workload token (`X-ToolKit-Internal-Token`) and nothing else. Options travel
 //! in the query string; `get_tenants` is a `POST` because up to 1000 ids do not
-//! fit a URL. All six are reads, so all are `#[retryable]`.
+//! fit a URL. Every operation is a read and is marked `#[retryable]`.
 //!
 //! Errors are `application/problem+json`; the full table is in the
 //! tenant-resolver DESIGN §3.3. Among them: a missing tenant is `404` with the

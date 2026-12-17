@@ -32,10 +32,10 @@ tests present it as a platform caller.
 
 ## Test scope
 
-E2E scenarios show what only running processes can: the six operations over the wire against a real plugin, the
-platform-plane middleware in front of them, the directory leading a consumer to the dedicated resolver and never to
-one whose REST role is off, the consumer's answer while that resolver is gone, and AM's plugin over real storage
-(status changes, a conversion to self-managed, soft delete, paging).
+E2E scenarios exercise every read operation over REST with a real plugin and platform-plane middleware.
+They verify that consumers discover the dedicated resolver, skip instances with REST disabled and handle
+resolver outages. They also cover status changes, conversion to self-managed, soft deletion and paging
+with the Account Management plugin backed by real storage.
 
 Everything else stays in Rust: the sanitized client's `normalize` for every category, peer text kept out of results
 and logs, local-versus-REST equivalence, body limits and media types, OpenAPI coverage
