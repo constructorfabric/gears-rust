@@ -495,14 +495,24 @@ responses stop as `read_failed`. A terminal item rejection stops further passes 
 pass's batches, reporting `rejected` when other identifiers remain pending. A permanent submission
 refusal stops the call immediately:
 `InvalidArgument`, `FailedPrecondition`, `Unauthenticated`, `PermissionDenied`, `NotFound`,
-`AlreadyExists`, `OutOfRange` or `Cancelled`. The registry does not answer a submission with
-`ResourceExhausted`, so it comes from a gateway in front of it: one with a quota
-`retry_after_seconds`, on a submission or a poll, resends the same request under the same key after
-at least the longest hint, within the deadline; `Aborted`, `Internal`, `Unknown`,
-`ServiceUnavailable`, `DeadlineExceeded` and an unhinted `ResourceExhausted` allow up to three
-attempts per batch. The call's own deadline ends the batch. The canonical category and context
-decide, the same for local and remote clients, never the HTTP status. Unjudged identifiers keep
-earlier outcomes or become `Pending(Skipped)`; accepted writes continue.
+`AlreadyExists`, `OutOfRange` or `Cancelled`. Unjudged identifiers keep earlier outcomes or become
+`Pending(Skipped)`. Accepted writes continue.
+
+Reconciliation uses the canonical category and context for both local and remote clients.
+A gateway can throttle submissions with `ResourceExhausted`. When this error or
+`ServiceUnavailable` carries a retry hint, reconciliation waits at least the indicated number
+of seconds, using the longest hint across quota violations. Cancellation and the overall
+deadline interrupt every wait.
+
+- A failed batch read consumes a pass. A hint can delay the next pass beyond `retry_backoff_max`.
+- A failed submission or poll with a hint replays the same request under the same key
+  without spending the batch's three transport attempts. Positive hints pace these retries
+  without increasing the local backoff.
+- The three-attempt limit covers `Aborted`, `Internal`, `Unknown`, `DeadlineExceeded`,
+  and both `ResourceExhausted` and `ServiceUnavailable` without a hint.
+
+The REST transport applies its own attempt and delay limits first. Reconciliation receives
+the final error with its full retry hint even when the transport capped its own wait.
 
 ## Operations
 

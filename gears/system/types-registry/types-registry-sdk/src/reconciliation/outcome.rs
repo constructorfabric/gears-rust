@@ -113,9 +113,8 @@ pub type Outcomes = BTreeMap<String, (GtsId, ReconcileOutcome)>;
 
 /// Transport/registry availability failures: they retain
 /// [`ReconcilePendingCause::Unavailable`], and are worth repeating under the same key and
-/// request. A missed deadline (a gateway 504 or a client timeout) and throttling (a gateway
-/// 429, with or without a retry hint) are among them: the registry never answers a
-/// submission with `ResourceExhausted` itself.
+/// request. A gateway 504 and a client timeout both signal a missed deadline.
+/// For 429 and 503, a hint determines when to retry. Both remain transient without one.
 pub(super) fn transport_failure(error: &CanonicalError) -> bool {
     matches!(
         error,

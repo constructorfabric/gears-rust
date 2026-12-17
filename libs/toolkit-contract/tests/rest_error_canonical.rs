@@ -4,9 +4,8 @@
 //!
 //! 429 is throttling (`ResourceExhausted`, with the `Retry-After` hint when
 //! the gateway sent one), 504 and the client's own deadline are
-//! `DeadlineExceeded`, and the gateway's text never reaches the caller. A
-//! canonical `Problem`, a plain 503 and the statuses without a mapping of
-//! their own keep their earlier conversion.
+//! `DeadlineExceeded`, and 503 preserves the hint in `ServiceUnavailable`.
+//! Gateway text stays out of these errors.
 
 #![cfg(feature = "rest-client")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -124,6 +123,14 @@ async fn server() -> String {
         .route(
             "/503-text",
             get(|| async { (StatusCode::SERVICE_UNAVAILABLE, GATEWAY_TEXT) }),
+        )
+        .route(
+            "/503-text-hint",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, retry_after("7"), GATEWAY_TEXT) }),
+        )
+        .route(
+            "/503-zero-hint",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, retry_after("0")) }),
         )
         .route(
             "/502-text",
@@ -320,14 +327,22 @@ async fn client_timeout_is_deadline_exceeded() {
 }
 
 #[tokio::test]
-async fn plain_service_unavailable_is_unchanged() {
+async fn service_unavailable_preserves_the_optional_retry_hint() {
     let base = server().await;
-    let err = get_canonical(&base, "/503-text").await;
-    assert!(
-        matches!(err, CanonicalError::ServiceUnavailable { .. }),
-        "expected ServiceUnavailable, got {err:?}"
-    );
-    assert_no_gateway_text(&err);
+    for (path, hint) in [
+        ("/503-text", None),
+        ("/503-text-hint", Some(7)),
+        ("/503-zero-hint", Some(1)),
+    ] {
+        let err = get_canonical(&base, path).await;
+        assert!(
+            matches!(err, CanonicalError::ServiceUnavailable { .. }),
+            "{path}: {err:?}"
+        );
+        assert_eq!(err.status_code(), 503, "{path}");
+        assert_eq!(err.retry_after_seconds(), hint, "{path}");
+        assert_no_gateway_text(&err);
+    }
 }
 
 #[tokio::test]
@@ -377,24 +392,36 @@ async fn canonical_problem_keeps_its_category() {
 }
 
 #[test]
-fn a_non_canonical_problem_429_keeps_the_header_hint() {
-    // A peer that speaks RFC 9457 with its own `type` URI: the problem does
-    // not convert, so the status fallback decides, with the header's hint.
+fn a_non_canonical_problem_keeps_the_header_hint() {
+    for status in [429, 503] {
+        let err = CanonicalError::from(TransportError::Problem {
+            problem: Box::new(Problem {
+                problem_type: "https://gateway.example/errors/overloaded".to_owned(),
+                title: "Overloaded".to_owned(),
+                status: Some(status),
+                detail: GATEWAY_TEXT.to_owned(),
+                instance: None,
+                trace_id: None,
+                context: serde_json::json!({}),
+                error_code: None,
+                error_domain: None,
+            }),
+            retry_after: Some(Duration::from_secs(3)),
+        });
+        assert_eq!(err.status_code(), status);
+        assert_eq!(err.retry_after_seconds(), Some(3));
+        assert_no_gateway_text(&err);
+    }
+}
+
+#[test]
+fn a_canonical_503_keeps_its_own_hint() {
+    let unavailable = CanonicalError::service_unavailable()
+        .with_retry_after_seconds(7)
+        .create();
     let err = CanonicalError::from(TransportError::Problem {
-        problem: Box::new(Problem {
-            problem_type: "https://gateway.example/errors/rate-limited".to_owned(),
-            title: "Too Many Requests".to_owned(),
-            status: Some(429),
-            detail: GATEWAY_TEXT.to_owned(),
-            instance: None,
-            trace_id: None,
-            context: serde_json::json!({}),
-            error_code: None,
-            error_domain: None,
-        }),
+        problem: Box::new(Problem::from_error(&unavailable).unwrap()),
         retry_after: Some(Duration::from_secs(3)),
     });
-    assert!(matches!(err, CanonicalError::ResourceExhausted { .. }));
-    assert_eq!(err.retry_after_seconds(), Some(3));
-    assert_no_gateway_text(&err);
+    assert_eq!(err.retry_after_seconds(), Some(7));
 }

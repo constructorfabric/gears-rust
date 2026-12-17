@@ -179,6 +179,22 @@ async fn a_throttling_gateway_is_resource_exhausted_with_its_hint() {
     assert_eq!(answered.load(Ordering::SeqCst), 2, "429 is retried");
 }
 
+#[tokio::test]
+async fn a_gateway_503_keeps_the_full_hint_after_transport_retries() {
+    let (base_url, answered) =
+        gateway(plain_text("503 Service Unavailable", "Retry-After: 7\r\n")).await;
+
+    let error = list_through(base_url, 2).await;
+
+    assert!(matches!(
+        error,
+        toolkit_canonical_errors::CanonicalError::ServiceUnavailable { .. }
+    ));
+    assert_eq!(error.retry_after_seconds(), Some(7));
+    assert_no_gateway_text(&error);
+    assert_eq!(answered.load(Ordering::SeqCst), 2);
+}
+
 /// An empty 429 with no hint is still throttling, with no retry hint.
 #[tokio::test]
 async fn an_empty_throttling_answer_has_no_hint() {

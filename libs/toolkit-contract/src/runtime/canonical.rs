@@ -16,15 +16,8 @@
 //! { .. })` after the conversion.
 //!
 //! Fallbacks for peers that don't speak the envelope:
-//! - [`TransportError::HttpStatus`]: resource-scoped statuses (404 / 409 /
-//!   403) construct the matching variant with `resource_type = "unknown"`
-//!   and `resource_name = "unknown"` via a synthetic `Problem`. Gateway
-//!   statuses keep their category: 429 becomes `ResourceExhausted`, with the
-//!   parsed `Retry-After` as the quota violation's retry hint, and 504
-//!   becomes `DeadlineExceeded`. Their public detail is fixed text: the body
-//!   of a gateway response never reaches the caller. Other statuses without
-//!   a dedicated mapping (500, 502, ...) become `Internal`, whose detail is a
-//!   server-side diagnostic only.
+//! - [`TransportError::HttpStatus`] follows the [REST fallback table](https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/DESIGN.md#rest-client-fallback).
+//!   Both 429 and 503 preserve a parsed `Retry-After` hint.
 //! - [`TransportError::Grpc`]: resource-scoped codes (`NotFound`,
 //!   `AlreadyExists`, `PermissionDenied`) likewise construct the matching
 //!   variant with synthetic "unknown" resource info.
@@ -224,10 +217,15 @@ fn http_status_to_canonical(
         403 => synth_to_canonical(ProblemCategory::PermissionDenied, preview),
         404 => synth_to_canonical(ProblemCategory::NotFound, preview),
         409 => synth_to_canonical(ProblemCategory::AlreadyExists, preview),
-        // The peer's body is dropped for both: the detail of these categories
-        // reaches the caller, and a gateway's text is not for them.
+        // Keep gateway text out of caller-visible error details.
         429 => throttled(retry_after),
-        503 => CanonicalError::service_unavailable().create(),
+        503 => {
+            let mut unavailable = CanonicalError::service_unavailable();
+            if let Some(retry_after) = retry_after {
+                unavailable = unavailable.with_retry_after_seconds(retry_after.as_secs().max(1));
+            }
+            unavailable.create()
+        }
         504 => deadline_exceeded("the provider gave no answer in time (HTTP 504)"),
         s => CanonicalError::internal(format!("HTTP {s}: {preview}")).create(),
     }
