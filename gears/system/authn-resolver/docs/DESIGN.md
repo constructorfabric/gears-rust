@@ -760,9 +760,12 @@ its capacity limits and any background renewal or backoff. A conditional exchang
 `fresh = true` so an implementation that ignores the digest still bypasses stored results. The digest takes
 precedence when supported. Even with caching disabled, the directory-resolving client bounds
 each validation or S2S exchange by its own `acquisition_timeout`, including directory discovery. Exceeding that
-budget yields `ServiceUnavailable`. A transport deadline that fires first yields `DeadlineExceeded`.
-For HTTP timeouts above 30 s, the generated client increases the inbound budget to the HTTP
-timeout plus 5 s for discovery, capped at 24 h. Manual `with_options` clients use the supplied limits.
+budget yields `ServiceUnavailable`. The directory lookup has a separate deadline equal to the HTTP
+timeout (30 s by default). A lookup timeout leaves the endpoint unresolved and yields `ServiceUnavailable`.
+If the HTTP request to the resolver times out first, the client returns `DeadlineExceeded`.
+For HTTP timeouts above 30 s, the generated client sets the total inbound budget to the HTTP
+timeout plus a 5 s margin, capped at 24 h. If discovery takes longer than 5 s, the HTTP request
+has less than its full timeout remaining. Manual `with_options` clients use the supplied limits.
 
 **Failures (S2S).** The failed load returns its actual rejection or error to the waiting caller.
 Unless a newer load has superseded it, the failure starts a retry delay for the key and the SDK handles
