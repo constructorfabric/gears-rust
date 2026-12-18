@@ -175,7 +175,10 @@ deployment configuration.
 6. [ ] - `p1` - The tokens of every call add up. Past the token cap, the record is dropped with `token_cap`. A total
    exactly at the cap is within it, but no call is sent with no tokens left: a round of tool calls that ends at the
    cap drops the record with `token_cap`. An input longer than four bytes for each token of the cap is dropped with
-   `token_cap` before the first call, as text runs to about four bytes a token - `inst-loop-token-cap`
+   `token_cap` before the first call, as text runs to about four bytes a token. Each call asks for at most 16 384
+   output tokens, or the tokens left when fewer: an answer is tool calls or one line, with room for reasoning before
+   them, and a model service may refuse a larger limit. An answer cut off at that limit drops the record with
+   `model_failed` - `inst-loop-token-cap`
 7. [ ] - `p1` - When the last allowed round still ends in tool calls, the record is dropped with `round_cap` -
    `inst-loop-round-cap`
 8. [ ] - `p1` - A failed model call, an answer without usage, or a structured answer drops the record with
@@ -294,9 +297,8 @@ deployment configuration.
    or a value that must be held fits its property's schema, a value that must not remain is in the profile and is not
    also a value that must be held, and the payload fits its record type - `inst-eval-check`
 4. [ ] - `p1` - The planner runs on each case through the chat completions adapter against the model named by
-   `CONSTRUCT_EVAL_URL`, `CONSTRUCT_EVAL_MODEL` and `CONSTRUCT_EVAL_API_KEY`, with 10 rounds and 30 000 tokens (the
-   endpoint the eval was run against refuses a completion token limit above 32 768, so the 50 000 listed under Caps
-   cannot be used there). The run is an ignored test, because it calls a model - `inst-eval-run`
+   `CONSTRUCT_EVAL_URL`, `CONSTRUCT_EVAL_MODEL` and `CONSTRUCT_EVAL_API_KEY`, with 10 rounds and 50 000 tokens. The
+   run is an ignored test, because it calls a model - `inst-eval-run`
 5. [ ] - `p1` - The decision per property comes from the plan: a replace, or a remove and an add of one property, is
    `replace`; otherwise `add` or `remove`. A record is right when its decisions are the expected ones, no other
    property changed, and every value that must be held is held. A dropped record is wrong - `inst-eval-decision`
@@ -544,15 +546,15 @@ with no contradicting pair.
 
 - **Privacy**: the numbered profile and the record reach the configured model service through the model client. The
   planner logs neither.
-- **Prompt size**: the instructions are about 12 000 characters, sent in every round, so they count against the token
-  cap each time.
-- **Caps**: the planner takes its caps from the code that builds it; the config keys come with the change that wires
-  the planner into the gear. The intended values are 10 rounds and 50 000 tokens, the sum of input and output tokens of
-  all rounds. A record usually needs one to three rounds: tool calls, then an answer. Ten rounds leave room for
-  the refusals the model has to correct and still end a loop that never answers. Each round sends the whole
-  conversation again, so the token cap is sized for ten rounds over the instructions and a large profile.
-- **Queue and reruns**: the queue capacity, the records processed at once and the reruns come from the code that
-  builds the queue and the processing, with the caps. The intended values are 256 records, 4 at once and 3 reruns. A record usually takes one to three model calls, so four at once keep the model endpoint busy without
+- **Prompt size**: the instructions, with the node kinds and link kinds filled in, are about 15 000 characters, sent
+  in every round, so they count against the token cap each time.
+- **Caps**: `processing.max_rounds` and `processing.max_tokens`, 8 rounds and 50 000 tokens by default, the sum of
+  input and output tokens of all rounds. A record usually needs one to three rounds: tool calls, then an answer. Eight
+  rounds leave room for the refusals the model has to correct and still end a loop that never answers. Each round
+  sends the whole conversation again: the instructions, the tool definitions, the profile and the record, about
+  7 000 input tokens for the eval's profiles, so 50 000 tokens leave room for about six rounds.
+- **Queue and reruns**: `processing.queue_capacity`, `processing.workers` and `processing.max_reruns`, 256 records,
+  4 at once and 2 reruns by default. A record usually takes one to three model calls, so four at once keep the model endpoint busy without
   a burst of one connector taking all of it. A rerun happens only when two records of one subject are written at the
-  same time; three reruns end a loop where the profile keeps changing.
+  same time; two reruns end a loop where the profile keeps changing.
 - **Plan type**: the planner builds on `domain::plan`, the plan type the sensitive-data checks and Admission read.

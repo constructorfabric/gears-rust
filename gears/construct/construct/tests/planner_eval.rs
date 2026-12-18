@@ -32,10 +32,8 @@ const SUBJECT: Uuid = Uuid::from_u128(0x7e2b_9d4c_1a3f_4b5e_8c6d_0f1a_2b3c_4d5e)
 const UPSTREAM: &str = "eval";
 const DECISION_TARGET: f64 = 0.95;
 const MODEL_TIMEOUT: Duration = Duration::from_mins(2);
-/// The token cap of one planner run. The planner puts the budget it has left on each request as the completion token
-/// limit, so the first round carries the whole cap, and the model endpoint the eval was run against refuses a limit
-/// above 32 768: a cap of 50 000 got every call refused.
-const MAX_TOKENS: u64 = 30_000;
+/// The token cap of one planner run, the gear's default.
+const MAX_TOKENS: u64 = 50_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

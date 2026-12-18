@@ -22,6 +22,10 @@ use crate::domain::subject_settings::SubjectKey;
 /// the cap cannot be read within the cap, and is dropped before any model call.
 const BYTES_PER_TOKEN: u64 = 4;
 
+/// The most tokens one round may answer with: tool calls or one line, with room for reasoning before them. A model
+/// service may refuse a larger limit, so the token cap of a record does not reach the answer of one round.
+const MAX_ANSWER_TOKENS: u32 = 16_384;
+
 /// The planner's caps for one record: rounds of model calls, and tokens summed over all rounds.
 #[domain_model]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,7 +284,10 @@ impl Planner {
             if remaining == 0 {
                 return Err(Failure::TokenCap);
             }
-            request.max_output_tokens = Some(u32::try_from(remaining).unwrap_or(u32::MAX));
+            request.max_output_tokens = Some(
+                u32::try_from(remaining)
+                    .map_or(MAX_ANSWER_TOKENS, |left| left.min(MAX_ANSWER_TOKENS)),
+            );
             let response = self
                 .model
                 .complete(ctx, &request)

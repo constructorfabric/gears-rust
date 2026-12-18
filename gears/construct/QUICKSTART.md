@@ -70,7 +70,7 @@ gears:
         queue_capacity: 256
         workers: 4
         max_rounds: 8
-        max_tokens: 32000
+        max_tokens: 50000
         max_reruns: 2
         run_without_sensitive_data_checks: false  # true to process while no sensitive-data check exists
       admission:                     # all optional; the same rules for every tenant
