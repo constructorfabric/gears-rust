@@ -26,21 +26,19 @@
 //! # Crate layout, and where it departs from the platform template
 //!
 //! The canonical layout is `docs/toolkit_unified_system/02_gear_layout_and_sdk_pattern.md`;
-//! the out-of-process variant is `09_oop_grpc_sdk_pattern.md`. **The two disagree**, and where they
-//! do, this crate follows what shipped gears actually do. Each departure below is
-//! deliberate, and carries the citation it was decided against.
+//! the out-of-process variant is `09_oop_grpc_sdk_pattern.md`. Each departure below is
+//! deliberate.
 //!
-//! - **`api/grpc/` is a directory**, where `09:132` prescribes a single
-//!   `src/grpc_server.rs`. No file by that name exists anywhere in the repo; the only
-//!   other out-of-process gear (`examples/oop-gears/calculator/`) also uses an `api/grpc/`
-//!   directory. `S4` adds `api/rest/` beside it, which is `02:39`'s shape.
+//! - **`api/grpc/` is a directory**, per `09:146` and matching
+//!   `examples/oop-gears/calculator/`. `S4` adds `api/rest/` beside it, which is
+//!   `02:52`'s shape.
 //! - **No `infra/`.** This gear owns no store — a backend's persistence belongs to the
 //!   plugin implementing it. `calculator` and `nodes-registry` ship without one too.
 //! - **[`defaults`] is an unprecedented module name** (no other gear has one). Kept
 //!   because it is DESIGN §3.11's own term for what it holds — the "implement cache
 //!   only, get all three primitives" backends — and because it is a public path that
 //!   plugins' conformance tests import.
-//! - **The binary lives in this crate** (`main.rs` + `[[bin]]`), per `09:133` and
+//! - **The binary lives in this crate** (`main.rs` + `[[bin]]`), per `09:148` and
 //!   matching `calculator`. `users-info`'s separate `-server` crate is the in-process
 //!   pattern. Unlike `calculator`, the `[[bin]]` carries no `required-features` — see
 //!   the note on it in `Cargo.toml`.

@@ -77,8 +77,6 @@ bootstrap = [
     # OoP HTTP server middleware
     "dep:toolkit-http-middleware",
     "dep:tower-http",
-    # OoP outbound platform-plane credential (InternalAuthInterceptor + SA reader)
-    "dep:toolkit-transport-grpc",
     # Builds that credential from `internal_auth` config (host, OoP, publish-gts).
     "toolkit-contract/platform-credential",
     "dep:secrecy",
@@ -105,8 +103,6 @@ toolkit-contract = { workspace = true, features = ["rest-client"] }
 toolkit-security = { workspace = true }
 # OoP HTTP server (bootstrap feature): two-plane auth middleware
 toolkit-http-middleware = { workspace = true, optional = true }
-# OoP outbound platform-plane credential attachment (bootstrap feature).
-toolkit-transport-grpc = { workspace = true, optional = true }
 # Wrapping the shared-secret / SA token as a redacting SecretString (bootstrap).
 secrecy = { workspace = true, optional = true }
 # Concrete K8s TokenReview InternalAuthenticator (k8s-auth feature).

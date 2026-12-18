@@ -751,6 +751,7 @@ pub fn connector_plan(steps: Vec<Step>) -> Plan {
         },
         profile_version: Some(3),
         steps,
+        candidates: None,
     }
 }
 
@@ -1297,6 +1298,7 @@ pub async fn run_graph_offboarding(store: &graph_storage::infra::fake_store::Fak
 /// opted in.
 pub fn unchecked_processing() -> crate::config::ProcessingConfig {
     crate::config::ProcessingConfig {
+        promotion_signals: 1,
         run_without_sensitive_data_checks: true,
         ..crate::config::ProcessingConfig::default()
     }

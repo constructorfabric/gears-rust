@@ -37,7 +37,7 @@ serde_json = { workspace = true }
 # both `SecurityContext` and the `BearerAuthenticator` trait, so it can be the
 # only auth dependency here. Do NOT add authn-resolver-sdk: it would pull the
 # whole ToolKit framework into this transport crate and invert the layering —
-# the concrete AuthNResolverClient is adapted to BearerAuthenticator at the
+# the concrete AuthNResolverApi is adapted to BearerAuthenticator at the
 # gear/bootstrap layer instead.
 toolkit-security = { workspace = true }
 secrecy = { workspace = true }

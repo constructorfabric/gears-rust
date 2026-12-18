@@ -30,7 +30,7 @@ Behind the trait the runtime can wire different **backends**:
 - an **in-process adapter** that calls the gear's domain service directly, or
 - a generated **REST client** that talks to the gear in another process (or a generated gRPC client, when the contract opts into a gRPC projection).
 
-Consumers call the trait and never know which backend they got. Which one is registered is a configuration decision — see [Run a gear out-of-process](../../build-with-gears/out-of-process/).
+Consumers call the trait and never know which backend they got. Deployment configuration determines whether the provider runs locally or remotely — see [Run a gear out-of-process](../../build-with-gears/out-of-process/).
 
 ## ClientHub: how gears find each other
 
@@ -45,7 +45,7 @@ let users = ctx.client_hub().get::<dyn UsersInfoClientV1>()?;
 let user = users.get_user(ctx, id).await?;
 ```
 
-Whether the registered implementation is a local adapter (single process) or a generated REST or gRPC client (out-of-process) is decided by configuration — the calling code is identical. This is what lets one codebase run in any [deployment shape](../deployment-shapes/).
+For a remote provider the consumer uses REST by default. To use a generated gRPC projection, declare `transport = grpc` on `#[toolkit::consumes]`. The calling code stays the same. This is what lets one codebase run in any [deployment shape](../deployment-shapes/).
 
 ## See also
 

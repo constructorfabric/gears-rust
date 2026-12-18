@@ -1,6 +1,7 @@
 // Updated: 2026-04-14 by Constructor Tech
 //! Service implementation for the static `AuthZ` resolver plugin.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use authz_resolver_sdk::plugin_api::BatchConcurrency;
@@ -35,13 +36,16 @@ use uuid::Uuid;
 ///   The PEP compiler turns that into `allow_all()`, or a deny under
 ///   `require_constraints` -- this service does not repeat that matrix. Such a permit
 ///   means "no row filter", never "the caller owns this row".
-/// - Denies access (`decision: false`) when no valid tenant can be resolved, before any
-///   constraint is built.
+/// - Denies access (`decision: false`) when the subject is one of the configured
+///   `denied_subjects`, or when no valid tenant can be resolved, before any constraint
+///   is built.
 #[domain_model]
 #[derive(Default)]
 pub struct Service {
     /// Bounds of batch fan-out (the config's `batch` section).
     pub(super) batch_concurrency: Arc<BatchConcurrency>,
+    /// Subjects every evaluation denies (the config's `denied_subjects`).
+    pub(super) denied_subjects: Arc<HashSet<Uuid>>,
 }
 
 impl Service {
@@ -57,10 +61,20 @@ impl Service {
         self
     }
 
+    /// Deny every evaluation whose subject is one of `subjects`.
+    #[must_use]
+    pub fn with_denied_subjects(mut self, subjects: impl IntoIterator<Item = Uuid>) -> Self {
+        self.denied_subjects = Arc::new(subjects.into_iter().collect());
+        self
+    }
+
     /// Evaluate an authorization request.
     #[must_use]
-    #[allow(clippy::unused_self)] // &self reserved for future config/state
     pub fn evaluate(&self, request: &EvaluationRequest) -> EvaluationResponse {
+        if self.denied_subjects.contains(&request.subject.id) {
+            return Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS);
+        }
+
         // Always scope to context tenant (all CRUD operations get constraints)
         let tenant_id = request
             .context

@@ -91,6 +91,11 @@ logging:
 
 # Per-gear configurations using new structure
 gears:
+  # The gateway bypasses AuthN here. If linked, the static plugin accepts no tokens.
+  static-authn-plugin:
+    config:
+      mode: static_tokens
+
   api-gateway:
     config:
       bind_addr: "0.0.0.0:8087"
@@ -121,13 +126,8 @@ gears:
       type: oop
       execution:
         executable_path: "calculator-oop.exe"
-        # CLI arguments passed to OoP gear. Use --config to pass gear's own config file:
-        # args: ["--config", "config/oop-example.yaml"]
-        # The local config file is used to:
-        #   - Configure system gears for OoP process (e.g., grpc_hub.listen_addr)
-        #   - Override settings from master (TOOLKIT_MODULE_CONFIG)
-        #   - Run in standalone mode (without master host)
-        args: [ "--config", "./config/oop-example.yaml" ]
+        # Use the calculator defaults unless a local --config file is supplied.
+        args: []
         working_directory: "."
         environment: { }
     config:

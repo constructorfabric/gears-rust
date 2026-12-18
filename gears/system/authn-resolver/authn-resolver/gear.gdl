@@ -4,7 +4,16 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the authn-resolver gear.
 #
-# Projected from #[toolkit::gear]: id, runtime_caps (none).
+# Projected from #[toolkit::gear]: id, runtime_caps (rest).
+# Projected from #[toolkit::contract] in the SDK: the contract's version, kind,
+# and which transports it can be bound over.
+
+AUTHN_SDK = cargo(
+    crate_name = "cf-gears-authn-resolver-sdk",
+    lib = "authn_resolver_sdk",
+    path = "../authn-resolver-sdk",
+    features = ["rest-client", "rest-server"],
+)
 
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
@@ -28,17 +37,25 @@ gear(
     # A locator, not a restatement: nothing in the gear's own crate says where
     # its SDK is, and the SDK is where the extension point below is checked --
     # its spec among the GTS types, its trait among the `pub trait`s.
-    sdk = cargo(
-        crate_name = "cf-gears-authn-resolver-sdk",
-        lib = "authn_resolver_sdk",
-        path = "../authn-resolver-sdk",
-    ),
+    sdk = AUTHN_SDK,
 
     # The point plugins fill, keyed by the GTS spec their instances register
     # under and this gear selects by. Declared, and checked against the sdk: the
     # spec must be a `PluginV1` type it declares, the trait a `pub trait` in it.
     extension_points = [
-        extension_point("cf.core.authn_resolver.plugin.v1~", trait = "AuthNResolverPluginClient"),
+        extension_point("cf.core.authn_resolver.plugin.v1~", trait = "AuthNResolverPluginBackend"),
+    ],
+
+    provides = [
+        provide(
+            contract = "AuthNResolverApi",
+            rust = "authn_resolver_sdk::AuthNResolverApi",
+            sdk = AUTHN_SDK,
+            local = "Self::build_local",
+            # Internal, and served only with `rest.enabled`: the instance that
+            # plays the remote AuthN role, reached on the platform plane.
+            rest = rest(base_path = "/authn-resolver/v1", visibility = "internal"),
+        ),
     ],
 
     # The join key against a plugin's own vendor. Overriding one side and not the

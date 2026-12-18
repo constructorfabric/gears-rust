@@ -88,6 +88,21 @@ impl Core {
         Ok(log)
     }
 
+    /// Re-reads the log until `ready` holds for its parsed events, for at most `CALL`.
+    /// The server writes its console log from a background thread, so a line emitted before a
+    /// response may not be in the file yet. On timeout the last log is returned unchanged so the
+    /// caller's own assertion reports what is missing.
+    pub(super) async fn log_until(&self, ready: impl Fn(&[Value]) -> bool) -> Result<String> {
+        let deadline = tokio::time::Instant::now() + CALL;
+        loop {
+            let log = self.log()?;
+            if ready(&events(&log)) || tokio::time::Instant::now() >= deadline {
+                return Ok(log);
+            }
+            sleep(LOG_RECHECK).await;
+        }
+    }
+
     pub(super) fn check_confidential(&self, value: &str, source: &str) -> Result<()> {
         for planted in [KNOWN, NIL, UNKNOWN, WRONG_WORKLOAD, self.secret.as_str()]
             .into_iter()

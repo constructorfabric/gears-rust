@@ -216,9 +216,10 @@ where
     for (gts_id, content_val) in instances {
         count += 1;
         let content: PluginV1<P> = serde_json::from_value(content_val.clone()).map_err(|e| {
+            // The error class only: serde's text quotes the registry content.
             tracing::error!(
                 gts_id = %gts_id,
-                error = %e,
+                class = ?e.classify(),
                 "Failed to deserialize plugin instance content"
             );
             ChoosePluginError::InvalidPluginInstance {
@@ -581,6 +582,25 @@ mod tests {
                     if *gts_id == missing && reason == "listed without content"),
                 "{error:?}"
             );
+        }
+
+        /// The log names the instance and the error class, never the content.
+        #[test]
+        #[tracing_test::traced_test]
+        fn a_malformed_entry_is_logged_without_its_content() {
+            let hub = ClientHub::new();
+            let (malformed, _) = instance("malformed", "acme", 0);
+            register(&hub, &malformed);
+            let content =
+                json!({ "id": malformed, "vendor": "acme", "priority": "prio-sentinel-3f7a" });
+
+            drop(choose(&hub, &[(malformed, Some(content))]).expect_err("refused"));
+
+            assert!(logs_contain(
+                "Failed to deserialize plugin instance content"
+            ));
+            assert!(logs_contain("class=Data"));
+            assert!(!logs_contain("prio-sentinel-3f7a"));
         }
 
         #[test]

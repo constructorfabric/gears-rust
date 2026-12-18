@@ -372,6 +372,7 @@ impl ProfileSource for GraphProfileSource {
             facts,
             links,
             marks: stored.root.marks.clone(),
+            candidates: stored.root.candidates.clone(),
         })
         // @cpt-end:cpt-cf-construct-algo-profile-writer-read:p1:inst-read-facts
     }

@@ -1,19 +1,19 @@
 //! The reports service's api role answers `GET /reports/v1/reports/{report_id}`
 //! from the database the worker writes: a user reads her own report as the
 //! worker stored it; another user's report, in her tenant or another, gets
-//! the answer a missing report gets; a worker bearer and a caller whose tenant
-//! is the nil UUID get 403; a segment that is not a UUID gets 400 naming the
+//! the answer a missing report gets; a worker bearer gets 403 and a caller
+//! whose tenant is the nil UUID 401; a segment that is not a UUID gets 400 naming the
 //! field, never its value.
 //!
 //! It answers `GET /reports/v1/reports` from the same database: a user lists
-//! only her own reports, newest first, a page at a time; a worker bearer and a
-//! caller whose tenant is the nil UUID get 403; a `limit` or `before` it cannot
+//! only her own reports, newest first, a page at a time; a worker bearer gets
+//! 403 and a caller whose tenant is the nil UUID 401; a `limit` or `before` it cannot
 //! take gets 400 naming the parameter, never its value.
 //!
 //! It answers `GET /reports/v1/tenant-activity` from the same database: a
 //! user reads how many reports her tenant completed, every user's counted and
-//! no other tenant's; a worker bearer and a caller whose tenant is the nil
-//! UUID get 403.
+//! no other tenant's; a worker bearer gets 403 and a caller whose tenant is
+//! the nil UUID 401.
 //!
 //! A test goes to the target of the process it asserts; past about 25 tests, split by subject.
 
@@ -192,6 +192,20 @@ fn not_found(path: &str) -> Value {
     })
 }
 
+/// The 401 a token authentication refuses gets at `path`: the OIDC plugin does not
+/// accept a token naming no caller (a nil subject or tenant).
+fn unauthenticated(path: &str) -> Value {
+    json!({
+        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
+        "title": "Unauthenticated",
+        "status": 401,
+        "detail": "Authentication required",
+        "instance": path,
+        "trace_id": TRACE_ID,
+        "context": { "reason": "AUTHN_FAILED" },
+    })
+}
+
 /// The 403 a read refused for `reason` gets at `path`.
 fn denied(path: &str, reason: &str) -> Value {
     json!({
@@ -290,7 +304,7 @@ fn completed_at_z(row: &Value) -> String {
 /// stream, the worker's row is committed. She reads her report: 200 with the
 /// row's values. Bob, in her tenant, and Cara, in tenant B, read it: 404, the
 /// body of an id no report has. Worker-a reads it: 403. Alice with a nil
-/// tenant: 403, refused before the policy is asked. A segment that is not a
+/// tenant: 401, refused at authentication. A segment that is not a
 /// UUID: 400 naming `report_id`, and nothing of the body but its `instance`
 /// (the request's own path) holds the segment. The api logs `report read`
 /// once, for Alice's 200, and `report not found for the caller` once per
@@ -463,13 +477,7 @@ async fn another_users_report_is_answered_like_a_missing_one() {
     );
     assert_eq!(
         calls.read(&alice_without_tenant, report).await,
-        (
-            StatusCode::FORBIDDEN,
-            Some(denied(
-                &path,
-                "the caller has no identity: its subject or tenant is the nil UUID"
-            ))
-        ),
+        (StatusCode::UNAUTHORIZED, Some(unauthenticated(&path))),
         "Alice with a nil tenant"
     );
 
@@ -781,8 +789,8 @@ async fn the_list_holds_only_the_callers_reports_newest_first_a_page_at_a_time()
     }
 }
 
-/// A worker bearer gets 403 from the policy; Alice with a nil tenant gets 403
-/// before the policy is asked. A `limit` of 0 or 21, a `limit` that is not a
+/// A worker bearer gets 403 from the policy; Alice with a nil tenant gets 401,
+/// refused at authentication. A `limit` of 0 or 21, a `limit` that is not a
 /// whole number and a `before` the api never issued each get 400 naming the
 /// parameter and its rule; no body holds the value sent, `instance` included
 /// (it is the path, without the query).
@@ -829,13 +837,7 @@ async fn a_list_by_a_worker_a_nil_caller_or_with_a_bad_query_is_refused() {
     );
     assert_eq!(
         calls.list(&alice_without_tenant, "").await,
-        (
-            StatusCode::FORBIDDEN,
-            Some(denied(
-                ROUTE,
-                "the caller has no identity: its subject or tenant is the nil UUID"
-            ))
-        ),
+        (StatusCode::UNAUTHORIZED, Some(unauthenticated(ROUTE))),
         "Alice with a nil tenant"
     );
 
@@ -882,9 +884,9 @@ async fn a_list_by_a_worker_a_nil_caller_or_with_a_bad_query_is_refused() {
 /// ready event on the submitter's own stream, so every row is committed
 /// before the counts are read. Bob, who submitted none, reads tenant A's
 /// count: Alice's two. Cara reads tenant B's: her one, none of A's. Worker-a
-/// gets 403 from the policy; Alice with a nil tenant gets 403 before the
-/// policy is asked. The api logs `tenant activity read` once per 200 count,
-/// with the count; the 403s log none.
+/// gets 403 from the policy; Alice with a nil tenant gets 401, refused at
+/// authentication. The api logs `tenant activity read` once per 200 count,
+/// with the count; the refusals log none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_count_is_the_tenants_and_is_refused_to_a_worker_or_a_nil_caller() {
     let binaries = Binaries::from_env();
@@ -992,11 +994,8 @@ async fn a_count_is_the_tenants_and_is_refused_to_a_worker_or_a_nil_caller() {
     assert_eq!(
         calls.tenant_activity(&alice_without_tenant).await,
         (
-            StatusCode::FORBIDDEN,
-            Some(denied(
-                ACTIVITY_ROUTE,
-                "the caller has no identity: its subject or tenant is the nil UUID"
-            ))
+            StatusCode::UNAUTHORIZED,
+            Some(unauthenticated(ACTIVITY_ROUTE))
         ),
         "Alice with a nil tenant"
     );

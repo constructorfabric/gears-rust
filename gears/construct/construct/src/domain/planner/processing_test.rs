@@ -689,3 +689,106 @@ async fn a_removal_goes_through_while_a_node_it_does_not_take_is_under_review() 
         [step] if matches!(&step.change, Change::RemoveEntity { entity } if *entity == node_key(3))
     ));
 }
+
+fn candidate_kinds(chain: &Chain) -> Vec<(String, String, usize)> {
+    chain
+        .profiles
+        .candidates
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|held| (held.kind.clone(), held.key.clone(), held.signals.len()))
+        .collect()
+}
+
+/// What fits a kind and matches nothing stored is held after one message: nothing is written but the candidate.
+#[tokio::test]
+async fn a_new_entity_is_held_as_a_candidate_and_not_shown() {
+    let chain = Chain {
+        promotion: 2,
+        ..Chain::new(adding_rust(1), &[Ok(Written::Stored)])
+    };
+
+    let managed = chain
+        .manage_saying("Orion is my new project.", in_a_while())
+        .await
+        .expect("an answer");
+
+    assert_eq!(managed, Managed::NothingStored(NothingStored::Held));
+    let plans = chain.writer.plans();
+    let [plan] = plans.as_slice() else {
+        panic!("one write: {plans:?}");
+    };
+    assert!(plan.steps.is_empty(), "no node is added: {plan:?}");
+    chain.keep_candidates();
+    assert_eq!(
+        candidate_kinds(&chain),
+        [("project".to_owned(), "orion".to_owned(), 1)]
+    );
+}
+
+/// A later message that says it again takes the candidate over the threshold, and the node is added by that very
+/// write.
+#[tokio::test]
+async fn a_later_message_promotes_the_candidate_at_once() {
+    let chain = Chain {
+        promotion: 2,
+        ..Chain::new(adding_rust(2), &[Ok(Written::Stored)])
+    };
+    chain
+        .manage_saying("Orion is my new project.", in_a_while())
+        .await
+        .expect("an answer");
+    chain.keep_candidates();
+
+    let managed = chain
+        .manage_saying("I ship Orion on Friday.", in_a_while())
+        .await
+        .expect("an answer");
+
+    assert_eq!(
+        managed,
+        Managed::Stored(Changes {
+            added: 1,
+            replaced: 0,
+            removed: 0
+        })
+    );
+    let plans = chain.writer.plans();
+    let plan = plans.last().expect("the second write");
+    assert!(matches!(plan.steps[0].change, Change::AddEntity { .. }));
+    assert_eq!(plan.candidates, Some(Vec::new()), "the candidate is gone");
+}
+
+/// The same message, or another that says the same thing, does not make a second candidate.
+#[tokio::test]
+async fn a_repeated_candidate_is_not_held_twice() {
+    let chain = Chain {
+        promotion: 3,
+        ..Chain::new(adding_rust(3), &[Ok(Written::Stored)])
+    };
+    for message in ["Orion is my new project.", "Orion is my new project."] {
+        chain
+            .manage_saying(message, in_a_while())
+            .await
+            .expect("an answer");
+        chain.keep_candidates();
+    }
+    assert_eq!(
+        candidate_kinds(&chain),
+        [("project".to_owned(), "orion".to_owned(), 1)],
+        "the same message is one signal"
+    );
+
+    chain
+        .manage_saying("Orion launches soon.", in_a_while())
+        .await
+        .expect("an answer");
+    chain.keep_candidates();
+
+    assert_eq!(
+        candidate_kinds(&chain),
+        [("project".to_owned(), "orion".to_owned(), 2)],
+        "another message is a second signal of the one candidate"
+    );
+}

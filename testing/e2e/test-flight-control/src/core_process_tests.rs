@@ -99,17 +99,14 @@ impl Core {
             },
         );
 
+        // A nil identity is no success: the resolver refuses it as Internal
+        // rather than hand out an anonymous context.
         let nil = authenticate(&mut grpc, self.request(NIL)).await?;
         self.check_confidential(&format!("{nil:?}"), "nil-user response")?;
         assert_eq!(
             nil,
             AuthenticateResponse {
-                outcome: Some(Outcome::Identity(Identity {
-                    subject_id: "00000000-0000-0000-0000-000000000000".into(),
-                    subject_type: None,
-                    subject_tenant_id: "00000000-0000-0000-0000-000000000000".into(),
-                    token_scopes: vec![],
-                })),
+                outcome: Some(Outcome::Failure(Failure::Internal.into())),
             },
         );
 

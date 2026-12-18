@@ -44,7 +44,7 @@ This option was chosen because it is the only one that satisfies all decision dr
 * All gear SDK crates define contracts as plain Rust traits with zero transport annotations
 * Protocol projections are separate traits annotated with `#[toolkit::rest_contract]` that extend the base via `: Base`
 * The `cf-toolkit-contract-macros` crate owns the proc macros and must be maintained for the platform's lifetime
-* The `toolkit-contract` crate provides the dependencies of generated clients: `ClientConfig`, the SSE parser and the retry helper in its `runtime` module, and the `Problem` wire type of `toolkit-canonical-errors`, re-exported at the crate root (`toolkit_contract::Problem`)
+* The `toolkit-contract` crate (`runtime` module) provides `ClientConfig`, the SSE parser and the retry helper, and re-exports the `Problem` wire type from `toolkit-canonical-errors` — all dependencies of generated clients
 * OpenAPI specs are a **derived artifact** generated at runtime from the trait via `schemars`, not a hand-written source
 * Third-party implementors consume the generated OpenAPI spec at `/.well-known/openapi.json` to build clients in other languages
 * Manual client implementations must implement the same base trait; the consumer cannot tell the difference

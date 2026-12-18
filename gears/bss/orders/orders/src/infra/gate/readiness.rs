@@ -52,7 +52,7 @@ impl Serialize for PortState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorityState {
     /// `gate.commercial_identities` is configured and the `AuthN` resolver is bound. Every read
-    /// exchanges client credentials: the SDK carries no token expiry, so nothing is cached.
+    /// requests a service context. The SDK and plugin control token reuse.
     Bound,
     /// No commercial identity is configured: every seller is not provisioned.
     NotProvisioned,
@@ -61,7 +61,7 @@ pub enum AuthorityState {
 impl std::fmt::Display for AuthorityState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Bound => "bound (uncached exchange per read)",
+            Self::Bound => "bound (service context per read)",
             Self::NotProvisioned => "not provisioned",
         })
     }

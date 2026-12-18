@@ -45,7 +45,7 @@ Gears ships a substantial substrate so you build features, not plumbing:
 - **Multi-tenancy** — a single-root tenant tree with barriers and resource groups.
 - **OData querying** — `$filter` / `$orderby` / `$select` with cursor pagination.
 - **Observability** — OpenTelemetry tracing, request IDs, and health endpoints.
-- **Out-of-process gears** over REST, with gRPC as an opt-in projection, selected by configuration — no code changes.
+- **Out-of-process gears** use REST by default. Consumers can opt into a gRPC projection in their `#[toolkit::consumes]` declaration.
 - **FIPS 140-3-ready** crypto on Linux, macOS, and Windows.
 - **`cargo gears` CLI** — a manifest-driven command-line tool for scaffolding
   workspaces, generating runnable servers, managing runtime config, building,

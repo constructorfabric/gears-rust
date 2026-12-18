@@ -29,7 +29,7 @@ This design extends the ToolKit gear system to support out-of-process deployment
 transparency**: the same Rust trait, OperationBuilder routes, and ClientHub wiring work across all three deployment
 profiles without source changes. **Flight Control** is the minimal platform control-plane deployment unit — it runs the
 orchestrator (`service-discovery` / `DirectoryService`), the transport + edge (`grpc-hub`, `api-gateway`), and edge JWT
-validation (`authn-resolver`), coordinating OoP gear lifecycle, discovery, and gateway registration. The AuthZ plane and
+validation through a local or remote `authn-resolver`, coordinating OoP gear lifecycle, discovery, and gateway registration. The AuthZ plane and
 application gears run out-of-process. The architecture is built on four pillars:
 
 1. **OoP gears run their own HTTP server** using the same ToolKit middleware stack (OperationBuilder, error handling,
@@ -71,7 +71,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | NFR ID                            | NFR Summary                  | Allocated To                                               | Design Response                                                                           | Verification Approach                                            |
 |-----------------------------------|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------|
 | `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; loopback TCP on same-host (§ 3.11) | Automated benchmark: 1000 echo requests, measure p95             |
-| `cpt-cf-nfr-per-hop-revalidation`  | One JWT verify per hop (~0.5 ms) | `api-gateway` authn + OoP `security_context_middleware` | Each hop re-validates via `authn-resolver` with cached JWKS (cpt-cf-adr-two-plane-auth); single IdP trust root | Latency benchmark + forged-signature rejection test |
+| `cpt-cf-nfr-per-hop-revalidation`  | Validate JWT at each hop (~0.5 ms locally with cached JWKS) | `api-gateway` authn + OoP `security_context_middleware` | Each hop uses a local resolver or a remote resolver over a protected channel (cpt-cf-adr-two-plane-auth). | Latency benchmark + forged-signature rejection test + plaintext refusal with `require_tls` |
 | `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | `toolkit-http` timeout + connection error → mapped to 503 Problem response                 | Integration test: stop target, assert 503                        |
 
 #### Key ADRs
@@ -84,7 +84,8 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-adr-rest-first-oop`         | REST as primary OoP protocol; each gear runs its own HTTP server                                     |
 | `cpt-cf-adr-gateway-abstraction`    | GatewayProvider trait abstracts built-in and external gateways                                         |
 | `cpt-cf-adr-instance-addressable-discovery` | Target a specific gear instance (role/shard) via additive directory metadata + targeted resolve; RR stays the default |
-| `cpt-cf-adr-eventual-readiness`     | Runtime-managed self-registration and probes; dependencies gate `/readyz` instead of blocking startup   |
+| `cpt-cf-adr-eventual-readiness`     | Runtime-managed self-registration and probes; discovery-bound remote dependencies gate `/readyz` instead of blocking startup |
+| `cpt-cf-binding-adr-consumer-wiring` | [Contract binding ADR-0004](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md): `#[toolkit::consumes]` wiring with per-owner remote clients; no startup or drain edges |
 | `cpt-cf-adr-edge-architecture`      | Two named edge modes (embedded api-gateway, external gateway) with a vendor-independent internal contract |
 | `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback. The static endpoint override already works; the `discovery: none` mode and optional registration are not implemented yet |
 | `cpt-cf-adr-directory-persistence-and-replication` | Instance leases and drain reporting (built); shared storage backends and replicated Flight Control (not built) |
@@ -157,8 +158,8 @@ registration) handles all topology differences. Gear developers never import pro
 
 - [ ] `p1` - **ID**: `cpt-cf-principle-rest-first`
 
-REST is the default and primary protocol for OoP gear APIs. gRPC is available as an opt-in for performance-critical
-internal paths but MUST NOT be required for standard gear communication.
+REST is the default and primary protocol for OoP gear APIs, including tenant calls. gRPC is a supported opt-in for
+performance-critical internal paths but MUST NOT be required for standard gear communication.
 
 **ADRs**: `cpt-cf-adr-rest-first-oop`
 
@@ -166,9 +167,11 @@ internal paths but MUST NOT be required for standard gear communication.
 
 - [ ] `p1` - **ID**: `cpt-cf-principle-per-hop-revalidation`
 
-The JWT is re-validated at **every hop** via AuthN Resolver (~0.5 ms with cached JWKS); the IdP signature is the trust
-root, not the transport. Each gear reconstructs `SecurityContext` from the validated claims. There is no fast path that
-skips signature verification — `PeerAuthenticated` (platform plane) never substitutes for tenant-plane validation.
+At **every hop**, the host validates the JWT through AuthN Resolver and reconstructs `SecurityContext` from the result.
+The resolver verifies the IdP signature. A host using a remote resolver also relies on the authenticity and integrity
+of the resolver's response. Protect that hop with verified TLS or a trusted mesh as described in
+[ADR-0008](ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology). The SDK may reuse a validated result for
+the same token within the documented cache window. `PeerAuthenticated` never substitutes for tenant-plane validation.
 
 **ADRs**: `cpt-cf-adr-two-plane-auth`
 
@@ -290,7 +293,8 @@ The implementation (`libs/toolkit/src/bootstrap/oop.rs`, `OopRunOptions` / `run_
 - Graceful shutdown driven by a root `CancellationToken` hooked to OS signals.
 
 The host side (`libs/toolkit/src/runtime/host_runtime.rs`, `run_oop_spawn_phase`) spawns OoP processes using
-`OopBackend.spawn(OopSpawnConfig)` after grpc-hub is ready, passing `TOOLKIT_DIRECTORY_ENDPOINT` and
+`OopBackend.spawn(OopSpawnConfig)` once the parent has started its application group and registered with the
+directory, passing `TOOLKIT_DIRECTORY_ENDPOINT` and
 `TOOLKIT_MODULE_CONFIG` env vars.
 
 Implemented in: the Axum server and the `/healthz` / `/readyz` / `/health` probes (`libs/toolkit/src/runtime/oop_serve.rs`,
@@ -312,25 +316,19 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     - `/healthz` → `200` from the moment the listener binds — **before** `start()`. The framework serves probes first
       (gear routes reply `503 starting`) and atomically swaps the composed gear routes in after `start()` (no port
       rebind), so liveness survives a slow startup without needing a `startupProbe`.
-    - `/readyz` → `503` with unresolved deps list until all remote consumed dependencies are resolved AND the gear's registered
-      healthcheck reports it can serve (`Healthy`/`Degraded`); then `200`. The JSON body is state-tagged
-      (`{"state":"starting|ready|degraded|draining", ...}`) — see cpt-cf-adr-eventual-readiness for the schema.
-      The body does not include the full health report; that belongs on `/health`.
+    - `/readyz` → `503` during startup, unresolved discovery, unhealthy checks or drain. Ready and degraded
+      return `200`. See [ADR-0005](ADR/0005-cpt-cf-adr-eventual-readiness.md#health-endpoint-responses).
     - `/health` → full per-component `HealthcheckReport` (`status` + `components`). `200` for `Healthy`/`Degraded`,
       `503` for `Unhealthy` — identical to the in-process `api-gateway` `/health` body.
-    - **Probes MAY be exposed on a separate bind address** via `probe_bind_addr` config (default: same as main
-      HTTP server). Operators typically route `/healthz`, `/readyz`, `/health`, `/metrics` to a sidecar port that is NOT
-      mapped through the k8s Service so external traffic cannot reach them.
+    - `probe_bind_addr` adds another listener for the same probes and OpenAPI paths on main.
+      The main listener retains those paths. Keep the probe port off the public Service.
+      ADR-0013 proposes a health-only plaintext probe port for TLS workers.
     - **`advertise_uri` is fail-fast on loopback.** `oop_http.advertise_uri` is the REST endpoint registered with
       DirectoryService. When unset, the bootstrap derives it from `listen_addr` and rewrites an unspecified host
       (`0.0.0.0` / `[::]`) to loopback. `oop_http.allow_loopback_advertise` **defaults to `false`**: a loopback or
-      unspecified advertise host (`127.0.0.1`, `::1`, `localhost`, `0.0.0.0`, `[::]`) refuses to boot, so a gear
-      that previously started with no explicit `advertise_uri` on a `0.0.0.0` bind now fails. Production and
-      multi-host Profile 2 / Profile 3 must set a routable `advertise_uri` (prefer a stable DNS name). Single-host
-      / local-dev must set `oop_http.allow_loopback_advertise: true` (or a routable `advertise_uri`); a Profile 2
-      child on the same host is served on loopback TCP (§ 3.11). Profile 1 (in-process) never reaches this check.
-      The checked-in local configs that start an OoP gear on loopback (`config/oop-hello.yaml`, `config/oop-api-contracts*.yaml`) set the opt-out; Helm values
-      and local scripts that do so need it too.
+      unspecified advertise host (`127.0.0.1`, `::1`, `localhost`, `0.0.0.0` or `[::]`) fails validation by default.
+      Set a routable `advertise_uri` for remote callers. For a local-only deployment, see
+      [the hello worker configuration](../../../config/oop-hello.yaml) for the explicit loopback setting.
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
   gear returns **one composite healthcheck** from its REST capability:
@@ -352,26 +350,46 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
     The OoP bootstrap collects each gear's `healthcheck()` into a shared `RestHealthcheckRegistry` (the same registry
     the `api-gateway` host uses) during router composition. The registry is evaluated on both `/readyz` and `/health`
     requests, with the same run behavior — timeout-bounded, panic-isolated, message-sanitized, and cached (2s) to
-    avoid storm. `ReadinessState` layers the OoP-only concerns (unresolved-deps gating + drain flip) on top. `Unhealthy`
+    avoid storm; a newly registered check makes the cached report stale at once. `ReadinessState` layers the OoP-only concerns (unresolved-deps gating + drain flip) on top. `Unhealthy`
     forces `/readyz → 503`; `Degraded` still returns `200` (`state = degraded`) but the per-component detail stays on
     `/health`. `/health` returns the full per-component report (Spring Boot-style health groups). The per-check timeout is configurable via
     `oop_http.healthcheck_timeout_ms` (default 500ms).
+- **Request limits are on by default.** Published gear routes cap the request body (`oop_http.request_limits.body_limit_bytes`,
+    default 16 MiB, answered `413`) and bound the time to produce a response (`request_limits.request_timeout`, default 30 s,
+    answered `504` with the canonical `deadline_exceeded` problem), the same default values as the `api-gateway`. A partial map
+    fills a missing key from the default (a key present with an empty value is rejected). The deadline covers everything up
+    to the response headers, including authentication and reading a buffered request body; an SSE or streamed response
+    body continues past it.
+    - **A slow route** declares its own deadline on `OperationBuilder`, with `.request_timeout(d)` or
+      `.no_request_timeout()`. This changes only the deadline of that operation; the body cap stays in force. To give every
+      route of the process more time, raise `request_limits.request_timeout`; the body cap stays in force here too.
+    - **No operator cap on declared deadlines.** The `api-gateway` can cap what a route declares with
+      `defaults.max_request_timeout` (unset by default). `request_limits` has no such key, on purpose: an OoP process serves
+      only its own gears, so a declared deadline, including `.no_request_timeout()`, is honoured as written. The gateway cap
+      still bounds traffic that the gateway proxies to the process; it does not bound calls made to the process directly.
+    - **`request_limits: {enabled: false}` also removes the body bound.** It removes the global deadline and the global body
+      cap, including Axum's 2 MiB extractor default, so an extractor that buffers (`Json`, `Bytes`) accepts a body of any
+      size on every route that does not bound it itself with `OperationBuilder::body_limit`. It is not the way to lift
+      the deadline for one route. A deadline an operation declares itself still applies. `enabled: false` cannot be
+      combined with the limit fields; `null`, a sequence and any other value that is not a map are rejected. To
+      disable the limits through the environment
+      (`APP__OOP_HTTP__REQUEST_LIMITS__ENABLED=false`), leave both limit fields out of the YAML: on top of a file that sets
+      them, as the example configs do, start-up fails with "cannot be combined".
+    - Programmatically, `OopServeOptions::with_request_limits` replaces the defaults and `without_request_limits` removes
+      the global limits, with the same effect as `enabled: false`.
 - **Background self-registration** with Flight Control (DirectoryService):
     - Retry `RegisterInstance()` with exponential backoff (100ms → 200ms → ... → 30s cap).
     - Re-register on connection loss or Flight Control restart.
     - Gear does not block on registration — HTTP server is up and serving probes immediately.
-- **Background dependency resolution** from every `ConsumerRegistration` in the process, not from `deps`. A gear's come
-  from `#[toolkit::consumes]`; a linked SDK can submit its own (cluster-sdk does):
-    - Each consumer is wired once at start-up: the local client when the provider is in the process, otherwise a
-      resolving client that looks the provider up per call.
-    - For each remote dep that a consumer looks up in the directory: poll `DirectoryService.ResolveRestService(dep)`
-      (or `ResolveGrpcService` for gRPC) until it resolves. A consumer with a static address in
-      `clients.consumes.<dep>` (`endpoint` for REST; `grpc_endpoint`, else `endpoint`, for gRPC) needs no lookup: its
-      dep is resolved when it is wired.
-    - When all remote deps resolved: set readiness = true. A co-located provider is resolved immediately.
-    - Start-up order within a process comes from `#[toolkit::consumes]` and a soft `after`, and each consumer is
-      wired right before its own `init` ([ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries), not implemented yet; today
-      `deps` orders `init` and consumers are wired after a group's `init`).
+- **Consumer wiring on main.** HostRuntime wires system and GTS publication clients in earlier batches.
+  Remaining `#[toolkit::consumes]` registrations are wired after application `init` and before `post_init`.
+  A provider registration wins, including a provider-side transport override. Otherwise the owner receives a
+  proxy using static configuration or discovery. Discovery readiness waits for all required REST and gRPC
+  targets. Static and local bindings add no discovery probes. Legacy `deps` links and orders gears.
+  Consumer declarations add no startup or drain edges.
+- **Under review (#6285, #6286).** The [binding proposal](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
+  adds cyclic handles during serial init and automatic provider wiring after successful init.
+  Required registrations are checked after wiring. No application routes open early.
 - Register the gear's REST endpoint and OpenAPI spec with DirectoryService.
 - **Build the outbound platform-plane credential** from `oop_http.internal_auth` (a shared secret, or the projected SA
   token at `present.token_path`) and attach it to all system-level outgoing calls automatically.
@@ -392,9 +410,9 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
 
 ##### Drain order on graceful shutdown
 
-When `SIGTERM` arrives, the OoP runtime executes a drain sequence that respects inter-gear dependencies. The rule
-mirrors `HostRuntime`'s in-process behavior (`libs/toolkit/src/runtime/host_runtime.rs` — reverse-topo STOP phase),
-extended for the cross-process case:
+When `SIGTERM` arrives, the OoP runtime executes the drain sequence below. In process, `HostRuntime`'s STOP phase
+(`libs/toolkit/src/runtime/host_runtime.rs`) runs in reverse topological order over legacy `deps` only;
+`#[toolkit::consumes]` contributes no drain edge.
 
 1. **Readiness flip** — set `/readyz` to `503` immediately so kubernetes / gateway upstream pulls the instance out of
    the load-balancer pool. Do NOT close the HTTP listener yet — in-flight requests must finish. The `PresenceManager`
@@ -408,19 +426,16 @@ extended for the cross-process case:
 4. **Deregister from DirectoryService** — this informs *consumer* gears that the instance is going away, so they
    stop routing new traffic to it. Only after the local drain has completed so consumers don't have stale "ready"
    state.
-5. **Reverse-dependency wait** — if `Gear A` depends on B (today `deps = [b]`; after the
-   [ADR-0004 amendment of 2026-12-13](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries) a `#[toolkit::consumes]` or `after` edge), B MUST drain *after* A. Within a single
-   process this is the in-process `HostRuntime` topo order; across processes it relies on (4) — the orchestrator /
-   k8s preStop hook is responsible for ordering pod termination via dependency-aware shutdown, NOT via simultaneous
-   `SIGTERM` blasts.
+5. **No cross-process ordering** — within a process, a gear with legacy `deps = [b]` stops before B. Across
+   processes the runtime imposes no order: callers of a draining instance see it as `Draining` and then deregistered
+   (4), and a call that still fails maps to 503 (`cpt-cf-nfr-graceful-degradation`).
 6. **Stop runtime services** — the internal-auth refresh task. (The `PresenceManager`'s renewal loop runs on its own
    token so step 1's `Draining` stays visible for the whole drain; `OopHttpServer::join` quiesces that loop *immediately
    before* the step-4 deregistration, not after, so an in-flight renewal cannot re-register a record once it is removed.)
 7. **Close HTTP listener and exit.**
 
-In Profile 1 (in-process), steps 1-3 are no-ops (no LB to flip); the reverse-topo STOP loop in `HostRuntime` handles
-ordering directly. In Profile 2/3 the orchestrator (Flight Control or k8s controller) MUST issue `SIGTERM`s in
-reverse-dependency order; this is documented as an operator requirement, not enforced by ToolKit runtime.
+In Profile 1 (in-process), steps 1-3 are no-ops (no LB to flip); the STOP loop in `HostRuntime` orders legacy `deps`.
+In Profile 2/3 no termination order between processes is required.
 
 ##### Responsibility boundaries
 
@@ -489,7 +504,8 @@ The existing `api-gateway` gear (`gears/system/api-gateway/src/gear.rs`) impleme
 - `ApiGatewayCapability` trait (`rest_prepare` / `rest_finalize`) which directly wires in-process gear routes into the
   shared Axum router.
 - `OpenApiRegistry` trait for collecting `OperationSpec` entries and building OpenAPI docs.
-- Auth middleware that validates JWT via `AuthNResolverClient` and inserts `SecurityContext` into request extensions.
+- Auth middleware that validates the bearer via `AuthNResolverApi::authenticate()` and inserts `SecurityContext` into
+  request extensions.
 - An HTTP server (`serve` lifecycle method) that binds to a socket and serves the finalized router.
 - The `OperationSpec` already has `exposed: bool` which can drive which routes are registered in the gateway for
   external access.
@@ -641,9 +657,9 @@ Pipeline:
    service. `RestApiCapability::register_rest` wires the OperationBuilder routes; `try_from_proto` (fallible variant of
    the proto bridge) is used on the server to avoid remote-DoS via malformed `via_string` fields.
 
-5. **Consumer wiring**: `ctx.client_hub().register::<dyn PaymentApi>(client)` registers whichever transport variant the
-   deployment profile chose (in-process, REST, or gRPC). Consumers depend only on `<gear>-sdk` and the trait — they
-   never see transport types.
+5. **Consumer wiring**: the provider registers its in-process implementation in `init`; for a consumer declared with
+   `#[toolkit::consumes]` the runtime wires the local implementation or a remote client (REST by default, gRPC opt-in)
+   after `init`. Consumers depend only on `<gear>-sdk` and the trait — they never see transport types.
 
 ##### Responsibility scope
 
@@ -662,9 +678,8 @@ Pipeline:
 - The codegen pipeline does NOT consume `openapi.json` — the Rust trait is the single source of truth. The published
   `openapi.json` is an *output* for non-Rust consumers (web frontends, third-party integrators); Rust consumers depend
   on the SDK crate directly and pick up the typed client through `#[rest_contract]`/`#[grpc_contract]` expansion.
-- Does NOT decide which client implementation ClientHub returns — the gear's `init` picks the transport
-  (in-process / REST / gRPC) based on `ApiContractsConfig.remote_endpoints` / `remote_grpc_endpoints`, then registers
-  the chosen `Arc<dyn FooApi>` in ClientHub.
+- Does NOT decide which client implementation ClientHub returns — runtime consumer wiring does (local provider,
+  static `clients.consumes.<dep>` endpoint, or directory-resolved remote client).
 - Does NOT replace `OperationBuilder` — server-side handler registration still goes through `OperationBuilder` so the
   OpenAPI spec, auth posture, license features, and `standard_errors` envelope flow through one path.
 
@@ -681,7 +696,8 @@ Pipeline:
 ##### Why this component exists
 
 When a gear runs out-of-process, the tenant `SecurityContext` must be rebuilt on the far side of each hop. The chosen
-model (cpt-cf-adr-two-plane-auth) forwards the original `Authorization: Bearer <jwt>` as-is and **re-validates** it at every hop,
+model (cpt-cf-adr-two-plane-auth) sends the context's bearer in `Authorization: Bearer <token>` (the token this hop
+validated, or the plugin's `access_token` when it supplied one) and **re-validates** it at every hop,
 reconstructing `SecurityContext` from the validated claims — rather than serializing the context into an envelope. This
 component owns that single-header propagation + re-validation path. Because `bearer_token` is `#[serde(skip)]`, there is
 no serialized context on the wire anyway: the JWT in the header is the only thing carried, and the receiving gear
@@ -692,26 +708,27 @@ rebuilds the full context (including the bearer token) from it.
 - `SecurityContext` (`libs/toolkit-security/src/context.rs`) uses `SecretString` (from `secrecy` crate) for
   `bearer_token`, with `#[serde(skip)]`.
 - `toolkit-security/src/bin_codec.rs` already provides `encode_bin(ctx) -> Vec<u8>` and
-  `decode_bin(bytes) -> SecurityContext` using postcard with a version byte prefix (`SECCTX_BIN_VERSION = 1`). Since
+  `decode_bin(bytes) -> SecurityContext` using postcard with a version byte prefix (`SECCTX_BIN_VERSION`). Since
   postcard respects serde attributes, `bearer_token` is excluded from the binary encoding.
 - `toolkit-transport-grpc` already provides `attach_secctx(meta, ctx)` and `extract_secctx(meta)` for gRPC binary
   metadata using the key `"x-secctx-bin"`. This works because gRPC binary metadata (keys ending in `-bin`) carries raw
   bytes. They authenticate nothing and are for metadata inside one process only; a gRPC call to another process sends
   the bearer with `attach_bearer` and the server re-validates it (§ 3.11).
-- For HTTP, raw binary cannot be used in headers — base64 encoding is required.
+- HTTP carries credentials for validation at each hop. It never transports a serialized security context.
 - Implemented in: `attach_bearer_http` and `attach_internal_token_http` (`libs/toolkit-http/src/security.rs`);
   `security_context_middleware` (`libs/toolkit-http-middleware/src/auth.rs`); the edge forwards the original
   `Authorization` header as-is (`libs/toolkit-gateway/src/forward.rs`).
 
 ##### Responsibility scope
 
-- Define the single-header HTTP propagation contract: `Authorization: Bearer <jwt>` carries the original token,
-  forwarded as-is across hops.
+- Define the single-header HTTP propagation contract: `Authorization: Bearer <token>` carries the context's bearer —
+  the token this hop validated, or the plugin's `access_token` when it supplied one.
 - Provide `attach_bearer_http(request, secctx)` — sets `Authorization: Bearer <jwt>` from `secctx.bearer_token()` on an
   outgoing request. No binary encoding.
-- Provide Axum middleware (`security_context_middleware`) that extracts the bearer token and **re-validates it** via
-  `AuthNResolverClient::authenticate()`, then inserts the reconstructed `SecurityContext` into request extensions. One
-  code path; no `x-secctx-bin` decode.
+- Provide Axum middleware (`security_context_middleware`) that extracts the bearer token and **re-validates it** via the
+  host's `DynBearerAuthenticator` (`toolkit-security`; the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`,
+  in process or through the remote resolver), then inserts the reconstructed `SecurityContext` into request extensions.
+  One code path; no `x-secctx-bin` decode.
 - `encode_bin` / `decode_bin` remain for in-process gRPC metadata only (Profile 1).
 
 ##### Responsibility boundaries
@@ -808,11 +825,12 @@ plane (user JWT) or the platform plane (gear identity), not both. The two planes
 
 When both middlewares are installed, `InternalAuthMiddleware` (platform plane) runs before `security_context_middleware` (tenant
 plane). On a system call it sets `PeerAuthenticated { name }` for workload-policy decisions; on a user-propagated call
-`security_context_middleware` **re-validates** the JWT via `AuthNResolverClient` and reconstructs `SecurityContext`.
+`security_context_middleware` **re-validates** the JWT via the host's `DynBearerAuthenticator` and reconstructs
+`SecurityContext`.
 
-Note: `PeerAuthenticated` is **not** a prerequisite for trusting the user context — the JWT is self-authenticating, so
-`security_context_middleware` re-validates it regardless of peer trust. There is no unsigned envelope to gate behind peer
-authentication.
+The forwarding gear's `PeerAuthenticated` status has no bearing on tenant validation.
+`security_context_middleware` checks the bearer regardless of that status. If the check uses a remote AuthN resolver,
+the client still needs a protected channel to that resolver.
 
 ###### `PeerAuthenticated` vs `PlatformSecurityContext`
 
@@ -874,20 +892,24 @@ carries a tenant `SecurityContext` — from a user JWT or an **S2S client-creden
 normal `PolicyEnforcer`. The **root tenant uses the identical AuthZ flow** as any tenant (treat all tenants the same), so
 consumers like the Event Broker do not care whether a tenant-scoped event arrived under a root S2S token or a regular
 tenant token. Only genuinely **non-tenant** operations (e.g. registering a *global* GTS type in the Types Registry) use
-`PlatformSecurityContext` and bypass AuthZ.
+`PlatformSecurityContext` and bypass AuthZ. Cleanup of a tenant that is already soft-deleted counts as non-tenant work:
+it does not act *within* a live tenant, and a deleted tenant has no tenant-plane caller to act for.
 
 **Existing AuthZ-exempt platform surfaces** are the concrete consumers and must migrate off
 the nil-tenant `SecurityContext` shim:
 
 | Surface | Location | Today | Target |
 |---------|----------|-------|--------|
-| account-management — *global* RG type registration | `domain/system_actor.rs` `for_gear_init` (nil tenant, workspace-wide) | Tenant `SecurityContext` with `subject_tenant_id = Uuid::nil()` | `PlatformSecurityContext` (non-tenant) |
-| account-management — *tenant-bound* system flows | `domain/system_actor.rs` `for_bootstrap` / `for_provisioning_reaper` / `for_retention_sweep` / `for_user_groups_cascade` (carry a real tenant id, incl. root) | `am.system` tenant `SecurityContext` | **Tenant plane** — real tenant `SecurityContext` via S2S client-credentials + normal AuthZ (NOT `PlatformSecurityContext`) |
-| resource-group hierarchy reads (PDP self-reference) | `ResourceGroupReadHierarchy` (`read_service.rs`) | `AccessScope::allow_all()`, "do NOT expose via REST" | `PlatformSecurityContext` (non-tenant infra read) |
+| account-management — *tenant-bound* system flows | `domain/system_actor.rs` `for_bootstrap` / `for_provisioning_reaper` (create, or compensate the creation of, a tenant that is not soft-deleted, incl. root; carry its real tenant id) | `am.system` tenant `SecurityContext` | **Tenant plane** — real tenant `SecurityContext` via S2S client-credentials + normal AuthZ (NOT `PlatformSecurityContext`); [#6417](https://github.com/constructorfabric/gears-rust/issues/6417) |
+| account-management — hard-delete pipeline (tenant already soft-deleted) | `domain/system_actor.rs` factories of the retention sweep's `IdP` deprovision and of the hard-delete hooks (e.g. `for_retention_sweep`) | `am.system` `SecurityContext`, nil tenant or the deleted tenant's id; audit correlation only, no AuthZ | `PlatformSecurityContext` (non-tenant: cleanup of a soft-deleted tenant); [#6417](https://github.com/constructorfabric/gears-rust/issues/6417) |
+| account-management — built-in soft-delete ownership check | `infra/rg/checker.rs` (reads through `ResourceGroupTenantOwnership`, `tenant_ownership_service.rs`) | Passes `PlatformSecurityContext` (the outbound marker); RG ignores it, `AccessScope::allow_all()`, never on the tenant plane | Done: `PlatformSecurityContext` (non-tenant: the answer must not depend on the caller) |
+| resource-group hierarchy reads (PDP self-reference) | `PlatformResourceGroupReadApi` (`read_service.rs`) | Migrated: `PlatformSecurityContext`, `AccessScope::allow_all()`; REST routes under `/resource-group/v1/platform` are platform-authenticated (#6284) | `PlatformSecurityContext` (non-tenant infra read) |
+| resource-group tenant cleanup (hard delete) | `ResourceGroupTenantCleanup` (`tenant_cleanup_service.rs`) | Takes `PlatformSecurityContext` (callers pass the outbound marker); `AccessScope::allow_all()`, never on the tenant plane | Done: `PlatformSecurityContext` (cleanup of a soft-deleted tenant) |
 
-Note the split: per the tenant-scoped-vs-non-tenant criterion above, only `for_gear_init` is a genuine platform-plane
-operation. The tenant-bound `am.system` factories are tenant-scoped (a specific tenant, including the platform root) and
-belong on the tenant plane — they are *not* candidates for `PlatformSecurityContext`.
+Note the split: per the tenant-scoped-vs-non-tenant criterion above, the ownership probe (an answer that must not
+depend on the caller) and the hard-delete pipeline factories (cleanup of a tenant that is already soft-deleted) are
+platform-plane operations. The tenant-bound `am.system` factories act on a tenant that is not soft-deleted (including
+the platform root) and belong on the tenant plane — they are *not* candidates for `PlatformSecurityContext`.
 
 ##### Responsibility scope
 
@@ -928,7 +950,7 @@ boundary.
 
 The existing plugin pattern (uniform across authn-resolver, authz-resolver, mini-chat):
 
-1. **SDK crate** defines a plugin trait (e.g., `AuthNResolverPluginClient`) and a GTS spec type (e.g.,
+1. **SDK crate** defines a plugin trait (e.g., `AuthNResolverPluginBackend`) and a GTS spec type (e.g.,
    `AuthNResolverPluginSpecV1`).
 2. **Plugin gear** registers itself with types-registry via `BaseToolkitPluginV1<SpecV1>` (vendor, priority,
    properties) and registers `Arc<dyn PluginTrait>` on ClientHub via
@@ -964,10 +986,10 @@ The approach makes ClientHub scoped resolution transport-transparent:
 
 Key design decisions:
 
-1. **`#[toolkit::plugin(trait = AuthNResolverPluginClient)]` macro** generates:
+1. **`#[toolkit::plugin(trait = AuthNResolverPluginBackend)]` macro** generates:
     - **Server side**: REST (or gRPC) endpoints for each trait method. Plugin author implements the trait; the macro
       wraps it with HTTP handlers.
-    - **Client side**: `RemoteAuthNResolverPluginClient` struct implementing `AuthNResolverPluginClient` that calls the
+    - **Client side**: `RemoteAuthNResolverPluginBackend` struct implementing `AuthNResolverPluginBackend` that calls the
       remote endpoints via `toolkit-http`, with SecurityContext propagation.
     - **Wiring**: `wire_plugin_client(hub, gts_id, endpoint)` that registers the remote client on ClientHub scoped.
 
@@ -1017,7 +1039,7 @@ Key design decisions:
 | Method | Path               | Description                                  | Response                                                             | Stability |
 |--------|--------------------|----------------------------------------------|----------------------------------------------------------------------|-----------|
 | `GET`  | `/healthz`         | Liveness probe — process is up               | `200` + plain text body `ok` (from listener bind, before `start()`)    | stable    |
-| `GET`  | `/readyz`          | Readiness probe — remote consumed deps resolved **and** gear healthcheck reports `Healthy` or `Degraded` | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
+| `GET`  | `/readyz`          | Readiness probe — startup complete, discovery resolved, health acceptable and no drain | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
 | `GET`  | `/health`          | Diagnostic health report                     | `200`/`503` + full `HealthcheckReport` JSON (`status` + `components`) | stable    |
 | `GET`  | `/.well-known/openapi.json` | Gear's OpenAPI spec (canonical discovery path; fetched by the service directory at registration) | `200` + JSON                                                         | stable    |
 | `*`    | `/{gear-routes}` | Gear-specific routes from OperationBuilder | per-gear                                                           |
@@ -1107,7 +1129,7 @@ and no bespoke gateway admin API is needed. Notes:
 | service-discovery   | DirectoryClient SDK              | Service registration and discovery for OoP gears     |
 | grpc-hub              | gRPC server hosting              | Hosts DirectoryService gRPC endpoint                   |
 | api-gateway           | ToolKitGatewayProvider (internal) | Reverse-proxy routes for OoP gear public APIs        |
-| authn-resolver        | AuthNResolverClient SDK          | JWT validation at gateway edge                         |
+| authn-resolver        | AuthNResolverApi SDK             | Bearer validation at the edge and at every OoP hop     |
 | toolkit-http           | HttpClient                       | Transport for generated REST clients and gateway proxy |
 | toolkit-security       | SecurityContext                  | Auth context propagation                               |
 | toolkit-transport-grpc | gRPC channel, `attach_bearer`, `InternalAuthGrpcLayer` | gRPC transport (directory, opt-in contracts); `x-secctx-bin` helpers are in-process only (§ 3.11) |
@@ -1212,8 +1234,8 @@ sequenceDiagram
     participant Edge as api-gateway edge<br/>(GatewayProvider)
 
     Host->>Worker: spawn process (config: listen addr, directory endpoint)
-    Worker->>Worker: init gear, build Axum router
     Worker->>Worker: start HTTP server (/healthz=200, /readyz=503)
+    Worker->>Worker: init gears, wire #[consumes] clients, post_init, start
     Note over Worker: HTTP server up immediately.<br/>Liveness OK, Readiness NOT READY.
 
     par Background: self-registration (retry with backoff)
@@ -1226,18 +1248,18 @@ sequenceDiagram
                 Dir-->>Worker: OK
             end
         end
-    and Background: resolve deps
-        loop For each remote consumed dep without a static address
+    and Background: readiness probe of remote bindings
+        loop For each discovery-bound remote dependency
             Worker->>Dir: ResolveRestService(dep_name)
             alt dep not yet registered
                 Dir-->>Worker: not found
                 Worker->>Worker: backoff, retry
             else resolved
                 Dir-->>Worker: ServiceEndpoint { rest_url }
-                Worker->>Worker: mark dep resolved
+                Worker->>Worker: mark dependency resolved
             end
         end
-        Note over Worker: All deps resolved →<br/>/readyz=200, accepting traffic
+        Note over Worker: Discovery complete → re-evaluate startup,<br/>health and drain before reporting ready
     and Background: heartbeat
         loop Periodic
             Worker->>Dir: Heartbeat(instance_id)
@@ -1263,10 +1285,10 @@ sequenceDiagram
 
 **Description**: Flight Control spawns an OoP gear. The ToolKit runtime starts the HTTP server immediately (liveness
 OK), then runs three background tasks managed entirely by the runtime: (1) self-registration with the DirectoryService
-(REST endpoint + OpenAPI spec) via retry with exponential backoff, (2) dependency resolution by polling DirectoryService
-for each remote consumed dependency without a static address (its client was wired at start-up and resolves per call), (3)
-heartbeat. Readiness becomes OK only when all remote deps are resolved. Gear code does not participate in any of this —
-the developer only declares `#[toolkit::consumes]`. **Route exposure is decoupled from the worker**: the api-gateway edge independently polls `ListAllInstances` and
+(REST endpoint + OpenAPI hash) via retry with exponential backoff, (2) a readiness probe for each discovery-bound
+remote dependency (the proxies are already installed and resolve per call), (3) heartbeat. Readiness
+also requires completed startup, acceptable health and no active drain. Local and static bindings need no discovery probe. Gear code does not
+participate — the developer only declares `#[toolkit::consumes]`. **Route exposure is decoupled from the worker**: the api-gateway edge independently polls `ListAllInstances` and
 drives its `GatewayProvider` to register/prune reverse-proxy routes, so a worker never calls the gateway directly and
 route withdrawal happens on the edge's next poll after `DeregisterInstance`.
 
@@ -1286,34 +1308,34 @@ sequenceDiagram
     participant GWP as GatewayProvider (Kong)
 
     K8s->>Pod: schedule pod
-    Pod->>Pod: init gear, build Axum router
     Pod->>Pod: start HTTP server on :8080<br/>(/healthz=200, /readyz=503)
     Note over Pod: k8s liveness probe passes immediately
+    Pod->>Pod: init gears, wire #[consumes] clients, post_init, start
 
     par Background: self-registration
         loop Until registered
-            Pod->>Dir: RegisterInstance(name, rest_endpoint, openapi)
+            Pod->>Dir: RegisterInstance(name, rest_endpoint, openapi_spec_hash)
             Dir-->>Pod: OK (or retry if Flight Control not yet up)
         end
         Pod->>GWP: register_routes(gear, openapi, svc_url)
         GWP->>GWP: Kong Admin API → create route/service
-    and Background: resolve deps
-        loop For each remote consumed dep without a static address
+    and Background: readiness probe of remote bindings
+        loop For each discovery-bound remote dependency
             Pod->>Dir: ResolveRestService(dep)
             Dir-->>Pod: ServiceEndpoint (or retry)
-            Pod->>Pod: mark dep resolved
+            Pod->>Pod: mark dependency resolved
         end
-        Note over Pod: All deps resolved →<br/>/readyz=200
+        Note over Pod: Discovery complete → re-evaluate startup,<br/>health and drain before reporting ready
     end
 
     Note over Pod: k8s readiness probe passes →<br/>pod receives traffic via k8s Service
 ```
 
 **Description**: In K8s, the pod starts its HTTP server immediately — liveness probe passes, but readiness probe returns
-503 until all remote consumed dependencies are resolved. The ToolKit runtime handles self-registration with Flight Control and dependency
-resolution in the background. K8s DNS provides base service discovery; DirectoryService adds gear metadata (REST
-endpoints, OpenAPI specs). The pod starts receiving traffic only after readiness passes. No init containers, no
-deployment ordering — all pods can be scheduled simultaneously.
+503 during startup, while discovery targets remain unresolved, when health is unhealthy or during drain.
+ToolKit handles registration and discovery in the background. The normal Kubernetes Service sends traffic
+to ready endpoints. Direct callers may reach a pod earlier. When no serving instance exists, Directory may
+return a `Registered` instance or a `Quarantined` instance during the lease grace period. Handlers must guard their own domain prerequisites.
 
 > **Variant shown: external gateway (Kong, P2).** This diagram illustrates the *external-gateway* path, where a
 > `KongGatewayProvider` adapter is driven directly to push routes to the Kong Admin API. For the **embedded-edge**
@@ -1412,8 +1434,8 @@ service discovery state. Persistence and replication are decided in
 ```
 
 - Flight Control runs selected core gears: gears in the system gear group and its application AuthN resolver/plugin. Core gears are all gears under `gears/system/`; only the `system` capability selects the early startup group.
-- OoP gears are separate processes on the same host (loopback TCP) or on other hosts (TCP; mTLS is not built). The
-  transport of each call is in § 3.11.
+- OoP gears are separate processes on the same host (loopback TCP, see § 3.11) or remote hosts (TCP). Native TLS, mesh support and a
+  secure profile are proposed in ADR-0013 and are not on main.
 - api-gateway reverse-proxies public OoP routes via `ToolKitGatewayProvider`.
 - DirectoryService tracks all gear endpoints.
 
@@ -1465,7 +1487,7 @@ spawns, as Kubernetes does for pods in Profile 3:
 - Each gear is an independent k8s Deployment + Service.
 - Public API ingress follows the edge mode (§ 3.10): **Mode A** keeps the built-in api-gateway (in the platform pod) as the edge; **Mode B** uses an external gateway (Kong, Tyk, Envoy).
 - k8s DNS provides service discovery; DirectoryService is optional for metadata.
-- The minimal Flight Control control-plane unit (service-discovery, grpc-hub, types-registry, api-gateway, authn-resolver) runs as the platform pod (see § Flight Control Composition). The AuthZ plane (authz-resolver + its trust-coupled chain tenant-resolver + resource-group, kept together in one unit) runs as its own pod and serves `/evaluate` via directory resolution. Higher-level platform services (account-management, credstore) run as their own pods; account-management remains trust-coupled to the AuthZ plane until `am.system` migrates to S2S credentials.
+- The minimal Flight Control control-plane unit (service-discovery, grpc-hub, types-registry, api-gateway, optional authn-resolver) runs as the platform pod (see § Flight Control Composition). The AuthZ plane (authz-resolver + its trust-coupled chain tenant-resolver + resource-group, kept together in one unit) runs as its own pod and serves `/evaluate` via directory resolution. Higher-level platform services (account-management, credstore) run as their own pods; account-management remains trust-coupled to the AuthZ plane until `am.system` migrates to S2S credentials.
 
 > **Amended by [ADR-0009 (Instance-Addressable Discovery)](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md)** for role-split / sharded gears:
 > - *"Each gear is an independent Deployment + Service"* holds for a single-role gear, but a gear running in differentiated **roles** or **sharded** maps to *multiple* role-qualified names — hence *multiple* Deployments/StatefulSets and *multiple* Services, one per role-name — not a single Service in front of the whole gear. Shard-targeted role-names advertise a **per-instance-addressable** endpoint (not a shared VIP); the workload mechanism (`StatefulSet` + headless Service or a self-registering `Deployment`) is the gear developer's choice.
@@ -1884,7 +1906,7 @@ platform credential). Other documents link here instead of repeating it.
 
 | # | Scenario | Transport | Auth plane and credential | Where it is built |
 |---|----------|-----------|---------------------------|-------------------|
-| 1 | Provider and consumer in one process (Profile 1, or a co-located pair in any profile) | Direct Rust call through `ClientHub`. `#[toolkit::provides]` registers the `local` implementation, and `#[toolkit::consumes]` takes it when it is in the hub | No wire. The caller's `SecurityContext` is passed as a value; the process boundary is the trust root | Proxy-wiring phase, `libs/toolkit/src/runtime/host_runtime.rs` |
+| 1 | Provider and consumer in one process (Profile 1, or a co-located pair in any profile) | Direct Rust call through `ClientHub` when the provider explicitly registers its local implementation. A provider-side transport override instead uses the selected network path | For direct calls, the caller's `SecurityContext` is passed as a value; the process boundary is the trust root | Proxy-wiring phase, `libs/toolkit/src/runtime/host_runtime.rs` |
 | 2 | Profile 2 child on the same host (a gear marked `runtime.type: oop`, spawned by the host) | Gear to gear: REST over loopback TCP to the child's `oop_http.listen_addr`. Child to directory: gRPC over loopback TCP to the host's grpc-hub, address passed in `TOOLKIT_DIRECTORY_ENDPOINT`. Neither the gRPC channel nor the edge forwarder can dial a Unix domain socket, so a `uds://` hub serves callers in its own process only | Tenant plane as in row 3; platform plane as in row 6, with `shared_secret`. A loopback hub may run without `internal_auth`, and then any local process can register. The Profile 2 bootstrap token of ADR-0006 is not built | `libs/toolkit/src/backends/local.rs`, `run_oop_spawn_phase` (`host_runtime.rs`); the child boots with `run_oop_with_options`; `config/oop-hello.yaml` sets `allow_loopback_advertise: true` |
 | 3 | Gear to gear across processes or nodes, found through the directory (a standalone OoP unit, multi-node Profile 2, Profile 3) | REST. `#[toolkit::consumes]` wires the generated `<Contract>RestResolvingClient`, which resolves the provider per call through a cached resolver (`DirectoryEndpointResolver`: `ResolveRestService` answers kept for `TTL`, 1500 ms; an entry is dropped when the circuit breaker sees the endpoint fail, contract-binding ADR-0004); `clients.consumes.<dep>.endpoint` pins a static address instead | Tenant plane. The generated client sends only `Authorization: Bearer`. The provider's `security_context_middleware` re-validates it with the process's `BearerAuthenticator` (`AuthNResolverBearerAuthenticator` over the in-process AuthN resolver) and rebuilds the `SecurityContext`. A provider that declares tenant routes and has no authenticator refuses to start (`check_route_auth`), unless `oop_http.auth_disabled` is set (`TenantPlane::Disabled`): every tenant route then runs as the default tenant without a bearer. Development only, never production | `#[toolkit::rest_contract]`, `#[toolkit::consumes]`; `examples/toolkit/api-contracts/` (`api-contracts-consumer`, `config/oop-api-contracts-consumer.yaml`) |
 | 4 | Edge to gear (built-in api-gateway: Profile 2, Profile 3 Mode A) | HTTP reverse proxy. api-gateway reads instances with `ListAllInstances` and proxies the routes registered with `.exposed()` (`ToolKitGatewayProvider`, `Forwarder`); routes are internal by default. In Mode B an external gateway routes to the gear's Service | Tenant plane. The edge validates the bearer through authn-resolver and forwards `Authorization` unchanged; the gear re-validates it. The forwarder strips a client-supplied `x-toolkit-internal-token` | `gears/system/api-gateway/src/proxy.rs`, `libs/toolkit-gateway/src/forward.rs`; § 3.10 |
@@ -1923,25 +1945,29 @@ The flow for REST clients:
    over `toolkit_http::HttpClient`: each method maps to an HTTP call, forwards the bearer token via
    `attach_bearer_http`, and maps non-2xx responses to Problem Details.
 
-3. **ClientHub wiring**: `#[toolkit::provides]` registers the in-process implementation; a consumer declared with
-   `#[toolkit::consumes]` gets it when it is in the process, and otherwise the generated resolving client, which resolves
-   the provider per call through a cached DirectoryService resolver (1500 ms TTL, entry dropped on an endpoint failure;
-   [contract-binding ADR-0004](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)). The
-   transport of each scenario is in § 3.11.
+3. **ClientHub wiring**: the runtime wires remaining application contracts after application `init` —
+    - **Provider registration**: the registered implementation or provider-selected transport client.
+    - **Remote provider**: a per-owner `RestXxxClient` that resolves the base URL through DirectoryService on each call,
+      or uses a static `gears.<owner>.clients.consumes.<dep>.endpoint` override.
+
+See [consumer wiring](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#runtime-integration) and the [transport matrix](#311-transport-per-scenario).
 
 ### SecurityContext Reconstruction
 
-The OoP middleware extracts the bearer token from the `Authorization` header and re-validates it via
-`AuthNResolverClient::authenticate()`, which returns a fully-populated `SecurityContext` (including the bearer token).
-There is no `x-secctx-bin` envelope on the HTTP path.
+The OoP middleware extracts the bearer token from the `Authorization` header and re-validates it via the host's
+`DynBearerAuthenticator`: the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`, which returns a fully
+populated `SecurityContext` (its bearer is the presented token, or the plugin's `access_token` when it exchanged one).
+A host with the resolver gear gets the adapter from the resolver's `init`; a host without one publishes it over its
+`#[toolkit::consumes]` client (`publish_bearer_authenticator`, in a gear's `post_init`), and the runtime reads it after
+the `start` phase. There is no `x-secctx-bin` envelope on the HTTP path.
 
 ```rust
-use toolkit_security::SecurityContext;
+use toolkit_security::{AuthNError, DynBearerAuthenticator, SecurityContext};
 
-// Tenant-plane reconstruction: re-validate the JWT at every hop.
+// Tenant-plane reconstruction: re-validate the bearer at every hop.
 async fn secctx_from_request(
     headers: &HeaderMap,
-    authn: &AuthNResolverClient,
+    authn: &DynBearerAuthenticator,
 ) -> Result<SecurityContext, SecurityContextHttpError> {
     let token = headers
         .get("authorization")
@@ -1949,12 +1975,15 @@ async fn secctx_from_request(
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(SecurityContextHttpError::MissingAuth)?;
 
-    // Signature + claims check, JWKS-cached (~0.5 ms on hit). Returns a fully
-    // populated SecurityContext, so no post-deserialization bearer-token merge.
-    authn
-        .authenticate(token)
-        .await
-        .map_err(|_| SecurityContextHttpError::Unauthorized)
+    // Signature + claims check (JWKS-cached in process; a remote resolver call
+    // unless the SDK cache answers). Returns a fully populated SecurityContext,
+    // so no post-deserialization bearer-token merge. An unavailable backend is
+    // a 503, never a 401 and never anonymous.
+    authn.authenticate(token).await.map_err(|err| match err {
+        AuthNError::InvalidToken => SecurityContextHttpError::Unauthorized,
+        AuthNError::Unavailable => SecurityContextHttpError::Unavailable,
+        _ => SecurityContextHttpError::Internal,
+    })
 }
 
 fn attach_bearer_http(request: &mut Request, secctx: &SecurityContext) -> Result<()> {
@@ -1969,8 +1998,8 @@ fn attach_bearer_http(request: &mut Request, secctx: &SecurityContext) -> Result
 
 ### SecurityContext API Gap
 
-On the HTTP path this is irrelevant: the OoP middleware obtains `SecurityContext` from
-`AuthNResolverClient::authenticate()`, which already populates the bearer token. The gap applies only to the
+On the HTTP path this is irrelevant: the OoP middleware obtains `SecurityContext` from the bearer authenticator, which
+already populates the bearer token. The gap applies only to the
 in-process gRPC `decode_bin` path.
 
 The current `SecurityContext` struct has private fields and exposes `bearer_token()` as a getter only. There is no
@@ -1997,7 +2026,7 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 | grpc-hub | gRPC transport for the directory + platform-plane RPCs | Stateless. | Hosts the DirectoryService gRPC endpoint. |
 | api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) on one HTTP server | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. |
 | types-registry | GTS catalogue | Database-backed admission and reads; the legacy in-memory catalogue remains during migration. | System startup prepares registry seeds; application GTS publication waits for admission before application `init`. Legacy finalization runs after application `init`. |
-| authn-resolver | Edge JWT validation (bearer token → tenant `SecurityContext`) | No DB; JWKS cache only. | Stateless. Runs at the edge here and also embeds in each OoP pod for per-hop re-validation. |
+| authn-resolver (optional) | Edge bearer validation | In-memory plugin caches | A linked resolver serves the gateway locally and can serve workers remotely. Without a linked resolver, the gateway discovers a dedicated resolver through the directory. |
 
 ##### One directory per installation
 

@@ -98,14 +98,14 @@ Each of those points is now an explicit choice: `on_panic`, the bulkhead backoff
 |---|---|
 | `WorkerAction`, `Directive` | One pass of work, and what happens next: `Proceed` (more to do), `Idle` (wait for a wakeup), `Sleep(d)` (wait up to `d`) |
 | `WorkerBuilder`, `WorkerTask` | Assemble a worker from an action and its policies; `run()` is the loop |
-| `poker`, `Signal`, `Arc<Notify>` | Wakeup sources: a timer, a set of subjects, a bare event |
+| `poker`, `Signal`, `Arc<Notify>` | Wakeup sources: a timer, a set of subjects, a bare event. Attach one with `notifier()` to wake both `Idle` and `Sleep`, or with `idle_notifier()` to wake only `Idle` (a safety-net timer that must not cut a retry backoff short) |
 | `PacingConfig` | Delay between back-to-back passes while the action returns `Proceed` |
 | `Bulkhead`, `ConcurrencyLimit`, `BackoffConfig` | A permit per pass from a shared pool, and an error backoff floor |
 | `PanicPolicy` | Whether a panicking pass ends the worker or counts as one more failure |
 | `TaskSet`, `stop_deadline`, `DEFAULT_STOP_GRACE` | Named tasks under one token, joined on shutdown; the bound on a pass still running at cancellation |
 | `WorkerListener`, `TracingListener` | Lifecycle hooks for metrics and logs |
 
-A worker starts idle: its first pass runs on its first wakeup, not at spawn. A worker with no notifier never runs. After an error it also goes idle, so the retry needs a wakeup too - usually a timer.
+A worker starts idle: its first pass runs on its first wakeup, not at spawn. A worker with no notifier of either kind never runs. After an error it also goes idle, so the retry needs a wakeup too - usually a timer.
 
 ## Examples
 

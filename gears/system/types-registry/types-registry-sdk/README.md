@@ -56,9 +56,13 @@ without the registry in its process declares, beside `#[toolkit::gear]`:
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 ```
 
-with this SDK's `rest-client` feature. Where the registry is linked, its local clients win;
-elsewhere the resolving clients are wired after every `init`, so a remote consumer cannot
-call the registry from its own `init()`.
+with this SDK's `rest-client` feature. Where the registry is linked, its local clients win.
+Elsewhere an application consumer cannot assume that a remote registry client is wired by
+its own `init()`: the host wires it before the publication barrier when a gear of the host has
+documents to publish through `gts_publication(...)`, and after every `init` otherwise. Even a
+resolved client handle does not make the registry reachable. Bind plugin clients from the
+admitted manifest in `init` (`GearCtx::gts_publication_manifest()`) and send registry
+requests from `serve` or on first use.
 
 The `otel` feature adds trace propagation and RED client metrics to both clients.
 
@@ -132,76 +136,135 @@ configs and `make e2e-am-remote` are deferred to T41. See [the P0 spec](../docs/
 
 ## Publishing from a gear
 
-A gear publishes the documents it owns from its own `init()` through the in-process
-platform API, then reads them back. Its `Cargo.toml` depends on this SDK and on the
-registry gear crate, `cf-gears-types-registry`: `deps = [types_registry]` re-exports that
-crate to keep its registration linked, and orders the two `init()` calls.
+A gear publishes the GTS Type Schemas and Instances it declares with `gts_publication(...)`
+on `#[toolkit::gear]`. The host admits them during application preparation, after the
+system group serves and before any application `init`. Publishers run concurrently, so a
+publisher may depend on another gear's documents. When a publication is refused, runs out
+of budget or its publisher panics, the host stops the started gears and returns
+`ApplicationGroupNotStarted` for the supervisor to restart; no application `init` runs.
+The deployment job `publish-gts` publishes the same documents without initializing gears.
 
-Ordinary gears can omit the registry dependency: the registry initializes in the system gear group first.
-The host must then link a database-backed registry or consumer init fails.
-This consumer-migration branch moves
-AM and AuthZ/TR publishers onto this local-only path. AM request-path reads use
-`TypesRegistryApi` with the caller’s context; `AuthN` plugins consume the platform
-contract and publish in `post_init`. T41/T42 retain full remote publication and
-readiness work; the remaining legacy consumers move in T38.
+```rust,ignore
+#[toolkit::gear(
+    name = "my-gear",
+    gts_publication(
+        crates = [crate, my_gear_sdk],      // crates with `declare_gts_inventory!()`
+        entities = Self::configured,        // optional: config-only documents
+    ),
+)]
+pub struct MyGear { /* ... */ }
+```
+
+During the transition, every declaration of a crate listed in `crates` must reach the
+crate's local collector. Declare new Type Schemas and Instances with
+`toolkit_gts::local::{gts_type_schema, gts_instance, gts_instance_raw}`; a few SDKs still
+submit some schemas to both inventories by hand until they move to those macros.
+A root-macro declaration that reaches only the global inventory fails the gear's manifest,
+naming it, and the host does not start. A manual submission gets no such check: cover it
+with a test that the gear's manifest contains it.
+
+`init` uses `GearCtx::gts_publication_manifest()` to bind plugin clients from declared instances
+after admission. The returned `GtsManifest` holds publisher name/version and authored
+GTS Type Schemas and Instances; it is a `ToolKit` data structure, not a GTS entity.
+The gear crate depends on this SDK, as `types_registry_sdk`, with the `rest-client` feature.
+See [GTS publication by gears](../docs/DESIGN.md#inventory-and-startup-reconciliation).
+
+A publishing gear needs no dependency on the registry gear; the SDK alone admits nothing.
+An embedded registry admits locally only in its default `full` mode with a database. The host
+refuses to start when a publication targets an embedded registry that advertises itself but
+lacks the contract; one in `mode: legacy_only` does not advertise, so publication goes to a
+remote registry. A `system` gear cannot use `gts_publication(...)`:
+the system group initializes before the barrier. The registry admits its linked declarations
+at its own `init` (see **Local API availability** below).
+
+Startup gives each publication a 120-second budget by default; a deployment job supplies its
+absolute deadline instead, shared by every publisher. Each publishing gear can set its own policy under
+`gears.<gear>.config.gts_publication` (hidden from the gear's typed configuration):
+
+```yaml
+gears:
+  account-management:
+    config:
+      gts_publication:
+        timeout: "120s"          # replaces the startup budget, caps a deployment deadline
+        retry_backoff: "1s"
+        retry_backoff_max: "30s"
+        batch_size: 100
+```
+
+A `timeout` replaces the 120-second startup budget, longer or shorter, and caps a deployment
+job's deadline. Without it, startup keeps 120 seconds and the deployment deadline applies even
+when longer. Unknown fields, wrong types, zero values,
+`retry_backoff_max < retry_backoff` and a `timeout` above 10 minutes (the same on every OS, and the same
+maximum as the `publish-gts` deadline) fail startup before any publication writes, naming the
+gear and the config path. The policy applies per publication, alike for a local and a
+remote registry; the registry client's URL, HTTP timeout and retries stay in
+`clients.consumes.types-registry`. Publication reuses the gear's own client view and settings.
+Deployment jobs use the same validation and tuning; `--registry` changes only the endpoint
+and must respect `require_tls`. Custom `publisher = ...` adapters provide
+the same `Publication` shape: `from_manifest(registry, name, version, &[(GtsId, JsonDocument)])`,
+`deadline(Option<tokio::time::Instant>)`, `timeout(Option<Duration>)`,
+`retry_backoff(Duration, Duration)`, `batch_size(NonZeroUsize)`,
+`on_pending(FnMut(&impl Display) + Send)` and `publish(cancel)`; see
+`toolkit::gts_publication`.
+
+### Publishing at run time (`Publication`)
+
+`gts_publication(...)` drives `publication::Publication`. Call it directly only for documents
+a gear produces while it runs, through the platform API, then read them back:
 
 ```rust,no_run
-# // This doctest cannot depend on the registry gear; stand the SDK in for it.
-# pub extern crate types_registry_sdk as types_registry;
-use toolkit::{Gear, GearCtx};
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{
     EntityField, FieldSelection, GtsId, GtsTypeId, Origin, PlatformTypesRegistryApi,
     PlatformTypesRegistryApiExt, Projection, Publication, PublisherContext, ReadOptions,
 };
 
-// `deps` makes this gear's `init()` run after the registry's.
-#[toolkit::gear(name = "example-events", deps = [types_registry])]
-#[derive(Default)]
-pub struct ExampleEvents;
+async fn publish_user_created(
+    // From `ctx.client_hub().get::<dyn PlatformTypesRegistryApi>()`.
+    registry: &Arc<dyn PlatformTypesRegistryApi>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let platform = PlatformSecurityContext::outbound_marker();
+    let publisher = PublisherContext {
+        name: "example-events".to_owned(),
+        // Evaluated in the publishing gear, not in the SDK.
+        version: env!("CARGO_PKG_VERSION").parse()?,
+    };
+    let desired = [(
+        GtsId::try_new("gts.cf.example.events.user_created.v1~")?,
+        serde_json::json!({
+            "$id": "gts://gts.cf.example.events.user_created.v1~",
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object"
+        }),
+    )];
+    // Returns only once every desired document is admitted or already up to date.
+    Publication::new(registry.as_ref(), publisher, desired)
+        .publish(cancel)
+        .await?;
 
-#[async_trait::async_trait]
-impl Gear for ExampleEvents {
-    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        // Fails when the registry has no database bound: there is no fallback.
-        let registry = ctx.client_hub().get::<dyn PlatformTypesRegistryApi>()?;
-        let platform = PlatformSecurityContext::outbound_marker();
-        let publisher = PublisherContext {
-            name: "example-events".to_owned(),
-            version: env!("CARGO_PKG_VERSION").parse()?,
-        };
-        let desired = [(
-            GtsId::try_new("gts.cf.example.events.user_created.v1~")?,
-            serde_json::json!({
-                "$id": "gts://gts.cf.example.events.user_created.v1~",
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "type": "object"
-            }),
-        )];
-        // Returns only once every desired document is admitted or already up to date.
-        Publication::new(registry.as_ref(), publisher, desired)
-            .publish(ctx.cancellation_token())
-            .await?;
-
-        let type_id = GtsTypeId::try_new("gts.cf.example.events.user_created.v1~")?;
-        let read = registry
-            .get_type_schema(
-                &platform,
-                &type_id,
-                ReadOptions {
-                    projection: Projection::Select(FieldSelection::with(&[
-                        EntityField::Content,
-                        EntityField::Origin,
-                    ])),
-                    ..ReadOptions::default()
-                },
-            )
-            .await?;
-        if let Some(Origin::Managed { resource_version, .. }) = read.origin {
-            tracing::info!(resource_version, "user_created is published");
-        }
-        Ok(())
+    let type_id = GtsTypeId::try_new("gts.cf.example.events.user_created.v1~")?;
+    let read = registry
+        .get_type_schema(
+            &platform,
+            &type_id,
+            ReadOptions {
+                projection: Projection::Select(FieldSelection::with(&[
+                    EntityField::Content,
+                    EntityField::Origin,
+                ])),
+                ..ReadOptions::default()
+            },
+        )
+        .await?;
+    if let Some(Origin::Managed { resource_version, .. }) = read.origin {
+        tracing::info!(resource_version, "user_created is published");
     }
+    Ok(())
 }
 ```
 
@@ -245,55 +308,6 @@ later changes are left alone. Rejections and call-level refusals stop retries;
 cancellation returns `Cancelled`. Budget expiry reports `deadline`, retaining each
 identifier's last known cause. Accepted writes continue after the caller stops waiting.
 
-`#[toolkit::gear(..., gts_publication(...))]` publishes through `publication::Publication`
-during application preparation, before any application `init`. Ordinary startup uses a
-120-second budget; a deployment job supplies its absolute deadline instead, shared by every
-publisher. Each publishing gear can set its own policy under
-`gears.<gear>.config.gts_publication` (hidden from the gear's typed configuration):
-
-```yaml
-gears:
-  account-management:
-    config:
-      gts_publication:
-        timeout: "120s"          # caps startup and deployment budgets; default: no cap
-        retry_backoff: "1s"
-        retry_backoff_max: "30s"
-        batch_size: 100
-```
-
-Without `timeout`, startup keeps the 120-second default and a deployment job's deadline
-replaces it, even when longer. Unknown fields, wrong types, zero values,
-`retry_backoff_max < retry_backoff` and a `timeout` above 10 minutes (the same on every OS, and the same
-maximum as the `publish-gts` deadline) fail startup before any publication writes, naming the
-gear and the config path. The policy applies per publication, alike for a local and a
-remote registry; the registry client's URL, HTTP timeout and retries stay in
-`clients.consumes.types-registry`. Publication reuses the gear's own client view and settings.
-Deployment jobs use the same validation and tuning; `--registry` changes only the endpoint
-and must respect `require_tls`. Custom `publisher = ...` adapters provide
-the same `Publication` shape: `from_manifest(registry, name, version, &[(GtsId, JsonDocument)])`,
-`deadline(Option<tokio::time::Instant>)`, `timeout(Option<Duration>)`,
-`retry_backoff(Duration, Duration)`, `batch_size(NonZeroUsize)`,
-`on_pending(FnMut(&impl Display) + Send)` and `publish(cancel)`; see
-`toolkit::gts_publication`.
-
-```rust,ignore
-#[toolkit::gear(
-    name = "my-gear",
-    gts_publication(
-        crates = [crate, my_gear_sdk],      // crates with `declare_gts_inventory!()`
-        entities = Self::configured,        // optional: config-only documents
-    ),
-)]
-pub struct MyGear { /* ... */ }
-```
-
-`init` uses `GearCtx::gts_publication_manifest()` to bind plugin clients from declared instances
-after admission. The returned `GtsManifest` holds publisher name/version and authored
-GTS Type Schemas and Instances; it is a `ToolKit` data structure, not a GTS entity.
-The gear crate depends on this SDK, as `types_registry_sdk`, with the `rest-client` feature.
-See [GTS publication by gears](../docs/DESIGN.md#inventory-and-startup-reconciliation).
-
 The examples use vendor `cf`, the only one a registry admits without configuration. Another
 vendor needs a `registration_policy` entry for its region in the registry's configuration:
 
@@ -306,17 +320,16 @@ gears:
           allowed_vendors: [acme]
 ```
 
-**Local API availability.** Registry init admits linked Type Schemas
-(`#[toolkit_gts::gts_type_schema(..)]`), Instances (`gts_instance!`,
-`gts_instance_raw!`) and configured `entities` before publishing both contracts
-in `ClientHub`. Missing database or failed seeding leaves neither registered;
+**Local API availability.** Registry init seeds every linked declaration from the
+process-wide inventory (Type Schemas and Instances, whichever macro or manual submission put them
+there) and configured `entities`
+before publishing both contracts in `ClientHub`. Missing database or failed seeding leaves neither registered;
 `ClientHub::get` fails without legacy fallback.
 
-- `deps` orders `init()`; remote clients are wired afterwards. AM, the `AuthN`, `AuthZ` and
-  tenant resolvers, and the static `AuthN`, `AuthZ`, TR and `IdP` plugins and the OIDC `AuthN`
-  plugin publish with `gts_publication(...)`; the remaining publishers move in T41/T42.
-- `Publication::publish` above runs in its caller's task; it does not perform the
-  lifecycle migration by itself.
+- When a gear has documents to publish, its registry clients and the registry's application
+  consumers are wired before the barrier, so `gts_publication(...)` works alike against a local and a remote registry.
+- `Publication::publish` runs in its caller's task, without spawning or changing the gear's
+  lifecycle.
 - `PublisherContext` is required but only forwarded/enforced in T44/T45;
   mixed-version publishers have no earlier guarantee.
 - Local clients trust both context types without validation or tenant scope (C2/C6).
@@ -482,12 +495,24 @@ responses stop as `read_failed`. A terminal item rejection stops further passes 
 pass's batches, reporting `rejected` when other identifiers remain pending. A permanent submission
 refusal stops the call immediately:
 `InvalidArgument`, `FailedPrecondition`, `Unauthenticated`, `PermissionDenied`, `NotFound`,
-`AlreadyExists`, `OutOfRange`, `Cancelled`, or `ResourceExhausted` without a quota
-`retry_after_seconds`. A `ResourceExhausted` with that hint resends the same request under the same
-key after at least the longest hint, within the deadline; `Aborted`, `Internal`, `Unknown` and
-`ServiceUnavailable` allow up to three attempts per batch. The canonical category and context
-decide, the same for local and remote clients, never the HTTP status. Unjudged identifiers keep
-earlier outcomes or become `Pending(Skipped)`; accepted writes continue.
+`AlreadyExists`, `OutOfRange` or `Cancelled`. Unjudged identifiers keep earlier outcomes or become
+`Pending(Skipped)`. Accepted writes continue.
+
+Reconciliation uses the canonical category and context for both local and remote clients.
+A gateway can throttle submissions with `ResourceExhausted`. When this error or
+`ServiceUnavailable` carries a retry hint, reconciliation waits at least the indicated number
+of seconds, using the longest hint across quota violations. Cancellation and the overall
+deadline interrupt every wait.
+
+- A failed batch read consumes a pass. A hint can delay the next pass beyond `retry_backoff_max`.
+- A failed submission or poll with a hint replays the same request under the same key
+  without spending the batch's three transport attempts. Positive hints pace these retries
+  without increasing the local backoff.
+- The three-attempt limit covers `Aborted`, `Internal`, `Unknown`, `DeadlineExceeded`,
+  and both `ResourceExhausted` and `ServiceUnavailable` without a hint.
+
+The REST transport applies its own attempt and delay limits first. Reconciliation receives
+the final error with its full retry hint even when the transport capped its own wait.
 
 ## Operations
 

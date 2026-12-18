@@ -3,10 +3,12 @@ use bytes::Bytes;
 
 use crate::domain::error::{Dispatch, DomainError};
 use crate::infra::proxy::headers;
+use crate::infra::proxy::upload_drain::{ClientUpload, UploadDrain};
 use crate::infra::proxy::websocket::{WebSocketBridgeHandle, websocket_bridge};
 use axum::body::Body;
 use axum::extract::{Extension, Request};
 use axum::response::Response;
+use futures_util::StreamExt as _;
 use http::StatusCode;
 use oagw_sdk::api::ErrorSource;
 use oagw_sdk::field;
@@ -99,7 +101,11 @@ async fn proxy(
     // The body is read by the Data Plane; a client gone mid-upload is
     // counted there as `Cancelled`.
     let grant = state.dp.authorize_proxy(ctx, &parts.method).await?;
-    let (proxy_req, on_upgrade) = match granted_request(parts, body, max_body_size) {
+    let GrantedRequest {
+        proxy_req,
+        on_upgrade,
+        upload_drain,
+    } = match granted_request(parts, body, max_body_size) {
         Ok(prepared) => prepared,
         Err(err) => {
             state.dp.reject_granted(grant, &err);
@@ -179,8 +185,24 @@ async fn proxy(
     // Add error source header.
     builder = builder.header("x-oagw-error-source", error_source.as_str());
 
-    // Stream the response body.
-    let body = Body::from_stream(yield_before_error(sdk_body.into_stream()));
+    // The upstream may have answered before the client sent its whole body.
+    // Keep reading that body, or the client's connection closes under its
+    // upload and it may never see this answer. Only for the upstream's own
+    // answer: a request the gateway refused (a rate limit, a body too large)
+    // gets no further reading.
+    let answer = match upload_drain {
+        Some(drain) if error_source == ErrorSource::Upstream => {
+            drain.after_answer(max_body_size, state.stream_shutdown.subscribe())
+        }
+        _ => None,
+    };
+
+    // Stream the response body, which holds `answer` until it ends.
+    let body = Body::from_stream(
+        yield_before_error(sdk_body.into_stream()).inspect(move |_| {
+            let _held = &answer;
+        }),
+    );
 
     let mut response = builder
         .body(body)
@@ -201,19 +223,22 @@ async fn proxy(
     Ok(response)
 }
 
-/// Validate a granted request: the request for the Data Plane, with the
-/// body as a stream, and the upgrade handle of a WebSocket upgrade.
+/// A validated request and what the handler keeps of it.
+struct GrantedRequest {
+    /// The request for the Data Plane, with the body as a stream.
+    proxy_req: http::Request<oagw_sdk::Body>,
+    /// The upgrade handle of a WebSocket upgrade.
+    on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    /// Reads the rest of a streamed HTTP/1.1 body after an early answer.
+    upload_drain: Option<UploadDrain>,
+}
+
+/// Validate a granted request and prepare it for the Data Plane.
 fn granted_request(
     mut parts: http::request::Parts,
     body: Body,
     max_body_size: usize,
-) -> Result<
-    (
-        http::Request<oagw_sdk::Body>,
-        Option<hyper::upgrade::OnUpgrade>,
-    ),
-    DomainError,
-> {
+) -> Result<GrantedRequest, DomainError> {
     // Detect WebSocket upgrade and extract the hyper upgrade handle.
     // This must happen before body consumption — the OnUpgrade future is
     // stored in extensions by hyper and is needed after returning the 101.
@@ -300,16 +325,21 @@ fn granted_request(
     // with the client's `Content-Length`, if any, as its length: hyper has
     // already checked its framing and ends the body there. `max_body_size`
     // is enforced while it streams.
-    let sdk_body = if is_upgrade || axum::body::HttpBody::is_end_stream(&body) {
-        oagw_sdk::Body::Empty
+    let (sdk_body, upload_drain) = if is_upgrade || axum::body::HttpBody::is_end_stream(&body) {
+        (oagw_sdk::Body::Empty, None)
     } else {
         use futures_util::TryStreamExt as _;
         // A failed read here is this client's connection: one that closed
         // or reset is marked so the Data Plane counts it as `Cancelled`.
-        let stream = body
-            .into_data_stream()
-            .map_err(|e| crate::infra::proxy::request_body::client_read_error(Box::new(e)));
-        oagw_sdk::Body::Stream(Box::pin(stream))
+        let (upload, drain) =
+            ClientUpload::new(body, parts.headers.contains_key(http::header::EXPECT));
+        let stream =
+            upload.map_err(|e| crate::infra::proxy::request_body::client_read_error(Box::new(e)));
+        // HTTP/2 needs no drain: the server resets only the stream, after
+        // the answer. An HTTP/1.0 client may need the close to see the
+        // answer's end, so it is not delayed.
+        let drain = (parts.version == http::Version::HTTP_11).then_some(drain);
+        (oagw_sdk::Body::Stream(Box::pin(stream)), drain)
     };
 
     // Strip the proxy prefix from the URI so the DP receives /{alias}/{path}?query.
@@ -325,7 +355,11 @@ fn granted_request(
         instance: path.to_string(),
     })?;
 
-    Ok((http::Request::from_parts(parts, sdk_body), on_upgrade))
+    Ok(GrantedRequest {
+        proxy_req: http::Request::from_parts(parts, sdk_body),
+        on_upgrade,
+        upload_drain,
+    })
 }
 
 /// Passes `body` on, yielding once before an error item.

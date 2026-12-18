@@ -16,14 +16,23 @@ name = "cf_api_contracts_consumer"
 default = []
 # OpenTelemetry runtime and resolved REST client.
 otel = ["toolkit/otel", "api-contracts-sdk/otel"]
-# OoP binary (api-contracts-consumer-oop): bootstrap + embedded authn stack.
+# OoP binary (api-contracts-consumer-oop): bootstrap + embedded authn stack over the
+# platform types registry (found in the directory, never embedded).
 oop_module = [
     "dep:clap",
     "dep:mimalloc",
     "toolkit/bootstrap",
     "dep:authn-resolver",
     "dep:static-authn-plugin",
-    "dep:types-registry",
+]
+# OoP worker WITHOUT a local AuthN resolver (api-contracts-consumer-remote-authn-oop):
+# the authn-bridge gear consumes AuthNResolverApi from a dedicated remote resolver and
+# publishes the tenant bearer authenticator over it; adds GET .../v1/whoami.
+oop_remote_authn = [
+    "dep:clap",
+    "dep:mimalloc",
+    "toolkit/bootstrap",
+    "dep:authn-resolver-sdk",
 ]
 # Kubernetes TokenReview platform-plane auth.
 k8s-auth = ["toolkit/k8s-auth"]
@@ -35,6 +44,11 @@ workspace = true
 name = "api-contracts-consumer-oop"
 path = "src/main.rs"
 required-features = ["oop_module"]
+
+[[bin]]
+name = "api-contracts-consumer-remote-authn-oop"
+path = "src/remote_authn/main.rs"
+required-features = ["oop_remote_authn"]
 
 [dependencies]
 # rest-client for the resolving client `#[toolkit::consumes]` names.
@@ -60,7 +74,8 @@ clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 authn-resolver = { package = "cf-gears-authn-resolver", path = "../../../../gears/system/authn-resolver/authn-resolver", optional = true }
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
-types-registry = { package = "cf-gears-types-registry", path = "../../../../gears/system/types-registry/types-registry", optional = true }
+# `oop_remote_authn`: the consumed contract and its resolving REST client.
+authn-resolver-sdk = { workspace = true, optional = true, features = ["rest-client"] }
 
 [dev-dependencies]
 toolkit = { workspace = true, features = ["test-support"] }
