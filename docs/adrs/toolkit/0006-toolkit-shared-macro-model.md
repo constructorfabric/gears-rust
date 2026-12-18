@@ -1,10 +1,10 @@
 ---
-description: "Let ToolKit and Gearbox read gear and contract attributes with the same Rust library."
+description: "Define each ToolKit attribute once so macros and source tools can use the same typed declaration."
 status: proposed
 date: 2026-12-18
 ---
 
-# Share the ToolKit attribute parser with Gearbox
+# Give ToolKit attributes a reusable Rust model
 
 **ID**: `cpt-toolkit-adr-shared-macro-model`
 
@@ -14,6 +14,8 @@ date: 2026-12-18
 - [Decision Drivers](#decision-drivers)
 - [Considered Options](#considered-options)
 - [Decision Outcome](#decision-outcome)
+  - [What each reader does today](#what-each-reader-does-today)
+  - [How the library works](#how-the-library-works)
   - [Consequences](#consequences)
   - [Confirmation](#confirmation)
 - [Pros and Cons of the Options](#pros-and-cons-of-the-options)
@@ -24,22 +26,15 @@ date: 2026-12-18
 
 ## Context and Problem Statement
 
-[Event Broker](../../../gears/system/event-broker/event-broker/src/module.rs) declares two clients in one attribute.
+ToolKit defines the meaning of its attributes inside two procedural macro crates.
+A Rust tool can use those macros during compilation, but it cannot import their
+parsers as library functions. To inspect a checkout before building it, the tool
+has to work out the rules again.
 
-```rust
-#[toolkit::consumes(contract = [
-    authz_resolver_sdk::AuthZResolverApi(from = "authz-resolver"),
-    types_registry_sdk::PlatformTypesRegistryApi(from = "types-registry"),
-])]
-```
-
-ToolKit generates a client registration for each entry. Gearbox reads the same source
-to plan which gears run together. Its parser expects a single path after `contract =`
-and stops at the opening bracket.
-
-Even when both parsers accept an attribute, they can disagree. A provider can specify
-`transports = [grpc]` and omit the local factory. Gearbox adds `local` to the set.
-It can then plan an in-process call that the provider cannot serve.
+Even within ToolKit, two macros read the same gear declaration. The `gear` macro
+parses the gear name for registration. The `consumes` macro reads it again to
+find the owner's client configuration. Gearbox maintains a third implementation
+to predict which key the runtime will use.
 
 ## Decision Drivers
 
@@ -50,30 +45,56 @@ It can then plan an in-process call that the provider cannot serve.
 
 ## Considered Options
 
-1. Keep two parsers and compare their results in CI.
+1. Keep separate parsers and compare their results in CI.
 2. Build the gears and inspect their runtime registrations.
 3. Share the code that reads and validates declarations.
 
 ## Decision Outcome
 
-Move the existing parsers for `gear`, `contract`, `provides` and `consumes` into
-`libs/toolkit-macro-model`. Publish it as a regular Rust library named
-`cf-gears-toolkit-macro-model`. Both proc-macro crates and Gearbox can depend on it.
+Publish `libs/toolkit-macro-model` as a regular Rust library named
+`cf-gears-toolkit-macro-model`. Give each attribute a typed Rust model that
+both the macro and source tools can read. Start with `gear`, `contract`,
+`provides` and `consumes`.
 
-The library takes Rust syntax trees and returns typed declarations or errors with
-source spans. It has no dependency on the ToolKit runtime or Gearbox. It never
-builds the gear or runs its code.
+### What each reader does today
 
-| Component | Responsibility |
-| --- | --- |
-| `toolkit-macro-model` | Parse arguments, check them against the annotated item, apply defaults and resolve per-contract overrides. |
-| `toolkit-macros` and `toolkit-contract-macros` | Generate Rust code, trait checks and registrations from those declarations. |
-| Gearbox | Find declarations, account for Cargo features and `cfg`, merge the facts with GDL and plan deployment. |
+| Attribute | ToolKit | Gearbox |
+| --- | --- | --- |
+| [`gear`](../../../libs/toolkit-macros/src/lib.rs) | `GearConfig` validates names, capabilities and nested arguments. A lifecycle without an entry uses `serve`. | `GearArgs` parses a subset of the options and rejects `gts_publication(...)`. |
+| [`contract`](../../../libs/toolkit-contract-macros/src/parse.rs) | `parse_trait` derives the kind from the trait name and checks a trailing version marker against the declared version. | `project_contracts` strips the marker and classifies the trait using its own suffix rules. |
+| [`provides`](../../../libs/toolkit-contract-macros/src/provides.rs) | `ProvidesAttr` defaults to local access only when the transport list is omitted. | `project_provides` adds local access even to an explicit gRPC-only list. |
+| [`consumes`](../../../libs/toolkit-contract-macros/src/consumes.rs) | `ConsumesAttr` accepts a list and applies defaults and overrides per client. | `project_consumes` expects one path and discards the transport setting. |
 
-For Event Broker, the library returns two entries. Each has a contract path,
-a provider name and the default client transport, REST. For a provider that
-explicitly lists only gRPC, the library returns only gRPC. Both callers use
-those results directly.
+### How the library works
+
+Move the existing parsers into two modules. The `gear` module owns capabilities,
+lifecycle and GTS publication. The `contract` module owns contract identity,
+providers and consumers. Both follow the same steps.
+
+1. Parse the attribute arguments with `syn` and keep their source spans.
+2. Check the arguments against the annotated item. Return a `syn::Error` at
+   the offending token if a rule fails.
+3. Apply defaults and naming rules. For a list, apply each entry's overrides
+   to the shared settings. Return one typed record per entry.
+
+For example, a contract model carries the trait name, kind and version. A
+consumer record carries the contract path, provider name and client transport.
+Adding support for another attribute means adding its model and checks. Callers
+that already use the other models keep their existing APIs.
+
+[Event Broker](../../../gears/system/event-broker/event-broker/src/module.rs) declares two clients in one attribute.
+
+```rust
+#[toolkit::consumes(contract = [
+    authz_resolver_sdk::AuthZResolverApi(from = "authz-resolver"),
+    types_registry_sdk::PlatformTypesRegistryApi(from = "types-registry"),
+])]
+```
+
+The library returns two consumer records. Their providers are `authz-resolver`
+and `types-registry`. Both use REST by default. The macro generates two
+registrations. Gearbox records two dependencies. Neither caller needs to know
+how the list was written.
 
 Some checks need more than the argument list. For example, ToolKit rejects
 `gts_publication(...)` on a generic gear. The caller passes the annotated item's
@@ -84,6 +105,11 @@ derive the same owner name for the client configuration.
 Keep facts that only one caller needs. For example, the library retains
 `one_per_installation`. Gearbox checks it across processes. The macro has no
 runtime check to generate for it.
+
+The library does no file discovery, macro expansion or code generation. It
+does not load the ToolKit runtime or run the gear. The proc macros generate
+trait checks and registrations. A linter can check one declaration in memory.
+Gearbox finds the files, combines declarations with GDL and plans deployment.
 
 ### Consequences
 
@@ -102,6 +128,9 @@ depend on the build configuration and the Rust compiler.
 
 ### Confirmation
 
+- Parse fixtures in a standalone library test without compiling a gear. Check
+  lifecycle defaults, per-client overrides and the error for `PaymentApiV2`
+  declared as `v1`.
 - Run the existing macro compile tests after each extraction. Check that invalid
   declarations still point to the offending argument.
 - Compare the two provider names Gearbox reads from Event Broker with the
@@ -114,7 +143,7 @@ depend on the build configuration and the Rust compiler.
 ## Pros and Cons of the Options
 
 Separate parsers let the projects release independently, but a comparison test
-only catches cases in its fixtures. Both teams still have to implement each rule.
+only catches cases in its fixtures. Each reader still has to implement every rule it uses.
 
 Runtime registrations show what a particular build contains. They require a
 build first and omit facts such as `one_per_installation`. They are useful for
