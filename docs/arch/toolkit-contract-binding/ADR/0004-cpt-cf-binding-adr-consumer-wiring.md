@@ -18,6 +18,7 @@ date: 2026-06-02
 5. [Pros and Cons of the Options](#pros-and-cons-of-the-options)
 6. [More Information](#more-information)
 7. [Proposed amendment of 2026-12-18](#lazy-contract-bindings)
+   - [Developer experience and migration examples](#developer-experience-and-migration-examples)
 
 ## Context and Problem Statement
 
@@ -665,6 +666,83 @@ Scopes are optional and installed explicitly by composition. Ordinary plans have
 Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
 
 The runtime retains the remote client's TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Scope selection and remote plugin discovery are separate proposals under #6191.
+
+### Developer experience and migration examples
+
+These excerpts compare the existing API with the proposed opt-in path exercised in the prototype.
+
+#### Consumer change in Account Management
+
+**Before.** Account Management lists `authz_resolver` in `deps`. Its `init` needs the AuthZ client to be registered already.
+
+```rust
+let authz = ctx.client_hub().get::<dyn AuthZResolverApi>()?;
+```
+
+**After.** Declare the SDK contract on the gear and acquire a handle in `init`. The diff shows only the AuthZ part of the migration.
+
+```diff
++#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+ #[toolkit::gear(
+     name = "account-management",
+-    deps = [authz_resolver, resource_group, tenant_resolver],
++    deps = [resource_group, tenant_resolver],
+```
+
+```rust
+let authz = ctx.client_hub().bind::<dyn AuthZResolverApi>()?;
+```
+
+Store the handle for protected operations. Acquiring it grants no permissions. If authorization is unavailable, the operation must fail closed.
+
+Keep `authz-resolver-sdk` in the consumer's `Cargo.toml`. Once all direct implementation uses are gone, remove the consumer's dependency on the provider crate. The embedded binary explicitly links AuthZ Resolver. A separate AM worker can omit it. The same call site works in both deployments.
+
+| Composition | Target of a bound handle |
+|---|---|
+| Local provider with default wiring | The provider's registered implementation |
+| Local provider with a `clients.provides` transport override | The provider's registered transport client |
+| Separate process | The consumer's proxy with its own `clients.consumes` settings, using REST or opt-in gRPC when the contract and endpoint support it |
+
+#### Provider change in API Contracts
+
+**Before.** The gear declares both payment contracts with `#[toolkit::provides]` and wires each version in `init`.
+
+```rust
+#[async_trait]
+impl Gear for ApiContracts {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        self.wire_payment_api(ctx).await?;
+        self.wire_payment_api_v2(ctx).await?;
+        tracing::info!("api-contracts initialized");
+        Ok(())
+    }
+}
+```
+
+**After.** Keep both declarations and their factories. HostRuntime invokes the generated wiring after the default hook succeeds.
+
+```rust
+impl Gear for ApiContracts {}
+```
+
+A gear with setup work keeps its `init`. For example, the AM prototype initializes hierarchy state there. The predicate on the gear runs afterwards, so the factory runs only when that state exists.
+
+```rust
+#[toolkit::provides(
+    contract = account_management_sdk::hierarchy::TenantHierarchyReadApi,
+    auto_wire = self.hierarchy_read.get().is_some(),
+    local = self.local_hierarchy_read,
+    transports = [local, rest],
+)]
+```
+
+A disabled contract cannot satisfy a required local binding. During migration, an existing explicit registration by the same owner satisfies the wiring step. Legacy consumers can keep `get()` and their ordering requirements.
+
+#### A cycle across two processes
+
+Suppose A provides `PaymentApi` and consumes `PaymentApiV2`, while B does the reverse. Each stores the peer handle during initialization. Once serving, A can call B and B can call A on independent requests. Neither initializer waits for its peer. An unconditional A → B → A call chain would still recurse.
+
+In the AM prototype, a plugin hosted by Tenant Resolver reads AM's hierarchy through a bound contract. The read handler checks local state without asking Tenant Resolver to resolve the same tenant. When a root is required, guard the read locally until that root is usable.
 
 ### Incremental migration and confirmation
 
