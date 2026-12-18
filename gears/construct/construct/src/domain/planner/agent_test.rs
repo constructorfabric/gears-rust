@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::agent::{AgentMessage, Planner, PlannerCaps};
 use super::test_data::{
-    Answer, SUBJECT, ScriptedModel, TENANT, caps, catalog, done, origin, profile, tool_calls, usage,
+    Answer, SUBJECT, ScriptedModel, TENANT, caps, catalog, done, origin, profile, screen_text,
+    tool_calls, usage,
 };
 use crate::domain::model_client::{Message, ModelError, ModelOutput, ModelResponse, ToolCall};
 use crate::domain::plan::{Change, Origin, Plan, Step};
@@ -315,11 +316,13 @@ async fn a_step_carries_no_more_confidence_than_its_record() {
     let (above, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &candidate).await;
     let (below, _, _) = plan_with(vec![adds(0.5), Ok(done(950))], &candidate).await;
     let (no_cap, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &record()).await;
+    let (seen, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &screen_text()).await;
 
     let confidence = |plan: Option<Plan>| plan.expect("a plan").steps[0].confidence;
     assert_eq!(confidence(above), Some(0.6));
     assert_eq!(confidence(below), Some(0.5));
     assert_eq!(confidence(no_cap), Some(0.9));
+    assert_eq!(confidence(seen), Some(0.7));
 }
 
 #[tokio::test]

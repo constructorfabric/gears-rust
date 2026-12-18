@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use construct_sdk::gts::{CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE};
+use construct_sdk::gts::{CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, SCREEN_TEXT_TYPE};
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
@@ -25,7 +25,15 @@ use crate::domain::subject_settings::SubjectKey;
 
 /// The record types the planner decides on. A mastery record is stored as it is, by its own story, and never reaches
 /// the model.
-const PLANNED_TYPES: [&str; 2] = [CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE];
+const PLANNED_TYPES: [&str; 3] = [
+    CHAT_MESSAGE_TYPE,
+    SCREEN_TEXT_TYPE,
+    ENRICHMENT_FACT_CANDIDATE_TYPE,
+];
+
+/// The record types whose plans only add: a fact candidate is a connector's guess, and a screen text is what the
+/// person saw, not what they said, so neither takes a value away.
+pub(super) const ADDING_TYPES: [&str; 2] = [SCREEN_TEXT_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE];
 
 /// The chat message role of the subject's own messages.
 const USER_ROLE: &str = "user";
@@ -375,7 +383,7 @@ impl Processing {
         let Some(mut plan) = self.planner.plan(ctx, record, profile).await else {
             return Ok(Run::Done);
         };
-        if record.envelope.type_id == ENRICHMENT_FACT_CANDIDATE_TYPE {
+        if ADDING_TYPES.contains(&record.envelope.type_id.as_str()) {
             keep_additions(&mut plan, record);
         }
         if plan.steps.is_empty() {
@@ -681,8 +689,8 @@ fn from_the_subject(record: &ReceivedRecord) -> bool {
             == Some(USER_ROLE)
 }
 
-/// Drops every step of a fact candidate's plan that would remove or replace a value. A candidate only adds, whatever
-/// its claim made the model answer.
+/// Drops every step of a plan of an [`ADDING_TYPES`] record that would remove or replace a value, whatever the record
+/// made the model answer.
 fn keep_additions(plan: &mut Plan, record: &ReceivedRecord) {
     let planned = plan.steps.len();
     plan.steps
@@ -690,10 +698,11 @@ fn keep_additions(plan: &mut Plan, record: &ReceivedRecord) {
     let dropped = planned - plan.steps.len();
     if dropped > 0 {
         tracing::warn!(
-            event = "planner_candidate_steps_dropped",
+            event = "planner_removing_steps_dropped",
             tenant_id = %record.tenant_id,
+            record_type = %record.envelope.type_id,
             dropped,
-            "a fact candidate's plan removed or replaced a value"
+            "a plan of a record that only adds removed or replaced a value"
         );
     }
 }

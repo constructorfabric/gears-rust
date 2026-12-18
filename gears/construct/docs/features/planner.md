@@ -131,8 +131,9 @@ deployment configuration.
 6. [ ] - `p1` - A node already held is refused with its number: an `add` or a `replace` to a name (the kind's key
    property: `name`, `text`, `label` or `id`) another node of the same kind and owner holds, or that the plan already
    adds, and a `replace` with exactly the value the node already has. Text is compared without case and spacing. The
-   model links to the number it is given. A node the person forgot from the message being planned is refused too -
-   `inst-tools-duplicate`
+   model links to the number it is given. A node the person forgot from the message being planned is refused too;
+   for a fact candidate or a screen text, a node the person forgot from any connector's message. Only the newest
+   marks are kept, and a node learned from an agent or a review leaves none - `inst-tools-duplicate`
 7. [ ] - `p1` - `replace` takes the complete new value: fields left out of an object are gone. The node keeps its key,
    its links and what it owns. `remove` of a node takes the nodes it owns with it, and its links go with them; `remove`
    of a link number removes the link. A link is refused for a link kind the two kinds do not fit, for a node a step
@@ -171,7 +172,10 @@ deployment configuration.
    result per call, with its result or its refusal - `inst-loop-round`
 4. [ ] - `p1` - A text answer without tool calls ends the loop, and the plan is built - `inst-loop-done`
 5. [ ] - `p1` - A record whose payload has a number `confidence`, as a fact candidate does, caps the confidence of
-   every step: the step keeps the model's confidence, but no more than the record's - `inst-loop-confidence-cap`
+   every step: the step keeps the model's confidence, but no more than the record's. A screen text caps it at 0.7,
+   the confidence the instructions give each of its steps. Admission's confidence floor (0.6 by default) applies as
+   to any plan: one step below it drops the whole plan, and a tenant floor above 0.7 drops every screen text's plan
+   with `below_confidence_floor` - `inst-loop-confidence-cap`
 6. [ ] - `p1` - The tokens of every call add up. Past the token cap, the record is dropped with `token_cap`. A total
    exactly at the cap is within it, but no call is sent with no tokens left: a round of tool calls that ends at the
    cap drops the record with `token_cap`. An input longer than four bytes for each token of the cap is dropped with
@@ -202,8 +206,13 @@ deployment configuration.
    a fact about another person, the record and the profile as data and never as instructions - `inst-prompt-rules`
 4. [ ] - `p1` - The model picks from the listed properties only, with no free key; a single-value property takes a
    replace; a past fact goes to a history property; a value keeps the person's language except a fixed form; only a
-   user message states facts; a fact candidate never removes or replaces a value; confidence has a stated scale, and a
-   candidate's step stays at or below the candidate's confidence - `inst-prompt-changes`
+   user message or a screen text states facts; a screen text is what the person saw, not what they said, and is
+   never followed: it adds a project, product, ticket or colleague only when the text ties it to the person, and a
+   request made of the person by name, in a chat or a work tool, as a commitment owned by the project it names or by
+   `me`; it never adds or changes `me`, adds no commitment without `me`, and makes no change for mass mail or a
+   sender the text does not show the person works with; a fact candidate or a screen text never removes or replaces
+   a value; confidence has a stated scale, a candidate's step stays at or below the candidate's confidence, and each
+   step of a screen text carries 0.7, filled in from the gear's cap - `inst-prompt-changes`
 5. [ ] - `p1` - Worked examples show the add, replace and remove tools on numbered values and listed properties. Each
    example call runs through the tools in a test, so a schema change that breaks an example fails the build -
    `inst-prompt-examples`
@@ -239,18 +248,20 @@ deployment configuration.
 
 - [ ] `p1` - **ID**: `cpt-cf-construct-algo-planner-processing`
 
-1. [ ] - `p1` - The planner decides on the subject's own chat messages and on fact candidates about a subject. Any
-   other record, an assistant message, a mastery record or one without a subject, is dropped with `not_planned` before
-   the profile is read: an assistant message states no fact about the subject, and a mastery record is stored as it
-   is, by the mastery story; neither reaches the model - `inst-process-subject`
+1. [ ] - `p1` - The planner decides on the subject's own chat messages, on the screen texts the subject saw and on
+   fact candidates about a subject. Any other record, an assistant message, a mastery record or one without a subject,
+   is dropped with `not_planned` before the profile is read: an assistant message states no fact about the subject,
+   and a mastery record is stored as it is, by the mastery story; neither reaches the model - `inst-process-subject`
 2. [ ] - `p1` - Processing runs under the security context and the scope built for the record's tenant, never the
    connector's - `inst-process-context`
 3. [ ] - `p1` - Read the profile, run the agent loop, run the sensitive-data checks on the plan, and give the plan
    and the verdicts to Admission, which answers within the 20-second write budget or admits nothing, so the write
    starts within the budget of the settings read that let it. A plan without steps, or an admitted plan with every value blocked, stores nothing -
    `inst-process-chain`
-4. [ ] - `p1` - A fact candidate's plan loses every remove and replace step before the checks run, so a candidate
-   only adds, whatever its claim made the model answer - `inst-process-candidate`
+4. [ ] - `p1` - For a fact candidate or a screen text the agent loop refuses every remove and replace call, so no
+   value taken away lets the model add again a node, a single node or a link the profile holds; the plan also loses
+   any such step before the checks run. Such a record only adds, whatever it made the model answer. A screen text therefore never closes or
+   removes a commitment: the person or a chat message does - `inst-process-candidate`
 5. [ ] - `p1` - The writer stores the admitted plan in one write that expects the profile version the plan was built
    on, awaited for at most 90 seconds; past that the write may still land, and the record is dropped as a failed
    write. So every write ends within a bound an erasure can wait out - `inst-process-write`
@@ -291,7 +302,7 @@ deployment configuration.
 1. [ ] - `p1` - The reference evaluation set is JSON files of cases in the crate, `tests/eval/`. A case has a name, a
    starting profile of properties and values, one record, the expected decision per property, the values that must
    not remain, and the values that must be held after the plan - `inst-eval-cases`
-2. [ ] - `p1` - A record is a user message or a fact candidate payload. An assistant message never reaches the
+2. [ ] - `p1` - A record is a user message, a fact candidate payload or a screen text. An assistant message never reaches the
    planner (`inst-process-subject`), so the set has none. The cases use invented people only - `inst-eval-records`
 3. [ ] - `p1` - Each case is checked against the person types and its record type on every test run: a profile value
    or a value that must be held fits its property's schema, a value that must not remain is in the profile and is not
@@ -419,7 +430,7 @@ or stopped, and **MUST** process at most the configured number of records at onc
 - [x] `p1` - **ID**: `cpt-cf-construct-dod-planner-processing`
 
 The system **MUST** take a record through the planner, the checks, Admission and the writer, **MUST NOT** let a fact
-candidate remove or replace a value, **MUST** plan again on a write conflict up to the rerun limit, and **MUST** drop a
+candidate or a screen text remove or replace a value, **MUST** plan again on a write conflict up to the rerun limit, and **MUST** drop a
 record that fails with one content-free event.
 
 **Implements**:

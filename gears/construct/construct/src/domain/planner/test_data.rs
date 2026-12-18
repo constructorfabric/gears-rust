@@ -21,17 +21,35 @@ use crate::domain::model_client::{
     ModelClient, ModelError, ModelOutput, ModelRequest, ModelResponse, ToolCall, Usage,
 };
 use crate::domain::plan::{NodeKey, Origin, Plan};
-use crate::domain::profile::{Category, Fact, Link, Profile};
+use crate::domain::profile::{Category, Fact, Link, Mark, Profile};
 use crate::domain::record_intake::{IntakeEvents, ReceivedRecord};
 use crate::domain::sensitive_data::{SensitiveDataCheck, SensitiveDataChecks};
 use crate::domain::subject_settings::SubjectSettings;
 use crate::test_support::{
     FixedRules, FixedSubjectSettings, RecordingAdmissionEvents, RecordingEvents, context_of,
-    open_rules, processing_context,
+    example_records, open_rules, processing_context, received_chat_record,
 };
 
 pub(super) const TENANT: Uuid = Uuid::from_u128(0x6b1f_0c2a_93d4_4e8f_a1b2_c3d4_e5f6_0718);
 pub(super) const SUBJECT: Uuid = Uuid::from_u128(0x2c9e_7a41_5b3f_4d6e_8f90_1a2b_3c4d_5e6f);
+
+/// The screen text example, seen by the test's subject.
+pub(super) fn screen_text() -> ReceivedRecord {
+    let mut record = example_records()
+        .into_iter()
+        .find(|example| example["type"] == construct_sdk::gts::SCREEN_TEXT_TYPE)
+        .expect("a screen text example");
+    record["subject_id"] = json!(SUBJECT);
+    let mut seen = received_chat_record(TENANT, SUBJECT);
+    construct_sdk::gts::SCREEN_TEXT_TYPE.clone_into(&mut seen.envelope.type_id);
+    seen.envelope.provenance = record["provenance"]
+        .as_str()
+        .expect("a provenance")
+        .to_owned();
+    seen.envelope.version = record["version"].as_str().expect("a version").to_owned();
+    seen.record = record;
+    seen
+}
 
 pub(super) fn catalog() -> Catalog {
     Catalog::load(crate::domain::profile::profile_schema()).expect("the catalog")
@@ -209,6 +227,8 @@ impl ProcessingContexts for Contexts {
 pub(super) struct Profiles {
     pub(super) failing: bool,
     pub(super) hanging: bool,
+    /// The person's forget marks, on every read.
+    pub(super) marks: Vec<Mark>,
     pub(super) readers: Mutex<Vec<Uuid>>,
     /// The candidates the profile holds.
     pub(super) candidates: Mutex<Vec<crate::domain::profile::Candidate>>,
@@ -231,6 +251,7 @@ impl ProfileSource for Profiles {
             Err(DomainError::Unavailable("graph storage is down".to_owned()))
         } else {
             Ok(Profile {
+                marks: self.marks.clone(),
                 candidates: self.candidates.lock().expect("lock").clone(),
                 ..profile()
             })
