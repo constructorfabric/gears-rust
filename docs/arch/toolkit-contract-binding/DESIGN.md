@@ -405,7 +405,13 @@ Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. The se
 
 ## 3. Key Decisions
 
-> Under the [proposed amendment to ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6285 will add opt-in binding. Before application initialization the runtime can plan bindings by consumer and contract. The first explicit `bind()` installs a forwarding client. Provider metadata determines local eligibility. Transport clients retain per-consumer discovery, TLS and authentication settings. Existing lookups keep the current proxy wiring phase.
+### Lazy binding prototype
+
+The [proposed amendment to ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings) introduces opt-in binding under #6285. Before application initialization the runtime builds plans keyed by consumer, contract `TypeId` and optional scope. The first explicit `bind()` installs a forwarding client. Existing lookups keep the current proxy wiring phase.
+
+The prototype generates the lazy path from `#[toolkit::contract]`, which emits a private adapter and a forwarding client that resolves its target through `LazyLocal` on every call. `#[toolkit::consumes]` submits a `LazyLocalDemand` that carries the contract's `LazyLocalContract`, and `#[toolkit::provides]` submits a `ProviderRegistration` for each locally served contract. `Probe` selects the `Installer` at macro expansion. An ineligible contract gets no `Installer`, so the planner never sees it.
+
+In this prototype, hand-written traits and contracts whose errors cannot be constructed from `CanonicalError` are ineligible. A weak cache avoids ownership cycles. Each consumer’s remote proxy retains its discovery, TLS and authentication settings.
 
 ### D1: Two-Layer Trait Architecture
 

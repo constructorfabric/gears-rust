@@ -635,14 +635,14 @@ Acquiring a handle does not wait for billing to start. An undeclared or ambiguou
 
 ### Acquiring a handle
 
-Application gears of one process may bind a consumed contract lazily. `#[toolkit::contract]` generates a private adapter and a forwarding client that resolves its target on every call through `LazyLocal`. `#[toolkit::consumes]` submits a `LazyLocalDemand` with the contract's `LazyLocalContract`. `#[toolkit::provides]` submits a `ProviderRegistration` for each locally served contract.
+Application gears may bind consumed contracts lazily. `#[toolkit::consumes]` declares a contract dependency. `#[toolkit::provides]` identifies contracts served by a local application gear. Acquiring a handle and resolving its target are separate operations.
 
-Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract `TypeId` and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind` on the consumer's own view installs the handle.
+Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind` on the consumer's own view installs the handle.
 
 - If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. That is its impl or its `clients.provides` transport client.
 - Otherwise the handle resolves only the consumer's own remote proxy.
 
-Both paths share one generated forwarder and weak cache. System providers are never bound lazily. Contracts without a lazy client, such as hand-written traits or contracts whose errors do not convert from `CanonicalError`, get no `Installer` and are never planned. `Probe` picks the installer at expansion.
+Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
 
 ### Readiness for bound clients
 
