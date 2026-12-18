@@ -1276,6 +1276,7 @@ trait SlotFlavour: Sync {
                     topic,
                     partition: assigned.partition,
                     value,
+                    fallback: None,
                 });
             }
             match slot
@@ -1733,6 +1734,7 @@ where
                                     topic: key.topic.clone(),
                                     partition: key.partition,
                                     value: Position::Exact(latest_offset),
+                                    fallback: None,
                                 }],
                             ).await;
                         }

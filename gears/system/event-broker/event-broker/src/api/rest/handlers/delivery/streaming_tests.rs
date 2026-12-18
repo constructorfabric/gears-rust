@@ -730,6 +730,7 @@ async fn harness_with_a_seeded_subscription_joined_by_another_principal()
                 topic,
                 partition: 0,
                 value: crate::domain::delivery::Position::Earliest,
+                fallback: None,
             }],
         )
         .await
