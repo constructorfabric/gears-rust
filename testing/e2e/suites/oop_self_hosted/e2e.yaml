@@ -1,0 +1,14 @@
+# Self-hosted (Profile 2, host-spawn) E2E suite — self-managed.
+#
+# Covers the host side of the out-of-process machinery: `runtime.type: oop` in
+# the host config makes Flight Control spawn the `hello` worker, the worker
+# registers with the host's directory, an edge call reaches it, and stopping the
+# host stops the child. Each test boots a throwaway Flight Control with the real
+# `config/oop-self-hosted.yaml`, the config `make oop-example` runs.
+#
+# Sibling of `testing/e2e/suites/oop`, which starts its workers by hand. Both use
+# the canonical ports, so run them one after the other:
+#
+#   make e2e-oop-self-hosted
+suite: oop_self_hosted
+launcher: pytest

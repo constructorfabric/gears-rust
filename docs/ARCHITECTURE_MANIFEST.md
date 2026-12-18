@@ -389,12 +389,12 @@ The default mode is in-process composition: gears share one runtime, communicate
 
 ### 9.2. Out-of-process execution
 
-Gears can also run as separate processes communicating via gRPC.
+Gears can also run as separate processes. Out-of-process calls are REST first; gRPC is an opt-in projection of a contract.
 
 - [x] `HostRuntime` contains explicit OoP orchestration hooks.
 - [x] `toolkit-transport-grpc` exists as a transport library.
 - [x] `docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md` documents the pattern.
-- [x] `examples/oop-gears/` demonstrates the model with calculator examples.
+- [x] `examples/toolkit/api-contracts/` demonstrates REST and gRPC projections; `examples/toolkit/hello/` is a REST-only out-of-process gear.
 
 ## 10. Security architecture
 

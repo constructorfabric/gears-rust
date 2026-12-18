@@ -80,13 +80,6 @@ logging:
     max_age_days: 28
     max_backups: 3
     max_size_mb: 100
-  calculator:
-    console_level: debug
-    file: "logs/calculator-oop.log"
-    file_level: debug
-    max_age_days: 28
-    max_backups: 3
-    max_size_mb: 100
 
 
 # Per-gear configurations using new structure
@@ -120,19 +113,6 @@ gears:
     config:
       # Use ephemeral port; OoP gears receive the actual bound address from master host
       listen_addr: "127.0.0.1:0"
-
-  calculator:
-    runtime:
-      type: oop
-      execution:
-        executable_path: "calculator-oop.exe"
-        # Use the calculator defaults unless a local --config file is supplied.
-        args: []
-        working_directory: "."
-        environment: { }
-    config:
-      some_setting: "value"
-
 
   users-info:
     # Gear-specific database configuration

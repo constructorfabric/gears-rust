@@ -34,11 +34,11 @@ pub enum RuntimeKind {
 
 ```yaml
 gears:
-  calculator:
+  hello:
     runtime:
       type: oop
       execution:
-        executable_path: "~/.cf-gears/bin/calculator-oop.exe"
+        executable_path: "~/.cf-gears/bin/hello-oop"
         args: [ ]
         working_directory: null
         environment:
@@ -70,14 +70,14 @@ gears:
 
 ### Bootstrap entry point
 
-Based on `examples/oop-gears/calculator/calculator/src/main.rs`, with the `config_path` fallback explained below:
+Use the worker’s registered gear name and preserve the environment fallback when parsing CLI options.
 
 ```rust
 use toolkit::bootstrap::oop::{OopRunOptions, run_oop_with_options};
 
 let defaults = OopRunOptions::default();
 let opts = OopRunOptions {
-    gear_name: "calculator".to_string(),
+    gear_name: "my-gear".to_string(),
     verbose: cli.verbose,
     // `--config` wins; otherwise keep the `TOOLKIT_CONFIG_PATH` path read by `default()`.
     config_path: cli.config.or(defaults.config_path),
@@ -118,7 +118,7 @@ the config path comes from the gear's `execution.args`.
 3. Creates a lazy `DirectoryService` client; it connects on first use, not at bootstrap.
 4. With `oop_http` configured: serves HTTP and runs the presence loop, which registers the instance with
    backoff, sends heartbeats and deregisters from `DirectoryService` on shutdown.
-5. Without `oop_http` (legacy path, used by the calculator example): only a fixed-interval heartbeat runs
+5. Without `oop_http` (legacy path): only a fixed-interval heartbeat runs
    on a child token; the instance is neither registered nor deregistered by bootstrap.
 6. Runs the gear runtime with `ShutdownOptions::Token(root)`.
 
@@ -150,7 +150,7 @@ gears/my-gear/
           └── main.rs             # OoP binary entry point
 ```
 
-Consumers depend only on `my-gear-sdk`. `examples/oop-gears/calculator/` follows this layout.
+Consumers depend only on `my-gear-sdk`.
 
 ## Generated gRPC consumer
 
@@ -277,13 +277,11 @@ client. See [binding ADR-0004 § Consumer wiring: endpoint override + client tun
 
 ## Hand-written gRPC client
 
-Use this only when the generated client cannot express the contract. The reference is
-`examples/oop-gears/calculator/`.
+Use this only when the generated client cannot express the contract. The following snippets illustrate a hypothetical calculator service.
 
 ### SDK client
 
 ```rust
-// Adapted from calculator-sdk/src/client.rs: sends the bearer instead of `x-secctx-bin`.
 use toolkit_transport_grpc::attach_bearer;
 use toolkit_transport_grpc::client::{GrpcClientConfig, connect_with_retry};
 
@@ -327,16 +325,14 @@ Across a process boundary the caller's identity travels only as its bearer, and 
 it (see [Provider](#provider)). Do not send the `SecurityContext` itself: `attach_secctx` /
 `extract_secctx` carry the unsigned `x-secctx-bin` value without the bearer, so whoever sends it picks the
 subject and the tenant. They are for in-process metadata only
-(`docs/arch/toolkit-oop/DESIGN.md` §1.1, ADR `cpt-cf-adr-two-plane-auth`). The calculator example still
-attaches `x-secctx-bin`; its server requires the value but does not use it, and the example is due to be removed.
+(`docs/arch/toolkit-oop/DESIGN.md` §1.1, ADR `cpt-cf-adr-two-plane-auth`).
 
-`connect_with_stack` connects once; `connect_with_retry` retries per `GrpcClientConfig`;
+`connect_with_stack` connects once. `connect_with_retry` retries according to `GrpcClientConfig`.
 `connect_lazy` builds a channel that connects on first use (`libs/toolkit-transport-grpc/src/client.rs`).
 
 ### SDK wiring
 
 ```rust
-// calculator-sdk/src/wiring.rs
 pub async fn wire_client(hub: &ClientHub, resolver: &dyn DirectoryClient) -> Result<()> {
     let endpoint = resolver.resolve_grpc_service(SERVICE_NAME).await?;
     let client = CalculatorGrpcClient::connect(&endpoint.uri).await?;
@@ -345,23 +341,19 @@ pub async fn wire_client(hub: &ClientHub, resolver: &dyn DirectoryClient) -> Res
 }
 ```
 
-The consumer calls `wire_client` lazily, after the provider has registered in the directory: the
-calculator-gateway example does it on first use with `dyn toolkit::DirectoryClient` from its hub
-(`examples/oop-gears/calculator-gateway/calculator-gateway/src/domain/service.rs`).
+Call `wire_client` after the provider registers with Directory. Resolve `dyn toolkit::DirectoryClient` from the consumer’s hub.
 
 ### Server
 
 The provider declares `capabilities = [grpc]` and returns its tonic services from
 `GrpcServiceCapability::get_grpc_services`; grpc-hub serves them and publishes them in the directory.
-The gear does not start its own tonic server. See `examples/oop-gears/calculator/calculator/src/gear.rs`
-and, for the generated-contract variant, [Provider](#provider) above.
+The gear does not start its own tonic server. See [Provider](#provider) for the generated contract.
 
 ## Testing OoP gears
 
-- The domain service and the tonic service implementation are plain Rust; test them in-process
-  (`calculator/src/domain/service_tests.rs`, `calculator/src/gear_tests.rs`).
-- Cross-process behaviour is covered by the OoP E2E suite; see [13_e2e_testing.md](13_e2e_testing.md)
-  and `examples/oop-gears/README.md` for running the example master and follower.
+- Test the domain service and tonic implementation in process.
+- Run `make e2e-oop-self-hosted` to check child startup, REST routing through Flight Control and shutdown with [the Self-Hosted configuration](../../config/oop-self-hosted.yaml).
+- For the wider OoP suite see [13_e2e_testing.md](13_e2e_testing.md).
 
 ## Quick checklist
 

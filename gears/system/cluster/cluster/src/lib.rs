@@ -29,19 +29,16 @@
 //! the out-of-process variant is `09_oop_grpc_sdk_pattern.md`. Each departure below is
 //! deliberate.
 //!
-//! - **`api/grpc/` is a directory**, per `09:146` and matching
-//!   `examples/oop-gears/calculator/`. `S4` adds `api/rest/` beside it, which is
-//!   `02:52`'s shape.
+//! - **`api/grpc/` is a directory** for tonic services.
 //! - **No `infra/`.** This gear owns no store — a backend's persistence belongs to the
-//!   plugin implementing it. `calculator` and `nodes-registry` ship without one too.
+//!   plugin implementing it. `nodes-registry` ships without one too.
 //! - **[`defaults`] is an unprecedented module name** (no other gear has one). Kept
 //!   because it is DESIGN §3.11's own term for what it holds — the "implement cache
 //!   only, get all three primitives" backends — and because it is a public path that
 //!   plugins' conformance tests import.
-//! - **The binary lives in this crate** (`main.rs` + `[[bin]]`), per `09:148` and
-//!   matching `calculator`. `users-info`'s separate `-server` crate is the in-process
-//!   pattern. Unlike `calculator`, the `[[bin]]` carries no `required-features` — see
-//!   the note on it in `Cargo.toml`.
+//! - **The binary lives in this crate** (`main.rs` + `[[bin]]`), as described in guide 09.
+//!   `users-info`'s separate `-server` crate is the in-process pattern. The `[[bin]]`
+//!   carries no `required-features` — see the note on it in `Cargo.toml`.
 //! - **A third crate, `cluster-conformance`**, exists where every other gear has two
 //!   plus plugins. It is the only `*conformance*` crate in the repo. It is dev-dep-only
 //!   and path-only, and it operationalizes `cpt-cf-clst-nfr-cross-backend-stability`:

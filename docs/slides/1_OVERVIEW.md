@@ -276,7 +276,7 @@ gears-rust/
 │  ├─ system/       # Control plane (api-gateway, authn/authz, tenant, registries, oagw)
 │  └─ <service>/    # Business/domain & GenAI gears (mini-chat, file-parser, ...)
 ├─ apps/            # Executable apps composing gears (example server)
-├─ examples/        # Reference gears (users-info, oop-gears, fips-probe)
+├─ examples/        # Reference gears (users-info, api-contracts, hello, fips-probe)
 ├─ tools/           # CI scripts, fuzz targets
 └─ docs/            # Manifest, gears registry, toolkit_unified_system, arch, security
 ```
@@ -338,7 +338,7 @@ The **logical model stays identical** regardless of the physical boundary.
 - **Out-of-process** — gears as separate processes over **gRPC**
   - `HostRuntime` OoP orchestration hooks
   - `toolkit-transport-grpc` transport library
-  - `examples/oop-gears/` demonstrates the pattern
+  - `examples/toolkit/api-contracts/` demonstrates the pattern
 
 > Switch modes with a YAML field (`runtime.type`) — **no code changes**.
 
