@@ -747,6 +747,26 @@ pub fn build_service(
     policy_enforcer: PolicyEnforcer,
     sync_deadline: std::time::Duration,
 ) -> Service {
+    build_service_scoped(
+        db,
+        api_base_url,
+        github,
+        policy_enforcer,
+        sync_deadline,
+        github_mirror::domain::scope::ScopeConfig::default(),
+    )
+}
+
+/// The service with `scope` as the gear's configured scope, so a sync on
+/// that scope moves the watermarks.
+pub fn build_service_scoped(
+    db: Db,
+    api_base_url: &str,
+    github: Arc<dyn GithubPort>,
+    policy_enforcer: PolicyEnforcer,
+    sync_deadline: std::time::Duration,
+    scope: github_mirror::domain::scope::ScopeConfig,
+) -> Service {
     let db = Arc::new(DBProvider::new(db));
     Service::new(
         Arc::clone(&db),
@@ -788,7 +808,7 @@ pub fn build_service(
         policy_enforcer,
         ServiceConfig {
             api_base_url: api_base_url.to_owned(),
-            scope: github_mirror::domain::scope::ScopeConfig::default(),
+            scope,
             max_concurrent_syncs: std::num::NonZeroUsize::MIN,
             max_concurrent_tasks: std::num::NonZeroUsize::MIN,
             sync_deadline,

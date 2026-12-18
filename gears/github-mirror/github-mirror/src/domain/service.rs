@@ -4697,7 +4697,8 @@ impl Service {
             .find_by_id(&job.access_scope, job.session_id)
             .await
         {
-            Ok(Some(session)) if session.status == SessionStatus::Queued => {
+            Ok(Some(mut session)) if session.status == SessionStatus::Queued => {
+                session.started_at = Some(now_rfc3339());
                 self.fail_session(&job.access_scope, tenant_id, session, error.public_text())
                     .await;
             }

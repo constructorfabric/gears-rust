@@ -580,6 +580,7 @@ impl MirrorWorker {
                 break;
             }
             run.mark_complete(&listing.complete);
+            listing.issues.retain(|i| swept.insert(i.number));
             let seen: Vec<&str> = listing
                 .issues
                 .iter()
@@ -587,7 +588,7 @@ impl MirrorWorker {
                 .collect();
             high = high_water(&seen, high);
 
-            let candidates = self.issue_candidates(&listing.issues, start.updated_after, swept);
+            let candidates = self.issue_candidates(&listing.issues, start.updated_after);
             self.seed_refinements(ctx, Entity::Issue, candidates)
                 .await?;
 
@@ -609,12 +610,11 @@ impl MirrorWorker {
         &self,
         issues: &[IssueRecord],
         updated_after: Option<DateTime<Utc>>,
-        swept: &mut HashSet<i64>,
     ) -> Vec<RefinementCandidate> {
         let collection = self.run.options.scope.collection;
         let mut candidates = Vec::new();
         for issue in issues {
-            if !swept.insert(issue.number) || is_stale(Some(&issue.updated_at), updated_after) {
+            if is_stale(Some(&issue.updated_at), updated_after) {
                 continue;
             }
             let open = issue.state == "open";

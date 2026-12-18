@@ -297,7 +297,8 @@ async fn the_issue_events_walk_stops_at_the_first_page_older_than_since() {
 }
 
 /// One mirror that runs several syncs of `rust-lang/rust` in a row, so a
-/// later sync sees what an earlier one stored.
+/// later sync sees what an earlier one stored. `configured` is the gear's
+/// configured scope: a sync on it moves the watermarks.
 struct Mirror {
     service: Arc<common::ConcreteService>,
     pump: common::SyncPump,
@@ -305,11 +306,17 @@ struct Mirror {
 }
 
 impl Mirror {
-    async fn over(server: &MockServer) -> Self {
+    async fn over(server: &MockServer, configured: ScopeConfig) -> Self {
         let github: Arc<dyn GithubPort> =
             Arc::new(GithubClient::new(server.base_url(), None).expect("client must build"));
-        let service =
-            common::service_with_github(common::inmem_db().await, &server.base_url(), github);
+        let service = Arc::new(common::build_service_scoped(
+            common::inmem_db().await,
+            &server.base_url(),
+            github,
+            common::enforcer(),
+            std::time::Duration::from_mins(5),
+            configured,
+        ));
         let pump = common::SyncPump::take(&service).await;
         Self {
             service,
@@ -393,7 +400,7 @@ async fn assert_unchanged_page_one_skips_the_rest(
     let page_two = mock_later_page(&server, path, "2").await;
     mock_later_page(&server, path, "3").await;
     let first = mock_page_one(&server, path, numbered, "\"v1\"", body.clone()).await;
-    let mut mirror = Mirror::over(&server).await;
+    let mut mirror = Mirror::over(&server, scope_of(objects)).await;
 
     mirror.sync(scope_of(objects)).await;
     page_two.assert_calls_async(1).await;
@@ -529,7 +536,7 @@ async fn in_open_mode_only_runs_of_open_pull_heads_get_their_jobs() {
     };
     let open_head_jobs = jobs_of("81").await;
     let other_jobs = jobs_of("82").await;
-    let mut mirror = Mirror::over(&server).await;
+    let mut mirror = Mirror::over(&server, ScopeConfig::default()).await;
 
     mirror
         .sync(scope_with_actions(
