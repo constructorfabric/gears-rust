@@ -10,16 +10,13 @@ use crate::domain::profile::{Candidate, Mark};
 /// How many distinct messages must say something before it becomes a node of its kind.
 pub const PROMOTION_SIGNALS: usize = 2;
 
-/// The longest a signal is: the start of the message that said it.
-const SIGNAL_CHARS: usize = 500;
-
-/// The signal of a message said through `tool`: the same text the marks of forgotten nodes use.
+/// The signal of a message said through `tool`: the tool and a digest of the whole message. The message text itself
+/// is not kept, so what Admission and the checks removed from a plan is not stored again as a signal.
 #[must_use]
 pub fn signal(tool: &str, message: &str) -> String {
-    format!(
-        "{tool}/{}",
-        message.chars().take(SIGNAL_CHARS).collect::<String>()
-    )
+    let mut hash = toolkit_security::crypto::hash::Sha256::new();
+    hash.update(message.as_bytes());
+    format!("{tool}/{}", hex::encode(hash.finalize()))
 }
 
 /// Holds the entities `plan` adds, except those whose candidate the message `signal` has now taken to
@@ -65,7 +62,9 @@ pub fn gate(
                         && candidate.key == identity
                         && candidate.owner == *owner
                 });
-                let existing = at.map(|at| after.remove(at));
+                let existing = at.map(|at| (at, after.remove(at)));
+                let position = existing.as_ref().map(|(at, _)| *at);
+                let existing = existing.map(|(_, candidate)| candidate);
                 let said_before = existing
                     .as_ref()
                     .is_some_and(|candidate| candidate.signals.iter().any(|said| said == signal));
@@ -81,7 +80,7 @@ pub fn gate(
                 } else if let (true, Some(existing)) = (said_before, existing) {
                     // The same message again is the one signal it was: the candidate stays as it is.
                     not_stored.insert(key.clone());
-                    after.push(existing);
+                    after.insert(position.unwrap_or(after.len()).min(after.len()), existing);
                 } else {
                     not_stored.insert(key.clone());
                     after.push(Candidate {

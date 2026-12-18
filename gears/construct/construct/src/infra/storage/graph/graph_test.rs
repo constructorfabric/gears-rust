@@ -2985,3 +2985,30 @@ async fn a_plan_that_adds_an_entity_of_a_removed_kind_conflicts_so_that_it_is_pl
 
     assert_eq!(written, Written::Conflict);
 }
+
+#[tokio::test]
+async fn a_plan_with_only_candidates_is_written_and_read_back_without_showing_them() {
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Rust")]).await;
+    let held = crate::domain::profile::Candidate {
+        kind: "project".to_owned(),
+        key: "orion".to_owned(),
+        value: json!({ "name": "Orion" }),
+        owner: None,
+        signals: vec!["agent/one".to_owned()],
+    };
+    let mut plan = profiles.plan(Some(1), Vec::new());
+    plan.candidates = Some(vec![held.clone()]);
+
+    let written = profiles
+        .writer()
+        .write(&profiles.ctx, &plan)
+        .await
+        .expect("the write runs");
+
+    assert_eq!(written, Written::Stored);
+    let profile = profiles.read().await;
+    assert_eq!(profile.version, Some(2));
+    assert_eq!(profile.candidates, vec![held]);
+    assert_eq!(values(&profile), skill_values(&["Rust"]));
+}

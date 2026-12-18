@@ -871,7 +871,7 @@ impl PlanWriter for GraphPlanWriter {
         plan: &Plan,
         deadline: Instant,
     ) -> Result<Written, DomainError> {
-        if plan.steps.is_empty() {
+        if plan.steps.is_empty() && plan.candidates.is_none() {
             return Ok(Written::Stored);
         }
         let subject = subject_in_context(
