@@ -17,7 +17,7 @@ use crate::domain::plan::{Change, NodeKey, Plan};
 use crate::domain::profile::{Candidate, Profile, owned_by, ownership};
 use crate::domain::profile_writes::{WRITE_BUDGET, WRITER_LIMIT};
 use crate::domain::record_intake::{
-    DropEvent, DropReason, DropStage, IntakeEvents, ReceivedRecord,
+    DropEvent, DropReason, DropStage, IntakeEvents, ReceivedRecord, RecordKey,
 };
 use crate::domain::review_queue::FactsUnderReview;
 use crate::domain::sensitive_data::{Checked, SensitiveDataChecks};
@@ -429,7 +429,7 @@ impl Processing {
         self.hold(
             &mut admitted,
             &held,
-            &signal(&record.connector, &record.envelope.provenance),
+            &signal(&record.connector, RecordKey::of_record(record).as_str()),
         )
         .await
         .map_err(|_| Failure::Schema)?;

@@ -634,19 +634,24 @@ fn marks_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Mark> {
 }
 
 /// The candidates the root holds after `plan`: the plan's, when it changes them, else what the root held. A node the
-/// plan removes takes its candidate with it: what a person deleted is not held for a later message to bring back.
-/// The newest [`MAX_CANDIDATES`].
+/// plan removes takes the candidates it owned with it, whoever removes it. For a person's own forget it also takes
+/// the candidate of the same kind, name and owner, as marks do: what a person deleted is not held for a later message
+/// to bring back. A removal by another origin leaves the signals of a candidate alone. The newest [`MAX_CANDIDATES`].
 fn candidates_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Candidate> {
     let mut held = plan
         .candidates
         .clone()
         .unwrap_or_else(|| stored.root.candidates.clone());
+    let forget = matches!(plan.origin, Origin::Subject { .. });
     for step in &plan.steps {
         let Change::RemoveEntity { entity } = &step.change else {
             continue;
         };
         for removed in with_owned(stored, entity) {
             held.retain(|candidate| candidate.owner.as_ref() != Some(&removed));
+            if !forget {
+                continue;
+            }
             let Some(node) = stored.facts.iter().find(|node| node.node_key == removed.0) else {
                 continue;
             };
@@ -659,7 +664,17 @@ fn candidates_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Candid
             let Some(key) = Mark::identity(kind.key, &fact.value) else {
                 continue;
             };
-            held.retain(|candidate| candidate.kind != fact.category.name() || candidate.key != key);
+            let owner = node
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get(OWNER))
+                .and_then(serde_json::Value::as_str)
+                .map(|owner| NodeKey(owner.to_owned()));
+            held.retain(|candidate| {
+                candidate.kind != fact.category.name()
+                    || candidate.key != key
+                    || candidate.owner != owner
+            });
         }
     }
     let skip = held.len().saturating_sub(MAX_CANDIDATES);
