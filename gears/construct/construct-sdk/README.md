@@ -10,9 +10,12 @@ The `cf-gears-construct-sdk` crate provides:
 - Model types (`RecordOutcome`)
 - The connector record types Construct takes at intake (`gts` module): the
   abstract base `gts.cf.connectors.core.record.v1~` and its derived types,
-  defined as Rust structs with `#[gts_type_schema]`, which generates their
-  schemas and registers them in the types registry at link time. Whether a
-  type requires `subject_id` is its GTS trait `subject_required`
+  defined as Rust structs with `#[gts_type_schema]`. The macro generates their
+  schemas and adds them to the SDK's crate-local collector. Construct declares
+  `gts_publication(crates = [crate, construct_sdk])`. The runtime publishes the
+  manifest to Types Registry before application `init`. Intake reads the type
+  chain through `TypesRegistryApi` with the connector's `SecurityContext`.
+  Whether a type requires `subject_id` is its GTS trait `subject_required`
   (`gts::RecordTraits`), on unless the type turns it off. The generated record
   schemas are committed under `schemas/`; a test fails when they drift (run it
   with `UPDATE_SCHEMAS=1` after an intended change). The rules a generated schema

@@ -9,12 +9,14 @@ and structured producer and consumer builders.
 
 ## GTS event declarations
 
-`gts::EventV1<P>` is the abstract event base. An owning gear declares its
-event type with `#[toolkit_gts::gts_type_schema(base = EventV1, ..)]`:
+Event Broker publishes the abstract base `gts::EventV1<P>` through
+`gts_publication(crates = [event_broker_sdk])`. A producer declares its
+derived event types in its own crate. Add `toolkit_gts::declare_gts_inventory!();`
+once at the crate root and use the crate-local schema macro.
 
 ```rust
 use event_broker_sdk::gts::{EventV1, EventV1Traits};
-use toolkit_gts::{gts_id, gts_type_schema};
+use toolkit_gts::{gts_id, local::gts_type_schema};
 
 #[gts_type_schema(
     dir_path = "schemas",
@@ -32,8 +34,11 @@ pub struct OrderPlacedV1 {
 }
 ```
 
-The macro registers the derived schema in the GTS inventory. Its fields
-define `data`, which is required for a payload-bearing event; a unit struct
+The macro adds the derived schema to the crate's collector. Include the
+declaring crate in the producer gear's `gts_publication` attribute. The runtime
+publishes the manifest and waits for admission before application `init`.
+
+The struct fields define `data`, which is required for a payload-bearing event; a unit struct
 with `properties = ""` leaves `data` optional. `EventV1Traits` also defines the
 base's trait schema, so Rust checks trait field names and types.
 `EventV1Traits::builder()` requires both `.with_topic(...)` and
@@ -88,7 +93,7 @@ only checks the id against the event type's `allowed_subject_types`.
 ```rust
 use event_broker_sdk::gts::EventV1Traits;
 use event_broker_sdk::{EventV1, GtsTypeId, gts_id};
-use toolkit_gts::gts_type_schema;
+use toolkit_gts::local::gts_type_schema;
 
 #[gts_type_schema(
     dir_path = "schemas",

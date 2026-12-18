@@ -491,7 +491,9 @@ composition in which one is committed with no driver.
       unclaimed row, continues to step 2, and a successful commit claims an unclaimed row
       with the offered name and version. A dry run evaluates this step and persists
       nothing;
-   2. enforce the caller precondition — creation requires the identifier absent, update requires `entity.resource_version == expected_resource_version`. An update whose authored content equals the current revision's is **`unchanged`** and terminates here: it writes no revision, moves no version and refreshes no dependent, so the guard below does not apply to it and is not asked. When step 1a saw a **higher** `publisher_version` or an unclaimed row, `unchanged` also advances or claims the stamp as a metadata-only confirmation: no revision, `resource_version`, `updated_at`, artifact or validator moves, and for a minor-bearing Type Schema this is never a content revision (ADR-0004). The `PreparedUnit::Unchanged` shortcut taken before the transaction re-enters step 1a under the claim rather than trusting its earlier read. A successful content commit writes the new stamp in the same transaction; a failed, refused or dry-run item never moves it;
+   2. **Enforce the caller precondition.** Creation requires an absent identifier. For every Type Schema or Instance update that passes step 1a, re-read the target under the write claim. An absent target fails with `precondition_failed`. A `DELETED` target fails with `entity_deleted` before version or content comparison, even if the caller supplied the tombstone's current version. Only an `ACTIVE` target proceeds to the version check. A mismatch fails with `precondition_failed`.
+
+      Only after these checks may equal authored content yield **`unchanged`**. This outcome writes no revision, moves no resource version and refreshes no dependent. When step 1a saw a **higher** `publisher_version` or an unclaimed row, `unchanged` also advances or claims the stamp as a metadata-only confirmation: no revision, `resource_version`, `updated_at`, artifact or validator moves, and for a minor-bearing Type Schema this is never a content revision (ADR-0004). The `PreparedUnit::Unchanged` shortcut repeats steps 1a and 2 under the claim, so a deletion during evaluation still prevents confirmation. A successful content commit writes the new stamp in the same transaction; a failed, refused or dry-run item never moves it;
    3. re-derive the revision vector from the database — the dependency closure from the
       same roots evaluation used, and the reverse-impact set (D5) — and compare
       **membership and every column**: `resource_version` throughout, plus
@@ -1034,7 +1036,7 @@ Cross-gear dependencies converge through partial admission and repeated cycles: 
 
 Every platform mutation requires request-level `publisher: { name, version }` for all items; mixed publishers/versions require separate requests. Registry seeds and configured entities use the registry’s own name/version; operators/e2e supply theirs. Missing fields or invalid/oversized SemVer yield synchronous `400`; tenant bearers are refused. Acceptance stores publisher on the operation and in its fingerprint; a same-key publisher change yields `409`.
 
-**Outcomes per item**, compared by SemVer precedence (prerelease counts, build metadata does not):
+**Outcomes per item** use SemVer precedence (prerelease counts, build metadata does not). A publisher mismatch or lower version ends the attempt at step 1a. All other rows remain subject to step 2. Only an update of an `ACTIVE` target at the expected resource version can be `unchanged`.
 
 | Incoming `publisher_version` vs stored | Authored content | Outcome |
 |---|---|---|
@@ -1918,7 +1920,8 @@ identifier profile refusals, topological order, baseline selection.
 | Replay of a matching fingerprint | returns the stored operation, `202` non-terminal / `200` terminal, writes nothing new |
 | Same key, different fingerprint | `409`, original operation untouched |
 | Concurrent acceptance on one key | one winner, loser returns the winner after fingerprint verification |
-| Update with stale `expected_resource_version` | terminal item `precondition_failed`, no silent rebase |
+| Update of an `ACTIVE` target with a stale `expected_resource_version` after the publisher check passes | terminal item `precondition_failed`, no silent rebase |
+| Update of a Type Schema or Instance deleted between read and commit, or retried with the tombstone's version, after the publisher check passes | terminal item `entity_deleted` even for identical content. No revision, version change or stamp confirmation |
 | Future `expected_resource_version` reached by another admission after evaluation | terminal `precondition_failed`; never commit a candidate compared against an older baseline |
 | Create when identifier exists | terminal item failure, no revision |
 | Concurrent first registration of one family | exactly one succeeds; family ownership is single |
