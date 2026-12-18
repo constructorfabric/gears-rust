@@ -246,15 +246,15 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
         );
     }
     assert!(
-        !manager.has_table("gm_repo_sync_status").await.unwrap(),
-        "m0006 drops gm_repo_sync_status"
+        manager.has_table("gm_repo_sync_status").await.unwrap(),
+        "m0006 leaves gm_repo_sync_status in place, so a rollback loses nothing"
     );
     assert!(
-        !manager
+        manager
             .has_column("gm_sync_watermarks", "page1_etag")
             .await
             .unwrap(),
-        "m0006 drops gm_sync_watermarks.page1_etag"
+        "m0006 leaves gm_sync_watermarks.page1_etag in place, so a rollback loses nothing"
     );
 
     Migrator::down(&conn, Some(1))
@@ -265,7 +265,7 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
             .has_column("gm_sync_watermarks", "page1_etag")
             .await
             .unwrap(),
-        "m0006's down() must put gm_sync_watermarks.page1_etag back"
+        "m0006's down() must leave gm_sync_watermarks.page1_etag in place"
     );
     for column in ["credential_key", "credential_key_pending", "scope_json"] {
         assert!(
@@ -273,7 +273,7 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
                 .has_column("gm_repo_sync_status", column)
                 .await
                 .unwrap(),
-            "m0006's down() must put gm_repo_sync_status.{column} back"
+            "m0006's down() must leave gm_repo_sync_status.{column} in place"
         );
     }
     for column in session_columns {

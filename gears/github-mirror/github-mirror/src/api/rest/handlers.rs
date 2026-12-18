@@ -81,9 +81,26 @@ pub struct SyncQuery {
     /// (gears-rust#5970). Omit to keep the credential the repository is
     /// bound to, or to sync without a token.
     pub credential_key: Option<String>,
+    /// No longer taken: `credential_key` is read in the caller's own tenant.
+    /// Kept only to refuse it, so an older client that still sends it gets
+    /// `400` rather than a sync with a different token.
+    pub credential_tenant_id: Option<String>,
 }
 
 impl SyncQuery {
+    /// # Errors
+    /// `Validation` when the request still names `credential_tenant_id`.
+    fn refuse_credential_tenant_id(&self) -> Result<(), DomainError> {
+        if self.credential_tenant_id.is_none() {
+            return Ok(());
+        }
+        Err(DomainError::Validation {
+            field: "credential_tenant_id".to_owned(),
+            message: "no longer accepted: `credential_key` is read in the caller's own tenant"
+                .to_owned(),
+        })
+    }
+
     /// The scope this request asks for, or `None` to use the gear's default.
     ///
     /// # Errors
@@ -431,6 +448,7 @@ pub async fn sync_repository(
     Query(query): Query<SyncQuery>,
 ) -> ApiResult<(StatusCode, JsonBody<SyncAcceptedDto>)> {
     validate_repo_path(&owner, &name)?;
+    query.refuse_credential_tenant_id()?;
     let request = SyncRequest {
         scope: query.scope(svc.default_scope())?,
         force: ForceMode::from_flags(
