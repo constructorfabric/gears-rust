@@ -158,8 +158,10 @@ is the affected gear and `<test>` the name of the regression test.
 
 Two release checks have no make target:
 
-- **The fix changes no crate version.** `git diff origin/main...HEAD --
-  '*Cargo.toml'` shows no `version` change.
+- **The fix changes no crate version.** `git diff <public-main>...HEAD --
+  '*Cargo.toml'` shows no `version` change, where `<public-main>` is the
+  public `main` commit merged into the fix branch (see "Who decides a fix is
+  mergeable").
 - **Every affected crate release-plz can publish already has its manifest
   version on crates.io.** `cargo info <crate>@<version> --registry crates-io`
   succeeds for each of them; a version absent from crates.io fails with
@@ -208,13 +210,16 @@ The fork was created from public `main` as it was then, and public
 development continues while the advisory is private, so the fix is verified
 together with the public `main` it will land on. Before posting the report,
 merge current public `main` into the fix branch and run the checks on that
-tree. If public `main` gains commits after the report, repeat: merge them,
-rerun the checks, post a fresh report and get a fresh approval. GitHub
-blocks only a textual merge conflict ([GitHub docs][gh-fork-merge]) — a
-semantic conflict with the new `main`, such as a moved API or a changed
-test, is caught here or not at all, because no status check runs in the fork
-and public CI runs after the merge, gating neither the release nor the
-advisory (step 5 below).
+tree; the base for the release checks is the public `main` commit you
+merged, not `origin/main`: in a clone of the private fork, `origin` is the
+fork, whose `main` stays at the fork point, so public version bumps would
+otherwise read as the fix's own. If public `main` gains commits after the
+report, repeat: merge them, rerun the checks, post a fresh report and get a
+fresh approval. GitHub blocks only a textual merge conflict ([GitHub
+docs][gh-fork-merge]) — a semantic conflict with the new `main`, such as a
+moved API or a changed test, is caught here or not at all, because no
+status check runs in the fork and public CI runs after the merge, gating
+neither the release nor the advisory (step 5 below).
 
 Merging is blocked while any open fork pull request has merge conflicts, and
 only one pull request can target the fork's `main`
@@ -246,12 +251,16 @@ only one pull request can target the fork's `main`
    carries no patched version for them, so the patched version is the one of
    each released artifact that contains the fix: a `git_only` package is
    version-managed and tagged from the Release PR, and its image and chart
-   are published from that tag. Check the release's tree for the fix before the
-   advisory names it (step 4). If no released artifact contains it, no
-   released version was affected and no advisory is published ([the
+   are published from that tag. Check the release's tree for the fix before
+   the advisory names it (step 4), and the affected releases' trees for the
+   vulnerable code separately: an advisory is due whenever a released
+   artifact contains the vulnerable code, even before a released artifact
+   carries the fix. Ship the fix in a released artifact (the Release PR tag,
+   and the image and chart built from it), then publish. Only when no
+   released artifact ever contained the vulnerable code is it [the
    unreleased-code
-   case](#when-we-publish-an-advisory--and-when-not)); record that in the fix
-   report.
+   case](#when-we-publish-an-advisory--and-when-not): no advisory is
+   published, and the fix report records that.
 4. **Publish the advisory** from the advisory page
    ([GitHub docs][gh-publish]), naming the affected and the patched versions
    that the release has just published. This is the disclosure, and it comes
