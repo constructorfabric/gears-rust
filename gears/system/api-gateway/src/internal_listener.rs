@@ -215,13 +215,41 @@ impl std::fmt::Debug for InternalListenerSettings {
     }
 }
 
+/// The secure profile without the internal listener: the edge listener then
+/// serves the internal routes and the platform routes, so it is an
+/// inter-process listener and gets the profile's listener rule (with mode
+/// `none`, a loopback bind). An unparsable `bind_addr` is left to the bind,
+/// which fails on it.
+fn check_edge_under_secure_profile(mode: BetweenProcesses, bind_addr: &str) -> anyhow::Result<()> {
+    let Ok(addr) = bind_addr.parse::<SocketAddr>() else {
+        return Ok(());
+    };
+    if let Some(why) =
+        toolkit_security::tls::secure_profile_listener_violation(mode, Some(addr), None)
+    {
+        anyhow::bail!(
+            "api-gateway.config.bind_addr ({addr}) serves the internal routes, since \
+             {} is not set: {why}; or set {} on loopback",
+            API_GATEWAY_INTERNAL_LISTENER.listen_addr,
+            API_GATEWAY_INTERNAL_LISTENER.listen_addr
+        );
+    }
+    Ok(())
+}
+
 impl InternalListenerSettings {
     /// Resolve the internal listener of `cfg` against the process TLS
     /// settings, and apply the listener-side rules of ADR-0013 to it and its
     /// advertised URI. `prefix` is the normalized `prefix_path`.
     ///
+    /// Without the internal listener the edge serves the internal routes, so
+    /// under the secure profile the edge listener is held to the listener
+    /// rule instead: with mode `none` it must be bound to loopback (ADR-0013
+    /// "Secure installation profile").
+    ///
     /// # Errors
-    /// `native` without the internal listener, an invalid
+    /// `native` without the internal listener, the secure profile with an
+    /// edge that serves the internal routes on a routable address, an invalid
     /// `internal_bind_addr`, an `internal_tls` that cannot be built, or a
     /// broken listener or advertise rule. Messages name the setting.
     pub fn resolve(
@@ -232,6 +260,9 @@ impl InternalListenerSettings {
         let mode = tls_context.map_or(BetweenProcesses::None, ClientTlsContext::mode);
         check_internal_listener_configured(mode, cfg.internal_bind_addr.is_some())?;
         let Some(raw) = cfg.internal_bind_addr.as_deref() else {
+            if tls_context.is_some_and(ClientTlsContext::secure_profile) {
+                check_edge_under_secure_profile(mode, &cfg.bind_addr)?;
+            }
             return Ok(None);
         };
         let addr: SocketAddr = raw.parse().map_err(|e| {
@@ -259,6 +290,7 @@ impl InternalListenerSettings {
                 advertise_uri: &settings.advertise_uri(addr),
                 advertise_explicit: settings.explicit_advertise.is_some(),
                 tls: settings.tls.as_deref(),
+                secure_profile: tls_context.is_some_and(ClientTlsContext::secure_profile),
             },
         )?;
         if addr.ip().is_unspecified() && settings.explicit_advertise.is_none() {

@@ -33,6 +33,7 @@ pub struct ClientTlsContext {
     mode: BetweenProcesses,
     bundles: Arc<BTreeMap<String, Arc<TlsBundle>>>,
     default_bundle: Option<Arc<TlsBundle>>,
+    secure_profile: bool,
 }
 
 impl fmt::Debug for ClientTlsContext {
@@ -44,6 +45,7 @@ impl fmt::Debug for ClientTlsContext {
                 "default_bundle",
                 &self.default_bundle.as_ref().map(|b| b.name()),
             )
+            .field("secure_profile", &self.secure_profile)
             .finish()
     }
 }
@@ -71,6 +73,7 @@ impl ClientTlsContext {
             mode,
             bundles: Arc::new(bundles),
             default_bundle,
+            secure_profile: false,
         })
     }
 
@@ -85,10 +88,36 @@ impl ClientTlsContext {
         Ok(self)
     }
 
+    /// These settings with the secure installation profile on or off
+    /// (`tls.secure_profile`, ADR-0013 "Secure installation profile"). Under
+    /// the profile, a `native` client bundle also needs an identity
+    /// ([`Self::check_client`]), and with mode `none` every inter-process
+    /// client may dial only a local endpoint ([`Self::local_only`]).
+    #[must_use]
+    pub fn with_secure_profile(mut self, on: bool) -> Self {
+        self.secure_profile = on;
+        self
+    }
+
     /// The inter-process protection mode.
     #[must_use]
     pub fn mode(&self) -> BetweenProcesses {
         self.mode
+    }
+
+    /// Whether the secure installation profile is on.
+    #[must_use]
+    pub fn secure_profile(&self) -> bool {
+        self.secure_profile
+    }
+
+    /// Under the secure profile with mode `none`: every inter-process
+    /// endpoint must be local (a loopback IP literal, a UDS or a named pipe),
+    /// whatever its scheme. A host rule on top of [`Self::requirement`],
+    /// which it never loosens: a client that requires TLS keeps requiring it.
+    #[must_use]
+    pub fn local_only(&self) -> bool {
+        self.secure_profile && self.mode == BetweenProcesses::None
     }
 
     /// The bundle named `name`.
@@ -134,6 +163,7 @@ impl ClientTlsContext {
     ///   `require_tls` is `false` even in a FIPS build; an explicit `true`
     ///   stays.
     /// - `none`: `explicit`, else the build default (`true` in FIPS builds).
+    ///   Under the secure profile [`Self::local_only`] adds a host rule.
     #[must_use]
     pub fn requirement(&self, explicit: Option<bool>) -> TlsRequirement {
         let required = match self.mode {
@@ -151,8 +181,10 @@ impl ClientTlsContext {
     }
 
     /// The `native` checks of one inter-process client: `require_tls` is not
-    /// `false`, the bundle it uses exists and has a `ca`. In other modes only
-    /// the bundle name is checked.
+    /// `false`, the bundle it uses exists and has a `ca`, and under the
+    /// secure profile also a certificate and private key (ADR-0013 "Secure
+    /// installation profile"). In other modes only the bundle name is
+    /// checked.
     ///
     /// # Errors
     /// The message says which rule failed.
@@ -180,6 +212,12 @@ impl ClientTlsContext {
                 "TLS bundle `{}` has no `ca`; under `tls.between_processes: native` an \
                  inter-process client verifies servers against the bundle's `ca`, not the \
                  default roots",
+                bundle.name()
+            )),
+            Some(bundle) if self.secure_profile && !bundle.has_identity() => Err(format!(
+                "TLS bundle `{}` has no `certificate` and `private_key`; under the secure \
+                 profile (tls.secure_profile) an inter-process client presents a client \
+                 certificate, since every inter-process listener requires one",
                 bundle.name()
             )),
             Some(_) => Ok(()),
@@ -210,6 +248,8 @@ impl ClientTlsContext {
     /// - anything else: `None` (tonic's own connector). Under `native` only a
     ///   loopback IP literal, a UDS or a named pipe is allowed; a host name,
     ///   `localhost` included, is refused (ADR-0013 "Exemptions").
+    /// - under the secure profile with mode `none`, an endpoint that is not
+    ///   local is refused whatever its scheme.
     ///
     /// `client` names the client in messages.
     ///
@@ -221,6 +261,13 @@ impl ClientTlsContext {
         client: &str,
         endpoint: &str,
     ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        if self.local_only() && !toolkit_security::tls::is_local_endpoint(endpoint) {
+            return Err(format!(
+                "{client} endpoint {endpoint}: the secure profile (tls.secure_profile) with \
+                 tls.between_processes none allows only a loopback IP literal, a UDS or a named \
+                 pipe (a host name, localhost included, gets no exemption)"
+            ));
+        }
         if crate::runtime::config::is_https(endpoint) {
             return toolkit_http::H2TlsConnector::new(self.default_bundle.clone(), None)
                 .map(Some)
@@ -243,7 +290,9 @@ impl ClientTlsContext {
     /// fetcher): the default bundle, and the transport of this mode.
     /// `native` requires TLS with the local exemption; `mesh` allows
     /// plaintext even where the FIPS default would refuse it; `none` keeps
-    /// the builder's transport.
+    /// the builder's transport, and under the secure profile restricts it to
+    /// loopback IP literals without loosening its scheme rule (a TLS-only
+    /// builder, such as the FIPS default, stays TLS-only).
     #[must_use]
     pub fn configure_http_client(
         &self,
@@ -253,6 +302,9 @@ impl ClientTlsContext {
             Some(bundle) => builder.tls_bundle(Arc::clone(bundle)),
             None => builder,
         };
+        if self.local_only() {
+            return builder.restrict_to_loopback();
+        }
         match self.mode {
             BetweenProcesses::Native => {
                 builder.transport(toolkit_http::TransportSecurity::TlsOnlyExceptLoopback)

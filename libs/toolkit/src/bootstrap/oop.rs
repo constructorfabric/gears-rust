@@ -1010,12 +1010,15 @@ async fn build_oop_serve_options(
     // when the directory rejects the registration — the same late-failure the
     // label validation below avoids.
     validate_advertise_uri(&advertise_uri, cfg.allow_loopback_advertise)?;
+    let secure_profile =
+        tls.is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
     super::tls::check_oop_listener(&super::tls::OopListenerCheck {
         mode,
         listen_addr,
         advertise_uri: &advertise_uri,
         advertise_explicit: cfg.advertise_uri.is_some(),
         tls: server_tls.as_deref(),
+        secure_profile,
     })?;
     log_auth_disabled_when_routable(cfg.auth_disabled, &advertise_uri);
 
@@ -1050,6 +1053,7 @@ async fn build_oop_serve_options(
         labels: cfg.labels.clone(),
         tls: server_tls,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: secure_profile,
     })
 }
 

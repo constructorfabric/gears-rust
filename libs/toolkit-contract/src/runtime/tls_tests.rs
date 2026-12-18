@@ -9,7 +9,7 @@ use crate::wiring::{ClientTlsSettings, ClientTuning};
 
 /// Bundles `internal` (with `ca`) and `public` (identity only, no `ca`).
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     bundles: BTreeMap<String, Arc<TlsBundle>>,
 }
 
@@ -47,7 +47,7 @@ fn fixture() -> Fixture {
         "public".to_owned(),
         TlsBundle::load("public", TlsBundleSpec::new(Some(cert), Some(key), None)).unwrap(),
     );
-    Fixture { _dir: dir, bundles }
+    Fixture { dir, bundles }
 }
 
 fn context(f: &Fixture, mode: BetweenProcesses, default: Option<&str>) -> ClientTlsContext {
@@ -312,4 +312,108 @@ async fn grpc_client_applies_the_bundle_and_the_mode() {
         .to_string();
     assert!(err.contains("native"), "{err}");
     assert!(crate::grpc::lazy_channel(&tuning.apply_to("http://127.0.0.1:50051")).is_ok());
+}
+
+/// The secure installation profile (ADR-0013 "Secure installation profile"):
+/// under `native` a client bundle also needs an identity; under `none` every
+/// inter-process client may dial only a local endpoint, whatever its scheme,
+/// and is refused when it is built (REST) or before its channel exists
+/// (gRPC, directory).
+#[tokio::test]
+async fn the_secure_profile_tightens_the_client_rules() {
+    let mut f = fixture();
+    let trust = TlsBundle::load(
+        "trust",
+        TlsBundleSpec::new(None, None, Some(f.dir.path().join("ca.crt"))),
+    )
+    .unwrap();
+    f.bundles.insert("trust".to_owned(), trust);
+
+    let native = context(&f, BetweenProcesses::Native, Some("internal")).with_secure_profile(true);
+    assert!(native.secure_profile());
+    assert!(native.check_client(None, None).is_ok());
+    let err = native.check_client(Some("trust"), None).unwrap_err();
+    assert!(
+        err.contains("has no `certificate` and `private_key`"),
+        "{err}"
+    );
+    // Without the profile a trust-only bundle passes `native`.
+    let plain_native = context(&f, BetweenProcesses::Native, Some("internal"));
+    assert!(!plain_native.secure_profile());
+    assert!(plain_native.check_client(Some("trust"), None).is_ok());
+    assert_eq!(
+        native.requirement(None),
+        TlsRequirement::RequiredExceptLocal
+    );
+
+    let none = context(&f, BetweenProcesses::None, Some("internal")).with_secure_profile(true);
+    assert!(none.local_only());
+    assert_eq!(none.requirement(Some(false)), TlsRequirement::Optional);
+    let mut t = ClientTuning::default().with_client_tls(Some(none.clone()));
+    // Plaintext is opted in explicitly, so the FIPS build runs this too.
+    t.require_tls = Some(false);
+    assert!(t.local_only() && !t.allows_local_plaintext() && !t.effective_require_tls());
+    for remote in ["https://billing.gears.svc:8443", "http://localhost:8080"] {
+        let cfg = t.apply_to(remote);
+        assert!(cfg.local_only);
+        let err = crate::runtime::client::build_default_http_client("t", &cfg)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+            "{remote}: {err:?}"
+        );
+        assert!(none.directory_connector(remote).is_err(), "{remote}");
+    }
+    for local in ["http://127.0.0.1:8080", "https://127.0.0.1:8443"] {
+        crate::runtime::client::build_default_http_client("t", &t.apply_to(local)).unwrap();
+        none.directory_connector(local).unwrap();
+    }
+    // The process-level REST client (edge proxy, spec fetcher) builds.
+    none.configure_http_client(toolkit_http::HttpClientBuilder::new())
+        .build()
+        .unwrap();
+}
+
+/// The secure profile with mode `none` restricts the hosts and never loosens
+/// a client that requires TLS: an explicit `require_tls: true`, and the
+/// TLS-only builder of the process-level clients (the FIPS-build default, set
+/// explicitly here so every build runs it), keep refusing plaintext to
+/// loopback.
+#[tokio::test]
+async fn the_secure_profile_never_loosens_a_tls_requirement() {
+    let f = fixture();
+    let none = context(&f, BetweenProcesses::None, Some("internal")).with_secure_profile(true);
+    assert_eq!(none.requirement(Some(true)), TlsRequirement::Required);
+
+    let mut t = ClientTuning::default().with_client_tls(Some(none.clone()));
+    t.require_tls = Some(true);
+    assert!(t.local_only() && t.effective_require_tls() && !t.allows_local_plaintext());
+    let cfg = t.apply_to("http://127.0.0.1:8080");
+    assert!(cfg.local_only && cfg.require_tls && !cfg.allow_local_plaintext);
+    let err = crate::runtime::client::build_default_http_client("t", &cfg)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+        "{err:?}"
+    );
+    crate::runtime::client::build_default_http_client("t", &t.apply_to("https://127.0.0.1:8443"))
+        .unwrap();
+
+    // The edge proxy and spec fetcher: a TLS-only builder stays TLS-only.
+    let client = none
+        .configure_http_client(
+            toolkit_http::HttpClientBuilder::new()
+                .transport(toolkit_http::TransportSecurity::TlsOnly),
+        )
+        .build()
+        .unwrap();
+    for url in ["http://127.0.0.1:9/", "https://localhost:9/"] {
+        let err = client.get(url).send().await.unwrap_err();
+        assert!(
+            matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+            "{url}: {err:?}"
+        );
+    }
 }

@@ -1,0 +1,121 @@
+# Local multi-process over native mTLS: api-contracts PaymentApi PROVIDER OoP gear.
+# The REST projection is served on the oop_http TLS listener, the gRPC projection on
+# grpc-hub over TLS (advertised as https://localhost:9192); both require a client
+# certificate of the installation CA.
+# The TLS variant of config/oop-api-contracts.yaml (ADR-0013),
+# used by `make e2e-oop-tls`.
+#
+# Run (from the repository root, after config/oop-flight-control-tls.yaml):
+#   TOOLKIT_DIRECTORY_ENDPOINT=https://localhost:50051 \
+#     cargo run -p cf-api-contracts --features oop_module,grpc-server --bin api-contracts-oop -- --config config/oop-api-contracts-tls.yaml
+#
+# The oop_http listener serves TLS with client_auth: required and advertises
+# https://localhost:9092; the plaintext probe listener (127.0.0.1:9292) serves only
+# /healthz, /readyz and /health.
+
+server:
+  home_dir: "~/.cf-gears-api-contracts"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-api-contracts-tls.log"
+    file_level: info
+
+tls:
+  between_processes: native
+  secure_profile: true
+  bundles:
+    internal:
+      certificate: target/oop-tls-pki/tls.crt
+      private_key: target/oop-tls-pki/tls.key
+      ca: target/oop-tls-pki/ca.crt
+  client:
+    bundle: internal
+
+oop_http:
+  listen_addr: "127.0.0.1:9092"
+  probe_bind_addr: "127.0.0.1:9292"
+  advertise_uri: "https://localhost:9092"
+  allow_loopback_advertise: true
+  tls:
+    bundle: internal
+    client_auth: required
+
+database:
+  servers:
+    sqlite:
+      engine: "sqlite"
+      params:
+        busy_timeout: "5000"
+
+gears:
+  api-contracts:
+    config: {}
+
+  # Serves PaymentApi over gRPC (binary built with the `grpc-server` feature).
+  api-contracts-grpc:
+    config: {}
+
+  # Hosts the PaymentApi gRPC service and publishes it in flight-control's
+  # directory. A fixed loopback port, so a restarted provider comes back on the
+  # same address.
+  #
+  # internal_auth is set as it must be off loopback, with `permissive`
+  # enforcement: PaymentApi is a tenant-plane contract, and a tenant-plane call
+  # carries only the user's bearer, no internal token. `required` (the default)
+  # would refuse every PaymentApi call. The service authenticates the bearer
+  # itself (see api-contracts/src/grpc_gear.rs).
+  grpc-hub:
+    config:
+      listen_addr: "127.0.0.1:9192"
+      advertise_addr: "localhost:9192"
+      tls:
+        bundle: internal
+        client_auth: required
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
+      internal_auth_enforcement: permissive
+
+  # Embedded tenant-plane authn stack, over the registry database below.
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  # Static tokens, not accept_all: the provider re-authenticates the bearer a
+  # consumer forwards, and two tenants let the E2E suite check that the tenant
+  # survives the hop (REST and gRPC alike). The edge and the consumers accept
+  # any token, so a token missing here fails only at the provider, with 401.
+  # testing/e2e/suites/oop uses these three tokens.
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: static_tokens
+      tokens:
+        - token: "oop-e2e-token"
+          identity:
+            subject_id: "11111111-6a88-4768-9dfc-6bcd5187d9ed"
+            subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+            subject_type: "gts.cf.core.security.subject_user.v1~"
+            token_scopes: ["*"]
+        - token: "oop-e2e-token-tenant-a"
+          identity:
+            subject_id: "aaaaaaaa-0000-4000-8000-000000000001"
+            subject_tenant_id: "aaaaaaaa-0000-4000-8000-00000000000a"
+            subject_type: "gts.cf.core.security.subject_user.v1~"
+            token_scopes: ["*"]
+        - token: "oop-e2e-token-tenant-b"
+          identity:
+            subject_id: "bbbbbbbb-0000-4000-8000-000000000001"
+            subject_tenant_id: "bbbbbbbb-0000-4000-8000-00000000000b"
+            subject_type: "gts.cf.core.security.subject_user.v1~"
+            token_scopes: ["*"]
+
+  # Database-backed catalogue for AuthN plugin publication and selection.
+  types-registry:
+    database:
+      server: "sqlite"
+      file: "types_registry.db"
+    config: {}

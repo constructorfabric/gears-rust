@@ -1074,7 +1074,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-oop-tls e2e-event-broker-expense-reports
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1360,6 +1360,21 @@ e2e-oop: py-env
 	cargo build -p cf-api-contracts-consumer --features oop_module --bin api-contracts-consumer-oop
 	cargo build -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop
 	OOP_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/oop \
+		-o timeout_func_only=true --timeout=30 -vv
+
+## Run the out-of-process E2E suite over native mTLS (ADR-0013)
+# The TLS variant of e2e-oop: the same processes with config/oop-*-tls.yaml
+# (`tls.between_processes: native`, `client_auth: required` on every inter-process
+# listener, `tls.secure_profile` on). The conftest generates the test PKI into
+# target/oop-tls-pki; test_tls.py runs only here, test_lifecycle.py only in e2e-oop.
+e2e-oop-tls: py-env
+	$(call print_target_banner)
+	cargo build -p cf-gears-flight-control --bin flight-control
+	cargo build -p hello --features oop_module --bin hello-oop
+	cargo build -p cf-api-contracts --features oop_module,grpc-server --bin api-contracts-oop
+	cargo build -p cf-api-contracts-consumer --features oop_module --bin api-contracts-consumer-oop
+	cargo build -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop
+	OOP_E2E=1 OOP_E2E_TLS=1 $(PYTHON) -m pytest testing/e2e/suites/oop \
 		-o timeout_func_only=true --timeout=30 -vv
 
 ## Run the expense-reports example's Compose E2E suite (Docker required)
