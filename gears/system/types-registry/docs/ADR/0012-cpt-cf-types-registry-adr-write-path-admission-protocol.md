@@ -313,12 +313,14 @@ On startup, a domain or platform gear:
 
 1. batch-reads the current snapshots for its desired exact GTS Identifiers;
 2. compares canonical authored content locally;
-3. skips the POST when every desired definition is already current;
-4. submits only missing or differing candidates with preconditions derived from the read;
-5. polls the operation and gates its own readiness on the required per-candidate outcomes;
+3. before publisher ordering, skips equal definitions and omits the POST when nothing remains;
+4. submits candidates with preconditions derived from the read, including equal definitions for platform publication once publisher ordering is enabled;
+5. polls the operation and checks each required outcome before application initialization;
 6. performs a fresh read and a new reconciliation cycle after a precondition failure or a dependency-not-yet-registered failure.
 
-Types Registry becomes ready when its own storage and workers are ready. It does not know how many registrants exist, wait for a staged set, or coordinate readiness across gears.
+A lower publisher version fails the item with `superseded` and leaves the newer publication intact. A fresh read confirming that the entity remains `ACTIVE` satisfies the startup requirement with a warning. A deleted, missing or unverified entity cannot satisfy it. This distinction applies to both the registry's own seeds and application publication.
+
+Types Registry becomes ready when its own storage, workers and seeds are ready. It does not know how many registrants exist, wait for a staged set, or coordinate readiness across gears.
 
 The SDK provides this workflow as a convenience helper while retaining lower-level batch-get, submit, and get-operation methods. A helper invocation generates one key and reuses it across transport retries and polling. Crash-resumable callers may persist and supply the key.
 
@@ -337,7 +339,7 @@ Types Registry provides a closed in-process validator for these platform-defined
 * Clients distinguish request retry from a new reconciliation attempt. Reusing a completed key does not ask the server to compare against today's state.
 * Every update candidate carries an explicit resource version, and every create candidate explicitly requires absence.
 * Batch outcomes are deterministic with respect to dependency units, but a mixed success/failure result is valid.
-* Types Registry leaves the platform startup critical path; each registrant owns its retry and readiness.
+* Types Registry never waits for registrants. The runtime coordinates publication retries for its application group before initialization.
 * The worker must be safe under outbox redelivery and lease expiry.
 
 ### Confirmation
@@ -368,8 +370,9 @@ This decision is confirmed when:
 * cycles in the combined `$ref` and derivation graph are refused, both within one batch and by a revision that would close a cycle across operations;
 * concurrent first-family admission leaves exactly one owner;
 * the retention sweep removes a terminal operation exactly when no revision reaches any of its items, which is exercised on a successful deletion and a successful dry run — both of which carry `succeeded` items and no revision — as well as on an operation in which nothing succeeded;
-* a gear with current definitions performs only the batch read and reports `UpToDate`;
-* a gear with stale definitions submits a conditional batch, polls it, and gates only its own readiness;
+* before publisher ordering, a gear with current definitions performs only the batch read and reports `UpToDate`;
+* with publisher ordering, equal content is submitted for stamp confirmation. An older publisher may proceed after a fresh read confirms each superseded entity is live, with no change to the stored item outcomes;
+* a gear with stale definitions submits a conditional batch and polls for the outcomes used by application preparation;
 * Types Registry reaches ready state before any domain gear registers definitions;
 * tenant-scoped control-plane registration is rejected and Source Claim invariants are enforced without P2 hooks;
 * a dry run of each mutation kind reports the same per-candidate statuses and diagnostics as the real operation while leaving every entity, revision, current pointer, resource version, and lifecycle status untouched, and returns no revision and no resulting resource version for a candidate that would have committed;

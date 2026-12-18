@@ -140,6 +140,10 @@ Therefore:
 
 This narrows the PRD rule against disclosing existence: it holds absolutely for the read and discovery surface, and is bounded to name-availability on the registration surface.
 
+**Proposed P1 exception for keyed reads.** The [platform PEP decision matrix](../../../../../docs/arch/authorization/DESIGN.md#pep-decision-matrix) maps an explicit denial to `403`. For an authenticated `read` of tenant-owned entries, the registry stops the denied lookup and projects its result as the same miss as an absent key. Exact reads and their one-item batch equivalents then expose the same information. Global entries in a mixed batch remain independently readable. The trade-off is that clients cannot distinguish a policy refusal from absence. Retain the denial reason internally for diagnostics and never expose it in the response.
+
+This exception covers only the outward mapping of registry `read` denials. Authentication, Context Tenant checks, `list`, writes, invalid PDP responses and dependency failures keep their own error handling. Types Registry and platform AuthZ maintainers own the review. Approval of this exception is pending under [#6776](https://github.com/constructorfabric/gears-rust/issues/6776).
+
 ### A shared namespace is not a hole in tenant isolation
 
 The objection is worth answering directly, because a namespace two tenants draw from looks at first like exactly the thing tenant isolation exists to prevent. It conflates two different properties.
@@ -280,7 +284,7 @@ Three rules depend on ownership never being request data:
 ### Consequences
 
 * Ownership scope is a stored, indexed property of every Managed Entity, and every read path filters on the directed descendant relation. The tenant hierarchy therefore becomes a read-path dependency of Types Registry, not only of authorization.
-* Tenant-plane reads acquire a policy dependency alongside the hierarchy one: an unreachable PDP fails such a read closed, even one that would return only global entries, exactly as it fails a registration; a completed deny or empty scope only empties the tenant-owned part. A deployment ships baseline read grants so a subject sees its visible tenant-owned contracts by default; a subject holding none still reads every global contract.
+* A tenant caller can resolve global contracts during a PDP outage. This keeps shared schemas available to gears that use them on every request. Exact and batch reads skip the registry `read` decision only if every key is confirmed global. Tenant-owned and unresolved keys take the same decision path so an outage cannot distinguish them. Discovery requires `list` before paging. Authorization to name another Context Tenant remains separate.
 * The family record introduced by ADR-0008 carries the family's ownership scope, so the successor-ownership rule is a lookup and a constraint rather than a convention.
 * The GTS namespace is closed to tenant ownership and to cross-vendor naming until a region is opened, so onboarding a vendor is a deliberate configuration act rather than a consequence of that vendor's first registration. The cost is that a deployment must declare a region before the vendors it serves can register in it, and a missing declaration surfaces as a refused registration.
 * A platform contract is extensible per region rather than uniformly. Two deployments of the same release can differ in which of the platform's own types third parties may derive from, which is deliberate — it is the XaaS operator's decision — and it means a derived type admitted in one deployment may be refused in another.
@@ -307,7 +311,9 @@ This decision is confirmed when:
 * deletion blocked by a dependent invisible to the caller reports a count and no identifying information, and a platform-authority path can enumerate the dependents;
 * the owner of an entity admitted on the tenant plane equals the requesting tenant of its `SecurityContext`, and a request body carrying an owner is rejected rather than honoured;
 * no operation changes the ownership scope of an admitted entity, and a mis-assigned owner is repaired only by delete, purge, and re-registration;
-* a caller holding no read grant receives global entities only, a tenant-owned key answering exactly as a free, invisible or reserved identifier does; a caller holding the baseline grant receives exactly its subject tenant's visible set, and a restricted grant narrows only the tenant-owned part, global entries staying in the result — naming a descendant as Context Tenant changes the availability verdict and never the visible set;
+* an authenticated caller with no tenant read grant can read global entries. For mixed requests a constrained permit matching no tenant-owned rows yields only the eligible global entries. Tenant-owned and unresolved keys give the same missing result. A baseline grant allows the visible subtree and a restricted grant can narrow it. Naming a descendant as Context Tenant never widens visibility.
+* an authenticated exact lookup has the same `404` response for an unissued key, an invisible entity and a registry `read` denial, including with a matching validator. A mixed batch preserves eligible global results and reports `not_found` for each denied or missing key under either key form.
+* an explicit `list` denial gives `403`. A PDP outage without a valid cached decision gives `503` for the whole affected request. Confirmed global-only lookups need no registry decision.
 * every row of the authorization matrix is covered by a test that also asserts the negative case;
 * a tenant holding a `create` grant over one vendor prefix can create inside it and is refused outside it, and a tenant-plane request cannot create a global entity under any grant;
 * a caller denied any required action cannot distinguish free, occupied, deleted or reserved identifiers, and a denied action prevents acceptance of a mixed batch;
