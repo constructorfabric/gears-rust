@@ -92,6 +92,6 @@ Run a packaged provider and consumer together and verify the shared SDK trait ca
 
 ## Traceability
 
-[Release policy design](DESIGN.md#12-architecture-drivers)
+[Versioning guidelines](../../../guidelines/VERSIONING.md)
 
-Related decision: [api maturity](0006-api-maturity.md).
+Related decision: [api maturity levels](0007-api-maturity-levels.md).

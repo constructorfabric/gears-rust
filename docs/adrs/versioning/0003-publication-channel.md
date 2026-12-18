@@ -43,7 +43,7 @@ Vendors need to install gear crates before and after general adoption. Where sho
 
 ## Decision Outcome
 
-Chosen option: "A. Public crates.io releases", because external consumers can keep the same package identity from their first evaluation onward. Use crates.io for distributable gear, SDK and plugin crates, including early releases approved for public distribution. Keep one package name across project levels and release families. A published version is available to anyone. Its README should name its intended audience.
+Chosen option: "A. Public crates.io releases", because external consumers can keep the same package identity from their first evaluation onward. Use crates.io for distributable gear, SDK and plugin crates, including early releases approved for public distribution. Keep one package name across project levels and release families. Every published package name has the `cf-gears-` prefix. A published version is available to anyone. Its README should name its intended audience.
 
 Use workspace paths for local development. Keep private crates and test helpers out of the public publish set with `publish = false`. If distribution must be restricted, use controlled access. A prerelease suffix provides no access control.
 
@@ -84,6 +84,6 @@ Inspect the packaged files and resolve a sample consumer using the published dep
 
 ## Traceability
 
-[Release policy design](DESIGN.md#12-architecture-drivers)
+[Versioning guidelines](../../../guidelines/VERSIONING.md)
 
 Related decision: [crate versions](0004-crate-versions.md).

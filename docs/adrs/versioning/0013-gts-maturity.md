@@ -51,11 +51,13 @@ Chosen option: "A. Derive the profile from the GTS major", because the identifie
 | `v0.0~`, then `v0.1~` | Each minor-bearing schema is immutable. The next contiguous minor can change shape. |
 | `v1~` or `v1.0~` | Normal managed compatibility rules apply. The first registration chooses the major-only or minor-bearing form for that major. |
 
-A Stable schema cannot derive from or refer, even indirectly, to an Unstable managed schema. To graduate, register a new major, migrate references and validate affected data. Consumers holding the old Registry Reference still point to the old entity. Changing the gear's adoption level or crate version does none of this work.
+A Stable schema cannot derive from or refer, even indirectly, to an Unstable managed schema. A Stable API ([ADR 0007](0007-api-maturity-levels.md)) cannot use an Unstable schema in its requests, responses or events either. To graduate, register a new major, migrate references and validate affected data. Consumers holding the old Registry Reference still point to the old entity. Changing the gear's adoption level or crate version does none of this work.
 
 ### Consequences
 
 Major zero is refused on managed registered Instance IDs. Externally managed entities follow their source's rules. A project-wide maturity label would lose both distinctions.
+
+A compatible schema change bumps the crate that registers the schema: a patch in `0.y.z` and a minor in `x.y.z`. A breaking schema change registers a new major identifier (`v1~` to `v2~`), which is a new type for consumers and takes the same bump. When generated or hand-written Rust types change, the Rust API rules ([ADR 0006](0006-gear-sdk-plugin-compatibility.md)) apply as well, and the larger bump wins. release-plz cannot see a schema, so `cargo gears` raises the bump ([ADR 0005](0005-maturity-version-constraints.md), [ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)). A `0.0.z` crate takes the next snapshot.
 
 ### Confirmation
 
@@ -90,6 +92,6 @@ Compare the documented labels with the managed major-zero decision, including de
 
 ## Traceability
 
-[Release policy design](DESIGN.md#12-architecture-drivers)
+[Versioning guidelines](../../../guidelines/VERSIONING.md)
 
-Related decision: [api maturity](0006-api-maturity.md).
+Related decision: [api maturity levels](0007-api-maturity-levels.md).

@@ -53,13 +53,15 @@ main      1.4.2 ---- 2.0.0 ---- fix
 
 Merge ordinary fixes on main first and backport them to affected supported lines. For an old-line-only defect, explain why the change applies there. For an embargoed vulnerability, prepare fixes privately for all affected supported lines and coordinate publication with the security owner.
 
-Check each changed crate against its latest published version on that line. Test the affected API, schema or plugin contracts. Publish only the intended crates, handle partial publication on retry, and keep maintenance images and prereleases from moving the default image tag.
+Check each changed crate against its latest published version on that line. Test the affected API, schema or plugin contracts. A backport never includes a database migration ([ADR 0016](0016-db-migration-versioning.md#backports-and-lts-lines)). A fix that needs one ships on a newer line. Publish only the intended crates, handle partial publication on retry, and keep maintenance images and prereleases from moving the default image tag.
 
-Use the [release-line support record](0009-release-line-support.md) to decide which lines need a backport. The branch can be cut later, when the first fix is ready.
+Use the [release-line support record](0014-release-line-support.md) to decide which lines need a backport. Only an LTS line has a commitment, so only an LTS line gets a maintenance branch. A fix for any other line ships on a newer line. The branch can be cut later, when the first fix is ready.
 
 ### Consequences
 
 Each 0.0.x snapshot is its own compatibility line. Ship the next snapshot for a fix.
+
+A release from a maintenance branch is always a patch. `cargo gears` must fail it when it adds a migration or carries a breaking change ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)).
 
 ### Confirmation
 
@@ -94,6 +96,6 @@ Rehearse publishing an older patch after a newer major. Verify the baseline, pac
 
 ## Traceability
 
-[Release policy design](DESIGN.md#12-architecture-drivers)
+[Versioning guidelines](../../../guidelines/VERSIONING.md)
 
-Related decision: [release line support](0009-release-line-support.md).
+Related decision: [release line support](0014-release-line-support.md).

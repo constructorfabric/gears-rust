@@ -49,16 +49,18 @@ Chosen option: "A. Three levels", because Gears needs to distinguish three grade
 | Grade | Meaning |
 |---|---|
 | 1 | No adopters yet, or use limited to the developing team or its vendor. |
-| 2 | Some adoption by other vendors, typically through work with Steering Committee members. |
-| 3 | Public adoption. Teams outside the initial group can adopt the gear independently using public documentation and documented contracts. |
+| 2 | Ready for integration by other vendors, typically through work with Steering Committee members. |
+| 3 | Ready for public adoption. Teams outside the initial group can adopt the gear independently using public documentation and documented contracts. |
+
+A grade states who the gear is ready to serve, and the promotion pull request shows that readiness with evidence. It does not require a counted number of adopters.
 
 ### Consequences
 
-Record one level for the whole gear in `gear.gdl` and describe the adoption evidence in its README. A gear can publish a crate or start a new release family while keeping its current project level.
+Record one level for the whole gear in `gear.gdl`. The evidence that the gear meets the target level goes into the pull request that changes the level, not into the README as Gears do not list adopters publicly. A gear can publish a crate or start a new release family while keeping its current project level.
 
 ### Confirmation
 
-Check that the README evidence distinguishes an internal trial, an integration with another vendor, and adoption by teams outside the initial group. Check that publishing a crate alone leaves the level unchanged.
+Check that the promotion pull request's evidence matches the target grade: for grade 2, documentation aligned with the implementation, enough for another vendor to integrate; for grade 3, public documentation and documented contracts enough for a team outside the initial group to adopt the gear without help. Check that publishing a crate alone leaves the level unchanged.
 
 ## Pros and Cons of the Options
 
@@ -67,7 +69,7 @@ Check that the README evidence distinguishes an internal trial, an integration w
 * Good, because an internal experiment, early cross-vendor use and public adoption each have a visible place.
 * Good, because maintainers can give early integrators different guidance from teams adopting the gear through public docs.
 * Bad, because readers need the README to distinguish a project with no adopters from one in internal use.
-* Bad, because two maintainers may classify similar pilots differently unless they record evidence of actual use.
+* Bad, because two maintainers may classify similar pilots differently unless they record the evidence for the target level.
 
 ### B. Four levels
 
@@ -87,6 +89,6 @@ The option labels illustrate each model’s meaning. [ADR 0002](0002-maturity-na
 
 ## Traceability
 
-[Release policy design](DESIGN.md#12-architecture-drivers)
+[Versioning guidelines](../../../guidelines/VERSIONING.md)
 
 Related decision: [maturity names](0002-maturity-names.md).

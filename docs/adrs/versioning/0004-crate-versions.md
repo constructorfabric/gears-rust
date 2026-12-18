@@ -16,6 +16,8 @@ date: 2026-12-11
   - [How SemVer and Cargo read these versions](#how-semver-and-cargo-read-these-versions)
   - [What "permanent" means for 0.0.x](#what-permanent-means-for-00x)
   - [How the options behave in one dependency graph](#how-the-options-behave-in-one-dependency-graph)
+  - [Pre-release form](#pre-release-form)
+  - [Grouping breaking changes into a planned major](#grouping-breaking-changes-into-a-planned-major)
   - [Consequences](#consequences)
   - [Confirmation](#confirmation)
 - [Pros and Cons of the Options](#pros-and-cons-of-the-options)
@@ -110,7 +112,7 @@ x.y.z   [1.0.0  1.0.1  1.1.0  1.2.0] [2.0.0  2.1.0] ...
 
 The two columns differ only below `1.0.0`. Cargo's column says which updates a requirement accepts. SemVer's column says what the maintainers promised. For `0.1.0` to `0.1.1` Cargo accepts the update while SemVer promises nothing, so the promise comes from the maintainers' own policy.
 
-The difference between `0.x.0` and `x.0.0` is the number that carries the break. In a `0.x.0` crate the minor is that number, so `0.3.0` to `0.4.0` can break and `0.3.0` to `0.3.7` should not. In an `x.0.0` crate the major is that number, and a minor release only adds. Cargo enforces neither promise. Maintainers keep it, and tools such as `cargo-semver-checks` find many Rust API breaks.
+The difference between `0.x.0` and `x.0.0` is the number that carries the break. In a `0.x.0` crate the minor is that number, so `0.3.0` to `0.4.0` can break and `0.3.0` to `0.3.7` should not. In an `x.0.0` crate the major is that number, and a minor release only adds. Cargo enforces neither promise. Maintainers keep it, and tools such as `cargo-semver-checks` find many Rust API breaks. If the changed code adds any database migration, the release bumps at least the minor version. In `0.0.z`, where every release is its own line, it takes the next snapshot. A patch of a `0.y.z` or `x.y.z` crate never includes a migration. ([ADR 0016](0016-db-migration-versioning.md))
 
 **Pre-releases.** `alpha`, `beta` and `rc` are not compatibility lines. They are a suffix on a target version, such as `0.1.0-alpha.1`. Cargo gives the three words no special meaning. It only orders them: dot-separated parts compare left to right, numbers numerically and words alphabetically, and any pre-release sorts before its final version. What each word promises for Gears is defined in [Consequences](#consequences).
 
@@ -163,7 +165,7 @@ Go back         0.1.0 -> 0.0.8
                 Cargo accepts it, but it breaks the upward order readers expect.
 ```
 
-Fixes for an older line come from a maintenance branch, as [ADR 0010](0010-branching-backports.md) describes.
+Fixes for an older line come from a maintenance branch, as [ADR 0015](0015-branching-backports.md) describes.
 
 A consumer who requires `"0.0.7"` stays on `0.0.7` after `0.1.0` and `1.0.0` appear. A consumer who requires `"0.0"` also stays below `0.1.0`. Graduation never reaches a consumer by accident. The consumer edits the manifest and adopts the new line on purpose, which is the same property that makes snapshots safe to publish.
 
@@ -199,15 +201,68 @@ alpha. It can include a break.
 
 These results come from a Cargo resolution against a local registry. An exact pin together with a requirement whose floor lies above it also fails, and a pair of full `0.0.z` requirements resolves whether they are exact (`=0.0.1`) or default (`0.0.1`).
 
-Option A composes because Cargo sees two separate lines. That has a cost. The two SDK copies have different Rust type identities, so a type or trait from one copy does not satisfy a lookup for the other. [ADR 0005](0005-gear-sdk-plugin-compatibility.md) covers that hazard. Option B' composes but gives up the control that made an alpha attractive. Option B fails to compose even when alpha.2 changed nothing that library A uses.
+Option A composes because Cargo sees two separate lines. That has a cost. The two SDK copies have different Rust type identities, so a type or trait from one copy does not satisfy a lookup for the other. [ADR 0006](0006-gear-sdk-plugin-compatibility.md) covers that hazard. Option B' composes but gives up the control that made an alpha attractive. Option B fails to compose even when alpha.2 changed nothing that library A uses.
+
+### Pre-release form
+
+Write every pre-release as `-<stage>.<number>` with a dot and a number starting at 1. Use only the stages `alpha`, `beta` and `rc`, all lower case: `1.2.0-alpha.1`, `1.2.0-beta.2`, `1.2.0-rc.10`.
+
+SemVer compares a dot-separated numeric part as a number and anything else as text. Only the dotted form keeps release candidates in order past 9:
+
+```text
+Dotted:     1.2.0-rc.9  < 1.2.0-rc.10         correct
+Undotted:   1.2.0-rc10  < 1.2.0-rc9           wrong, compared as text
+No number:  1.2.0-rc    < 1.2.0-rc.1          a bare stage sorts first, so a later "rc" cannot follow "rc.1"
+Case:       1.2.0-RC.1  < 1.2.0-alpha.1       upper case sorts before lower case in ASCII
+```
+
+CNCF projects mix these forms, sometimes within one project. Examples include `-rc1` next to `-rc.1` (Kubewarden, bpfman), `-alpha` with no number (TiKV, Curvine), `-RC.N` (NATS) and `.rc` (Fluentd). See the [CNCF industry overview](cncf-rust-industry-overview.md). Kubernetes, containerd, Helm, Istio and Crossplane use the dotted form. Gears adopts it as the only accepted form.
+
+The release workflow rejects any other pre-release form before publishing. Starting points are unchanged: exploratory crates still start at `0.0.1`, and the dotted form applies whenever a crate publishes a pre-release.
+
+### Grouping breaking changes into a planned major
+
+Grouping breaking changes into a planned major is recommended, instead of one major per break. A gear that ships a major for every break ends up at `200.x`. GitLab removes deprecated features only in its majors, and Prometheus collected its breaks into `3.0` after a long `2.x` line.
+
+Between majors, every change lands compatibly, and release-plz runs as usual:
+
+| Change | Compatible step between majors | Breaking step, held for the planned major |
+|---|---|---|
+| Rust SDK item | Add the new item, mark the old one `#[deprecated]` | Remove the deprecated item |
+| Beta API | Add the replacement as Alpha ([ADR 0007](0007-api-maturity-levels.md)) | Remove the Beta item |
+| Database schema | Expand, then stop using the old shape ([ADR 0016](0016-db-migration-versioning.md)) | Contract migration |
+
+Each deprecation links to the gear's tracking issue for the next major, so the removals are known before the window opens.
+
+A major window for one crate:
+
+```text
+1. Open      Fixes for the current line follow ADR 0015: an LTS line gets
+             release/<gear>-<x>.x (release/<gear>-0.<y>.x for a 0.y line) from its last tag when a fix is needed.
+             On main, run `release-plz set-version <crate>@(x+1).0.0-alpha.1`.
+             release-plz and its pre-publish checks stay on; other crates keep
+             releasing.
+2. Collect   Merge the held breaking changes. release-plz publishes the next
+             -alpha.N, or -beta.N / -rc.N after another set-version. A
+             pre-release is hidden from existing "x.y" requirements.
+3. Close     Run `release-plz set-version <crate>@(x+1).0.0` and let release-plz
+             publish it. The previous line keeps the support its table row
+             promises (ADR 0014).
+```
+
+A window is open while the crate's version on `main` is a pre-release of a new major. The gear owner decides when it opens and keeps it short, because `main` publishes no regular release of that crate while it is open. A major outside a window is still allowed. `cargo gears` warns about it, so that it is a deliberate choice.
+
+The window applies to `x.y.z` crates. In a `0.y.z` crate a new minor is already the breaking number, and a migration alone takes one ([ADR 0016](0016-db-migration-versioning.md#version-bump-per-class)), so grouping there is optional.
 
 ### Consequences
 
-For any target, **alpha** invites early testing, **beta** means the planned scope is set, and **RC** is a build the team intends to ship if testing finds no blocker. Stages are optional. Maintainers explicitly select the target and change the label. An application lockfile records its selected versions. Shared SDKs also need [integration checks](0005-gear-sdk-plugin-compatibility.md).
+For any target, **alpha** invites early testing, **beta** means the planned scope is set, and **RC** is a build the team intends to ship if testing finds no blocker. Stages are optional. Maintainers explicitly select the target and change the label. An application lockfile records its selected versions. Shared SDKs also need [integration checks](0006-gear-sdk-plugin-compatibility.md).
+
+Breaking changes should wait for a planned major. `cargo gears` must warn about a major bump of an `x.y.z` crate that has no open major window ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)).
 
 ### Confirmation
 
-Resolve a consumer with a full snapshot requirement and another with a prerelease requirement. Check the selected versions against the requirement table. Resolve two libraries that use different `0.0.z` snapshots, then two that use different exact alpha pins, and check that the first resolves and the second fails. Before each promotion, such as `0.0.z` to `0.1.0`, check that a consumer on `"0.0.z"` stays on its snapshot.
+Check that every published pre-release matches `^\d+\.\d+\.\d+-(alpha|beta|rc)\.[1-9]\d*$`. Resolve a consumer with a full snapshot requirement and another with a prerelease requirement. Check the selected versions against the requirement table. Resolve two libraries that use different `0.0.z` snapshots, then two that use different exact alpha pins, and check that the first resolves and the second fails. Before each promotion, such as `0.0.z` to `0.1.0`, check that a consumer on `"0.0.z"` stays on its snapshot.
 
 The behaviour in this ADR was checked with Cargo 1.98.1 and `semver` 1.0.28 on 2026-12-11.
 
@@ -246,6 +301,6 @@ The behaviour in this ADR was checked with Cargo 1.98.1 and `semver` 1.0.28 on 2
 
 ## Traceability
 
-[Release policy design](DESIGN.md#12-architecture-drivers)
+[Versioning guidelines](../../../guidelines/VERSIONING.md)
 
-Related decision: [gear sdk plugin compatibility](0005-gear-sdk-plugin-compatibility.md).
+Related decisions: [maturity version constraints](0005-maturity-version-constraints.md), [gear sdk plugin compatibility](0006-gear-sdk-plugin-compatibility.md).
