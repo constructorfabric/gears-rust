@@ -448,6 +448,24 @@ mounted on the edge listener. The edge listener, which stays with ADR-0007, and 
 the check. Where TLS ends is then stated by the
 configuration itself: at each Gears process under `native`, at each mesh proxy under `mesh`.
 
+### Configuration examples for a worker
+
+Compare the same non-loopback REST worker in five configurations. The table uses runtime keys. `client_auth` belongs to `oop_http.tls`. The URI is the value of `oop_http.advertise_uri`.
+
+| Example | `tls.between_processes` | `tls.secure_profile` | Worker listener | Advertised URI |
+|---|---|---|---|---|
+| Plaintext baseline | `none` | `false` | Omit `oop_http.tls` | `http://orders.gears.svc:8080` |
+| Server TLS during rollout | `none` | `false` | `bundle: internal`, `client_auth: optional` | `https://orders.gears.svc:8080` |
+| Required mTLS on this worker | `none` | `false` | `bundle: internal`, `client_auth: required` | `https://orders.gears.svc:8080` |
+| Secure native profile | `native` | `true` | `bundle: internal`, `client_auth: required` | `https://orders.gears.svc:8080` |
+| Strict mesh alternative | `mesh` | `true` | Omit `oop_http.tls` and set `tls.mesh: istio` | `http://orders.gears.svc:8080` |
+
+For the HTTPS rows, use the [bundle configuration](#tls-bundles) with a certificate covering the advertised hostname, configure `tls.client.bundle: internal` and keep probes on a separate port. With `optional`, a caller may omit its certificate. The listener verifies any certificate presented. With `required`, every caller needs a trusted client certificate.
+
+During rollout, `none` allows each listener to switch independently. Requiring mTLS on one worker leaves other hops unchanged. After all nonlocal hops use TLS, `native` with the profile off enforces encryption while allowing staged client authentication. Enable the profile across processes once every nonlocal listener requires client certificates and Flight Control's internal routes have moved off the edge.
+
+The mesh row is an alternative deployment. The HTTP URI describes the application side of the proxy. The operator must enforce mutual TLS between workloads and block direct access that bypasses the proxies. Setting `tls.mesh` alone installs no protection.
+
 ### Rollout order
 
 To move a running installation from `none` to `native`:
