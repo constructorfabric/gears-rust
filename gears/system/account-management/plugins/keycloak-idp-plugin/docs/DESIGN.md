@@ -191,7 +191,7 @@ Unsupported operations (unsupported filters) return typed `UnsupportedOperation`
 
 - [ ] `p3` - **ID**: `cpt-cf-keycloak-idp-plugin-principle-least-privilege`
 
-Realm-scoped work uses a per-realm admin client granted exactly seven `realm-management` roles (`view-realm`, `view-clients`, `query-groups`, `manage-realm`, `manage-users`, `query-users`, `manage-clients`). The bootstrap admin is used only where realm-level authority is required: realm existence probes, created-realm lifecycle, service-account client administration, and the tenant-group emptiness and sibling probes on adopted and created realms — which is why the bootstrap client also needs `query-groups` on those realms.
+Realm-scoped work uses a per-realm admin client granted exactly seven `realm-management` roles (`view-realm`, `view-clients`, `query-groups`, `manage-realm`, `manage-users`, `query-users`, `manage-clients`). The bootstrap admin is used only where realm-level authority is required: realm existence probes, created-realm lifecycle, service-account client administration, and the tenant-group emptiness and sibling probes on adopted and created realms — which is why the bootstrap client also needs `query-groups` on those realms. Since Keycloak 26.8.2 (CVE-2026-19688) the Admin REST API also rejects, with 401, a token that lacks Keycloak's built-in `kc-admin-api` client scope. The plugin attaches that scope only to the realm-admin client it creates in created mode; the operator attaches it to the bootstrap client and to every other realm-admin client (§4.3). The scope grants no rights by itself; it marks a token as issued for the Admin REST API.
 
 #### Privacy-preserving evidence
 
@@ -297,9 +297,9 @@ Provider ownership is split as follows:
 
 | Resource | Owner | Plugin authority |
 |---|---|---|
-| Shared and adopted realms, their authentication profile, protocol mappers, and the bootstrap/realm-admin clients in them | Platform operator (IaC / realm bootstrap) | Assert existence (and emptiness for adopted); use the configured admin clients |
+| Shared and adopted realms, their authentication profile, protocol mappers, and the bootstrap/realm-admin clients in them (with Keycloak's `kc-admin-api` client scope where Keycloak has one) | Platform operator (IaC / realm bootstrap) | Assert existence (and emptiness for adopted); use the configured admin clients |
 | Created realms (child tenants: generated `realm-{tenant_id}`; root target: operator-named; all marked `cf.provisioning.tenant_id`) | Plugin | Create, administer, and delete on last-tenant deprovisioning |
-| Realm-admin client and its 7 `realm-management` roles in created realms | Plugin | Create and grant during created-mode provisioning |
+| Realm-admin client, its `kc-admin-api` client scope, and its 7 `realm-management` roles in created realms | Plugin | Create, attach, and grant during created-mode provisioning; a client created by an earlier release gets the scope from the operator (§4.3) |
 | Per-tenant group under `/tenants` and the `tenant_id`/`user_type` user attributes | Plugin | Create, inspect, delete for the owning tenant |
 | Human identities and sessions in the tenant boundary | Plugin through Account Management | Create, delete, revoke, and query after boundary verification; updates are unsupported in this revision |
 | Service-account clients `svc-{tenant_id}-{name}` and their service-account users | Plugin through the service-account half of `IdpPluginClient` | Create, rotate, revoke, list, and purge on tenant deprovisioning |
@@ -399,7 +399,7 @@ Domain components depend on plugin-owned ports rather than transport types: `req
 
 - **Shared** (default; child tenants inherit the parent's realm from replayed parent metadata; root bootstrap must name the realm): assert the realm exists (bootstrap admin), then under the env-backed realm-admin ensure the per-tenant group `/tenants/{tenant_id}` and optionally bind the operator-declared admin user's `tenant_id`/`user_type` attributes (idempotent; a foreign or multi-valued existing binding is rejected as a hijack attempt).
 - **Adopted**: assert the realm exists and is empty of tenant boundaries (no subgroups under the group root), then ensure the tenant group using the operator-provisioned Credential Store secret reference.
-- **Created** (child tenants use the generated name `realm-{tenant_id}` and reject an explicit one; a root-target created realm requires an explicit operator-supplied name): idempotent realm ensure (probe → adopt if marked as ours → reject foreign → create with the ownership attribute and a fail-closed allowlist over operator `realm_defaults`: `displayNameHtml`, `defaultLocale`, `supportedLocales`, `internationalizationEnabled`), unconditional bootstrap-token invalidation after realm ensure — whether the realm was just created or idempotently adopted — so the next bootstrap call carries the new realm's auto-granted role, realm-admin client creation, grant of the seven `realm-management` roles, secret read-back, Credential Store write (point of no return — failure is `AmbiguousCreated { OpenBaoPutAfterKcSuccess }`), and tenant-group creation under the new realm-admin.
+- **Created** (child tenants use the generated name `realm-{tenant_id}` and reject an explicit one; a root-target created realm requires an explicit operator-supplied name): idempotent realm ensure (probe → adopt if marked as ours → reject foreign → create with the ownership attribute and a fail-closed allowlist over operator `realm_defaults`: `displayNameHtml`, `defaultLocale`, `supportedLocales`, `internationalizationEnabled`), unconditional bootstrap-token invalidation after realm ensure — whether the realm was just created or idempotently adopted — so the next bootstrap call carries the new realm's auto-granted role, realm-admin client creation, attachment of Keycloak's `kc-admin-api` client scope to it as a default scope (Keycloak 26.8.2 and later answer the Admin REST API with 401 to a token without that scope; a realm without the scope, from an older Keycloak, needs none and the step is skipped), grant of the seven `realm-management` roles, secret read-back, Credential Store write (point of no return — failure is `AmbiguousCreated { OpenBaoPutAfterKcSuccess }`), and tenant-group creation under the new realm-admin.
 
 ```mermaid
 sequenceDiagram
@@ -411,10 +411,11 @@ sequenceDiagram
   P->>K: Create realm + ownership marker [ambig:kc_realm_create]
   P-->>P: Invalidate bootstrap token (unconditional)
   P->>K: Create realm-admin client [ambig:kc_client_create]
+  P->>K: Attach kc-admin-api client scope, if the realm has it [ambig:kc_client_scope_attach]
   P->>K: Grant 7 realm-management roles [ambig:kc_role_mapping]
   P->>K: Read generated client secret [ambig:kc_client_secret_read]
   P->>CS: Store secret under templated ref [ambig:openbao_put_after_kc_success]
-  P->>K: Ensure tenant group (new realm-admin)
+  P->>K: Ensure tenant group (new realm-admin) [ambig:kc_tenant_group_create]
 ```
 
 Every step that can fail after provider state exists carries a stage token that reconciliation tooling parses by its `ambig:` prefix. The complete stage contract (one row per `AmbiguousStage` variant):
@@ -429,9 +430,10 @@ Every step that can fail after provider state exists carries a stage token that 
 | `ambig:admin_user_bind` | Shared-mode admin-user attribute bind |
 | `ambig:timeout` | Provisioning saga timeout |
 | `ambig:kc_sa_attr_set` | Service-account service-account attribute bind after client creation |
-| `ambig:kc_client_scope_attach` | Service-account client-scope attachment |
+| `ambig:kc_client_scope_attach` | Created-mode `kc-admin-api` attachment to the realm-admin client; service-account client-scope attachment |
 | `ambig:kc_client_secret_rotate` | Service-account secret rotation |
 | `ambig:kc_client_delete` | Service-account revocation and tenant-deprovision purge |
+| `ambig:kc_tenant_group_create` | Created-mode tenant-group ensure, after the Credential Store write |
 
 Success returns the metadata envelope, records `provision_tenant_duration` and `realms_bound`, and emits `tenant.bound` (plus `realm.created` and/or `admin_user.bound` where applicable).
 
@@ -604,6 +606,7 @@ The release-qualification query matrix for the PRD latency NFR covers unfiltered
 | Hard deletion | Two-tenant integration proves the retiring tenant's boundary, service accounts, and (created mode) realm and secret are removed without touching the active tenant |
 | Audit ownership | Parent Account Management and platform audit designs assign persistence, recovery, delivery, and retention; the plugin's tracing stand-in is not a production substitute |
 | Reconciliation | Operator runbook exists and consumes `ambig:{stage}` evidence without secret inspection |
+| Admin API audience (Keycloak 26.8.2+) | Before the Keycloak Admin API audience check is on, every admin client the plugin uses has `kc-admin-api` as a default client scope, or its tokens get 401. The plugin attaches the scope only to the realm-admin clients it creates. The operator attaches it once to each of the others: the bootstrap client in `master`, the realm-admin clients of shared and adopted realms, and the realm-admin clients (default `keycloak-idp-plugin-realm-admin`) of created realms made by a release without this step, which are the realms whose attributes carry `cf.provisioning.tenant_id`. Per client: read the scope id from `GET /admin/realms/{realm}/client-scopes` (name `kc-admin-api`) and the client UUID from `GET /admin/realms/{realm}/clients?clientId={client_id}`, then `PUT /admin/realms/{realm}/clients/{uuid}/default-client-scopes/{scope_id}`. The PUT is idempotent, so the procedure is safe to re-run |
 | Init dependency | Deployment ordering tolerates the pre-warm budget (Keycloak/Credential Store reachable within ≈37 s of plugin init) or explicitly disables the plugin |
 | User updates | The realm keeps the `tenant_id` user attribute readable through the admin API (Keycloak 24+ drops unmanaged attributes unless the realm allows them); without it every update is refused as `NotFound` by the cross-tenant guard |
 | Service-account contract | Implemented against the contract as shipped in `account-management-sdk` (PRD §5.4). The published trait is authoritative wherever it differs from the design below. Tenant and user lifecycle carry no dependency on it and gate independently, so a service-account regression cannot block them |

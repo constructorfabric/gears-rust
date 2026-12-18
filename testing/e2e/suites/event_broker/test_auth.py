@@ -28,8 +28,8 @@ from .conftest import (
     EVENT_TYPE_STREAM,
     SUBJECT_TYPE,
     TOKEN_BARRIER,
+    TOKEN_DELETED_TENANT,
     TOKEN_NIL_SUBJECT,
-    TOKEN_NIL_TENANT,
     TOKEN_PRINCIPAL_A,
     TOKEN_PRINCIPAL_B,
     TOPIC_KEYED,
@@ -1304,6 +1304,11 @@ async def test_join_event_type_excluded_by_scope(_scoped_api):
         assert type(page["items"][0]["assigned"][0]["partition"]) is int
 
 
+@pytest.mark.skip(
+    reason="AuthN refuses a nil subject or tenant, so a nil caller never reaches the broker; "
+    "its guard is covered by the broker's unit tests "
+    "(management_guard_tests, join_guard_tests, stream_open_authz_tests)"
+)
 async def test_management_by_a_nil_caller_is_refused(api):
     """scenario: auth/1.11-negative-nil-caller-management.md"""
     group_type = "gts.cf.core.events.consumer_group.v1~"
@@ -1602,7 +1607,7 @@ async def test_segments_for_a_topic_the_caller_may_not_read_return_403_before_40
     path = "/topics/segments"
     registered = {"topic": TOPIC_STREAM, "partition": 0}
     unregistered = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.unregistered.v1"
-    async with api(TOKEN_PRINCIPAL_A) as owner, api(TOKEN_NIL_TENANT) as caller:
+    async with api(TOKEN_PRINCIPAL_A) as owner, api(TOKEN_DELETED_TENANT) as caller:
         before = await owner.get(path, params=registered)
         for topic in (TOPIC_STREAM, unregistered):
             resp = await caller.get(path, params={"topic": topic, "partition": 0})
@@ -1692,10 +1697,10 @@ async def test_segments_for_a_topic_the_caller_may_not_read_return_403_before_40
 async def test_producer_registration_the_tenant_check_refuses_returns_403(api):
     """scenario: auth/1.13-negative-producer-registration-tenant-not-authorized.md
 
-    Client-agent validation precedes the nil tenant's policy check.
+    Client-agent validation precedes the deleted tenant's policy check.
     """
     valid = {"mode": "chained", "client_agent": "order-service/1.0"}
-    async with api(TOKEN_NIL_TENANT) as caller:
+    async with api(TOKEN_DELETED_TENANT) as caller:
         refused = await caller.post("/producers", json=valid)
         assert refused.status_code == 403
         assert refused.headers["content-type"] == "application/problem+json"

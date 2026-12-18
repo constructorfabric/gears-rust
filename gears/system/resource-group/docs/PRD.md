@@ -118,7 +118,7 @@ Authorization flows additionally need a stable source for ownership hierarchy an
 | Metric | Baseline | Target | Timeframe |
 |--------|----------|--------|-----------|
 | Hierarchy-related code duplication | Each domain service implements own tree logic, cycle prevention, traversal | Single shared gear — zero per-service tree implementations | Gear GA (Q2 2026) |
-| AuthZ integration effort for new gears | Custom hierarchy wiring per gear | Standard `ResourceGroupReadHierarchy` SDK integration — under 1 sprint | Within 2 sprints after GA |
+| AuthZ integration effort for new gears | Custom hierarchy wiring per gear | Standard `PlatformResourceGroupReadApi` SDK integration — under 1 sprint | Within 2 sprints after GA |
 | Hierarchy query latency (p95) | N/A (no unified solution) | ≤ 250 ms for default profile (`max_depth = 10`) | Pre-GA load test gate |
 
 ### 1.4 Non-goals
@@ -309,7 +309,7 @@ their behavior now follows registry ownership instead of the removed RG catalog.
 
 **Actors**: `cpt-cf-resource-group-actor-instance-administrator`, `cpt-cf-resource-group-actor-apps`
 
-RG **MUST** resolve group types derived from `gts.cf.core.rg.group.v1~` through
+RG **MUST** resolve group types derived from `gts.cf.core.rg.group.v2~` through
 Types Registry using the caller's SecurityContext. Types Registry owns the
 authored and resolved schemas for group placement, metadata, and membership
 policy. RG **MUST NOT** maintain a local type-definition catalog or expose type
@@ -384,7 +384,7 @@ The gear **MUST** provide API operations for:
 Entity fields (GTS-aligned naming):
 
 - `id` (UUID) — group identifier
-- `type` (GTS chained type path, e.g. `gts.cf.core.rg.group.v1~w.system.org.department.v1~`)
+- `type` (GTS chained type path, e.g. `gts.cf.core.rg.group.v2~w.system.org.department.v1~`)
 - `name` (1..255) — display name
 - `metadata` (object) — type-specific fields defined by the chained RG type schema. Examples: `metadata.self_managed`, `metadata.custom_domain`, `metadata.category`. For types supporting barrier semantics, `metadata.self_managed` (boolean) is included here.
 - `hierarchy` (object) — RG hierarchy context:
@@ -647,25 +647,36 @@ The gear **MUST** map all failures to deterministic categories:
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-fr-jwt-auth`
 
-Every public RG REST/gRPC endpoint authenticates via JWT bearer token and goes through AuthZ evaluation via `PolicyEnforcer` — identical flow to any other domain service (courses, users, etc.). The AuthZ plugin reads RG hierarchy via the in-process `ResourceGroupReadHierarchy` trait registered in `ClientHub`; that path uses `AccessScope::allow_all()` and **does not** invoke `PolicyEnforcer` (resolving the AuthZ ↔ RG circular dependency at the type level). The plugin still emits its own AuthZ tenant/subtree constraints from the returned hierarchy.
+Every public RG REST/gRPC endpoint authenticates via JWT bearer token and goes through AuthZ evaluation via `PolicyEnforcer` — identical flow to any other domain service (courses, users, etc.). The AuthZ plugin reads RG hierarchy via the `PlatformResourceGroupReadApi` contract (in process through `ClientHub`, or over RG's platform-plane REST routes from another process); that path uses `AccessScope::allow_all()` and **does not** invoke `PolicyEnforcer` (resolving the AuthZ ↔ RG circular dependency at the type level). The plugin still emits its own AuthZ tenant/subtree constraints from the returned hierarchy.
 
-- [ ] `p2` - **ID**: `cpt-cf-resource-group-fr-dual-auth-modes`
+- [x] `p2` - **ID**: `cpt-cf-resource-group-fr-dual-auth-modes`
 
-> **Status: `p2` — designed, not implemented yet.** Planned for the
-> future microservice deployment that splits the AuthZ plugin out of the
-> RG process. The design is retained in this PRD so the future split has
-> a documented contract; do not implement this in the current iteration.
+In addition to JWT, RG serves a platform-plane path for consumers that run
+outside the RG process (the AuthZ plane, the tenant-resolver RG plugin):
 
-In addition to JWT, RG REST API will support an MTLS path:
+**Platform plane (internal, read-only)**: service-to-service requests
+authenticated by the platform internal credential (`X-ToolKit-Internal-Token`,
+`docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md`). The routes under
+`/resource-group/v1/platform` serve the `PlatformResourceGroupReadApi` reads:
+descendants, ancestors, `list_groups`, `get_group` and `list_memberships`. They
+**bypass AuthZ evaluation** because:
+- the AuthZ plane is the caller and cannot evaluate itself (circular dependency);
+- the internal credential identifies a platform workload, not a tenant subject;
+- the surface is read-only, and a tenant bearer is refused on it, while the
+  internal credential is refused on every tenant route.
 
-**MTLS (private, hierarchy endpoint only)**: service-to-service requests via mutual TLS client certificate. Used by AuthZ plugin to read tenant hierarchy. Only `GET /groups/{group_id}/hierarchy` is allowed — all other endpoints return `403 Forbidden`. MTLS requests **bypass AuthZ evaluation entirely** because:
-- AuthZ plugin is the caller and cannot evaluate itself (circular dependency)
-- MTLS certificate identity is a trusted system principal
-- Single read-only endpoint — minimal attack surface
+Admission is all-or-nothing, as for AuthZ resolver's `/evaluate`: any workload
+holding the internal credential may call every platform read. The tenant-resolver
+RG plugin and the AuthZ plane need all five, so the surface is not narrowed per
+route. A certificate-bound (MTLS) credential is a deployment option of the
+platform plane, not a separate path.
 
-In monolith deployment, AuthZ uses `ResourceGroupReadHierarchy` via in-process ClientHub — no network, no MTLS, type system enforces hierarchy-only access. In a future microservice deployment (`p2`), the same trait will be backed by an MTLS-authenticated gRPC/REST call.
+In a single process, consumers use `PlatformResourceGroupReadApi` in process via
+ClientHub — no network. In another process the same contract is backed by the
+generated REST client over the platform-plane routes.
 
-See DESIGN.md `cpt-cf-resource-group-seq-auth-modes` for authentication and integration-read flows (the MTLS sub-sequence is `p2` — deferred).
+See DESIGN.md `cpt-cf-resource-group-seq-auth-modes` for authentication and
+integration-read flows.
 
 ## 6. Non-Functional Requirements
 
@@ -736,7 +747,7 @@ RG operations **MUST** produce audit events via the platform audit infrastructur
 
 **Actors**: `cpt-cf-resource-group-actor-apps`, `cpt-cf-resource-group-actor-authz-plugin-consumer`
 
-REST API **MUST** follow path-based versioning (`/resource-group/v1/` for groups/memberships, plus any host prefix). Types use the separate Types Registry API. The managed-publication migration intentionally removes RG type CRUD and its bootstrap SDK; consumers must publish custom definitions before the irreversible local catalog migration. SDK trait contracts (`ResourceGroupClient`, `ResourceGroupReadHierarchy`) are stable interfaces — breaking changes **MUST** follow platform versioning policy and require a new trait version with a migration path for consumers. Within a major version, source compatibility **MUST** be maintained.
+REST API **MUST** follow path-based versioning (`/resource-group/v1/` for groups/memberships, plus any host prefix). Types use the separate Types Registry API. The managed-publication migration intentionally removes RG type CRUD and its bootstrap SDK; consumers must publish custom definitions before the irreversible local catalog migration. SDK trait contracts (`ResourceGroupClient`, `PlatformResourceGroupReadApi`) are stable interfaces — breaking changes **MUST** follow platform versioning policy and require a new trait version with a migration path for consumers. Within a major version, source compatibility **MUST** be maintained.
 
 ### 6.10 Data Lifecycle
 
@@ -772,7 +783,11 @@ The gear **MUST** expose a stable SDK trait (`ResourceGroupClient`) via ClientHu
 
 **Actors**: `cpt-cf-resource-group-actor-authz-plugin-consumer`
 
-The gear **MUST** expose a narrow read-only contract (`ResourceGroupReadHierarchy`) via ClientHub for in-process plugin consumers (AuthZ resolver plugin, tenant-resolver RG plugin, and an in-process AuthZ PDP). This trait provides hierarchy traversal, flat group listing, single-group existence lookup (`get_group`), and membership listing (`list_memberships`) — but no write operations. Its reads are resolved unscoped (they bypass `PolicyEnforcer`) so a consumer acting as the PDP does not re-enter policy evaluation. General consumers use `ResourceGroupClient` for both read and write operations.
+The gear **MUST** expose a narrow read-only contract (`PlatformResourceGroupReadApi`) for consumers that need group data regardless of a caller's tenant scope (AuthZ resolver plugin, tenant-resolver RG plugin, and an AuthZ PDP): in process via ClientHub, and over the platform-plane REST routes for a consumer in another process. This trait provides hierarchy traversal, flat group listing, single-group existence lookup (`get_group`), and membership listing (`list_memberships`) — but no write operations. Its reads are resolved unscoped (they bypass `PolicyEnforcer`) so a consumer acting as the PDP does not re-enter policy evaluation. General consumers use `ResourceGroupClient` for both read and write operations.
+
+The gear **MUST** also expose an un-gated tenant-lifecycle cleanup contract (`ResourceGroupTenantCleanup`) via ClientHub that removes every group of a given type owned by a given tenant, with its subtree, memberships and closure rows. Its callers clean up after a tenant that is already soft-deleted, and that cleanup must not depend on how a deployment's PDP treats a deleted tenant, so it bypasses `PolicyEnforcer`; it is addressed by tenant id and group type, so each gear selects only its own groups, but every selected group is removed with its whole subtree, including descendants of other types. It **MUST NOT** be reachable from the tenant plane (no bearer-authenticated or gateway-published route). Its callers run in RG's process; to let them run apart, the cleanup is planned to become an event that RG consumes itself ([#6534](https://github.com/constructorfabric/gears-rust/issues/6534)).
+
+The gear **MUST** also expose an un-gated tenant-ownership contract (`ResourceGroupTenantOwnership`) via ClientHub that answers whether a tenant still owns a group whose type blocks tenant deletion. A group type blocks unless its publisher sets the `blocks_tenant_deletion` type trait to `false`, declaring that it removes those groups itself when the tenant is hard-deleted; a type the platform-wide registry read does not resolve as an active global type blocks. The answer **MUST NOT** depend on a caller's scope, **MUST NOT** name a group, and **MUST** be an error, not a "no", when it cannot be determined. It **MUST NOT** be reachable from the tenant plane (no bearer-authenticated or gateway-published route); out of process, its remote form is a platform-plane route (`.platform_authenticated()`) with an SDK client implementing the trait. It stays a synchronous call, since the answer can refuse a delete ([#6534](https://github.com/constructorfabric/gears-rust/issues/6534)).
 
 Both traits are backed by the same implementation, registered in ClientHub. Gear gateway resolves configured provider and either serves from built-in data path or delegates to vendor-selected scoped plugin.
 
@@ -786,7 +801,7 @@ See DESIGN.md for full Rust trait definitions, SDK schemas, and usage examples.
 
 ### 7.2 Authentication Modes
 
-See `cpt-cf-resource-group-fr-jwt-auth` in section 5.9 for the implemented JWT authentication, and `cpt-cf-resource-group-fr-dual-auth-modes` _(p2 — deferred, not implemented yet)_ for the future MTLS service-to-service path.
+See `cpt-cf-resource-group-fr-jwt-auth` in section 5.9 for JWT authentication, and `cpt-cf-resource-group-fr-dual-auth-modes` for the platform-plane service-to-service path.
 
 ## 8. Use Cases
 
@@ -797,8 +812,8 @@ consumes them.
 
 #### Scenario: Use a Published Type
 
-- **GIVEN** a gear published `gts.cf.core.rg.group.v1~vendor.app.branch.v1~` with
-  a `parent_type` constraint allowing `gts.cf.core.rg.group.v1~vendor.app.tenant.v1~` before application `init`
+- **GIVEN** a gear published `gts.cf.core.rg.group.v2~vendor.app.branch.v1~` with
+  a `parent_type` constraint allowing `gts.cf.core.rg.group.v2~vendor.app.tenant.v1~` before application `init`
 - **WHEN** caller creates a group of that type under a group of the tenant type
 - **THEN** RG reads the type from Types Registry and creates the group
 
@@ -1066,7 +1081,7 @@ consumes them.
       └── G21 (group, tenant_id=T7)
   ```
 - **AND** AuthZ plugin needs to resolve which tenants/groups are visible to a user whose `subject_tenant_id = T1`
-- **WHEN** plugin calls `get_group_descendants(ctx, T1, &ODataQuery::filter("type in ('tenant','group')"))` via the in-process `ResourceGroupReadHierarchy` trait registered in `ClientHub` (the MTLS transport variant is `p2` — deferred, not implemented yet)
+- **WHEN** plugin calls `get_group_descendants(ctx, T1, &ODataQuery::filter("type in ('tenant','group')"))` via the `PlatformResourceGroupReadApi` contract (in process through `ClientHub`; from another process over the platform-plane REST routes)
 - **THEN** RG returns:
   | id  | type   | hierarchy.tenant_id | hierarchy.depth |
   |-----|--------|---------------------|-----------------|
@@ -1079,15 +1094,14 @@ consumes them.
 - **AND** plugin uses `tenant_id` from each row to build tenant-scoped AuthZ constraints
 - **AND** RG returns no policy decisions — only data rows
 
-#### Scenario: MTLS Request to Non-Hierarchy Endpoint (`p2` — deferred, not implemented yet)
+#### Scenario: Platform Credential Admits Only the Platform Reads
 
-> **Status: `p2` — designed, not implemented yet.** This scenario applies
-> only when the deferred MTLS path lands in a future microservice
-> deployment.
-
-- **GIVEN** caller authenticates via MTLS client certificate
-- **WHEN** caller sends request to `POST /api/resource-group/v1/groups` (non-hierarchy endpoint)
-- **THEN** `403 Forbidden` — MTLS mode only allows `GET /groups/{group_id}/hierarchy`
+- **GIVEN** caller presents the platform internal credential and no bearer
+- **WHEN** caller sends `GET /resource-group/v1/platform/groups/{group_id}/descendants`
+- **THEN** RG returns the rows unscoped, without AuthZ evaluation
+- **WHEN** the same caller sends `POST /resource-group/v1/groups` (a tenant route)
+- **THEN** `401 Unauthorized` — tenant routes require a bearer token
+- **AND** a tenant bearer sent to a platform route is refused with `401 Unauthorized`
 
 ## 9. Acceptance Criteria
 
@@ -1118,7 +1132,7 @@ consumes them.
 ## 11. Assumptions
 
 - AuthN/AuthZ gear contracts remain unchanged and are extended only via plugins/adapters.
-- RG consumers depend on stable contracts (`ResourceGroupClient`, `ResourceGroupReadHierarchy`), not on a specific provider implementation.
+- RG consumers depend on stable contracts (`ResourceGroupClient`, `PlatformResourceGroupReadApi`), not on a specific provider implementation.
 - Resource identifiers used in memberships are stable for consumer domain.
 - Operators can run explicit migration scripts when tightening enabled query profile limits.
 

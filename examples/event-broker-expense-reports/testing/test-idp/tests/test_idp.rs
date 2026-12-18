@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use authn_resolver_sdk::{AuthNResolverError, AuthNResolverPluginClient};
+use authn_resolver_sdk::{
+    AuthNResolverPluginBackend, AuthenticationOutcome, AuthenticationRequest,
+};
 use base64::Engine as _;
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use oidc_authn_plugin::authenticate::OidcAuthNPlugin;
@@ -25,6 +27,7 @@ use toolkit_auth::{
 };
 use toolkit_gts::gts_id;
 use toolkit_http::{HttpClientBuilder, HttpClientConfig};
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
 /// Upper bound for every awaited step: a loopback TLS round trip takes milliseconds.
 const BOUND: Duration = Duration::from_secs(10);
@@ -153,14 +156,45 @@ async fn idp_with_bundle() -> (TestIdp, tempfile::TempDir, PathBuf) {
     (idp, dir, ca_bundle)
 }
 
-fn refusal(error: AuthNResolverError) -> (&'static str, String) {
-    match error {
-        AuthNResolverError::Unauthorized(message) => ("Unauthorized", message),
-        AuthNResolverError::NoPluginAvailable => ("NoPluginAvailable", String::new()),
-        AuthNResolverError::ServiceUnavailable(message) => ("ServiceUnavailable", message),
-        AuthNResolverError::TokenAcquisitionFailed(message) => ("TokenAcquisitionFailed", message),
-        AuthNResolverError::Internal(message) => ("Internal", message),
+/// The plugin's answer for `token`, through the backend contract the
+/// resolver calls.
+async fn authenticate(plugin: &OidcAuthNPlugin, token: &str) -> AuthenticationOutcome {
+    within(AuthNResolverPluginBackend::authenticate(
+        plugin,
+        PlatformSecurityContext::outbound_marker(),
+        AuthenticationRequest::new(token),
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("the plugin should answer: {error}"))
+}
+
+/// The context an accepted `token` yields, carrying `token` as its bearer.
+fn accepted(outcome: AuthenticationOutcome, token: &str) -> SecurityContext {
+    let AuthenticationOutcome::Authenticated(result) = outcome else {
+        panic!("the token should be accepted: {outcome:?}");
+    };
+    result
+        .security_context(&secrecy::SecretString::from(token.to_owned()))
+        .unwrap_or_else(|error| panic!("the identity should be usable: {error}"))
+}
+
+/// `context` as JSON without its `expires_at`, after checking that it is the
+/// token's `exp`.
+fn identity_json(context: &SecurityContext, token: &str) -> serde_json::Value {
+    let Some(expires_at) = context.expires_at() else {
+        panic!("the context should carry its token's expiry");
+    };
+    assert_eq!(
+        Some(expires_at.unix_timestamp()),
+        token_payload(token)["exp"].as_i64(),
+        "the context expires with its token"
+    );
+    let mut serialized = serde_json::to_value(context)
+        .unwrap_or_else(|error| panic!("the context should serialize: {error}"));
+    if let Some(fields) = serialized.as_object_mut() {
+        fields.remove("expires_at");
     }
+    serialized
 }
 
 fn token_payload(token: &str) -> serde_json::Value {
@@ -192,14 +226,8 @@ async fn every_persona_token_validates_through_the_oidc_plugin_in_strict_mode() 
         Persona::WorkerB,
     ] {
         let token = idp.token(TestClaims::of(persona));
-        let result = within(AuthNResolverPluginClient::authenticate(&plugin, &token))
-            .await
-            .unwrap_or_else(|error| panic!("{persona:?} should be accepted: {error}"));
-        let context = result.security_context;
-        let serialized = match serde_json::to_value(&context) {
-            Ok(serialized) => serialized,
-            Err(error) => panic!("{persona:?}: the context should serialize: {error}"),
-        };
+        let context = accepted(authenticate(&plugin, &token).await, &token);
+        let serialized = identity_json(&context, &token);
         rows.push((
             serialized,
             context
@@ -301,31 +329,21 @@ async fn every_bent_token_is_refused_by_the_oidc_plugin() {
     ];
     let mut refusals = Vec::new();
     for (case, token) in cases {
-        let result = within(AuthNResolverPluginClient::authenticate(&plugin, &token)).await;
-        let Err(error) = result else {
+        let AuthenticationOutcome::Rejected(rejection) = authenticate(&plugin, &token).await else {
             panic!("the {case} token should be refused");
         };
-        refusals.push((case, refusal(error)));
+        refusals.push((case, rejection.reason.as_str()));
     }
 
     assert_eq!(
         refusals,
         vec![
-            ("expired", ("Unauthorized", "token expired".to_owned())),
-            (
-                "foreign issuer",
-                ("Unauthorized", "untrusted issuer".to_owned())
-            ),
-            (
-                "other audience",
-                ("Unauthorized", "invalid audience".to_owned())
-            ),
-            ("no tenant", ("Unauthorized", "missing claim".to_owned())),
-            (
-                "text subject",
-                ("Unauthorized", "invalid subject id".to_owned())
-            ),
-            ("unknown key", ("Unauthorized", "kid not found".to_owned())),
+            ("expired", "expired"),
+            ("foreign issuer", "invalid"),
+            ("other audience", "invalid"),
+            ("no tenant", "invalid"),
+            ("text subject", "invalid"),
+            ("unknown key", "invalid"),
         ]
     );
 }
@@ -342,18 +360,12 @@ async fn the_token_endpoint_serves_the_platform_token_provider() {
     let token = within(provider.get())
         .await
         .expect("the token endpoint should issue a token");
-    let result = within(AuthNResolverPluginClient::authenticate(
-        &plugin,
-        token.expose(),
-    ))
-    .await
-    .expect("the worker token should be accepted");
+    let context = accepted(authenticate(&plugin, token.expose()).await, token.expose());
     within(provider.shutdown()).await;
 
-    let context = result.security_context;
     assert_eq!(
         (
-            serde_json::to_value(&context).expect("the context should serialize"),
+            identity_json(&context, token.expose()),
             context
                 .bearer_token()
                 .map(|bearer| bearer.expose_secret().to_owned()),

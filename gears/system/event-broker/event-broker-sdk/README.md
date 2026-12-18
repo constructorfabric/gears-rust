@@ -628,8 +628,8 @@ let broker = RestBroker::new(broker_url)?.with_token_provider(tokens.clone())?;
 
 Such a client speaks for that one client: build one per service identity, and give the
 consumers and producers that use it a context naming the same subject and tenant, such as
-the `security_context` of the `AuthenticationResult` that `AuthNResolverClient::authenticate`
-returns for the provider's first token.
+the context built by `result.security_context(&token)` when `AuthNResolverApi::authenticate`
+returns `AuthenticationOutcome::Authenticated(result)` for the provider's first token.
 A client that forwards each user's own token is built without a provider. In process
 (`LocalBroker`) no bearer is sent, and nothing changes.
 

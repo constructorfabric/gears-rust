@@ -2,8 +2,8 @@
 //! amounts become her report request, published to the running broker as that
 //! user, and the answer names the report. Amounts out of bounds and bodies the
 //! route cannot read get 400 or 415 and publish nothing; a caller the
-//! broker refuses, and a caller whose tenant or subject is the nil UUID, get
-//! 403 and publish nothing; while the broker cannot be reached, a submission
+//! broker refuses gets 403, and a caller whose tenant or subject is the nil
+//! UUID 401 from authentication, and neither publishes anything; while the broker cannot be reached, a submission
 //! gets a 503 with a generic body, and the cause is logged. Each published
 //! request is read back as its tenant's worker reads it.
 //!
@@ -598,10 +598,11 @@ async fn an_amount_out_of_bounds_or_a_malformed_body_is_refused_with_400() {
 /// Tenant A's worker may not publish a report request (the example's policy
 /// lets only the owner publish one): the api answers 403 with its own body,
 /// not the broker's. Alice with a nil tenant, and Alice with a nil subject,
-/// are refused before any broker call with the broker's own reason. Alice's
-/// own submission first succeeds, and it is the only request stored.
+/// are refused at authentication (401 `AUTHN_FAILED`): the OIDC plugin does not
+/// accept a token naming no caller. Alice's own submission first succeeds, and
+/// it is the only request stored.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_submission_and_a_caller_without_identity_get_403() {
+async fn a_refused_submission_gets_403_and_a_caller_without_identity_401() {
     let binaries = &Binaries::from_env();
     let idp = &TestIdp::spawn("expense-reports").await;
     let flight_control = FlightControl::start(binaries, idp, PLATFORM_SECRET).await;
@@ -678,12 +679,18 @@ async fn a_refused_submission_and_a_caller_without_identity_get_403() {
             (
                 caller,
                 (
-                    StatusCode::FORBIDDEN,
+                    StatusCode::UNAUTHORIZED,
                     Vec::new(),
                     Vec::new(),
-                    Some(denied(
-                        "the caller has no identity: its subject or tenant is the nil UUID"
-                    ))
+                    Some(json!({
+                        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
+                        "title": "Unauthenticated",
+                        "status": 401,
+                        "detail": "Authentication required",
+                        "instance": ROUTE,
+                        "trace_id": TRACE_ID,
+                        "context": { "reason": "AUTHN_FAILED" },
+                    }))
                 )
             )
         );

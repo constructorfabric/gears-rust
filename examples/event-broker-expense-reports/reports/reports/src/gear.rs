@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
 use event_broker_sdk::rest::RestBroker;
@@ -80,8 +80,8 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 ///
 /// In the worker role, `init` also reads the pod's replica id from
 /// `REPLICA_ID`, else the host name, and refuses one that is empty or longer
-/// than 64 bytes, naming where it came from; it reads the CA files of the
-/// worker's token issuer, and an unreadable one stops start-up, naming its
+/// than 64 bytes, naming where it came from. `post_init` reads the CA files of
+/// the worker's token issuer, and an unreadable one stops start-up, naming its
 /// path. `serve` then starts the worker ([`StartAttempts`]): it signs each
 /// configured tenant's client in, in configuration order, and once every tenant
 /// signed in, starts the tenants' consumer groups and producers, then one
@@ -118,11 +118,9 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 /// answers 503 and the Directory lists the instance as `registered`, then 200
 /// and `healthy`.
 ///
-/// `authn_resolver` is a dependency so its `AuthNResolverClient` is in the
-/// `ClientHub` when this gear initializes, and its bearer bridge, the
-/// listener's tenant authenticator, is registered. The PDP is remote: the
-/// `consumes` wiring reaches authz-resolver at the endpoint the configuration
-/// names, or through the Directory.
+/// After client wiring, `post_init` uses the local or remote `AuthNResolverApi`
+/// to supply the api listener's bearer authenticator or the worker's first-token
+/// check. The remote PDP is reached at its configured endpoint or through the Directory.
 ///
 /// The example's contract, the topic and the three event types the events
 /// crate declares, is published to the platform registry before `init`; a
@@ -130,11 +128,11 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 ///
 /// The reports database, when the configuration names one, is migrated before
 /// `init`; both roles migrate the same set of migrations.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "reports",
     capabilities = [db, rest, stateful],
-    deps = [authn_resolver],
     gts_publication(crates = [reports_sdk]),
     lifecycle(entry = "serve", stop_timeout = "30s")
 )]
@@ -148,7 +146,7 @@ pub struct ReportsGear {
     /// Set by `init` in the api role only; the broker client the submit and
     /// the feed routes share.
     broker: OnceLock<ApiBroker>,
-    /// Set by `init` in the worker role only.
+    /// Bound after `AuthN` proxy wiring in the worker role only.
     sign_in: OnceLock<WorkerSignIn>,
     /// Set by `init` in the worker role only.
     worker: OnceLock<WorkerStart>,
@@ -260,9 +258,6 @@ impl Gear for ReportsGear {
         }
         if config.role() == Role::Worker {
             let replica = Self::replica_id()?;
-            let authn = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
-            let sign_in =
-                WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?;
             let tenants = config
                 .worker_tenants()
                 .iter()
@@ -270,9 +265,6 @@ impl Gear for ReportsGear {
                 .collect();
             let readiness = Arc::new(WorkerReadiness::new(replica.clone(), tenants));
             let worker = WorkerStart::new(ctx.db_required()?.db(), replica, Arc::clone(&readiness));
-            self.sign_in
-                .set(sign_in)
-                .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
             self.worker
                 .set(worker)
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
@@ -283,6 +275,26 @@ impl Gear for ReportsGear {
         self.config
             .set(config)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
+    }
+
+    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let config = self.config.get().ok_or_else(Self::not_initialized)?;
+        let hub = ctx.client_hub();
+        match config.role() {
+            Role::Api => {
+                // Keep an explicit authenticator or the one a local resolver installed.
+                authn_resolver_sdk::publish_bearer_authenticator(&hub)?;
+            }
+            Role::Worker => {
+                let authn = hub.get::<dyn AuthNResolverApi>()?;
+                let sign_in =
+                    WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?;
+                self.sign_in
+                    .set(sign_in)
+                    .map_err(|_| anyhow::anyhow!("{} sign-in already bound", Self::MODULE_NAME))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -336,3 +348,7 @@ impl RestApiCapability for ReportsGear {
             .map(|readiness| Arc::clone(readiness) as Arc<dyn Healthcheck>)
     }
 }
+
+#[cfg(test)]
+#[path = "gear_tests.rs"]
+mod gear_tests;

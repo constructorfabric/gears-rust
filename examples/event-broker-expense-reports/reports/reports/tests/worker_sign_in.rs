@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthNResolverPluginClient, AuthenticationResult,
-    ClientCredentialsRequest,
+    AuthNResolverApi, AuthNResolverPluginBackend, AuthenticationOutcome, AuthenticationRequest,
+    ClientCredentialsOutcome, ClientCredentialsRequest,
 };
 use event_broker_expense_reports_test_idp::{Persona, TestIdp};
 use oidc_authn_plugin::authenticate::OidcAuthNPlugin;
@@ -23,7 +23,9 @@ use reports::worker::{SignInFailure, WorkerIdentityError, WorkerSignIn};
 use reports::{Config, ConfigFile, WorkerTenant};
 use serde_json::json;
 use tempfile::TempDir;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::gts_id;
+use toolkit_security::PlatformSecurityContext;
 use uuid::{Uuid, uuid};
 
 /// Upper bound for every awaited step: a sign-in is a few loopback TLS round
@@ -67,19 +69,21 @@ fn worker_tenant(tenant_id: Uuid, client_id: &str, client_secret: &str) -> Worke
 struct OnePlugin(OidcAuthNPlugin);
 
 #[async_trait]
-impl AuthNResolverClient for OnePlugin {
+impl AuthNResolverApi for OnePlugin {
     async fn authenticate(
         &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        AuthNResolverPluginClient::authenticate(&self.0, bearer_token).await
+        ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        AuthNResolverPluginBackend::authenticate(&self.0, ctx, req).await
     }
 
     async fn exchange_client_credentials(
         &self,
-        request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        AuthNResolverPluginClient::exchange_client_credentials(&self.0, request).await
+        ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        AuthNResolverPluginBackend::exchange_client_credentials(&self.0, ctx, req).await
     }
 }
 
@@ -207,11 +211,19 @@ async fn a_worker_signs_in_as_its_tenants_service_client() {
         .expect("worker-a should sign in");
     within(identity.shutdown()).await;
 
+    // The expiry is the issued token's; only its presence is checked here.
+    assert!(
+        identity.context.expires_at().is_some(),
+        "{:?}",
+        identity.context
+    );
+    let mut context =
+        serde_json::to_value(&identity.context).expect("the context should serialize");
+    if let Some(fields) = context.as_object_mut() {
+        fields.remove("expires_at");
+    }
     assert_eq!(
-        (
-            identity.tenant_id,
-            serde_json::to_value(&identity.context).expect("the context should serialize"),
-        ),
+        (identity.tenant_id, context),
         (
             TENANT_A,
             json!({

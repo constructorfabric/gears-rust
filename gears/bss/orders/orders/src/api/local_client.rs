@@ -4,7 +4,7 @@
 //! the Ledger gear's `api/local_client.rs` is: it decodes a settled refusal through the REST error
 //! gear's contract-error decode ([`RefusalEnvelope`]), the one owner of the stored Problem shape
 //! (D-219), and builds its caller through [`Caller::from_meta`], shared with REST.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use bss_orders_sdk::authoring::{
@@ -30,6 +30,11 @@ use tokio_util::sync::CancellationToken;
 /// The local SDK client: the same services and caller adapter as REST (08 §3.5), for draft
 /// authoring (S2-09) and the authorized draft reads (early S6-01/S6-04).
 pub struct LocalOrdersClient {
+    services: OnceLock<OrdersServices>,
+}
+
+/// Installed together, after commercial authority binding and date policy validation.
+struct OrdersServices {
     service: Arc<CaptureService>,
     reads: Arc<ReadService>,
     /// The Preview service, present only in the development delivery (M2-1: the
@@ -40,30 +45,71 @@ pub struct LocalOrdersClient {
     submit: Option<Arc<SubmitService>>,
 }
 impl LocalOrdersClient {
+    /// Register this handle in `init` so consumers see a local provider during wiring.
+    pub(crate) fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            services: OnceLock::new(),
+        })
+    }
+
+    /// Activate the same handle that other gears may already hold.
+    pub(crate) fn bind(
+        &self,
+        service: Arc<CaptureService>,
+        reads: Arc<ReadService>,
+        preview: Option<Arc<PreviewService>>,
+        submit: Option<Arc<SubmitService>>,
+    ) -> anyhow::Result<()> {
+        self.services
+            .set(OrdersServices {
+                service,
+                reads,
+                preview,
+                submit,
+            })
+            .map_err(|_| anyhow::anyhow!("bss-orders: local client already bound"))
+    }
+
+    fn services(&self) -> Result<&OrdersServices, OrdersError> {
+        self.services.get().ok_or(OrdersError::Unavailable)
+    }
+
     /// A client over the shared capture and read services; Preview and submit undelivered.
     #[must_use]
     pub fn new(service: Arc<CaptureService>, reads: Arc<ReadService>) -> Self {
         Self {
-            service,
-            reads,
-            preview: None,
-            submit: None,
+            services: OnceLock::from(OrdersServices {
+                service,
+                reads,
+                preview: None,
+                submit: None,
+            }),
         }
     }
 
-    /// Deliver Preview through `preview` (the gear passes `Some` only in the development
-    /// delivery, M2-1).
+    /// Deliver Preview through `preview` in the development delivery.
     #[must_use]
     pub fn with_preview(mut self, preview: Option<Arc<PreviewService>>) -> Self {
-        self.preview = preview;
+        debug_assert!(
+            self.services.get().is_some(),
+            "builder requires a bound client"
+        );
+        if let Some(services) = self.services.get_mut() {
+            services.preview = preview;
+        }
         self
     }
 
-    /// Deliver submit through `submit` (the gear passes `Some` only in the development
-    /// delivery, M2-1).
+    /// Deliver submit through `submit` in the development delivery.
     #[must_use]
     pub fn with_submit(mut self, submit: Option<Arc<SubmitService>>) -> Self {
-        self.submit = submit;
+        debug_assert!(
+            self.services.get().is_some(),
+            "builder requires a bound client"
+        );
+        if let Some(services) = self.services.get_mut() {
+            services.submit = submit;
+        }
         self
     }
 }
@@ -135,9 +181,10 @@ impl OrdersV1 for LocalOrdersClient {
         request: CreateOrder,
         meta: CreateMeta,
     ) -> Result<OrderView, OrdersError> {
+        let services = self.services()?;
         // D-202 before any PDP or registry work, as on the REST header path.
         let caller = Caller::from_meta(ctx, meta.delegation_proof_ref.as_ref())?;
-        sdk_result(self.service.create(&caller, request, &meta).await?)
+        sdk_result(services.service.create(&caller, request, &meta).await?)
     }
     async fn patch_order(
         &self,
@@ -147,10 +194,12 @@ impl OrdersV1 for LocalOrdersClient {
         expected_draft_revision: Option<DraftRevision>,
         meta: CallMeta,
     ) -> Result<TransitionResult, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::from_meta(ctx, meta.delegation_proof_ref.as_ref())?;
         let meta = sdk_meta(&meta, expected_draft_revision);
         sdk_result(
-            self.service
+            services
+                .service
                 .patch_order(&caller, order_id, patch, &meta)
                 .await?,
         )
@@ -163,10 +212,12 @@ impl OrdersV1 for LocalOrdersClient {
         expected_draft_revision: Option<DraftRevision>,
         meta: CallMeta,
     ) -> Result<TransitionResult, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::from_meta(ctx, meta.delegation_proof_ref.as_ref())?;
         let meta = sdk_meta(&meta, expected_draft_revision);
         sdk_result(
-            self.service
+            services
+                .service
                 .add_line(&caller, order_id, line, &meta)
                 .await?,
         )
@@ -180,10 +231,12 @@ impl OrdersV1 for LocalOrdersClient {
         expected_draft_revision: Option<DraftRevision>,
         meta: CallMeta,
     ) -> Result<TransitionResult, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::from_meta(ctx, meta.delegation_proof_ref.as_ref())?;
         let meta = sdk_meta(&meta, expected_draft_revision);
         sdk_result(
-            self.service
+            services
+                .service
                 .patch_line(&caller, order_id, line_id, patch, &meta)
                 .await?,
         )
@@ -196,10 +249,12 @@ impl OrdersV1 for LocalOrdersClient {
         expected_draft_revision: Option<DraftRevision>,
         meta: CallMeta,
     ) -> Result<TransitionResult, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::from_meta(ctx, meta.delegation_proof_ref.as_ref())?;
         let meta = sdk_meta(&meta, expected_draft_revision);
         sdk_result(
-            self.service
+            services
+                .service
                 .remove_line(&caller, order_id, line_id, &meta)
                 .await?,
         )
@@ -210,8 +265,9 @@ impl OrdersV1 for LocalOrdersClient {
         order_id: Uuid,
         meta: ReadMeta,
     ) -> Result<OrderView, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::new(ctx.clone(), meta.delegation_proof_ref);
-        self.reads.get(&caller, order_id).await
+        services.reads.get(&caller, order_id).await
     }
     async fn list(
         &self,
@@ -219,8 +275,9 @@ impl OrdersV1 for LocalOrdersClient {
         request: bss_orders_sdk::reads::ListOrders,
         meta: ReadMeta,
     ) -> Result<bss_orders_sdk::reads::OrderPage, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::new(ctx.clone(), meta.delegation_proof_ref);
-        self.reads.list(&caller, &request).await
+        services.reads.list(&caller, &request).await
     }
     async fn list_lines(
         &self,
@@ -229,8 +286,9 @@ impl OrdersV1 for LocalOrdersClient {
         request: bss_orders_sdk::reads::LineList,
         meta: ReadMeta,
     ) -> Result<bss_orders_sdk::reads::LinePage, OrdersError> {
+        let services = self.services()?;
         let caller = Caller::new(ctx.clone(), meta.delegation_proof_ref);
-        self.reads.list_lines(&caller, order_id, &request).await
+        services.reads.list_lines(&caller, order_id, &request).await
     }
     async fn submit(
         &self,
@@ -239,9 +297,10 @@ impl OrdersV1 for LocalOrdersClient {
         expected_draft_revision: DraftRevision,
         meta: CallMeta,
     ) -> Result<TransitionResult, OrdersError> {
+        let services = self.services()?;
         // Production: submit is Stage 3 (S3-12): the gate, pin and real commercial providers are
         // undelivered. The development delivery (M2-1) runs the shared service over the stubs.
-        let Some(service) = &self.submit else {
+        let Some(service) = &services.submit else {
             return Err(not_delivered("submit (S3-12)").into());
         };
         // D-202 before any PDP or store work, as on the REST header path.
@@ -265,9 +324,10 @@ impl OrdersV1 for LocalOrdersClient {
         basket: PreviewBasket,
         meta: ReadMeta,
     ) -> Result<PreviewResult, OrdersError> {
+        let services = self.services()?;
         // Production: Preview is Stage 3 (S3-11) and its Pricing, gate and Rating providers are
         // undelivered. The development delivery (M2-1) runs the shared service over the stubs.
-        let Some(service) = &self.preview else {
+        let Some(service) = &services.preview else {
             return Err(not_delivered("preview (S3-11)").into());
         };
         // D-202 before any PDP or store work, as on the REST header path.

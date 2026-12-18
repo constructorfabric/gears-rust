@@ -550,7 +550,7 @@ lane_env_usage-collector-ch = CH_REQUIRE_DOCKER=1
 
 ## types-registry PostgreSQL + MySQL integration tests (Docker required;
 ## each test spins up its own postgres or mysql container via testcontainers).
-lane_args_types-registry-db = -p cf-gears-types-registry --features integration -E 'binary(/_backends_test$$/)'
+lane_args_types-registry-db = -p cf-gears-types-registry --features integration -E 'binary(=it) & test(/^[a-z0-9_]+_backends_test::/)'
 
 ## The event-broker gear database on SQLite, PostgreSQL and MySQL: migrations,
 ## first-publish contention and producer-chain resubmission races (Docker
@@ -1298,7 +1298,7 @@ test-event-broker-expense-reports:
 		-p expense-pdp -p reports \
 		--bin flight-control --bin cf-gears-event-broker-server \
 		--bin expense-pdp-oop --bin reports-oop \
-		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn
+		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn,reports/oidc-authn
 	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
 		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
 		-p event-broker-expense-reports-process-tests --features process-tests

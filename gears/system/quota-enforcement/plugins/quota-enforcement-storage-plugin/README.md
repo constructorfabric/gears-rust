@@ -92,6 +92,8 @@ gears:
     database:
       server: "sqlite_users"
       file: "quota_enforcement.db"
+      params:
+        transaction_mode: "immediate"   # SQLite only, PostgreSQL rejects it; see "SQLite and concurrent writes"
     config:
       vendor: "constructorfabric"   # must match gears.quota-enforcement.config.storage_vendor
       priority: 100
@@ -108,19 +110,28 @@ so the lag can be longer while reloads fail. See "Configuration freshness" in
 
 ## SQLite and concurrent writes
 
-On SQLite, a write can fail with `503`, and `(code: 5) database is locked` in
-the server log.
+On SQLite, set `transaction_mode: "immediate"` in the database `params`, as in
+the example above.
 
 SQLite allows one writer at a time, and the plugin's background work (the
-outbox worker, the retention sweeper) writes too. A transaction reads first and
-writes second. When another connection commits in between, SQLite refuses the
-write at once, because the transaction's view of the database is out of date.
-The busy timeout does not apply, and WAL mode does not prevent it.
+outbox worker, the retention sweeper) writes too. By default a transaction
+begins deferred: it reads first and writes second. When another connection
+commits in between, SQLite refuses the write at once, because the
+transaction's view of the database is out of date: the request fails with
+`503`, and the server log shows `database is locked`. The busy timeout does
+not apply, and WAL mode does not prevent it.
 
-The `503` is transient, and every write carries an idempotency key, so a caller
-can retry the same request with the same key safely. To avoid these failures,
-or to avoid handling the retries, use PostgreSQL: it locks rows rather than the
-whole database and does not have this problem.
+With `immediate`, a transaction that may write takes the write lock when it
+begins and waits for it under the busy timeout, so writers queue instead of
+failing. The busy timeout bounds that wait, not the per-metric contention
+budget, which applies to PostgreSQL row locks. A write that waits longer than
+the busy timeout still fails with `503`. That `503` is transient: a write that
+carries an idempotency key can be retried safely with the same body and key
+within the replay window. See "SQLite: `transaction_mode`" in
+`docs/toolkit_unified_system/11_database_patterns.md`.
+
+Writers still take turns on the whole database. For concurrent load, use
+PostgreSQL: it locks rows rather than the whole database.
 
 ## Tests
 

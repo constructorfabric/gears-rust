@@ -541,6 +541,17 @@ async fn stall_broker() -> String {
     format!("http://{addr}")
 }
 
+/// Where `dirs::data_local_dir()` points when `HOME` and `XDG_DATA_HOME` are
+/// `data_home`: `XDG_DATA_HOME` itself on Linux, `Library/Application Support`
+/// under `HOME` on macOS.
+fn data_dir(data_home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        data_home.join("Library").join("Application Support")
+    } else {
+        data_home.to_path_buf()
+    }
+}
+
 /// Spawns `eventctl consume` against `url` with piped output and the journal
 /// at `data_home`; the child is killed when the handle is dropped.
 fn spawned_stall(url: &str, data_home: &Path) -> Command {
@@ -560,7 +571,15 @@ fn spawned_stall(url: &str, data_home: &Path) -> Command {
         .env_clear()
         .envs(system_root())
         .env("XDG_CONFIG_HOME", no_config_home())
-        .env("HOME", no_config_home())
+        // macOS ignores `XDG_DATA_HOME`: the journal follows `HOME` there.
+        .env(
+            "HOME",
+            if cfg!(target_os = "macos") {
+                data_home.to_path_buf()
+            } else {
+                no_config_home()
+            },
+        )
         .env("XDG_DATA_HOME", data_home.display().to_string())
         .envs(valid_env())
         .stdin(Stdio::null())
@@ -612,7 +631,10 @@ async fn a_stalled_stdout_reader_does_not_hold_the_exit() {
     let Ok(endpoint) = BrokerEndpoint::parse(&url) else {
         panic!("the broker url parses");
     };
-    let journal = EphemeralGroups::dir_for(data.path(), &format!("--broker {endpoint} {SUBJECT}"));
+    let journal = EphemeralGroups::dir_for(
+        &data_dir(data.path()),
+        &format!("--broker {endpoint} {SUBJECT}"),
+    );
     let kept: Vec<String> = std::fs::read_dir(&journal)
         .expect("the journal dir exists")
         .flatten()

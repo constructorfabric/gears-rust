@@ -329,7 +329,8 @@ impl SharedPrioritizer {
         Arc::clone(&self.notify)
     }
 
-    /// Fire-and-forget sequencer wakeup. Used by `Outbox::flush()`.
+    /// Fire-and-forget sequencer wakeup. Used by `Wake::fire`, the transaction
+    /// commit collector, and the reconciler.
     pub(crate) fn wake_sequencers(&self) {
         self.notify.notify_one();
     }

@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::agent::AgentMessage;
+use super::agent::{AgentMessage, SCREEN_TEXT_CONFIDENCE};
 use super::draft::PlanDraft;
 use super::prompt::{UnusableRecord, instructions, message_input, record_input};
 use super::test_data::catalog;
@@ -61,7 +61,12 @@ fn the_instructions_list_every_kind_and_link_kind_with_its_owner_and_form() {
             "missing link: {kind}"
         );
     }
-    assert!(!text.contains("{kinds}") && !text.contains("{links}"));
+    assert!(text.contains(&format!("- A screen text: {SCREEN_TEXT_CONFIDENCE}.")));
+    assert!(
+        !text.contains("{kinds}")
+            && !text.contains("{links}")
+            && !text.contains("{screen_confidence}")
+    );
     assert!(!text.contains("gts."));
 }
 
@@ -161,7 +166,7 @@ type Example = (Profile, Vec<(ToolCall, bool)>);
 
 /// The examples in the instructions.
 fn example_calls() -> Vec<Example> {
-    let text = include_str!("instructions.md");
+    let text = instructions(&catalog());
     let examples = text
         .split("## Examples")
         .nth(1)
@@ -214,6 +219,7 @@ fn example_calls() -> Vec<Example> {
                     facts,
                     links,
                     marks: Vec::new(),
+                    candidates: Vec::new(),
                 },
                 calls,
             )
@@ -334,7 +340,7 @@ fn each_example_in_the_instructions_gets_the_answer_it_shows() {
             );
         }
     }
-    let written = include_str!("instructions.md")
+    let written = instructions(&catalog)
         .lines()
         .filter_map(|line| line.strip_prefix(STEP))
         .filter(|step| {

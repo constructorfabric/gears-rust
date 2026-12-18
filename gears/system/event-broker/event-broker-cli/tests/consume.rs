@@ -3,8 +3,9 @@
 //! Every case runs the real binary with a cleared environment and only the
 //! variables it sets, then asserts the exit code, stdout, stderr and the
 //! broker calls whole. The journal cases are Unix-only: they point
-//! `XDG_DATA_HOME` at a per-test temp dir, which `dirs` reads on Linux and
-//! macOS; the Windows leg is left to CI.
+//! `XDG_DATA_HOME` (and, on macOS, `HOME`) at a per-test temp dir, which is
+//! where `dirs` looks on Linux and macOS respectively; the Windows leg is left
+//! to CI.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -650,9 +651,20 @@ fn no_config_home() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("eventctl-no-config-home")
 }
 
+/// Where `dirs::data_local_dir()` points when `HOME` and `XDG_DATA_HOME` are
+/// `data_home`: `XDG_DATA_HOME` itself on Linux, `Library/Application Support`
+/// under `HOME` on macOS.
+fn data_dir(data_home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        data_home.join("Library").join("Application Support")
+    } else {
+        data_home.to_path_buf()
+    }
+}
+
 /// An `eventctl consume` command with `args` and only the environment the
-/// case sets, with piped output and `XDG_DATA_HOME` at `data_home` when
-/// given.
+/// case sets, with piped output and `XDG_DATA_HOME` (and `HOME` on macOS) at
+/// `data_home` when given.
 fn eventctl(args: &[&str], data_home: Option<&Path>) -> Command {
     let mut command = Command::new(EVENTCTL);
     command
@@ -663,6 +675,9 @@ fn eventctl(args: &[&str], data_home: Option<&Path>) -> Command {
         .env("HOME", no_config_home());
     if let Some(data_home) = data_home {
         command.env("XDG_DATA_HOME", data_home.display().to_string());
+        if cfg!(target_os = "macos") {
+            command.env("HOME", data_home);
+        }
     }
     command
         .envs(valid_env())
@@ -742,7 +757,7 @@ fn no_context_key(url: &str) -> String {
 /// Plants a journal file named `name` for `key`, its mtime 61 s ago; returns
 /// its path.
 fn plant(data: &Path, key: &str, name: &str) -> PathBuf {
-    let dir = EphemeralGroups::dir_for(data, key);
+    let dir = EphemeralGroups::dir_for(&data_dir(data), key);
     let Ok(()) = std::fs::create_dir_all(&dir) else {
         panic!("the journal dir is created");
     };

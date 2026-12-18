@@ -1,11 +1,14 @@
 //! Principal-lifecycle hook contract.
 //!
-//! Other gears keep state keyed by principals and tenants that Account
-//! Management owns — access grants naming a user, records owned by a
-//! tenant, and so on. When AM deletes such a principal or tenant, that state
-//! must go too, or it lingers as orphans pointing at an identity that no
-//! longer exists. AM has no dependency on those gears, so it cannot clean up
-//! after them; instead it tells them.
+//! Other gears keep state keyed by principals that Account Management owns —
+//! access grants naming a user, and so on. When AM deletes such a principal,
+//! that state must go too, or it lingers as orphans pointing at an identity
+//! that no longer exists. AM has no dependency on those gears, so it cannot
+//! clean up after them; instead it tells them.
+//!
+//! Tenants have their own contract: a gear that keeps state on a tenant's
+//! behalf implements [`crate::tenant_lifecycle`], which also lets it hold
+//! back a tenant's deletion while the tenant still owns something.
 //!
 //! A gear that wants to hear about deletions implements
 //! [`PrincipalLifecycleHookV1`], publishes a
@@ -43,8 +46,7 @@
 //!   finished until every hook has succeeded. A failing hook fails the
 //!   operation; see [`PrincipalLifecycleHookError`] for how each failure
 //!   class surfaces.
-//! * **At least once.** A failed operation is retried — by the client for a
-//!   user delete, by the next retention tick for a tenant hard-delete — and
+//! * **At least once.** A failed operation is retried by the client, and
 //!   every hook sees the event again, including hooks that succeeded the
 //!   first time. Hooks MUST be idempotent.
 //! * **Cancellable.** AM awaits the hook under a time budget and drops it
@@ -59,13 +61,10 @@
 //!   that still exists. AM delivers it only for a user it confirmed, before
 //!   deleting, to belong to `tenant_id`; a delete request naming a user of
 //!   another tenant delivers nothing.
-//! * **Before the fact, for tenants.** `TenantHardDelete` is delivered
-//!   before AM tears the tenant down, so a hook can still read anything it
-//!   needs. AM does not proceed until every hook succeeded.
 //! * **Already authorized.** AM has authorized the operation before it
 //!   delivers the event. The `SecurityContext` passed along identifies the
-//!   actor for audit only — the end user for a user delete, AM's system
-//!   actor for a retention sweep — and a hook MUST NOT gate its cleanup on
+//!   actor for audit only — the end user for a user delete — and a hook MUST
+//!   NOT gate its cleanup on
 //!   that actor's own permissions, which typically cannot see every scope
 //!   the cleanup has to reach.
 
@@ -82,14 +81,11 @@ pub enum PrincipalLifecycleEvent {
     /// A user was removed from the identity provider. `user_id` is the
     /// subject id the user's tokens carried; `tenant_id` is the tenant the
     /// user belonged to.
-    UserDeprovisioned { tenant_id: Uuid, user_id: Uuid },
-    /// A soft-deleted tenant reached the end of its retention window and is
-    /// about to be removed for good, together with every user in it. Unlike
-    /// a soft delete, this cannot be undone.
     ///
-    /// AM deprovisions the tenant's users as part of this teardown without
-    /// delivering a `UserDeprovisioned` for each of them.
-    TenantHardDelete { tenant_id: Uuid },
+    /// A tenant's hard delete removes every user in it without delivering a
+    /// `UserDeprovisioned` for each of them; gears hear about it through
+    /// [`crate::TenantLifecycleHookV1::cleanup_tenant`] instead.
+    UserDeprovisioned { tenant_id: Uuid, user_id: Uuid },
 }
 
 impl PrincipalLifecycleEvent {
@@ -99,7 +95,6 @@ impl PrincipalLifecycleEvent {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::UserDeprovisioned { .. } => "user_deprovisioned",
-            Self::TenantHardDelete { .. } => "tenant_hard_delete",
         }
     }
 }
@@ -109,13 +104,11 @@ impl PrincipalLifecycleEvent {
 #[non_exhaustive]
 pub enum PrincipalLifecycleHookError {
     /// Transient — a dependency was unavailable. The operation fails as
-    /// retryable (HTTP 503 for a user delete; the tenant waits for the next
-    /// retention tick) and the event is delivered again on retry.
+    /// retryable (HTTP 503) and the event is delivered again on retry.
     #[error("retryable: {detail}")]
     Retryable { detail: String },
     /// Permanent — retrying will not help without operator action. The
-    /// operation fails as an internal error (HTTP 500 for a user delete; the
-    /// tenant is parked for an operator).
+    /// operation fails as an internal error (HTTP 500).
     #[error("terminal: {detail}")]
     Terminal { detail: String },
 }

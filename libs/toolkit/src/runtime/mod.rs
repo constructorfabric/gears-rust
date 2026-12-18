@@ -34,8 +34,11 @@ pub use host_runtime::{
 // here; they now live in `toolkit_security`, so consumers import them from
 // there rather than through this re-export.
 #[cfg(feature = "bootstrap")]
+pub(crate) use oop_serve::request_limits_config;
+#[cfg(feature = "bootstrap")]
 pub use oop_serve::{
-    OopRequestLimits, OopRequestLimitsError, OopServeOptions, inject_inbound_traceparent,
+    DEFAULT_OOP_BODY_LIMIT_BYTES, DEFAULT_OOP_REQUEST_TIMEOUT, OopRequestLimits,
+    OopRequestLimitsError, OopServeOptions, inject_inbound_traceparent,
 };
 pub use presence_manager::{PresenceManager, ReportedStateSource};
 /// Stays unresolved until the application group's migrations, GTS admission,

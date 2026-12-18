@@ -49,6 +49,8 @@ e2e-flight-control = [
 # Embeds authn-resolver and the OIDC AuthN plugin, so the process authenticates
 # tenant JWTs itself and admits their two configuration sections.
 oidc-authn = ["dep:authn-resolver", "dep:oidc-authn-plugin"]
+# Kubernetes TokenReview platform-plane auth (`oop_http.internal_auth.provider: kube`).
+k8s-auth = ["toolkit/k8s-auth"]
 
 [dependencies]
 anyhow = { workspace = true }

@@ -312,6 +312,12 @@ name = "cf-gears-flight-control"
 git_only = true
 
 [[package]]
+name = "cf-gears-event-broker-server"
+git_only = true
+changelog_update = false
+git_release_enable = false
+
+[[package]]
 name = "hello"
 git_only = true
 changelog_update = false

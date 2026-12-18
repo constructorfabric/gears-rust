@@ -2023,6 +2023,7 @@ Both must pass on publish (the authorization dimension not yet implemented, see 
 **Publish path** — `POST /v1/events`, `POST /v1/events:batch`:
 - A nil `event.subject_tenant` is refused with `400 InvalidTenant`, and a nil `event.subject_owner` with `400 InvalidSubjectOwner`, before any PEP check; in a batch, before any event is checked.
 - Per event, in order: R, then I only when R is denied, then T (the PEP checks above). All three are decision-only: the broker uses the allow or deny and applies no `AccessScope` constraint.
+- A batch asks an allowed check once: R per event tenant, I per event tenant and event type, T per event type, event tenant, subject type and owner. No decision is kept past the request.
 - `topic:produce` and `subject_type:produce` checks are not yet implemented, tracked in #5719.
 - Schema validation: `event.subject_type` matches one of `event_type.allowed_subject_types` (which may contain wildcards).
 - `event.subject_tenant` is producer-supplied; R and I decide whether the caller may publish into it.
