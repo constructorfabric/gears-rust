@@ -9,6 +9,7 @@ pub struct Migration;
 const SESSIONS: &str = "gm_sync_sessions";
 const RUN_STATUS: &str = "gm_repo_sync_status";
 const SESSIONS_BY_REPO: &str = "idx_gm_sync_sessions_tenant_repo_created";
+const SESSION_TIMES: [&str; 4] = ["created_at", "started_at", "ended_at", "updated_at"];
 
 fn session_columns(backend: DatabaseBackend) -> Result<[(&'static str, &'static str); 4], DbErr> {
     match backend {
@@ -95,6 +96,15 @@ impl MigrationTrait for Migration {
         copy_onto_newest_accepted(manager, "credential_key", "credential_key_pending", true)
             .await?;
         copy_onto_newest_accepted(manager, "scope_json", "scope_json", false).await?;
+        for column in SESSION_TIMES {
+            manager
+                .get_connection()
+                .execute_unprepared(&format!(
+                    "UPDATE {SESSIONS} SET {column} = REPLACE({column}, 'Z', '.000000Z') \
+                     WHERE {column} LIKE '%Z' AND {column} NOT LIKE '%.%'"
+                ))
+                .await?;
+        }
         if !manager.has_index(SESSIONS, SESSIONS_BY_REPO).await? {
             manager
                 .create_index(
