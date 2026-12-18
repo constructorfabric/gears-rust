@@ -17,18 +17,30 @@ use std::path::Path;
 ///
 /// On Unix this is `sqlite://<path>`. On Windows `sqlite://W:\x\db` fails `Url::parse` (the
 /// drive letter is read as `host:port`), so backslashes become `/` and a drive path is emitted
-/// as `sqlite:W:/x/db`, consistent with the `sqlite:C:/...` form produced by the Toolkit
-/// bootstrap config. The triple-slash `sqlite:///W:/x` form is avoided because `sqlx` keeps
+/// as `sqlite:W:/x/db`. Only this plain drive-letter form `sqlite:C:/...` matches what
+/// `libs/toolkit/src/bootstrap/config/mod.rs` emits; that code does not escape `%`/`?`/`#` nor
+/// handle `\\?\` / UNC paths. The triple-slash `sqlite:///W:/x` form is avoided because `sqlx` keeps
 /// the leading slash and would open `/W:/x`. UNC paths (`\\srv\share\x`, also verbatim
 /// `\\?\UNC\...`) become `sqlite:////srv/share/x`, which `sqlx` trims to `//srv/share/x`.
 ///
 /// `sqlx` splits the DSN at the first `?` and percent-decodes the path, so on every platform
 /// `%`, `?` and `#` in the path are written as `%25`, `%3F` and `%23`: `a%20b.db` still opens
-/// `a%20b.db`, and a `?` in a directory name does not start the query. A path that is not
-/// valid UTF-8 is converted lossily, as [`Path::display`] does.
-#[must_use]
-pub fn sqlite_file_dsn(path: &Path) -> String {
-    file_dsn(&path.display().to_string(), cfg!(windows))
+/// `a%20b.db`, and a `?` in a directory name does not start the query. DSNs that go through
+/// gear config (`DbConnConfig.dsn`, `options.rs` `parse_sqlite_path_from_dsn`) are not
+/// percent-decoded there, so a path containing `%`, `?` or `#` is only safe for direct
+/// `sqlx` / `sea-orm` connections.
+///
+/// # Errors
+///
+/// Returns [`std::io::ErrorKind::InvalidData`] if the path is not valid UTF-8.
+pub fn sqlite_file_dsn(path: &Path) -> std::io::Result<String> {
+    let s = path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("SQLite path is not valid UTF-8: {}", path.display()),
+        )
+    })?;
+    Ok(file_dsn(s, cfg!(windows)))
 }
 
 fn file_dsn(s: &str, windows: bool) -> String {
@@ -326,6 +338,8 @@ mod tests {
 
     #[test]
     fn file_dsn_variants_parse_and_split() {
+        use std::str::FromStr;
+
         let cases: [(&str, bool, &str, &str); 7] = [
             ("/tmp/a.db", false, "sqlite:///tmp/a.db", "/tmp/a.db"),
             (
@@ -363,7 +377,20 @@ mod tests {
                 assert!(url::Url::parse(&format!("{got}?mode=rwc")).is_ok());
             }
             assert_eq!(split_sqlite_dsn(&format!("{got}?mode=rwc")).0, file);
+            let opts =
+                sqlx::sqlite::SqliteConnectOptions::from_str(&format!("{got}?mode=rwc")).unwrap();
+            assert_eq!(opts.get_filename(), Path::new(file), "input {input:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_is_an_error() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.db"));
+        let err = sqlite_file_dsn(path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

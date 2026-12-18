@@ -686,7 +686,7 @@ async fn file_db() -> (
     let dir = TempDir(dir);
     let dsn = format!(
         "{}?mode=rwc",
-        toolkit_db::sqlite_file_dsn(&dir.0.join("rg.db"))
+        toolkit_db::sqlite_file_dsn(&dir.0.join("rg.db")).expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(
         &dsn,

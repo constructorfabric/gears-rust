@@ -344,7 +344,10 @@ impl Drop for Probe {
 /// As [`sqlite_provider`], over a file a [`Probe`] also opens.
 pub async fn sqlite_provider_probed() -> (Arc<DBProvider<DbError>>, Probe) {
     let file = std::env::temp_dir().join(format!("settings-service-probe-{}.db", Uuid::new_v4()));
-    let url = format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&file));
+    let url = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&file).expect("SQLite test path is UTF-8")
+    );
     let db = connect_db(&url, sqlite_opts())
         .await
         .expect("a file-backed sqlite connects");

@@ -74,6 +74,7 @@ async fn a_host_that_links_the_registry_keeps_both_local_apis() {
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("consumes.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let registry_entry = json!({
         "database": { "dsn": dsn, "pool": { "max_conns": 4 } },

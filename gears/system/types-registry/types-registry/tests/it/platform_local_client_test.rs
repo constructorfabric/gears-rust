@@ -53,6 +53,7 @@ async fn harness_with(config: TypesRegistryConfig) -> Harness {
     let dsn = format!(
         "{}?mode=rwc&journal_mode=wal",
         toolkit_db::sqlite_file_dsn(&dir.path().join("local.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = common::provider_for_with_outbox(&dsn, 8).await;
     serve_with(db, dir, config).await

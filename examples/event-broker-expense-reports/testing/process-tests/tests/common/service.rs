@@ -328,6 +328,7 @@ impl ReportsDatabase {
         format!(
             "{}?mode=rwc",
             toolkit_db::sqlite_file_dsn(&directory.join(REPORTS_DATABASE_FILE))
+                .unwrap_or_else(|error| panic!("SQLite test path is UTF-8: {error}"))
         )
     }
 }

@@ -90,7 +90,10 @@ impl SqliteFile {
 
     /// The DSN that opens this file, creating it if it does not exist.
     fn dsn(&self) -> String {
-        format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&self.path))
+        format!(
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&self.path).expect("SQLite test path is UTF-8")
+        )
     }
 }
 

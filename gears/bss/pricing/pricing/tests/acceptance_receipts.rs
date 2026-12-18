@@ -27,6 +27,7 @@ async fn database() -> (DBProvider<DbError>, tempfile::TempDir, String) {
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("receipts.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, ConnectOpts::default())
         .await

@@ -163,6 +163,7 @@ async fn a_legacy_only_registry_serves_only_legacy_and_is_not_discovered() {
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("legacy-only.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let registry_entry = json!({
         "database": { "dsn": dsn, "pool": { "max_conns": 4 } },

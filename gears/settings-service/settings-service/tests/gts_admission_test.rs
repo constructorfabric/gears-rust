@@ -163,7 +163,7 @@ async fn under_the_real_registry<T: Send + 'static>(
     std::fs::create_dir_all(&dir).expect("temp dir");
     let dsn = format!(
         "{}?mode=rwc",
-        toolkit_db::sqlite_file_dsn(&dir.join("registry.db"))
+        toolkit_db::sqlite_file_dsn(&dir.join("registry.db")).expect("SQLite test path is UTF-8")
     );
     let registry_entry =
         json!({ "config": {}, "database": { "dsn": dsn, "pool": { "max_conns": 4 } } });

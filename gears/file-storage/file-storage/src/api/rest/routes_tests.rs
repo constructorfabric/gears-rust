@@ -29,6 +29,7 @@ async fn build_db(dir: &tempfile::TempDir) -> Arc<DBProvider<DbError>> {
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("routes.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let opts = ConnectOpts {
         max_conns: Some(1),

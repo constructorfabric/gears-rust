@@ -38,6 +38,7 @@ impl ScratchDatabase {
         let dsn = format!(
             "{}?mode=rwc",
             toolkit_db::sqlite_file_dsn(&dir.path().join("reports.db"))
+                .expect("SQLite test path is UTF-8")
         );
         let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
             .await

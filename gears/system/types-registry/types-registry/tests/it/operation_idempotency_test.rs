@@ -699,9 +699,12 @@ async fn acceptance_reads_no_entity_state() {
     let path = dir.path().join("registry.db");
     let db = test_db_file(&path).await;
 
-    let raw = Database::connect(format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&path)))
-        .await
-        .expect("raw connection");
+    let raw = Database::connect(format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&path).expect("SQLite test path is UTF-8")
+    ))
+    .await
+    .expect("raw connection");
     raw.execute_raw(Statement::from_string(
         raw.get_database_backend(),
         "DROP TABLE types_registry__entity;".to_owned(),

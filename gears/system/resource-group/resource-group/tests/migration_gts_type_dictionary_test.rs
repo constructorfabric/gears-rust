@@ -56,7 +56,7 @@ async fn at_initial_schema() -> Fixture {
     let dir = tempdir::new();
     let dsn = format!(
         "{}?mode=rwc",
-        toolkit_db::sqlite_file_dsn(&dir.0.join("rg.db"))
+        toolkit_db::sqlite_file_dsn(&dir.0.join("rg.db")).expect("SQLite test path is UTF-8")
     );
     let db = connect_db(
         &dsn,

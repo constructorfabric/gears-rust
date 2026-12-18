@@ -22,6 +22,7 @@ impl TestDsn {
         let dsn = format!(
             "{}?mode=rwc",
             toolkit_db::sqlite_file_dsn(&dir.path().join("db.sqlite3"))
+                .expect("SQLite test path is UTF-8")
         );
         Self {
             dsn,

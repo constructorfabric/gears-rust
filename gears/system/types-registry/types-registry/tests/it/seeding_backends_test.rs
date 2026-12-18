@@ -251,6 +251,7 @@ async fn seeding_behaves_on_sqlite_control() {
     let dsn = format!(
         "{}?mode=rwc&journal_mode=wal",
         toolkit_db::sqlite_file_dsn(&dir.path().join("seed.db"))
+            .expect("SQLite test path is UTF-8")
     );
     assert_single_instance_seeding(&dsn, "sqlite").await;
 }

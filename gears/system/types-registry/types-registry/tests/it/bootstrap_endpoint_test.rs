@@ -165,6 +165,7 @@ async fn the_registry_serves_platform_publications_while_its_application_group_w
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("registry.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let sections = HashMap::from([(
         "types-registry".to_owned(),

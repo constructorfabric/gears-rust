@@ -81,7 +81,10 @@ pub async fn test_db() -> Arc<DBProvider<DbError>> {
 /// connection against the same database. The caller owns the temporary
 /// directory and drops it to clean up.
 pub async fn test_db_file(path: &std::path::Path) -> Arc<DBProvider<DbError>> {
-    let dsn = format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(path));
+    let dsn = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(path).expect("SQLite test path is UTF-8")
+    );
     provider_for(&dsn, 4).await
 }
 
@@ -91,7 +94,7 @@ pub async fn test_db_file(path: &std::path::Path) -> Arc<DBProvider<DbError>> {
 pub async fn test_db_file_wal(path: &std::path::Path) -> Arc<DBProvider<DbError>> {
     let dsn = format!(
         "{}?mode=rwc&journal_mode=wal",
-        toolkit_db::sqlite_file_dsn(path)
+        toolkit_db::sqlite_file_dsn(path).expect("SQLite test path is UTF-8")
     );
     provider_for(&dsn, 4).await
 }

@@ -75,6 +75,7 @@ async fn the_binding_and_identity_tables_have_typed_columns() {
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("schema.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await
@@ -172,6 +173,7 @@ async fn the_spec_cache_holds_a_topic_and_a_subject_type_list_indexed_by_kind_an
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("schema.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await

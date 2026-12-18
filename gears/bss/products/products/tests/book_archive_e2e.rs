@@ -98,6 +98,7 @@ async fn database(
     let dsn = format!(
         "{}?mode=rwc",
         toolkit_db::sqlite_file_dsn(&dir.path().join("db.sqlite3"))
+            .expect("SQLite test path is UTF-8")
     );
     // The gears' database config sets `transaction_mode=immediate`; sqlx refuses it, so only the
     // toolkit pool gets it.
