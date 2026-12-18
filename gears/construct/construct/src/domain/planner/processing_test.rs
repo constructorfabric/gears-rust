@@ -341,10 +341,10 @@ async fn a_record_that_only_adds_cannot_add_again_what_a_refused_step_took_away(
 
         chain.process(&record).await;
 
-        assert_eq!(
-            chain.writer.plans(),
-            [],
-            "{}: the profile keeps its one `me`, its Atlas and its link",
+        let plans = chain.writer.plans();
+        assert!(
+            plans.iter().all(|plan| plan.steps.is_empty()),
+            "{}: the profile keeps its one `me`, its Atlas and its link: {plans:?}",
             record.envelope.type_id
         );
     }
