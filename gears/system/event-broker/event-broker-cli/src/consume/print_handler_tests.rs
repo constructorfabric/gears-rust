@@ -9,12 +9,13 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use toolkit_gts::gts_id;
 
 use super::{PrintHandler, PrintLimit};
 
-const TYPE_ID: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
-const SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
+const TYPE_ID: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.example.finance.report.subject.v1~");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
 const TENANT: &str = "00000000-0000-0000-0000-000000000002";
 
 /// The delivered event the print tests fix: its full body is asserted on

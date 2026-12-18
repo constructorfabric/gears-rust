@@ -541,7 +541,7 @@ fn the_worked_example_is_admitted_and_holds_events_to_its_data() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": "gts.fabrikam.shop.orders.order.v1~",
-            "subject_owner": null,
+            "subject_owner": "01930000-0000-7000-8000-000000000004",
             "occurred_at": "2026-11-06T10:00:00Z",
             "data": data,
             "partition": 0,

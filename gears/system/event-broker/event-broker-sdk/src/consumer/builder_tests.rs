@@ -14,17 +14,9 @@ use crate::models::{
 use gts::{GtsIdPattern, GtsInstanceId};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use toolkit_gts::{GTS_ID_PREFIX, gts_id};
+use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
-
-fn ginst(id: impl AsRef<str>) -> GtsInstanceId {
-    GtsInstanceId::try_new(id.as_ref()).expect("valid GTS instance id")
-}
-
-fn gpat(id: impl AsRef<str>) -> GtsIdPattern {
-    GtsIdPattern::try_new(id.as_ref()).expect("valid GTS pattern")
-}
 
 struct NoopHandler;
 
@@ -251,9 +243,10 @@ fn a_consumer_with_a_subject_and_a_tenant_has_an_identity() {
 async fn a_consumer_without_an_identity_is_refused_before_it_calls_the_broker() {
     let ready = ConsumerBuilder::new(Arc::new(NoBroker))
         .group(ConsumerGroupRef::auto_anonymous("builder-no-identity"))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
 
@@ -278,9 +271,10 @@ async fn an_unbound_consumer_with_an_identity_is_refused_for_its_missing_broker(
     let ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-start"))
         .security_context(ctx)
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
 
@@ -299,9 +293,10 @@ async fn an_unbound_consumer_with_an_identity_is_refused_for_its_missing_broker(
 fn consumer_builder_accepts_batch_handler_terminal_method() {
     let _ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-batch"))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(NoopBatchHandler);
 }
@@ -310,26 +305,33 @@ fn consumer_builder_accepts_batch_handler_terminal_method() {
 fn consumer_builder_accepts_default_and_routed_handlers() {
     let _ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-routed"))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(NoopHandler)
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
-        .event_type(gpat(gts_id!(
-            "cf.core.events.event.v1~example.orders.order_created.x.v1~"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
+        .event_type(
+            GtsIdPattern::try_new(gts_id!(
+                "cf.core.events.event.v1~example.orders.order_created.x.v1~"
+            ))
+            .expect("valid GTS pattern"),
+        )
         .handler(NoopHandler)
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
-        .event_type(gpat(format!(
-            "{GTS_ID_PREFIX}cf.core.events.event.v1~example.orders.*"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
+        .event_type(
+            GtsIdPattern::try_new(gts_id!("cf.core.events.event.v1~example.orders.*"))
+                .expect("valid GTS pattern"),
+        )
         .batch_handler(NoopBatchHandler);
 }
 
@@ -337,14 +339,16 @@ fn consumer_builder_accepts_default_and_routed_handlers() {
 fn consumer_builder_accepts_route_only_with_topic_catch_all() {
     let _ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-route-only"))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
         .handler(NoopHandler);
 }
 
@@ -352,9 +356,10 @@ fn consumer_builder_accepts_route_only_with_topic_catch_all() {
 fn consumer_builders_keep_independent_profiles_and_listener_settings() {
     let low_latency = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-independent-low"))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .profile(ConsumerProfile::low_latency())
         .listener_settings(ConsumerListenerSettings {
             timeout: Duration::from_millis(25),
@@ -365,9 +370,10 @@ fn consumer_builders_keep_independent_profiles_and_listener_settings() {
 
     let high_throughput = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-independent-high"))
-        .topics([ginst(gts_id!(
+        .topics([GtsInstanceId::try_new(gts_id!(
             "cf.core.events.topic.v1~example.payments.x.x.v1"
-        ))])
+        ))
+        .expect("valid GTS instance id")])
         .profile(ConsumerProfile::high_throughput())
         .buffering(ConsumerBuffering {
             partition_capacity: 1024,
@@ -396,15 +402,17 @@ async fn routed_consumer_rejects_route_outside_subscription_topics() {
         .group(ConsumerGroupRef::auto_anonymous(
             "builder-routed-invalid-topic",
         ))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(NoopHandler)
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.payments.x.x.v1"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.payments.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
         .handler(NoopHandler);
 
     let err = match ready.start().await {
@@ -426,26 +434,35 @@ async fn routed_consumer_rejects_route_outside_subscription_topics() {
 async fn routed_consumer_rejects_duplicate_routes() {
     let ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("builder-routed-duplicate"))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(NoopHandler)
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
-        .event_type(gpat(gts_id!(
-            "cf.core.events.event.v1~example.orders.order_created.x.v1~"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
+        .event_type(
+            GtsIdPattern::try_new(gts_id!(
+                "cf.core.events.event.v1~example.orders.order_created.x.v1~"
+            ))
+            .expect("valid GTS pattern"),
+        )
         .handler(NoopHandler)
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
-        .event_type(gpat(gts_id!(
-            "cf.core.events.event.v1~example.orders.order_created.x.v1~"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
+        .event_type(
+            GtsIdPattern::try_new(gts_id!(
+                "cf.core.events.event.v1~example.orders.order_created.x.v1~"
+            ))
+            .expect("valid GTS pattern"),
+        )
         .handler(NoopHandler);
 
     let err = match ready.start().await {
@@ -469,17 +486,22 @@ async fn routed_consumer_without_default_rejects_incomplete_routes() {
         .group(ConsumerGroupRef::auto_anonymous(
             "builder-routed-missing-default",
         ))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
-        .event_type(gpat(gts_id!(
-            "cf.core.events.event.v1~example.orders.order_created.x.v1~"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
+        .event_type(
+            GtsIdPattern::try_new(gts_id!(
+                "cf.core.events.event.v1~example.orders.order_created.x.v1~"
+            ))
+            .expect("valid GTS pattern"),
+        )
         .handler(NoopHandler);
 
     let err = match ready.start().await {
@@ -503,9 +525,10 @@ async fn routed_consumer_rejects_missing_subscription_topics() {
         .group(ConsumerGroupRef::auto_anonymous("builder-routed-no-topics"))
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .route()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
         .handler(NoopHandler);
 
     let err = match ready.start().await {
@@ -570,9 +593,10 @@ async fn a_consumer_with_no_parallel_slots_is_refused_and_creates_no_group() {
     let ready = ConsumerBuilder::new(broker.clone())
         .security_context(identified_context())
         .client_agent("orders-worker/1.4.0")
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .parallelism(0)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
@@ -600,9 +624,10 @@ async fn a_consumer_with_a_zero_session_timeout_is_refused_and_creates_no_group(
     let ready = ConsumerBuilder::new(broker.clone())
         .security_context(identified_context())
         .client_agent("orders-worker/1.4.0")
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .session_timeout(Duration::ZERO)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
@@ -642,9 +667,10 @@ async fn a_consumer_whose_type_lookup_fails_creates_no_group() {
     let ready = ConsumerBuilder::new(broker.clone())
         .security_context(identified_context())
         .client_agent("orders-worker/1.4.0")
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
 
@@ -672,9 +698,10 @@ async fn a_consumer_of_an_existing_group_with_an_off_grammar_client_agent_is_ref
         .security_context(identified_context())
         .client_agent("agent/")
         .group(ConsumerGroupRef::existing(CREATED_GROUP))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
 
@@ -713,9 +740,10 @@ async fn a_consumer_with_an_over_long_client_agent_is_refused_before_creating_it
     let ready = ConsumerBuilder::new(broker.clone())
         .security_context(identified_context())
         .client_agent("a".repeat(257))
-        .topics([ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        ))])
+        .topics([
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler);
 
@@ -832,9 +860,10 @@ mod tx_typestate {
     async fn a_transactional_consumer_without_an_identity_is_refused_before_it_calls_the_broker() {
         let ready = ConsumerBuilder::new(Arc::new(NoBroker))
             .group(ConsumerGroupRef::auto_anonymous("builder-tx-no-identity"))
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .offset_manager(RecordingTxOffsetManager)
             .handler(NoopTxHandler);
 
@@ -857,9 +886,10 @@ mod tx_typestate {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .offset_manager(RecordingTxOffsetManager)
             .handler(NoopTxHandler);
 
@@ -886,9 +916,10 @@ mod tx_typestate {
             .security_context(identified_context())
             .client_agent("agent/")
             .group(ConsumerGroupRef::existing(CREATED_GROUP))
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .offset_manager(RecordingTxOffsetManager)
             .handler(NoopTxHandler);
 
@@ -927,9 +958,10 @@ mod tx_typestate {
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
             .group(ConsumerGroupRef::existing(CREATED_GROUP))
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .session_timeout(Duration::ZERO)
             .offset_manager(RecordingTxOffsetManager)
             .handler(NoopTxHandler);
@@ -963,9 +995,10 @@ mod tx_typestate {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .parallelism(2)
             .offset_manager(RecordingTxOffsetManager)
             .handler(NoopTxHandler);
@@ -1023,34 +1056,41 @@ mod tx_typestate {
     fn consumer_builder_accepts_transactional_typestate_quadrants() {
         let _single = ConsumerBuilder::new_unbound()
             .group(ConsumerGroupRef::auto_anonymous("builder-tx-single"))
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .offset_manager(RecordingTxOffsetManager)
             .handler(NoopTxHandler);
 
         let _batch = ConsumerBuilder::new_unbound()
             .group(ConsumerGroupRef::auto_anonymous("builder-tx-batch"))
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .offset_manager(RecordingTxOffsetManager)
             .batch_handler(NoopTxBatchHandler);
 
         let _routed = ConsumerBuilder::new_unbound()
             .group(ConsumerGroupRef::auto_anonymous("builder-tx-routed"))
-            .topics([ginst(gts_id!(
+            .topics([GtsInstanceId::try_new(gts_id!(
                 "cf.core.events.topic.v1~example.orders.x.x.v1"
-            ))])
+            ))
+            .expect("valid GTS instance id")])
             .offset_manager(RecordingTxOffsetManager)
             .default_handler(NoopTxHandler)
             .route()
-            .topic(ginst(gts_id!(
-                "cf.core.events.topic.v1~example.orders.x.x.v1"
-            )))
-            .event_type(gpat(gts_id!(
-                "cf.core.events.event.v1~example.orders.order_created.x.v1~"
-            )))
+            .topic(
+                GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                    .expect("valid GTS instance id"),
+            )
+            .event_type(
+                GtsIdPattern::try_new(gts_id!(
+                    "cf.core.events.event.v1~example.orders.order_created.x.v1~"
+                ))
+                .expect("valid GTS pattern"),
+            )
             .batch_handler(NoopTxBatchHandler);
     }
 }
@@ -1082,7 +1122,7 @@ mod run_blocking {
     const ORDERS_TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.route.orders.v1");
     const ORDER_CREATED: &str =
         gts_id!("cf.core.events.event.v1~example.mock.route.order_created.v1~");
-    const SUBJECT_TYPE: &str = "gts.x.eb.test.subject.v1~";
+    const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.test.subject.v1~");
 
     /// What a stream opened on a `RunBlockingBroker` does.
     #[derive(Clone, Copy)]
@@ -1165,7 +1205,7 @@ mod run_blocking {
     /// The one partition every JOIN is assigned.
     fn orders_partition() -> Vec<AssignedPartition> {
         vec![AssignedPartition {
-            topic: ginst(ORDERS_TOPIC),
+            topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
             partition: 0,
         }]
     }
@@ -1212,7 +1252,7 @@ mod run_blocking {
             serde_json::json!({ "offset": 10 }),
         )
         .id(Uuid::from_u128(10))
-        .subject_tenant(Uuid::nil())
+        .subject_tenant(Uuid::from_u128(0x7e57_0001))
         .subject("event-10")
         .subject_type_of(gts::GtsTypeId::new(SUBJECT_TYPE))
         .occurred_at("2026-01-02T03:04:05Z".parse().expect("valid timestamp"))
@@ -1242,7 +1282,7 @@ mod run_blocking {
             Ok(Page {
                 items: vec![EventType {
                     id: gts::GtsTypeId::new(ORDER_CREATED),
-                    topic: ginst(ORDERS_TOPIC),
+                    topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                     description: None,
                     allowed_subject_types: Vec::new(),
                     partition_key: "/source".to_owned(),
@@ -1377,7 +1417,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
         let cancel = CancellationToken::new();
@@ -1429,7 +1469,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
         let cancel = CancellationToken::new();
@@ -1458,7 +1498,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
         let cancel = CancellationToken::new();
@@ -1501,7 +1541,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
 
@@ -1540,7 +1580,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .batch_handler(NoopBatchHandler);
 
@@ -1568,7 +1608,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(PanickingHandler);
         let cancel = CancellationToken::new();
@@ -1598,7 +1638,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .parallelism(2)
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(PanickingHandler);
@@ -1634,7 +1674,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
         let cancel = CancellationToken::new();
@@ -1677,7 +1717,7 @@ mod run_blocking {
         let ready = ConsumerBuilder::new(broker.clone())
             .security_context(identified_context())
             .client_agent("orders-worker/1.4.0")
-            .topics([ginst(ORDERS_TOPIC)])
+            .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
         let cancel = CancellationToken::new();

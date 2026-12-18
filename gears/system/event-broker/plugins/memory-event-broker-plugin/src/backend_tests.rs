@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_gts::gts_id;
 
 use chrono::{DateTime, TimeZone, Utc};
 use event_broker_sdk::backend::{
@@ -14,17 +15,17 @@ use uuid::Uuid;
 use crate::MemoryBackend;
 use crate::store::Store;
 
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~acme.orders.x.topic.v1");
 const OCCURRED: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~acme.orders.x.topic.v1").expect("valid id")
-}
-
-/// The Registry Reference the tests hand the backend for `topic()`.
+/// The Registry Reference the tests hand the backend for the fixture topic.
 const TOPIC_REFERENCE: Uuid = Uuid::from_u128(0x7091);
 
 fn at(partition: u32) -> TopicPartition {
-    TopicPartition::new(topic(), Partition::new(partition))
+    TopicPartition::new(
+        GtsInstanceId::try_new(TOPIC).expect("valid id"),
+        Partition::new(partition),
+    )
 }
 
 fn time(seconds: i64) -> DateTime<Utc> {
@@ -89,7 +90,7 @@ fn provisioned(store: &Store, retention: Retention) {
     store
         .provision(
             &TopicSpec {
-                topic: topic(),
+                topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
                 uuid: TOPIC_REFERENCE,
                 partitions: 2,
                 retention,
@@ -103,7 +104,7 @@ fn provisioned(store: &Store, retention: Retention) {
 }
 
 fn append(store: &Store, seq: i64, events: &[KeyedEvent], now: DateTime<Utc>) -> Appended {
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("valid id");
     store
         .append(
             &AppendRequest {
@@ -404,7 +405,7 @@ fn query_after_truncation_matches_the_retained_range() {
         format!(
             "{:?}",
             vec![event_broker_sdk::TopicSegment {
-                topic: topic().to_string(),
+                topic: GtsInstanceId::try_new(TOPIC).expect("valid id").to_string(),
                 partition: 0,
                 start_sequence: Sequence::assigned(first),
                 end_sequence: Sequence::assigned(last),
@@ -556,7 +557,7 @@ fn reprovisioning_adopts_new_bounds() {
 #[test]
 fn a_topic_not_provisioned_is_refused() {
     let store = Store::default();
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("valid id");
     let request = AppendRequest {
         fence: fence(1),
         topic: &topic,
@@ -603,7 +604,7 @@ fn query_describes_the_matched_range_as_one_segment() {
     assert_eq!(
         segments,
         vec![event_broker_sdk::TopicSegment {
-            topic: topic().to_string(),
+            topic: GtsInstanceId::try_new(TOPIC).expect("valid id").to_string(),
             partition: 0,
             start_sequence: Sequence::assigned(2),
             end_sequence: Sequence::assigned(3),
@@ -626,7 +627,7 @@ async fn backend_declares_fenced_and_a_limit() {
 #[tokio::test]
 async fn an_append_over_the_limit_is_refused() {
     let backend = MemoryBackend::new();
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("valid id");
     let events: Vec<KeyedEvent> = (0..1001).map(|id| keyed("a", id, time(OCCURRED))).collect();
     let refused = backend
         .append(&AppendRequest {
@@ -653,7 +654,7 @@ async fn a_waiting_read_returns_on_append() {
     backend
         .provision(
             &TopicSpec {
-                topic: topic(),
+                topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
                 uuid: TOPIC_REFERENCE,
                 partitions: 2,
                 retention: Retention::default(),
@@ -679,7 +680,7 @@ async fn a_waiting_read_returns_on_append() {
             .len()
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("valid id");
     backend
         .append(&AppendRequest {
             fence: fence(1),
@@ -698,7 +699,7 @@ async fn fill_past_the_bound(backend: &MemoryBackend) {
     backend
         .provision(
             &TopicSpec {
-                topic: topic(),
+                topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
                 uuid: TOPIC_REFERENCE,
                 partitions: 2,
                 retention: Retention {
@@ -713,7 +714,7 @@ async fn fill_past_the_bound(backend: &MemoryBackend) {
         )
         .await
         .unwrap();
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("valid id");
     backend
         .append(&AppendRequest {
             fence: fence(1),

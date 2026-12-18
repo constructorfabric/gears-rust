@@ -28,6 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::io::ReaderStream;
+use toolkit_gts::gts_id;
 
 const EVENTCTL: &str = env!("CARGO_BIN_EXE_eventctl");
 
@@ -35,10 +36,10 @@ const TOKEN: &str = "cli-test-token";
 const SUBJECT: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const TENANT: &str = "00000000-0000-0000-0000-000000000002";
 
-const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1";
-const TYPE_ID: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
-const SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
+const DEMO_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1");
+const TYPE_ID: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.example.finance.report.subject.v1~");
 
 const CREATE_PATH: &str = "/event-broker/v1/consumer-groups";
 const TYPES_PATH: &str = "/event-broker/v1/event-types";
@@ -50,7 +51,8 @@ const STREAM_PATH: &str = "/event-broker/v1/events:stream";
 const BOUNDARY: &str = "evbk-boundary";
 
 const GROUP_UUID: &str = "0193abcd-0000-7000-8000-000000000001";
-const GROUP_ID: &str = "gts.cf.core.events.consumer_group.v1~0193abcd-0000-7000-8000-000000000001";
+const GROUP_ID: &str =
+    gts_id!("gts.cf.core.events.consumer_group.v1~0193abcd-0000-7000-8000-000000000001");
 const GROUP_BODY: &str = concat!(
     r#"{"id":"gts.cf.core.events.consumer_group.v1~0193abcd-0000-7000-8000-000000000001","#,
     r#""kind":"anonymous","tenant":"00000000-0000-0000-0000-000000000002","#,
@@ -362,14 +364,11 @@ fn printed_line(sequence: u32) -> serde_json::Value {
         "source": "orders-service",
         "subject": format!("order-{sequence}"),
         "subject_type": SUBJECT_TYPE,
-        "subject_owner": null,
         "occurred_at": "2026-12-03T10:00:00Z",
-        "trace_parent": null,
         "data": {"order_id": format!("o-{sequence}")},
         "partition": 0,
         "sequence": sequence,
         "sequence_time": "2026-12-03T10:00:01Z",
-        "meta": null,
     })
 }
 

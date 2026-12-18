@@ -22,21 +22,22 @@ use event_broker_sdk::{
 };
 use gts::GtsSchema;
 use toolkit_db::outbox::{Outbox, Partitions, Wake};
+use toolkit_gts::gts_id;
 
 const QUEUE: &str = "event-broker-producer";
 /// Partition count `fixture` registers its topics with.
 const FIXTURE_BROKER_PARTITIONS: u32 = 4;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~example.sdk.outbox.orders.v1";
-const TOPIC2: &str = "gts.cf.core.events.topic.v1~example.sdk.outbox.billing.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~example.sdk.outbox.created.v1~";
-const EVENT_TYPE2: &str = "gts.cf.core.events.event.v1~example.sdk.outbox.charged.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.sdk.outbox.orders.v1");
+const TOPIC2: &str = gts_id!("gts.cf.core.events.topic.v1~example.sdk.outbox.billing.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.sdk.outbox.created.v1~");
+const EVENT_TYPE2: &str = gts_id!("gts.cf.core.events.event.v1~example.sdk.outbox.charged.v1~");
 /// A third event type on `TOPIC` whose declared `partition_key` points into the
 /// payload (`/data/partition_key`) rather than at `/subject_tenant`. The real broker
 /// fixes a type's partition key at registration, so steering the partition by
 /// payload is a *separate* catalog type - not a runtime repoint of `EVENT_TYPE`.
-const EVENT_TYPE_KEYED: &str = "gts.cf.core.events.event.v1~example.sdk.outbox.keyed.v1~";
-const SUBJECT_TYPE: &str = "gts.example.sdk.outbox.order.v1~";
+const EVENT_TYPE_KEYED: &str = gts_id!("gts.cf.core.events.event.v1~example.sdk.outbox.keyed.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.example.sdk.outbox.order.v1~");
 /// The payload member `EVENT_TYPE_KEYED` points its partition key at. Reaching
 /// inside `data` is the interesting case: a bare field name could not.
 const PAYLOAD_POINTER: &str = "/data/partition_key";

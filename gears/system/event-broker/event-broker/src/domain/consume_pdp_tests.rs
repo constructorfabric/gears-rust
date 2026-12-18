@@ -43,21 +43,22 @@ use crate::test_support::response::TestResponse;
 use crate::test_support::{
     EventBrokerHarness, Grant, Json, PolicyAuthZ, StaticTypesRegistry, Tenant,
 };
+use toolkit_gts::gts_id;
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const TOPIC_RESOURCE: &str = "gts.cf.core.events.topic.v1~";
-const EVENT_TYPE_RESOURCE: &str = "gts.cf.core.events.event_type.v1~";
-const CONSUMER_GROUP_RESOURCE: &str = "gts.cf.core.events.consumer_group.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const TOPIC_RESOURCE: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const EVENT_TYPE_RESOURCE: &str = gts_id!("gts.cf.core.events.event_type.v1~");
+const CONSUMER_GROUP_RESOURCE: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.consumepdp.orders.v1";
-const PLACED: &str = "gts.cf.core.events.event.v1~x.eb.consumepdp.placed.v1~";
-const PAID: &str = "gts.cf.core.events.event.v1~x.eb.consumepdp.paid.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.consumepdp.order.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.consumepdp.orders.v1");
+const PLACED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.consumepdp.placed.v1~");
+const PAID: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.consumepdp.paid.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.consumepdp.order.v1~");
 
 /// A topic with more event types than the candidate cap, so every type it
 /// carries takes the single-type consume decision at delivery.
-const OVER_CAP_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.consumepdp.audit.v1";
-const NOTED: &str = "gts.cf.core.events.event.v1~x.eb.consumepdp.noted.v1~";
+const OVER_CAP_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.consumepdp.audit.v1");
+const NOTED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.consumepdp.noted.v1~");
 
 /// Bounds each stream open and each complete event batch.
 const BOUND: Duration = Duration::from_secs(5);
@@ -220,7 +221,7 @@ async fn publish_owned(harness: &EventBrokerHarness, id: u128, tenant: Uuid, own
 fn request(id: u128, event_type: &str, tenant: Uuid) -> PublishRequest {
     PublishRequest {
         id: Uuid::from_u128(id),
-        r#type: crate::test_support::event_type_id(event_type),
+        r#type: gts::GtsTypeId::try_new(event_type).expect("valid GTS type id"),
         subject_tenant: tenant,
         source: "consume-pdp-test".to_owned(),
         subject: "order-1".to_owned(),
@@ -1601,7 +1602,7 @@ async fn static_authz_delivers_only_the_joined_tenants_events_and_keeps_the_stre
 /// heartbeat interval.
 #[tokio::test]
 async fn policy_authz_skips_a_type_its_single_type_answer_denies_and_keeps_the_stream_open() {
-    const FILLER_000: &str = "gts.cf.core.events.event.v1~x.eb.consumepdp.filler_000.v1~";
+    const FILLER_000: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.consumepdp.filler_000.v1~");
     let mut spec = vec![
         json!({ "id": OVER_CAP_TOPIC, "partitions": 1 }),
         json!({ "id": NOTED, "topic": OVER_CAP_TOPIC, "allowed_subject_types": [SUBJECT_TYPE] }),

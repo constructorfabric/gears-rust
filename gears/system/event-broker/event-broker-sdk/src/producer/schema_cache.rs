@@ -14,6 +14,8 @@ pub(crate) struct PreparedEventType {
     pub(crate) topic: String,
     /// JSON Pointer the type declares as its partition key.
     pub(crate) partition_key: String,
+    /// Subject-type selectors a publish of this type is checked against.
+    pub(crate) allowed_subject_types: Vec<GtsIdPattern>,
     validator: Arc<jsonschema::Validator>,
 }
 
@@ -32,6 +34,7 @@ impl PreparedEventType {
             type_id,
             topic,
             partition_key,
+            allowed_subject_types: event_type.allowed_subject_types.clone(),
             validator: Arc::new(validator),
         })
     }
@@ -209,6 +212,15 @@ impl ProducerSchemaCache {
     /// trait. A typed event declares no topic - this is the only source.
     pub(crate) async fn prepared_topic(&self, type_id: &str) -> Result<String, EventBrokerError> {
         Ok(self.prepared(type_id).await?.topic)
+    }
+
+    /// The `allowed_subject_types` patterns of the prepared event type: the
+    /// subject-type selectors a publish of this type is checked against.
+    pub(crate) async fn prepared_allowed_subject_types(
+        &self,
+        type_id: &str,
+    ) -> Result<Vec<GtsIdPattern>, EventBrokerError> {
+        Ok(self.prepared(type_id).await?.allowed_subject_types)
     }
 
     pub(crate) async fn prepared_partition_key(

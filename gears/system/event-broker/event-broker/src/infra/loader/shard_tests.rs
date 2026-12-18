@@ -37,20 +37,17 @@ use super::scheduler::{DemandScheduler, SchedulerPolicy};
 use super::shard::{ShardLoader, pays_tick};
 use super::source::{EventSource, SourceError};
 use super::topics::{TopicManager, TopicPolicy};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.o.created.v1~";
-
-fn gts(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("static gts id is valid")
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.o.created.v1~");
 
 fn event(sequence: i64, tenant: Uuid) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(CREATED),
-        topic: gts(TOPIC),
+        r#type: gts::GtsTypeId::try_new(CREATED).expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         source: "test".to_owned(),
         subject: "test".to_owned(),
@@ -111,13 +108,16 @@ fn membership(
     let groups = Arc::new(ConsumerGroupCoordinator::new(
         std::time::Duration::from_mins(1),
     ));
-    let group = gts("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
+    let group = GtsInstanceId::try_new(
+        "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
+    )
+    .expect("static gts id is valid");
     let sub_id = Uuid::new_v4();
     groups.join_member(
         &group,
         sub_id,
         &[TopicInterest {
-            id: gts(TOPIC),
+            id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partitions,
         }],
         Duration::from_secs(30),
@@ -127,7 +127,7 @@ fn membership(
 
 fn interest_filter(tenant: Uuid) -> Arc<dyn EventFilter> {
     Arc::new(InterestFilter::compile(&[Interest {
-        topic: gts(TOPIC),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         ownership: OwnershipFilter::EntireTenant,
         barrier_mode: BarrierMode::Respect,
@@ -180,7 +180,7 @@ async fn the_loader_fills_a_cache_a_session_is_reading() {
     let slots = attach_readers(&AttachRequest {
         topics: &topics,
         assigned: &[Assignment {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partition: 0,
             offset: Sequence::assigned(0),
             last_examined: Sequence::assigned(0),
@@ -257,7 +257,10 @@ async fn the_loader_reclaims_spans_a_reader_has_passed() {
         SchedulerPolicy::with_pool(2).build(),
     ));
 
-    let key = PartitionKey::new(gts(TOPIC), 0);
+    let key = PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        0,
+    );
     let partition = topics.attach(&key);
     let segment = Segment::builder()
         .from(Sequence::assigned(1))
@@ -276,16 +279,17 @@ async fn the_loader_reclaims_spans_a_reader_has_passed() {
     let slots = attach_readers(&AttachRequest {
         topics: &topics,
         assigned: &[Assignment {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partition: 0,
             offset: Sequence::assigned(0),
             last_examined: Sequence::assigned(0),
         }],
         cursors: &[crate::domain::model::Cursor {
-            topic: gts(TOPIC),
-            consumer_group: gts(
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+            consumer_group: GtsInstanceId::try_new(
                 "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
-            ),
+            )
+            .expect("static gts id is valid"),
             partition: 0,
             offset: Sequence::assigned(64),
         }],
@@ -361,7 +365,10 @@ async fn settle() {
 #[tokio::test(start_paused = true)]
 async fn backend_failures_wait_for_the_tick_instead_of_spinning() {
     let topics = Arc::new(TopicManager::new(TopicPolicy::default()));
-    let partition = topics.attach(&PartitionKey::new(gts(TOPIC), 0));
+    let partition = topics.attach(&PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        0,
+    ));
     let _reader = partition.cache().track_reader(Sequence::assigned(0));
     let source = Arc::new(CountingSource::new(Err(SourceError::Unavailable)));
     let scheduler = Arc::new(DemandScheduler::new(
@@ -406,7 +413,10 @@ fn one_failing_partition_does_not_throttle_the_healthy_ones() {
 #[tokio::test(start_paused = true)]
 async fn a_tail_at_the_known_head_is_read_only_when_the_head_moves() {
     let topics = Arc::new(TopicManager::new(TopicPolicy::default()));
-    let key = PartitionKey::new(gts(TOPIC), 0);
+    let key = PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        0,
+    );
     let partition = topics.attach(&key);
     let _reader = partition.cache().track_reader(Sequence::assigned(7));
     topics.publish_head(&key, Sequence::assigned(7));

@@ -18,9 +18,7 @@ use serde_json::json;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::common::{
-    SHOWCASE_SUBJECT_TYPE, event_type, publish_json, topic, topic_fixture, wait_until,
-};
+use super::common::{SHOWCASE_SUBJECT_TYPE, publish_json, topic_fixture, wait_until};
 use super::doubles::{
     BatchScopeRecorder, RecordingCommitOffsetManager, RecordingRuntimeListener, SeekFaultBroker,
     SharedSubjectOffsets, WarnCapture,
@@ -55,7 +53,7 @@ async fn seek_recovers_from_one_shot_topology_version_mismatch() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("reseek"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(recorder)
         .start()
@@ -109,7 +107,7 @@ async fn seek_topology_mismatch_is_bounded_per_seek() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("reseekfail"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(recorder)
         .start()
@@ -184,15 +182,18 @@ impl BatchHandler<serde_json::Value> for SubjectRecorder {
 #[tokio::test]
 async fn a_delivered_event_without_a_stamped_position_is_skipped() {
     let fx = topic_fixture(TOPIC, EVENT, 1).await;
-    let unstamped = EventV1::builder_for(event_type(EVENT), json!({}))
-        .id(Uuid::from_u128(1))
-        .subject_tenant(Uuid::nil())
-        .source("injected")
-        .subject("unstamped")
-        .subject_type_of(GtsTypeId::new(SHOWCASE_SUBJECT_TYPE))
-        .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
-        .build()
-        .unwrap();
+    let unstamped = EventV1::builder_for(
+        GtsTypeId::try_new(EVENT).expect("valid event type GTS id"),
+        json!({}),
+    )
+    .id(Uuid::from_u128(1))
+    .subject_tenant(Uuid::nil())
+    .source("injected")
+    .subject("unstamped")
+    .subject_type_of(GtsTypeId::new(SHOWCASE_SUBJECT_TYPE))
+    .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
+    .build()
+    .unwrap();
     let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false)
         .with_stream_prefix(vec![WireFrame::Event(unstamped)]);
     let broker: Arc<dyn EventBrokerApi> = Arc::new(faulty);
@@ -207,7 +208,7 @@ async fn a_delivered_event_without_a_stamped_position_is_skipped() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("unstamped"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(offset_manager)
         .commit_mode(ConsumerCommitMode::auto(Duration::from_millis(20)))
         .batch_handler(recorder)
@@ -235,7 +236,14 @@ async fn a_delivered_event_without_a_stamped_position_is_skipped() {
         .iter()
         .map(|(_group, topic, partition, offset)| (topic.clone(), *partition, *offset))
         .max_by_key(|commit| commit.2);
-    assert_eq!(furthest, Some((topic(TOPIC), 0, 1)));
+    assert_eq!(
+        furthest,
+        Some((
+            GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
+            0,
+            1
+        ))
+    );
 }
 
 /// A transport error ends the stream and the consumer re-joins; the error is
@@ -260,7 +268,7 @@ async fn a_transport_error_on_the_stream_is_logged_before_the_rejoin() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("transport-fault"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(SubjectRecorder::default())
@@ -393,7 +401,7 @@ impl FaultRunConsumer for PlacementConsumer<'_> {
             .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
             .security_context(self.ctx.clone())
             .group(ConsumerGroupRef::auto_anonymous(self.group))
-            .topics([topic(TOPIC)])
+            .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
             .register_listener(listener)
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .batch_handler(PlacementRecorder { handled })

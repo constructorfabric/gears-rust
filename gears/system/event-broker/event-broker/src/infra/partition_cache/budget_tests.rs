@@ -1,6 +1,7 @@
 //! Pure: no runtime, no clock, no storage. Keep it that way.
 
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 
 use crate::domain::model::Sequence;
 use crate::domain::streaming::source::PartitionKey;
@@ -11,13 +12,13 @@ use super::budget::{
 };
 use super::runway::RunwayPolicy;
 
-fn key(partition: i32) -> PartitionKey {
-    PartitionKey::new(topic_id(), partition)
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
 
-fn topic_id() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1")
-        .expect("static topic id is valid")
+fn key(partition: i32) -> PartitionKey {
+    PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static topic id is valid"),
+        partition,
+    )
 }
 
 /// One byte per event keeps the arithmetic in the assertions obvious.

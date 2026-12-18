@@ -11,11 +11,12 @@ use super::{Error, check, gear_database, routing};
 use crate::config::{DeploymentMode, EventBrokerConfig};
 use crate::domain::backend::{Name, Routing};
 use crate::domain::outbox::OutboxPartitions;
+use toolkit_gts::gts_id;
 
-const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
-const SQLITE_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.sqlite.v1~";
-const TOPIC_TYPE: &str = "gts.cf.core.events.topic.v1~";
-const AUDIT_TOPIC: &str = "gts.cf.core.events.topic.v1~vendor.app.audit.topic.v1";
+const MEMORY_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~");
+const SQLITE_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.sqlite.v1~");
+const TOPIC_TYPE: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const AUDIT_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~vendor.app.audit.topic.v1");
 
 fn config(backends: &serde_json::Value, backend_routing: &serde_json::Value) -> EventBrokerConfig {
     serde_json::from_value(json!({

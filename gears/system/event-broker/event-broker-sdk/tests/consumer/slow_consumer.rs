@@ -13,7 +13,7 @@ use event_broker_sdk::{
 };
 use serde_json::json;
 
-use super::common::{SHOWCASE_SUBJECT_TYPE, TopicFixture, publish_json, topic, wait_until};
+use super::common::{SHOWCASE_SUBJECT_TYPE, TopicFixture, publish_json, wait_until};
 
 const SLOW_TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.slow.v1");
 const SLOW_EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.slow.v1~");
@@ -129,7 +129,7 @@ async fn if_a_partition_is_slow_the_sdk_drops_drains_and_rejoins_from_offsets() 
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-slow-drop"))
-        .topics([topic(SLOW_TOPIC)])
+        .topics([GtsInstanceId::try_new(SLOW_TOPIC).expect("valid topic GTS instance id")])
         .buffering(ConsumerBuffering {
             partition_capacity: 8,
             high_watermark: 1,
@@ -230,7 +230,7 @@ async fn if_a_topic_is_noisy_i_can_isolate_it_in_a_separate_consumer_handle() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-noisy-slow"))
-        .topics([topic(SLOW_TOPIC)])
+        .topics([GtsInstanceId::try_new(SLOW_TOPIC).expect("valid topic GTS instance id")])
         .buffering(ConsumerBuffering {
             partition_capacity: 8,
             high_watermark: 1,
@@ -252,7 +252,7 @@ async fn if_a_topic_is_noisy_i_can_isolate_it_in_a_separate_consumer_handle() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-noisy-fast"))
-        .topics([topic(FAST_TOPIC)])
+        .topics([GtsInstanceId::try_new(FAST_TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(RecordingBatchHandler {
             subjects: fast_subjects.clone(),

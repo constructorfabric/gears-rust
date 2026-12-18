@@ -6,28 +6,47 @@
 //! over every partition.
 
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 
 use super::outbox::{OutboxId, OutboxPartitions, fence_key, outbox_partition_for};
+
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.eb.outbox.topic.v1");
 
 fn four() -> OutboxPartitions {
     OutboxPartitions::new(4).expect("a power of 2 within 64")
 }
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~example.eb.outbox.topic.v1")
-        .expect("valid id")
-}
-
 #[test]
 fn placement_vectors_are_pinned() {
     // (murmur3_x86_32("{topic}:{key}", 0) & 0x7FFF_FFFF) % 4
-    assert_eq!(outbox_partition_for(&topic(), "key-0", four()), 1);
-    assert_eq!(outbox_partition_for(&topic(), "key-1", four()), 3);
-    assert_eq!(outbox_partition_for(&topic(), "key-2", four()), 2);
+    assert_eq!(
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            "key-0",
+            four()
+        ),
+        1
+    );
+    assert_eq!(
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            "key-1",
+            four()
+        ),
+        3
+    );
+    assert_eq!(
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            "key-2",
+            four()
+        ),
+        2
+    );
     // ... % 16, the default group's count.
     assert_eq!(
         [0, 1, 2].map(|n| outbox_partition_for(
-            &topic(),
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
             &format!("key-{n}"),
             OutboxPartitions::DEFAULT
         )),
@@ -39,7 +58,13 @@ fn placement_vectors_are_pinned() {
 fn every_outbox_partition_is_reachable() {
     for partitions in [four(), OutboxPartitions::DEFAULT] {
         let reached: std::collections::BTreeSet<u32> = (0..256)
-            .map(|n| outbox_partition_for(&topic(), &format!("key-{n}"), partitions))
+            .map(|n| {
+                outbox_partition_for(
+                    &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+                    &format!("key-{n}"),
+                    partitions,
+                )
+            })
             .collect();
         let expected: std::collections::BTreeSet<u32> = (0..u32::from(partitions.get())).collect();
         assert_eq!(reached, expected);
@@ -48,10 +73,18 @@ fn every_outbox_partition_is_reachable() {
 
 #[test]
 fn one_key_always_lands_in_one_partition() {
-    let first = outbox_partition_for(&topic(), "tenant-a", OutboxPartitions::DEFAULT);
+    let first = outbox_partition_for(
+        &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+        "tenant-a",
+        OutboxPartitions::DEFAULT,
+    );
     for _ in 0..64 {
         assert_eq!(
-            outbox_partition_for(&topic(), "tenant-a", OutboxPartitions::DEFAULT),
+            outbox_partition_for(
+                &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+                "tenant-a",
+                OutboxPartitions::DEFAULT
+            ),
             first
         );
     }

@@ -7,6 +7,7 @@ use event_broker_sdk::models::{EventType, Page};
 use event_broker_sdk::{
     EventBrokerError, EventTypeQuery, GtsIdPattern, GtsInstanceId, GtsTypeId, Topic,
 };
+use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 
 use super::{
@@ -18,11 +19,11 @@ use crate::output::TypeRow;
 use crate::produce::event_input::{EventDefaults, ProduceScope};
 use crate::produce::type_directory::tests::AnsweringBroker;
 
-const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.other.topic.v1";
-const GREETING_TYPE: &str = "gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~";
-const SPREAD_TYPE: &str = "gts.cf.core.events.event.v1~cf.core.demo.spread.v1~";
-const OTHER_TYPE: &str = "gts.cf.core.events.event.v1~cf.core.other.pinged.v1~";
+const DEMO_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.other.topic.v1");
+const GREETING_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~");
+const SPREAD_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.demo.spread.v1~");
+const OTHER_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.other.pinged.v1~");
 
 /// The row `rows_of_topic` builds for one event type.
 const GREETING_ROW: &str = r#"{"id":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","topic":"gts.cf.core.events.topic.v1~cf.core.demo.topic.v1","description":"a type","partition_key":"/id","allowed_subject_types":["gts.cf.core.demo.subject.v1~"]}"#;

@@ -5,8 +5,10 @@
 //! that something failed.
 
 use crate::validate::{
-    Rule, TextFieldError, client_agent, description, is_trace_parent, source, subject,
+    Envelope, EnvelopeError, Rule, TextFieldError, client_agent, description, is_trace_parent,
+    source, subject,
 };
+use toolkit_gts::gts_id;
 
 fn err(result: Result<(), TextFieldError>) -> TextFieldError {
     match result {
@@ -574,4 +576,234 @@ fn a_trace_parent_must_match_the_w3c_pattern() {
     assert!(!is_trace_parent(
         "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-ff"
     ));
+}
+
+// -- Envelope: one validator for the envelope values every publish path shares --
+
+use gts::{GtsIdPattern, GtsTypeId};
+use uuid::Uuid;
+
+const ENVELOPE_TENANT: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0002);
+const ENVELOPE_SUBJECT_TYPE: &str = gts_id!("gts.acme.crm.accounts.tenant.v1~");
+const ENVELOPE_TRACE: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+const ENVELOPE_EVENT_TYPE: &str = gts_id!("gts.acme.crm.orders.order_placed.v1~");
+
+/// A plumbing fixture: an envelope whose every member is valid, with `member` overridden.
+fn valid_envelope(override_member: impl FnOnce(&mut Envelope<'static>)) -> Envelope<'static> {
+    let mut envelope = Envelope {
+        subject_tenant: ENVELOPE_TENANT,
+        source: Some("orders-service"),
+        subject: "order-1",
+        subject_type: ENVELOPE_SUBJECT_TYPE,
+        subject_owner: None,
+        trace_parent: Some(ENVELOPE_TRACE),
+    };
+    override_member(&mut envelope);
+    envelope
+}
+
+fn text_error(error: &EnvelopeError) -> (&'static str, Rule, &str) {
+    let EnvelopeError::Text(text) = error else {
+        panic!("expected a text-field error, got {error:?}");
+    };
+    (text.field(), text.rule(), text.detail())
+}
+
+#[test]
+fn an_envelope_with_every_member_valid_checks_to_its_parsed_subject_type() {
+    let envelope = valid_envelope(|_| ());
+    assert_eq!(envelope.check(), Ok(GtsTypeId::new(ENVELOPE_SUBJECT_TYPE)));
+}
+
+#[test]
+fn an_envelope_refuses_the_nil_tenant_before_its_other_members() {
+    let error = valid_envelope(|envelope| envelope.subject_tenant = Uuid::nil())
+        .check()
+        .unwrap_err();
+    assert_eq!(error, EnvelopeError::InvalidTenant);
+}
+
+#[test]
+fn an_envelope_refuses_a_source_that_breaks_its_text_rule() {
+    let error = valid_envelope(|envelope| envelope.source = Some("PLANTED-\u{e9}"))
+        .check()
+        .unwrap_err();
+    assert_eq!(
+        text_error(&error),
+        (
+            "source",
+            Rule::Encoding,
+            "must contain only printable ASCII (0x20-0x7E)"
+        )
+    );
+}
+
+#[test]
+fn an_envelope_refuses_a_subject_that_breaks_its_text_rule() {
+    let error = valid_envelope(|envelope| envelope.subject = "")
+        .check()
+        .unwrap_err();
+    assert_eq!(
+        text_error(&error),
+        ("subject", Rule::Length, "must be 1-1024 bytes, got 0")
+    );
+}
+
+#[test]
+fn an_envelope_refuses_a_subject_type_that_is_not_a_gts_type_id() {
+    let error = valid_envelope(|envelope| envelope.subject_type = "abc")
+        .check()
+        .unwrap_err();
+    assert_eq!(
+        error,
+        EnvelopeError::InvalidSubjectType {
+            detail: "must be a valid GTS id".to_owned()
+        }
+    );
+}
+
+#[test]
+fn an_envelope_refuses_a_subject_type_that_is_an_instance_id() {
+    let error = valid_envelope(|envelope| {
+        envelope.subject_type = "gts.acme.crm.accounts.tenant.v1~a.b.c.d.v1.0"
+    })
+    .check()
+    .unwrap_err();
+    assert_eq!(
+        error,
+        EnvelopeError::InvalidSubjectType {
+            detail: "must be a GTS type id (trailing '~') - subject_type names a kind of \
+                     entity, not one instance of it"
+                .to_owned()
+        }
+    );
+}
+
+#[test]
+fn an_envelope_refuses_a_nil_owner() {
+    let error = valid_envelope(|envelope| envelope.subject_owner = Some(Uuid::nil()))
+        .check()
+        .unwrap_err();
+    assert_eq!(error, EnvelopeError::InvalidSubjectOwner);
+}
+
+#[test]
+fn an_envelope_refuses_a_trace_parent_that_is_not_a_w3c_traceparent() {
+    let error = valid_envelope(|envelope| envelope.trace_parent = Some("00-abc-def-01"))
+        .check()
+        .unwrap_err();
+    assert_eq!(error, EnvelopeError::InvalidTraceParent);
+}
+
+#[test]
+fn check_subject_type_allowed_admits_a_pattern_match_and_refuses_a_mismatch() {
+    let event_type = GtsTypeId::new(ENVELOPE_EVENT_TYPE);
+    let accounts = GtsIdPattern::try_new("gts.acme.crm.accounts.*").unwrap();
+
+    let envelope = valid_envelope(|_| ());
+    assert_eq!(
+        envelope.check_subject_type_allowed(&event_type, std::slice::from_ref(&accounts)),
+        Ok(())
+    );
+
+    let invoices = GtsIdPattern::try_new("gts.acme.crm.invoices.*").unwrap();
+    let mismatched = envelope
+        .check_subject_type_allowed(&event_type, std::slice::from_ref(&invoices))
+        .unwrap_err();
+    assert_eq!(
+        mismatched,
+        EnvelopeError::SubjectTypeNotAllowed {
+            event_type: ENVELOPE_EVENT_TYPE.to_owned()
+        }
+    );
+
+    let not_an_id = valid_envelope(|envelope| envelope.subject_type = "abc");
+    assert_eq!(
+        not_an_id.check_subject_type_allowed(&event_type, std::slice::from_ref(&accounts)),
+        Err(EnvelopeError::InvalidSubjectType {
+            detail: "must be a valid GTS id".to_owned()
+        })
+    );
+
+    let instance = valid_envelope(|envelope| {
+        envelope.subject_type = "gts.acme.crm.accounts.tenant.v1~a.b.c.d.v1.0"
+    });
+    assert_eq!(
+        instance.check_subject_type_allowed(&event_type, std::slice::from_ref(&accounts)),
+        Err(EnvelopeError::InvalidSubjectType {
+            detail: "must be a GTS type id (trailing '~') - subject_type names a kind of \
+                     entity, not one instance of it"
+                .to_owned()
+        })
+    );
+}
+
+// -- check_values: the four index-less value rules, in one order -------------
+
+#[test]
+fn check_values_ignores_the_tenant_and_owner_members() {
+    // The indexed tenant/owner refusals are the caller's: they name the event's
+    // position in its request, which the envelope does not know.
+    let checked = valid_envelope(|envelope| {
+        envelope.subject_tenant = Uuid::nil();
+        envelope.subject_owner = Some(Uuid::nil());
+    })
+    .check_values();
+    assert_eq!(checked, Ok(()));
+}
+
+#[test]
+fn check_values_refuses_a_source_before_its_subject() {
+    let error = valid_envelope(|envelope| {
+        envelope.source = Some("PLANTED-\u{e9}");
+        envelope.subject = "";
+    })
+    .check_values()
+    .unwrap_err();
+    assert_eq!(
+        text_error(&error),
+        (
+            "source",
+            Rule::Encoding,
+            "must contain only printable ASCII (0x20-0x7E)"
+        )
+    );
+}
+
+#[test]
+fn check_values_refuses_a_subject_before_its_subject_type() {
+    let error = valid_envelope(|envelope| {
+        envelope.subject = "";
+        envelope.subject_type = "abc";
+    })
+    .check_values()
+    .unwrap_err();
+    assert_eq!(
+        text_error(&error),
+        ("subject", Rule::Length, "must be 1-1024 bytes, got 0")
+    );
+}
+
+#[test]
+fn check_values_refuses_the_subject_type_before_its_trace_parent() {
+    let error = valid_envelope(|envelope| {
+        envelope.subject_type = "abc";
+        envelope.trace_parent = Some("00-abc-def-01");
+    })
+    .check_values()
+    .unwrap_err();
+    assert_eq!(
+        error,
+        EnvelopeError::InvalidSubjectType {
+            detail: "must be a valid GTS id".to_owned()
+        }
+    );
+}
+
+#[test]
+fn check_values_refuses_a_trace_parent_that_is_not_a_w3c_traceparent() {
+    let error = valid_envelope(|envelope| envelope.trace_parent = Some("00-abc-def-01"))
+        .check_values()
+        .unwrap_err();
+    assert_eq!(error, EnvelopeError::InvalidTraceParent);
 }

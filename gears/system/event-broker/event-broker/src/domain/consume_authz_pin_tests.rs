@@ -36,14 +36,15 @@ use crate::domain::model::{ConsumerGroup, ConsumerGroupKind};
 use crate::domain::repo::ConsumerGroupRepo;
 use crate::domain::streaming::frames::Frame;
 use crate::test_support::{DenyingAuthZ, EventBrokerHarness, Json, StaticTypesRegistry};
+use toolkit_gts::gts_id;
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const CONSUMER_GROUP_RESOURCE: &str = "gts.cf.core.events.consumer_group.v1~";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.t1.subject.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const CONSUMER_GROUP_RESOURCE: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.t1.subject.v1~");
 const FOREIGN_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e1f";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e1f");
 
 /// Bounds the stream open and each frame read: an open that succeeds
 /// streams without end.

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use toolkit_gts::gts_id;
 
 use chrono::Utc;
 use serde_json::json;
@@ -32,23 +33,22 @@ use super::scheduler::{DemandScheduler, SchedulerPolicy};
 use super::source::{EventSource, SourceError};
 use super::topics::{TopicManager, TopicPolicy};
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1")
-        .expect("static topic id is valid")
-}
-
 fn key(partition: i32) -> PartitionKey {
-    PartitionKey::new(topic(), partition)
+    PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static topic id is valid"),
+        partition,
+    )
 }
 
 fn event(sequence: i64) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(
-            "gts.cf.core.events.event.v1~x.eb.o.created.v1~",
-        ),
-        topic: topic(),
+        r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+            "gts.cf.core.events.event.v1~x.eb.o.created.v1~"
+        ))
+        .expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static topic id is valid"),
         subject_tenant: Uuid::nil(),
         source: "scheduler".to_owned(),
         subject: "order".to_owned(),
@@ -69,6 +69,7 @@ fn event(sequence: i64) -> Event {
 type VisibleLog = HashMap<PartitionKey, Vec<(Instant, Event)>>;
 
 /// Long enough that nothing under test will ever see it.
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
 const NEVER_VISIBLE: Duration = Duration::from_hours(1);
 
 /// A backend with a cost and a visibility delay.

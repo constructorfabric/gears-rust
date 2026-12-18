@@ -7,16 +7,16 @@ use gts::{GtsIdPattern, GtsTypeId};
 
 use super::{check_event_type_selector, event_type_resource};
 use crate::domain::error::{DomainError, ErrorCode};
+use toolkit_gts::gts_id;
 
-const EVENT_BASE: &str = "gts.cf.core.events.event.v1~";
-
-fn pattern(raw: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(raw).expect("test pattern must be a valid GTS pattern")
-}
+const EVENT_BASE: &str = gts_id!("gts.cf.core.events.event.v1~");
 
 /// Whether a selector passes the check, or the refusal code.
 fn selector_check(raw: &str) -> Result<(), ErrorCode> {
-    check_event_type_selector(&pattern(raw)).map_err(|err| match err {
+    check_event_type_selector(
+        &GtsIdPattern::try_new(raw).expect("test pattern must be a valid GTS pattern"),
+    )
+    .map_err(|err| match err {
         DomainError::Validation { code, .. } => code,
         other => panic!("unexpected error kind: {other:?}"),
     })

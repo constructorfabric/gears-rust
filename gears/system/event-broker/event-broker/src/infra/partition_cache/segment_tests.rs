@@ -10,19 +10,18 @@ use crate::domain::model::{Event, Sequence};
 
 use super::segment::Segment;
 use crate::domain::streaming::read::{MaxBytes, MaxEvents, ReadLimit};
-
-fn gts(suffix: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(&format!("gts.cf.core.events.{suffix}")).expect("static gts id is valid")
-}
+use toolkit_gts::gts_id;
 
 fn event(sequence: i64) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(
-            "gts.cf.core.events.event.v1~x.eb.orders.created.v1~",
-        ),
-        topic: gts("topic.v1~x.eb.orders.acme.v1"),
+        r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+            "gts.cf.core.events.event.v1~x.eb.orders.created.v1~"
+        ))
+        .expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1"))
+            .expect("static gts id is valid"),
         subject_tenant: Uuid::nil(),
         source: "test".to_owned(),
         subject: "test".to_owned(),

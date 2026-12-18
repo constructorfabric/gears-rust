@@ -465,6 +465,34 @@ fn delivered_event_frame(overrides: serde_json::Value) -> FrameWire {
     serde_json::from_value(json!({ "kind": "event", "payload": payload })).unwrap()
 }
 
+/// A delivered frame of a body-less event carries no `data` member at all, and
+/// no `trace_parent` when the event has none: the wire type reads both as
+/// absent rather than refusing the frame.
+#[test]
+fn an_event_frame_without_data_or_trace_parent_decodes_as_body_less() {
+    let frame: FrameWire = serde_json::from_value(json!({
+        "kind": "event",
+        "payload": {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "type": "gts.cf.core.events.event.v1~acme.orders.order.created.v1~",
+            "subject_tenant": "00000000-0000-0000-0000-000000000002",
+            "source": "orders",
+            "subject": "order-1",
+            "subject_type": "gts.acme.orders.order.entity.v1~",
+            "occurred_at": "2026-01-02T03:04:05Z",
+            "partition": 0,
+            "sequence": 7,
+            "sequence_time": "2026-01-02T03:04:06Z"
+        }
+    }))
+    .unwrap();
+
+    match frame.into_frame().unwrap() {
+        crate::api::WireFrame::Event(e) => assert_eq!(e.data(), None),
+        other => panic!("expected Event frame, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_delivered_event_frame_keeps_its_source_and_position() {
     let frame = delivered_event_frame(json!({})).into_frame().unwrap();

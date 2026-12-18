@@ -31,6 +31,7 @@ use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{
     AccessScope, PlatformSecurityContext, ScopeConstraint, ScopeFilter, SecurityContext,
     pep_properties,
@@ -54,16 +55,16 @@ use crate::test_support::{
     EventBrokerHarness, Json, SpecQuery, SpecQueryHook, StaticTypesRegistry,
 };
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const CONSUMER_GROUP_RESOURCE: &str = "gts.cf.core.events.consumer_group.v1~";
-const TOPIC_A: &str = "gts.cf.core.events.topic.v1~x.eb.streamopen.a.v1";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const CONSUMER_GROUP_RESOURCE: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
+const TOPIC_A: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.streamopen.a.v1");
 /// Four partitions, so a group of two members splits it in halves.
-const TOPIC_WIDE: &str = "gts.cf.core.events.topic.v1~x.eb.streamopen.wide.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.streamopen.created.v1~";
-const SHIPPED: &str = "gts.cf.core.events.event.v1~x.eb.streamopen.shipped.v1~";
-const PLACED: &str = "gts.cf.core.events.event.v1~x.eb.streamopen.placed.v1~";
-const ORDER: &str = "gts.x.eb.streamopen.order.v1~";
-const INVOICE: &str = "gts.x.eb.streamopen.invoice.v1~";
+const TOPIC_WIDE: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.streamopen.wide.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.streamopen.created.v1~");
+const SHIPPED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.streamopen.shipped.v1~");
+const PLACED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.streamopen.placed.v1~");
+const ORDER: &str = gts_id!("gts.x.eb.streamopen.order.v1~");
+const INVOICE: &str = gts_id!("gts.x.eb.streamopen.invoice.v1~");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const OTHER_SUBJECT: Uuid = Uuid::from_u128(0x457);

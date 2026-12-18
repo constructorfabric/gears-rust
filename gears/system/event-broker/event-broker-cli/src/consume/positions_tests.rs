@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use event_broker_sdk::OwnershipFilter;
+use toolkit_gts::gts_id;
 
 use super::StartPosition;
 use super::parse_position;
@@ -12,8 +13,8 @@ use crate::consume::args::{ConsumeArgs, ConsumeArgsError, ConsumeScope, parse_id
 /// The fixed instant the `@-DURATION` parses are measured from.
 const NOW: &str = "2026-12-03T10:00:00Z";
 
-const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1";
+const DEMO_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1");
 
 fn now() -> DateTime<Utc> {
     NOW.parse().expect("the fixed instant parses")

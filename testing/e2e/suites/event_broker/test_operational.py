@@ -124,8 +124,6 @@ async def test_published_event_reaches_open_stream_within_bound(api, test_env):
                 "payload": {
                     **event,
                     "occurred_at": payload["occurred_at"],
-                    "trace_parent": None,
-                    "data": None,
                     "partition": 0,
                     "sequence": payload["sequence"],
                     "sequence_time": payload["sequence_time"],

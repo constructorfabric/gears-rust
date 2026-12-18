@@ -38,12 +38,13 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use types_registry_sdk::PlatformTypesRegistryApi;
 
 use support::matrix::{Engine, Matrix};
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.provisioning.orders.v1";
-const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.provisioning.orders.v1");
+const MEMORY_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~");
 
 const LIMITS: ProvisioningLimits = ProvisioningLimits {
     call_timeout: Duration::from_millis(100),

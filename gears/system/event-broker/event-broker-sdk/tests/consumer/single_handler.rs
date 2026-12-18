@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::common::{
-    PublishJson, SHOWCASE_SUBJECT_TYPE, fixture_from_catalog, publish_json, topic, topic_fixture,
+    PublishJson, SHOWCASE_SUBJECT_TYPE, fixture_from_catalog, publish_json, topic_fixture,
     two_topic_fixture, wait_until,
 };
 use super::doubles::RecordingRuntimeListener;
@@ -57,7 +57,7 @@ async fn if_i_want_a_simple_single_event_handler() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-single"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(SingleEventProjector {
             offsets: offsets.clone(),
@@ -100,7 +100,7 @@ async fn if_i_publish_events_partitioned_by_a_payload_member_each_lands_on_its_p
         .group(ConsumerGroupRef::auto_anonymous(
             "showcase-single-partition-key",
         ))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(SingleEventProjector {
             offsets: offsets.clone(),
@@ -174,7 +174,10 @@ async fn events_from_two_topics_are_each_attributed_to_their_own_topic() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-two-topics"))
-        .topics([topic(ORDERS_TOPIC), topic(AUDIT_TOPIC)])
+        .topics([
+            GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id"),
+            GtsInstanceId::try_new(AUDIT_TOPIC).expect("valid topic GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(AttributionProjector { seen: seen.clone() })
         .start()
@@ -272,7 +275,7 @@ async fn a_handler_sees_the_published_events_source_and_delivery() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-single-seen"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(handler)
         .start()
@@ -302,7 +305,7 @@ async fn a_handler_sees_the_published_events_source_and_delivery() {
             SEEN_ID,
             Some("order-service".to_owned()),
             Some(json!({ "kind": "seen" })),
-            topic(TOPIC),
+            GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
             0,
             1,
         )]
@@ -346,7 +349,7 @@ async fn a_retried_event_is_redelivered_with_the_next_attempt() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-single-retry"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .retry(ConsumerRetry {
             base_delay: Duration::from_millis(1),
             max_delay: Duration::from_millis(1),
@@ -394,7 +397,7 @@ async fn a_retry_override_sets_the_handler_backoff() {
         .group(ConsumerGroupRef::auto_anonymous(
             "showcase-single-retry-override",
         ))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .retry(ConsumerRetry {
             base_delay: Duration::from_secs(60),
@@ -475,7 +478,7 @@ async fn a_body_less_event_reaches_the_handler_without_data() {
         .group(ConsumerGroupRef::auto_anonymous(
             "showcase-single-body-less",
         ))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(handler)
         .start()
@@ -501,7 +504,7 @@ async fn a_body_less_event_reaches_the_handler_without_data() {
             SEEN_ID,
             Some("order-service".to_owned()),
             None,
-            topic(TOPIC),
+            GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
             0,
             1,
         )]

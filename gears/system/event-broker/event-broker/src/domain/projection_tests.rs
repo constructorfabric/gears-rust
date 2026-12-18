@@ -17,16 +17,18 @@ use uuid::Uuid;
 use crate::api::rest::handlers::ingest::dto::EventTypeDto;
 use crate::domain::error::DomainError;
 use crate::domain::projection;
+use toolkit_gts::gts_id;
 
-const TOPIC_BASE: &str = "gts.cf.core.events.topic.v1~";
-const EVENT_BASE: &str = "gts.cf.core.events.event.v1~";
+const TOPIC_BASE: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const EVENT_BASE: &str = gts_id!("gts.cf.core.events.event.v1~");
 
-const AUDIT_TOPIC: &str = "gts.cf.core.events.topic.v1~example.proj.broker.audit.v1";
-const NOTIFY_TOPIC: &str = "gts.cf.core.events.topic.v1~example.proj.broker.notify.v1";
+const AUDIT_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.proj.broker.audit.v1");
+const NOTIFY_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.proj.broker.notify.v1");
 
-const ORDER_TYPE: &str = "gts.cf.core.events.event.v1~example.proj.shop.order.v1~";
-const ORDER_EU_TYPE: &str =
-    "gts.cf.core.events.event.v1~example.proj.shop.order.v1~example.proj.shop.order_eu.v1~";
+const ORDER_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.proj.shop.order.v1~");
+const ORDER_EU_TYPE: &str = gts_id!(
+    "gts.cf.core.events.event.v1~example.proj.shop.order.v1~example.proj.shop.order_eu.v1~"
+);
 
 /// The base event's `data` member as `data_contract` composes it into the first
 /// branch of a payload contract; spelled out so that changing the base surfaces

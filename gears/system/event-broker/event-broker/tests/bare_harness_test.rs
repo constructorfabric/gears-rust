@@ -12,12 +12,13 @@ use event_broker_sdk::gts::{EventV1, EventV1Traits, TopicV1};
 use event_broker_sdk::models::{EventTypeQuery, TopicQuery};
 use gts::{GtsIdPattern, GtsTypeId};
 use serde_json::json;
+use toolkit_gts::gts_id;
 use toolkit_gts::{GtsSchema, gts_type_schema};
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{ListEntitiesRequest, PlatformTypesRegistryApiExt};
 
-const PROBE_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.inventory.probe.v1";
-const PROBE_EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.inventory.probe.v1~";
+const PROBE_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.inventory.probe.v1");
+const PROBE_EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.inventory.probe.v1~");
 
 toolkit_gts::inventory::submit! {
     toolkit_gts::InventoryInstance {

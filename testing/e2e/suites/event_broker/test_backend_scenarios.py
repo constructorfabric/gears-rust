@@ -162,7 +162,6 @@ async def test_events_of_one_key_arrive_in_publish_order_from_one_partition(api,
         assert payload == {
             **event,
             "occurred_at": payload["occurred_at"],
-            "trace_parent": None,
             "partition": partition,
             "sequence": payload["sequence"],
             "sequence_time": payload["sequence_time"],
@@ -365,7 +364,6 @@ async def test_a_consumer_joined_before_any_publish_receives_the_first_event(api
         "payload": {
             **event,
             "occurred_at": payload["occurred_at"],
-            "trace_parent": None,
             "data": event.get("data"),
             "partition": 0,
             "sequence": 1,
@@ -536,7 +534,6 @@ async def test_retention_removes_the_events_past_their_age_and_keeps_the_rest(ap
             assert payload == {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
                 "partition": 0,
                 "sequence": last,
                 "sequence_time": payload["sequence_time"],
@@ -565,7 +562,6 @@ async def test_retention_removes_the_events_past_their_age_and_keeps_the_rest(ap
         assert delivered == {
             **fresh,
             "occurred_at": delivered["occurred_at"],
-            "trace_parent": None,
             "partition": 0,
             "sequence": delivered["sequence"],
             "sequence_time": delivered["sequence_time"],
@@ -669,7 +665,6 @@ async def test_retention_by_bytes_keeps_a_suffix_within_the_bound(api, test_env)
                     assert payload == {
                         **event,
                         "occurred_at": payload["occurred_at"],
-                        "trace_parent": None,
                         "partition": 0,
                         "sequence": payload["sequence"],
                         "sequence_time": payload["sequence_time"],
@@ -721,7 +716,6 @@ async def test_latest_still_names_the_last_event_once_retention_removed_every_on
             assert payload == {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
                 "partition": 0,
                 "sequence": head,
                 "sequence_time": payload["sequence_time"],
@@ -746,7 +740,6 @@ async def test_latest_still_names_the_last_event_once_retention_removed_every_on
     assert delivered == {
         **fresh,
         "occurred_at": delivered["occurred_at"],
-        "trace_parent": None,
         "partition": 0,
         "sequence": delivered["sequence"],
         "sequence_time": delivered["sequence_time"],
@@ -781,7 +774,6 @@ async def test_a_batch_published_for_longer_than_its_age_bound_is_read_back_whol
         assert payload == {
             **event,
             "occurred_at": payload["occurred_at"],
-            "trace_parent": None,
             "partition": 0,
             "sequence": last,
             "sequence_time": payload["sequence_time"],

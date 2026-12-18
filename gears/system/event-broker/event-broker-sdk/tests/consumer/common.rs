@@ -4,7 +4,7 @@ use std::time::Duration;
 use event_broker::test_support::{
     EventBrokerHarness, EventBrokerHarnessBuilder, StaticTypesRegistry,
 };
-use event_broker_sdk::{Ack, EventBrokerApi, EventV1, GtsIdPattern, GtsInstanceId, GtsTypeId};
+use event_broker_sdk::{Ack, EventBrokerApi, EventV1, GtsTypeId, gts_id};
 use serde_json::json;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -46,7 +46,7 @@ const UNROUTED_PARTITION_KEY: &str = "00000000-0000-0000-0000-000000000000";
 /// `subject_type` as a GTS id and rejects it unless the event type declares it
 /// in `allowed_subject_types`, so the fixtures publish this one and every
 /// catalog entry allows it.
-pub const SHOWCASE_SUBJECT_TYPE: &str = "gts.x.eb.showcase.subject.v1~";
+pub const SHOWCASE_SUBJECT_TYPE: &str = gts_id!("gts.x.eb.showcase.subject.v1~");
 
 /// Builds a fixture over a real in-process broker seeded from `catalog`. The fixture
 /// publishes and consumes as the harness principal; every consumer built from the
@@ -177,21 +177,6 @@ fn partition_key_for_two_partition_fixture(target: u32) -> String {
         _ => panic!("two-partition fixture cannot target partition {target}"),
     }
     .to_owned()
-}
-
-/// Test-side constructors for typed GTS ids. Call sites pass a `gts_id!(...)`
-/// literal so the id is validated at compile time; these wrap it in the typed
-/// value the SDK consumer API requires (it never accepts a bare string).
-pub fn topic(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("valid topic GTS instance id")
-}
-
-pub fn event_type(id: &str) -> GtsTypeId {
-    GtsTypeId::try_new(id).expect("valid event type GTS id")
-}
-
-pub fn event_pattern(id: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(id).expect("valid GTS pattern")
 }
 
 pub async fn wait_until(mut predicate: impl FnMut() -> bool) {

@@ -20,6 +20,7 @@ use authz_resolver_sdk::{
 use chrono::Utc;
 use serde_json::Value;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -30,12 +31,12 @@ use crate::domain::model::{ConsumerGroup, ConsumerGroupCreateInput, ConsumerGrou
 use crate::domain::repo::ConsumerGroupRepo;
 use crate::test_support::{DenyingAuthZ, EventBrokerHarness};
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const CONSUMER_GROUP_RESOURCE: &str = "gts.cf.core.events.consumer_group.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const CONSUMER_GROUP_RESOURCE: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
 const UNKNOWN_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3600";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3600");
 const NAMED_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3604";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3604");
 
 const CREATOR: Uuid = Uuid::from_u128(0x3601);
 const TENANT: Uuid = Uuid::from_u128(0x3602);

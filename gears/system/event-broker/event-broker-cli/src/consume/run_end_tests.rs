@@ -2,13 +2,14 @@
 
 use event_broker_sdk::EventBrokerError;
 use toolkit_canonical_errors::{CanonicalError, Problem};
+use toolkit_gts::gts_id;
 
 use super::{CauseContext, ConsumeEnd};
 use crate::exit::CliError;
 use crate::signals::Signal;
 
 /// The event type id a not-found cause names.
-const TYPE_ID: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
+const TYPE_ID: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
 
 /// A run whose token is neither expired nor renewed: a static bearer read
 /// from the settings.

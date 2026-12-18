@@ -33,10 +33,11 @@ use uuid::Uuid;
 
 use support::matrix::{Engine, Matrix};
 use support::stored::stored_ids;
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.contention.orders.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.contention.placed.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.contention.order.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.contention.orders.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.contention.placed.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.contention.order.v1~");
 const PARTITIONS: u32 = 4;
 
 /// Fresh producers whose first publishes race in one round.

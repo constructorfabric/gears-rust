@@ -244,15 +244,22 @@ impl TryFrom<&EventV1> for PublishRequest {
                 detail: "required".to_owned(),
             });
         };
-        sdk::validate::source(source)
-            .map_err(DomainError::from)
-            .map_err(to_sdk_err)?;
-        sdk::validate::subject(event.subject())
-            .map_err(DomainError::from)
-            .map_err(to_sdk_err)?;
-        if let Some(trace_parent) = event.trace_parent() {
-            PublishRequest::check_trace_parent(trace_parent).map_err(to_sdk_err)?;
+        // The `subject_type`-format arm of the shared check is unreachable here
+        // by construction - every `EventV1` arriving is builder-checked
+        // (`EventV1Builder::build` runs `Envelope::check`) or decode-checked
+        // (`GtsTypeId`'s `Deserialize`) - and the other three arms carry the
+        // live refusals.
+        sdk::validate::Envelope {
+            subject_tenant: event.subject_tenant(),
+            source: event.source(),
+            subject: event.subject(),
+            subject_type: event.subject_type().as_ref(),
+            subject_owner: event.subject_owner(),
+            trace_parent: event.trace_parent(),
         }
+        .check_values()
+        .map_err(DomainError::from)
+        .map_err(to_sdk_err)?;
         let r#type = parse_type_id(event.event_type()).map_err(to_sdk_err)?;
         let meta = event
             .meta()

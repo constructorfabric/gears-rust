@@ -4,20 +4,21 @@ use std::time::Duration;
 
 use event_broker_sdk::{EventV1, GtsInstanceId, GtsTypeId};
 use serde_json::json;
+use toolkit_gts::gts_id;
 
 use super::{Batcher, NumberedEvent};
 use crate::produce::type_directory::BatchKey;
 
 /// The event type id the events in these tests carry.
-const TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
+const TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
 /// A second event type id, for the two-types-of-one-topic test.
-const TYPE_2: &str = "gts.cf.core.events.event.v1~example.reports.report.settled.v1~";
+const TYPE_2: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.settled.v1~");
 /// The subject type id the events in these tests carry.
-const SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
+const SUBJECT_TYPE: &str = gts_id!("gts.example.finance.report.subject.v1~");
 /// The topic the first batch key names.
-const TOPIC: &str = "gts.cf.core.events.topic.v1~example.finance.reports.topic.v1";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.finance.reports.topic.v1");
 /// A second topic, whose key differs from [`TOPIC`]'s.
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~example.finance.audit.topic.v1";
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.finance.audit.topic.v1");
 /// The tenant the events in these tests carry.
 const TENANT: &str = "11111111-1111-1111-1111-111111111111";
 
@@ -29,29 +30,20 @@ fn uuid(text: &str) -> uuid::Uuid {
     uuid
 }
 
-/// The GTS type id `text` names.
-fn type_id(text: &str) -> GtsTypeId {
-    let Ok(id) = GtsTypeId::try_new(text) else {
-        panic!("{text} is not a GTS type id");
-    };
-    id
-}
-
-/// The GTS instance id `text` names.
-fn topic(text: &str) -> GtsInstanceId {
-    let Ok(id) = GtsInstanceId::try_new(text) else {
-        panic!("{text} is not a GTS instance id");
-    };
-    id
-}
-
 /// An event of type `type_text` with the fixed subject members and `data`.
 fn event_of_type(type_text: &str, data: serde_json::Value) -> EventV1 {
-    match EventV1::builder_for(type_id(type_text), data)
-        .subject_tenant(uuid(TENANT))
-        .subject("r-1")
-        .subject_type_of(type_id(SUBJECT_TYPE))
-        .build()
+    match EventV1::builder_for(
+        GtsTypeId::try_new(type_text)
+            .unwrap_or_else(|_| panic!("{type_text} is not a GTS type id")),
+        data,
+    )
+    .subject_tenant(uuid(TENANT))
+    .subject("r-1")
+    .subject_type_of(
+        GtsTypeId::try_new(SUBJECT_TYPE)
+            .unwrap_or_else(|_| panic!("{SUBJECT_TYPE} is not a GTS type id")),
+    )
+    .build()
     {
         Ok(event) => event,
         Err(error) => panic!("the fixed test event does not build: {error}"),
@@ -70,7 +62,9 @@ fn numbered(line: u64, event: EventV1) -> NumberedEvent {
 
 /// The batch key of `text`.
 fn key(text: &str) -> BatchKey {
-    BatchKey::Topic(topic(text))
+    BatchKey::Topic(
+        GtsInstanceId::try_new(text).unwrap_or_else(|_| panic!("{text} is not a GTS instance id")),
+    )
 }
 
 #[test]
@@ -90,8 +84,14 @@ fn a_key_change_closes_the_open_batch() {
             batch.events().len()
         );
     };
-    assert_eq!(first.event_type(), &type_id(TYPE));
-    assert_eq!(second.event_type(), &type_id(TYPE));
+    assert_eq!(
+        first.event_type(),
+        &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))
+    );
+    assert_eq!(
+        second.event_type(),
+        &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))
+    );
 
     // The third event opened the next batch.
     let Some(batch) = batcher.flush() else {
@@ -133,8 +133,14 @@ fn two_types_of_one_topic_share_a_batch() {
             batch.events().len()
         );
     };
-    assert_eq!(first.event_type(), &type_id(TYPE));
-    assert_eq!(second.event_type(), &type_id(TYPE_2));
+    assert_eq!(
+        first.event_type(),
+        &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))
+    );
+    assert_eq!(
+        second.event_type(),
+        &GtsTypeId::try_new(TYPE_2).unwrap_or_else(|_| panic!("{TYPE_2} is not a GTS type id"))
+    );
 }
 
 #[test]
@@ -142,8 +148,12 @@ fn an_unresolved_key_cuts_like_a_topic_change() {
     let mut batcher = Batcher::new();
     assert!(batcher.push(key(TOPIC), numbered(1, event())).is_none());
 
-    let Some(batch) = batcher.push(BatchKey::Unresolved(type_id(TYPE)), numbered(2, event()))
-    else {
+    let Some(batch) = batcher.push(
+        BatchKey::Unresolved(
+            GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        ),
+        numbered(2, event()),
+    ) else {
         panic!("the unresolved key did not close the open batch");
     };
     assert_eq!(batch.first_line(), 1);

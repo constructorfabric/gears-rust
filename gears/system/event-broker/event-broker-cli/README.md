@@ -175,8 +175,8 @@ before the produce to read the events stored above (`-n 2` stops after two
 printed events, the idle timeout bounds the run):
 
     $EVENTCTL consume --type "gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~" --from @-10m -n 2 --idle-timeout 5s
-    {"id":"01a250e2-58e9-749e-89d7-b449e552c793","type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","subject_tenant":"00000000-0000-0000-0000-000000000002","source":"eventctl-e2e","subject":"quickstart-greeting","subject_type":"gts.cf.core.demo.subject.v1~","subject_owner":null,"occurred_at":"2026-06-15T10:00:00Z","trace_parent":null,"data":{"greeting":"hello from eventctl"},"partition":0,"sequence":1,"sequence_time":"2026-12-07T14:22:20.940061399Z","meta":null}
-    {"id":"01a250e2-590e-741b-8684-dbc7e082f3ea","type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","subject_tenant":"00000000-0000-0000-0000-000000000002","source":"quickstart","subject":"pipe-1","subject_type":"gts.cf.core.demo.subject.v1~","subject_owner":null,"occurred_at":"2026-06-15T10:01:00Z","trace_parent":null,"data":{"greeting":"pipe one"},"partition":0,"sequence":2,"sequence_time":"2026-12-07T14:22:20.998064749Z","meta":null}
+    {"id":"01a250e2-58e9-749e-89d7-b449e552c793","type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","subject_tenant":"00000000-0000-0000-0000-000000000002","source":"eventctl-e2e","subject":"quickstart-greeting","subject_type":"gts.cf.core.demo.subject.v1~","occurred_at":"2026-06-15T10:00:00Z","data":{"greeting":"hello from eventctl"},"partition":0,"sequence":1,"sequence_time":"2026-12-07T14:22:20.940061399Z"}
+    {"id":"01a250e2-590e-741b-8684-dbc7e082f3ea","type":"gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~","subject_tenant":"00000000-0000-0000-0000-000000000002","source":"quickstart","subject":"pipe-1","subject_type":"gts.cf.core.demo.subject.v1~","occurred_at":"2026-06-15T10:01:00Z","data":{"greeting":"pipe one"},"partition":0,"sequence":2,"sequence_time":"2026-12-07T14:22:20.998064749Z"}
 
 `--from start` reads the stored history whole; a `jq` projection keeps it
 short:

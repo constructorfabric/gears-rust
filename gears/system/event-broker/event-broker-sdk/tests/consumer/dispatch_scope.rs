@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use event_broker::test_support::StaticTypesRegistry;
 use event_broker_sdk::{
-    Ack, ConsumerBuilder, ConsumerGroupRef, EventV1, Fallback, GtsTypeId, InMemoryOffsetManager,
-    gts_id,
+    Ack, ConsumerBuilder, ConsumerGroupRef, EventV1, Fallback, GtsInstanceId, GtsTypeId,
+    InMemoryOffsetManager, gts_id,
 };
 use serde_json::json;
 use toolkit_stable_hash::murmur3_x86_32;
 
-use super::common::{SHOWCASE_SUBJECT_TYPE, fixture_from_catalog, topic};
+use super::common::{SHOWCASE_SUBJECT_TYPE, fixture_from_catalog};
 use super::doubles::BatchScopeRecorder;
 
 const ORDERS_TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.orders.v1");
@@ -72,7 +72,10 @@ async fn runtime_dispatch_never_mixes_topics_or_partitions_in_handler_batches() 
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("batch-scope"))
-        .topics([topic(ORDERS_TOPIC), topic(PAYMENTS_TOPIC)])
+        .topics([
+            GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id"),
+            GtsInstanceId::try_new(PAYMENTS_TOPIC).expect("valid topic GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(recorder)
         .start()

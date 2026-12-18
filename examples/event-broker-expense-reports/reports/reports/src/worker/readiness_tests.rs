@@ -16,6 +16,7 @@ use uuid::{Uuid, uuid};
 
 use super::{ReplicaId, TenantReadiness, WorkerReadiness};
 
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 const TENANT_A: Uuid = uuid!("a0000000-0000-4000-8000-000000000001");
 const TENANT_B: Uuid = uuid!("b0000000-0000-4000-8000-000000000002");
 const GROUP_A: ConsumerGroupId = ConsumerGroupId(uuid!("6a000000-0000-4000-8000-000000000001"));
@@ -110,18 +111,11 @@ fn readiness() -> Arc<WorkerReadiness> {
     Arc::new(WorkerReadiness::new(replica, vec![TENANT_A, TENANT_B]))
 }
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::new(
-        gts_id!("cf.core.events.topic.v1~"),
-        "fabrikam.finance.reports.events.v1",
-    )
-}
-
 fn assigned(partitions: &[u32]) -> Vec<AssignedPartition> {
     partitions
         .iter()
         .map(|partition| AssignedPartition {
-            topic: topic(),
+            topic: GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
             partition: *partition,
         })
         .collect()
@@ -300,7 +294,7 @@ async fn an_offset_line_names_the_position_the_partition_resumes_from() {
 
     for (partition, position) in (0_u32..).zip(positions) {
         let event = ConsumerRuntimeEvent::OffsetLoaded {
-            topic: topic(),
+            topic: GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
             partition,
             position,
         };

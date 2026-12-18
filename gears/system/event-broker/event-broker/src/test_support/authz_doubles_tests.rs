@@ -11,6 +11,7 @@ use authz_resolver_sdk::{
 };
 use serde_json::{Value, json};
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
@@ -187,7 +188,7 @@ async fn denying_authz_answers_no_constraint_when_it_denies() {
 #[tokio::test]
 async fn the_barrier_right_is_denied_outside_the_callers_reach_even_with_the_grant() {
     const CALLER: Uuid = Uuid::from_u128(0x890);
-    const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.doubles.orders.v1";
+    const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.doubles.orders.v1");
     let [t123, t234, c, b, b1, t999] = [0x123, 0x234, 0xC, 0xB, 0xB1, 0x999].map(Uuid::from_u128);
     let policy = PolicyAuthZ::new([
         Tenant::root(t123),
@@ -258,9 +259,9 @@ async fn the_barrier_right_is_denied_outside_the_callers_reach_even_with_the_gra
 #[tokio::test]
 async fn consumer_group_actions_need_their_grant_and_the_root_in_reach() {
     const CALLER: Uuid = Uuid::from_u128(0x890);
-    const FAMILY: &str = "gts.cf.core.events.consumer_group.v1~";
-    const NAMED: &str = "gts.cf.core.events.consumer_group.v1~x.eb.doubles.named.v1";
-    const OTHER_NAMED: &str = "gts.cf.core.events.consumer_group.v1~x.eb.doubles.other.v1";
+    const FAMILY: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
+    const NAMED: &str = gts_id!("gts.cf.core.events.consumer_group.v1~x.eb.doubles.named.v1");
+    const OTHER_NAMED: &str = gts_id!("gts.cf.core.events.consumer_group.v1~x.eb.doubles.other.v1");
     let [t123, t234, t999] = [0x123, 0x234, 0x999].map(Uuid::from_u128);
     let policy = PolicyAuthZ::new([
         Tenant::root(t123),

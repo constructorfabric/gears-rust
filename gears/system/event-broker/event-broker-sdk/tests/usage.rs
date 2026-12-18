@@ -363,7 +363,11 @@ async fn producer_chained_mode_uses_broker_issued_id_and_sequences_events() -> T
     wait_for_stored(&harness, ORDERS_TOPIC, 1).await;
 
     let cursors = broker.get_producer_cursors(&ctx, producer_id).await?;
-    assert_eq!(cursors.last_sequence(&ginst(ORDERS_TOPIC)), Some(0));
+    assert_eq!(
+        cursors
+            .last_sequence(&GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")),
+        Some(0)
+    );
 
     Ok(())
 }
@@ -384,8 +388,8 @@ async fn consumer_with_in_memory_offsets_receives_event() -> TestResult {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(harness.security_context().clone())
         .subscription_interests([SubscriptionInterest::builder()
-            .topic(ginst(ORDERS_TOPIC))
-            .types([gpat(ORDER_CREATED)])
+            .topic(GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"))
+            .types([GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern")])
             .build()?])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(RecordingHandler {
@@ -435,15 +439,15 @@ async fn consumer_routes_events_by_topic_and_type() -> TestResult {
         .subject_tenant(harness.security_context().subject_tenant_id())
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(harness.security_context().clone())
-        .topics([ginst(ORDERS_TOPIC)])
+        .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(NamedHandler {
             name: "default",
             calls: Arc::clone(&calls),
         })
         .route()
-        .topic(ginst(ORDERS_TOPIC))
-        .event_type(gpat(ORDER_CREATED))
+        .topic(GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"))
+        .event_type(GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern"))
         .handler(NamedHandler {
             name: "created",
             calls: Arc::clone(&calls),
@@ -502,8 +506,8 @@ async fn producer_and_consumer_round_trip_order_created() -> TestResult {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(harness.security_context().clone())
         .subscription_interests([SubscriptionInterest::builder()
-            .topic(ginst(ORDERS_TOPIC))
-            .types([gpat(ORDER_CREATED)])
+            .topic(GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"))
+            .types([GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern")])
             .build()?])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(RecordingHandler {
@@ -692,14 +696,6 @@ async fn single_outbox_queue_can_carry_multiple_topics() -> TestResult {
 
 /// Partition count every fixture topic is configured with.
 const ORDERS_PARTITIONS: u32 = 4;
-
-fn ginst(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("valid GTS instance id")
-}
-
-fn gpat(id: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(id).expect("valid GTS pattern")
-}
 
 async fn harness_with(catalog: StaticTypesRegistry) -> EventBrokerHarness {
     EventBrokerHarness::builder()

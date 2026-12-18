@@ -27,13 +27,14 @@ use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, Gear};
 
 use support::matrix::{Engine, Matrix};
+use toolkit_gts::gts_id;
 
 /// Exactly one role maintains the specification cache. Both halves are
 /// asserted against the same seeded registry, because "the dispatcher wrote
 /// nothing" only means something next to "the ingest role wrote something".
 #[tokio::test]
 async fn only_the_ingest_role_maintains_the_specification_cache() {
-    const TOPIC_ID: &str = "gts.cf.core.events.topic.v1~x.eb.roles.topic.v1";
+    const TOPIC_ID: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.roles.topic.v1");
 
     /// `patience` is how long to keep looking. Proving a cache was filled
     /// needs a generous bound under a loaded runtime; proving one was never

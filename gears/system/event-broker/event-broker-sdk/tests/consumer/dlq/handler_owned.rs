@@ -6,11 +6,12 @@ use event_broker_sdk::dlq::{DeadLetterRecord, DeadLetterSink};
 use event_broker_sdk::gts_id;
 use event_broker_sdk::{
     ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, EventBrokerError, EventHandler,
-    EventV1, Fallback, HandlerOutcome, InMemoryOffsetManager, StoredPosition,
+    EventV1, Fallback, GtsInstanceId, GtsTypeId, HandlerOutcome, InMemoryOffsetManager,
+    StoredPosition,
 };
 use uuid::Uuid;
 
-use crate::consumer::common::{event_type, publish_json, topic, topic_fixture, wait_until};
+use crate::consumer::common::{publish_json, topic_fixture, wait_until};
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.dlq.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.dlq.v1~");
@@ -23,13 +24,15 @@ struct RecordingDeadLetterSink {
 
 fn rejected_event() -> EventV1 {
     EventV1::builder_for(
-        event_type(EVENT_TYPE),
+        GtsTypeId::try_new(EVENT_TYPE).expect("valid event type GTS id"),
         serde_json::json!({ "reject": true }),
     )
     .id(Uuid::from_u128(0xd1e_0001))
     .subject_tenant(Uuid::nil())
     .subject("dlq-1")
-    .subject_type_of(event_type(gts_id!("x.eb.showcase.subject.v1~")))
+    .subject_type_of(
+        GtsTypeId::try_new(gts_id!("x.eb.showcase.subject.v1~")).expect("valid event type GTS id"),
+    )
     .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
     .build()
     .unwrap()
@@ -100,7 +103,7 @@ async fn if_i_want_permanent_failures_parked_i_do_it_in_the_handler() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-dlq"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(HandlerOwnedDlqPolicy { sink })
         .start()
@@ -136,7 +139,14 @@ async fn if_my_dead_letter_sink_fails_i_return_an_error_and_the_source_offset_is
     let handler = HandlerOwnedDlqPolicy { sink };
 
     let err = handler
-        .park_permanent_failure(&rejected_event(), &Delivery::new(topic(TOPIC), 0, 6))
+        .park_permanent_failure(
+            &rejected_event(),
+            &Delivery::new(
+                GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
+                0,
+                6,
+            ),
+        )
         .await
         .expect_err("failed parking must keep the handler from returning success");
 

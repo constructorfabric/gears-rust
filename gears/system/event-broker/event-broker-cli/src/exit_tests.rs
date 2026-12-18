@@ -1,5 +1,6 @@
 use event_broker_sdk::EventBrokerError;
 use toolkit_canonical_errors::{CanonicalError, Problem};
+use toolkit_gts::gts_id;
 
 use super::{BrokerFailure, Category, CliError, ExitCode};
 use crate::context::ResolveError;
@@ -8,7 +9,7 @@ use crate::signals::Signal;
 use crate::signin::{SignInError, TokenSource};
 
 /// The topic id the broker reports for the demo topic.
-const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
+const DEMO_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
 
 /// Decodes a problem body the way the SDK reads a broker answer.
 fn canonical(problem: &str) -> CanonicalError {

@@ -526,14 +526,11 @@ def test_produce_publishes_the_full_event_body(test_env, tmp_path):
         "source": event["source"],
         "subject": event["subject"],
         "subject_type": event["subject_type"],
-        "subject_owner": None,
         "occurred_at": event["occurred_at"],
-        "trace_parent": None,
         "data": event["data"],
         "partition": delivered["partition"],
         "sequence": delivered["sequence"],
         "sequence_time": delivered["sequence_time"],
-        "meta": None,
     }
     assert type(delivered["partition"]) is int and delivered["partition"] >= 0
     assert type(delivered["sequence"]) is int and delivered["sequence"] >= 1
@@ -1112,14 +1109,11 @@ def test_scope_user_never_shows_tenant_wide_events(_eventctl_env):
         "source": tenant_wide["source"],
         "subject": tenant_wide["subject"],
         "subject_type": SUBJECT_TYPE,
-        "subject_owner": None,
         "occurred_at": tenant_wide["occurred_at"],
-        "trace_parent": None,
         "data": tenant_wide["data"],
         "partition": partition,
         "sequence": tenant_read[0]["sequence"],
         "sequence_time": tenant_read[0]["sequence_time"],
-        "meta": None,
     }
     expected_user_scoped = {
         "id": user_scoped["id"],
@@ -1130,12 +1124,10 @@ def test_scope_user_never_shows_tenant_wide_events(_eventctl_env):
         "subject_type": SUBJECT_TYPE,
         "subject_owner": OWNER_SUBJECT,
         "occurred_at": user_scoped["occurred_at"],
-        "trace_parent": None,
         "data": user_scoped["data"],
         "partition": partition,
         "sequence": tenant_read[1]["sequence"],
         "sequence_time": tenant_read[1]["sequence_time"],
-        "meta": None,
     }
     assert tenant_read == [expected_tenant_wide, expected_user_scoped]
     assert type(partition) is int and partition >= 0
@@ -1199,14 +1191,11 @@ def test_another_user_reads_the_tenant_wide_event(_eventctl_env):
             "source": tenant_wide["source"],
             "subject": tenant_wide["subject"],
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": None,
             "occurred_at": tenant_wide["occurred_at"],
-            "trace_parent": None,
             "data": tenant_wide["data"],
             "partition": partition,
             "sequence": delivered[0]["sequence"],
             "sequence_time": delivered[0]["sequence_time"],
-            "meta": None,
         },
         {
             "id": user_scoped["id"],
@@ -1217,12 +1206,10 @@ def test_another_user_reads_the_tenant_wide_event(_eventctl_env):
             "subject_type": SUBJECT_TYPE,
             "subject_owner": OWNER_SUBJECT,
             "occurred_at": user_scoped["occurred_at"],
-            "trace_parent": None,
             "data": user_scoped["data"],
             "partition": partition,
             "sequence": delivered[1]["sequence"],
             "sequence_time": delivered[1]["sequence_time"],
-            "meta": None,
         },
     ]
     assert delivered[1]["sequence"] > delivered[0]["sequence"] >= 1
@@ -1275,14 +1262,11 @@ def test_consume_starts_where_from_says(_eventctl_env):
             "source": event["source"],
             "subject": event["subject"],
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": None,
             "occurred_at": event["occurred_at"],
-            "trace_parent": None,
             "data": event["data"],
             "partition": partition,
             "sequence": delivered["sequence"],
             "sequence_time": delivered["sequence_time"],
-            "meta": None,
         }
         for event, delivered in zip(events, start_read)
     ]

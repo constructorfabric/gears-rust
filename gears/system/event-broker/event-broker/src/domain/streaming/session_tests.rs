@@ -44,24 +44,24 @@ use crate::domain::streaming::session::{ScopeFeed, SessionOpening, SessionState,
 use crate::domain::streaming::source::PartitionKey;
 use crate::domain::streaming::time::NowFn;
 use crate::test_support::{SpecQuery, SpecQueryHook};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.orders.created.v1~";
-
-fn gts(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("static gts id is valid")
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.orders.created.v1~");
 
 fn key(partition: i32) -> PartitionKey {
-    PartitionKey::new(gts(TOPIC), partition)
+    PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        partition,
+    )
 }
 
 fn event(tenant: Uuid, sequence: i64) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(CREATED),
-        topic: gts(TOPIC),
+        r#type: gts::GtsTypeId::try_new(CREATED).expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         source: "session-test".to_owned(),
         subject: "order".to_owned(),
@@ -172,13 +172,16 @@ fn membership(
     let groups = Arc::new(ConsumerGroupCoordinator::new(
         std::time::Duration::from_mins(1),
     ));
-    let group = gts("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
+    let group = GtsInstanceId::try_new(
+        "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
+    )
+    .expect("static gts id is valid");
     let sub_id = Uuid::new_v4();
     groups.join_member(
         &group,
         sub_id,
         &[TopicInterest {
-            id: gts(TOPIC),
+            id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partitions,
         }],
         Duration::from_secs(30),
@@ -190,7 +193,7 @@ fn membership(
 /// in `CREATED` on `TOPIC` in `tenant`.
 fn open(partitions: Vec<(i32, Arc<StubPartition>)>, tenant: Uuid) -> Harness {
     let interests = [crate::domain::model::Interest {
-        topic: gts(TOPIC),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         ownership: OwnershipFilter::EntireTenant,
         barrier_mode: BarrierMode::Respect,
@@ -543,7 +546,7 @@ async fn reads_rotate_over_partitions_that_have_something() {
 
 fn assignment(partition: i32) -> Assignment {
     Assignment {
-        topic: gts(TOPIC),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         partition,
         offset: Sequence::assigned(0),
         last_examined: Sequence::assigned(0),
@@ -585,7 +588,7 @@ async fn a_perpetually_ready_partition_that_never_yields_does_not_spin() {
     let lease = leases.acquire(Uuid::new_v4()).expect("lease is free");
     let filter: Arc<dyn EventFilter> =
         Arc::new(InterestFilter::compile(&[crate::domain::model::Interest {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             subject_tenant: tenant,
             ownership: OwnershipFilter::EntireTenant,
             barrier_mode: BarrierMode::Respect,
@@ -648,9 +651,10 @@ async fn a_session_idle_across_many_topics_parks_on_one_waker() {
     let mut interests = Vec::new();
     let mut counters = Vec::new();
     for topic_index in 0..4 {
-        let topic = gts(&format!(
+        let topic = GtsInstanceId::try_new(&format!(
             "gts.cf.core.events.topic.v1~x.eb.t{topic_index}.acme.v1"
-        ));
+        ))
+        .expect("static gts id is valid");
         interests.push(crate::domain::model::Interest {
             topic: topic.clone(),
             subject_tenant: tenant,
@@ -747,7 +751,7 @@ async fn a_sustained_unanswerable_position_tears_the_stream_down() {
     let lease = leases.acquire(Uuid::new_v4()).expect("lease is free");
     let filter: Arc<dyn EventFilter> =
         Arc::new(InterestFilter::compile(&[crate::domain::model::Interest {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             subject_tenant: tenant,
             ownership: OwnershipFilter::EntireTenant,
             barrier_mode: BarrierMode::Respect,
@@ -863,13 +867,16 @@ const LOWER_PEER: Uuid = Uuid::from_u128(0x59);
 /// `members`, joined in this order.
 fn group_of(partitions: i32, members: &[Uuid]) -> (Arc<ConsumerGroupCoordinator>, GtsInstanceId) {
     let groups = Arc::new(ConsumerGroupCoordinator::new(Duration::from_mins(1)));
-    let group = gts("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
+    let group = GtsInstanceId::try_new(
+        "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
+    )
+    .expect("static gts id is valid");
     for member in members {
         groups.join_member(
             &group,
             *member,
             &[TopicInterest {
-                id: gts(TOPIC),
+                id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
                 partitions,
             }],
             Duration::from_secs(30),
@@ -880,7 +887,11 @@ fn group_of(partitions: i32, members: &[Uuid]) -> (Arc<ConsumerGroupCoordinator>
 
 /// `TOPIC`'s `partition`, at the start of an empty partition.
 fn at_start(partition: i32) -> Position {
-    Position::builder(gts(TOPIC), partition).build()
+    Position::builder(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        partition,
+    )
+    .build()
 }
 
 #[tokio::test(start_paused = true)]
@@ -914,7 +925,7 @@ async fn a_continuing_member_observes_a_new_version_with_unchanged_partitions() 
         &group,
         LOWER_PEER,
         &[TopicInterest {
-            id: gts(TOPIC),
+            id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partitions: 4,
         }],
         Duration::from_secs(30),
@@ -953,7 +964,7 @@ async fn an_opening_member_observes_a_newer_version_with_unchanged_partitions() 
         &group,
         LOWER_PEER,
         &[TopicInterest {
-            id: gts(TOPIC),
+            id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partitions: 4,
         }],
         Duration::from_secs(30),
@@ -1221,7 +1232,7 @@ async fn a_quiet_session_parks_between_frames_rather_than_spinning() {
 
     let filter: Arc<dyn EventFilter> =
         Arc::new(InterestFilter::compile(&[crate::domain::model::Interest {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             subject_tenant: tenant,
             ownership: OwnershipFilter::EntireTenant,
             barrier_mode: BarrierMode::Respect,
@@ -1305,7 +1316,15 @@ fn open_scoped<R: PartitionReader + 'static>(
     open_with(
         partitions
             .into_iter()
-            .map(|(partition, held)| (PartitionKey::new(gts(scoped::TOPIC), partition), held))
+            .map(|(partition, held)| {
+                (
+                    PartitionKey::new(
+                        GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                        partition,
+                    ),
+                    held,
+                )
+            })
             .collect(),
         Arc::new(filter),
         ScopeInput::Fed(feed),
@@ -1335,10 +1354,13 @@ fn delivered(frames: &[Frame]) -> Vec<i64> {
 }
 
 fn position(partition: i32, offset: i64, last_examined: i64) -> Position {
-    Position::builder(gts(scoped::TOPIC), partition)
-        .offset(Sequence::assigned(offset))
-        .last_examined(Sequence::assigned(last_examined))
-        .build()
+    Position::builder(
+        GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+        partition,
+    )
+    .offset(Sequence::assigned(offset))
+    .last_examined(Sequence::assigned(last_examined))
+    .build()
 }
 
 /// The frame a teardown ends with, carrying `positions`.
@@ -1365,7 +1387,8 @@ fn refusal_warnings(lines: &[&str], reason: &str) -> usize {
 /// A parent selector can match a derived event that the caller cannot consume.
 #[tokio::test]
 async fn parent_subscription_does_not_deliver_a_denied_derived_type() {
-    const AUDIT: &str = "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.audit.v1~";
+    const AUDIT: &str =
+        gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.audit.v1~");
     let pdp = TypePdp::answering(|request: &EvaluationRequest| {
         if request.resource.properties["event_types"] == json!([AUDIT]) {
             Answer::Deny
@@ -1390,7 +1413,13 @@ async fn parent_subscription_does_not_deliver_a_denied_derived_type() {
     .unwrap();
     let held = scoped_partition(&[scoped::CREATED, AUDIT, scoped::CREATED], 1);
     let mut harness = open_with(
-        vec![(PartitionKey::new(gts(scoped::TOPIC), 0), held)],
+        vec![(
+            PartitionKey::new(
+                GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                0,
+            ),
+            held,
+        )],
         Arc::new(filter),
         ScopeInput::Alone,
     );
@@ -1428,7 +1457,13 @@ fn open_selecting(
     )
     .unwrap();
     open_with(
-        vec![(PartitionKey::new(gts(scoped::TOPIC), 0), held)],
+        vec![(
+            PartitionKey::new(
+                GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                0,
+            ),
+            held,
+        )],
         Arc::new(filter),
         ScopeInput::Alone,
     )
@@ -1825,7 +1860,10 @@ async fn a_batch_decided_after_the_expiry_is_not_delivered() {
     let (_feed, scope) = watch::channel(Some(wildcard_scope_until(start + expires_in)));
     let mut harness = open_with(
         vec![(
-            PartitionKey::new(gts(scoped::TOPIC), 0),
+            PartitionKey::new(
+                GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                0,
+            ),
             scoped_partition(&[scoped::CREATED], 1),
         )],
         Arc::new(SlowPrepare(decided_in)),
@@ -1869,7 +1907,10 @@ async fn a_batch_decided_after_a_clear_is_not_delivered() {
     let (feed, scope) = watch::channel(Some(scoped::wildcard_scope(1)));
     let mut harness = open_with(
         vec![(
-            PartitionKey::new(gts(scoped::TOPIC), 0),
+            PartitionKey::new(
+                GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                0,
+            ),
             scoped_partition(&[scoped::CREATED], 1),
         )],
         Arc::new(ClearingPrepare(feed)),
@@ -1919,13 +1960,16 @@ impl EventFilter for LeavingPrepare {
 #[tokio::test]
 async fn a_leave_while_a_batch_is_decided_closes_with_lose_all() {
     let groups = Arc::new(ConsumerGroupCoordinator::new(Duration::from_mins(1)));
-    let group = gts("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
+    let group = GtsInstanceId::try_new(
+        "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
+    )
+    .expect("static gts id is valid");
     let member = Uuid::from_u128(0x5ab);
     groups.join_member(
         &group,
         member,
         &[TopicInterest {
-            id: gts(scoped::TOPIC),
+            id: GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
             partitions: 1,
         }],
         Duration::from_secs(30),
@@ -1948,7 +1992,10 @@ async fn a_leave_while_a_batch_is_decided_closes_with_lose_all() {
     let feed = groups.watch_scope(member).expect("the member");
     let mut harness = open_member(
         vec![PartitionSlot::new(
-            PartitionKey::new(gts(scoped::TOPIC), 0),
+            PartitionKey::new(
+                GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                0,
+            ),
             scoped_partition(&[scoped::CREATED], 1),
         )],
         Arc::new(LeavingPrepare {
@@ -2027,7 +2074,10 @@ async fn a_renewal_stored_while_a_batch_is_decided_keeps_the_stream() {
     let event = scoped::event_of(scoped::TOPIC, scoped::CREATED, 1);
     let mut harness = open_with(
         vec![(
-            PartitionKey::new(gts(scoped::TOPIC), 0),
+            PartitionKey::new(
+                GtsInstanceId::try_new(scoped::TOPIC).expect("static gts id is valid"),
+                0,
+            ),
             StubPartition::holding(vec![event.clone()]),
         )],
         Arc::new(RenewingPrepare {
@@ -2419,10 +2469,13 @@ async fn the_reader_holds_the_batch_while_its_decisions_are_awaited() {
     assert_eq!(
         harness.session.positions(),
         vec![
-            Position::builder(gts(TOPIC), 0)
-                .offset(Sequence::assigned(4))
-                .last_examined(Sequence::assigned(4))
-                .build()
+            Position::builder(
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                0
+            )
+            .offset(Sequence::assigned(4))
+            .last_examined(Sequence::assigned(4))
+            .build()
         ]
     );
 
@@ -2478,10 +2531,13 @@ async fn the_reader_holds_the_batch_while_its_decisions_are_awaited() {
     assert_eq!(
         harness.session.positions(),
         vec![
-            Position::builder(gts(TOPIC), 0)
-                .offset(Sequence::assigned(10))
-                .last_examined(Sequence::assigned(10))
-                .build()
+            Position::builder(
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                0
+            )
+            .offset(Sequence::assigned(10))
+            .last_examined(Sequence::assigned(10))
+            .build()
         ]
     );
 }

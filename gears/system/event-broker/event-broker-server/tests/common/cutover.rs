@@ -14,18 +14,23 @@ use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
+use toolkit_gts::gts_id;
 
 pub const OWNER: &str = "local-cutover-owner-fixture";
 pub const OWNER_SUBJECT: uuid::Uuid = uuid::uuid!("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
 pub const OWNER_TENANT: uuid::Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000002");
 pub const UNKNOWN: &str = "local-cutover-unknown-fixture";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~");
 #[cfg(feature = "e2e-flight-control")]
-const EVENT: &str = "gts.cf.core.events.event.v1~";
+const EVENT: &str = gts_id!("gts.cf.core.events.event.v1~");
 #[cfg(feature = "e2e-flight-control")]
 const REGISTRY_ENTITIES: &str = "/types-registry/v2/platform/entities";
-const POLICY: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~cf.e2e.eb_test_policy.plugin.v1";
-const AUTH_PLUGIN: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1";
+const POLICY: &str = gts_id!(
+    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~cf.e2e.eb_test_policy.plugin.v1"
+);
+const AUTH_PLUGIN: &str = gts_id!(
+    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1"
+);
 const STARTUP: Duration = Duration::from_secs(30);
 const CALL: Duration = Duration::from_secs(3);
 const REAP: Duration = Duration::from_secs(5);

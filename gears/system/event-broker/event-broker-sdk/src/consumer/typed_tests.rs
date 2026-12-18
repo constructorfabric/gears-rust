@@ -4,12 +4,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use gts::GtsTypeId;
+use gts::{GtsIdPattern, GtsInstanceId, GtsTypeId};
 use uuid::Uuid;
 
 use super::typed_fixtures::{
-    ORDER_CREATED, ORDER_PLACED, OrderPlacedV1, TOPIC, bad_at, bad_first_batch, delivery, ginst,
-    good_at, good_batch, gpat, mixed_batch, not_yet, order, order_event, position_at,
+    ORDER_CREATED, ORDER_PLACED, OrderPlacedV1, TOPIC, bad_at, bad_first_batch, delivery, good_at,
+    good_batch, mixed_batch, not_yet, order, order_event, position_at,
 };
 use super::types::{
     DeliverBatch, Delivered, SkippedEvent, TypedBatchHandlerAdapter, TypedEventHandlerAdapter,
@@ -374,7 +374,7 @@ async fn a_body_less_event_reaches_the_typed_handler_without_data() {
     let calls = handler.calls.clone();
     let event = EventV1::builder_without_data(GtsTypeId::new(ORDER_PLACED))
         .id(Uuid::from_u128(2))
-        .subject_tenant(Uuid::nil())
+        .subject_tenant(Uuid::from_u128(0x7e57_0001))
         .subject("order-2")
         .subject_type_of(GtsTypeId::new("gts.x.eb.test.subject.v1~"))
         .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
@@ -416,10 +416,10 @@ fn undecodable_prints_its_variant_name_only() {
 fn a_typed_route_builder_prints_its_topic_type_and_policy() {
     let route = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("typed-route-debug"))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .route()
-        .topic(ginst(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Skip);
 
     assert_eq!(
@@ -435,19 +435,19 @@ fn a_typed_route_builder_prints_its_topic_type_and_policy() {
 fn a_typed_route_replaces_an_earlier_event_type_with_its_payload_type() {
     let ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("typed-route-pattern"))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .route()
-        .topic(ginst(TOPIC))
-        .event_type(gpat(ORDER_CREATED))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
+        .event_type(GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern"))
         .event::<OrderPlacedV1>(Undecodable::Skip)
         .handler(TypedRecorder::returning(Ok(HandlerOutcome::Success)));
 
     assert_eq!(
         ready.routes,
         vec![ConsumerRoute {
-            topic: ginst(TOPIC),
-            event_type: Some(gpat(ORDER_PLACED)),
+            topic: GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
+            event_type: Some(GtsIdPattern::try_new(ORDER_PLACED).expect("valid GTS pattern")),
             handler_kind: ConsumerRouteHandlerKind::Single,
         }]
     );
@@ -473,11 +473,11 @@ impl EventHandler<serde_json::Value> for ValueHandler {
 async fn a_typed_route_whose_payload_type_id_is_not_a_gts_id_fails_start() {
     let ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("typed-route-invalid"))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(ValueHandler)
         .route()
-        .topic(ginst(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
         .event::<serde_json::Value>(Undecodable::Skip)
         .handler(ValueHandler);
 
@@ -1379,19 +1379,19 @@ fn a_typed_batch_route_registers_a_batch_route_for_its_payload_type() {
         .group(ConsumerGroupRef::auto_anonymous(
             "typed-batch-route-pattern",
         ))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .route()
-        .topic(ginst(TOPIC))
-        .event_type(gpat(ORDER_CREATED))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
+        .event_type(GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern"))
         .event::<OrderPlacedV1>(Undecodable::Skip)
         .batch_handler(BatchRecorder::returning(Ok(BatchHandlerOutcome::Success)));
 
     assert_eq!(
         ready.routes,
         vec![ConsumerRoute {
-            topic: ginst(TOPIC),
-            event_type: Some(gpat(ORDER_PLACED)),
+            topic: GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
+            event_type: Some(GtsIdPattern::try_new(ORDER_PLACED).expect("valid GTS pattern")),
             handler_kind: ConsumerRouteHandlerKind::Batch,
         }]
     );
@@ -1419,11 +1419,11 @@ async fn a_typed_batch_route_whose_payload_type_id_is_not_a_gts_id_fails_start()
         .group(ConsumerGroupRef::auto_anonymous(
             "typed-batch-route-invalid",
         ))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(ValueHandler)
         .route()
-        .topic(ginst(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
         .event::<serde_json::Value>(Undecodable::Skip)
         .batch_handler(ValueBatchHandler);
 

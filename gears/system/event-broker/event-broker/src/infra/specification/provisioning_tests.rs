@@ -19,6 +19,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::DBProvider;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{AccessScope, PlatformSecurityContext};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use types_registry_sdk::{
@@ -37,9 +38,9 @@ use crate::test_support::SingleBackendResolver;
 use crate::test_support::gear_db::ScratchSqlite;
 use crate::test_support::type_registry::registry_holding;
 
-const TOPIC_A: &str = "gts.cf.core.events.topic.v1~example.eb.prov.a.v1";
-const TOPIC_B: &str = "gts.cf.core.events.topic.v1~example.eb.prov.b.v1";
-const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
+const TOPIC_A: &str = gts_id!("gts.cf.core.events.topic.v1~example.eb.prov.a.v1");
+const TOPIC_B: &str = gts_id!("gts.cf.core.events.topic.v1~example.eb.prov.b.v1");
+const MEMORY_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~");
 
 /// What the scripted backend answers one `provision` call with.
 #[derive(Clone)]

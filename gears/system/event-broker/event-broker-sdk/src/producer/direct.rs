@@ -556,7 +556,9 @@ impl DirectProducer {
     /// [`EventBrokerError::InvalidEventField`] or
     /// [`EventBrokerError::InvalidTextField`] for an event the producer does not
     /// take ([`EventV1::check_producer_input`]) or whose envelope breaks a
-    /// builder rule, before any broker call;
+    /// builder rule, [`EventBrokerError::SubjectTypeNotAllowed`] when its
+    /// `subject_type` matches no pattern of the type's
+    /// `allowed_subject_types`, before any broker call;
     /// [`EventBrokerError::ProducerBusy`] when
     /// [`max_waiting_per_topic`](DirectProducerBuilder::max_waiting_per_topic)
     /// publishes already wait on the event's topic, after preparing `event`

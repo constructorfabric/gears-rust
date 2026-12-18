@@ -459,8 +459,6 @@ async def test_positions_not_set_recovery(api):
                 "partition": 0,
                 "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
-                "trace_parent": None,
-                "data": None,
             },
         }
         event["id"] = "17e20000-0000-4000-8000-000000003001"
@@ -483,8 +481,6 @@ async def test_positions_not_set_recovery(api):
                 "payload": {
                     **event,
                     "occurred_at": payload["occurred_at"],
-                    "trace_parent": None,
-                    "data": None,
                     "partition": 0,
                     "sequence": payload["sequence"],
                     "sequence_time": payload["sequence_time"],
@@ -704,8 +700,6 @@ async def test_path_a_consumer_reconnects_from_exact_offset(api, test_env):
                 "partition": 0,
                 "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
-                "trace_parent": None,
-                "data": None,
             },
         }
         event["id"] = "17e20000-0000-4000-8000-000000003101"
@@ -728,8 +722,6 @@ async def test_path_a_consumer_reconnects_from_exact_offset(api, test_env):
                 "payload": {
                     **event,
                     "occurred_at": payload["occurred_at"],
-                    "trace_parent": None,
-                    "data": None,
                     "partition": 0,
                     "sequence": payload["sequence"],
                     "sequence_time": payload["sequence_time"],
@@ -798,8 +790,6 @@ async def test_path_a_consumer_reconnects_from_exact_offset(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": None,
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],

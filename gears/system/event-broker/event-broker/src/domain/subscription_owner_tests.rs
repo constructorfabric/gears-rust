@@ -32,10 +32,10 @@ use crate::domain::streaming::lease::StreamLeases;
 use crate::domain::streaming::session::FrameStream;
 use crate::test_support::{DenyingAuthZ, EventBrokerHarness, StaticTypesRegistry};
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~x.eb.subowner.topic.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~x.eb.subowner.foo.v1~");
-const OTHER_SUBJECT_TYPE: &str = "gts.x.other.v1~";
+const OTHER_SUBJECT_TYPE: &str = gts_id!("gts.x.eb.subowner.other.v1~");
 
 const JOINER: Uuid = Uuid::from_u128(0x3501);
 const TENANT: Uuid = Uuid::from_u128(0x3502);

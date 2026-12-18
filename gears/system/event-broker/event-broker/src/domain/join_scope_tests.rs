@@ -19,6 +19,7 @@ use gts::{GtsIdPattern, GtsTypeId};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{
     AccessScope, ScopeConstraint, ScopeFilter, ScopeValue, SecurityContext, pep_properties,
 };
@@ -35,25 +36,25 @@ use crate::domain::streaming::scope::{
 use crate::domain::streaming::scope_memo::{MemoKey, MemoResult, ScopeMemo};
 use crate::test_support::authz_doubles::AllowAllAuthZ;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.joinscope.orders.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.joinscope.created.v1~";
-const SHIPPED: &str = "gts.cf.core.events.event.v1~x.eb.joinscope.shipped.v1~";
-const UNRELATED: &str = "gts.cf.core.events.event.v1~x.eb.joinscope.unrelated.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.joinscope.orders.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.created.v1~");
+const SHIPPED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.shipped.v1~");
+const UNRELATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.unrelated.v1~");
 /// An event type derived from `CREATED`, which `CREATED` as a selector matches.
 const EXPRESS_CREATED: &str =
-    "gts.cf.core.events.event.v1~x.eb.joinscope.created.v1~x.eb.joinscope.express.v1~";
+    gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.created.v1~x.eb.joinscope.express.v1~");
 /// Another event type derived from `CREATED`, beside `EXPRESS_CREATED`.
 const RUSH_CREATED: &str =
-    "gts.cf.core.events.event.v1~x.eb.joinscope.created.v1~x.eb.joinscope.rush.v1~";
-const ORDER: &str = "gts.x.eb.joinscope.order.v1~";
-const INVOICE: &str = "gts.x.eb.joinscope.invoice.v1~";
-const AUDIT: &str = "gts.x.eb.joinscope.audit.v1~";
+    gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.created.v1~x.eb.joinscope.rush.v1~");
+const ORDER: &str = gts_id!("gts.x.eb.joinscope.order.v1~");
+const INVOICE: &str = gts_id!("gts.x.eb.joinscope.invoice.v1~");
+const AUDIT: &str = gts_id!("gts.x.eb.joinscope.audit.v1~");
 /// A subject type derived from `ORDER`, which `ORDER` as a selector covers.
-const SPECIAL_ORDER: &str = "gts.x.eb.joinscope.order.v1~x.eb.joinscope.special.v1~";
+const SPECIAL_ORDER: &str = gts_id!("gts.x.eb.joinscope.order.v1~x.eb.joinscope.special.v1~");
 /// Another subject type derived from `ORDER`, beside `SPECIAL_ORDER`.
-const RUSH_ORDER: &str = "gts.x.eb.joinscope.order.v1~x.eb.joinscope.rush.v1~";
+const RUSH_ORDER: &str = gts_id!("gts.x.eb.joinscope.order.v1~x.eb.joinscope.rush.v1~");
 /// A minor version of `ORDER`, which `ORDER` as a selector covers.
-const ORDER_MINOR: &str = "gts.x.eb.joinscope.order.v1.2~";
+const ORDER_MINOR: &str = gts_id!("gts.x.eb.joinscope.order.v1.2~");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const CALLER_TENANT: Uuid = Uuid::from_u128(0x123);
@@ -71,18 +72,20 @@ fn enforcer() -> PolicyEnforcer {
     PolicyEnforcer::new(Arc::new(AllowAllAuthZ))
 }
 
-fn pattern(raw: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(raw).expect("valid pattern")
-}
-
 fn interest(barrier_mode: BarrierMode, types: &[&str], subject_types: &[&str]) -> Interest {
     Interest {
         topic: GtsInstanceId::try_new(TOPIC).expect("valid topic"),
         subject_tenant: TENANT,
         ownership: OwnershipFilter::EntireTenant,
         barrier_mode,
-        types: types.iter().map(|raw| pattern(raw)).collect(),
-        subject_types: subject_types.iter().map(|raw| pattern(raw)).collect(),
+        types: types
+            .iter()
+            .map(|raw| GtsIdPattern::try_new(raw).expect("valid pattern"))
+            .collect(),
+        subject_types: subject_types
+            .iter()
+            .map(|raw| GtsIdPattern::try_new(raw).expect("valid pattern"))
+            .collect(),
         filter: None,
     }
 }
@@ -92,7 +95,7 @@ fn candidate(id: &str, allowed_subject_types: &[&str]) -> EventTypeCandidate {
         id: GtsTypeId::new(id),
         allowed_subject_types: allowed_subject_types
             .iter()
-            .map(|raw| pattern(raw))
+            .map(|raw| GtsIdPattern::try_new(raw).expect("valid pattern"))
             .collect(),
     }
 }
@@ -448,8 +451,8 @@ fn an_over_cap_topic_sends_no_candidates_and_no_subject_types() {
 /// registered type, so it is reported without being asked about.
 #[test]
 fn over_the_cap_only_exact_type_ids_are_looked_up_and_an_instance_pattern_is_reported() {
-    const INSTANCE: &str = "gts.cf.core.events.event.v1~x.eb.joinscope.instance.v1";
-    const WILDCARD: &str = "gts.cf.core.events.event.v1~x.eb.joinscope.*";
+    const INSTANCE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.instance.v1");
+    const WILDCARD: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinscope.*");
     let group = group(
         &[
             interest(BarrierMode::Respect, &[SHIPPED, CREATED], &[]),
@@ -464,7 +467,16 @@ fn over_the_cap_only_exact_type_ids_are_looked_up_and_an_instance_pattern_is_rep
     );
     assert_eq!(
         group.unmatched_types(&[GtsTypeId::new(CREATED)]),
-        vec![(0, vec![pattern(SHIPPED)]), (1, vec![pattern(INSTANCE)])]
+        vec![
+            (
+                0,
+                vec![GtsIdPattern::try_new(SHIPPED).expect("valid pattern")]
+            ),
+            (
+                1,
+                vec![GtsIdPattern::try_new(INSTANCE).expect("valid pattern")]
+            )
+        ]
     );
 }
 
@@ -479,7 +491,10 @@ fn listed_candidates_need_no_lookup() {
     assert_eq!(group.unlisted_exact_type_ids(), Vec::<GtsTypeId>::new());
     assert_eq!(
         group.unmatched_types(&[]),
-        vec![(0, vec![pattern(UNRELATED)])]
+        vec![(
+            0,
+            vec![GtsIdPattern::try_new(UNRELATED).expect("valid pattern")]
+        )]
     );
 }
 

@@ -270,7 +270,7 @@ async def test_publish_prefer_wait_201_event_is_readable(api, test_env):
     assert delivered == [{
         "kind": "event",
         "payload": {
-            **event, "occurred_at": payload["occurred_at"], "trace_parent": None,
+            **event, "occurred_at": payload["occurred_at"],
             "partition": 0, "sequence": stored_end, "sequence_time": payload["sequence_time"],
         },
     }]
@@ -404,28 +404,51 @@ async def test_rate_limited_returns_429(api):
 async def test_readonly_partition_rejected_returns_400(api):
     """scenario: producer/single/1.05-negative-readonly-partition-rejected.md
 
-    ``partition`` is a consumer-facing read-side field; a producer supplying it
-    on publish gets a 400 Bad Request.
+    ``partition`` is a consumer-facing read-side field. A raw REST publish
+    carrying it is refused as an unknown field - the publish DTO's closed
+    property set has no ``partition`` member - so the answer is 400
+    ``InvalidBody`` before any field is validated. The body is sent exactly as
+    the scenario writes it (only the tenant substituted), so the parser's
+    line/column offsets are the scenario's.
     """
-    tenant_id = str(uuid.uuid4())
+    body = (
+        "{\n"
+        '  "id": "e0000000-0000-0000-0000-000000000001",\n'
+        '  "type": "gts.cf.core.events.event.v1~acme.orders.created.v1~",\n'
+        f'  "subject_tenant": "{DEFAULT_TENANT_ID}",\n'
+        '  "source": "order-service",\n'
+        '  "subject": "order-42",\n'
+        '  "subject_type": "gts.acme.shop.orders.order.v1~",\n'
+        '  "partition": 3,\n'
+        '  "occurred_at": "2026-05-29T10:10:00Z",\n'
+        '  "data": { "order_id": "order-42", "total_cents": 4299 }\n'
+        "}"
+    )
+    detail = (
+        "InvalidBody: invalid JSON body: unknown field `partition`, "
+        "expected one of `id`, `type`, `subject_tenant`, `source`, `subject`, "
+        "`subject_type`, `subject_owner`, `occurred_at`, `trace_parent`, "
+        "`data`, `meta` at line 8 column 13"
+    )
     async with api() as client:
         resp = await client.post(
             "/events",
-            json={
-                **_base_event(tenant_id),
-                "partition": 0,  # read-only field; must be rejected
-            },
+            content=body.encode(),
+            headers={"Content-Type": "application/json"},
         )
     assert resp.status_code == 400
-    body = resp.json()
-    assert body == {
+    assert resp.headers["content-type"] == "application/problem+json"
+    assert resp.json() == {
         "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
         "title": "Invalid Argument",
         "status": 400,
-        "detail": body["detail"],
-        "instance": body["instance"],
+        "detail": detail,
+        "instance": f"{API_BASE}/events",
         "trace_id": TRACE_ID,
-        "context": body["context"],
+        "context": {
+            "format": detail,
+            "resource_type": "gts.cf.core.events.request.v1~",
+        },
     }
 
 
@@ -583,13 +606,11 @@ def _sized_event(tenant_id: str, pad: int) -> dict:
 def _encoded_len(event: dict) -> int:
     """The event's size as the broker counts it: its compact JSON in the SDK's
     ``EventV1`` form, an absent ``subject_owner``, ``trace_parent`` or ``meta``
-    written as ``null``."""
-    counted = {
-        **event,
-        "subject_owner": event.get("subject_owner"),
-        "trace_parent": event.get("trace_parent"),
-        "meta": event.get("meta"),
-    }
+    left out."""
+    counted = dict(event)
+    for member in ("subject_owner", "trace_parent", "meta"):
+        if counted.get(member) is None:
+            counted.pop(member, None)
     return len(json.dumps(counted, separators=(",", ":"), ensure_ascii=False).encode())
 
 
@@ -766,7 +787,11 @@ async def test_publish_with_a_nil_tenant_returns_400(api):
             "instance": f"{API_BASE}/events",
             "trace_id": TRACE_ID,
             "context": {
-                "format": "InvalidTenant: event 0: the event's tenant must not be the nil UUID",
+                "field_violations": [{
+                    "field": "subject_tenant",
+                    "description": "event 0: the event's tenant must not be the nil UUID",
+                    "reason": "invalid_tenant",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         }

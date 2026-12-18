@@ -28,6 +28,7 @@ use std::time::Duration;
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -50,9 +51,9 @@ const WORKER_READY: &str = "worker ready: every tenant consumer joined";
 /// The line a worker logs once a report and its two results committed.
 const READY_COMMITTED: &str = "report ready committed";
 
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const CONSUMER_GROUP: &str = "gts.cf.core.events.consumer_group.v1~";
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const CONSUMER_GROUP: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const TENANT_B: &str = "b0000000-0000-4000-8000-000000000002";
@@ -191,7 +192,6 @@ async fn a_pod_that_loses_the_store_race_deletes_its_group_and_takes_the_stored_
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(payload, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": report },
                     "partition": 5,
                     "sequence": 1,

@@ -338,9 +338,10 @@ mod tests {
     fn test_event(sequence: i64) -> Event {
         Event {
             id: Uuid::new_v4(),
-            r#type: crate::test_support::event_type_id(toolkit_gts::gts_id!(
+            r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
                 "cf.core.events.event.v1~example.eb.ingestoutbox.event.v1~"
-            )),
+            ))
+            .expect("valid GTS type id"),
             topic: topic(),
             subject_tenant: Uuid::new_v4(),
             source: "test".to_owned(),

@@ -3,11 +3,12 @@ use toolkit_security::SecurityContext;
 use uuid::{Uuid, uuid};
 
 use super::{SignInFailure, WorkerIdentityError, WorkerSignIn};
+use toolkit_gts::gts_id;
 
 const TENANT_A: Uuid = uuid!("a0000000-0000-4000-8000-000000000001");
 const TENANT_B: Uuid = uuid!("b0000000-0000-4000-8000-000000000002");
 const WORKER_A: Uuid = uuid!("22000000-0000-4000-8000-000000000001");
-const WORKER: &str = "gts.fabrikam.finance.reports.worker.v1~";
+const WORKER: &str = gts_id!("gts.fabrikam.finance.reports.worker.v1~");
 
 fn context(subject_id: Uuid, subject_tenant_id: Uuid) -> SecurityContext {
     SecurityContext::builder()

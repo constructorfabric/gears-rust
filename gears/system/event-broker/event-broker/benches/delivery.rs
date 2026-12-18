@@ -61,6 +61,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{
     AccessScope, ScopeConstraint, ScopeFilter, SecurityContext, pep_properties,
 };
@@ -360,14 +361,7 @@ impl EventSource for SharedBackend {
 /// The event type every fixture event carries, and the only one any session's
 /// interests name - so the filter matches everything and the delivered count is
 /// the fan-out work, not a filtering artefact.
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.o.created.v1~";
-
-fn topic_id(index: usize) -> GtsInstanceId {
-    GtsInstanceId::try_new(&format!(
-        "gts.cf.core.events.topic.v1~x.eb.t{index}.acme.v1"
-    ))
-    .expect("generated topic id is valid")
-}
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.o.created.v1~");
 
 fn event(key: &PartitionKey, sequence: i64) -> Event {
     let sequence = Sequence::assigned(sequence);
@@ -734,7 +728,11 @@ async fn reclaim_periodically(
 /// whenever the event shape changes.
 fn footprint_of_one_event() -> usize {
     use event_broker::infra::partition_cache::segment::Segment;
-    let key = PartitionKey::new(topic_id(0), 0);
+    let key = PartitionKey::new(
+        GtsInstanceId::try_new(&format!("gts.cf.core.events.topic.v1~x.eb.t{}.acme.v1", 0))
+            .expect("generated topic id is valid"),
+        0,
+    );
     Segment::builder()
         .from(Sequence::assigned(1))
         .through(Sequence::assigned(1))
@@ -777,7 +775,11 @@ fn group_starts(profile: FanOutProfile) -> Vec<Sequence> {
 fn group_partitions(profile: FanOutProfile, group: usize) -> Vec<PartitionKey> {
     (0..profile.topics_per_group)
         .flat_map(|offset| {
-            let topic = topic_id((group + offset) % profile.topics);
+            let topic = GtsInstanceId::try_new(&format!(
+                "gts.cf.core.events.topic.v1~x.eb.t{}.acme.v1",
+                (group + offset) % profile.topics
+            ))
+            .expect("generated topic id is valid");
             (0..profile.partitions_per_topic).map(move |partition| {
                 PartitionKey::new(topic.clone(), i32::try_from(partition).unwrap_or(0))
             })
@@ -851,7 +853,10 @@ async fn run_once(profile: FanOutProfile) -> Outcome {
 
     let all_keys: Vec<PartitionKey> = (0..profile.topics)
         .flat_map(|topic| {
-            let id = topic_id(topic);
+            let id = GtsInstanceId::try_new(&format!(
+                "gts.cf.core.events.topic.v1~x.eb.t{topic}.acme.v1"
+            ))
+            .expect("generated topic id is valid");
             (0..profile.partitions_per_topic).map(move |partition| {
                 PartitionKey::new(id.clone(), i32::try_from(partition).unwrap_or(0))
             })
@@ -1381,7 +1386,7 @@ fn delivery(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 
 /// The topic and the one event type of the ownership-filter benches.
-const OWNERSHIP_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.ownership.acme.v1";
+const OWNERSHIP_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.ownership.acme.v1");
 
 /// The caller of the ownership-filter benches and its tenant, the tenant of
 /// every event they decide.

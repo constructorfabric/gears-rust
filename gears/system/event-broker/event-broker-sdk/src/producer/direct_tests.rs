@@ -21,7 +21,7 @@ use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use ::gts::{GtsInstanceId, GtsSchema, GtsTypeId};
+use ::gts::{GtsIdPattern, GtsInstanceId, GtsSchema, GtsTypeId};
 
 use crate::api::{Ack, EventBrokerApi, IngestOutcome, ProducerCursors, ProducerMode, TopicCursors};
 use crate::broker_stub::BrokerStub;
@@ -209,6 +209,8 @@ fn decoded_order_with(member: &str, value: serde_json::Value) -> EventV1 {
 /// Serves the orders and invoices topics and their event types, counting the
 /// lookups of one event type, and answers each `publish` / `publish_batch`
 /// call with the next scripted outcome (`Accepted` once the script runs out).
+/// A test that needs event types of its own serves them with
+/// [`Self::serve_event_types`] before it builds the producer.
 /// It records each sent event's id and stamp, and stores what it records: the
 /// producer's orders head starts at `last_sequence` and rises to the highest
 /// recorded orders sequence, and every cursor read reports it, or no row once
@@ -246,9 +248,11 @@ struct RecordingBroker {
     resets: AtomicUsize,
     event_type_lookups: AtomicUsize,
     registrations: StdMutex<Vec<(ProducerMode, String)>>,
+    event_types: StdMutex<Vec<EventType>>,
     answers: StdMutex<VecDeque<IngestOutcome>>,
     sent: StdMutex<Vec<(Uuid, Option<Stamp>)>>,
     sources: StdMutex<Vec<Option<String>>>,
+    tenants: StdMutex<Vec<Uuid>>,
     acks: StdMutex<Vec<Ack>>,
     hold: StdMutex<Option<oneshot::Receiver<()>>>,
     reset_hold: StdMutex<Option<oneshot::Receiver<()>>>,
@@ -276,9 +280,11 @@ impl RecordingBroker {
             resets: AtomicUsize::new(0),
             event_type_lookups: AtomicUsize::new(0),
             registrations: StdMutex::new(Vec::new()),
+            event_types: StdMutex::new(Self::event_types()),
             answers: StdMutex::new(answers.into_iter().collect()),
             sent: StdMutex::new(Vec::new()),
             sources: StdMutex::new(Vec::new()),
+            tenants: StdMutex::new(Vec::new()),
             acks: StdMutex::new(Vec::new()),
             hold: StdMutex::new(None),
             reset_hold: StdMutex::new(None),
@@ -391,6 +397,13 @@ impl RecordingBroker {
         *self.served_topics.lock().expect("served topics lock") = topics.to_vec();
     }
 
+    /// Serves exactly these event types from `list_event_types`, instead of
+    /// the orders, shipments and invoices types. Call it before the producer
+    /// is built: `build` reads the types to prepare them.
+    fn serve_event_types(&self, event_types: Vec<EventType>) {
+        *self.event_types.lock().expect("event types lock") = event_types;
+    }
+
     /// Rejects every `list_topics` whose `$filter` is longer than `limit`
     /// bytes, as the broker's 8 KiB `$filter` budget does.
     fn reject_filters_over(&self, limit: usize) {
@@ -430,6 +443,11 @@ impl RecordingBroker {
         self.sources.lock().expect("sources lock").clone()
     }
 
+    /// The subject tenant of each sent event, in order.
+    fn tenants(&self) -> Vec<Uuid> {
+        self.tenants.lock().expect("tenants lock").clone()
+    }
+
     /// The `Ack` of each publish or batch call, in order.
     fn acks(&self) -> Vec<Ack> {
         self.acks.lock().expect("acks lock").clone()
@@ -445,6 +463,10 @@ impl RecordingBroker {
             .lock()
             .expect("sources lock")
             .extend(events.iter().map(|event| event.source().map(str::to_owned)));
+        self.tenants
+            .lock()
+            .expect("tenants lock")
+            .extend(events.iter().map(|event| event.subject_tenant()));
     }
 
     fn record(&self, events: &[EventV1]) -> IngestOutcome {
@@ -633,7 +655,7 @@ impl BrokerStub for RecordingBroker {
             // A dropped sender releases the call too.
             let _ = gate.await;
         }
-        let types = Self::event_types();
+        let types = self.event_types.lock().expect("event types lock").clone();
         let items = if query.ids.is_empty() {
             types
         } else {
@@ -667,12 +689,18 @@ impl RecordingBroker {
     }
 
     fn event_types() -> Vec<EventType> {
+        // Every event these fixtures serve is published with `SUBJECT_TYPE`,
+        // so each type names it as its own `allowed_subject_types` pattern; an
+        // empty list would refuse every send at the producer. Membership
+        // itself is pinned by the subject-type tests below.
         vec![
             EventType {
                 id: GtsTypeId::try_new(EVENT_TYPE).expect("a valid event type id"),
                 topic: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
                 description: None,
-                allowed_subject_types: Vec::new(),
+                allowed_subject_types: vec![
+                    GtsIdPattern::try_new(SUBJECT_TYPE).expect("a valid subject-type pattern"),
+                ],
                 partition_key: "/subject_tenant".to_owned(),
                 data_schema: json!({ "type": "object" }),
             },
@@ -680,7 +708,9 @@ impl RecordingBroker {
                 id: GtsTypeId::try_new(SHIPPED_TYPE).expect("a valid event type id"),
                 topic: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
                 description: None,
-                allowed_subject_types: Vec::new(),
+                allowed_subject_types: vec![
+                    GtsIdPattern::try_new(SUBJECT_TYPE).expect("a valid subject-type pattern"),
+                ],
                 partition_key: "/data/order_id".to_owned(),
                 data_schema: json!({ "type": "object" }),
             },
@@ -688,7 +718,9 @@ impl RecordingBroker {
                 id: GtsTypeId::try_new(INVOICE_TYPE).expect("a valid event type id"),
                 topic: GtsInstanceId::try_new(INVOICE_TOPIC).expect("a valid topic id"),
                 description: None,
-                allowed_subject_types: Vec::new(),
+                allowed_subject_types: vec![
+                    GtsIdPattern::try_new(SUBJECT_TYPE).expect("a valid subject-type pattern"),
+                ],
                 partition_key: "/subject_tenant".to_owned(),
                 data_schema: json!({ "type": "object" }),
             },
@@ -1621,6 +1653,122 @@ async fn a_decoded_event_that_breaks_an_envelope_rule_is_refused_before_any_call
         (vec![], 0, 1),
         "nothing is sent and nothing read beyond the read at build"
     );
+}
+
+/// An event type the double serves, with the allowed subject-type patterns and
+/// the payload schema a test chooses.
+fn served_event_type(
+    type_id: &str,
+    topic: &str,
+    allowed_subject_types: Vec<GtsIdPattern>,
+    data_schema: serde_json::Value,
+) -> EventType {
+    EventType {
+        id: GtsTypeId::try_new(type_id).expect("a valid event type id"),
+        topic: GtsInstanceId::try_new(topic).expect("a valid topic id"),
+        description: None,
+        allowed_subject_types,
+        partition_key: "/subject_tenant".to_owned(),
+        data_schema,
+    }
+}
+
+/// A prepared type whose `allowed_subject_types` names a subject kind the
+/// event does not carry refuses the event at the producer, before any broker
+/// call: nothing is sent, and no publish call reaches the double. The typed
+/// refusal is the same one the broker's stamped body recovers to.
+#[tokio::test]
+async fn a_prepared_producer_refuses_an_event_whose_subject_type_is_not_allowed() {
+    let broker = RecordingBroker::new(-1, [IngestOutcome::Accepted]);
+    broker.serve_event_types(vec![served_event_type(
+        EVENT_TYPE,
+        TOPIC,
+        vec![GtsIdPattern::try_new(gts_id!("acme.crm.*")).expect("a valid subject-type pattern")],
+        json!({ "type": "object" }),
+    )]);
+    let producer = producer_over(Arc::clone(&broker), ProducerMode::Chained).await;
+
+    let published = producer.publish(order(1), Ack::Accepted).await;
+
+    let Err(refusal) = &published else {
+        panic!("the uncovered subject type must be refused, got {published:?}");
+    };
+    assert_eq!(
+        refusal.to_string(),
+        format!("subject_type is not in event type '{EVENT_TYPE}'s allowed_subject_types")
+    );
+    let Err(EventBrokerError::SubjectTypeNotAllowed { event_type }) = published else {
+        panic!("expected SubjectTypeNotAllowed, got {published:?}");
+    };
+    assert_eq!(event_type, EVENT_TYPE);
+    assert_eq!(broker.sent(), vec![], "nothing reached the broker");
+    assert_eq!(broker.acks(), vec![], "no publish call was made");
+}
+
+/// A prepared type whose `allowed_subject_types` pattern covers the event's
+/// subject kind accepts the event and sends it.
+#[tokio::test]
+async fn a_prepared_producer_accepts_an_event_whose_subject_type_a_pattern_covers() {
+    let broker = RecordingBroker::new(-1, [IngestOutcome::Accepted]);
+    broker.serve_event_types(vec![served_event_type(
+        EVENT_TYPE,
+        TOPIC,
+        vec![
+            GtsIdPattern::try_new(gts_id!("example.sdk.producer.*"))
+                .expect("a valid subject-type pattern"),
+        ],
+        json!({ "type": "object" }),
+    )]);
+    let producer = producer_over(Arc::clone(&broker), ProducerMode::Chained).await;
+    let event = order_with_id(1);
+
+    let outcome = producer
+        .publish(event, Ack::Accepted)
+        .await
+        .expect("publishes");
+
+    assert_eq!(outcome, IngestOutcome::Accepted);
+    assert_eq!(
+        broker.sent(),
+        vec![(event_id(1), Some((1, Some(PRODUCER.0), Some(-1), Some(0))))],
+        "the covered event is sent once, stamped with the chain's first position"
+    );
+    assert_eq!(
+        broker.sources(),
+        vec![Some("order-service".to_owned())],
+        "the sent event carries the producer's source"
+    );
+    assert_eq!(
+        broker.tenants(),
+        vec![TENANT],
+        "the sent event carries the event's subject tenant"
+    );
+}
+
+/// The subject-type membership check runs before the payload schema check, the
+/// same envelope-before-data order the broker publishes in: an event whose
+/// subject kind is uncovered and whose payload breaks the schema is refused for
+/// its subject type.
+#[tokio::test]
+async fn a_subject_type_mismatch_is_refused_before_the_data_schema_check() {
+    let broker = RecordingBroker::new(-1, [IngestOutcome::Accepted]);
+    broker.serve_event_types(vec![served_event_type(
+        EVENT_TYPE,
+        TOPIC,
+        vec![GtsIdPattern::try_new(gts_id!("acme.crm.*")).expect("a valid subject-type pattern")],
+        // Breaks the order payload, which carries no `total_cents`.
+        json!({ "type": "object", "required": ["total_cents"] }),
+    )]);
+    let producer = producer_over(Arc::clone(&broker), ProducerMode::Chained).await;
+
+    let published = producer.publish(order(1), Ack::Accepted).await;
+
+    let Err(EventBrokerError::SubjectTypeNotAllowed { event_type }) = published else {
+        panic!("the uncovered subject type must be refused first, got {published:?}");
+    };
+    assert_eq!(event_type, EVENT_TYPE);
+    assert_eq!(broker.sent(), vec![], "nothing reached the broker");
+    assert_eq!(broker.acks(), vec![], "no publish call was made");
 }
 
 /// The producer stamps its own `source` on every event it sends, so an event
@@ -3204,7 +3352,7 @@ async fn an_event_over_the_size_limit_is_refused_before_any_publish() {
     sent_form["data"] = pad.clone();
     sent_form["source"] = json!("order-service");
     let sent_form: EventV1 = serde_json::from_value(sent_form).expect("the body decodes");
-    let expected = sent_form.encoded_len().expect("the event measures") + 121;
+    let expected = sent_form.encoded_len().expect("the event measures") + 133;
 
     let single = producer
         .publish(decoded_order_with("data", pad.clone()), Ack::Accepted)

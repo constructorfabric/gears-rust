@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use toolkit_db::outbox::{Outbox, Partitions};
@@ -13,12 +14,13 @@ use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use ::gts::{GtsSchema, GtsTypeId};
+use ::gts::{GtsIdPattern, GtsInstanceId, GtsSchema, GtsTypeId};
 
 use crate::api::{EventBrokerApi, ProducerMode};
 use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
 use crate::gts::EventV1;
+use crate::models::{EventType, EventTypeQuery, Page, Topic, TopicQuery};
 
 use super::{OutboxRegistration, OutboxSetup};
 
@@ -414,6 +416,112 @@ async fn a_lazy_setup_refuses_an_unprepared_type_without_a_broker_call() {
         )
     );
     assert_eq!(outbox_bodies(&dsn).await, 0);
+    handle.stop().await;
+}
+
+/// Serves the declared topic and one event type whose `allowed_subject_types`
+/// a test chooses, so `prepare_event_type` can run; every other call panics
+/// through `BrokerStub`.
+struct ServingBroker(Vec<GtsIdPattern>);
+
+#[async_trait]
+impl BrokerStub for ServingBroker {
+    async fn list_topics(
+        &self,
+        _ctx: &SecurityContext,
+        query: TopicQuery,
+    ) -> Result<Page<Topic>, EventBrokerError> {
+        let topic = Topic {
+            id: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
+            description: "served".to_owned(),
+            retention: None,
+        };
+        let items = if query.ids.is_empty() {
+            vec![topic]
+        } else {
+            vec![topic]
+                .into_iter()
+                .filter(|topic| query.ids.iter().any(|id| id == &topic.id))
+                .collect()
+        };
+        Ok(Page {
+            items,
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
+    }
+
+    async fn list_event_types(
+        &self,
+        _ctx: &SecurityContext,
+        _query: EventTypeQuery,
+    ) -> Result<Page<EventType>, EventBrokerError> {
+        Ok(Page {
+            items: vec![EventType {
+                id: GtsTypeId::try_new(EVENT_TYPE).expect("a valid event type id"),
+                topic: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
+                description: None,
+                allowed_subject_types: self.0.clone(),
+                partition_key: "/subject_tenant".to_owned(),
+                data_schema: json!({ "type": "object" }),
+            }],
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 25,
+        })
+    }
+}
+
+/// A prepared outbox producer refuses to enqueue an event whose subject type
+/// no pattern of its type's `allowed_subject_types` covers, and no outbox row
+/// is written. The typed refusal is the same one the broker's stamped body
+/// recovers to.
+#[tokio::test]
+async fn an_outbox_producer_refuses_an_event_whose_subject_type_is_not_allowed() {
+    let dsn = next_dsn();
+    let db = sqlite_db(&dsn).await;
+    let setup = OutboxSetup::builder()
+        .broker(Arc::new(ServingBroker(vec![
+            GtsIdPattern::try_new(gts_id!("acme.crm.*")).expect("a valid subject-type pattern"),
+        ])))
+        .db(db.clone())
+        .security_context(SecurityContext::anonymous())
+        .source("order-service")
+        .registration(OutboxRegistration::Stateless)
+        .topics([TOPIC])
+        .event_type_patterns([EVENT_TYPE])
+        .queue(QUEUE, Partitions::of(4))
+        .lazy_schema_loading()
+        .build()
+        .await
+        .expect("the setup builds");
+    setup
+        .prepare_event_type(&GtsTypeId::try_new(EVENT_TYPE).expect("a valid event type id"))
+        .await
+        .expect("the event type prepares");
+    let handle = setup.start(Outbox::builder(db.clone())).await.unwrap();
+    let producer = handle.producer().clone();
+
+    let enqueued = db
+        .transaction_ref_mapped(move |tx| {
+            Box::pin(async move { producer.enqueue(tx, order()).await.map_err(TxError::Broker) })
+        })
+        .await;
+
+    let Err(TxError::Broker(refusal)) = &enqueued else {
+        panic!("the uncovered subject type must be refused, got {enqueued:?}");
+    };
+    assert_eq!(
+        refusal.to_string(),
+        format!("subject_type is not in event type '{EVENT_TYPE}'s allowed_subject_types")
+    );
+    let Err(TxError::Broker(EventBrokerError::SubjectTypeNotAllowed { event_type })) = &enqueued
+    else {
+        panic!("expected SubjectTypeNotAllowed, got {enqueued:?}");
+    };
+    assert_eq!(event_type, EVENT_TYPE);
+    assert_eq!(outbox_bodies(&dsn).await, 0, "no outbox row is written");
     handle.stop().await;
 }
 

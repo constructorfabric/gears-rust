@@ -32,9 +32,9 @@ use crate::test_support::{DenyingAuthZ, EventBrokerHarness, StaticTypesRegistry}
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~x.eb.mgmtguard.topic.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~x.eb.mgmtguard.foo.v1~");
 const NAMED_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e2a";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e2a");
 const UNKNOWN_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e2b";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e2b");
 const UNKNOWN_SUBSCRIPTION: Uuid = Uuid::from_u128(0x1901);
 const INTEREST_TENANT: Uuid = Uuid::from_u128(0x1902);
 

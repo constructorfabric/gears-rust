@@ -28,6 +28,7 @@ use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
 use serde_json::{Value, json};
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
@@ -42,17 +43,17 @@ use event_broker_sdk::models::{EventTypeQuery, TopicQuery};
 use gts::GtsTypeId;
 use toolkit_gts::GtsInstanceId;
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const TOPIC_A: &str = "gts.cf.core.events.topic.v1~x.eb.metaauthz.a.v1";
-const TOPIC_B: &str = "gts.cf.core.events.topic.v1~x.eb.metaauthz.b.v1";
-const TOPIC_MISSING: &str = "gts.cf.core.events.topic.v1~x.eb.metaauthz.missing.v1";
-const TYPE_A1: &str = "gts.cf.core.events.event.v1~x.eb.metaauthz.a1.v1~";
-const TYPE_A2: &str = "gts.cf.core.events.event.v1~x.eb.metaauthz.a2.v1~";
-const TYPE_A3: &str = "gts.cf.core.events.event.v1~x.eb.metaauthz.a3.v1~";
-const TYPE_B1: &str = "gts.cf.core.events.event.v1~x.eb.metaauthz.b1.v1~";
-const TYPE_B2: &str = "gts.cf.core.events.event.v1~x.eb.metaauthz.b2.v1~";
-const TYPE_B3: &str = "gts.cf.core.events.event.v1~x.eb.metaauthz.b3.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.metaauthz.subject.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const TOPIC_A: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.metaauthz.a.v1");
+const TOPIC_B: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.metaauthz.b.v1");
+const TOPIC_MISSING: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.metaauthz.missing.v1");
+const TYPE_A1: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.metaauthz.a1.v1~");
+const TYPE_A2: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.metaauthz.a2.v1~");
+const TYPE_A3: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.metaauthz.a3.v1~");
+const TYPE_B1: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.metaauthz.b1.v1~");
+const TYPE_B2: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.metaauthz.b2.v1~");
+const TYPE_B3: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.metaauthz.b3.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.metaauthz.subject.v1~");
 
 /// The caller.
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
@@ -1230,7 +1231,7 @@ async fn cursors_and_reset_by_a_caller_outside_the_producers_tenant_answer_403_f
             &owner,
             PublishRequest {
                 id: Uuid::from_u128(0xe1),
-                r#type: crate::test_support::event_type_id(TYPE_A1),
+                r#type: gts::GtsTypeId::try_new(TYPE_A1).expect("valid GTS type id"),
                 subject_tenant: PRODUCER_TENANT,
                 source: "metadata-authz-test".to_owned(),
                 subject: "s1".to_owned(),

@@ -195,8 +195,6 @@ async def test_a_server_started_with_its_backend_down_serves_once_it_is_up(test_
         assert payload == {
             **{k: event[k] for k in ("id", "type", "subject_tenant", "source", "subject", "subject_type")},
             "occurred_at": payload["occurred_at"],
-            "trace_parent": None,
-            "data": None,
             "partition": 0,
             "sequence": 1,
             "sequence_time": payload["sequence_time"],

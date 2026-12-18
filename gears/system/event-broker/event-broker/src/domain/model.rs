@@ -101,6 +101,7 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_owner: Option<Uuid>,
     pub occurred_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_parent: Option<String>,
     pub data: JsonValue,
     /// Publish-input only; stripped on the read projection.

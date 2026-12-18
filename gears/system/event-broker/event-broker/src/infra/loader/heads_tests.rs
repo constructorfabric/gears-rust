@@ -17,18 +17,18 @@ use crate::domain::streaming::source::PartitionKey;
 use super::heads::{HeadSource, HeadStream, HeadWatcher, PartitionHead};
 use super::source::SourceError;
 use super::topics::{TopicManager, TopicPolicy};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
 const RECONCILE: Duration = Duration::from_millis(50);
 
 type Item = Result<PartitionHead, SourceError>;
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new(TOPIC).expect("static gts id is valid")
-}
-
 fn key(partition: i32) -> PartitionKey {
-    PartitionKey::new(topic(), partition)
+    PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        partition,
+    )
 }
 
 fn head(partition: i32, head: i64) -> PartitionHead {
@@ -147,7 +147,13 @@ async fn a_topic_is_watched_over_its_live_partitions_and_its_heads_recorded() {
     heads.send(Ok(head(1, 3))).unwrap();
     settle().await;
 
-    assert_eq!(source.opened(), vec![(topic(), vec![0, 1])]);
+    assert_eq!(
+        source.opened(),
+        vec![(
+            GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+            vec![0, 1]
+        )]
+    );
     assert_eq!(
         (p0.known_head(), p1.known_head()),
         (None, Some(Sequence::assigned(5))),
@@ -170,7 +176,10 @@ async fn a_failed_watch_is_reopened_after_its_backoff() {
     settle().await;
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0])],
+        vec![(
+            GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+            vec![0]
+        )],
         "not before the backoff"
     );
 
@@ -181,7 +190,16 @@ async fn a_failed_watch_is_reopened_after_its_backoff() {
 
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0]), (topic(), vec![0])]
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            )
+        ]
     );
     assert_eq!(
         topics.get(&key(0)).and_then(|p| p.known_head()),
@@ -204,7 +222,16 @@ async fn a_partition_going_live_reopens_the_watch_over_the_new_set() {
 
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0]), (topic(), vec![0, 2])]
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 2]
+            )
+        ]
     );
     stop.cancel();
 }
@@ -244,7 +271,16 @@ async fn a_watch_that_fails_after_its_snapshot_heads_backs_off() {
     settle().await;
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0, 1]), (topic(), vec![0, 1])]
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            )
+        ]
     );
 
     second.send(Ok(head(0, 5))).unwrap();
@@ -255,7 +291,16 @@ async fn a_watch_that_fails_after_its_snapshot_heads_backs_off() {
     settle().await;
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0, 1]), (topic(), vec![0, 1])],
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            )
+        ],
         "first heads of two partitions are no proof of health: the backoff grew to 500 ms"
     );
 
@@ -264,9 +309,18 @@ async fn a_watch_that_fails_after_its_snapshot_heads_backs_off() {
     assert_eq!(
         source.opened(),
         vec![
-            (topic(), vec![0, 1]),
-            (topic(), vec![0, 1]),
-            (topic(), vec![0, 1])
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0, 1]
+            )
         ]
     );
     stop.cancel();
@@ -292,7 +346,16 @@ async fn a_head_below_the_first_does_not_count_as_a_change() {
     settle().await;
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0]), (topic(), vec![0])]
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            )
+        ]
     );
 
     for head_seq in [5, 3, 4] {
@@ -304,7 +367,16 @@ async fn a_head_below_the_first_does_not_count_as_a_change() {
     settle().await;
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0]), (topic(), vec![0])],
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            )
+        ],
         "a head that rises again but stays below the first is no proof of health: \
          the backoff grew to 500 ms"
     );
@@ -313,7 +385,20 @@ async fn a_head_below_the_first_does_not_count_as_a_change() {
     settle().await;
     assert_eq!(
         source.opened(),
-        vec![(topic(), vec![0]), (topic(), vec![0]), (topic(), vec![0])]
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            ),
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            )
+        ]
     );
     stop.cancel();
 }
@@ -328,7 +413,16 @@ async fn consecutive_failures_double_the_backoff_up_to_the_ceiling() {
 
     tokio::time::sleep(Duration::from_secs(200)).await;
 
-    assert_eq!(source.opened(), vec![(topic(), vec![0]); 11]);
+    assert_eq!(
+        source.opened(),
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            );
+            11
+        ]
+    );
     let backoffs = [
         ms(250),
         ms(500),
@@ -361,7 +455,16 @@ async fn a_head_after_the_snapshot_resets_the_backoff() {
 
     tokio::time::sleep(Duration::from_secs(10)).await;
 
-    assert_eq!(source.opened(), vec![(topic(), vec![0]); 5]);
+    assert_eq!(
+        source.opened(),
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            );
+            5
+        ]
+    );
     let gaps = source.gaps();
     assert_eq!(gaps.len(), 4, "gaps: {gaps:?}");
     assert_eq!(
@@ -387,7 +490,16 @@ async fn a_watch_open_for_the_ceiling_resets_the_backoff() {
     let stop = start(&source, &topics);
 
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(source.opened(), vec![(topic(), vec![0]); 4]);
+    assert_eq!(
+        source.opened(),
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            );
+            4
+        ]
+    );
     let gaps = source.gaps();
     assert_eq!(
         outside_backoff(&gaps, &[ms(250), ms(500), ms(1_000)]),
@@ -400,7 +512,16 @@ async fn a_watch_open_for_the_ceiling_resets_the_backoff() {
     long_lived.send(Err(SourceError::Unavailable)).unwrap();
     tokio::time::sleep(Duration::from_secs(10)).await;
 
-    assert_eq!(source.opened(), vec![(topic(), vec![0]); 5]);
+    assert_eq!(
+        source.opened(),
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            );
+            5
+        ]
+    );
     let reopened_after = source.opened_at()[4] - failed_at;
     assert!(
         (ms(125)..=ms(250)).contains(&reopened_after),
@@ -423,7 +544,16 @@ async fn a_re_sent_equal_head_does_not_reset_the_backoff() {
 
     tokio::time::sleep(Duration::from_secs(10)).await;
 
-    assert_eq!(source.opened(), vec![(topic(), vec![0]); 4]);
+    assert_eq!(
+        source.opened(),
+        vec![
+            (
+                GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+                vec![0]
+            );
+            4
+        ]
+    );
     let gaps = source.gaps();
     assert_eq!(gaps.len(), 3, "gaps: {gaps:?}");
     assert!(

@@ -1,7 +1,7 @@
 //! The order events and payload type the plain (`typed_tests`) and the transactional
 //! (`typed_tx_tests`) typed-route tests share.
 
-use gts::{GtsIdPattern, GtsInstanceId, GtsSchema, GtsTypeId};
+use gts::{GtsInstanceId, GtsSchema, GtsTypeId};
 use serde::{Deserialize, Serialize};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
@@ -31,14 +31,6 @@ impl GtsSchema for OrderPlacedV1 {
     }
 }
 
-pub(super) fn ginst(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("valid GTS instance id")
-}
-
-pub(super) fn gpat(id: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(id).expect("valid GTS pattern")
-}
-
 /// Partition 7 at `sequence`.
 pub(super) fn position_at(sequence: i64) -> StoredPosition {
     StoredPosition {
@@ -53,7 +45,7 @@ pub(super) fn position_at(sequence: i64) -> StoredPosition {
 pub(super) fn order_event(id: u128, sequence: i64, data: serde_json::Value) -> EventV1 {
     EventV1::builder_for(GtsTypeId::new(ORDER_PLACED), data)
         .id(Uuid::from_u128(id))
-        .subject_tenant(Uuid::nil())
+        .subject_tenant(Uuid::from_u128(0x7e57_0001))
         .subject("order-1")
         .subject_type_of(GtsTypeId::new("gts.x.eb.test.subject.v1~"))
         .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
@@ -111,7 +103,11 @@ pub(super) fn good_batch() -> Vec<EventV1> {
 
 /// Topic, partition and attempts of the delivery the adapter is called with.
 pub(super) fn delivery() -> Delivery {
-    Delivery::new(ginst(TOPIC), 7, 2)
+    Delivery::new(
+        GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
+        7,
+        2,
+    )
 }
 
 pub(super) fn not_yet() -> HandlerOutcome {

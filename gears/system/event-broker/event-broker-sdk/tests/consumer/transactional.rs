@@ -24,8 +24,8 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::common::{
-    SHOWCASE_SUBJECT_TYPE, TopicFixture, event_type, fixture_from_catalog, publish_json, topic,
-    topic_fixture, two_topic_fixture, wait_until,
+    SHOWCASE_SUBJECT_TYPE, TopicFixture, fixture_from_catalog, publish_json, topic_fixture,
+    two_topic_fixture, wait_until,
 };
 use super::doubles::{
     RecordingRuntimeListener, SeekFaultBroker, SharedSubjectOffsets, WarnCapture,
@@ -174,7 +174,7 @@ async fn transactional_consumer_start_paths_return_lifecycle_handles() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-single-start"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .parallelism(1)
         .offset_manager(RecordingTxOffsetManager)
         .handler(NoopTxHandler)
@@ -186,7 +186,7 @@ async fn transactional_consumer_start_paths_return_lifecycle_handles() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-batch-start"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .parallelism(1)
         .offset_manager(RecordingTxOffsetManager)
         .batch_handler(NoopTxBatchHandler)
@@ -198,12 +198,12 @@ async fn transactional_consumer_start_paths_return_lifecycle_handles() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-routed-start"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .parallelism(1)
         .offset_manager(RecordingTxOffsetManager)
         .default_handler(NoopTxHandler)
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .batch_handler(NoopTxBatchHandler)
         .start()
         .await
@@ -239,7 +239,7 @@ async fn transactional_consumer_does_not_auto_commit_when_handler_omits_commit_i
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-no-auto-commit"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .commit_mode(ConsumerCommitMode::auto(Duration::from_millis(5)))
         .offset_manager(manager)
         .handler(NoCommitTxHandler {
@@ -358,15 +358,18 @@ async fn transaction_db(name: &str) -> toolkit_db::Db {
 #[tokio::test]
 async fn a_transactionally_delivered_event_without_a_stamped_position_is_skipped() {
     let fx = topic_fixture(TOPIC, EVENT_TYPE, 1).await;
-    let unstamped = EventV1::builder_for(event_type(EVENT_TYPE), json!({}))
-        .id(Uuid::from_u128(1))
-        .subject_tenant(Uuid::nil())
-        .source("injected")
-        .subject("unstamped")
-        .subject_type_of(GtsTypeId::new(SHOWCASE_SUBJECT_TYPE))
-        .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
-        .build()
-        .unwrap();
+    let unstamped = EventV1::builder_for(
+        GtsTypeId::try_new(EVENT_TYPE).expect("valid event type GTS id"),
+        json!({}),
+    )
+    .id(Uuid::from_u128(1))
+    .subject_tenant(Uuid::nil())
+    .source("injected")
+    .subject("unstamped")
+    .subject_type_of(GtsTypeId::new(SHOWCASE_SUBJECT_TYPE))
+    .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
+    .build()
+    .unwrap();
     let faulty = SeekFaultBroker::new(fx.broker.clone(), 0, false)
         .with_stream_prefix(vec![WireFrame::Event(unstamped)]);
     let broker: Arc<dyn EventBrokerApi> = Arc::new(faulty);
@@ -384,7 +387,7 @@ async fn a_transactionally_delivered_event_without_a_stamped_position_is_skipped
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-unstamped"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(RecordingTxOffsetManager)
         .handler(recorder)
@@ -475,7 +478,7 @@ async fn a_retried_transactional_event_is_redelivered_with_the_next_attempt() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-retry-attempts"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .retry(ConsumerRetry {
             base_delay: Duration::from_millis(1),
@@ -534,7 +537,7 @@ async fn a_transactional_transport_error_on_the_stream_is_logged_before_the_rejo
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-transport-fault"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(RecordingTxOffsetManager)
         .handler(SubjectTxRecorder::default())
@@ -642,7 +645,7 @@ impl FaultRunConsumer for PlacementTxConsumer<'_> {
             .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
             .security_context(self.ctx.clone())
             .group(ConsumerGroupRef::auto_anonymous(self.group))
-            .topics([topic(TOPIC)])
+            .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
             .register_listener(listener)
             .offset_manager(RecordingTxOffsetManager)
             .handler(recorder)
@@ -907,7 +910,10 @@ async fn a_transactional_handler_sees_the_topic_of_each_delivery() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-delivery-topic"))
-        .topics([topic(ORDERS_TOPIC), topic(AUDIT_TOPIC)])
+        .topics([
+            GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id"),
+            GtsInstanceId::try_new(AUDIT_TOPIC).expect("valid topic GTS instance id"),
+        ])
         .offset_manager(RecordingTxOffsetManager)
         .handler(recorder)
         .start()
@@ -948,8 +954,16 @@ async fn a_transactional_handler_sees_the_topic_of_each_delivery() {
     assert_eq!(
         placed,
         vec![
-            (ORDER_ID, topic(ORDERS_TOPIC), 0),
-            (AUDIT_ID, topic(AUDIT_TOPIC), 0),
+            (
+                ORDER_ID,
+                GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id"),
+                0
+            ),
+            (
+                AUDIT_ID,
+                GtsInstanceId::try_new(AUDIT_TOPIC).expect("valid topic GTS instance id"),
+                0
+            ),
         ]
     );
 }
@@ -1168,12 +1182,12 @@ async fn a_typed_transactional_route_hands_the_decoded_payload_and_commits() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-route-decoded"))
-        .topics([topic(TYPED_TOPIC)])
+        .topics([GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(manager)
         .default_handler(default)
         .route()
-        .topic(topic(TYPED_TOPIC))
+        .topic(GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(TxUndecodable::Stall)
         .handler(typed)
         .start()
@@ -1222,7 +1236,7 @@ async fn an_undecodable_event_on_a_transactional_stall_route_is_retried_and_neve
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-route-stall"))
-        .topics([topic(TYPED_TOPIC)])
+        .topics([GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .retry(ConsumerRetry {
             base_delay: Duration::from_millis(1),
@@ -1231,7 +1245,7 @@ async fn an_undecodable_event_on_a_transactional_stall_route_is_retried_and_neve
         .offset_manager(manager)
         .default_handler(RawTxCommitter::new(&db))
         .route()
-        .topic(topic(TYPED_TOPIC))
+        .topic(GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(TxUndecodable::Stall)
         .handler(typed)
         .start()
@@ -1321,12 +1335,12 @@ async fn an_undecodable_event_on_a_transactional_fallback_route_goes_to_the_raw_
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-route-fallback"))
-        .topics([topic(TYPED_TOPIC)])
+        .topics([GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(manager)
         .default_handler(default)
         .route()
-        .topic(topic(TYPED_TOPIC))
+        .topic(GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(TxUndecodable::Fallback(Arc::new(fallback)))
         .handler(typed)
         .start()
@@ -1383,12 +1397,12 @@ async fn a_typed_transactional_batch_route_hands_decoded_batches_and_commits() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-batch-route"))
-        .topics([topic(TYPED_TOPIC)])
+        .topics([GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(manager)
         .default_handler(default)
         .route()
-        .topic(topic(TYPED_TOPIC))
+        .topic(GtsInstanceId::try_new(TYPED_TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(TxUndecodable::Stall)
         .batch_handler(typed)
         .start()
@@ -1534,7 +1548,7 @@ where
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous(group))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .retry(ConsumerRetry {
             base_delay: delay,
@@ -1581,9 +1595,24 @@ async fn a_transactional_consumer_whose_handler_keeps_retrying_stops_promptly() 
     assert_eq!(
         [first, second, third],
         [
-            &(topic(TOPIC), 0, 1, delay),
-            &(topic(TOPIC), 0, 2, delay),
-            &(topic(TOPIC), 0, 3, delay),
+            &(
+                GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
+                0,
+                1,
+                delay
+            ),
+            &(
+                GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
+                0,
+                2,
+                delay
+            ),
+            &(
+                GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
+                0,
+                3,
+                delay
+            ),
         ]
     );
 }
@@ -1608,7 +1637,12 @@ async fn stop_during_a_long_backoff(group: &str, answer: TxRetryAnswer) {
     );
     assert_eq!(
         retries_scheduled(&runtime_events),
-        vec![(topic(TOPIC), 0, 1, delay)]
+        vec![(
+            GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"),
+            0,
+            1,
+            delay
+        )]
     );
 }
 

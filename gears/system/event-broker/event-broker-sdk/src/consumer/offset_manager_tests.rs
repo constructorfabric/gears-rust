@@ -2,10 +2,10 @@ use crate::sequence::Sequence;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use toolkit_gts::GTS_ID_PREFIX;
 
 use gts::GtsInstanceId;
 use sea_orm::{ConnectionTrait, Database, Statement};
+use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 use super::{
@@ -29,13 +29,6 @@ fn group(name: &str) -> ConsumerGroupId {
         other => panic!("no fixed group id for {other:?}"),
     };
     ConsumerGroupId::new(Uuid::from_u128(n))
-}
-
-fn topic(name: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(&format!(
-        "{GTS_ID_PREFIX}cf.test.events.topic.v1~cf.test.events.{name}.v1"
-    ))
-    .expect("valid GTS instance id")
 }
 
 async fn db_with_offsets_table() -> (sea_orm::DatabaseConnection, toolkit_db::Db) {
@@ -68,7 +61,14 @@ async fn local_db_load_position_returns_fallback_when_no_row_exists() {
     let manager = LocalDbOffsetManager::new(db, Fallback::Latest);
 
     let pos = manager
-        .load_position(&group("billing"), &topic("orders"), 0)
+        .load_position(
+            &group("billing"),
+            &GtsInstanceId::try_new(gts_id!(
+                "gts.cf.test.events.topic.v1~cf.test.events.orders.v1"
+            ))
+            .expect("valid GTS instance id"),
+            0,
+        )
         .await
         .expect("load position");
 
@@ -78,7 +78,10 @@ async fn local_db_load_position_returns_fallback_when_no_row_exists() {
 #[tokio::test]
 async fn local_db_load_position_uses_override_before_fallback() {
     let (_raw, db) = db_with_offsets_table().await;
-    let orders = topic("orders");
+    let orders = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.test.events.topic.v1~cf.test.events.orders.v1"
+    ))
+    .expect("valid GTS instance id");
     let manager = LocalDbOffsetManager::new(db, Fallback::Earliest)
         .with_overrides([((orders.clone(), 2), Sequence::assigned(41))]);
 
@@ -95,7 +98,10 @@ async fn local_db_commit_in_tx_upserts_and_load_reads_committed_row() {
     let (_raw, db) = db_with_offsets_table().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = group("billing");
-    let topic = topic("orders");
+    let topic = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.test.events.topic.v1~cf.test.events.orders.v1"
+    ))
+    .expect("valid GTS instance id");
     let tx_topic = topic.clone();
     let tx_manager = manager.clone();
 
@@ -124,7 +130,10 @@ async fn local_db_commit_in_tx_rollback_does_not_advance_position() {
     let (_raw, db) = db_with_offsets_table().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = group("billing");
-    let topic = topic("payments");
+    let topic = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.test.events.topic.v1~cf.test.events.payments.v1"
+    ))
+    .expect("valid GTS instance id");
     let tx_topic = topic.clone();
     let tx_manager = manager.clone();
 
@@ -157,8 +166,14 @@ async fn local_db_key_isolates_groups_topics_and_partitions() {
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Latest));
     let group_a = group("a");
     let group_b = group("b");
-    let topic_a = topic("orders");
-    let topic_b = topic("orders_archive");
+    let topic_a = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.test.events.topic.v1~cf.test.events.orders.v1"
+    ))
+    .expect("valid GTS instance id");
+    let topic_b = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.test.events.topic.v1~cf.test.events.orders_archive.v1"
+    ))
+    .expect("valid GTS instance id");
     let (tx_topic_a, tx_topic_b) = (topic_a.clone(), topic_b.clone());
     let tx_manager = manager.clone();
 
@@ -221,7 +236,14 @@ async fn local_db_load_position_preserves_db_failure_source() {
 
     let manager = LocalDbOffsetManager::new(db, Fallback::Earliest);
     let err = manager
-        .load_position(&ConsumerGroupId::new(Uuid::new_v4()), &topic("missing"), 0)
+        .load_position(
+            &ConsumerGroupId::new(Uuid::new_v4()),
+            &GtsInstanceId::try_new(gts_id!(
+                "gts.cf.test.events.topic.v1~cf.test.events.missing.v1"
+            ))
+            .expect("valid GTS instance id"),
+            0,
+        )
         .await
         .expect_err("missing table should fail");
 
@@ -235,7 +257,10 @@ async fn an_offset_is_stored_under_its_topics_gts_id() {
     let (raw, db) = db_with_offsets_table().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Latest));
     let group = group("billing");
-    let orders = topic("orders");
+    let orders = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.test.events.topic.v1~cf.test.events.orders.v1"
+    ))
+    .expect("valid GTS instance id");
     let tx_orders = orders.clone();
     let tx_manager = manager.clone();
 
@@ -294,7 +319,14 @@ async fn an_offset_is_stored_under_its_topics_gts_id() {
     );
     assert_eq!(
         manager
-            .load_position(&group, &topic("payments"), 0)
+            .load_position(
+                &group,
+                &GtsInstanceId::try_new(gts_id!(
+                    "gts.cf.test.events.topic.v1~cf.test.events.payments.v1"
+                ))
+                .expect("valid GTS instance id"),
+                0
+            )
             .await
             .unwrap(),
         Position::Latest

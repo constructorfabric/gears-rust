@@ -18,6 +18,7 @@ use event_broker_sdk::{
 };
 use reports_sdk::{ReportCompleted, ReportReady, ReportRequested};
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 use uuid::{Uuid, uuid};
 
 use super::{
@@ -32,7 +33,7 @@ const R: &str = ReportReady::EVENT_TYPE_ID;
 const C: &str = ReportCompleted::EVENT_TYPE_ID;
 
 /// Another topic of the same family, which the policy does not name.
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.other.events.v1";
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.other.events.v1");
 
 /// The `supported_properties` of every broker resource but the consume one.
 const OWNER_TENANT_ONLY: &[&str] = &["owner_tenant_id"];
@@ -345,7 +346,8 @@ async fn answer(request: EvaluationRequest) -> Value {
 }
 
 /// An anonymous consumer group's id.
-const GROUP_ID: &str = "gts.cf.core.events.consumer_group.v1~3f2b6c1e-8d4a-4f7b-9c2e-1a5d7e9b0c41";
+const GROUP_ID: &str =
+    gts_id!("gts.cf.core.events.consumer_group.v1~3f2b6c1e-8d4a-4f7b-9c2e-1a5d7e9b0c41");
 
 #[tokio::test]
 async fn the_tenant_gate_admits_only_the_callers_own_tenant() {

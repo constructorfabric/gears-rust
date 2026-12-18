@@ -17,6 +17,7 @@ use serde_json::json;
 use toolkit_security::pep_properties;
 use uuid::Uuid;
 
+use crate::api::rest::handlers::ingest::dto::PublishEventRequest;
 use crate::domain::error::{DomainError, ErrorCode};
 use crate::domain::ingest::{ProducerMode, ProducerRegistrationInput, PublishRequest};
 use crate::test_support::{
@@ -881,34 +882,44 @@ async fn publish_event_readonly_field_rejected_via_deny_unknown_fields() {
     // parses the body itself and reports the deserialize failure as a `400`
     // `InvalidBody` (a producer request to fix) rather than the `422` axum's
     // `Json` extractor would emit - `422` is reserved for payload-schema
-    // violations decided later against the event type's `data_schema`.
+    // violations decided later against the event type's `data_schema`. The
+    // body is sent as written, so the reported column is the byte offset just
+    // past the key's closing quote.
     let resp = harness
         .api_v1()
         .post_events()
-        .with_body(Json(&json!({
-            "id": Uuid::new_v4(),
-            "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
-            "subject_tenant": Uuid::new_v4(),
-            "source": "test-publish_event_readonly_field_rejected_via_deny_unknown_fields",
-            "subject": "s-publish_event_readonly_field_rejected_via_deny_unknown_fields",
-            "subject_type": "gts.x.eb.t1.subject.v1~",
-            "occurred_at": Utc::now().to_rfc3339(),
-            "sequence": 1,
-        })))
+        .with_header(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )
+        .with_body(
+            r#"{"id":"00000000-0000-0000-0000-00000000b801","type":"gts.cf.core.events.event.v1~x.eb.t1.foo.v1~","subject_tenant":"00000000-0000-0000-0000-00000000b802","source":"test-readonly-field","subject":"s-readonly-field","subject_type":"gts.x.eb.t1.subject.v1~","occurred_at":"2026-11-13T00:00:00Z","sequence":1}"#,
+        )
         .send()
         .await;
 
     resp.assert_status(400);
-    let body = resp.json();
     assert_eq!(
-        body["type"],
-        json!("gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~")
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidBody: invalid JSON body: unknown field `sequence`, expected one \
+                       of `id`, `type`, `subject_tenant`, `source`, `subject`, `subject_type`, \
+                       `subject_owner`, `occurred_at`, `trace_parent`, `data`, `meta` at line 1 \
+                       column 302",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "format": "InvalidBody: invalid JSON body: unknown field `sequence`, expected \
+                           one of `id`, `type`, `subject_tenant`, `source`, `subject`, \
+                           `subject_type`, `subject_owner`, `occurred_at`, `trace_parent`, \
+                           `data`, `meta` at line 1 column 302",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
-    assert!(
-        body["detail"].as_str().unwrap().starts_with("InvalidBody:"),
-        "detail must start with 'InvalidBody:', got: {}",
-        body["detail"]
-    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 /// A `meta` naming `producer_id`, a key `meta` does not declare (it names the
@@ -1578,6 +1589,7 @@ async fn publish_batch_mixed_topics_returns_400() {
             },
         })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
@@ -1628,6 +1640,7 @@ async fn publish_batch_too_large_returns_413() {
             },
         })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
@@ -3399,9 +3412,10 @@ async fn publish_batch_aborts_on_an_unauthorized_event() {
     let requests = vec![
         PublishRequest {
             id: Uuid::new_v4(),
-            r#type: crate::test_support::event_type_id(
-                "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
-            ),
+            r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+                "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"
+            ))
+            .expect("valid GTS type id"),
             subject_tenant: Uuid::new_v4(),
             source: "test".to_owned(),
             subject: "s1".to_owned(),
@@ -3414,9 +3428,10 @@ async fn publish_batch_aborts_on_an_unauthorized_event() {
         },
         PublishRequest {
             id: Uuid::new_v4(),
-            r#type: crate::test_support::event_type_id(
-                "gts.cf.core.events.event.v1~x.eb.t1.bar.v1~",
-            ),
+            r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+                "gts.cf.core.events.event.v1~x.eb.t1.bar.v1~"
+            ))
+            .expect("valid GTS type id"),
             subject_tenant: Uuid::new_v4(),
             source: "test".to_owned(),
             subject: "s1".to_owned(),
@@ -3516,9 +3531,20 @@ async fn publish_event_with_nothing_registered_returns_404_event_type_not_found(
     // `TopicNotFound`: the request names no topic of its own to miss on.
     resp.assert_status(404);
     assert_eq!(
-        resp.json()["context"]["resource_type"],
-        json!("gts.cf.core.events.event_type.v1~")
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "event type 'gts.cf.core.events.event.v1~x.eb.t1.unregistered.v1~' is not registered",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "resource_name": "gts.cf.core.events.event.v1~x.eb.t1.unregistered.v1~",
+                "resource_type": "gts.cf.core.events.event_type.v1~",
+            },
+        })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
@@ -3551,19 +3577,25 @@ async fn publish_event_malformed_subject_type_returns_400() {
         .await;
 
     resp.assert_status(400);
-    let body = resp.json();
     assert_eq!(
-        body["type"],
-        json!("gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~")
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSubjectType: subject_type must be a valid GTS id",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type must be a valid GTS id",
+                    "reason": "invalid_subject_type",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("InvalidSubjectType:"),
-        "detail must start with 'InvalidSubjectType:', got: {}",
-        body["detail"]
-    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 /// One producer cannot choose grouping per message: the field is gone from the
@@ -3592,30 +3624,38 @@ async fn publish_event_carrying_a_partition_key_is_refused() {
     let resp = harness
         .api_v1()
         .post_events()
-        .with_body(Json(&json!({
-            "id": Uuid::new_v4(),
-            "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
-            "subject_tenant": Uuid::new_v4(),
-            "source": "test-publish_event_carrying_a_partition_key_is_refused",
-            "subject": "s-publish_event_carrying_a_partition_key_is_refused",
-            "subject_type": "gts.x.eb.t1.subject.v1~",
-            "occurred_at": Utc::now().to_rfc3339(),
-            "partition_key": "chosen-by-the-publisher",
-        })))
+        .with_header(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )
+        .with_body(
+            r#"{"id":"00000000-0000-0000-0000-00000000b811","type":"gts.cf.core.events.event.v1~x.eb.t1.foo.v1~","subject_tenant":"00000000-0000-0000-0000-00000000b812","source":"test-partition-key","subject":"s-partition-key","subject_type":"gts.x.eb.t1.subject.v1~","occurred_at":"2026-11-13T00:00:00Z","partition_key":"chosen-by-the-publisher"}"#,
+        )
         .send()
         .await;
 
     resp.assert_status(400);
-    let body = resp.json();
     assert_eq!(
-        body["type"],
-        json!("gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~")
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidBody: invalid JSON body: unknown field `partition_key`, expected \
+                       one of `id`, `type`, `subject_tenant`, `source`, `subject`, \
+                       `subject_type`, `subject_owner`, `occurred_at`, `trace_parent`, `data`, \
+                       `meta` at line 1 column 305",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "format": "InvalidBody: invalid JSON body: unknown field `partition_key`, \
+                           expected one of `id`, `type`, `subject_tenant`, `source`, `subject`, \
+                           `subject_type`, `subject_owner`, `occurred_at`, `trace_parent`, \
+                           `data`, `meta` at line 1 column 305",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
-    assert!(
-        body["detail"].as_str().unwrap().starts_with("InvalidBody:"),
-        "detail must start with 'InvalidBody:', got: {}",
-        body["detail"]
-    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 /// The event's own type is a GTS **type** identifier: a concrete event type is
@@ -3797,6 +3837,61 @@ async fn a_batch_with_one_malformed_trace_parent_is_rejected_whole() {
     );
 }
 
+#[tokio::test]
+async fn a_batch_with_one_mis_encoded_source_is_rejected_whole() {
+    let harness = run_rules_harness().await;
+    let tenant_id = Uuid::from_u128(0x7e7a_1210);
+
+    let resp = harness
+        .api_v1()
+        .post_events_batch()
+        .with_body(Json(&json!({
+            "events": [
+                {
+                    "id": Uuid::from_u128(0xe000_1210),
+                    "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+                    "subject_tenant": tenant_id,
+                    "source": "order-service",
+                    "subject": "order-42",
+                    "subject_type": "gts.x.eb.t1.subject.v1~",
+                    "occurred_at": "2026-05-29T10:10:00Z",
+                },
+                {
+                    "id": Uuid::from_u128(0xe000_1211),
+                    "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+                    "subject_tenant": tenant_id,
+                    "source": "orders\u{1}service",
+                    "subject": "order-42",
+                    "subject_type": "gts.x.eb.t1.subject.v1~",
+                    "occurred_at": "2026-05-29T10:10:01Z",
+                },
+            ],
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(400);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events:batch",
+            "context": {
+                "field_violations": [{
+                    "field": "source",
+                    "description": "must contain only printable ASCII (0x20-0x7E)",
+                    "reason": "ascii_only",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
+}
+
 /// The type is well-formed but unregistered, which alone answers `404`: the
 /// envelope's format is checked before the type is looked up.
 #[tokio::test]
@@ -3850,6 +3945,82 @@ async fn a_malformed_trace_parent_is_rejected_before_the_type_is_looked_up() {
         .await,
         vec![sentinel],
         "a rejected publish stores nothing"
+    );
+}
+
+/// A `subject_type` that is not a GTS id at all is refused in the DTO
+/// conversion itself, like every other envelope value: the id's syntax is a
+/// property of the field, not of the event type it is checked against.
+#[test]
+fn a_publish_body_with_a_subject_type_that_is_not_a_gts_type_id_is_refused_at_the_dto() {
+    let body: PublishEventRequest = serde_json::from_value(json!({
+        "id": Uuid::from_u128(0xe000_1301),
+        "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+        "subject_tenant": Uuid::from_u128(0x7e7a_1301),
+        "source": "test-a_publish_body_with_a_subject_type_that_is_not_a_gts_type_id",
+        "subject": "s-a_publish_body_with_a_subject_type_that_is_not_a_gts_type_id",
+        "subject_type": "abc",
+        "occurred_at": "2026-05-29T10:10:00Z",
+    }))
+    .expect("the body parses");
+
+    let Err(DomainError::Validation { code, message }) = PublishRequest::try_from(body) else {
+        panic!("expected the dto conversion to refuse a non-GTS-id subject_type");
+    };
+    assert_eq!(
+        (code, message.as_str()),
+        (
+            ErrorCode::InvalidSubjectType,
+            "subject_type must be a valid GTS id"
+        )
+    );
+}
+
+/// The `subject_type` id syntax is an envelope check, so it is answered before
+/// the event type is looked up - the same order a malformed `trace_parent`
+/// gets (`a_malformed_trace_parent_is_rejected_before_the_type_is_looked_up`).
+#[tokio::test]
+async fn a_malformed_subject_type_is_answered_400_before_an_unknown_event_type_404() {
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .build()
+        .await;
+
+    let resp = harness
+        .api_v1()
+        .post_events()
+        .with_body(Json(&json!({
+            "id": Uuid::from_u128(0xe000_1302),
+            "type": "gts.cf.core.events.event.v1~x.eb.t1.unregistered.v1~",
+            "subject_tenant": Uuid::from_u128(0x7e7a_1302),
+            "source": "test-a_malformed_subject_type_is_answered_400_before_an_unknown_event_type_404",
+            "subject": "s-a_malformed_subject_type_is_answered_400_before_an_unknown_event_type_404",
+            "subject_type": "abc",
+            "occurred_at": "2026-05-29T10:10:00Z",
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(400);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSubjectType: subject_type must be a valid GTS id",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type must be a valid GTS id",
+                    "reason": "invalid_subject_type",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
 }
 
@@ -4001,15 +4172,27 @@ async fn publish_event_instance_shaped_subject_type_returns_400() {
         .await;
 
     resp.assert_status(400);
-    let body = resp.json();
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("InvalidSubjectType:"),
-        "detail must start with 'InvalidSubjectType:', got: {}",
-        body["detail"]
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSubjectType: subject_type must be a GTS type id (trailing '~') - \
+                       subject_type names a kind of entity, not one instance of it",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type must be a GTS type id (trailing '~') - \
+                                    subject_type names a kind of entity, not one instance of it",
+                    "reason": "invalid_subject_type",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
@@ -4112,15 +4295,29 @@ async fn publish_event_subject_type_wildcard_wrong_prefix_returns_400() {
         .await;
 
     resp.assert_status(400);
-    let body = resp.json();
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("SubjectTypeNotAllowed:"),
-        "detail must start with 'SubjectTypeNotAllowed:', got: {}",
-        body["detail"]
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "SubjectTypeNotAllowed: subject_type is not in \
+                       event type 'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s \
+                       allowed_subject_types",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type is not in event type \
+                                    'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s \
+                                    allowed_subject_types",
+                    "reason": "subject_type_not_allowed",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
@@ -4195,13 +4392,17 @@ async fn publish_event_subject_type_not_allowed_returns_400() {
             "title": "Invalid Argument",
             "status": 400,
             "detail": "SubjectTypeNotAllowed: subject_type is not in \
-                       event type 'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~''s \
+                       event type 'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s \
                        allowed_subject_types",
             "instance": "/event-broker/v1/events",
             "context": {
-                "format": "SubjectTypeNotAllowed: subject_type is not \
-                           in event type 'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~''s \
-                           allowed_subject_types",
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type is not in event type \
+                                    'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s \
+                                    allowed_subject_types",
+                    "reason": "subject_type_not_allowed",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })
@@ -4252,7 +4453,11 @@ async fn publish_event_with_a_nil_tenant_returns_400() {
             "detail": "InvalidTenant: event 0: the event's tenant must not be the nil UUID",
             "instance": "/event-broker/v1/events",
             "context": {
-                "format": "InvalidTenant: event 0: the event's tenant must not be the nil UUID",
+                "field_violations": [{
+                    "field": "subject_tenant",
+                    "description": "event 0: the event's tenant must not be the nil UUID",
+                    "reason": "invalid_tenant",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })
@@ -4328,7 +4533,11 @@ async fn publish_batch_with_a_nil_tenant_event_returns_400() {
             "detail": "InvalidTenant: event 1: the event's tenant must not be the nil UUID",
             "instance": "/event-broker/v1/events:batch",
             "context": {
-                "format": "InvalidTenant: event 1: the event's tenant must not be the nil UUID",
+                "field_violations": [{
+                    "field": "subject_tenant",
+                    "description": "event 1: the event's tenant must not be the nil UUID",
+                    "reason": "invalid_tenant",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })
@@ -4366,19 +4575,38 @@ async fn publish_event_empty_allowed_subject_types_rejects_everything() {
         .await;
 
     resp.assert_status(400);
-    let body = resp.json();
-    assert!(
-        body["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("SubjectTypeNotAllowed:"),
-        "detail must start with 'SubjectTypeNotAllowed:', got: {}",
-        body["detail"]
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "SubjectTypeNotAllowed: subject_type is not in \
+                       event type 'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s \
+                       allowed_subject_types",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type is not in event type \
+                                    'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s \
+                                    allowed_subject_types",
+                    "reason": "subject_type_not_allowed",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
+// Format checks for all envelope fields come first: a `subject_type` that is
+// not a valid GTS id is answered `400` before the event type is looked up,
+// before authorization, and before subject-type membership. The type lookup,
+// authorization and membership follow, so a correct-form `subject_type` may
+// still be refused by the event type's `allowed_subject_types`.
 #[tokio::test]
-async fn publish_event_unregistered_event_type_short_circuits_subject_type_check() {
+async fn a_malformed_subject_type_is_answered_before_an_unknown_event_type() {
     let harness = EventBrokerHarness::builder()
         .with_type_registry(StaticTypesRegistry::of(json!([
             { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
@@ -4390,25 +4618,38 @@ async fn publish_event_unregistered_event_type_short_circuits_subject_type_check
         .api_v1()
         .post_events()
         .with_body(Json(&json!({
-            "id": Uuid::new_v4(),
+            "id": Uuid::from_u128(0xe000_1303),
             "type": "gts.cf.core.events.event.v1~x.eb.t1.unregistered.v1~",
-            "subject_tenant": Uuid::new_v4(),
-            "source": "test-publish_event_unregistered_event_type_short_circuits_subject_type_check",
-            "subject": "s-publish_event_unregistered_event_type_short_circuits_subject_type_check",
-            // Malformed - would also fail the subject-type check if it were
-            // ever reached. It must not be: event-type lookup (step 4) runs
-            // before subject-type membership (step 5).
+            "subject_tenant": Uuid::from_u128(0x7e7a_1303),
+            "source": "test-a_malformed_subject_type_is_answered_before_an_unknown_event_type",
+            "subject": "s-a_malformed_subject_type_is_answered_before_an_unknown_event_type",
+            // Malformed - it would also fail the subject-type membership check
+            // if that were reached. The format refusal answers first, even
+            // though the event type is unregistered.
             "subject_type": "not-a-gts-id",
-            "occurred_at": Utc::now().to_rfc3339(),
+            "occurred_at": "2026-05-29T10:10:00Z",
         })))
         .send()
         .await;
 
-    resp.assert_status(404);
-    let body = resp.json();
+    resp.assert_status(400);
     assert_eq!(
-        body["context"]["resource_type"],
-        json!("gts.cf.core.events.event_type.v1~")
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSubjectType: subject_type must be a valid GTS id",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type must be a valid GTS id",
+                    "reason": "invalid_subject_type",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
 }
 
@@ -4416,24 +4657,6 @@ async fn publish_event_unregistered_event_type_short_circuits_subject_type_check
 //
 // The validation pipeline puts schema-level field checks ahead of event-type
 // lookup, so these run before the type is resolved.
-
-fn envelope_violation(field: &str, description: &str, reason: &str) -> serde_json::Value {
-    json!({
-        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
-        "title": "Invalid Argument",
-        "status": 400,
-        "detail": "Request validation failed",
-        "instance": "/event-broker/v1/events",
-        "context": {
-            "field_violations": [{
-                "field": field,
-                "description": description,
-                "reason": reason,
-            }],
-            "resource_type": "gts.cf.core.events.request.v1~",
-        },
-    })
-}
 
 #[tokio::test]
 async fn publish_event_rejects_a_non_printable_source() {
@@ -4457,19 +4680,30 @@ async fn publish_event_rejects_a_non_printable_source() {
     resp.assert_status(400);
     assert_eq!(
         resp.json(),
-        envelope_violation(
-            "source",
-            "must contain only printable ASCII (0x20-0x7E)",
-            "ascii_only",
-        )
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "source",
+                    "description": "must contain only printable ASCII (0x20-0x7E)",
+                    "reason": "ascii_only",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
-async fn publish_event_rejects_an_over_length_subject() {
+async fn publish_event_rejects_an_empty_and_an_over_length_subject() {
     let harness = EventBrokerHarness::builder().build().await;
 
-    let resp = harness
+    let over_length = harness
         .api_v1()
         .post_events()
         .with_body(Json(&json!({
@@ -4484,15 +4718,182 @@ async fn publish_event_rejects_an_over_length_subject() {
         .send()
         .await;
 
+    over_length.assert_status(400);
+    assert_eq!(
+        over_length.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject",
+                    "description": "must be 1-1024 bytes, got 1025",
+                    "reason": "field_too_long",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+
+    // The min end of the same rule: an empty `subject` is refused with the
+    // same shape, reporting the length it got.
+    let empty = harness
+        .api_v1()
+        .post_events()
+        .with_body(Json(&json!({
+            "id": Uuid::new_v4(),
+            "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+            "subject_tenant": Uuid::new_v4(),
+            "source": "orders-service",
+            "subject": "",
+            "subject_type": "gts.x.eb.t1.subject.v1~",
+            "occurred_at": Utc::now().to_rfc3339(),
+        })))
+        .send()
+        .await;
+
+    empty.assert_status(400);
+    assert_eq!(
+        empty.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject",
+                    "description": "must be 1-1024 bytes, got 0",
+                    "reason": "field_too_long",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
+}
+
+#[tokio::test]
+async fn publish_event_rejects_an_empty_and_an_over_length_source() {
+    let harness = EventBrokerHarness::builder().build().await;
+
+    let over_length = harness
+        .api_v1()
+        .post_events()
+        .with_body(Json(&json!({
+            "id": Uuid::new_v4(),
+            "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+            "subject_tenant": Uuid::new_v4(),
+            "source": "o".repeat(257),
+            "subject": "s1",
+            "subject_type": "gts.x.eb.t1.subject.v1~",
+            "occurred_at": Utc::now().to_rfc3339(),
+        })))
+        .send()
+        .await;
+
+    over_length.assert_status(400);
+    assert_eq!(
+        over_length.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "source",
+                    "description": "must be 1-256 bytes, got 257",
+                    "reason": "field_too_long",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+
+    // The min end of the same rule: an empty `source` is refused with the
+    // same shape, reporting the length it got.
+    let empty = harness
+        .api_v1()
+        .post_events()
+        .with_body(Json(&json!({
+            "id": Uuid::new_v4(),
+            "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+            "subject_tenant": Uuid::new_v4(),
+            "source": "",
+            "subject": "s1",
+            "subject_type": "gts.x.eb.t1.subject.v1~",
+            "occurred_at": Utc::now().to_rfc3339(),
+        })))
+        .send()
+        .await;
+
+    empty.assert_status(400);
+    assert_eq!(
+        empty.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "source",
+                    "description": "must be 1-256 bytes, got 0",
+                    "reason": "field_too_long",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
+}
+
+#[tokio::test]
+async fn publish_event_rejects_a_non_printable_subject() {
+    let harness = EventBrokerHarness::builder().build().await;
+
+    let resp = harness
+        .api_v1()
+        .post_events()
+        .with_body(Json(&json!({
+            "id": Uuid::new_v4(),
+            "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+            "subject_tenant": Uuid::new_v4(),
+            "source": "orders-service",
+            "subject": "order\u{1}42",
+            "subject_type": "gts.x.eb.t1.subject.v1~",
+            "occurred_at": Utc::now().to_rfc3339(),
+        })))
+        .send()
+        .await;
+
     resp.assert_status(400);
     assert_eq!(
         resp.json(),
-        envelope_violation(
-            "subject",
-            "must be 1-1024 bytes, got 1025",
-            "field_too_long"
-        )
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject",
+                    "description": "must contain only printable ASCII (0x20-0x7E)",
+                    "reason": "ascii_only",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 #[tokio::test]
@@ -4540,12 +4941,25 @@ async fn publish_event_envelope_encoding_is_checked_before_event_type_lookup() {
     resp.assert_status(400);
     assert_eq!(
         resp.json(),
-        envelope_violation(
-            "source",
-            "must contain only printable ASCII (0x20-0x7E)",
-            "ascii_only",
-        )
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "source",
+                    "description": "must contain only printable ASCII (0x20-0x7E)",
+                    "reason": "ascii_only",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
     );
+    // Neither publish wrote anything: the control failed on the lookup, the
+    // mis-encoded one on the envelope check.
+    assert_eq!(harness.outbox_bodies().await, 0, "nothing is enqueued");
 }
 
 /// A type grant in another tenant must not enqueue or advance producer state.
@@ -4571,9 +4985,10 @@ async fn tenant_scoped_produce_denial_has_no_persistence_side_effects() {
             harness.security_context(),
             PublishRequest {
                 id: Uuid::new_v4(),
-                r#type: crate::test_support::event_type_id(
-                    "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
-                ),
+                r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+                    "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"
+                ))
+                .expect("valid GTS type id"),
                 subject_tenant: target,
                 source: "denied".to_owned(),
                 subject: "s".to_owned(),
@@ -5823,7 +6238,6 @@ async fn a_version_only_meta_is_admitted_as_an_event_without_meta() {
                 "subject": "order-1",
                 "subject_type": "gts.x.eb.t1.subject.v1~",
                 "occurred_at": "2026-05-29T10:40:00Z",
-                "trace_parent": null,
                 "data": null,
                 "meta": null,
                 "ingest": { "tenant": caller.subject_tenant_id(), "actor": caller.subject_id() },
@@ -5840,7 +6254,6 @@ async fn a_version_only_meta_is_admitted_as_an_event_without_meta() {
                 "subject": "order-2",
                 "subject_type": "gts.x.eb.t1.subject.v1~",
                 "occurred_at": "2026-05-29T10:40:00Z",
-                "trace_parent": null,
                 "data": null,
                 "meta": null,
                 "ingest": { "tenant": caller.subject_tenant_id(), "actor": caller.subject_id() },
@@ -6151,7 +6564,10 @@ async fn an_anonymous_publish_carries_no_ingest_stamp() {
     let harness = run_rules_harness().await;
     let request = |id: u128| PublishRequest {
         id: Uuid::from_u128(id),
-        r#type: crate::test_support::event_type_id("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"),
+        r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+            "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"
+        ))
+        .expect("valid GTS type id"),
         subject_tenant: Uuid::from_u128(0x7e7a_5b00),
         source: "test-anonymous-stamp".to_owned(),
         subject: "s-anonymous-stamp".to_owned(),
@@ -6240,7 +6656,11 @@ async fn publish_event_with_a_nil_owner_returns_400() {
             "detail": "InvalidSubjectOwner: event 0: the event's owner must not be the nil UUID",
             "instance": "/event-broker/v1/events",
             "context": {
-                "format": "InvalidSubjectOwner: event 0: the event's owner must not be the nil UUID",
+                "field_violations": [{
+                    "field": "subject_owner",
+                    "description": "event 0: the event's owner must not be the nil UUID",
+                    "reason": "invalid_subject_owner",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })

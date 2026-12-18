@@ -529,8 +529,6 @@ async def test_exact_selector_delivers_only_its_type(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -733,8 +731,6 @@ async def test_base_selector_delivers_its_derived_types(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -935,8 +931,6 @@ async def test_selector_delivers_types_two_levels_below_it(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -1140,8 +1134,6 @@ async def test_derived_selector_delivers_neither_its_base_nor_a_sibling(api, tes
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -1342,8 +1334,6 @@ async def test_prefix_wildcard_delivers_only_types_under_it(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -1552,8 +1542,6 @@ async def test_selector_matching_no_type_delivers_nothing(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -1753,8 +1741,6 @@ async def test_event_matched_by_two_selectors_is_delivered_once(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -1939,8 +1925,6 @@ async def test_derived_type_denied_by_scope_is_not_delivered(_scoped_api):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": None,
                 "partition": 0,
                 "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
@@ -2204,8 +2188,6 @@ async def test_type_admitted_after_join_and_denied_is_not_delivered(denied_admis
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": None,
                 "partition": 0,
                 "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
@@ -2413,8 +2395,6 @@ async def test_base_subject_type_selector_delivers_derived_subjects(api, test_en
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -2620,8 +2600,6 @@ async def test_trailing_wildcard_subject_selector_delivers_only_its_prefix(api, 
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -2831,8 +2809,6 @@ async def test_subject_selector_matching_no_subject_delivers_nothing(api, test_e
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],

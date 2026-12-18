@@ -57,9 +57,10 @@ fn event(sequence: i64) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(
-            "gts.cf.core.events.event.v1~x.eb.o.created.v1~",
-        ),
+        r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+            "gts.cf.core.events.event.v1~x.eb.o.created.v1~"
+        ))
+        .expect("valid GTS type id"),
         topic: GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1")
             .expect("static gts id is valid"),
         subject_tenant: Uuid::nil(),

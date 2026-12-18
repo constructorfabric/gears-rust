@@ -1,6 +1,6 @@
 use crate::sequence::Sequence;
 use std::time::Duration;
-use toolkit_gts::{GTS_ID_PREFIX, gts_id};
+use toolkit_gts::gts_id;
 
 use uuid::Uuid;
 
@@ -9,14 +9,6 @@ use crate::error::EventBrokerError;
 use crate::gts::{EventV1, StoredPosition};
 use crate::ids::{ConsumerGroupId, EventTypeId};
 use gts::{GtsIdPattern, GtsInstanceId};
-
-fn ginst(id: impl AsRef<str>) -> GtsInstanceId {
-    GtsInstanceId::try_new(id.as_ref()).expect("valid GTS instance id")
-}
-
-fn gpat(id: impl AsRef<str>) -> GtsIdPattern {
-    GtsIdPattern::try_new(id.as_ref()).expect("valid GTS pattern")
-}
 
 struct NoSecurityContextHandler;
 
@@ -79,7 +71,7 @@ fn stamped_event(offset: i64) -> EventV1 {
         serde_json::json!({ "order_id": "order-1" }),
     )
     .id(Uuid::from_u128(u128::try_from(offset).unwrap()))
-    .subject_tenant(Uuid::nil())
+    .subject_tenant(Uuid::from_u128(0x7e57_0001))
     .subject("order-1")
     .subject_type_of(gts::GtsTypeId::new("gts.x.eb.test.subject.v1~"))
     .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
@@ -97,7 +89,11 @@ fn dead_letter_record_exposes_context_fields_for_diagnosis_and_replay() {
     let consumer_group = ConsumerGroupId::new(Uuid::from_u128(0x7e57_0001));
     let topic = gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1");
     let raw = stamped_event(42);
-    let delivery = Delivery::new(ginst(topic), 3, 1);
+    let delivery = Delivery::new(
+        GtsInstanceId::try_new(topic).expect("valid GTS instance id"),
+        3,
+        1,
+    );
 
     let record = crate::dlq::DeadLetterRecord::builder(&raw, &delivery, "schema mismatch")
         .consumer_group(consumer_group)
@@ -124,7 +120,8 @@ fn an_event_batch_prints_its_length_not_its_events() {
 
 #[test]
 fn a_delivery_reads_back_its_topic_partition_and_attempts() {
-    let topic = ginst(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"));
+    let topic = GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+        .expect("valid GTS instance id");
 
     let delivery = Delivery::new(topic.clone(), 7, 3);
 
@@ -146,16 +143,17 @@ fn consumer_group_ref_converts_from_resolved_id() {
 #[test]
 fn subscription_interest_builder_keeps_types_and_filter_per_topic() {
     let interest = SubscriptionInterest::builder()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
         .types([
-            gpat(gts_id!(
+            GtsIdPattern::try_new(gts_id!(
                 "cf.core.events.event.v1~example.orders.order_created.x.v1~"
-            )),
-            gpat(format!(
-                "{GTS_ID_PREFIX}cf.core.events.event.v1~example.orders.*"
-            )),
+            ))
+            .expect("valid GTS pattern"),
+            GtsIdPattern::try_new(gts_id!("cf.core.events.event.v1~example.orders.*"))
+                .expect("valid GTS pattern"),
         ])
         .filter(SubscriptionFilterRef::cel("tenant_id == $tenant_id"))
         .build()
@@ -175,9 +173,10 @@ fn subscription_interest_builder_keeps_types_and_filter_per_topic() {
 #[test]
 fn subscription_interest_builder_rejects_missing_required_fields() {
     let missing_topic = SubscriptionInterest::builder()
-        .types([gpat(format!(
-            "{GTS_ID_PREFIX}cf.core.events.event.v1~example.orders.*"
-        ))])
+        .types([
+            GtsIdPattern::try_new(gts_id!("cf.core.events.event.v1~example.orders.*"))
+                .expect("valid GTS pattern"),
+        ])
         .build()
         .expect_err("topic is required");
     assert!(matches!(
@@ -186,9 +185,10 @@ fn subscription_interest_builder_rejects_missing_required_fields() {
     ));
 
     let missing_types = SubscriptionInterest::builder()
-        .topic(ginst(gts_id!(
-            "cf.core.events.topic.v1~example.orders.x.x.v1"
-        )))
+        .topic(
+            GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1"))
+                .expect("valid GTS instance id"),
+        )
         .build()
         .expect_err("event types are required");
     assert!(matches!(

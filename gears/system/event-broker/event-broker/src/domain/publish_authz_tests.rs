@@ -24,6 +24,7 @@ use authz_resolver_sdk::{
 use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -33,10 +34,10 @@ use crate::test_support::{
     DenyingAuthZ, EventBrokerHarness, NeverStoringBackend, StaticTypesRegistry,
 };
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.pubauthz.topic.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.pubauthz.foo.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.pubauthz.subject.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.pubauthz.topic.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.pubauthz.foo.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.pubauthz.subject.v1~");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const CALLER_TENANT: Uuid = Uuid::from_u128(0x123);
@@ -231,7 +232,7 @@ fn caller() -> SecurityContext {
 fn request(id: u128, tenant: Uuid) -> PublishRequest {
     PublishRequest {
         id: Uuid::from_u128(id),
-        r#type: crate::test_support::event_type_id(EVENT_TYPE),
+        r#type: gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id"),
         subject_tenant: tenant,
         source: "publish-authz-test".to_owned(),
         subject: "s1".to_owned(),

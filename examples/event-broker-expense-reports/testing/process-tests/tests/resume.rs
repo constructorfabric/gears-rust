@@ -32,6 +32,7 @@ use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -68,10 +69,11 @@ const ALREADY_PROCESSED: &str =
 /// never make a report.
 const SKIPPED_FOR_GOOD: &str = "report request cannot become a report; skipped";
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
@@ -174,7 +176,6 @@ async fn a_restarted_worker_resumes_after_its_last_committed_offset() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&first_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": first_report },
                     "partition": 5,
                     "sequence": 1,
@@ -243,7 +244,6 @@ async fn a_restarted_worker_resumes_after_its_last_committed_offset() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": next_report },
                     // Each report's completed event follows its ready
                     // event on the tenant's partition.
@@ -378,7 +378,6 @@ async fn a_redelivery_of_a_request_whose_report_exists_publishes_nothing() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": next_report },
                     "partition": 5,
                     "sequence": 1,
@@ -442,10 +441,6 @@ async fn a_redelivery_of_a_request_whose_report_exists_publishes_nothing() {
 /// second request comes again, its report is stored, so the worker commits
 /// its offset and publishes nothing, once. Its next request completes, and
 /// Alice reads the three ready events, each once, in order.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario read top to bottom; its expected bodies stay inline"
-)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offset_moved_back_by_one_redelivers_one_request_that_publishes_nothing() {
     let binaries = Binaries::from_env();
@@ -510,7 +505,6 @@ async fn an_offset_moved_back_by_one_redelivers_one_request_that_publishes_nothi
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&first_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": first_report },
                     "partition": 5,
                     "sequence": 1,
@@ -535,7 +529,6 @@ async fn an_offset_moved_back_by_one_redelivers_one_request_that_publishes_nothi
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&second_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": second_report },
                     // Each report's completed event follows its ready
                     // event on the tenant's partition.
@@ -645,7 +638,6 @@ async fn an_offset_moved_back_by_one_redelivers_one_request_that_publishes_nothi
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": third_report },
                     // Each report's completed event follows its ready
                     // event on the tenant's partition: the redelivered

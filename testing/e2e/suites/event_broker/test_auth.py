@@ -255,7 +255,6 @@ async def test_no_produce_permission_returns_403(_action_grants_api):
             "payload": {
                 **event,
                 "id": event_id,
-                "trace_parent": None,
                 "partition": 0,
                 "sequence": marker["payload"]["sequence"],
                 "sequence_time": marker["payload"]["sequence_time"],
@@ -671,7 +670,6 @@ async def test_publish_to_a_tenant_outside_the_subtree_returns_403(api):
             "payload": {
                 **event,
                 "id": event_id,
-                "trace_parent": None,
                 "partition": 0,
                 "sequence": marker["payload"]["sequence"],
                 "sequence_time": marker["payload"]["sequence_time"],

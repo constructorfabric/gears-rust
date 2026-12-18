@@ -22,9 +22,10 @@ fn occurred_at() -> DateTime<Utc> {
 fn event(sequence: Option<Sequence>) -> Event {
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(
-            "gts.cf.core.events.event.v1~x.eb.orders.created.v1~",
-        ),
+        r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+            "gts.cf.core.events.event.v1~x.eb.orders.created.v1~"
+        ))
+        .expect("valid GTS type id"),
         topic: toolkit_gts::GtsInstanceId::try_new(
             "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1",
         )
@@ -62,7 +63,6 @@ fn a_stamped_sequence_renders_as_a_bare_number() {
             "subject": "order-1",
             "subject_type": "gts.x.eb.dto.subject.v1~",
             "occurred_at": "2026-09-07T12:00:00Z",
-            "trace_parent": null,
             "data": { "n": 1 },
             "partition": 0,
             "sequence": 42,
@@ -130,7 +130,6 @@ fn a_delivered_event_carries_its_owner_and_never_its_ingest_stamp() {
                 "subject_type": "gts.x.eb.dto.subject.v1~",
                 "subject_owner": "00000000-0000-0000-0000-00000000000e",
                 "occurred_at": "2026-09-07T12:00:00Z",
-                "trace_parent": null,
                 "data": { "n": 1 },
                 "partition": 0,
                 "sequence": 1,
@@ -144,12 +143,69 @@ fn a_delivered_event_carries_its_owner_and_never_its_ingest_stamp() {
                 "subject": "order-1",
                 "subject_type": "gts.x.eb.dto.subject.v1~",
                 "occurred_at": "2026-09-07T12:00:00Z",
-                "trace_parent": null,
                 "data": { "n": 1 },
                 "partition": 0,
                 "sequence": 2,
                 "sequence_time": null,
             }),
         ]
+    );
+}
+
+/// A delivered event with no owner, no trace context and no body carries none
+/// of them on the wire: a no-value optional member is absent, never `null`.
+#[test]
+fn a_delivered_event_omits_its_no_value_optional_members() {
+    let event = Event {
+        data: serde_json::Value::Null,
+        sequence_time: Some(occurred_at()),
+        ..event(Some(Sequence::assigned(1)))
+    };
+
+    assert_eq!(
+        serde_json::to_value(EventPayloadDto::from(event)).expect("the DTO must serialise"),
+        json!({
+            "id": "00000000-0000-0000-0000-000000000000",
+            "type": "gts.cf.core.events.event.v1~x.eb.orders.created.v1~",
+            "subject_tenant": "00000000-0000-0000-0000-000000000000",
+            "source": "wire",
+            "subject": "order-1",
+            "subject_type": "gts.x.eb.dto.subject.v1~",
+            "occurred_at": "2026-09-07T12:00:00Z",
+            "partition": 0,
+            "sequence": 1,
+            "sequence_time": "2026-09-07T12:00:00Z",
+        })
+    );
+}
+
+/// The skip only hides a no-value member: an event that carries an owner and a
+/// trace parent delivers both.
+#[test]
+fn an_event_with_a_set_owner_and_trace_parent_delivers_both() {
+    let event = Event {
+        subject_owner: Some(Uuid::from_u128(0x0e)),
+        trace_parent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_owned()),
+        sequence_time: Some(occurred_at()),
+        ..event(Some(Sequence::assigned(7)))
+    };
+
+    assert_eq!(
+        serde_json::to_value(EventPayloadDto::from(event)).expect("the DTO must serialise"),
+        json!({
+            "id": "00000000-0000-0000-0000-000000000000",
+            "type": "gts.cf.core.events.event.v1~x.eb.orders.created.v1~",
+            "subject_tenant": "00000000-0000-0000-0000-000000000000",
+            "source": "wire",
+            "subject": "order-1",
+            "subject_type": "gts.x.eb.dto.subject.v1~",
+            "subject_owner": "00000000-0000-0000-0000-00000000000e",
+            "occurred_at": "2026-09-07T12:00:00Z",
+            "trace_parent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "data": { "n": 1 },
+            "partition": 0,
+            "sequence": 7,
+            "sequence_time": "2026-09-07T12:00:00Z",
+        })
     );
 }

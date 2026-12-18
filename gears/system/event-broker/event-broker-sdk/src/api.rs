@@ -499,6 +499,8 @@ pub trait EventBrokerApi: Send + Sync {
     ///
     /// - [`EventBrokerError::InvalidEventField`] for a broker-stamped member, a missing
     ///   `source` or a `meta.version` the transport cannot carry; nothing is sent.
+    /// - [`EventBrokerError::SubjectTypeNotAllowed`] when the broker refuses the
+    ///   event's `subject_type` against the event type's `allowed_subject_types`.
     /// - Otherwise the broker's error.
     async fn publish(
         &self,
@@ -517,6 +519,9 @@ pub trait EventBrokerApi: Send + Sync {
     /// - [`EventBrokerError::InvalidEventField`] for the first event with a broker-stamped
     ///   member, a missing `source` or a `meta.version` the transport cannot carry; nothing
     ///   is sent.
+    /// - [`EventBrokerError::SubjectTypeNotAllowed`] when the broker refuses the first
+    ///   offending event's `subject_type` against the event type's
+    ///   `allowed_subject_types`.
     /// - Otherwise the broker's error.
     async fn publish_batch(
         &self,

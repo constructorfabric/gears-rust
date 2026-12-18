@@ -110,7 +110,8 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, DomainE
 /// tenant, topic/event-type not found, payload validation, a partition key
 /// over its cap, sequence violation, unknown producer), or `400` when the body
 /// carries a read-only/unknown field or a malformed `source`, `subject`,
-/// `trace_parent` or `type`, or `Prefer: wait` names a malformed value.
+/// `subject_type`, `trace_parent` or `type`, or `Prefer: wait` names a
+/// malformed value.
 pub async fn publish_event(
     Extension(ctx): Extension<SecurityContext>,
     Extension(state): Extension<HandlerState>,
@@ -151,8 +152,8 @@ pub async fn publish_event(
 /// limit, an unauthorized event type or tenant, topic/event-type not found,
 /// unknown producer, payload validation, a partition key over its cap, a
 /// sequence violation, or an unavailable store), or `400` when the body carries
-/// a read-only/unknown field or a malformed `source`, `subject`, `trace_parent`
-/// or `type`, or `Prefer: wait` names a malformed value.
+/// a read-only/unknown field or a malformed `source`, `subject`, `subject_type`,
+/// `trace_parent` or `type`, or `Prefer: wait` names a malformed value.
 pub async fn publish_batch(
     Extension(ctx): Extension<SecurityContext>,
     Extension(state): Extension<HandlerState>,

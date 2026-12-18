@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use event_broker_sdk::{
     ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, EventHandler, EventV1, Fallback,
-    HandlerOutcome, InMemoryOffsetManager, SubscriptionInterest, gts_id,
+    GtsIdPattern, GtsInstanceId, HandlerOutcome, InMemoryOffsetManager, SubscriptionInterest,
+    gts_id,
 };
 
-use super::common::{event_pattern, publish_json, topic, topic_fixture, wait_until};
+use super::common::{publish_json, topic_fixture, wait_until};
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.inmemory.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.inmemory.v1~");
@@ -41,8 +42,8 @@ async fn if_i_want_at_least_once_consumption_with_in_memory_offsets() {
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-in-memory"))
         .subscription_interests([SubscriptionInterest::builder()
-            .topic(topic(TOPIC))
-            .types([event_pattern(EVENT_TYPE)])
+            .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
+            .types([GtsIdPattern::try_new(EVENT_TYPE).expect("valid GTS pattern")])
             .build()
             .expect("topic-scoped interest")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))

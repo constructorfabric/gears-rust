@@ -28,10 +28,11 @@ use serde_json::json;
 
 use support::matrix::{Engine, Matrix};
 use support::stored::stored_ids;
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.chain.orders.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.chain.placed.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.chain.order.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.chain.orders.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.chain.placed.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.chain.order.v1~");
 
 /// Concurrent copies of one chain step.
 const COPIES: usize = 8;

@@ -189,7 +189,6 @@ async def test_publish_subscribe_consume_full_flow(api, test_env):
                     "payload": {
                         **event,
                         "occurred_at": payload["occurred_at"],
-                        "trace_parent": None,
                         "partition": partition,
                         "sequence": sequence,
                         "sequence_time": payload["sequence_time"],

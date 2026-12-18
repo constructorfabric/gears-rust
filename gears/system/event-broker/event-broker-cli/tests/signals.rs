@@ -21,6 +21,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
+use toolkit_gts::gts_id;
 
 const EVENTCTL: &str = env!("CARGO_BIN_EXE_eventctl");
 
@@ -32,10 +33,11 @@ const TOPICS_PATH: &str = "/event-broker/v1/topics";
 const EVENTS_PATH: &str = "/event-broker/v1/events";
 const CONSUMER_GROUPS_PATH: &str = "/event-broker/v1/consumer-groups";
 /// The topic the consume cases read.
-const CONSUME_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
+const CONSUME_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
 /// The type the stalled-run's events carry.
-const CONSUME_TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
-const CONSUME_SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
+const CONSUME_TYPE: &str =
+    gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
+const CONSUME_SUBJECT_TYPE: &str = gts_id!("gts.example.finance.report.subject.v1~");
 
 /// The body the produce runs send: the three required members only, so the
 /// publish is built from defaults.

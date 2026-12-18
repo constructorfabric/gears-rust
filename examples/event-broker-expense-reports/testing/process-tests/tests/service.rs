@@ -49,6 +49,7 @@ use std::time::{Duration, SystemTime};
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 use types_registry_sdk::{
     Entity, EntityKind, GtsId, LifecycleStatus, Origin, Ownership, Provenance,
 };
@@ -77,11 +78,13 @@ const WORKER_READY: &str = "worker ready: every tenant consumer joined";
 const REQUEST_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The OIDC plugin's instance, as flight-control and the service publish it.
-const OIDC_INSTANCE_ID: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.oidc_authn_resolver.plugin.v1";
+const OIDC_INSTANCE_ID: &str = gts_id!(
+    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.oidc_authn_resolver.plugin.v1"
+);
 
 /// Every instance of the authn-resolver plugin type.
 const AUTHN_PLUGIN_INSTANCES: &str =
-    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~*";
+    gts_id!("gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~*");
 
 /// The authn-resolver publisher's line of a `publish-gts` report when
 /// flight-control refuses the platform secret.
@@ -120,10 +123,11 @@ const REPORTS_REFUSED_LINE: &str = "reports: refused: reports: GTS publication r
      (unauthenticated) [INTERNAL_AUTH_FAILED]: failed_precondition: Operation precondition not met";
 
 /// The example's topic, as the reports gear publishes it.
-const CONTRACT_TOPICS: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.*";
+const CONTRACT_TOPICS: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.*");
 
 /// The example's event types, as the reports gear publishes them.
-const CONTRACT_EVENT_TYPES: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.*";
+const CONTRACT_EVENT_TYPES: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.*");
 
 /// The lines of the committed service files that differ in the header: the
 /// first line names the role, the run and migrate examples name the file and
@@ -665,11 +669,13 @@ const SKIPPED_FOR_GOOD: &str = "report request cannot become a report; skipped";
 /// decode as a report request.
 const SKIPPED_UNDECODABLE: &str = "report request cannot be decoded; skipped";
 
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const COMPLETED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const ACTIVITY_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.activity.v1~";
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const COMPLETED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const ACTIVITY_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.activity.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const TENANT_B: &str = "b0000000-0000-4000-8000-000000000002";
@@ -783,7 +789,6 @@ async fn a_users_request_becomes_her_ready_report_and_the_tenants_activity() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": report_id },
                     // The ready type keeps the default partition key, the
                     // event's tenant: tenant A hashes to partition 5 of 8.
@@ -817,7 +822,6 @@ async fn a_users_request_becomes_her_ready_report_and_the_tenants_activity() {
                     // broker leaves the member out. `data` is the payload
                     // type with no properties, an empty object.
                     "occurred_at": read_back(&completed, "occurred_at"),
-                    "trace_parent": null,
                     "data": {},
                     // The same partition key as ready: the tenant's
                     // partition 5, after the ready event.
@@ -1090,7 +1094,6 @@ async fn a_request_with_a_subject_that_is_no_report_id_is_skipped_for_good() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": report_id },
                     "partition": 5,
                     "sequence": 1,
@@ -1222,7 +1225,6 @@ async fn an_undecodable_request_is_skipped_and_the_next_one_on_its_partition_com
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": report_id },
                     "partition": 5,
                     "sequence": 1,

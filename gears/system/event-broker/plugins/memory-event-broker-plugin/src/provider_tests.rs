@@ -3,17 +3,16 @@ use event_broker_sdk::backend::{
     TopicPartition, TopicSpec,
 };
 use event_broker_sdk::{GtsInstanceId, Position, Sequence};
+use toolkit_gts::gts_id;
 use uuid::Uuid;
+
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~acme.orders.x.topic.v1");
 
 use crate::{BACKEND_TYPE, MemoryBackendProvider};
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~acme.orders.x.topic.v1").expect("valid id")
-}
-
 fn spec() -> TopicSpec {
     TopicSpec {
-        topic: topic(),
+        topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
         uuid: Uuid::from_u128(0x7091),
         partitions: 2,
         retention: Retention::default(),
@@ -59,7 +58,10 @@ async fn entries_naming_one_store_share_it() {
     );
     let head = second
         .resolve(
-            &TopicPartition::new(topic(), Partition::new(0)),
+            &TopicPartition::new(
+                GtsInstanceId::try_new(TOPIC).expect("valid id"),
+                Partition::new(0),
+            ),
             Position::Latest,
         )
         .await
@@ -82,7 +84,10 @@ async fn entries_naming_different_stores_do_not_share() {
     first.provision(&spec(), &claim()).await.unwrap();
     let missing = second
         .resolve(
-            &TopicPartition::new(topic(), Partition::new(0)),
+            &TopicPartition::new(
+                GtsInstanceId::try_new(TOPIC).expect("valid id"),
+                Partition::new(0),
+            ),
             Position::Latest,
         )
         .await;

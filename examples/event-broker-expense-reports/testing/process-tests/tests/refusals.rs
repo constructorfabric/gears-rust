@@ -31,6 +31,7 @@ use std::time::Duration;
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET, Policy,
@@ -42,10 +43,11 @@ use common::{
 /// hanging it.
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// The example topic's partitions: the committed `event-broker.yaml` names no
 /// count, so the broker gives it its built-in 8.
@@ -304,7 +306,6 @@ async fn a_publish_into_another_tenant_is_refused_and_its_canary_is_stored() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": "2026-11-20T10:00:00Z",
-                    "trace_parent": null,
                     "data": { "travel_cents": 12000, "meals_cents": 3500 },
                     // The type's partition key is `/id`: both ids hash to
                     // partition 7 of 8.
@@ -442,7 +443,6 @@ async fn a_publish_for_another_owner_or_of_a_worker_type_is_refused() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": "2026-11-20T10:00:00Z",
-                    "trace_parent": null,
                     "data": { "travel_cents": 12000, "meals_cents": 3500 },
                     // Partition key `/id`: both request ids hash to
                     // partition 6 of 8.
@@ -472,7 +472,6 @@ async fn a_publish_for_another_owner_or_of_a_worker_type_is_refused() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": "2026-11-20T10:00:00Z",
-                    "trace_parent": null,
                     "data": { "report_id": canary_ready_report },
                     // The ready type keeps the default partition key, the
                     // event's tenant: tenant A hashes to partition 5 of 8.
@@ -585,7 +584,6 @@ async fn an_out_of_range_amount_is_refused_before_any_worker_sees_it() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": "2026-11-20T10:00:00Z",
-                    "trace_parent": null,
                     "data": { "travel_cents": 12000, "meals_cents": 3500 },
                     // Partition key `/id`: both ids hash to partition 1 of 8.
                     "partition": 1,

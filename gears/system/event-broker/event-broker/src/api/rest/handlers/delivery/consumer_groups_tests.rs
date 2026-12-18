@@ -11,7 +11,7 @@ use std::sync::Arc;
 use authz_resolver_sdk::{EvaluationRequest, PolicyEnforcer};
 use chrono::Utc;
 use serde_json::json;
-use toolkit_gts::GtsInstanceId;
+use toolkit_gts::{GtsInstanceId, gts_id};
 use toolkit_security::pep_properties;
 use uuid::Uuid;
 
@@ -901,7 +901,7 @@ fn a_text_field_rejection_is_identical_from_the_gear_and_the_mock() {
 // -- the caller-identity guard (#5494) --
 
 const NIL_CALLER_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e3c";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d0e3c");
 
 type RecordedPdp = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 

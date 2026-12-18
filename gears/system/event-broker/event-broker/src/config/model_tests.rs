@@ -13,14 +13,16 @@ use crate::config::{
     EventBrokerConfig, ProcessClusterConfig, ProcessConfig, RetentionSize, StreamingConfig,
 };
 use crate::domain::model::BarrierMode;
+use toolkit_gts::gts_id;
 
 /// The backend types the fixtures name. Written out rather than imported from
 /// the plugins: an operator writes these strings by hand too.
-const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
-const POSTGRES_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~";
+const MEMORY_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~");
+const POSTGRES_BACKEND: &str =
+    gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~");
 
-const TOPIC_TYPE: &str = "gts.cf.core.events.topic.v1~";
-const USAGE_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.billing.usage.topic.v1";
+const TOPIC_TYPE: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const USAGE_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.billing.usage.topic.v1");
 /// A whole `[modules.event_broker]` section, deserialized the way the platform
 /// deserializes it, with `topics` supplied by the caller.
 fn config_with_topics(topics: &serde_json::Value) -> EventBrokerConfig {

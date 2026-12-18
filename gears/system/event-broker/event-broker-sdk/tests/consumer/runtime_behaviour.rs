@@ -11,13 +11,13 @@ use event_broker::test_support::{EventBrokerHarness, StaticTypesRegistry};
 use event_broker_sdk::{
     Ack, BatchHandlerOutcome, ConnectionDropReason, ConsumerBuffering, ConsumerBuilder,
     ConsumerCommitMode, ConsumerGroupRef, ConsumerListenerSettings, ConsumerRetry,
-    ConsumerRuntimeEvent, ConsumerSlowDetection, EventV1, Fallback, GtsTypeId,
+    ConsumerRuntimeEvent, ConsumerSlowDetection, EventV1, Fallback, GtsInstanceId, GtsTypeId,
     InMemoryOffsetManager, PartitionBufferState, Sequence, SlowConsumerTrigger, gts_id,
 };
 use serde_json::{Value, json};
 use toolkit_security::SecurityContext;
 
-use super::common::{SHOWCASE_SUBJECT_TYPE, topic};
+use super::common::SHOWCASE_SUBJECT_TYPE;
 use super::doubles::{
     AckAllBatchHandler, FailingRuntimeListener, FailingThenCommitBatchHandler,
     RecordingCommitOffsetManager, RecordingRuntimeListener, RuntimeEventKind,
@@ -106,7 +106,7 @@ async fn slow_detection_emits_listener_events_and_drops_subscription_stream() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("slow-drop"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .buffering(ConsumerBuffering {
             partition_capacity: 8,
             high_watermark: 1,
@@ -218,7 +218,7 @@ async fn runtime_listener_observes_representative_non_dlq_event_variants() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("listener-all"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .buffering(ConsumerBuffering {
             partition_capacity: 8,
             high_watermark: 1,
@@ -302,7 +302,7 @@ async fn listener_failure_does_not_commit_drop_or_stop_consumer_events() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("listener-failure"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         // 100 s of silence at the 10 ms heartbeat: a slow outbox drain must not trigger a voluntary reconnect that legally redelivers event 1.
         .heartbeat_drop_threshold(10_000)
         .commit_mode(ConsumerCommitMode::manual())
@@ -403,7 +403,7 @@ async fn slow_listener_timeout_does_not_block_runtime_delivery_or_handler_proces
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("listener-timeout"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         // 100 s of silence at the 10 ms heartbeat: a slow outbox drain must not trigger a voluntary reconnect that legally redelivers the event.
         .heartbeat_drop_threshold(10_000)
         .listener_settings(ConsumerListenerSettings {
@@ -489,7 +489,7 @@ async fn handler_latency_strikes_emit_listener_events_and_drop_subscription_stre
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("latency-drop"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .buffering(ConsumerBuffering {
             partition_capacity: 8,
             high_watermark: 8,
@@ -605,7 +605,7 @@ async fn slow_drop_reports_other_assignments_owned_by_same_subscription_slot() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("affected-assignments"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         // 100 s of silence at the 10 ms heartbeat: a slow outbox drain must not trigger a voluntary reconnect, whose re-JOIN could see the event before both partitions are assigned again.
         .heartbeat_drop_threshold(10_000)
         .buffering(ConsumerBuffering {
@@ -702,7 +702,7 @@ async fn slow_drop_drains_buffer_before_rejoin_load_position() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("drain-rejoin"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .buffering(ConsumerBuffering {
             partition_capacity: 8,
             high_watermark: 1,
@@ -816,7 +816,7 @@ async fn parallelism_creates_independent_slots_with_shared_group_and_interests()
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.security_context().clone())
         .group(ConsumerGroupRef::auto_anonymous("parallel-slots"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .parallelism(2)
         .register_listener(listener)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))

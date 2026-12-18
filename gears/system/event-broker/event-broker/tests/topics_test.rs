@@ -14,11 +14,12 @@ use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
 use event_broker_sdk::models::Event;
 use gts::GtsInstanceId;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.topics.stream.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.topics.longpoll.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.topics.happy.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.topics.subject.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.topics.stream.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.topics.longpoll.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.topics.happy.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.topics.subject.v1~");
 
 async fn harness() -> EventBrokerHarness {
     EventBrokerHarness::builder()

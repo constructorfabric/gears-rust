@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use event_broker_sdk::{
     Ack, BatchHandler, BatchHandlerOutcome, ConsumerBuilder, ConsumerError, ConsumerGroupRef,
     ConsumerRetry, ConsumerRuntimeEvent, DecodeCategory, Delivery, EventBatch, EventHandler,
-    EventV1, Fallback, GtsTypeId, HandlerOutcome, InMemoryOffsetManager, Sequence, Undecodable,
-    gts_id,
+    EventV1, Fallback, GtsIdPattern, GtsInstanceId, GtsTypeId, HandlerOutcome,
+    InMemoryOffsetManager, Sequence, Undecodable, gts_id,
 };
 use gts::GtsSchema;
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,7 @@ use event_broker::test_support::StaticTypesRegistry;
 use serde_json::json;
 
 use super::common::{
-    SHOWCASE_SUBJECT_TYPE, TopicFixture, event_pattern, fixture_from_catalog, publish_json, topic,
-    wait_until,
+    SHOWCASE_SUBJECT_TYPE, TopicFixture, fixture_from_catalog, publish_json, wait_until,
 };
 use super::doubles::{RecordingRuntimeListener, WarnCapture};
 
@@ -59,15 +58,15 @@ async fn if_i_need_topic_type_routing_i_can_register_specific_and_default_handle
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-routed"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(NamedHandler {
             name: "default",
             calls: calls.clone(),
         })
         .route()
-        .topic(topic(TOPIC))
-        .event_type(event_pattern(CREATED))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
+        .event_type(GtsIdPattern::try_new(CREATED).expect("valid GTS pattern"))
         .handler(NamedHandler {
             name: "created",
             calls: calls.clone(),
@@ -232,11 +231,11 @@ async fn a_typed_route_hands_the_decoded_payload_to_its_handler() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-route-decoded"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(default)
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Stall)
         .handler(typed)
         .start()
@@ -276,12 +275,12 @@ async fn an_undecodable_event_on_a_skip_route_is_skipped_and_reported() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-route-skip"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(RawRecorder::default())
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Skip)
         .handler(typed)
         .start()
@@ -356,7 +355,10 @@ async fn an_undecodable_event_on_a_skip_route_is_skipped_and_reported() {
     else {
         panic!("expected one EventSkipped, got {skipped:?}");
     };
-    assert_eq!(*skipped_topic, topic(TOPIC));
+    assert_eq!(
+        *skipped_topic,
+        GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")
+    );
     assert_eq!(*partition, 0);
     assert_eq!(*sequence, Sequence::assigned(1));
     assert_eq!(*event_type, GtsTypeId::new(ORDER_PLACED));
@@ -376,7 +378,7 @@ async fn an_undecodable_event_on_a_stall_route_is_retried_and_never_handed_over(
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-route-stall"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .retry(ConsumerRetry {
             base_delay: Duration::from_millis(1),
@@ -385,7 +387,7 @@ async fn an_undecodable_event_on_a_stall_route_is_retried_and_never_handed_over(
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(RawRecorder::default())
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Stall)
         .handler(typed)
         .start()
@@ -469,11 +471,11 @@ async fn an_undecodable_event_on_a_fallback_route_goes_to_the_raw_handler() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-route-fallback"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(RawRecorder::default())
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Fallback(Arc::new(fallback)))
         .handler(typed)
         .start()
@@ -530,11 +532,11 @@ async fn the_skip_warn_carries_no_payload_value() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-route-skip-warn"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(RawRecorder::default())
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Skip)
         .handler(typed)
         .start()
@@ -596,7 +598,7 @@ async fn the_stall_retry_reason_carries_no_payload_value() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-route-stall-reason"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .retry(ConsumerRetry {
             base_delay: Duration::from_millis(1),
@@ -605,7 +607,7 @@ async fn the_stall_retry_reason_carries_no_payload_value() {
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(RawRecorder::default())
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Stall)
         .handler(TypedRecorder::default())
         .start()
@@ -695,11 +697,11 @@ async fn a_typed_batch_route_hands_decoded_batches_to_its_handler() {
         .group(ConsumerGroupRef::auto_anonymous(
             "typed-batch-route-decoded",
         ))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(default)
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Stall)
         .batch_handler(typed)
         .start()
@@ -756,12 +758,12 @@ async fn an_undecodable_event_on_a_typed_batch_skip_route_is_skipped_and_reporte
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("typed-batch-route-skip"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .register_listener(listener)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .default_handler(RawRecorder::default())
         .route()
-        .topic(topic(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id"))
         .event::<OrderPlacedV1>(Undecodable::Skip)
         .batch_handler(typed)
         .start()
@@ -805,7 +807,10 @@ async fn an_undecodable_event_on_a_typed_batch_skip_route_is_skipped_and_reporte
     else {
         panic!("expected one EventSkipped, got {skipped:?}");
     };
-    assert_eq!(*skipped_topic, topic(TOPIC));
+    assert_eq!(
+        *skipped_topic,
+        GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")
+    );
     assert_eq!(*partition, 0);
     assert_eq!(*sequence, Sequence::assigned(1));
     assert_eq!(*event_type, GtsTypeId::new(ORDER_PLACED));
