@@ -195,6 +195,8 @@ A Registry Source Plugin is a registered Instance, so its Source Claims follow o
 * a Managed Entity matching a retired claim;
 * another plugin claim overlapping it.
 
+A content revision of an active plugin Instance must preserve coverage of every existing claim. Otherwise a routine startup reconciliation could free identifiers without deleting and purging the Instance. Reject the revision if it leaves any previously claimed identifier uncovered. This keeps the claim lifecycle tied to the Instance and avoids creating retired reservations for a live plugin.
+
 Retirement needs no separate operation. It is governance, not a liveness observation: an unreachable plugin keeps its claims, and requests needing it fail closed. Claimed space must not flicker with plugin health.
 
 Without the reservation, the same identifier could be re-registered as managed and deterministic Registry References would silently rebind persisted domain references to a different entity.
@@ -212,7 +214,7 @@ Two paths remain for reusing a reserved space, and neither is an ordinary operat
 * **Purge the plugin Instance** (ADR-0013), which removes the reservation and releases the space to whoever asks next, including a managed registration. Disabled by default.
 * **A database migration shipped with Types Registry**, which retargets the claim rows to a named successor. This is the narrower of the two — the space is never unreserved and never becomes registrable by an unrelated party — and its cost of entry is an operator with database access and a reviewed migration, which is the ceremony proportional to an act that silently rebinds persisted domain references.
 
-The migration must follow the routing-writer protocol and keep the successor's Instance document consistent with the claim projection; otherwise pods may retain stale routing or a later plugin revision may undo the retargeting. [DESIGN §3.2, *Registry Source Plugin registration*](../DESIGN.md#registry-source-plugin-registration) defines the transaction order.
+The migration must follow the routing-writer protocol and keep the successor's Instance document consistent with the claim projection; otherwise pods may retain stale routing or the registry may reject a later revision that omits the retargeted space. [DESIGN §3.2, *Registry Source Plugin registration*](../DESIGN.md#registry-source-plugin-registration) defines the transaction order.
 
 Ordinary plugin replacement does not need either. A Registry Source Plugin is a registered Instance and its content is mutable under ADR-0006, so upgrading the implementation behind a claim is a new content revision of the same Instance and touches no reservation. Only a change of the plugin's own GTS Identity reaches this rule, and that is rare enough to be worth an operator.
 
@@ -264,6 +266,7 @@ This decision is confirmed when:
 * Types Registry exposes no plugin-callable operation that creates, modifies, or withdraws registry state;
 * deleting a Managed Entity with no managed dependent succeeds while every plugin is unreachable, and deleting one with a managed dependent is rejected while every plugin is unreachable — both proving the decision used local state only;
 * registering a Managed Entity whose identifier matches a retired Source Claim is rejected, and deleting a plugin Instance retires its claims into exactly that state while an unreachable plugin retains its own;
+* revising a plugin from `gts.acme.*` to `gts.acme.billing.*` fails and leaves the original claim active. A priority-only revision succeeds and preserves coverage. Expanding coverage succeeds only if the usual activation checks pass;
 * activating a new plugin's claim over a retired claim is rejected with no exception, and no request field, declared intent, or continuity assertion makes it succeed;
 * the retargeting migration is documented as carrying the hazard it cannot dispel rather than as a safe path: the persistence rule leaves the platform holding no identifier, revision, or content of what the predecessor served, so nothing verifies that the named successor serves the same logical entities, and a successor that serves different content under a reserved identifier silently rebinds every domain row holding its Registry Reference. What stands behind continuity there is the review of that migration, never a registry check;
 * no plugin operation asks a source about dependents, and no plugin output is permitted to degrade with a warning in place of failing closed — the contract has no optional or advisory tier to test.
