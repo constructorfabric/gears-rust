@@ -489,7 +489,9 @@ The system **MUST** authorize each requested action before checking identifier a
 | `update` | Registration with a positive `expected_resource_version` | Tenant-wide permission to revise entities owned by the requesting tenant |
 | `delete` | Deletion by canonical GTS Identifier or Registry Reference UUID with a positive `expected_resource_version` | Tenant-wide permission to delete entities owned by the requesting tenant |
 
-Only `create` is Region-scoped. The three permissions are independent. An update **MUST NOT** create an absent entity. On the tenant plane, each revision and deletion **MUST** verify the stored owner against the requesting tenant before exposing target state or changing it. A global or foreign target **MUST** give the same item result as an absent target.
+Only `create` is Region-scoped. The three permissions are independent. If the proposed owner differs from the existing Version Family owner, creation **MUST** fail exactly like an occupied identifier, without disclosing family membership or ownership.
+
+An update **MUST NOT** create an absent entity. On the tenant plane, each revision and deletion **MUST** verify the stored owner against the requesting tenant before exposing target state or changing it. A global or foreign target **MUST** give the same item result as an absent target.
 
 | Plane | Ownership and authority |
 |---|---|

@@ -134,7 +134,7 @@ A GTS identifier is a name in a global, vendor-structured namespace, not a secre
 
 Therefore:
 
-* a registration conflict returns only that the identifier is unavailable. It **MUST NOT** disclose the owner, the ownership scope, the content, the lifecycle status, or whether the holder is a Managed Entity, a Source Claim, or a deleted-identifier reservation;
+* a creation conflict returns only that the identifier is unavailable. This includes a proposed Version Successor whose family belongs to a different owner, even when the exact identifier is free. It **MUST NOT** disclose the owner, the ownership scope, the content, the lifecycle status, or whether the holder is a Managed Entity, a Source Claim, or a deleted-identifier reservation;
 * the conflict response is identical whether the existing holder is visible to the caller or not, so it cannot be used to probe scope;
 * discovery, search, exact resolution, batch resolution, and query assistance disclose nothing about entities outside the caller's visible scope — not existence, not metadata, not a distinguishable error. Reverse resolution of a Registry Reference for an entity outside the caller's scope returns the same result as one that was never issued.
 
@@ -271,7 +271,7 @@ Three rules depend on ownership never being request data:
 * a grant cannot widen visibility. A subject's creation Region may include contracts it cannot see. Its read grant can narrow the visible tenant-owned set by ownership, carries no region, and grants no write authority. Global contracts need no read grant.
 * **a create grant applies only where registration policy admits the candidate.** The registry checks vendor and tenant ownership policy before consulting the PDP. Closing a Region prevents new entities. Existing contracts remain subject to the owner's `update` and `delete` checks.
 
-  The creation policy protects the decision described in §*Ownership is immutable, and a mistake is repaired by purge*. The requested owner must equal the family's stored owner, so revision cannot repair a platform contract admitted as tenant-owned. Repair requires delete and ADR-0013 purge, the destructive operation guarded by deployment policy.
+  The creation policy protects the ownership decision described in §*Ownership is immutable, and a mistake is repaired by purge*. The requested owner must equal the family's stored owner, so revision cannot repair a platform contract admitted as tenant-owned. Repair requires delete and ADR-0013 purge, the destructive operation guarded by deployment policy.
 
   The default is therefore closed, not merely narrow. A missing entry refuses tenant creation immediately; an over-broad entry may be discovered only after an entity has an owner that cannot change. Opening a region is a deliberate act with a named beneficiary. The offboarding problem above cannot arise where tenant ownership was never admitted.
 
