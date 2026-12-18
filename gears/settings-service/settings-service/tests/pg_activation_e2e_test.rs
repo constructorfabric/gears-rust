@@ -311,11 +311,11 @@ impl Scene {
     }
 }
 
-/// Every event the broker accepted, as the text of its body.
+/// Every signal the broker accepted, as the text of its body.
 fn published_bodies(platform: &Platform) -> Vec<(bool, Value)> {
     platform
         .broker
-        .published()
+        .signals()
         .iter()
         .map(|e| {
             (
@@ -778,7 +778,7 @@ async fn a_write_without_a_broker_stays_awaiting_until_the_broker_appears() {
     assert_eq!(states.len(), 1);
     assert_eq!(states[0].status, "awaiting");
     assert!(!states[0].notified, "nothing was published");
-    assert!(platform.broker.published().is_empty());
+    assert!(platform.broker.signals().is_empty());
     assert!(applier.bundles().is_empty());
     assert!(
         matches!(handle.states().get(&key), Some(KeyState::Registered { .. })),

@@ -23,7 +23,9 @@ use crate::domain::access::AccessRepository;
 use crate::domain::declaration::DeclarationRepository;
 use crate::domain::error::DomainError;
 use crate::domain::metric_labels::SecretUseResult;
-use crate::domain::ports::{SecretManager, SecretResolveGate, SecurityMetrics};
+use crate::domain::ports::{
+    ChangePublisher, SecretManager, SecretResolveGate, SecurityMetrics, ValueEvent,
+};
 use crate::domain::resolution::{ScopeTarget, ValueResolver};
 use crate::domain::secrets::{decode_handle, default_plaintext};
 use crate::domain::value::ValueRepository;
@@ -38,6 +40,7 @@ pub struct SecretResolver<D, V, A, S> {
     gate: Arc<dyn SecretResolveGate>,
     sink: S,
     metrics: Arc<dyn SecurityMetrics>,
+    publisher: Option<Arc<dyn ChangePublisher>>,
 }
 
 impl<D, V, A, S> SecretResolver<D, V, A, S>
@@ -63,7 +66,17 @@ where
             gate,
             sink,
             metrics,
+            publisher: None,
         }
+    }
+
+    /// Announce each resolution as an `secret_used` domain event through
+    /// `publisher`, after its audit record is stored. Without one a resolution
+    /// is only recorded.
+    #[must_use]
+    pub fn with_publisher(mut self, publisher: Arc<dyn ChangePublisher>) -> Self {
+        self.publisher = Some(publisher);
+        self
     }
 
     /// The plaintext behind `handle`, for `ctx`.
@@ -163,13 +176,14 @@ where
         // leaves: a resolution that cannot be recorded does not happen. The
         // default's value is resolved and recorded like any other, so the
         // record does not tell the two apart.
+        let request_id = Uuid::new_v4().to_string();
         let record = AuditRecord::new(
             effective.key.as_str(),
             Some(effective.tenant_id),
             ctx.subject_id().to_string(),
             ActorTenant::of(ctx.subject_tenant_id()),
             AuditOperation::SecretUse,
-            Uuid::new_v4().to_string(),
+            request_id.clone(),
         )
         .by_module()
         .with_post_image(AuditValue::Masked);
@@ -178,6 +192,18 @@ where
             .await?;
         // @cpt-end:cpt-cf-settings-service-flow-secret-values-resolve:p1:inst-sv-resolve-7
         self.count_use(SecretUseResult::Allowed);
+        // Announced after the record, best-effort: the record is what a
+        // resolution cannot happen without, the event never holds it back.
+        if let Some(publisher) = &self.publisher {
+            publisher
+                .publish(ValueEvent::SecretUsed {
+                    key: effective.key.as_str().to_owned(),
+                    tenant_id: effective.tenant_id,
+                    resolving_service: ctx.subject_id().to_string(),
+                    request_id,
+                })
+                .await;
+        }
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-resolve:p1:inst-sv-resolve-8
         Ok(plaintext)
         // @cpt-end:cpt-cf-settings-service-flow-secret-values-resolve:p1:inst-sv-resolve-8

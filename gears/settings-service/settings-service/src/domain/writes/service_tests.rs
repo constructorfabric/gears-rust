@@ -1692,7 +1692,7 @@ async fn a_store_that_cannot_release_does_not_fail_the_removal() {
 }
 
 #[tokio::test]
-async fn a_rejection_event_carries_the_wire_message_and_the_diagnostic_stays_in_the_log() {
+async fn a_rejection_event_carries_a_code_and_the_diagnostic_stays_in_the_log() {
     // The event may travel further than this process's log does.
     let h = WriteHarness::new().await;
     let internal = DomainError::Internal {
@@ -1718,7 +1718,7 @@ async fn a_rejection_event_carries_the_wire_message_and_the_diagnostic_stays_in_
                 ..
             },
         ] => {
-            assert_eq!(reason, "internal error");
+            assert_eq!(reason, "internal");
             assert_eq!(*change_set_id, change_set, "the event names its change set");
         }
         other => panic!("one rejection event expected, got {other:?}"),
@@ -1726,10 +1726,12 @@ async fn a_rejection_event_carries_the_wire_message_and_the_diagnostic_stays_in_
 }
 
 #[tokio::test]
-async fn a_rejection_event_names_the_field_and_code_of_a_validation_failure_and_no_more() {
+async fn a_rejection_event_names_the_member_and_rule_of_a_validation_failure_and_no_more() {
     // A validation message may name part of what was submitted — an enum
-    // member, a reference, a number — and the event goes further than the
-    // answer did: to the log, and in R2 to a broker. It carries where and why.
+    // member, a reference, a number — and so may its field, a path into the
+    // value whose segments are the keys the caller wrote. The event goes
+    // further than the answer did: to the log and to the broker. It carries
+    // the member of the request and the rule.
     let h = WriteHarness::new().await;
     let refused = DomainError::Validation {
         field: "value/member".to_owned(),
@@ -1749,11 +1751,96 @@ async fn a_rejection_event_names_the_field_and_code_of_a_validation_failure_and_
     let events = h.published.events.lock().expect("lock");
     match events.as_slice() {
         [ValueEvent::ChangeFailed { reason, .. }] => {
-            assert!(!reason.contains("jane.doe"), "{reason}");
-            assert!(reason.contains("value/member"), "{reason}");
-            assert!(reason.contains(crate::field::VALUE_NOT_IN_ENUM), "{reason}");
+            assert_eq!(
+                reason,
+                &format!("validation:value:{}", crate::field::VALUE_NOT_IN_ENUM)
+            );
         }
         other => panic!("one rejection event expected, got {other:?}"),
+    }
+}
+
+/// Every kind of refusal has its code, and none carries the refusal's text:
+/// a `detail` or a key written into the error is not written into the event.
+#[test]
+fn every_refusal_has_a_code_and_carries_none_of_its_text() {
+    let said = "jane.doe@example.com".to_owned();
+    let refusals = [
+        (
+            DomainError::Validation {
+                field: format!("value/{said}/0"),
+                code: crate::field::VALUE_SCHEMA,
+                message: said.clone(),
+            },
+            "validation:value:value_schema",
+        ),
+        (
+            DomainError::Validation {
+                field: "value.pending_id".to_owned(),
+                code: crate::field::PENDING_SECRET_INVALID,
+                message: said.clone(),
+            },
+            "validation:value:pending_secret_invalid",
+        ),
+        (
+            DomainError::Validation {
+                field: "value_type_id".to_owned(),
+                code: crate::field::VALUE_TYPE_UNKNOWN,
+                message: said.clone(),
+            },
+            "validation:value_type_id:value_type_unknown",
+        ),
+        (
+            // A field this gear does not list is the request's.
+            DomainError::Validation {
+                field: said.clone(),
+                code: crate::field::VALIDATION,
+                message: said.clone(),
+            },
+            "validation:request:validation",
+        ),
+        (
+            DomainError::PreconditionRequired {
+                detail: said.clone(),
+            },
+            "precondition_required",
+        ),
+        (
+            DomainError::PreconditionFailed {
+                detail: said.clone(),
+            },
+            "precondition_failed",
+        ),
+        (
+            DomainError::Conflict {
+                detail: said.clone(),
+            },
+            "conflict",
+        ),
+        (
+            DomainError::Unauthorized { resource: "value" },
+            "not_authorized",
+        ),
+        (DomainError::Retired { key: said.clone() }, "retired"),
+        (
+            DomainError::StepUpRequired {
+                reason: "stale",
+                max_age_seconds: 300,
+                acr_values: vec![said.clone()],
+            },
+            "step_up_required",
+        ),
+        (DomainError::NotFound { resource: "value" }, "not_found"),
+        (
+            DomainError::Unavailable {
+                detail: said.clone(),
+            },
+            "unavailable",
+        ),
+        (DomainError::Internal { diagnostic: said }, "internal"),
+    ];
+    for (refusal, code) in refusals {
+        assert_eq!(refusal.event_reason(), code, "{refusal:?}");
     }
 }
 

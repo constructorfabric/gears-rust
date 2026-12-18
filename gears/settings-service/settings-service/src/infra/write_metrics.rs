@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Meter};
 use tracing::info;
+use uuid::Uuid;
 
 use crate::domain::metric_labels::{ChangeType, Outcome, StepUpResult};
 use crate::domain::ports::{ChangePublisher, StepUpOperation, ValueEvent, WriteMetrics};
@@ -94,69 +95,107 @@ impl WriteMetrics for OtelWriteMetrics {
     }
 }
 
-/// The Change Publisher of a release with no broker bound: the event is
-/// logged, so a failed change is still a visible notification, and the write
-/// path's contract — commit, evict, publish — is exercised end to end.
+/// The Change Publisher that only logs: each event at `info`, so a failed
+/// change is a visible notification even where no broker is bound. The broker
+/// binding (`BrokerChangePublisher`) logs through [`LoggingPublisher::log`]
+/// too, before it publishes.
 pub struct LoggingPublisher;
 
 #[async_trait]
 impl ChangePublisher for LoggingPublisher {
     async fn publish(&self, event: ValueEvent) {
+        Self::log(&event);
+    }
+}
+
+impl LoggingPublisher {
+    /// Log `event` at `info`, with its identifiers and never a value.
+    pub fn log(event: &ValueEvent) {
         match event {
             ValueEvent::Changed {
                 key,
                 tenant_id,
                 actor,
+                actor_tenant,
                 change_set_id,
             } => info!(
-                event = "event_value_changed",
+                event = "value_changed",
                 %key,
                 %tenant_id,
                 %actor,
+                %actor_tenant,
                 %change_set_id,
                 "setting value changed"
             ),
-            ValueEvent::DeclarationRegistered { key, actor } => info!(
-                event = "event_declaration_registered",
-                %key,
-                %actor,
-                "declaration registered"
+            ValueEvent::DeclarationRegistered { key, actor } => {
+                Self::declaration(
+                    "declaration_registered",
+                    key,
+                    actor,
+                    "declaration registered",
+                );
+            }
+            ValueEvent::DeclarationUpdated { key, actor } => Self::declaration(
+                "declaration_updated",
+                key,
+                actor,
+                "contributed declaration metadata rewritten by its owner",
             ),
-            ValueEvent::DeclarationUpdated { key, actor } => info!(
-                event = "event_declaration_updated",
-                %key,
-                %actor,
-                "contributed declaration metadata rewritten by its owner"
-            ),
-            ValueEvent::DeclarationRetired { key, actor } => info!(
-                event = "event_declaration_retired",
-                %key,
-                %actor,
-                "declaration retired"
-            ),
-            ValueEvent::DeclarationReactivated { key, actor } => info!(
-                event = "event_declaration_reactivated",
-                %key,
-                %actor,
-                "declaration reactivated"
-            ),
+            ValueEvent::DeclarationRetired { key, actor } => {
+                Self::declaration("declaration_retired", key, actor, "declaration retired");
+            }
+            ValueEvent::DeclarationReactivated { key, actor } => {
+                Self::declaration(
+                    "declaration_reactivated",
+                    key,
+                    actor,
+                    "declaration reactivated",
+                );
+            }
             ValueEvent::ChangeFailed {
                 key,
                 tenant_id,
                 actor,
                 reason,
                 change_set_id,
-            } => info!(
-                event = "event_value_change_failed",
-                %key,
-                %tenant_id,
-                %actor,
-                // The reason may quote a dependency's own text.
-                reason = %LogSafe(&reason),
-                %change_set_id,
-                "setting value change rejected"
-            ),
+                ..
+            } => Self::change_failed(key, *tenant_id, actor, reason, *change_set_id),
+            ValueEvent::SecretUsed {
+                key,
+                tenant_id,
+                resolving_service,
+                request_id,
+            } => Self::secret_used(key, *tenant_id, resolving_service, request_id),
         }
+    }
+
+    /// One declaration event: the four share their fields.
+    fn declaration(name: &'static str, key: &str, actor: &str, message: &str) {
+        info!(event = name, %key, %actor, "{message}");
+    }
+
+    fn change_failed(key: &str, tenant_id: Uuid, actor: &str, reason: &str, change_set_id: Uuid) {
+        info!(
+            event = "value_change_failed",
+            %key,
+            %tenant_id,
+            %actor,
+            // The reason may quote a dependency's own text.
+            reason = %LogSafe(reason),
+            %change_set_id,
+            "setting value change rejected"
+        );
+    }
+
+    fn secret_used(key: &str, tenant_id: Uuid, resolving_service: &str, request_id: &str) {
+        info!(
+            event = "secret_used",
+            %key,
+            %tenant_id,
+            %resolving_service,
+            %request_id,
+            "secret plaintext resolved for a service"
+        );
     }
 }
 
