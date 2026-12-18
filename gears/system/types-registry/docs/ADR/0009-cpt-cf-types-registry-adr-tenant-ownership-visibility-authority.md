@@ -134,11 +134,15 @@ A GTS identifier is a name in a global, vendor-structured namespace, not a secre
 
 Therefore:
 
-* a registration conflict returns only that the identifier is unavailable. It **MUST NOT** disclose the owner, the ownership scope, the content, the lifecycle status, or whether the holder is a Managed Entity, a Source Claim, or a deleted-identifier reservation;
+* a creation conflict returns only that the identifier is unavailable. This includes a proposed Version Successor whose family belongs to a different owner, even when the exact identifier is free. It **MUST NOT** disclose the owner, the ownership scope, the content, the lifecycle status, or whether the holder is a Managed Entity, a Source Claim, or a deleted-identifier reservation;
 * the conflict response is identical whether the existing holder is visible to the caller or not, so it cannot be used to probe scope;
 * discovery, search, exact resolution, batch resolution, and query assistance disclose nothing about entities outside the caller's visible scope — not existence, not metadata, not a distinguishable error. Reverse resolution of a Registry Reference for an entity outside the caller's scope returns the same result as one that was never issued.
 
 This narrows the PRD rule against disclosing existence: it holds absolutely for the read and discovery surface, and is bounded to name-availability on the registration surface.
+
+**Proposed P1 exception for keyed reads.** The [platform PEP decision matrix](../../../../../docs/arch/authorization/DESIGN.md#pep-decision-matrix) maps an explicit denial to `403`. The [empty-scope rules](../../../../../docs/arch/authorization/DESIGN.md#permission-gates-and-empty-scopes) give the same response for `ScopeMatchesNothing` on keyed reads. Under the proposal, the registry would stop the denied tenant lookup in either case and return the same miss as for an absent key. Exact reads and their one-item batch equivalents then expose the same information. Global entries in a mixed batch remain independently readable. The trade-off is that clients cannot distinguish a policy refusal from absence. Retain the denial reason internally for diagnostics and never expose it in the response.
+
+This exception covers only the outward mapping of registry `read` denials. Authentication, Context Tenant checks, `list`, writes, invalid PDP responses and dependency failures keep their own error handling. Types Registry and platform AuthZ maintainers own the review. Approval of this exception is pending under [#6776](https://github.com/constructorfabric/gears-rust/issues/6776).
 
 ### A shared namespace is not a hole in tenant isolation
 
@@ -146,15 +150,15 @@ The objection is worth answering directly, because a namespace two tenants draw 
 
 **Data isolation** is the property that one tenant cannot read or change another's. It is intact and nothing above weakens it: visibility is the directed descendant relation, a conflict response carries only that the name is unavailable, an out-of-scope reverse resolution is indistinguishable from an unissued reference, and no read result carries an owning tenant identifier on either plane. **Namespace partitioning** — whether the space of *names* is per-tenant — is a separate question, and the answer here is deliberately no.
 
-Only one bit crosses the boundary: *this identifier is unavailable*. `cpt-cf-types-registry-fr-registration-authority` narrows even that by requiring the grant check **before** identifier availability.
+For creation, only one bit crosses the boundary: *this identifier is unavailable*. `cpt-cf-types-registry-fr-registration-authority` narrows even that by requiring the grant check **before** identifier availability.
 
-A caller without a covering grant receives the same response whether the name is:
+A caller without a covering creation grant receives the same response whether the name is:
 
 * free;
 * held by a visible or invisible entity;
 * reserved by a tombstone or Source Claim.
 
-Only a subject already authorized for that namespace region — normally its vendor — can observe availability. This is narrower than public registries where any API caller can probe names.
+Only a subject authorized to create in that Region can probe name availability through creation. This is narrower than public registries where any API caller can probe names.
 
 Per-tenant namespaces are incompatible with three existing decisions:
 
@@ -174,7 +178,7 @@ An owning tenant identifier is not exposed because:
 
 The first reason is decisive: the value answers no question its holder can act on.
 
-A subject reading its own type for a named descendant sees `ancestor_tenant`. Write authority requires ownership and a grant covering the candidate identifier (`cpt-cf-types-registry-fr-registration-authority`). Externally managed entities have no registry write path. *Sub-choices within the selected option* records why the cache needs the ownership label.
+A subject reading its own type for a named descendant sees `ancestor_tenant`. Creation requires a grant covering the candidate identifier. Revision and deletion each require a tenant-wide action grant and ownership by the requesting tenant (`cpt-cf-types-registry-fr-registration-authority`). Externally managed entities have no registry write path. *Sub-choices within the selected option* records why the cache needs the ownership label.
 
 A read may name a **Context Tenant**, the tenant scope root of an operation, which may differ from the subject's tenant. The two identities govern different checks:
 
@@ -221,15 +225,19 @@ Visibility never implies authority. The matrix below is the P1 baseline; concret
 
 | Operation | Global entity | Tenant-owned entity |
 |---|---|---|
-| Register | Platform authority — a platform gear during startup registration, or a platform-plane maintenance job | Owning tenant, within its own scope |
-| Admit content revision | Platform authority | Owning tenant |
-| Delete | Platform authority | Owning tenant |
+| Register | Platform authority — a platform gear during startup registration, or a platform-plane maintenance job | Requesting tenant, within its own scope and a granted creation Region |
+| Admit content revision | Platform authority | Owning tenant with `update` |
+| Delete | Platform authority | Owning tenant with `delete` |
 | Exact resolve, batch resolve | Any authenticated subject; no grant | Owner subtree only, holding a read grant |
 | Discovery, search, query assistance | Any authenticated subject; no grant | Owner subtree only, holding a list grant |
-| Derive a new type from it | Any tenant that can see it, where registration policy admits the candidate and a covering PDP grant authorizes it; the derived type is owned by the deriving tenant | Any tenant in the owner subtree, subject to the same policy and grant checks |
-| Publish a Version Successor | Platform authority | Owning tenant only, never a descendant |
+| Derive a new type from it | Any tenant that can see it, where registration policy admits the candidate and a covering `create` grant authorizes it; the derived type is owned by the deriving tenant | Any tenant in the owner subtree, subject to the same policy and grant checks |
+| Publish a Version Successor | Platform authority | Owning tenant with a covering `create` grant, subject to registration policy |
 
-Every tenant-plane write requires a grant. For tenant-owned entities, separate `read` and `list` grants can narrow the visible subtree per subject, for example for a third-party token or restricted role. Releases ship baseline grants covering the visible subtree. Read grants carry no region. Every authenticated subject can read global contracts.
+Every tenant-plane write requires a grant. Only `create` grants cover GTS Identifier Regions. The `update` and `delete` grants are independent and each covers the requesting tenant's entities across all Regions. For either action the registry checks the stored family owner for each target, including a deletion named by Registry Reference. A non-owner receives the same result as for a missing target.
+
+P1 gives up per-Region delegation of revisions and deletions within one tenant. For example, an administrator with `delete` can delete eligible contracts owned by that tenant in both Billing and CRM, even with creation rights limited to Billing. Revoking `create` stops new registrations in the affected Region. To stop revisions or deletions, revoke the corresponding tenant action.
+
+For tenant-owned entities, separate `read` and `list` grants can narrow the visible subtree per subject, for example for a third-party token or restricted role. Releases ship baseline grants covering the visible subtree. Read grants carry no region. Every authenticated subject can read global contracts.
 
 **The platform plane has no human actor.** Gears and maintenance jobs authenticate as workloads. A person may trigger a job but never holds a platform-plane credential.
 
@@ -261,28 +269,28 @@ Three rules depend on ownership never being request data:
 * §*Ownership is immutable, and a mistake is repaired by purge* assumes the candidate owner is derived from the request context; otherwise correcting a candidate by resubmitting it from the correct context would be meaningless.
 * `entity.owner_tenant_id`, which SecureORM uses for read scoping, never comes from caller-controlled payload.
 
-"Within its own scope" in the Register row bounds the *ownership* of the result, not the region of the namespace a tenant may name. Those are different limits, and leaving the second unstated would make the global identifier namespace first-come-first-served: a tenant could occupy `gts.<other-vendor>.<package>...` merely by registering it before that vendor did. Authority over a region of the namespace is therefore a **grant**, evaluated by the platform PDP against the candidate's canonical GTS Identifier, and specified by `cpt-cf-types-registry-fr-registration-authority`. Two consequences belong here because they interact with this ADR's own rules:
+"Within its own scope" in the Register row bounds the *ownership* of the result, not the region of the namespace a tenant may name. Those are different limits, and leaving the second unstated would make the global identifier namespace first-come-first-served: a tenant could occupy `gts.<other-vendor>.<package>...` merely by registering it before that vendor did. Authority to create identifiers in a Region therefore requires a **create grant**, evaluated by the platform PDP against the candidate's canonical GTS Identifier, and specified by `cpt-cf-types-registry-fr-registration-authority`. The following rules apply.
 
 * the grant check **precedes** the identifier-availability check. This ADR deliberately permits a registration conflict to disclose that a name is unavailable; evaluating availability first would extend that disclosure to callers with no authority to register there at all, turning a bounded leak into an enumeration primitive. An unauthorized caller receives one response whether the identifier is free, held by a visible entity, held by an invisible one, or held by a tombstone or a Source Claim reservation;
-* a grant cannot widen visibility. A subject's write region may include contracts it cannot see. Its read grant can narrow the visible tenant-owned set by ownership, carries no region, and grants no write authority. Global contracts need no read grant.
-* **a grant creates an entity only where registration policy already admits the candidate,** and what it admits is configuration rather than a constant. `cpt-cf-types-registry-fr-registration-policy` decides per GTS Identifier Region whether candidates there may be tenant-owned and which vendors they may name, both closed by default, and it is evaluated from the candidate's identifier and plane before the PDP is consulted. This is a bound on what a grant can reach rather than a grant of its own, so the two never disagree: a region the policy closes cannot be opened by any grant, and a grant is never asked about a candidate the policy has already refused. The bound applies where ownership comes into being — a candidate creating a new logical entity — not to a revision or deletion of one already admitted, so closing a region stops the next entity rather than freezing what it admitted. Withdrawing ongoing write authority stays the grant's job, the revocable half of the pair.
+* a grant cannot widen visibility. A subject's creation Region may include contracts it cannot see. Its read grant can narrow the visible tenant-owned set by ownership, carries no region, and grants no write authority. Global contracts need no read grant.
+* **a create grant applies only where registration policy admits the candidate.** The registry checks vendor and tenant ownership policy before consulting the PDP. Closing a Region prevents new entities. Existing contracts remain subject to the owner's `update` and `delete` checks.
 
-  The bound exists because of §*Ownership is immutable, and a mistake is repaired by purge*. The requested owner must equal the family's stored owner, so revision cannot repair a platform contract admitted as tenant-owned. Repair requires delete and ADR-0013 purge, the destructive operation guarded by deployment policy.
+  The creation policy protects the ownership decision described in §*Ownership is immutable, and a mistake is repaired by purge*. The requested owner must equal the family's stored owner, so revision cannot repair a platform contract admitted as tenant-owned. Repair requires delete and ADR-0013 purge, the destructive operation guarded by deployment policy.
 
-  The default is therefore closed, not merely narrow. A missing entry refuses registration immediately; an over-broad entry may be discovered only after an entity has an owner that cannot change. Opening a region is a deliberate act with a named beneficiary. The offboarding problem above cannot arise where tenant ownership was never admitted.
+  The default is therefore closed, not merely narrow. A missing entry refuses tenant creation immediately; an over-broad entry may be discovered only after an entity has an owner that cannot change. Opening a region is a deliberate act with a named beneficiary. The offboarding problem above cannot arise where tenant ownership was never admitted.
 
   Under the shipped declarations that includes `gts.cf.toolkit.*`, where GTS §3.6 has the pattern cover the whole derivation chain beneath the prefix, so a type derived from a platform base type and an Instance of either are inside it rather than beside it.
 
 ### Consequences
 
 * Ownership scope is a stored, indexed property of every Managed Entity, and every read path filters on the directed descendant relation. The tenant hierarchy therefore becomes a read-path dependency of Types Registry, not only of authorization.
-* Tenant-plane reads acquire a policy dependency alongside the hierarchy one: an unreachable PDP fails such a read closed, even one that would return only global entries, exactly as it fails a registration; a completed deny or empty scope only empties the tenant-owned part. A deployment ships baseline read grants so a subject sees its visible tenant-owned contracts by default; a subject holding none still reads every global contract.
+* A tenant caller can resolve global contracts during a PDP outage. This keeps shared schemas available to gears that use them on every request. Exact and batch reads skip the registry `read` decision only if every key is confirmed global. Tenant-owned and unresolved keys take the same decision path so an outage cannot distinguish them. Discovery requires `list` before paging. Authorization to name another Context Tenant remains separate.
 * The family record introduced by ADR-0008 carries the family's ownership scope, so the successor-ownership rule is a lookup and a constraint rather than a convention.
 * The GTS namespace is closed to tenant ownership and to cross-vendor naming until a region is opened, so onboarding a vendor is a deliberate configuration act rather than a consequence of that vendor's first registration. The cost is that a deployment must declare a region before the vendors it serves can register in it, and a missing declaration surfaces as a refused registration.
 * A platform contract is extensible per region rather than uniformly. Two deployments of the same release can differ in which of the platform's own types third parties may derive from, which is deliberate — it is the XaaS operator's decision — and it means a derived type admitted in one deployment may be refused in another.
 * A tenant can build on ancestor contracts without any ability to alter them, which is the property that makes a shared contract safe to publish downward.
 * A blocked deletion can require platform-operator involvement. This is an accepted operational cost of not disclosing dependents across the boundary.
-* Identifier existence is observable at registration time only after registration policy admits the candidate and the caller presents a covering grant. It is bounded to the name; unauthorized callers cannot distinguish free and occupied identifiers.
+* Identifier existence is observable on creation only after registration policy admits the candidate and the caller presents a covering grant. It is bounded to the name; unauthorized callers cannot distinguish free and occupied identifiers.
 * Moving a tenant in the hierarchy changes the visible audience of every entity it owns and of every entity visible to it. That is a platform-level operation whose interaction with Types Registry needs its own analysis; it is out of scope here.
 
 ### Confirmation
@@ -303,10 +311,15 @@ This decision is confirmed when:
 * deletion blocked by a dependent invisible to the caller reports a count and no identifying information, and a platform-authority path can enumerate the dependents;
 * the owner of an entity admitted on the tenant plane equals the requesting tenant of its `SecurityContext`, and a request body carrying an owner is rejected rather than honoured;
 * no operation changes the ownership scope of an admitted entity, and a mis-assigned owner is repaired only by delete, purge, and re-registration;
-* a caller holding no read grant receives global entities only, a tenant-owned key answering exactly as a free, invisible or reserved identifier does; a caller holding the baseline grant receives exactly its subject tenant's visible set, and a restricted grant narrows only the tenant-owned part, global entries staying in the result — naming a descendant as Context Tenant changes the availability verdict and never the visible set;
+* an authenticated caller with no tenant read grant can read global entries. For mixed requests a constrained permit matching no tenant-owned rows yields only the eligible global entries. Tenant-owned and unresolved keys give the same missing result. A baseline grant allows the visible subtree and a restricted grant can narrow it. Naming a descendant as Context Tenant never widens visibility.
+* for either key form, an authenticated exact lookup returns the same `404` for an unissued key and an invisible entity, even with a matching validator. A mixed batch preserves eligible global results and reports `not_found` for each missing or invisible key.
+* **Pending approval in [#6776](https://github.com/constructorfabric/gears-rust/issues/6776)**, the proposed exception extends those exact and batch responses to both forms of registry `read` denial (`AccessDenial::Pdp` and `AccessDenial::ScopeMatchesNothing`).
+* an explicit `list` denial gives `403`. A PDP outage without a valid cached decision gives `503` for the whole affected request. Confirmed global-only lookups need no registry decision.
 * every row of the authorization matrix is covered by a test that also asserts the negative case;
-* a tenant holding a grant over one vendor prefix can register inside it and is refused outside it, and a tenant-plane request cannot create a global entity under any grant;
-* an unauthorized caller cannot distinguish a free identifier from one held by a visible entity, an invisible entity, a tombstone, or a Source Claim reservation, proving the grant check runs before the availability check.
+* a tenant holding a `create` grant over one vendor prefix can create inside it and is refused outside it, and a tenant-plane request cannot create a global entity under any grant;
+* a caller denied any required action cannot distinguish free, occupied, deleted or reserved identifiers, and a denied action prevents acceptance of a mixed batch;
+* a tenant with `update` but no `create` grant can revise its own eligible entity in a closed Region and cannot create one by supplying a version for a missing target;
+* a tenant with `delete` but no `update` can delete its own eligible entity by identifier or UUID and cannot revise it. For both key forms, a foreign or global target is indistinguishable from an absent target.
 
 ## Pros and Cons of the Options
 
@@ -344,7 +357,7 @@ A **PDP grant** is the natural home for write authority: it already matches GTS 
 
 Both planes can inspect the vendor named by the candidate identifier; that is a request property, not a grant. The division is:
 
-* grants decide *who* may write in a region;
+* a `create` grant decides *who* may introduce an identifier in a Region;
 * registration policy decides *what the region admits*.
 
 A **property in the authored GTS document** — the registrant marking its own type open or closed — was rejected because the deciding actor is wrong, and because such a property travels with content the registrant supplies. The requirement is that a platform operator, not the gear developer who published the type, decides which vendors may extend it. The release still ships the entries that make a stock deployment correct, but they are the platform's own defaults rather than a per-type authority: an operator may open any region, and no entry a type's author writes constrains that.

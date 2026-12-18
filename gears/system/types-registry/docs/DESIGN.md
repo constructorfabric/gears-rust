@@ -57,8 +57,8 @@ Registration and deletion use one asynchronous read/reconcile/conditional-write 
 | `cpt-cf-types-registry-fr-gts-validation` | All GTS semantics come from `gts-rust`; the managed profile adds Draft-07 and identifier restrictions, while federation does not reinterpret source content. See §2.2, *Admission Pipeline*, and *Compatibility & Evolution Policy* in §3.2. |
 | `cpt-cf-types-registry-fr-ref-tracking` | Flat managed dependency edges for derivation, `$ref`, and Instance-to-schema relationships; used for deletion safety and impact analysis. An entity reference (`x-gts-type-ref` / `x-gts-instance-ref`) creates no edge. See *Dependency Graph & Deletion Safety* in §3.2. |
 | `cpt-cf-types-registry-fr-type-query-assistance` | Exact managed matching in SQL over stored parsed segments, GTS matcher confirmation of external results, source-major federation, and a bounded complete Registry Reference set. See *Query Assistance & Discovery* in §3.2. |
-| `cpt-cf-types-registry-fr-tenant-ownership` | Global or tenant ownership stored on each Managed Entity; tenant visibility follows the directed descendant relation, computed from the subject tenant; `read`/`list` decisions narrow its tenant-owned part by ownership constraints, never widen it; a deny empties only that part, and global entries stay readable. See *Visibility Resolver* and *Read authorization* in §3.2. |
-| `cpt-cf-types-registry-fr-registration-authority` | Global writes use `PlatformSecurityContext`; tenant writes use PDP grants over the candidate identifier, evaluated before identifier availability. See *Tenant-plane authorization* and *Platform-plane authorization* in §3.2. |
+| `cpt-cf-types-registry-fr-tenant-ownership` | Global or tenant ownership stored on each Managed Entity; tenant visibility follows the directed descendant relation, computed from the subject tenant; `read`/`list` decisions narrow its tenant-owned part by ownership constraints, never widen it; confirmed global-only lookups need no registry decision. Under the proposed ADR-0009 exception, a denied `read` produces a miss for each affected key. A denied `list` stops discovery. See *Visibility Resolver* and *Read authorization* in §3.2. |
+| `cpt-cf-types-registry-fr-registration-authority` | Global writes use `PlatformSecurityContext`; tenant creation requires a Region grant per identifier. Tenant revisions and deletions require the corresponding action and a matching owner per target. See *Tenant-plane authorization* and *Platform-plane authorization* in §3.2. |
 | `cpt-cf-types-registry-fr-registration-policy` | Closed-by-default creation policy over admitted vendors and tenant ownership, resolved exact-then-longest per parameter before authorization. See *Registration policy* in §3.2. |
 | `cpt-cf-types-registry-fr-tenant-availability` | Registry-computed verdict from entity state and the Context Tenant's ancestor chain; P1 requires no dependency-closure traversal. See *Availability Evaluator* in §3.2. |
 | `cpt-cf-types-registry-fr-lifecycle` | Managed `ACTIVE`/`DELETED` lifecycle, exact family enumeration, and deletion blocked by registered dependents. See *Dependency Graph & Deletion Safety* in §3.2. |
@@ -260,13 +260,23 @@ Types Registry becomes ready when its storage and seed set are ready; it never w
 
 **ADRs**: `cpt-cf-types-registry-adr-write-path-admission-protocol`
 
-#### The tenant hierarchy is a read-path dependency
+#### Tenant hierarchy for reads and admission
 
 - [ ] `p2` - **ID**: `cpt-cf-types-registry-constraint-tenant-hierarchy`
 
-Visibility of a tenant-owned entity is the directed descendant relation, so most reads require the requesting subject tenant's ancestor chain. It is obtained from `tenant-resolver` with barrier traversal disabled, cached within the 10 ms lookup budget, and versioned into the freshness validator.
+A self-managed tenant inherits contracts from its ancestors (ADR-0009). The same barrier restricts which descendants an ancestor can name as Context Tenant. Types Registry selects the `tenant-resolver` mode by purpose.
 
-The tenant PDP is the second read-path dependency, added by `cpt-cf-types-registry-tech-read-authorization`: an unreachable one fails a tenant-plane read closed — a request that would return only global entries included — exactly as it fails a registration, while a completed deny or empty scope only empties the tenant-owned part, and because this gear precedes every registrant, that outage is platform-wide rather than local. Both dependencies are cached, and neither is consulted on the platform plane.
+| Purpose | Call and mode |
+|---|---|
+| Determine contract visibility for the subject or check dependencies for the candidate owner during admission | `get_ancestors` with `BarrierMode::Ignore`. Include the tenant itself and its full ancestor chain. |
+| Verify that a tenant caller may name a different Context Tenant | `is_ancestor` with `BarrierMode::Respect`, subject as ancestor and Context Tenant as descendant. Require platform authorization. |
+| Evaluate availability for an authorized Context Tenant | `get_ancestors` with `BarrierMode::Ignore` to include inherited contracts. Reuse the subject chain when the tenants coincide. |
+
+For example, in `T1 → T2 → T3` with self-managed `T2`, contracts owned by `T1` remain visible to `T2` and `T3` subject to their read grants. A tenant caller in `T1` cannot name `T2` or `T3` as Context Tenant. Changing the self-managed flag can change that authorization without changing contract inheritance.
+
+Cache the full chains within the 10 ms lookup budget and include their versions in freshness validators. Global candidates may depend only on global targets and need no hierarchy lookup.
+
+A tenant caller can read confirmed global contracts without a registry PDP decision, including during a PDP outage. A tenant-owned or unresolved key requires a `read` decision, and discovery requires `list` before paging (§3.2). Naming a different Context Tenant still requires the separate authorized ancestry check. Platform reads bypass the tenant PDP. A platform read naming a Context Tenant still needs its availability chain.
 
 **ADRs**: `cpt-cf-types-registry-adr-tenant-ownership-visibility-authority`, `cpt-cf-types-registry-adr-tenant-availability-evaluation`
 
@@ -378,16 +388,17 @@ graph TD
 
     subgraph READ[Read path]
         IDS[Identity & Reference Service]
-        VIS[Visibility Resolver]
         AVAIL[Availability Evaluator]
         QRY[Query Assistance & Discovery]
     end
 
+    VIS[Visibility Resolver]
     DEPS[Dependency Graph & Deletion Safety]
     FED[Federation Router]
     PURGE[Purge Job]
 
     ADM --> COMPAT
+    ADM --> VIS
     ADM --> DEPS
     ADM --> IDS
     ADM --> CPV
@@ -428,7 +439,7 @@ The pipeline is the sole writer of entity state. It owns request identity, opera
 
 ##### Acceptance path
 
-The endpoint has one successful acceptance shape: `202 Accepted` with an operation UUID, never an inline result. Admission is asynchronous because dependent revalidation is intentionally unbounded; P2 hooks may add further long-running work. For registration, the caller first batch-reads its identifiers, omits equal authored content, and submits missing entities without `expected_resource_version` and updates with the version it observed. Deletion always supplies the positive version observed for the existing entity. Tenant ownership comes from `SecurityContext`; global registration uses `PlatformSecurityContext`.
+The endpoint has one successful acceptance shape: `202 Accepted` with an operation UUID, never an inline result. Admission is asynchronous because dependent revalidation is intentionally unbounded; P2 hooks may add further long-running work. For registration, the caller first batch-reads its identifiers, compares authored content, and submits missing entities without `expected_resource_version` and updates with the version it observed. Deletion always supplies the positive version observed for the existing entity. Tenant ownership comes from `SecurityContext`; global registration uses `PlatformSecurityContext`.
 
 Separate operations, including requests accepted in sequence, have no execution or completion ordering guarantee. Dependency ordering applies within one batch. Callers needing a dependency across requests must await and inspect the prerequisite operation's results before submitting the dependent request.
 
@@ -437,10 +448,10 @@ plane, and startup configuration, so the following checks and refusals are
 synchronous:
 
 1. **Envelope and batch size** — refuses more than 100 candidates.
-2. **Candidate identifiers** — refuses a non-canonical GTS Identifier, or a duplicate within the batch.
+2. **Candidate identifiers and preconditions** — requires canonical GTS Identifiers for registration. Deletions on both planes accept a canonical GTS Identifier or a Registry Reference UUID. Reject duplicates, malformed keys and invalid preconditions before authorization. A positive `expected_resource_version` is mandatory for deletion and distinguishes a revision from a creation in registration.
 3. **Registration policy** — for a declared creation, requires the region to admit the candidate's last-segment vendor and, for tenant ownership, `tenant_ownable`; revisions and deletions bypass this gate.
-4. **Registration authority** — refuses a batch mixing planes, actions, or ownership scopes, a global candidate off the platform plane, and any tenant-plane candidate not covered by a grant. Authorization is evaluated for every distinct identifier; one successful check never authorizes its batch neighbours.
-5. **Managed identifier profile** — refuses an explicit UUID tail on any candidate (ADR-0001), and a minor or major 0 in the **last segment** of a registered Instance identifier (ADR-0004, ADR-0015). A minor on a Type Schema identifier is admissible under any prefix.
+4. **Registration authority** — requires one plane, one operation kind and one ownership scope. A registration batch may mix creations and revisions. Check each declared creation and every required tenant action as specified under *Tenant-plane authorization*. A failed check rejects the whole request. Platform requests use authenticated workload authority and publisher policy.
+5. **Managed identifier profile** — for supplied GTS Identifiers, refuses an explicit UUID tail (ADR-0001), and a minor or major 0 in the **last segment** of a registered Instance identifier (ADR-0004, ADR-0015). A minor on a Type Schema identifier is admissible under any prefix.
 6. **Declared identity and dialect, Type Schema candidates** — refuses a top-level `$id` that is not exactly the `gts://` URI of the candidate's GTS Identifier (absent, non-string, malformed, or naming another entity), then an absent top-level `$schema`, a value outside the closed Draft-07 spelling set, and a `$schema` below the document root that differs from it (ADR-0014). The set is canonical `http://json-schema.org/draft-07/schema#`, that URI without `#`, and either form under `https`; every accepted form normalizes to the canonical one.
 7. **`skip_compatibility_check`, per candidate** — refuses the flag where `allow_compatibility_force` is off, and where the candidate has no cross-minor check to waive: major-only, the first minor of its major, or major 0 (ADR-0004).
 8. **Canonicalization and request identity** — canonicalizes each authored schema or Instance value through `gts-rust`, computes the request fingerprint, and resolves the mandatory `Idempotency-Key`.
@@ -457,14 +468,14 @@ malformed-reference failures (P0 SPEC §8.1).
 
 Three ordering invariants are load-bearing:
 
-- Steps 3 and 4 precede existence lookup, preventing namespace probing; policy precedes the PDP because a grant cannot open a closed region.
+- Steps 3 and 4 precede existence lookup, so a denied action reveals no entity state; policy precedes the PDP because a grant cannot open a closed region.
 - Steps 5 and 7 are request-static. Family shape and whether a waived comparison would fail remain worker decisions under the version-family lock.
 - The worker's quarantine check covers direct references. The closure
   property follows inductively, with the base case coming from the
   release boundary: the release that introduces the check is the first
   to persist an entity, so no stored edge predates it (ADR-0015).
 
-The request fingerprint covers the canonical body, operation kind, authorization scope, owner, optimistic preconditions, each `skip_compatibility_check` flag and the request-level `publisher`. The key identifies that request and is scoped to authorization scope, owning tenant, and principal. A matching replay returns the stored operation without reading entity state (`202` while active, `200` when terminal); another fingerprint under the same key returns `409 Conflict`. A new reconciliation uses a new key.
+The request fingerprint covers the canonical body (with deletion keys normalized as in §3.3), operation kind, authorization scope, per-item actions, owner, optimistic preconditions, each `skip_compatibility_check` flag and the request-level `publisher`. The key identifies that request and is scoped to authorization scope, owning tenant, and principal. A matching replay returns the stored operation without reading entity state (`202` while active, `200` when terminal); another fingerprint under the same key returns `409 Conflict`. A new reconciliation uses a new key.
 
 A dry run applies the same checks to the whole batch over one read snapshot and an overlay of prior successful candidates' changes. Entity writes and write-order claims stay virtual. After releasing the snapshot, the worker publishes outcomes in a short transaction. The mode participates in the request fingerprint and is stored on candidate rows for `ck_tr_operation_item_state`. Predictions reserve nothing; §3.3 defines their result fields.
 
@@ -475,6 +486,10 @@ Authored-content equality is established once by the worker per candidate, by ex
 ##### Dispatch and the outbox
 
 The leased ToolKit outbox owns multi-pod claiming, lease expiry, retry, and dead letters. Delivery is at least once, so admission-unit commits are idempotent and guarded by operation-item identity, authored equality, unique revisions, and compare-and-swap; outbox lease state is not duplicated in `operation`. The outbox is the only dispatcher: leases redeliver across pods, so no second index re-drives non-terminal work.
+
+On redelivery, the worker returns the stored outcomes of a completed operation without writing anything. For an unfinished operation it reuses each terminal item's outcome (`succeeded`, `unchanged` or `failed`) and processes only `pending` or `running` items.
+
+Overlapping deliveries can both observe an unfinished item. Each outcome update therefore matches the item ID and requires its stored status to still be `pending` or `running`. Entity changes and their successful outcome commit together. If another worker has already recorded a terminal outcome, the losing worker rolls back any changes from that attempt and returns the stored outcome. The same status guard applies when recording a refusal or failing unfinished items after retry exhaustion.
 
 Candidate rejection, including a missing dependency, is acknowledged and stored with
 structured details. In-batch dependencies are ordered; cross-request dependencies require
@@ -545,6 +560,14 @@ Independent passing branches commit despite failures elsewhere. In-batch referen
 
 For determinism, the graph adds an implicit edge `vM.(n-1)~` → `vM.n~`. It makes a failed lower minor block the higher one as `blocked_by_predecessor`; without it, the higher minor would fail retryably and succeed on the next reconciliation cycle. The edge is acyclic by construction and is not stored in `dependency` (§3.7).
 
+**Checking dependency visibility**
+
+On creation and revision, the worker checks each immediate derivation base, managed `$ref` target, and Instance's conforming Type Schema before using its content. It applies the same check to targets in the batch overlay. Neither `create` nor `update` widens the candidate owner's visibility (ADR-0009).
+
+The Visibility Resolver checks each edge from the dependent owner's perspective. A global candidate can use only global targets. A tenant-owned candidate can also use targets owned by that tenant or any of its ancestors. If the required chain cannot be obtained, admission fails closed. An invisible target yields `dependency_not_found` just like a missing one, even if it is deleted.
+
+Each visible target must be `ACTIVE` and, for a tenant-owned candidate, available to the owning tenant. Checking each direct edge at admission preserves visibility along the entire chain because visibility extends down the tenant tree. Deletion is blocked while a dependant exists, and P1 has no managed tenant enablement override. Together these guarantees let P1 evaluate availability without traversing dependencies on reads (ADR-0010). Entity references (`x-gts-type-ref` and `x-gts-instance-ref`) create no such edge.
+
 **Committing one admission unit**
 
 Outside the transaction, the worker runs parsing, resolution, compatibility, derivation, reference, and dependent-revalidation checks through `gts-rust`, recording the complete reverse-impact identifier set for each updated schema and a revision vector for every correctness-relevant dependency or dependant. That vector contains each entity's `resource_version` and, where effective Type Schema content was consumed, its `resolution_fingerprint`.
@@ -556,8 +579,8 @@ A registered Instance is rejected when its conforming Type Schema is in the majo
 The registration commit transaction then:
 
 1. advances the `entity_write_order` row of `types_registry__coordination_state` as its first statement, thereby claiming it for the transaction before any read;
-2. enforces the caller precondition and acquires any family and entity locks in canonical order;
-3. rebuilds the affected committed-plus-candidate graph, rechecks acyclicity, and compares the reverse-impact set and revision vector, retrying boundedly on drift;
+2. acquires family and entity locks in canonical order, verifies ownership and enforces the caller precondition;
+3. rebuilds the affected committed-plus-candidate graph, rechecks acyclicity, and compares the reverse-impact set, revision vector, and each direct target's ownership and lifecycle against the validated inputs, retrying boundedly on drift;
 4. rechecks active and retired Source Claims for a new managed identifier and any entity-naming `x-gts-type-ref` or `x-gts-instance-ref` target;
 5. repeats the predecessor test for each minor-bearing candidate;
 6. inserts the immutable revision, replaces the current-state projection, and replaces the entity's dependency edges;
@@ -568,7 +591,7 @@ The three guards cover distinct races:
 
 - The caller's version precondition detects movement of an active target since
   its read; mismatch is terminal per-item `precondition_failed`, with no silent
-  rebase. A deleted target instead fails `entity_deleted` before comparing
+  rebase. After ownership matches, a deleted target fails `entity_deleted` before comparing
   versions.
   A creation whose identifier is already occupied instead fails per item
   as `already_exists`, including when the existing entity is deleted.
@@ -578,9 +601,11 @@ The three guards cover distinct races:
 
 Only commit transactions are serialized; validation remains concurrent and outside the transaction. Impact refresh is bounded by `limits.activation_write_set`, and lock timeout is treated as retryable contention. A future graph-generation compare-and-swap may restore parallel commits if measurements justify it.
 
-Deletion follows the same writer order. It rechecks the positive `expected_resource_version`, `ACTIVE` status, and absence of direct registered dependants before atomically marking the entity `DELETED`, incrementing `resource_version`, and recording the outcome. A new deletion of a tombstone fails `not_active` whichever version it names, because lifecycle is checked first; replaying the request that deleted it returns that operation instead. A new `$ref`, derivation or conformance edge to a tombstone fails `dependency_deleted`, naming the target; a deleted predecessor still serves as a cross-minor baseline, which is no edge. Deleting a Registry Source Plugin also stamps `retired_at` on active claims and advances the `routing` generation last; source unreachability never triggers deletion.
+Deletion follows the same writer order. The worker resolves each key against managed storage under its write claim and checks ownership under the Version Family lock (ADR-0009). On the tenant plane, in addition to the `delete` grant checked at acceptance, the family must have `ownership_scope = TENANT` and `owner_tenant_id = operation.tenant_id`. On the platform plane, deletion requires `ownership_scope = GLOBAL`. An ownership mismatch fails the item just like an absent target (`precondition_failed`), without revealing lifecycle, version, or dependants.
 
-The unique family row is the ownership authority. Creation uses backend-specific insert-if-absent followed by a locked read; admission requires the requested owner to equal the stored one. The entity's owner is only a SecureORM projection and changes while this lock is held.
+For an authorized target, the worker checks `ACTIVE` status, the positive `expected_resource_version`, and absence of direct registered dependants before atomically marking the entity `DELETED`, incrementing `resource_version`, and recording the outcome. A new deletion of a tombstone fails `not_active` regardless of the supplied version. Replaying the request that deleted it returns that operation instead. A new `$ref`, derivation or conformance edge to a visible tombstone fails `dependency_deleted`, naming the target. A deleted predecessor still serves as a cross-minor baseline, which is no edge. Deleting a Registry Source Plugin also stamps `retired_at` on active claims and advances the `routing` generation last; source unreachability never triggers deletion.
+
+The unique family row is the ownership authority. Creation uses backend-specific insert-if-absent followed by a locked read. If an existing family has a different owner, the worker rejects the creation with `already_exists` before reporting any family-specific diagnostics, even if the proposed version is new. Dry Run applies the same rule to the snapshot. Creation, revision, and deletion all require the owner derived from the request context to match the stored family owner. The entity's owner is only a SecureORM projection and changes while this lock is held.
 
 Under the same lock, ADR-0004's version-stripped family key (`v1~`, `v1.4~`, and `v2~` reach one row) enforces three non-stored rules:
 
@@ -600,7 +625,7 @@ Compare-and-swap orders writes, not releases. Publication ordering prevents an o
 
 Each global entity stores the registrant's **publisher stamp**: opaque `publisher_name` and SemVer `publisher_version` (gear name/crate version for ToolKit gears). Platform mutations require `publisher { name, version }`, stored on the operation, included in its fingerprint and read for every candidate. Missing publisher is refused before acceptance. Tenant mutations reject publisher input and store no stamp.
 
-Inside the commit transaction, after the `entity_write_order` claim and **before** the caller's precondition, the stored stamp decides:
+After claiming `entity_write_order`, check the publisher stamp **before** the caller's precondition. A publisher mismatch or lower version ends the attempt. For equal or higher versions, the outcomes below assume that ownership, lifecycle and version checks pass. Only an update of an `ACTIVE` target at the expected resource version can be `unchanged`. A tombstone fails an authorized update with `entity_deleted` before version comparison, even for identical content.
 
 | Incoming `publisher_version` vs stored | Authored content | Outcome |
 |---|---|---|
@@ -616,6 +641,10 @@ Required publisher metadata prevents unversioned bypasses. Equal-version updates
 
 There is no override of `publisher_version`. Reverting content takes a newer release; a hotfix on an older line is released above the last published version. A rolled-back binary is `superseded`, and the registry is not rewound.
 
+**Registry startup after publisher ordering is enabled.** The same rule covers the registry's control-plane types, ToolKit base types and configured entities. A lower version leaves the item `failed` with reason `superseded`, even for identical content. Before publishing either API, the registry re-reads each such seed from current managed storage through its local client, bypassing the cache. A confirmed `ACTIVE` entity satisfies that seed's startup requirement with a warning and a metric recording the stored and offered versions. The older replica leaves the newer content and stamp intact. Compatibility with the older reader remains a release requirement.
+
+A missing or `DELETED` seed fails startup. If verification fails transiently, retry only the read within the original seed deadline. Cancellation, expiry without confirmation, publisher mismatch and other terminal seed failures keep both APIs unpublished. This rule applies to restarts during a rollout and rollbacks between releases that implement publisher ordering.
+
 The stamp is declared, not attested; it coordinates cooperating publishers and grants no authority. P1 binds names through a deployment allow-list over the full validated `PlatformIdentity`; `peer_name()` loses service-account namespace. Unauthorized names are refused before acceptance; one identity may host several publishers, and SPIFFE can attest versions. Pre-stamp rows (empty version, placeholder name) remain **unclaimed** until successful publication or confirmation, without inferring ownership from GTS namespaces. Every database writer must check the stamp.
 
 **Schema authority.** Global validation uses current major-only registry content within cache freshness rules; decoding and serialization remain the consumer’s code. BACKWARD compatibility protects older writers; supporting older readers is the publisher’s release obligation. Pinning a release requires revision-addressed reads or resolved snapshots: immutable authored minors may still resolve moving major-only references.
@@ -624,32 +653,38 @@ The stamp is declared, not attested; it coordinates cooperating publishers and g
 
 - [ ] `p1` - **ID**: `cpt-cf-types-registry-tech-registration-authority`
 
-Authority over part of the GTS namespace is granted, never acquired by registering first.
+Acceptance derives the tenant from `SecurityContext` and the action from the operation kind and each item's declared precondition. No existence lookup is needed. The PDP receives the subject, tenant context and action at step 4, after creation policy has passed. Every tenant write uses `require_constraints: true`. The registry rejects the whole request before storing an operation on denial, evaluation failure, missing or empty constraints, or a scope that cannot authorize the requested action under the rules below.
 
-At acceptance step 4, before any existence lookup, Types Registry asks the PDP once **per distinct candidate identifier**, with the subject, batch action, and canonical GTS Identifier as a resource property. The result is boolean (`require_constraints: false`). The batch authorization scope is server-derived from plane, action, and owning tenant; it is not a request field and does not replace per-identifier checks. A grant reaches that identifier through its GTS Identifier Region, carried as a predicate over the property rather than as a wildcard in `resource_type`, so a grant such as `gts.<vendor>.<package>.*` authorizes only that Region without exposing registry storage to the PDP. *The PDP resource shape* below fixes the form and the two obligations it puts on the PDP.
+| Request item | PDP action | Evaluation |
+|---|---|---|
+| Registration without `expected_resource_version` | `create` | Once per distinct new identifier. Supply the canonical `gts_id` for the Region grant, including for derivations and Version Successors. |
+| Registration with a positive version | `update` | Once if the batch contains revisions. Covers only the requesting tenant's entities. |
+| Deletion with a positive version | `delete` | Once for the batch, including a one-item `DELETE`. Covers only the requesting tenant's entities, under either key form. |
 
-For a declared creation, registration policy runs first and may close the region before the PDP call. Revisions and deletions still reach authorization even if policy later closes their region, so existing entities do not become frozen. This also keeps platform contracts under `gts.cf.toolkit.*` closed without separate Source Claim or permission-Instance ownership rules.
+For example, two creations and three revisions need two `create` decisions and one `update` decision. The request has a single server-derived scope (plane, operation kind and owning tenant). Dry Run requires the same decisions. A Region closing after creation has no effect on `update` or `delete`. The operator-only platform purge is outside this protocol (ADR-0013).
 
 The Region is a GTS pattern, not an equality-only Types Registry attribute. Its persistence belongs to the identity-to-permission binding, whose model [`PERMISSION_GTS_TYPE.md`](../../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md) still defers; this unresolved binding is a P1 implementation prerequisite, not authority delegated to registry storage. A `resource_type` per vendor prefix would not scale. The relation check that permits an ancestor to name a descendant Context Tenant is separate from registry read authorization; result visibility remains governed by ADR-0009.
 
-The actions are `register` and `delete`. `register` covers creation and revision because authorization precedes the existence lookup; a future split can use the declared precondition (absent or present `expected_resource_version`) without adding a lookup. `purge` exists only on the grant-free platform plane and is gated by deployment policy. Dry Run uses the action it rehearses. Reads carry their own two actions, below.
+**Enforcing the write scope across dispatch.** The registry advertises `ownership_scope` and `owner_tenant_id` for all three write actions, plus `gts_id` for `create` only. At acceptance, `PolicyEnforcer` compiles the returned constraints under the [platform enforcement rules](../../../../docs/arch/authorization/DESIGN.md#pep-enforcement). Evaluate the complete scope against `(TENANT, subject_tenant_id)` for `update` and `delete`, adding the exact canonical identifier for each `create`. At least one valid branch must match all its predicates. A grant cannot widen the local ownership boundary.
+
+These are all the resource values on which a P1 write decision can depend. The operation records the authorized plane and tenant, and each item fixes its action through the operation kind and precondition. A creation also records its authorized identifier in `entity_key`. The worker enforces these exact values on every attempt. For creation, validate the actual inserted identifier, ownership scope and owner, including any defaults, inside the transaction. For updates and deletions, constrain the target lookup and mutation to the requesting tenant and `TENANT` scope, including after UUID resolution. Reject any write scope that cannot be enforced from these recorded values. Dry Run applies the same checks to its snapshot.
+
+The worker enforces ownership independently for each revision and deletion before disclosing target state or using it for validation, including for `unchanged` and Dry Run. An absent, global or foreign target yields `precondition_failed` for that tenant item. The commit rechecks ownership under the family lock before lifecycle and version checks. A failed precondition never changes the action. In particular, a missing update target cannot become a creation. Only a declared creation can return `already_exists`.
 
 ##### The PDP resource shape
 
 - [ ] `p1` - **ID**: `cpt-cf-types-registry-tech-pdp-resource-shape`
 
-Every registry evaluation, under either action set, names one resource type — `gts.cf.core.types_registry.entity.v1~`. A write evaluation carries the candidate identifier in the `gts_id` resource property, as `cpt-cf-types-registry-fr-registration-authority` requires. A read or list evaluation carries no resource ID and no resource property: the requested keys, pattern and scope selector stay in the local query, so rule 12 of the authorization design (requested equalities) binds none of its constraints. A future read endpoint that supplies an advertised property must validate that equality.
+All five tenant actions use the registry metatype `gts.cf.core.types_registry.entity.v1~` as `resource_type`. Only `create` supplies `resource.properties.gts_id`. Neither `update` nor `delete` sends a resource ID or properties. For `read` and `list`, keys, patterns and scope selectors also stay local. The registry applies the returned ownership constraints as described under *Read authorization*.
 
-The metatype is load-bearing rather than a formality. A request naming `gts.acme.billing.invoice.v1~` as its resource type would be indistinguishable from the billing gear asking about an invoice object, so one grant would cover both the contract and the objects governed by it. Registry-specific verbs hid this: `register` and `delete` collide with nothing, while `read` and `list` are verbs every gear uses.
+Using the registry metatype keeps a permission to update a type contract distinct from a permission to update an object of that type, even when both actions are called `update`.
 
-A GTS Identifier Region therefore constrains that property rather than appearing as a wildcard in `resource_type`. It is the same notion registration policy and Source Claims use — one trailing wildcard on a token boundary, so any two Regions are nested or disjoint — applied here to a grant. Every declared permission carries the bare metatype, and the Region belongs to the grant binding an identity to one. Its form is a [GTS](https://github.com/GlobalTypeSystem/gts-spec/blob/main/README.md) §3.3 predicate over the property, `gts.cf.core.types_registry.entity.v1~[gts_id="gts.acme.*"]`: §3.5 gives exactly that shape for access control, and §3.3 admits predicates in policy evaluation while keeping them out of stored identifiers. One property name serves `register` and `delete`, and would serve a future Region-scoped read; a second name for the pattern case would force one grant per action.
+A creation grant binds an identity to the `create` permission with a GTS Identifier Region predicate, for example `gts.cf.core.types_registry.entity.v1~[gts_id="gts.acme.*"]` ([GTS](https://github.com/GlobalTypeSystem/gts-spec/blob/main/README.md) §3.3). The PDP matches that pattern against the submitted canonical identifier. Registration policy checks the vendor named in the identifier and whether the Region admits tenant ownership. Only the grant ties authority to a specific subject.
 
 Two obligations on the PDP follow. Both belong to the §4 binding prerequisite, because [`PERMISSION_GTS_TYPE.md`](../../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md) settles neither today:
 
-- **A Region predicate is resolved against the request property and never returned as a constraint.** That document's worked example compiles a predicate into a PEP constraint over an advertised property, which cannot work here: `supported_properties` declares what a PEP can map to **SQL**, an authorization check on one candidate identifier has no query to filter, and no standard predicate expresses a wildcard match at all. `gts_id` is therefore absent from `supported_properties` under both action sets, and a constraint carrying a Region is refused rather than applied.
+- **Match the Region and preserve the requested equality.** The PDP matches the Region pattern internally. Every branch of a `create` allow must include `eq(gts_id, <canonical candidate identifier>)` alongside policy restrictions. Before compiling or discarding any branch, the registry verifies this exact typed equality on fresh and cached responses (platform rule 12). A missing or mismatched equality rejects the entire response with a generic `403`. The registry never inserts a missing predicate. A wildcard cannot satisfy the equality.
 - **A decision resolves no registry state.** `resource.type` and a granted permission identifier are strings the PDP matches. Nothing on the authorization path looks either up here — otherwise a read would authorize by reading, and `cpt-cf-types-registry-constraint-boot-path` puts this gear ahead of every registrant.
-
-Only writes are Region-scoped in P1. `cpt-cf-types-registry-fr-registration-authority` requires it — a grant governs a Region, and registering first grants nothing — and registration policy cannot substitute, because it tests the vendor named by the candidate rather than the tenant writing. Reads are scoped by ownership constraints instead, and no read grant is evaluated against `gts_id` (*Read authorization*).
 
 The metatype is declared through the ordinary inventory path of §3.3, marked `x-gts-abstract` because nothing conforms to it at runtime: it names a resource class for the permission catalogue, not a wire object. Registration is what lets an administrative view resolve a declared `resource_type`; by the second obligation above, no decision waits on it, so neither the asynchronous admission window nor a purged metatype can close an authorization loop. Kind-specific narrowing would derive from it, which GTS §3.6 implicit derived-type coverage makes additive to grants already issued.
 
@@ -661,22 +696,30 @@ On the tenant plane, `read` and `list` constrain tenant-owned entries. Global co
 
 Visibility follows the tenant. A scoped third-party token would otherwise see every contract its tenant can see, including types that describe its product's structure. The tenant plane therefore applies the `PolicyEnforcer` per subject (`cpt-cf-adr-two-plane-auth`).
 
-**One evaluation per request, enforced per row.** Before fetching ancestors or entities, evaluate `read` for exact reads, `batchGet` and `batchResolve`, or `list` for discovery. Set `require_constraints: true` and advertise `ownership_scope` and `owner_tenant_id` in `supported_properties`. Compile the full decision into the tenant-owned branch of the visibility predicate.
+**At most one registry decision per request.** For exact reads, `batchGet` and `batchResolve`, classify managed keys from stored ownership metadata only. Keep this internal lookup separate from the scoped read of tenant content. Never infer ownership from a key, UUID or namespace. For an external result, verify the source response and its ownership assertion before classifying it. Only a request whose every key is confirmed global can skip `read`. Bind classification to the rows or replies actually served. Recheck global ownership in the data query and restart classification if it changes. Never expose a prefetched result, identity or validator before all required checks pass.
+
+If any key is tenant-owned or unresolved, evaluate `read` once before exposing any results. Discovery always evaluates `list` before paging, even when the page ultimately contains only global entries. Both actions require constraints over `ownership_scope` and `owner_tenant_id` (`require_constraints: true`). The PDP governs the tenant-owned part of the catalogue. After a permit, combine the independently readable global rows with the fully scoped tenant rows as follows.
 
 ```text
 ownership_scope = GLOBAL
 OR (ownership_scope = TENANT
     AND owner_tenant_id IN ancestors_inclusive(subject_tenant)
-    AND (<the PDP's whole DNF, compiled; FALSE on a deny>))
+    AND (<the PDP's whole DNF, compiled>))
 ```
 
 Grouping the whole DNF inside the tenant branch preserves the ancestor check even when a branch constrains only `ownership_scope`. Global rows remain readable.
 
-The block is schematic over logical values; `database.sql` encodes the scope as a smallint and forces `owner_tenant_id` NULL for a global row. The chain comes from the Tenant Hierarchy Client of §3.2 — cached, barrier traversal disabled, its version in the freshness validator — and the predicate rides `idx_tr_entity_visibility` on `(ownership_scope, owner_tenant_id, lifecycle_status, gts_id)`, whose chunking that file already describes as one global range plus one range per ancestor. Lifecycle is not part of visibility: a deleted entity still resolves, carrying deleted state.
+The block is schematic over logical values; `database.sql` encodes the scope as a smallint and forces `owner_tenant_id` NULL for a global row. The chain comes from the Tenant Hierarchy Client of §3.2 — cached with `BarrierMode::Ignore`, its version in the freshness validator — and the predicate rides `idx_tr_entity_visibility` on `(ownership_scope, owner_tenant_id, lifecycle_status, gts_id)`, whose chunking that file already describes as one global range plus one range per ancestor. Lifecycle is not part of visibility: a deleted entity still resolves, carrying deleted state.
 
-Excluded, invisible and unissued keys all return `not_found`, preserving the four `EntityLookup` states. Even a 500-key `batchGet`, a batch resolution or a discovery page costs one evaluation (`cpt-cf-types-registry-nfr-lookup-latency`). Managed discovery filters before the page limit, keeping pages full. Federated results pass the same checks in memory before exposure and may yield short pages.
+Excluded, invisible and unissued keys all return `not_found`, preserving the four `EntityLookup` states. Even a 500-key `batchGet`, a batch resolution or a discovery page costs at most one registry evaluation (`cpt-cf-types-registry-nfr-lookup-latency`). Managed discovery filters before the page limit, keeping pages full. Federated results pass the same checks in memory before exposure and may yield short pages.
 
-The enforcer's fail-closed rules apply unchanged. An explicit deny excludes tenant-owned rows rather than refusing the request, so global entries stay readable. An allow without constraints is a compilation failure (500), never a fallback to the fence. An unknown operator rejects the response; a branch naming an unadvertised property is discarded and logged, and a response left without a valid branch is rejected. Reads opt into `allow_empty_scope`: a valid scope that matches nothing, such as `in(ownership_scope, [])`, excludes tenant-owned rows like a deny, so their keys answer `not_found` and discovery lists global entries only.
+**Keyed reads.** An explicit registry `read` denial (`AccessDenial::Pdp`) or an empty compiled scope (`ScopeMatchesNothing`) stops access to tenant-owned entries. Skip the tenant query and discard any prefetched tenant data. Until the ADR-0009 exception is approved, the platform default for either denial is `403` for the whole request.
+
+**Proposed exception pending [#6776](https://github.com/constructorfabric/gears-rust/issues/6776).** Under this proposal, return the ordinary missing-key response for tenant-owned and unresolved keys, regardless of lifecycle, key spelling or conditional headers. An exact GET returns `404` with the same error body as an absent key. Both batch methods return `200` with per-key `not_found` and retain eligible global results. Never return an identity, `ETag`, `304`, `unchanged` or denial reason for a hidden key.
+
+**Other outcomes.** A denied `list` stops discovery with `403`. If a required decision is unavailable and no valid cached decision exists, fail the whole request with `503`. Missing or empty outer constraints on an allow remain a compilation failure (`500`). Neither error returns partial results. Apply the [platform PEP rules](../../../../docs/arch/authorization/DESIGN.md#pep-enforcement) to malformed responses. Per-key source failures retain their separate batch semantics.
+
+A valid permit may match no tenant-owned entries. For example, `eq(ownership_scope, GLOBAL)` is a nonempty constraint that matches no tenant row. In that case only eligible global entries remain. Keep the default `allow_empty_scope(false)` for point operations. Discovery may use `allow_empty_scope(true)` for the fully scoped tenant query, where an empty scope matches zero tenant rows.
 
 The fence is never PDP-derived: constraints only narrow its tenant-owned branch. A policy can therefore scope one subject's data — a narrowly scoped token kept to global contracts, or to contracts owned by the subject tenant while those owned by its ancestors stay hidden, the shape the §3.3 discovery scope selector offers only as caller intent — but cannot widen it. An ancestor still cannot read a descendant's catalogue, which would take a vantage tenant of its own, capped locally at `descendants_inclusive(subject_tenant)`; ADR-0009 confines cross-boundary access to operator flows — a deletion Dry Run's dependents and purge reports — and no requirement asks for more.
 
@@ -684,30 +727,31 @@ Visibility always uses the **subject tenant's ancestor chain** (`cpt-cf-types-re
 
 `in_tenant_subtree` is not advertised, although it looks like the predicate this gear should take. It requires a `tenant_closure` projection the registry does not hold, and its direction is the opposite of the one needed: it scopes owners downward from a root, while contract visibility runs upward from the subject. `eq` and `in` over the two advertised properties express every restriction above.
 
-**Reads are not Region-scoped in P1.** `gts_id` stays out of `supported_properties` (*The PDP resource shape*): a Region is a prefix match that no standard predicate expresses. P1 therefore cannot say "this third-party token reads only `gts.acme.*`". Adding it takes a prefix predicate in the AuthZ SDK, after which `gts_id` joins the advertised properties and the same compilation applies to exact reads and discovery alike, with no protocol change here.
+**Reads are not Region-scoped in P1.** For `read` and `list`, `gts_id` stays out of `supported_properties` (*The PDP resource shape*): a Region is a prefix match that no standard predicate expresses. P1 therefore cannot say "this third-party token reads only `gts.acme.*`". Adding it takes a prefix predicate in the AuthZ SDK, after which `gts_id` joins the advertised properties and the same compilation applies to exact reads and discovery alike, with no protocol change here.
 
 Cache allow and deny decisions under the platform rules (*Authorization Decision Caching*) to meet `cpt-cf-types-registry-nfr-lookup-latency`. The cache key covers subject and attributes, `token_scopes`, action, resource type, tenant context, supported properties, capabilities (empty for this PEP), `require_constraints` and credential-derived plugin inputs. Skip reuse when equivalence is uncertain. Constraints are entity-independent, so one decision serves all keys with the same inputs. This bounds the process-local authority allowed by §1.3. Cached decisions may delay new or revoked grants only until the earlier of PDP expiry and token expiry.
 
 The SDK sees neither owner IDs nor, over REST, PDP decisions. It can reuse a fresh global snapshot within its representation scope. For tenant-owned entities it needs a registry-confirmed read for the same entity and read context. Discovery supplies no such proof. See [The client-side cache](#the-client-side-cache) for scope and keying, and P0 SPEC C6 for credential equivalence and expiry before reusing PDP-backed answers.
 
-Pass a named Context Tenant in `tenant_context.root_id` for policy evaluation. Separately, the PDP-authorized `tenant-resolver.is_ancestor` call verifies the subject-to-context relation and supplies the validator's chain version (§3.3).
+For tenant reads naming a different Context Tenant, pass its ID in `tenant_context.root_id` with `barrier_mode = respect` for policy evaluation. Verify the relation with the PDP-authorized `is_ancestor` call before using the Context Tenant's chain or returning a conditional result. A cached full chain cannot establish permission to cross a barrier. The chain supplies the validator input (§3.3).
 
 Planes divide as everywhere else. A platform gear's startup reconciliation batch-reads under `PlatformSecurityContext` and is exempt; a tenant-plane registrant's reconciliation read sees its tenant-owned entities only under `read`, like any other tenant read, which is why `cpt-cf-types-registry-tech-inventory-registration` step 1 is subject to this subsection.
 
 ##### Declared permissions
 
-Four Instances of `gts.cf.toolkit.authz.permission.v1~`, submitted through the same inventory path as any other gear's. Being repository-declared under `gts.cf.*`, each is major-only per *Platform identifiers and the lint* in §3.3:
+Five Instances of `gts.cf.toolkit.authz.permission.v1~`, submitted through the same inventory path as any other gear's. Being repository-declared under `gts.cf.*`, each is major-only per *Platform identifiers and the lint* in §3.3:
 
 | Instance identifier | `action` | Evaluated |
 |---|---|---|
-| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_register.v1` | `register` | per distinct candidate identifier, at acceptance step 4 |
-| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_delete.v1` | `delete` | per distinct candidate identifier, at acceptance step 4 |
-| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_read.v1` | `read` | once per request, constraints over ownership, Region-free in P1 |
+| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_create.v1` | `create` | per distinct creation identifier, Region-scoped |
+| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_update.v1` | `update` | once per batch containing revisions, tenant-wide |
+| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_delete.v1` | `delete` | once per deletion batch, tenant-wide |
+| `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_read.v1` | `read` | once if any key is tenant-owned or unresolved, skipped for confirmed global-only requests |
 | `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_list.v1` | `list` | once per request, constraints over ownership, Region-free in P1 |
 
-All four permissions use the bare metatype as `resource_type`. Write grants bind a Region. P1 read grants constrain ownership. The release gives every authenticated tenant subject baseline `read` and `list` grants with `eq(ownership_scope, TENANT)`, so a gear expanding a type filter sees the user's visible subtree. Effective policy **replaces** this baseline. A subject limited to its own contracts receives only `eq(owner_tenant_id, <its tenant>)`. A subject limited to global contracts receives a deny. Unioning either restriction with the baseline would restore the full visible subtree. The baseline depends on the deferred binding in §4.
+P1 read grants constrain ownership. The release gives every authenticated tenant subject baseline `read` and `list` grants with `eq(ownership_scope, TENANT)`, so a gear expanding a type filter sees the user's visible subtree. Effective policy **replaces** this baseline. A subject limited to its own contracts receives only `eq(owner_tenant_id, <its tenant>)`. For global-only discovery the PDP permits `list` with a constraint matching no tenant rows, such as `eq(ownership_scope, GLOBAL)`. The proposed ADR-0009 exception for `read` denials is described in *Read authorization*. Unioning either restriction with the baseline would restore the full visible subtree. The baseline depends on the deferred binding in §4.
 
-Three absences are deliberate. `purge` has no permission because the grant-free platform plane gates it by deployment policy (ADR-0013). `GET /operations/{operation_id}` has none because it returns a request receipt rather than entity state, and its idempotency scope already binds plane, owning tenant, and principal more tightly than a grant would — the enforcer governs the entity-state reads above, not this receipt. Derivation has none because it is a `register` of the derived candidate, bounded by registration policy.
+Three absences are deliberate. `purge` has no permission because the grant-free platform plane gates it by deployment policy (ADR-0013). `GET /operations/{operation_id}` has none because it returns a request receipt rather than entity state, and its idempotency scope already binds plane, owning tenant, and principal more tightly than a grant would — the enforcer governs the entity-state reads above, not this receipt. Derivation has none because it is a `create` of the derived candidate, bounded by registration policy.
 
 ##### Platform-plane authorization
 
@@ -722,7 +766,7 @@ Registration policy is a deployment allowlist for **new logical entities**. For 
 1. Which vendors may appear in the candidate's last identifier segment?
 2. May an entity in this region be tenant-owned?
 
-Both default closed: no vendor and no tenant ownership. The only exception is global platform-vendor (`cf`) registration. Policy determines **what** a region admits; authorization determines **who** may write there. Policy runs before the PDP and any registry lookup, so a grant cannot open a closed region.
+Both default closed: no vendor and no tenant ownership. The only exception is global platform-vendor (`cf`) registration. Policy determines **what** a region admits; the creation grant determines **who** may create there. Policy runs before the PDP and any registry lookup, so a grant cannot open a closed region.
 
 An entry key is an exact canonical GTS Identifier or a GTS pattern with one trailing wildcard on a token boundary. Each entry may define either or both parameters:
 
@@ -771,7 +815,7 @@ These regions do not ship open because `~*` matches both Instances and derived t
 
 Policy gates declared creation: absent `expected_resource_version` means creation; present means revision. Revisions and deletions bypass policy, so closing a region blocks new entities without freezing existing ones. Correcting an accidental opening requires deletion and ADR-0013 purge. Policy is not stored on revisions (§3.8).
 
-**The bypass is conditional on the claim being verified, not on the claim.** `expected_resource_version` is what the caller *says*; the entity's existence is what makes it true. The gate may only be skipped where the commit transaction enforces the precondition — creation requires the identifier absent, a revision requires the stored `resource_version` to match — so that a candidate whose identifier does not exist is refused rather than committed as a creation the gate never saw. Without that pairing, naming a version is enough to register inside a closed region, which is a control bypass and not a cosmetic gap: until the precondition lands, acceptance refuses a positive `expected_resource_version` on a *registration* candidate outright and the gate stays unconditional; deletion, which is exempt from the gate and always names a positive version, is unaffected.
+**The registration commit enforces the declared action.** Under the locks in *Committing one admission unit*, a creation requires an absent identifier. An update requires an existing entity with matching ownership and `resource_version`. A caller cannot use a positive version to create in a closed Region, even if the target disappears before commit.
 
 A policy refusal is a configuration error returned before the PDP. It names the failed region and parameter, differs from invalid identifier and denied grant, and reveals no existence state.
 
@@ -784,11 +828,12 @@ A policy refusal is a configuration error returned before the PDP. It names the 
 
 ##### Responsibility boundaries
 
-It sequences checks; it does not implement them. Compatibility verdicts come from the Compatibility policy, GTS validity from `gts-rust`, dependency safety from the dependency graph, control-plane invariants from the built-in validator, and authorization from the platform enforcer. It never rewrites a dependent's `$ref` or synthesises a derived type.
+The pipeline sequences checks. Compatibility verdicts come from the Compatibility policy, GTS validity from `gts-rust`, target visibility from the Visibility Resolver, dependency safety from the dependency graph, control-plane invariants from the built-in validator, and authorization from the platform enforcer. It never rewrites a dependent's `$ref` or synthesises a derived type.
 
 ##### Related components (by ID)
 
 - `cpt-cf-types-registry-component-compatibility-policy` — calls
+- `cpt-cf-types-registry-component-visibility-resolver` — calls for dependency visibility
 - `cpt-cf-types-registry-component-dependency-graph` — calls, and writes edges through
 - `cpt-cf-types-registry-component-identity-service` — calls for identifier profile and reference allocation
 - `cpt-cf-types-registry-component-control-plane-validator` — calls for platform-defined types
@@ -842,13 +887,14 @@ Applies the `read` or `list` decision to every read's tenant-owned part, then ev
 
 ##### Responsibility boundaries
 
-Visibility is not authority. It decides what a caller may learn, never what a caller may do; operation authorization stays with the platform enforcer. It also does not decide usability — a visible entity may still be unavailable.
+For admission, the resolver supplies the ownership and hierarchy check described in *Checking dependency visibility*. The platform enforcer authorizes the operation separately. A visible entity may still be unavailable.
 
-This component owns the read-path half of that split in execution: it calls the enforcer for `read` and `list` before fetching a chain or touching an entity, under `cpt-cf-types-registry-tech-read-authorization`. That subsection sits beside the write-path authorization of the Admission Pipeline so the four actions are specified in one place, but the Admission Pipeline remains the sole writer and evaluates only `register` and `delete`.
+This component owns the read-path half of that split in execution: it obtains required `read` and `list` decisions before exposing results, under `cpt-cf-types-registry-tech-read-authorization`. That subsection sits beside the write-path authorization of the Admission Pipeline so the five actions are specified in one place, but the Admission Pipeline remains the sole writer and evaluates only `create`, `update` and `delete`.
 
 ##### Related components (by ID)
 
 - `cpt-cf-types-registry-component-tenant-hierarchy-client` — depends on
+- `cpt-cf-types-registry-component-admission-pipeline` — called by
 - `cpt-cf-types-registry-component-availability-evaluator` — supplies visibility input to
 
 #### Availability Evaluator
@@ -916,12 +962,15 @@ It persists no external definitions, revisions, mappings, tombstones, or tenant 
 
 Compiles a `gts-rust`-parsed pattern into exact predicates over stored managed segments, confirms external results with the GTS matcher, expands version-family membership and derivation-hierarchy constraints from the identifier chain — membership rather than compatibility, since a reference set carries no per-edge provenance — traverses sources source-major, and serves paged discovery. SDK `expand_type_filter` composes those pages into one complete deduplicated set of Registry References — or `QUERY_EXPANSION_LIMIT_EXCEEDED`, or a failure when completeness cannot be established; the server keeps no expansion count.
 
+Only repeated pairs of canonical `gts_id` and `gts_uuid` count as duplicates. Before returning a discovery page, the Identity & Reference Service checks for distinct identifiers sharing a UUID. Across pages, `expand_type_filter` retains the canonical identifier for each UUID until the call ends. Both fields are mandatory even with `$select=gts_uuid`. A collision within a page or across pages fails the expansion with a structured identity-collision error and discards the accumulated set (ADR-0001).
+
 ##### Responsibility boundaries
 
 Expansion returns concrete references, never a normalized predicate or an executable plan, and never a truncated or paginated constraint. It does not apply the result to any gear's storage, and it does not decide what a gear does with references whose entities are unavailable.
 
 ##### Related components (by ID)
 
+- `cpt-cf-types-registry-component-identity-service` — checks discovery pages for identity collisions
 - `cpt-cf-types-registry-component-federation-router` — depends on
 - `cpt-cf-types-registry-component-visibility-resolver` — filtered by
 
@@ -950,24 +999,26 @@ A Registry Source Plugin registers as a well-known GTS Instance of a Types Regis
 
 The base schema provides the plugin `id`, `vendor`, lower-wins `priority`, and generic `properties`. The derived schema adds one thing: a set of Source Claims, each a GTS Identifier pattern. Nothing else is declared — the federation contract is total, so implementing the trait is the whole obligation and there is no profile to state or check, and entity kind is not declared either because the trailing `~` of each identifier already carries it (ADR-0007). `source_claim.priority` and `source_claim.plugin_entity_gts_id` project the base `priority` and `id`.
 
-Registration is ordinary platform-plane Instance admission under ADR-0012, including operation, idempotency, and audit; there is no separate plugin API. Outside the transaction, the Control-Plane Validator rejects malformed claims and overlap with active claims, retired reservations, managed identifier ranges, or entity-reference authority identifiers reclassified from current Managed Type Schemas.
+Registration uses ordinary platform-plane Instance admission under ADR-0012, including operation, idempotency and audit. Outside the transaction, the Control-Plane Validator checks the proposed patterns for valid syntax and pairwise disjointness. It rejects overlap with other plugins' active claims, any retired reservation, managed identifier ranges or entity-reference authority identifiers reclassified from current Managed Type Schemas.
+
+On revision, every active pattern of this Instance must be contained in a proposed pattern under the rooted prefix rules of ADR-0011. An unchanged or broader pattern can satisfy this check. Reject the item if any coverage would be lost, including during startup reconciliation and Dry Run. A rejected revision leaves the Instance, its claims and the routing generation unchanged.
 
 The commit transaction atomically:
 
 1. advances `entity_write_order`, thereby claiming it as the transaction's **first statement, before any read**;
 2. takes every affected `version_family` lock;
-3. rechecks the proposed patterns against active and retired claims, managed `entity.gts_id` rows, and authority identifiers reclassified from current Managed Type Schemas;
-4. admits the Instance and writes its `source_claim` projection;
+3. rechecks coverage against the Instance's current active claims and repeats the overlap checks against other plugins' active claims, all retired reservations, managed `entity.gts_id` rows and authority identifiers reclassified from current Managed Type Schemas;
+4. admits the Instance and updates its active `source_claim` projection atomically, preserving all previously covered space;
 5. advances `routing.state_seq` — the routing generation — as the transaction's closing mutation.
 
 `entity_write_order` serializes overlap validation because string uniqueness cannot constrain intersecting patterns such as `gts.acme.*` and `gts.acme.foo.*`. The final `routing` advance reloads claims and invalidates federated cursors; it is not a second lock. P1 compilation into the same binary changes neither this contract nor ADR-0011's boundary.
 
 Retirement is explicit governance, never a liveness reaction: an unreachable plugin retains its claims and dependent requests fail closed. A retired reservation cannot transfer at runtime. The registry stores none of the predecessor's external identifiers or revisions with which to verify a successor's continuity claim, so ADR-0011 defines no takeover operation.
 
-Replacing code behind the same plugin GTS Identity is an ordinary Instance revision: projection and generation change, with no reservation. Changing the plugin identity instead requires either ADR-0013 purge, which releases the namespace, or preferably a shipped migration that retargets it while continuously reserved. Such a migration must:
+Replacing code behind the same plugin GTS Identity follows the same coverage rule. Only deletion of the Instance retires its claims. Changing the plugin identity instead requires either ADR-0013 purge, which releases the namespace, or preferably a shipped migration that retargets it while continuously reserved. Such a migration must:
 
 - follow the common writer order, advancing `routing.state_seq` last to invalidate routing, cursors, and freshness validators;
-- keep the successor Instance document consistent with `source_claim`, because ordinary validation later re-derives the projection and would remove undeclared rows.
+- include the retargeted patterns in the successor Instance document so later revisions preserve their coverage.
 
 The P2 Validation Hook declaration remains D1 in §4.
 
@@ -979,7 +1030,7 @@ These policy-free adapters and maintenance job are defined together to avoid emp
 |---|---|---|---|
 | Registry Storage | `cpt-cf-types-registry-component-registry-storage` | SeaORM repositories over the authoritative database; owns backend-portable range predicates, UUID representation, set-membership chunking, and compare-and-swap | Contains no domain rules; never consulted as a cache |
 | Operation Store | `cpt-cf-types-registry-component-operation-store` | Public async operations with scoped key and request fingerprint, per-ID preconditions, state, results, and diagnostics; atomically enqueues operation UUIDs through dedicated `toolkit-db` outbox tables. Times out stalled operations and sweeps retained, unpinned terminal ones | The operation is the request receipt. Outbox tables own leases, attempts, retries, and dead letters; registry tables own client-visible state. Payloads contain no candidate content. Sweeping touches neither admitted content nor identity and is not ADR-0013 purge |
-| Tenant Hierarchy Client | `cpt-cf-types-registry-component-tenant-hierarchy-client` | Ancestor chain of a tenant from `tenant-resolver` with barrier traversal disabled, cached with a version participating in the freshness validator | Does not interpret tenancy semantics; supplies the chain only |
+| Tenant Hierarchy Client | `cpt-cf-types-registry-component-tenant-hierarchy-client` | Fetches full chains with `BarrierMode::Ignore` and checks subject-to-context ancestry with `BarrierMode::Respect` (§2.2) | Keeps cached chains separate from authorization decisions |
 | Plugin Client Adapter | `cpt-cf-types-registry-component-plugin-client-adapter` | Scoped ClientHub access to Registry Source Plugins, timeouts, concurrency limits, and per-source failure classification | Applies no platform policy to responses; conformance validation belongs to the federation router |
 | Purge Job | `cpt-cf-types-registry-component-purge-job` | Synchronous operator purge/dry run by GTS pattern. Follows the common writer order; removes Source Claims before referenced plugin revisions, Instances before Type Schemas, then empty families; advances the routing generation last; and returns a per-ID report. Operation history remains subject to ordinary retention | Never scheduled; disabled by default. Rechecks deletion and minor-suffix preconditions (ADR-0013). Creates no operation, candidate, or request-identity row: the sole mutation outside ADR-0012's async path |
 
@@ -1006,8 +1057,8 @@ The tenant surface runs on the business listener with `SecurityContext`. `owner_
 | `POST` | `/types-registry/v1/entities:batchGet` | Read an exact bounded set without GET-body or URL-length ambiguity | `200` with one result per requested key, keyed by that key | unstable |
 | `POST` | `/types-registry/v1/entities:batchResolve` | Translate an exact bounded set of visible keys between GTS Identifier and Registry Reference | `200` with one identity or `not_found` per requested key; no lifecycle or validator | unstable |
 | `POST` | `/types-registry/v1/entities` | Submit one tenant-owned registration batch with required `Idempotency-Key` | `202` with the operation, always; `200` only when replaying a key whose operation is already terminal | unstable |
-| `POST` | `/types-registry/v1/entities:batchDelete` | Submit one deletion batch, each item carrying its own precondition | `202` with the operation; `200` only when replaying a key whose operation is already terminal | unstable |
-| `DELETE` | `/types-registry/v1/entities/{entity_key}` | Delete exactly one entity, its precondition in the query | `202` with the operation; `200` only when replaying a key whose operation is already terminal | unstable |
+| `POST` | `/types-registry/v1/entities:batchDelete` | Submit a deletion batch by canonical GTS Identifier or `gts_uuid`, with a precondition per item | `202` with the operation; `200` only when replaying a key whose operation is already terminal | unstable |
+| `DELETE` | `/types-registry/v1/entities/{entity_key}` | Delete one entity by canonical GTS Identifier or `gts_uuid`, with its precondition in the query | `202` with the operation; `200` only when replaying a key whose operation is already terminal | unstable |
 | `GET` | `/types-registry/v1/operations/{operation_id}` | Poll an operation in the same authorization scope | `200` with progress and all per-GTS-ID results known so far | unstable |
 
 `GET /entities` is ordinary paged discovery. Its default projection is document-free; an explicit `$select` may name documents, and changes only the representation — never a mode or a traversal cap. A traversal may exceed 1000 entities and ends only when `next_cursor` is absent. Managed filters apply before the page limit, so a managed page carrying a cursor is full; federated paging follows *Federation Router*, and callers rely on the cursor alone. Three intentionally absent routes are worth recording:
@@ -1094,12 +1145,12 @@ Optional `dry_run` defaults false and preserves the `202` operation shape. It ru
 
 `items` is non-empty and synchronously capped by `limits.batch_candidates` (default 100). Reconciliation forms batches using a `batch_size` within that limit. A permanent submission refusal stops reconciliation and returns its structured error report. The registry never returns `ResourceExhausted` on submission, so this category signals gateway throttling. Reconciliation honors retry hints from both `ResourceExhausted` and `ServiceUnavailable` within the shared deadline. A failed read delays the next pass. After a failed submission or poll, reconciliation waits at least the indicated delay and replays the same request under the same key. Only failures without a hint count towards the transport attempt limit. A future submission quota must carry a retry hint or use another category. The canonical category and context decide, the same for local and remote clients, never the HTTP status. Each batch has its own admission overlay; candidates awaiting dependencies in other batches can retry on later reconciliation passes.
 
-Each item contains its GTS Identifier, authored GTS JSON and optional
-`expected_resource_version`: present requires that version; absent requires
-nonexistence. A creation colliding with an existing ID, including a
-tombstone, is accepted as an operation whose item fails `already_exists`.
-An update with an absent target or a mismatched version on an active target
-instead fails `precondition_failed`; a deleted target fails `entity_deleted`.
+Each item requires a canonical `gts_id` and an authored JSON document in `content`.
+For an Instance, `gts_id` alone identifies the entity. Its content need not include an ID.
+Omit `expected_resource_version` for creation or supply a positive version for a revision.
+
+A creation colliding with an existing ID, including a tombstone, is accepted as an operation whose item fails `already_exists`.
+An update with an absent target, an ownership mismatch or a stale version on an active target fails `precondition_failed`. Only a matching owner can receive `entity_deleted` for a tombstone.
 The identifier is authoritative; a Type Schema's
 `$id` must spell the same identity as `gts://<gts_id>` or acceptance
 refuses the request. Literal `0` is invalid because absence already
@@ -1144,11 +1195,11 @@ ItemError {
 | `publisher_mismatch` | `stored_publisher`, `offered_publisher` — another `publisher_name` holds the entity, so nothing was written (§3.2, *Publication ordering*) |
 | other current reasons | `{}` (currently) |
 
-Results preserve request order. A registration result names its identifier; a deletion result echoes its key, a GTS Identifier or a `gts_uuid`, whether or not it named an entity. A `gts_uuid` accepted in any UUID spelling is echoed lowercase and hyphenated: the operation stores the classified key, and a replay under another spelling of it is the same operation. `:batchGet` echoes a `gts_uuid` the same way, so every `entity_key` a response carries follows one rule. Real `succeeded` and `unchanged` results also contain `resource_version`.
+Results preserve request order. A registration result names its identifier. A deletion result echoes the original request's GTS Identifier or `gts_uuid`, even for an absent target. The operation stores UUIDs in lowercase hyphenated form, as does `:batchGet` for its response keys. Replaying a UUID in another spelling identifies the same operation. Real `succeeded` and `unchanged` results also contain `resource_version`.
 
 Dry-run `succeeded` omits `resource_version` because none was allocated; dry-run `unchanged` returns the existing version because the real operation would also write nothing. `ck_tr_operation_item_state` enforces the stored `result_revision_no` and `result_resource_version` states. Public results omit revision number; future writes precondition on `resource_version`.
 
-Errors use canonical RFC-9457 vocabulary and stable reasons. Optimistic-lock failure is an async item result, not HTTP `412`; envelope, authorization, malformed precondition, batch limit, and idempotency failures are synchronous. Reusing a scoped key with another request fingerprint returns `409`.
+Errors use canonical RFC-9457 vocabulary and stable reasons. Optimistic-lock failures and ownership mismatches on revisions and deletions are asynchronous item results. Neither returns HTTP `412`. Envelope, acceptance-time authorization, malformed precondition, batch limit, and idempotency failures are synchronous. Reusing a scoped key with another request fingerprint returns `409`.
 Resource-scoped errors name one of two GTS resource types:
 
 | `resource_type` | Names | `resource_name` |
@@ -1169,8 +1220,7 @@ Served to authenticated platform workloads on the platform listener under [`cpt-
 | `POST` | `/types-registry/v1/entities:batchGet` | Batch-read global entities | `200` with one result per requested key | unstable |
 | `POST` | `/types-registry/v1/entities:batchResolve` | Resolve identities of global entities | `200` with one identity or `not_found` per requested key | unstable |
 | `POST` | `/types-registry/v1/entities` | Submit one **global** registration batch | `202` with the operation; `200` on terminal replay | unstable |
-| `POST` | `/types-registry/v1/entities:batchDelete` | Submit one global deletion batch | `202` with the operation; `200` on terminal replay | unstable |
-| `DELETE` | `/types-registry/v1/entities/{entity_key}` | Delete one global entity, its precondition in the query | `202` with the operation; `200` on terminal replay | unstable |
+| `POST` | `/types-registry/v1/entities:batchDelete` | Delete one or more global entities by canonical GTS Identifier or `gts_uuid`, with a required `publisher` | `202` with the operation; `200` on terminal replay | unstable |
 | `GET` | `/types-registry/v1/operations/{operation_id}` | Poll an operation | `200` | unstable |
 
 Paths match the tenant surface, but listeners, credentials, and OpenAPI documents are separate. Misrouting fails authentication because workload and tenant identities cannot cross planes. Semantics differ as follows:
@@ -1182,11 +1232,11 @@ Paths match the tenant surface, but listeners, credentials, and OpenAPI document
 
 #### Parameters
 
-Plane-specific parameters are rejected on the other plane, never ignored. Registration and deletion — both spellings of it — require `Idempotency-Key`, scoped to plane, tenant, and principal and bound to the request fingerprint; replay returns the operation and conflicting reuse returns `409`. Every `202` includes operation `Location` and advisory `Retry-After`.
+Plane-specific parameters are rejected on the other plane, never ignored. All registration and deletion requests require `Idempotency-Key`, scoped to plane, tenant, and principal and bound to the request fingerprint. Replay returns the operation and conflicting reuse returns `409`. Every `202` includes operation `Location` and advisory `Retry-After`.
 
 ##### Naming a single entity in a batch
 
-Every batch item names its entity in one `entity_key` field, exactly as `GET /entities/{entity_key}` names it in one path segment. `EntityKey` is an enum over a *single* value, so one field is its faithful wire form; two exclusive fields would encode one value twice and buy an envelope rule — both-or-neither — that has no reason to exist.
+Each batch read or deletion item names its entity in one `entity_key` field. Both planes accept either form of `EntityKey`.
 
 Classification is by shape and is total: a value that parses as a UUID is a Registry Reference, and anything else is an identifier. The two vocabularies cannot collide, because every GTS identifier segment carries dots and a version and no UUID does. A syntactically impossible identifier is therefore answered exactly as the single read answers it, on purpose — one classifier, one behaviour, and no way for the batch and the exact read to disagree about the same string. Reads and deletions share the classifier but not the answer: a read answers such an identifier `not_found`, while a deletion validates every target before it becomes an operation and refuses the whole request with `400`. A key over 1024 bytes is `400` on both, without echoing it.
 
@@ -1260,7 +1310,7 @@ The `fr-type-query-assistance` filter forms map as follows:
 
 | Parameter | Where | Meaning |
 |---|---|---|
-| `items[]` | body | Each the authored GTS JSON plus an optional `expected_resource_version` — present, the entity must still be at that version; absent, it must not exist, and `0` is rejected — and an optional `skip_compatibility_check` waiving the cross-minor compatibility check for that candidate alone (ADR-0004), rejected where the deployment has not enabled the waiver (§3.8) or where the candidate has no such check to waive. Non-empty, at most 100 |
+| `items[]` | body | 1–100 items. Each requires `gts_id` (canonical GTS Identifier) and `content` (authored JSON). Omit `expected_resource_version` to create or supply a positive version to update. The optional `skip_compatibility_check` flag waives only this item's cross-minor check (ADR-0004). The registry rejects the waiver if disabled (§3.8) or inapplicable. |
 | `dry_run` | body | Runs the whole check sequence and commits nothing. Defaults to false |
 | `publisher` | body | Required on the platform plane: `{ "name", "version" }` — the actual registrant and its own SemVer version, applying to every item. It orders publications per entity (§3.2, *Publication ordering*). Refused on the tenant plane |
 
@@ -1270,7 +1320,7 @@ On the tenant plane the owner is derived from the `SecurityContext` and is never
 
 | Parameter | Where | Meaning |
 |---|---|---|
-| `items[]` | body | Each names one entity in `entity_key` and carries a required positive `expected_resource_version`; deletion only targets an entity the caller read, so `must_not_exist` has no meaningful delete case |
+| `items[]` | body | Each item requires an `entity_key` (canonical GTS Identifier or `gts_uuid`) and a positive `expected_resource_version` |
 | `dry_run` | body | As above. Defaults to false |
 | `publisher` | body | As on `POST /entities`; the version must be no lower than the stamp |
 
@@ -1278,12 +1328,16 @@ On the tenant plane the owner is derived from the `SecurityContext` and is never
 {
   "items": [
     { "entity_key": "gts.acme.core.events.user_created.v1~", "expected_resource_version": 7 },
-    { "entity_key": "3f2a…", "expected_resource_version": 2 }
+    { "entity_key": "3f2a13f7-613f-58cc-a4a6-31c0242f62e5", "expected_resource_version": 2 }
   ]
 }
 ```
 
-The operation this returns echoes each target's key as `entity_key`, in request order, a `gts_uuid` in canonical lowercase hyphenated form. Acceptance reads no entity state, so a UUID is resolved by the worker under its write claim: a key naming no entity is still accepted, and only its item fails `precondition_failed`. A caller that deleted by UUID reads the tombstone by the same key when it needs the identifier. The request fingerprint covers each target's `gts_uuid`, which an identifier determines, so both spellings of one entity are one duplicate and one replay whether or not it exists; the duplicate refusal names the two item positions, since the two keys need not share a string.
+A tenant may mix both key forms in one request. Acceptance checks the tenant's `delete` permission once and reads no entity state. The caller supplies the observed version even when using a UUID. No preliminary UUID resolution or separate `read` decision is required to submit the deletion.
+
+The worker resolves each key and verifies the stored family owner before checking lifecycle, version and dependants (§3.2). An absent target or ownership mismatch fails only that item with `precondition_failed`. Platform batches require a publisher and can delete only global entities.
+
+For deletion, normalize each key to its UUID for fingerprinting and duplicate detection, deriving it locally for a GTS Identifier. On either plane, an identifier and its UUID count as the same target. Replaying under the same idempotency key with the other key form and otherwise identical inputs returns the stored operation, including the key form from the first submission. A duplicate refusal names both item positions.
 
 The precondition is in the body and not in `If-Match` for the reason the name gives: one header cannot express several preconditions, and a batch has one per item. `:batchDelete` rather than `:delete` because the name should say what a reader will find in the body — an array — and because it then reads as the sibling of `:batchGet` that it is.
 
@@ -1293,7 +1347,7 @@ The single-entity spelling: one item's worth of `:batchDelete`, with the item sp
 
 | Parameter | Where | Meaning |
 |---|---|---|
-| `entity_key` | path | A GTS Identifier or a `gts_uuid`, spelled exactly as `GET /entities/{entity_key}` takes it and resolved by the worker. The two-field mutual exclusion does not arise: a path segment is one value |
+| `entity_key` | path | A canonical GTS Identifier or a `gts_uuid`, classified as for `GET` and resolved by the worker |
 | `expected_resource_version` | query | Required and positive, the same field the batch item carries and with the same meaning |
 | `dry_run` | query | As above. Defaults to false |
 | `Idempotency-Key` | request header | Required, exactly as on the batch routes |
@@ -1308,7 +1362,7 @@ This spelling carries no `publisher`, so it is a tenant-plane route only; on the
 |---|---|
 | `expected_resource_version` absent, non-numeric, or `0` | synchronous `400` — a malformed precondition is an envelope error, and `0` expresses creation, which has no delete meaning |
 | The version does not match at admission | `202`, then the operation item reports `precondition_failed` |
-| The key names no entity, including a `gts_uuid` nothing resolves | `202`, then the operation item reports `precondition_failed` |
+| The key names no entity or the stored family owner does not match the requesting tenant | `202`, then the operation item reports `precondition_failed` |
 
 Answering `412` would mean checking the version twice — once synchronously and again at admission, where it is the only check that can be authoritative — and would give one logical failure two shapes depending on which of the two deletion routes the caller used.
 
@@ -1361,7 +1415,7 @@ pub trait TypesRegistryApi: Send + Sync {
         &self,
         ctx: &SecurityContext,
         key: IdempotencyKey,
-        request: DeleteEntitiesRequest,
+        request: TenantDeleteEntitiesRequest,
     ) -> Result<DeletionOperation, CanonicalError>;
 
     async fn get_operation(
@@ -1633,14 +1687,19 @@ pub struct RegisterEntitiesRequest {
     pub publisher: PublisherContext,
 }
 
+pub struct TenantDeleteEntitiesRequest {
+    pub items: Vec<DeleteItem>,
+    pub dry_run: bool,
+}
+
+/// Platform batch deletion, including one-item requests.
 pub struct DeleteEntitiesRequest {
     pub items: Vec<DeleteItem>,
     pub dry_run: bool,
     pub publisher: PublisherContext,
 }
 
-/// `EntityKey` rather than `GtsId`: deletion names an entity the same way a
-/// read does, so a caller holding only a `gts_uuid` needs no resolution step.
+/// Both planes accept a canonical GTS Identifier or a Registry Reference UUID.
 pub struct DeleteItem {
     pub key: EntityKey,
     /// Required and positive. Absence expresses creation on the write path and
@@ -1651,6 +1710,8 @@ pub struct DeleteItem {
 pub enum OwnershipScope { Global, Tenant(TenantId) }
 
 pub struct RegisterItem {
+    /// Authoritative for Instances and Type Schemas. A schema's `$id` must equal `gts://<gts_id>`.
+    pub gts_id: GtsId,
     pub content: JsonDocument,
     /// Some(v): must remain at v. None: must not exist.
     pub expected_resource_version: Option<u64>,
@@ -1689,7 +1750,7 @@ pub struct DeletionOperation {
 }
 
 pub struct DeletionItemResult {
-    /// The target's key; a Registry Reference in canonical form.
+    /// Canonical GTS Identifier, or a Registry Reference in canonical form.
     pub entity_key: EntityKey,
     pub status: CandidateStatus,
     pub resource_version: Option<u64>,
@@ -1725,7 +1786,7 @@ Exact reads return deleted entities as deleted/unavailable rather than conflatin
 
 `gts_id`, `gts_uuid`, `kind`, `lifecycle_status` and `ownership` are mandatory on every returned entity, outside `$select` — like the freshness validator below. A projection that names only `content` still identifies the entity, says whether it is a Type Schema or an Instance, carries its status, and says whether it is global — which lets a client cache serve global entities to every authenticated reader (*The client-side cache*) — so a caller selecting documents knows which of them apply and can tell a retired contract from an active one; absence is already `404`/`not_found`.
 
-The read decision precedes every lookup and its constraints join the visibility predicate, so an excluded or out-of-scope key is indistinguishable from an absent one.
+A key excluded by visibility or the permitted scope is indistinguishable from an absent one. ADR-0009 proposes the same response for a registry `read` denial. Confirmed global-only lookups need no registry decision.
 
 ##### Field selection
 
@@ -1765,7 +1826,7 @@ The SDK sends a validator only when the held snapshot covers the requested proje
 
 Invisible and never-issued references both return `not_found` (ADR-0009). When P1 adds federation, unresolved references walk plugins in order in one batch per plugin without ADR-0007 memoization or circuit breaking.
 
-Availability is also a read and is in the default set. Tenant-plane `tenant_id` defaults to the subject tenant. Naming another calls `tenant-resolver.is_ancestor` with the propagated `SecurityContext`, subject tenant as ancestor, named Context Tenant as descendant, and barrier traversal disabled; `false`, authorization denial, absence, or resolver failure is a fail-closed refusal. This is the platform-authorized relation check required by the PRD, not a registry `read` grant. The platform plane has no default.
+Availability is also a read and is in the default set. Tenant-plane `tenant_id` defaults to the subject tenant. Naming another calls `tenant-resolver.is_ancestor` with the propagated `SecurityContext`, subject tenant as ancestor, named Context Tenant as descendant, and `BarrierMode::Respect`. A false result, authorization denial, absent tenant or resolver failure rejects the request. This is the platform-authorized relation check required by the PRD, not a registry `read` grant. The platform plane has no default.
 
 Visibility always uses the subject; availability uses the Context Tenant. Mixing them would let an ancestor disclose a descendant's private contracts by naming it.
 
@@ -1789,8 +1850,8 @@ Reads, pins, merges and confirmations stay within one scope. A snapshot serves o
 Across scopes, byte-identical compact JSON in the same document field of one entity is stored and charged once. A cold read in one scope leaves other snapshots to expire.
 A reply whose validator differs from the condition sent or the reader's resident snapshot invalidates sibling snapshots even when oversized. The reader's snapshot can survive if it already carries the new validator. Callers must likewise reuse a `BatchGetItem::revalidate` lookup only for its original tenant. The SDK checks entity and field coverage.
 
-A fresh global snapshot serves every authenticated context within its scope.
-A tenant read returning `NotFound` drops that snapshot. For other entities, subjects in the same Context Tenant share representation bytes, but visibility depends on registry-enforced read constraints. A separate LRU holds up to `max_entries` confirmations keyed by entity, subject, subject type, subject tenant and raw token scopes. Include the Context Tenant once the SDK carries it. `NotFound` revokes the affected confirmation and fences pending confirmations for that context. A bearer refusal leaves existing confirmations usable until expiry. Anonymous calls bypass the cache. Use `fresh` to check authorization and visibility at the registry.
+A fresh global snapshot serves every authenticated context within its representation scope. A cached global entry cannot satisfy the separate check for a different Context Tenant. For a mixed batch requiring a registry `read` decision, send all tenant-owned and unclassified keys together, including cached ones. The SDK may send validators for revalidation. A per-key `not_found` takes precedence over cached data and leaves eligible global hits intact. A request-level error discards all local results for that request. These rules apply to snapshots and identity pairs alike.
+A tenant read returning `NotFound` drops that snapshot. For other entities, subjects in the same Context Tenant share representation bytes, but visibility depends on registry-enforced read constraints. A separate LRU holds up to `max_entries` confirmations keyed by entity, subject, subject type, subject tenant and raw token scopes. Include the Context Tenant once the SDK carries it. `NotFound` revokes the affected confirmation and fences pending confirmations for that context. P1 requires a matching authorization context and bounds confirmation reuse by the freshness window, decision expiry and credential expiry. Revalidate when equivalence or lifetime cannot be established. A refused request cannot fall back to a cached answer. Anonymous calls bypass the cache. Use `fresh` to check authorization and visibility at the registry.
 
 Identity pairs are shared across scopes. A bounded identity LRU learns positive pairs from checked reads, resolutions and discovery. Pairs have no expiry and survive mutations because tombstones still resolve. Resolution checks this LRU, then resident snapshots, then `:batchResolve`. Platform resolution requires a fresh snapshot on fallback. For tenant resolution, a pair classified as global by a read or discovery is visible to every authenticated context even from a stale snapshot.
 Other pairs require a read or resolution confirmed for the same context within the window. An ownership class known at lookup binds the reply even if its source is evicted. After purge or a logical registry change, recreate the client or restart its consumer.
@@ -1859,24 +1920,30 @@ The final declaration API has one macro family at `toolkit_gts::{gts_type_schema
 
 Both hosts bind probes early, then serve system platform/anonymous routes before application preparation; tenant calls return `503` until AuthN and application routes are ready. System providers honor their advertisement opt-out. Configure `grpc_service_owners` to protect embedded application and remote names before registration; unconfigured names retain first-registration ownership until application installers are collected.
 
-After application migrations and registry-client wiring, manifests publish concurrently. Admission gates every application `init`; refusal or expiry stops started gears and returns an error for supervisor restart. Plugins bind admitted instances in `init`. Per-gear lifecycle hooks must not wait for remote services. Business bootstrap remains in `serve`; its availability gate is future work (#5547, #5562). Children spawn after parent startup and advertisement; parent publication cannot depend on an unstarted child registry unless a local provider or explicit external endpoint satisfies it.
+After application migrations and registry-client wiring, manifests publish concurrently. Every required declaration must satisfy the publication checks below before any application `init`. A terminal rejection or deadline expiry stops started gears and returns an error for supervisor restart. Plugins bind admitted instances in `init`. Per-gear lifecycle hooks must not wait for remote services. Business bootstrap remains in `serve`; its availability gate is future work (#5547, #5562). Children spawn after parent startup and advertisement; parent publication cannot depend on an unstarted child registry unless a local provider or explicit external endpoint satisfies it.
 
 The barrier simplifies plugin binding but lets one publisher delay all application initialization. [ADR-0005](../../../../docs/arch/toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md) records this change from background publication. Directory registration and business readiness remain independent.
 
-**Stateless services** reconcile on every publication: read current entities, compare authored content, submit missing/changed documents with observed versions, and poll admission. Retryable failures retain operation identity while polling; rejection is not success. `cf-gears-example-server publish-gts` publishes the same GTS Type Schemas and Instances as a deployment step without starting gears.
+**Stateless services** read the current entities, submit conditional registrations and poll for per-item outcomes. Before publisher ordering, they can skip identical content. Retryable failures retain operation identity while polling; rejection is not success. `cf-gears-example-server publish-gts` publishes the same GTS Type Schemas and Instances as a deployment step without starting gears.
 
 **Stateful services (planned)** use `types-registry-sdk` tables in the service's own database to remember confirmed registrations. A matching receipt for the registry target, publisher/version and a digest of the declared GTS Type Schemas and Instances lets a restart satisfy publication without contacting Types Registry again. New or changed schemas and instances reconcile first; partial or failed admission never records successful publication of the complete set. Replicas coordinate through a fenced lease, and force resync/invalidation handles registry reset, restore or target changes. This journal is separate from the SDK read cache and registry-owned storage; implementation is tracked in [P0 T46–T49](p0/todo.md#phase-10--service-local-publication-journal).
 
-**Current migration (2026-11-06).** AM/IdP, AuthN (static/OIDC/Firebase), AuthZ, tenant-resolver plugins, policy-engine and admission-control use managed publication. Resource-group still uses the local legacy client. Event-broker reads the platform API but still relies on transitional linked inventory for its declarations; the remaining core/fleet migration and end of the pull are tracked in T38/T42. This is not completion of the full P0 target; [the migration matrix](p0/todo.md#current-migration-coverage) records remaining legacy consumers, external-dependent transitional configurations and the SDK, remote-process, publisher-guard and journal gates.
+**Publication during migration.** The same ownership rules apply with embedded and remote registries. For example, Event Broker declares `gts_publication(crates = [event_broker_sdk])` and Orders declares `gts_publication(crates = [crate], entities = Self::gts_entities)`. The runtime publishes each gear's manifest before application `init`. Linking a dependency into a consumer process gives that process no authority to publish the dependency's declarations. The [migration matrix](p0/todo.md#current-migration-coverage) tracks remaining legacy consumers.
 
-Registry control-plane/base/configured seeds remain inline in registry `init`; P0 requires every `cfg.entities` dependency to close within that seed set. During migration, global inventory and legacy clients remain for unmigrated gears. AM can use a remote registry while an embedded `legacy_only` registry serves RG's sealed local bootstrap; the catalogues are not mirrored. Full-fleet legacy removal and the real remote AM process proof remain open in T38/T41–T43. T38 also removes the temporary `SystemCapability::legacy_finalize_after_application_init` hook and its runtime dispatcher/call sites with legacy ready mode; ordinary grouped lifecycle hooks remain.
+Registry control-plane/base/configured seeds remain inline in registry `init`; P0 requires every `cfg.entities` dependency to close within that seed set. Until T42 the registry can also seed the process-wide inventory linked into its own binary. This temporary path cannot collect declarations linked only into a remote consumer. The legacy and managed catalogues do not mirror subsequent writes. Full-fleet legacy removal and the real remote AM process proof remain open in T38/T41–T43. T38 also removes the temporary `SystemCapability::legacy_finalize_after_application_init` hook and its runtime dispatcher/call sites with legacy ready mode; ordinary grouped lifecycle hooks remain.
 
-Publisher-version ordering and superseded-live readiness remain the T44/T45 target (§3.2, *Publication ordering*). Once activated, platform reconciliation must submit equal content too to confirm a higher publisher version; a journal receipt must never infer that confirmation from content equality alone. Omitting a previously published schema or instance does not delete it.
+**Application publication with publisher ordering (T44/T45).** Platform reconciliation submits equal content too so the registry can confirm the publisher version (§3.2). Content equality alone cannot establish that confirmation. A superseded write must never produce a journal receipt claiming that the older release published its content.
+
+The runtime and `publish-gts` apply the same check to each required identifier. A `succeeded` or `unchanged` item satisfies the requirement. For `failed` with reason `superseded`, the publisher performs a fresh platform read of that identifier after the outcome, bypassing the SDK cache. If the entity is `ACTIVE`, emit a warning and a metric with both versions and continue preparation. Preserve the failed operation result and the newer registry state. This check establishes liveness only. The release must still support the older reader.
+
+Retry transient verification failures within the original deadline by repeating only the read. For a superseded item, a missing or `DELETED` entity fails preparation. Publisher mismatch, other terminal rejections, cancellation and expiry also fail preparation. A superseded item never counts as a successful write and cannot excuse another failed item.
+
+Omitting a previously published schema or instance does not delete it.
 
 ##### Deployment preparation
 
 Application `init` starts only after its prerequisites are confirmed: the required DB schema
-is available and all declared GTS Type Schemas and Instances are admitted. Either the runtime
+is available and every declared GTS Type Schema and Instance satisfies the publication checks above. Either the runtime
 or a deployment Job may prepare these prerequisites. Gears use the same declarations and
 `init` contract in both cases; their own business readiness remains separate.
 
@@ -1894,8 +1961,8 @@ Registry and DB available → migrate → publish-gts → Roll out application p
 - `publish-gts --registry <url> --timeout 2m` (humantime such as `30s`, `2m`, `10m`; default `2m`; at most `10m`: a larger value is rejected before publication starts) publishes the linked gears’ GTS Type Schemas and Instances
   without running their lifecycle, under one absolute job deadline passed to every publisher.
   SDK retries do not renew it. It requires a platform credential and exits unsuccessfully
-  on refusal or timeout. Success means admission, not just request acceptance.
-- Startup has a 120-second publication budget; a configured `gears.<gear>.config.gts_publication.timeout` replaces it, longer or shorter. An absolute deployment deadline replaces the budget and a configured timeout caps it, so publication ends at the earlier of the two. Refusal or expiry stops started gears and returns an error without initializing applications, allowing supervisor restart.
+  on failed preparation or timeout. A `202` receipt alone never satisfies the publication checks.
+- Startup has a 120-second publication budget; a configured `gears.<gear>.config.gts_publication.timeout` replaces it, longer or shorter. An absolute deployment deadline replaces the budget and a configured timeout caps it, so publication ends at the earlier of the two. Failed preparation stops started gears and returns an error without initializing applications, allowing supervisor restart.
 - Job and pods use the same image, publication validation and per-publisher transport settings. `--registry` replaces only the endpoint; required TLS is checked before wiring.
 - Timeout/cancellation reports retain errors and pending details; fallback manifest IDs are explicitly unconfirmed.
 
@@ -2094,7 +2161,7 @@ pub enum SourceError {
 
 ##### What the plugin does not decide
 
-The plugin supplies lifecycle, owner, and source-owned per-tenant enablement; Types Registry composes availability and its reason. ADR-0002 forbids persisting enablement, so the source token covers it. A plugin may pre-filter visibility only to deny, but must return ownership for the authoritative platform check.
+The plugin supplies lifecycle, owner, and source-owned per-tenant enablement; Types Registry composes availability and its reason. ADR-0002 forbids persisting enablement, so the source token covers it. A plugin may narrow tenant-owned visibility only. Global entries have uniform visibility across authenticated subjects. The plugin must return ownership for the authoritative platform check.
 
 It supplies neither `resource_version`—there is no external write precondition—nor per-level compatibility classification, because the platform enforces no external compatibility mode.
 
@@ -2116,7 +2183,7 @@ Every internal dependency sits on a read or write path rather than on startup. `
 
 | Dependency Gear | Interface Used | Purpose |
 |---|---|---|
-| `tenant-resolver` | SDK client | Subject ancestor chain for tenant-plane visibility; optional Context Tenant chain for availability; and the authorized subject→Context Tenant `is_ancestor` check. Barrier traversal is disabled. Chains are cached independently per tenant and their versions occupy their respective validator fields |
+| `tenant-resolver` | SDK client | Full chains for visibility, admission and availability use `BarrierMode::Ignore`. The tenant-plane `is_ancestor` check uses `BarrierMode::Respect` (§2.2). Chains are cached independently per tenant and their versions occupy their respective validator fields |
 | `api-gateway` | Axum router registration | Hosts the authenticated tenant-plane REST surface of §3.3 |
 | Registry Source Plugins | ToolKit scoped ClientHub | Live delegation to External Registry Sources. Read-only with respect to Types Registry state under ADR-0011, and compiled into the same binary in P1 |
 
@@ -2141,7 +2208,7 @@ Consuming gears depend on Types Registry the same way, through `cpt-cf-types-reg
 
 - **Contract**: `cpt-cf-types-registry-contract-platform-auth`
 
-`SecurityContext` and `PlatformSecurityContext` carry the plane and the requesting subject. The platform PDP authorizes tenant-plane registration and deletion against the candidate identifier in the `gts_id` resource property under the registry metatype of §3.2, and tenant-plane reads under ownership constraints with no resource property (*Read authorization*). Platform-plane reads apply the global ownership predicate instead. For a tenant read naming another Context Tenant, the authorized `tenant-resolver.is_ancestor` call proves the subject→context relation described in §3.3. Write paths fail closed on denial; a read's denial (`AccessDenial::Pdp`, which the standard enforcer mapping turns into `403`) is handled on this path as an empty tenant-owned branch, so global entries stay readable. Every path fails closed on absence or infrastructure failure — the Context Tenant relation check included — and refuses a returned constraint the registry cannot enforce.
+`SecurityContext` and `PlatformSecurityContext` carry the plane and the requesting subject. The tenant PDP checks `create` against each new identifier and evaluates `update` and `delete` once per applicable batch (§3.2). Tenant reads use ownership constraints without a resource property (*Read authorization*). Platform-plane reads apply the global ownership predicate instead. For a tenant read naming another Context Tenant, the authorized `tenant-resolver.is_ancestor` call proves the subject→context relation described in §3.3. Confirmed global-only lookups skip the registry `read` decision. A registry `read` denial stops tenant access and maps to missing keys under the proposed ADR-0009 exception. Explicit `list` and write denials return `403`. Every path fails closed on absence or infrastructure failure — the Context Tenant relation check included — and refuses a returned constraint the registry cannot enforce.
 
 #### ToolKit plugin architecture
 
@@ -2179,20 +2246,37 @@ sequenceDiagram
 
     C->>A: Batch-get exact GTS IDs
     opt tenant plane
-        A->>Z: read, once for the request
-        Z-->>A: Allow or deny
+        A->>D: Check for confirmed global keys
+        opt any key tenant-owned or unresolved
+            A->>Z: read once for the request
+            Z-->>A: Constrained permit or refusal
+            break required decision unavailable
+                A-->>C: Fail the whole request (503)
+            end
+            Note over A: Proposed ADR-0009 exception: denied read yields missing tenant keys.<br/>Write authorization is independent.
+        end
     end
-    A->>D: Read identity + current projections
+    A->>D: Read identity + current projections under visibility rules
     A-->>C: Current authored content + resource_version
-    C->>C: Drop equal entities, attach per-item preconditions
-    opt nothing differs
-        C->>C: Report UpToDate, send no request
+    C->>C: Attach per-item preconditions, retaining equal documents for publisher ordering
+    break no submission required before publisher ordering
+        C->>C: Report UpToDate
     end
     C->>A: Register remaining batch + idempotency key
     A->>A: Envelope, canonical identifiers, registration policy
     alt tenant plane
-        A->>Z: Authorize each distinct candidate identifier
-        Z-->>A: Allow or deny, fail closed
+        loop each declared creation
+            A->>Z: create with canonical gts_id
+            Z-->>A: Deny or return constraints including exact gts_id
+        end
+        opt any revisions
+            A->>Z: update once for the requesting tenant
+            Z-->>A: Deny or return ownership constraints
+        end
+        A->>A: Validate requested equalities and enforce scopes on declared values
+        break any required decision fails
+            A-->>C: Reject entire batch before lookup
+        end
     else platform plane
         A->>A: PlatformIdentity only, AuthZ-exempt by platform-plane auth
     end
@@ -2202,16 +2286,23 @@ sequenceDiagram
     A->>O: Enqueue operation UUID in the same transaction
     A-->>C: 202 Accepted + operation UUID
     O->>W: Leased at-least-once delivery
-    W->>D: Load candidates, current projections, reverse dependents
+    W->>D: Load candidates, dependency owners and lifecycle states
+    W->>W: Check target visibility and availability for each candidate owner
+    W->>D: Load eligible targets, current projections, reverse dependents
     W->>G: Resolve and validate admission units
-    W->>D: Short idempotent commits per admission unit
+    W->>D: Enforce authorized values in each idempotent commit
     W-->>O: Ok / Retry / Reject
     C->>A: Poll operation UUID
     A->>D: Read operation and per-GTS-ID outcomes
     A-->>C: Progress or terminal result
+    opt platform publication with superseded items
+        C->>A: Fresh batch read of superseded identifiers
+        A-->>C: Current lifecycle or lookup failure
+        C->>C: Require ACTIVE for each superseded item before proceeding
+    end
 ```
 
-**Description**: ADR-0012 reconciliation costs one batch read on no-op. Otherwise acceptance returns `202` with an idempotent operation; the worker validates outside long transactions and commits each dependency-aware admission unit briefly.
+**Description**: Before publisher ordering, a batch read can establish that no submission is needed. With publisher ordering, the platform submits equal content as well. A fresh liveness check can satisfy startup without changing a `superseded` outcome.
 
 #### Federated resolution
 
@@ -2234,20 +2325,13 @@ sequenceDiagram
 
     C->>A: batch_get_entities(keys, $select, per-key validators)
     A->>G: Canonicalize, derive gts_uuid for every GTS Identifier key
-    alt tenant plane
-        A->>Z: read, once for the request, registry metatype, no resource properties
-        Z-->>A: Deny, or allow under constraints over ownership_scope / owner_tenant_id
-        Note over A: A deny or an empty scope excludes tenant-owned rows;<br/>global rows stay readable
-        Note over Z: Evaluated before any chain fetch or entity<br/>lookup, so refusal cannot depend on what exists
-        A->>T: Subject ancestor chain, authorize named Context Tenant
-        opt Context Tenant differs
-            A->>T: Context Tenant ancestor chain (cached separately)
+    opt tenant plane with a different Context Tenant
+        A->>T: is_ancestor(subject, context) with Respect
+        break relation denied, false or unresolved
+            A-->>C: Refuse the request
         end
-    else platform plane naming a Context Tenant
-        A->>T: Named Context Tenant ancestor chain
     end
-    A->>D: One keyed read per entity under visibility and constraints, no history scan
-    Note over A,D: Visibility uses the subject chain and never the Context<br/>Tenant one, availability uses the Context Tenant chain —<br/>platform reads add ownership_scope = GLOBAL instead
+    A->>D: Classify managed keys by stored ownership
     opt keys not held locally
         A->>R: Unresolved keys
         alt key is a GTS Identifier
@@ -2267,8 +2351,24 @@ sequenceDiagram
         else
             R-->>A: Live result, nothing persisted
         end
-        A->>A: Apply the visibility fence and read constraints in memory
     end
+    opt tenant plane
+        opt any tenant-owned or unresolved key
+            A->>Z: read once for the request
+            Z-->>A: Constrained permit or refusal
+            break required decision unavailable
+                A-->>C: Fail the entire request (503)
+            end
+            Note over A: Proposed ADR-0009 exception: on read denial skip tenant access,<br/>retain global hits and report denied and unresolved keys as missing
+        end
+        A->>T: Subject ancestor chain (Ignore)
+    end
+    opt separate Context Tenant chain required
+        A->>T: Context Tenant ancestor chain (Ignore)
+    end
+    A->>D: Read global rows and any permitted tenant rows under visibility constraints
+    A->>A: Apply the same rules to verified external replies
+    Note over A,D: Subject chain for visibility, Context Tenant for availability.<br/>Platform reads require global ownership.
     A-->>C: found (with etag) / unchanged / not_found / failed per key
 ```
 
@@ -2299,7 +2399,10 @@ sequenceDiagram
         opt tenant plane
             A->>Z: list, registry metatype, constraints required
             Z-->>A: Deny, or constraints over ownership_scope / owner_tenant_id
-            Note over A: A deny excludes tenant-owned rows; global rows stay listed
+            break decision denied or unavailable
+                A-->>S: Fail the page (403 or 503)
+                S-->>DG: Fail expansion and discard accumulated results
+            end
         end
         A->>G: Parse the pattern
         A->>D: Segment joins, visibility, read constraints and availability<br/>in one statement, before the page limit
@@ -2314,8 +2417,16 @@ sequenceDiagram
             A-->>S: Source failure and no page at all
             S-->>DG: Failure; accumulated prefix discarded
         end
+        break distinct identifiers share a UUID within the page
+            A-->>S: Identity collision, no page
+            S-->>DG: Identity collision, prefix discarded
+        end
         A-->>S: Page + cursor binding query, routing generation,<br/>current source, source cursor
-        S->>S: Accumulate and deduplicate
+        S->>S: For each known UUID, compare the incoming and stored GTS identifiers
+        break same UUID with a different identifier
+            S-->>DG: Identity collision, prefix discarded
+        end
+        S->>S: Accumulate new pairs and skip identical repeats
         break more than 1000 distinct references
             S-->>DG: QUERY_EXPANSION_LIMIT_EXCEEDED; prefix discarded
         end
@@ -2477,7 +2588,7 @@ Five prerequisites block implementation: the benchmark profile above, one extern
 
 No ADR-0015 quarantine preflight is needed because the release introducing the check is also the first to persist Managed Entities. The rule must not be enabled over data admitted by a build that had storage but lacked the check.
 
-**Finalize the identity-to-permission binding used by the PDP.** [`PERMISSION_GTS_TYPE.md`](../../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md) currently defers the durable grant model, so it cannot yet serve as the P1 authority contract for namespace grants. The accepted binding must preserve GTS-pattern resource expressions and the per-identifier check in §3.2, and must additionally satisfy the two PDP obligations of *The PDP resource shape*: a Region predicate resolved against `resource.properties.gts_id` rather than returned as a constraint, and a decision that resolves no registry state. It is also what delivers the baseline `read` and `list` grants the release ships, without which a tenant subject sees global contracts only, and it must let the effective policy replace that baseline rather than union with it (*Declared permissions*).
+**Finalize the identity-to-permission binding used by the PDP.** [`PERMISSION_GTS_TYPE.md`](../../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md) currently defers the durable grant model, so it cannot yet serve as the P1 authority contract for namespace grants. The accepted binding must preserve GTS-pattern resource expressions and the per-identifier `create` check in §3.2, and must additionally satisfy the two PDP obligations of *The PDP resource shape*: internal Region matching with the exact requested `gts_id` equality in every allowed creation branch, and evaluation without registry lookups. Verify that a missing equality in even one branch rejects the request, an unconstrained permit never authorizes a write, and a worker cannot apply an accepted scope to a different tenant or creation identifier. The binding supplies baseline `read` and `list` grants and must distinguish a constrained permit for global-only discovery from a `list` denial (*Declared permissions*). Effective policy replaces the baseline.
 
 **Align operation principal persistence with the two authentication planes.** The audit and idempotency scope require a versioned canonical representation of either the tenant subject UUID or the full `PlatformIdentity` variant. `database.sql` currently exposes only UUID `principal_id`; before implementation it must gain a lossless tagged representation, and `idempotency_scope_hash` must cover those exact canonical bytes. This is a schema alignment with the accepted two-plane contract, not a new authorization choice.
 

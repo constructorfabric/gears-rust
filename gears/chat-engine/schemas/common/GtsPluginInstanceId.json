@@ -4,9 +4,9 @@
   "title": "GTS Plugin Instance ID",
   "description": "a Gear plugin instance GTS ID identifying a registered ChatEngineBackendPlugin implementation",
   "type": "string",
-  "pattern": "^gtx\\.cf\\.core\\.toolkit\\.plugin\\.v[0-9]+~[a-z0-9._-]+~[a-z0-9._-]+$",
+  "pattern": "^gts\\.cf\\.toolkit\\.plugins\\.plugin\\.v[0-9]+~[a-z0-9._-]+~[a-z0-9._-]+$",
   "examples": [
-    "gtx.cf.core.toolkit.plugin.v1~x.chat_engine.backend.plugin.v1~x.ai.llm_plugin.v1",
-    "gtx.cf.core.toolkit.plugin.v1~x.chat_engine.backend.plugin.v1~contoso.support.webhook_adapter.v1"
+    "gts.cf.toolkit.plugins.plugin.v1~x.chat_engine.backend.plugin.v1~x.ai._.llm_plugin.v1",
+    "gts.cf.toolkit.plugins.plugin.v1~x.chat_engine.backend.plugin.v1~contoso.support._.webhook_adapter.v1"
   ]
 }
