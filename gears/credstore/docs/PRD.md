@@ -665,7 +665,7 @@ The gear **MUST** emit operational metrics sufficient to detect resolution anoma
 <!-- cpt-cf-id-content -->
 **Direction**: CredStore V2 publishes to Types Registry.
 
-**Protocol/Format**: The gear declares `gts_publication(crates = [crate, credstore_sdk])`. The runtime publishes the plugin specification, credential base type and derived types with their `x-gts-traits`, permissions, audit topic and audit event schema. Types Registry must admit these declarations before application `init`. Each storage plugin owns its configured instance. See DESIGN §4.4 and §5.
+**Protocol/Format**: The gear declares `gts_publication(crates = [crate, credstore_sdk])`. The runtime publishes the plugin specification, credential base type and derived types with their `x-gts-traits`, permissions, audit topic and audit event schema. Each declaration must satisfy the [Types Registry publication checks](../../system/types-registry/docs/DESIGN.md#inventory-and-startup-reconciliation) before application `init`. Each storage plugin owns its configured instance. See DESIGN §4.4 and §5.
 
 **Compatibility**: Type identifiers are stable. New versions have new identifiers.
 <!-- cpt-cf-id-content -->

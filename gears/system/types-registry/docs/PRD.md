@@ -468,7 +468,9 @@ On the tenant plane, global entries are readable by every authenticated subject,
 
 Exact reads, `batchGet` and `batchResolve` **MUST** serve confirmed global-only requests without a registry `read` decision. A tenant-owned or unresolved key requires one `read` decision for the request. Discovery requires a `list` decision before paging. The separate authorization for a different Context Tenant still applies.
 
-For an authenticated lookup by GTS Identifier or UUID, a missing key, a key outside the caller's visibility and a key denied by the registry `read` decision **MUST** be indistinguishable. Exact reads return the same `404` in all three cases. `batchGet` and `batchResolve` return `200` with `not_found` per affected key and preserve eligible global results. A denied tenant lookup **MUST NOT** return content, an identity pair or a validator (ADR-0009).
+For an authenticated lookup by GTS Identifier or UUID, a missing key and a key outside the caller's visibility **MUST** be indistinguishable. Exact reads return `404`. `batchGet` and `batchResolve` return `200` with `not_found` per affected key and preserve eligible global results. A denied tenant lookup **MUST NOT** return content, an identity pair, a validator, `304` or `unchanged`.
+
+**Proposed exception pending approval in [#6776](https://github.com/constructorfabric/gears-rust/issues/6776).** ADR-0009 proposes applying the same missing-key responses to registry `read` denials, including in mixed batches. Until approval, both an explicit denial and an empty compiled scope return the platform default of `403` for the whole request.
 
 An explicit `list` denial stops discovery with `403`. A permit matching no tenant-owned rows leaves eligible global results visible. If a required PDP decision is unavailable and no valid decision is cached, the whole request **MUST** fail with `503`. The registry **MUST NOT** convert a dependency failure into a missing key.
 

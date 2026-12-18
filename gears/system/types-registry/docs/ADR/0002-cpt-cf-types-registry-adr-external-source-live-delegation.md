@@ -178,7 +178,7 @@ External Registry Sources cannot provide Aliases, and Externally Managed Entitie
 
 A plugin call carries the plane-appropriate authenticated context through `SourceSecurityContext`: `Tenant(&SecurityContext)` on the tenant plane or `Platform(&PlatformSecurityContext)` on the platform plane. The wrapper preserves ToolKit's two authenticated context types across the in-process P1 plugin call. The call also carries the Context Tenant the question is about; it is **optional**, because a platform-plane read may ask no tenant-specific question at all.
 
-A plugin **MAY** further restrict visibility of tenant-owned entries. It **MUST NOT** widen platform access or hide a global contract from individual authenticated subjects. A hidden tenant-owned entity is indistinguishable from an absent one. A global ownership assertion permits the SDK to reuse the result across authenticated subjects within its representation scope.
+A plugin **MAY** further restrict visibility of tenant-owned entries. It **MUST NOT** widen platform access or hide a global contract from individual authenticated subjects. A hidden tenant-owned entity is indistinguishable from an absent one. The SDK can reuse a global snapshot across authenticated subjects within its [representation scope](../DESIGN.md#the-client-side-cache). For a global entity at a fixed source state within that scope, a plugin **MUST** return the same canonical content, effective artifacts and lifecycle to every authenticated subject that requests those fields. Once availability is tenant-relative, selecting it scopes the snapshot to the Context Tenant. Source-owned enablement must then also agree within that scope. The tenant scoping of `external_revision` still applies.
 
 The ownership assertion does not need this directional rule. There the source describes content it owns; here it would be deciding platform access.
 
@@ -230,6 +230,7 @@ This decision is confirmed when:
 * tenant-aware operations obtain authoritative source state and fail closed when it cannot be confirmed;
 * a response omitting the ownership scope, or naming a tenant the platform does not know, is rejected as an invalid source response rather than exposed;
 * a plugin-side check can hide a tenant-owned entity, cannot hide a global contract per subject and cannot make a tenant-owned entity visible against platform policy;
+* plugin contract tests read the same global entity as two authenticated subjects within one representation scope and verify that the same source state yields identical content, effective artifacts, lifecycle and, when selected, source-owned tenant enablement;
 * no plugin supplies a `resource_version`, and no operation accepts one for an externally managed entity;
 * regular gears never access Registry Source Plugins directly.
 
