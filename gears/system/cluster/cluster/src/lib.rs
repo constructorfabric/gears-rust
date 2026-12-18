@@ -26,19 +26,17 @@
 //! # Crate layout, and where it departs from the platform template
 //!
 //! The canonical layout is `docs/toolkit_unified_system/02_gear_layout_and_sdk_pattern.md`;
-//! the out-of-process variant is `09_oop_grpc_sdk_pattern.md`. **The two disagree**, and where they
-//! do, this crate follows what shipped gears actually do. Each departure below is
-//! deliberate, and carries the citation it was decided against.
+//! the out-of-process variant is `09_oop_grpc_sdk_pattern.md`. Each departure below is
+//! deliberate.
 //!
-//! - **`api/grpc/` is a directory**, where `09:132` prescribes a single
-//!   `src/grpc_server.rs`. No file by that name exists anywhere in the repo. `S4` adds `api/rest/` beside it, which is `02:39`'s shape.
+//! - **`api/grpc/` is a directory** for tonic services.
 //! - **No `infra/`.** This gear owns no store — a backend's persistence belongs to the
 //!   plugin implementing it. `nodes-registry` ships without one too.
 //! - **[`defaults`] is an unprecedented module name** (no other gear has one). Kept
 //!   because it is DESIGN §3.11's own term for what it holds — the "implement cache
 //!   only, get all three primitives" backends — and because it is a public path that
 //!   plugins' conformance tests import.
-//! - **The binary lives in this crate** (`main.rs` + `[[bin]]`), per `09:133`.
+//! - **The binary lives in this crate** (`main.rs` + `[[bin]]`), as described in guide 09.
 //!   `users-info`'s separate `-server` crate is the in-process pattern. The `[[bin]]`
 //!   carries no `required-features` — see the note on it in `Cargo.toml`.
 //! - **A third crate, `cluster-conformance`**, exists where every other gear has two

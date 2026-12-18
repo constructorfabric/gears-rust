@@ -1224,6 +1224,7 @@ pub fn build_test_app_state(
                 streaming_idle_timeout_secs: 300,
                 management_api_enabled: true,
             },
+            stream_shutdown: stream_shutdown.clone(),
         },
         facade,
         stream_shutdown,

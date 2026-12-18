@@ -808,7 +808,8 @@ pub enum RegistryError {
         #[source]
         source: anyhow::Error,
     },
-    /// A GTS publication of the application group failed (refused or expired):
+    /// A GTS publication of the application group failed (refused, expired or
+    /// its publisher panicked):
     /// no application gear initialized. Returned after the system group, which
     /// keeps serving, is shut down.
     #[error(

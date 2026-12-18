@@ -64,6 +64,9 @@ pub struct AppState {
     pub(crate) backend_selector: Arc<dyn EndpointSelector>,
     /// Runtime configuration derived from the gear config.
     pub(crate) config: crate::config::RuntimeConfig,
+    /// Ends what the REST handler still reads from clients when the gateway
+    /// stops.
+    pub(crate) stream_shutdown: crate::infra::proxy::streaming::StreamShutdown,
 }
 
 /// Outbound API Gateway gear: wires repos, services, and routes.
@@ -441,8 +444,9 @@ impl Gear for OutboundApiGatewayGear {
         // that window must end at shutdown too.
         .with_streams_under(ctx.cancellation_token());
         dp_impl.spawn_idle_sweeper(ctx.cancellation_token().clone());
+        let stream_shutdown = dp_impl.stream_shutdown();
         self.stream_shutdown
-            .set(dp_impl.stream_shutdown())
+            .set(stream_shutdown.clone())
             .map_err(|_| anyhow::anyhow!("stream shutdown signal already set"))?;
         let dp: Arc<dyn DataPlaneService> = Arc::new(dp_impl);
 
@@ -473,6 +477,7 @@ impl Gear for OutboundApiGatewayGear {
             dp,
             backend_selector,
             config: (&cfg).into(),
+            stream_shutdown,
         };
 
         self.state.store(Some(Arc::new(app_state)));

@@ -410,16 +410,15 @@ async fn the_event_broker_registers_in_the_directory_as_event_broker() {
 /// The broker's start-up load reads the contract the service's job published
 /// before the broker started, so Alice's first calls, sent as soon as the
 /// broker is ready and never repeated, list the three event types and the
-/// topic, each as its registry document states it. Ready is the broker's own
-/// readiness, its `ingest outbox pipeline started` line, which follows the
-/// load, and not `/readyz` alone: `/readyz` can answer 200 from a healthcheck
-/// report cached for 2 s before the broker's check ran. The margin: the broker
-/// refreshes its specifications 60 s after that load at the earliest (the
-/// default `specification_refresh_interval_secs`), and these calls come within
-/// the start bound of 30 s after the process started, which precedes the load,
-/// so only the start-up load can have put the contract there. The topic is
-/// then provisioned on the event log in the broker's home directory, with the
-/// 8 partitions the broker gives a topic its configuration names no count for.
+/// topic, each as its registry document states it. Ready is `/readyz` 200,
+/// which includes the broker's own check, and its `ingest outbox pipeline
+/// started` line; both follow the load. The margin: the broker refreshes its
+/// specifications 60 s after that load at the earliest (the default
+/// `specification_refresh_interval_secs`), and these calls come within the
+/// start bound of 30 s after the process started, which precedes the load, so
+/// only the start-up load can have put the contract there. The topic is then
+/// provisioned on the event log in the broker's home directory, with the 8
+/// partitions the broker gives a topic its configuration names no count for.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_event_broker_lists_the_contract_on_its_first_call() {
     let binaries = Binaries::from_env();

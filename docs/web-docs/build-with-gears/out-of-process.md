@@ -89,9 +89,9 @@ capability:
 pub struct ApiContracts;
 ```
 
-The consumer declares what it consumes and resolves the trait from the hub. When the provider runs in the same
-process, it gets the local implementation; otherwise it gets the generated REST client, which resolves the
-provider through the directory per call (answers cached for 1.5 s, dropped when the endpoint fails):
+The provider calls `self.wire_payment_api(ctx).await?` in `init`. The consumer looks up the trait after wiring.
+The provider registration wins, including an explicit transport override. Otherwise the consumer gets its own
+resolving client, which uses a static address or discovers the endpoint on each call.
 
 ```rust title="api-contracts-consumer/src/gear.rs"
 #[toolkit::gear(name = "api-contracts-consumer", capabilities = [rest])]
@@ -100,7 +100,7 @@ provider through the directory per call (answers cached for 1.5 s, dropped when 
 pub struct ApiContractsConsumer;
 ```
 
-The consumer does not report ready on `/readyz` until the directory resolves the provider. Client settings go under
+Only discovery-bound targets need a Directory probe. Local registrations and static addresses need no such probe. Client settings go under
 `clients.consumes.<provider>`:
 
 ```yaml
@@ -122,12 +122,13 @@ An out-of-process gear has its own binary. It boots with `run_oop_with_options`:
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    let defaults = OopRunOptions::default();
     let opts = OopRunOptions {
         gear_name: "hello".to_owned(),
-        config_path: cli.config,
+        config_path: cli.config.or(defaults.config_path),
         verbose: cli.verbose,
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        ..Default::default()
+        ..defaults
     };
 
     run_oop_with_options(opts).await
@@ -159,7 +160,7 @@ A request carries one of two auth planes:
 - **Tenant plane** (the operation acts within a tenant): the caller's identity crosses the process only as
   `Authorization: Bearer <token>`. The generated clients send it and nothing else. The receiving process re-validates
   the bearer on every hop with its `BearerAuthenticator`, normally `AuthNResolverBearerAuthenticator` over the
-  in-process AuthN resolver, and rebuilds the `SecurityContext` from the result. A provider binary therefore links
+  AuthN resolver, and rebuilds the `SecurityContext` from the result. This example links
   `authn-resolver` and an AuthN plugin (see `api-contracts/src/registered_gears.rs`; the example's
   `static-authn-plugin` is for tests and examples, not production). A provider that declares tenant
   routes and has no authenticator refuses to start, unless `oop_http.auth_disabled` is set. That setting runs every
@@ -237,6 +238,7 @@ example the gRPC service is its own gear, `api-contracts-grpc`, next to the REST
 and grpc-hub (feature `grpc-server`), and configures the hub under `gears.grpc-hub`:
 
 ```rust title="api-contracts/src/grpc_gear.rs"
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(name = "api-contracts-grpc", capabilities = [grpc])]
 #[derive(Default)]
 pub struct ApiContractsGrpc;
@@ -248,7 +250,7 @@ The server authenticates the bearer itself:
 #[async_trait]
 impl GrpcServiceCapability for ApiContractsGrpc {
     async fn get_grpc_services(&self, ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
-        let authn = ctx.client_hub().get::<dyn AuthNResolverClient>()?; // abridged
+        let authn = ctx.client_hub().get::<dyn AuthNResolverApi>()?; // abridged
         let server = PaymentApiGrpcService::new(domain_service())
             .with_authenticator(DynBearerAuthenticator::new(
                 AuthNResolverBearerAuthenticator::new(authn),

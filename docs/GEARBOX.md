@@ -28,14 +28,6 @@ The Rust attributes already carry most of what Gearbox needs. `#[toolkit::gear]`
 id, the runtime capabilities, the link-time dependencies and the lifecycle. Gearbox reads
 those directly out of the source.
 
-The link-time dependencies (`colocated_deps`, projected from `deps`) are being removed. The
-[contract-binding ADR-0004 amendment of 2026-12-13](arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries)
-replaces `deps` with start-up order from `#[toolkit::consumes]` and a soft `after`. Neither
-links the other gear or requires it in the process, and the application, not the gear crate,
-decides which gears are linked. `deps` becomes a compile error only after Gearbox stops
-projecting `colocated_deps` from it. The header comments that quote `deps`, such as the one
-below, change as each gear migrates.
-
 What it cannot read out of Rust is everything an operator needs to *choose* a gear: a display
 name, a description, a category, whether the gear is internal or offered, which Cargo features
 are worth putting in front of a human, and which contracts it intends to provide or consume as

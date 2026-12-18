@@ -114,6 +114,14 @@ jobs:
               - 'libs/toolkit-contract/**'
               - 'libs/toolkit-contract-macros/**'
               - 'libs/rustls-*/**'
+              # Native FIPS consumers the job builds and tests ("Check FIPS
+              # sidecar configuration", "Test native FIPS consumers"): without
+              # them a change here plus Cargo.lock loses the macOS lane, and a
+              # source-only change skips FIPS entirely.
+              - 'gears/file-storage/file-storage/Cargo.toml'
+              - 'gears/file-storage/file-storage/src/bin/**'
+              - 'gears/credstore/credstore/Cargo.toml'
+              - 'gears/credstore/credstore/src/domain/secret/fence.rs'
             magika:
               - 'gears/file-parser/**'
             onnx_embedding:
@@ -257,8 +265,8 @@ jobs:
           shared-key: pr-clippy-${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      # Database image tags are pinned in libs/test-containers (docs/TESTING.md
-      # 4.4). A fixture that constructs a container any other way re-introduces
+      # Database image tags are pinned in libs/test-containers
+      # (docs/toolkit_unified_system/15_testing_and_ci.md 4.4). A fixture that constructs a container any other way re-introduces
       # the transitive pin through Cargo.lock that issue #4616 removed: a
       # dependency bump then moves the database under every test with nothing in
       # the diff to show it.
@@ -650,7 +658,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        # macOS lane on PRs only when FIPS code changed (filter `fips`): hosted
+        # macOS runners are scarce and the lane found no macOS-only failure in
+        # PRs where only `deps`/`ci` matched (gears-rust#6540). Push to main,
+        # workflow_dispatch and a failed `changes` job keep all three OSes.
+        os: >-
+          ${{ fromJSON(
+                (github.event_name != 'pull_request'
+                 || needs.changes.result != 'success'
+                 || needs.changes.outputs.fips == 'true')
+                && '["ubuntu-latest","macos-latest","windows-latest"]'
+                || '["ubuntu-latest","windows-latest"]') }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
       # macos-latest is macOS 26, which has no corecrypto FIPS certificate yet

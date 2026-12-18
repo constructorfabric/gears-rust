@@ -41,11 +41,8 @@ use api_contracts_sdk::grpc::PaymentApiGrpcClient;
 use api_contracts_sdk::grpc::stubs;
 use api_contracts_sdk::grpc::stubs::payment_api_client::PaymentApiClient;
 use api_contracts_sdk::models::{ChargeRequest, ListPaymentsFilter};
-use async_trait::async_trait;
-use authn_resolver_sdk::{
-    AuthNResolverBearerAuthenticator, AuthNResolverClient, AuthNResolverError,
-    AuthenticationResult, ClientCredentialsRequest,
-};
+use authn_resolver_sdk::testing::MockAuthNResolver;
+use authn_resolver_sdk::{AuthNResolverBearerAuthenticator, RejectionReason, WireSecurityContext};
 use cf_api_contracts::api::grpc::PaymentApiGrpcService;
 use cf_api_contracts::domain::service::PaymentDomainService;
 use futures_util::StreamExt as _;
@@ -74,38 +71,6 @@ const TENANT_B: Uuid = Uuid::from_u128(0xb);
 
 /// A user the caller names in `x-secctx-bin`; nobody authenticated it.
 const NAMED_USER: Uuid = Uuid::from_u128(0x0b0b);
-
-/// The `AuthN` resolver the provider process links: `tenant-a` and `tenant-b`
-/// are users of that tenant, any other token is invalid.
-struct StaticResolver;
-
-#[async_trait]
-impl AuthNResolverClient for StaticResolver {
-    async fn authenticate(
-        &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        let tenant = match bearer_token {
-            "tenant-a" => TENANT_A,
-            "tenant-b" => TENANT_B,
-            _ => return Err(AuthNResolverError::Unauthorized("invalid token".to_owned())),
-        };
-        let security_context = SecurityContext::builder()
-            .subject_id(Uuid::new_v4())
-            .subject_tenant_id(tenant)
-            .bearer_token(bearer_token.to_owned())
-            .build()
-            .unwrap();
-        Ok(AuthenticationResult { security_context })
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::NoPluginAvailable)
-    }
-}
 
 /// The hub's layer as `assemble_auth_layer` in grpc-hub builds it from
 /// `internal_auth: { provider: shared_secret }` and `enforcement`.
@@ -145,7 +110,19 @@ async fn serve_recording(
     let seen: Seen = Arc::default();
     let record = Arc::clone(&seen);
     let domain = Arc::new(PaymentDomainService::new());
-    let authn: Arc<dyn AuthNResolverClient> = Arc::new(StaticResolver);
+    let authn = Arc::new(MockAuthNResolver::new());
+    authn.on_authenticate(|request| {
+        let tenant = match request.bearer_token.expose_secret() {
+            "tenant-a" => TENANT_A,
+            "tenant-b" => TENANT_B,
+            _ => return Ok(MockAuthNResolver::rejected(RejectionReason::Invalid)),
+        };
+        Ok(MockAuthNResolver::authenticated(WireSecurityContext::new(
+            Uuid::new_v4(),
+            tenant,
+            vec![],
+        )))
+    });
     let svc = PaymentApiGrpcService::new(Arc::clone(&domain))
         .with_authenticator(DynBearerAuthenticator::new(
             AuthNResolverBearerAuthenticator::new(authn),

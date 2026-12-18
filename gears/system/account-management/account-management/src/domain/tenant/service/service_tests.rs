@@ -1172,17 +1172,13 @@ fn svc_with(
 }
 
 #[allow(unknown_lints, de0309_must_have_domain_model)]
-struct CountingChecker {
-    count: u64,
+struct BlockingChecker {
+    blocker: &'static str,
 }
 #[async_trait]
-impl ResourceOwnershipChecker for CountingChecker {
-    async fn count_ownership_links(
-        &self,
-        _ctx: &SecurityContext,
-        _id: Uuid,
-    ) -> Result<u64, DomainError> {
-        Ok(self.count)
+impl ResourceOwnershipChecker for BlockingChecker {
+    async fn find_blocker(&self, _id: Uuid) -> Result<Option<String>, DomainError> {
+        Ok(Some(self.blocker.to_owned()))
     }
 }
 
@@ -1284,7 +1280,9 @@ async fn delete_tenant_rejects_tenant_with_rg_resources() {
         repo.clone(),
         FakeOutcome::Ok,
         AccountManagementConfig::default(),
-        Arc::new(CountingChecker { count: 3 }),
+        Arc::new(BlockingChecker {
+            blocker: "a resource group remains",
+        }),
     );
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -1294,6 +1292,11 @@ async fn delete_tenant_rejects_tenant_with_rg_resources() {
         .await
         .expect_err("has resources");
     assert_eq!(err.code(), "tenant_has_resources");
+    // The checker's blocker travels with the refusal to the caller.
+    assert!(
+        err.to_string().contains("a resource group remains"),
+        "{err}"
+    );
 }
 
 /// `delete_tenant` is idempotent: a second call on an already-deleted
@@ -1309,13 +1312,9 @@ async fn delete_tenant_is_idempotent_on_already_deleted_tenant() {
     }
     #[async_trait]
     impl ResourceOwnershipChecker for RecordingChecker {
-        async fn count_ownership_links(
-            &self,
-            _ctx: &SecurityContext,
-            _id: Uuid,
-        ) -> Result<u64, DomainError> {
+        async fn find_blocker(&self, _id: Uuid) -> Result<Option<String>, DomainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(0)
+            Ok(None)
         }
     }
 
@@ -5351,4 +5350,83 @@ async fn empty_scope_cannot_provision_a_tenant() {
             live
         );
     }
+}
+
+/// A hook whose closure panics before it returns a future is contained like
+/// one whose future panics: the pipeline calls the hook inside the spawned
+/// task, so the panic classifies as `CascadeTerminal`, the row is parked,
+/// and the hooks after it still run. Calling the hook before spawning would
+/// let this panic unwind out of the retention loop and stop the gear.
+#[tokio::test]
+async fn hard_delete_batch_hook_panicking_before_its_future_is_contained() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0x241);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+    let cfg = AccountManagementConfig {
+        retention: crate::config::RetentionConfig {
+            default_window_secs: 0,
+            ..crate::config::RetentionConfig::default()
+        },
+        ..AccountManagementConfig::default()
+    };
+    let svc = TenantService::new(
+        repo.clone(),
+        idp.clone(),
+        Arc::new(InertResourceOwnershipChecker),
+        crate::domain::tenant_type::inert_tenant_type_checker(),
+        mock_enforcer(),
+        cfg,
+    )
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
+
+    svc.create_tenant(&ctx_for(root), child_input(child, root))
+        .await
+        .expect("create child");
+    svc.delete_tenant(&ctx(), child).await.expect("soft delete");
+
+    let panicking: TenantHardDeleteHook = Arc::new(
+        |_id: Uuid| -> futures::future::BoxFuture<'static, Result<(), HookError>> {
+            panic!("simulated bug in a hook's synchronous body")
+        },
+    );
+    let later_runs = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&later_runs);
+    let later: TenantHardDeleteHook = Arc::new(move |_id: Uuid| {
+        let counter = Arc::clone(&counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        .boxed()
+    });
+    svc.register_hard_delete_hook(panicking);
+    svc.register_hard_delete_hook(later);
+
+    let res = svc.hard_delete_batch(64).await;
+
+    assert_eq!(res.processed, 1);
+    assert_eq!(res.failed, 1, "the panic must classify as CascadeTerminal");
+    assert_eq!(res.deferred, 0);
+    assert_eq!(res.cleaned, 0);
+    assert_eq!(
+        later_runs.load(Ordering::SeqCst),
+        1,
+        "a panicking hook must not stop the hooks after it"
+    );
+    assert!(
+        idp.deprovision_calls.lock().expect("lock").is_empty(),
+        "IdP deprovision must NOT be called when a hook panics"
+    );
+    assert!(repo.find_by_id_unchecked(child).is_some());
+    assert!(
+        repo.is_terminally_failed_unchecked(child),
+        "row must be parked via terminal_failure_at"
+    );
+    assert!(
+        repo.find_claim_unchecked(child).is_none(),
+        "claim must be released after parking"
+    );
 }

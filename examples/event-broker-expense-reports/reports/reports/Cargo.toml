@@ -18,6 +18,11 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# The example binary embeds OIDC. Other hosts can supply AuthN through the directory.
+default = ["oidc-authn"]
+oidc-authn = ["dep:authn-resolver", "dep:oidc-authn-plugin"]
+
 [dependencies]
 # The out-of-process bootstrap: `toolkit::bootstrap::oop::run_oop_with_options`
 # runs the binary and `toolkit::bootstrap::AppConfig` loads the file for
@@ -56,13 +61,9 @@ reports-sdk = { path = "../reports-sdk" }
 # REST client, reached through `clients.consumes.types-registry`.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
-# The gears this process runs besides `reports`, each linked only so its
-# `inventory` registration is present in the binary. Users' bearer tokens are
-# authenticated in this process: authn-resolver, the gear `reports` depends on,
-# and the shipped OIDC plugin it selects, which checks tokens against the
-# realm's HTTPS issuer.
-authn-resolver = { workspace = true }
-oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/oidc-authn-plugin" }
+# The binary's optional local AuthN stack. The reports gear uses only the SDK.
+authn-resolver = { workspace = true, optional = true }
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/oidc-authn-plugin", optional = true }
 
 # The gear's database (`DatabaseCapability` in `gear.rs`): its own tables are
 # written with the schema builder, so one definition serves `SQLite` and
@@ -100,8 +101,8 @@ toolkit-auth = { workspace = true }
 toolkit-http = { workspace = true }
 # Reads the issuer's CA certificates from their PEM files.
 rustls = { workspace = true }
-# The AuthN resolver's client trait, which validates the first token.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../../../gears/system/authn-resolver/authn-resolver-sdk" }
+# The API bearer adapter and the worker's first-token check share this contract.
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # The context the AuthN resolver returns for that token.
 toolkit-security = { workspace = true }
 # The gear's log lines: the worker's sign-in, start and request lines.
@@ -116,6 +117,8 @@ toolkit-taskward = { workspace = true }
 tempfile = { workspace = true }
 # The worker sign-in tests run the example's test identity provider over TLS.
 event-broker-expense-reports-test-idp = { path = "../../testing/test-idp" }
+# worker_sign_in also exercises the real plugin when the binary omits it.
+oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/oidc-authn-plugin" }
 # The shipped OIDC plugin's metrics handle needs a meter.
 opentelemetry = { workspace = true }
 # The consumer supervisor's tests run on the paused clock.

@@ -1,7 +1,7 @@
 //! The gear's own state and logic — what is left once transport and operator input
 //! are taken away.
 //!
-//! The platform's DDD-light layout (`02_gear_layout_and_sdk_pattern.md:44`) puts this
+//! The platform's DDD-light layout (`02_gear_layout_and_sdk_pattern.md:58`) puts this
 //! layer between `api/` (transport adapters) and `infra/` (persistence and IO). This
 //! gear has no `infra/`: it owns no store, because a backend's persistence belongs to
 //! the plugin that implements it — the same reason `nodes-registry`
@@ -9,7 +9,7 @@
 //!
 //! # What decides whether a file belongs here: does it exist without the wire?
 //!
-//! "Domain" is the platform's word (`02:403` puts [`local_client`] here by name, and
+//! "Domain" is the platform's word (`02:432` puts [`local_client`] here by name, and
 //! the resolver gears — `authz-resolver`, `authn-resolver`, `tenant-resolver` — hold
 //! `domain/{error,local_client,service}.rs` with no business entities either). It is
 //! not a good description of a composition root, so do not reach for the DDD reading

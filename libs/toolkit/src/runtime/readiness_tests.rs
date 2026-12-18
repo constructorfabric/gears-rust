@@ -53,6 +53,36 @@ async fn no_deps_no_checks_is_ready() {
     assert_eq!(health.status, HealthcheckStatus::Healthy);
 }
 
+/// A report started before startup completed may miss a check, so the evaluation
+/// that asked for it must not answer ready; the next one may.
+#[tokio::test]
+async fn startup_completing_during_the_report_is_not_ready_yet() {
+    struct CompletesStartup(std::sync::OnceLock<std::sync::Weak<ReadinessState>>);
+
+    #[async_trait]
+    impl Healthcheck for CompletesStartup {
+        fn name(&self) -> &'static str {
+            "completes-startup"
+        }
+        async fn check(&self) -> HealthcheckResult {
+            let state = self.0.get().and_then(std::sync::Weak::upgrade);
+            state.expect("state is alive").mark_startup_complete();
+            HealthcheckResult::healthy()
+        }
+    }
+
+    let check = Arc::new(CompletesStartup(std::sync::OnceLock::new()));
+    let registry = empty_registry();
+    registry.register("gear", check.clone());
+    let state = ReadinessState::new(Vec::<String>::new(), registry);
+    assert!(check.0.set(Arc::downgrade(&state)).is_ok());
+
+    let report = state.evaluate().await;
+    assert!(state.is_startup_complete());
+    assert_eq!(report.state, ReadinessLifecycle::Starting);
+    assert_eq!(state.evaluate().await.state, ReadinessLifecycle::Ready);
+}
+
 #[tokio::test]
 async fn unresolved_deps_block_readiness_until_resolved() {
     let state = ReadinessState::new(["billing", "catalog"], empty_registry());

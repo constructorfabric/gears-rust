@@ -41,6 +41,10 @@ communicate via a gRPC bridge, native REST, or a sidecar proxy?
 
 ## Decision Outcome
 
+[Transport per Scenario](../DESIGN.md#311-transport-per-scenario) specifies the transport and auth plane for each
+supported 1.0 scenario (#6280). Use REST for tenant calls across nodes. Directory and cluster coordination use gRPC.
+The example tenant gRPC projection is restricted to the same host pending per-method auth selection (#5927).
+
 Chosen option: "Native REST", because it leverages the existing OperationBuilder/Axum investment, requires no proto
 dependency for REST gears, is debuggable with standard tools, and aligns with how the industry builds microservices.
 gRPC remains available as an opt-in for performance-critical internal paths but is not required for standard gear
@@ -136,10 +140,3 @@ This decision directly addresses the following requirements or design elements:
 * `cpt-cf-fr-rest-client-gen` — REST clients are generated trait-first (`#[toolkit::rest_contract]`), enabled by this decision
 * `cpt-cf-nfr-oop-latency` — Native REST avoids the bridge translation overhead; HTTP/1.1 overhead is within budget
 * `cpt-cf-component-oop-bootstrap` — Bootstrap must start an Axum HTTP server per this decision
-
-## Amendment 2026-12-13: transport per scenario
-
-The decision is unchanged. [DESIGN § 3.11 Transport per Scenario](../DESIGN.md#311-transport-per-scenario) lists the
-transport and the auth plane of each supported 1.0 scenario (#6280): REST between processes and at the edge, gRPC for
-the directory, cluster coordination and opt-in projections. A tenant-plane gRPC projection is a same-host path until
-grpc-hub selects the plane per method (#5927).

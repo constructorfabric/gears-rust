@@ -415,12 +415,12 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
 
     /// List memberships without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// **Internal API** — never expose this through a REST handler. Backs the
-    /// membership read (`ResourceGroupReadHierarchy::list_memberships`): an
-    /// in-process `AuthZ` PDP resolves a subject's group memberships while
-    /// *being* the PDP, so it cannot re-enter the `PolicyEnforcer` (would
-    /// recurse). Only the enforcer gate is skipped; the caller supplies any
-    /// subject/tenant `OData` filter.
+    /// **Internal API** — reachable only through
+    /// `PlatformResourceGroupReadApi::list_memberships` (platform plane); never
+    /// call it from a tenant-plane REST handler. The `AuthZ` PDP resolves a
+    /// subject's group memberships while *being* the PDP, so it cannot re-enter
+    /// the `PolicyEnforcer` (would recurse). Only the enforcer gate is
+    /// skipped; the caller supplies any subject/tenant `OData` filter.
     pub async fn list_memberships_unscoped(
         &self,
         query: &ODataQuery,

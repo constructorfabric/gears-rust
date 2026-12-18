@@ -84,6 +84,11 @@ logging:
 
 # Per-gear configurations using new structure
 gears:
+  # The gateway bypasses AuthN here. If linked, the static plugin accepts no tokens.
+  static-authn-plugin:
+    config:
+      mode: static_tokens
+
   api-gateway:
     config:
       bind_addr: "0.0.0.0:8087"

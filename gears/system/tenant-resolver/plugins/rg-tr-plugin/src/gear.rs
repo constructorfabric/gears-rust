@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use resource_group_sdk::api::ResourceGroupReadHierarchy;
+use resource_group_sdk::api::PlatformResourceGroupReadApi;
 use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
@@ -21,7 +21,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.rg_tenant_resolver.plugin.v1";
 
 /// RG tenant resolver plugin gear.
 ///
-/// Resolves tenant hierarchy via `ResourceGroupReadHierarchy`.
+/// Resolves tenant hierarchy via `PlatformResourceGroupReadApi` (platform plane).
 /// Does not seed the tenant RG type — it must be created externally.
 ///
 /// The runtime publishes the instance built from the configuration
@@ -74,8 +74,8 @@ impl Gear for RgTrPlugin {
         cfg.validate()?;
 
         // Resolve RG hierarchy read contract from ClientHub
-        let rg: Arc<dyn ResourceGroupReadHierarchy> =
-            ctx.client_hub().get::<dyn ResourceGroupReadHierarchy>()?;
+        let rg: Arc<dyn PlatformResourceGroupReadApi> =
+            ctx.client_hub().get::<dyn PlatformResourceGroupReadApi>()?;
 
         // Create service
         let service = Arc::new(Service::new(rg, cfg.tenant_types));

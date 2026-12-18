@@ -18,6 +18,7 @@ Provides a tenant-scoped authorization policy so that the platform can run end-t
 
 | Scenario | Decision | Constraints |
 |----------|----------|-------------|
+| Subject listed in `denied_subjects` | `false` (`INSUFFICIENT_PERMISSIONS`) | none |
 | Valid tenant resolved | `true` | `in` on `owner_tenant_id` scoped to the caller's tenant, only if the PEP declares `owner_tenant_id`; with the `TenantHierarchy` capability, also `InTenantSubtree` on each declared of `owner_tenant_id` / `id`; otherwise empty |
 | Valid tenant, resource has `group_ids` or `ancestor_group_ids` | `false` | none |
 | Nil (`00000000-…-000`) tenant | `false` | none |
@@ -49,7 +50,13 @@ gears:
       batch:                  # batch fan-out bounds (optional)
         max_concurrency: 8    # items of one batch evaluated at once, 1..=64
         max_in_flight: 64     # items in flight across all batches, max_concurrency..=4096
+      denied_subjects:        # subjects every evaluation denies (optional, default empty)
+        - "33333333-6a88-4768-9dfc-6bcd5187d9ed"
 ```
+
+`denied_subjects` lets a test stack get a policy refusal (`403`) for an authenticated
+caller: the AuthN resolver never yields a nil subject or tenant, so the nil-tenant deny
+above cannot be reached through it.
 
 ## Feature Flag
 

@@ -90,7 +90,8 @@ def self_hosted_host(_binaries, tmp_path_factory):
     env = {
         **os.environ,
         "HOME": str(tmp_path_factory.mktemp("oop-self-hosted-home")),
-        "RUST_LOG": os.environ.get("RUST_LOG", "info"),
+        # The spawn assertion needs the host runtime's INFO event even under RUST_LOG=warn.
+        "RUST_LOG": f"{os.environ.get('RUST_LOG') or 'info'},toolkit::runtime::host_runtime=info",
     }
     # The host sets the directory endpoint for its child itself.
     env.pop("TOOLKIT_DIRECTORY_ENDPOINT", None)
