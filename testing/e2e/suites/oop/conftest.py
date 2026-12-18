@@ -62,6 +62,11 @@ ROOT = Path(__file__).resolve().parents[4]
 TARGET_DIR = ROOT / "target" / "debug"
 # The TLS variant (`make e2e-oop-tls`); see the module docs.
 TLS = os.environ.get("OOP_E2E_TLS") == "1"
+CHILD_RUST_LOG = os.environ.get("RUST_LOG", "info")
+# TLS tests assert INFO events from startup, discovery and publish-gts.
+# Preserve debug, trace and custom filters supplied for troubleshooting.
+if TLS and CHILD_RUST_LOG.strip().lower() in {"", "off", "error", "warn"}:
+    CHILD_RUST_LOG = "info"
 # The test PKI of the TLS variant: the bundle paths of config/oop-*-tls.yaml.
 PKI_DIR = ROOT / "target" / "oop-tls-pki"
 
@@ -224,7 +229,7 @@ def _launch(
     # A restarted gear appends, so a failure shows every incarnation.
     # Isolate on-disk state (SQLite DBs live under `~/.cf-gears-*`) into a
     # throwaway HOME so runs are repeatable and the real home stays clean.
-    env = {**os.environ, "HOME": child_home, "RUST_LOG": os.environ.get("RUST_LOG", "info")}
+    env = {**os.environ, "HOME": child_home, "RUST_LOG": CHILD_RUST_LOG}
     env["TOOLKIT_DIRECTORY_ENDPOINT"] = DIRECTORY_ENDPOINT
     cmd = [str(TARGET_DIR / bin_name), "--config", config]
     if is_flight_control:
@@ -391,7 +396,7 @@ class Cluster:
         env = {
             **os.environ,
             "HOME": self._child_home,
-            "RUST_LOG": os.environ.get("RUST_LOG", "info"),
+            "RUST_LOG": CHILD_RUST_LOG,
             "TOOLKIT_DIRECTORY_ENDPOINT": DIRECTORY_ENDPOINT,
         }
         return subprocess.run(
