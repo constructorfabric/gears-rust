@@ -63,14 +63,6 @@ fn review_threads_variables(
 
 #[async_trait]
 impl GithubPort for GithubClient {
-    async fn wait_for_answer_room(
-        &self,
-        requests: u32,
-        options: &FetchOptions,
-    ) -> Result<(), DomainError> {
-        self.wait_for_room(requests, options).await
-    }
-
     async fn clear_cache(
         &self,
         scope: &AccessScope,

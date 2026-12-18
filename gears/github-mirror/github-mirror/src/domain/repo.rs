@@ -1714,11 +1714,24 @@ pub trait SyncSessionRepository: Send + Sync {
         repo_full_name: &str,
     ) -> Result<Option<SyncSessionRecord>, DomainError>;
 
-    async fn find_latest_complete(
+    /// The newest accepted session of each repository the scope can see, in
+    /// slug order after `after`, at most `limit`. `completed` keeps only the
+    /// repositories whose newest accepted session did (`Some(true)`) or did
+    /// not (`Some(false)`) complete.
+    async fn list_latest_accepted(
         &self,
         scope: &AccessScope,
-        repo_full_name: &str,
-    ) -> Result<Option<SyncSessionRecord>, DomainError>;
+        after: Option<&str>,
+        completed: Option<bool>,
+        limit: u64,
+    ) -> Result<Vec<SyncSessionRecord>, DomainError>;
+
+    /// The newest complete session of each of `repo_full_names` that has one.
+    async fn find_latest_complete_of(
+        &self,
+        scope: &AccessScope,
+        repo_full_names: &[String],
+    ) -> Result<Vec<SyncSessionRecord>, DomainError>;
 
     /// The newest session whose `credential_key` is not a candidate: its key
     /// is the one the repository is bound to.
@@ -1728,6 +1741,13 @@ pub trait SyncSessionRepository: Send + Sync {
         repo_full_name: &str,
     ) -> Result<Option<SyncSessionRecord>, DomainError>;
 
+    /// The newest bound session of each of `repo_full_names` that has one.
+    async fn find_latest_bound_of(
+        &self,
+        scope: &AccessScope,
+        repo_full_names: &[String],
+    ) -> Result<Vec<SyncSessionRecord>, DomainError>;
+
     /// Bind the repository to the session's `credential_key`: it stops
     /// being a candidate. `false` when no session row changed.
     async fn bind_credential_key(
@@ -1735,15 +1755,6 @@ pub trait SyncSessionRepository: Send + Sync {
         scope: &AccessScope,
         session_id: Uuid,
     ) -> Result<bool, DomainError>;
-
-    /// The repositories that have sessions, in slug order, starting after
-    /// the slug `after` when a page continues.
-    async fn list_repo_names(
-        &self,
-        scope: &AccessScope,
-        after: Option<&str>,
-        limit: u64,
-    ) -> Result<Vec<String>, DomainError>;
 
     /// The heartbeat's write: `progress_percent`, `telemetry_json` and
     /// `updated_at` only, so a tick never overwrites the rest of the row with

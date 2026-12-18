@@ -6082,11 +6082,7 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             .filter(
                 sea_orm::Condition::all()
                     .add(sync_sessions::Column::RepoFullName.eq(repo_full_name))
-                    .add(
-                        sea_orm::Condition::any()
-                            .add(sync_sessions::Column::Status.ne(SessionStatus::Failed.as_str()))
-                            .add(sync_sessions::Column::StartedAt.is_not_null()),
-                    ),
+                    .add(accepted_session()),
             )
             .order_by(sync_sessions::Column::CreatedAt, Order::Desc)
             .order_by(sync_sessions::Column::Id, Order::Desc)
@@ -6097,27 +6093,42 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
         row.map(TryInto::try_into).transpose()
     }
 
-    async fn find_latest_complete(
+    async fn list_latest_accepted(
         &self,
         scope: &AccessScope,
-        repo_full_name: &str,
-    ) -> Result<Option<SyncSessionRecord>, DomainError> {
+        after: Option<&str>,
+        completed: Option<bool>,
+        limit: u64,
+    ) -> Result<Vec<SyncSessionRecord>, DomainError> {
+        let mut outer = sea_orm::Condition::all();
+        if let Some(after) = after {
+            outer = outer.add(sync_sessions::Column::RepoFullName.gt(after));
+        }
+        if let Some(completed) = completed {
+            let complete = SessionStatus::Complete.as_str();
+            outer = outer.add(if completed {
+                sync_sessions::Column::Status.eq(complete)
+            } else {
+                sync_sessions::Column::Status.ne(complete)
+            });
+        }
         let conn = self.db.conn()?;
-        let row = SyncSessionEntity::find()
-            .secure()
-            .scope_with(scope)
-            .filter(
-                sea_orm::Condition::all()
-                    .add(sync_sessions::Column::RepoFullName.eq(repo_full_name))
-                    .add(sync_sessions::Column::Status.eq(SessionStatus::Complete.as_str())),
-            )
-            .order_by(sync_sessions::Column::CreatedAt, Order::Desc)
-            .order_by(sync_sessions::Column::Id, Order::Desc)
-            .one(&conn)
-            .await
-            .map_err(map_scope_error)?;
+        newest_session_per_repo(&conn, scope, accepted_session(), outer, Some(limit)).await
+    }
 
-        row.map(TryInto::try_into).transpose()
+    async fn find_latest_complete_of(
+        &self,
+        scope: &AccessScope,
+        repo_full_names: &[String],
+    ) -> Result<Vec<SyncSessionRecord>, DomainError> {
+        if repo_full_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ranked = sea_orm::Condition::all()
+            .add(sync_sessions::Column::RepoFullName.is_in(repo_full_names.iter().map(String::as_str)))
+            .add(sync_sessions::Column::Status.eq(SessionStatus::Complete.as_str()));
+        let conn = self.db.conn()?;
+        newest_session_per_repo(&conn, scope, ranked, sea_orm::Condition::all(), None).await
     }
 
     async fn find_latest_bound(
@@ -6143,6 +6154,21 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
         row.map(TryInto::try_into).transpose()
     }
 
+    async fn find_latest_bound_of(
+        &self,
+        scope: &AccessScope,
+        repo_full_names: &[String],
+    ) -> Result<Vec<SyncSessionRecord>, DomainError> {
+        if repo_full_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ranked = sea_orm::Condition::all()
+            .add(sync_sessions::Column::RepoFullName.is_in(repo_full_names.iter().map(String::as_str)))
+            .add(sync_sessions::Column::CredentialKeyIsCandidate.eq(false));
+        let conn = self.db.conn()?;
+        newest_session_per_repo(&conn, scope, ranked, sea_orm::Condition::all(), None).await
+    }
+
     async fn bind_credential_key(
         &self,
         scope: &AccessScope,
@@ -6161,35 +6187,6 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             .await
             .map_err(map_scope_error)?;
         Ok(result.rows_affected > 0)
-    }
-
-    async fn list_repo_names(
-        &self,
-        scope: &AccessScope,
-        after: Option<&str>,
-        limit: u64,
-    ) -> Result<Vec<String>, DomainError> {
-        let conn = self.db.conn()?;
-        let mut condition = sea_orm::Condition::all();
-        if let Some(after) = after {
-            condition = condition.add(sync_sessions::Column::RepoFullName.gt(after));
-        }
-        let rows: Vec<RepoName> = SyncSessionEntity::find()
-            .secure()
-            .scope_with(scope)
-            .filter(condition)
-            .order_by(sync_sessions::Column::RepoFullName, Order::Asc)
-            .project_all(&conn, |select| {
-                select
-                    .select_only()
-                    .column(sync_sessions::Column::RepoFullName)
-                    .distinct()
-                    .limit(limit)
-                    .into_model::<RepoName>()
-            })
-            .await
-            .map_err(map_scope_error)?;
-        Ok(rows.into_iter().map(|row| row.repo_full_name).collect())
     }
 
     async fn record_heartbeat(
@@ -6879,14 +6876,72 @@ fn conversation_from_model(m: logical_conversations::Model) -> LogicalConversati
     }
 }
 
-#[derive(sea_orm::FromQueryResult)]
-struct ParentNumber {
-    number: i64,
+/// A session the queue took in: anything but a `failed` session that never started.
+fn accepted_session() -> sea_orm::Condition {
+    sea_orm::Condition::any()
+        .add(sync_sessions::Column::Status.ne(SessionStatus::Failed.as_str()))
+        .add(sync_sessions::Column::StartedAt.is_not_null())
+}
+
+const NEWEST: &str = "newest";
+const NEWEST_RANK: &str = "rank_in_repo";
+
+/// The newest session of each repository among the sessions `ranked` keeps,
+/// by `created_at` then `id`, narrowed by `outer`, in slug order: one query,
+/// whatever the number of repositories.
+async fn newest_session_per_repo<C: DBRunner>(
+    conn: &C,
+    scope: &AccessScope,
+    ranked: sea_orm::Condition,
+    outer: sea_orm::Condition,
+    limit: Option<u64>,
+) -> Result<Vec<SyncSessionRecord>, DomainError> {
+    use sea_orm::{ExprTrait as _, QueryFilter as _};
+
+    let mut query = SyncSessionEntity::find()
+        .secure()
+        .scope_with(scope)
+        .with_ctes()
+        .cte::<SyncSessionEntity>(NEWEST, |body| {
+            body.select_only()
+                .column(sync_sessions::Column::Id)
+                .expr_as(
+                    Expr::cust(
+                        "ROW_NUMBER() OVER (PARTITION BY tenant_id, repo_full_name \
+                         ORDER BY created_at DESC, id DESC)",
+                    ),
+                    Alias::new(NEWEST_RANK),
+                )
+                .filter(ranked)
+        })
+        .join_cte(
+            NEWEST,
+            sea_orm::Condition::all().add(
+                Expr::col((Alias::new(NEWEST), Alias::new("id")))
+                    .equals((SyncSessionEntity, sync_sessions::Column::Id)),
+            ),
+        )
+        .filter(outer)
+        .filter(
+            sea_orm::Condition::all()
+                .add(Expr::col((Alias::new(NEWEST), Alias::new(NEWEST_RANK))).eq(1)),
+        )
+        .order_by(sync_sessions::Column::RepoFullName, Order::Asc);
+    if let Some(limit) = limit {
+        query = query.limit(limit);
+    }
+    query
+        .all(conn)
+        .await
+        .map_err(map_scope_error)?
+        .into_iter()
+        .map(TryInto::try_into)
+        .collect()
 }
 
 #[derive(sea_orm::FromQueryResult)]
-struct RepoName {
-    repo_full_name: String,
+struct ParentNumber {
+    number: i64,
 }
 
 #[derive(sea_orm::FromQueryResult)]

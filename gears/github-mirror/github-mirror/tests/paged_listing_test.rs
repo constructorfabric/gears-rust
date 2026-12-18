@@ -52,8 +52,6 @@ struct PagedIssues {
     inner: common::FakeGithub,
     pager: Pager,
     cursors_seen: Mutex<Vec<Option<String>>>,
-    room_asked: Mutex<Option<u32>>,
-    batch_sizes: Mutex<Vec<Option<u32>>>,
     refined: Mutex<Vec<i64>>,
 }
 
@@ -65,8 +63,6 @@ impl PagedIssues {
             },
             pager,
             cursors_seen: Mutex::new(Vec::new()),
-            room_asked: Mutex::new(None),
-            batch_sizes: Mutex::new(Vec::new()),
             refined: Mutex::new(Vec::new()),
         }
     }
@@ -75,10 +71,10 @@ impl PagedIssues {
 /// Two pages: the first half with a `next` cursor, then the second half plus
 /// a repeat of a page-one issue, as GitHub does when the list shifts under the
 /// walk.
-fn two_pages(page_from: Option<&str>, mut full: IssueListing) -> Result<IssueListing, DomainError> {
+fn two_pages(next_url: Option<&str>, mut full: IssueListing) -> Result<IssueListing, DomainError> {
     let second = full.issues.split_off(full.issues.len().div_euclid(2));
     let first = std::mem::take(&mut full.issues);
-    match page_from {
+    match next_url {
         None => Ok(IssueListing {
             issues: first,
             comments: Vec::new(),
@@ -86,10 +82,8 @@ fn two_pages(page_from: Option<&str>, mut full: IssueListing) -> Result<IssueLis
             contributors: Vec::new(),
             complete: ListingCompleteness::none(),
             stage_etag: Some(("/issues".to_owned(), PAGE_ONE_ETAG.to_owned())),
-            unchanged: false,
             swept_to_end: false,
             next_url: Some(PAGE_TWO.to_owned()),
-            after_next_url: None,
         }),
         Some(PAGE_TWO) => {
             let mut issues = second;
@@ -97,7 +91,6 @@ fn two_pages(page_from: Option<&str>, mut full: IssueListing) -> Result<IssueLis
             Ok(IssueListing {
                 issues,
                 stage_etag: Some(("/issues".to_owned(), "W/\"not-page-one\"".to_owned())),
-                unchanged: false,
                 swept_to_end: true,
                 next_url: None,
                 ..full
@@ -110,14 +103,14 @@ fn two_pages(page_from: Option<&str>, mut full: IssueListing) -> Result<IssueLis
 }
 
 fn four_pages(
-    page_from: Option<&str>,
+    next_url: Option<&str>,
     mut full: IssueListing,
 ) -> Result<IssueListing, DomainError> {
-    let (index, next_url, after_next_url) = match page_from {
-        None => (0, Some(PAGE_TWO), Some(PAGE_THREE)),
-        Some(PAGE_TWO) => (1, Some(PAGE_THREE), Some(PAGE_FOUR)),
-        Some(PAGE_THREE) => (2, Some(PAGE_FOUR), None),
-        Some(PAGE_FOUR) => (3, None, None),
+    let (index, page_after) = match next_url {
+        None => (0, Some(PAGE_TWO)),
+        Some(PAGE_TWO) => (1, Some(PAGE_THREE)),
+        Some(PAGE_THREE) => (2, Some(PAGE_FOUR)),
+        Some(PAGE_FOUR) => (3, None),
         Some(other) => {
             return Err(DomainError::internal(format!(
                 "the walk asked for a page nobody handed out: {other}"
@@ -129,13 +122,11 @@ fn four_pages(
         comments: Vec::new(),
         issue_events: Vec::new(),
         contributors: Vec::new(),
-        stage_etag: page_from
+        stage_etag: next_url
             .is_none()
             .then(|| ("/issues".to_owned(), PAGE_ONE_ETAG.to_owned())),
-        unchanged: false,
-        swept_to_end: next_url.is_none(),
-        next_url: next_url.map(ToOwned::to_owned),
-        after_next_url: after_next_url.map(ToOwned::to_owned),
+        swept_to_end: page_after.is_none(),
+        next_url: page_after.map(ToOwned::to_owned),
         ..full
     })
 }
@@ -150,8 +141,6 @@ impl GithubPort for PagedIssues {
         next_url: Option<&str>,
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError> {
-        let room = self.room_asked.lock().unwrap().take();
-        self.batch_sizes.lock().unwrap().push(room);
         self.cursors_seen
             .lock()
             .unwrap()
@@ -434,15 +423,6 @@ impl GithubPort for PagedIssues {
         self.inner.get_repository(owner, name, options).await
     }
 
-    async fn wait_for_answer_room(
-        &self,
-        requests: u32,
-        _options: &FetchOptions,
-    ) -> Result<(), DomainError> {
-        *self.room_asked.lock().unwrap() = Some(requests);
-        Ok(())
-    }
-
     async fn clear_cache(
         &self,
         scope: &AccessScope,
@@ -583,11 +563,6 @@ async fn issue_pages_are_fetched_one_at_a_time_along_next_url() {
             Some(PAGE_FOUR.to_owned()),
         ],
         "each page is fetched from the next_url the page before handed back"
-    );
-    assert_eq!(
-        *github.batch_sizes.lock().unwrap(),
-        [Some(1), Some(1), Some(1), Some(1)],
-        "each issue page waits for room for itself alone, even when a page after next is known"
     );
 
     let mut stored: Vec<i64> = service

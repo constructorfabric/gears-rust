@@ -90,6 +90,42 @@ impl GithubCredentials for FakeCredentials {
     }
 }
 
+/// `FakeCredentials` whose next lookup of one key waits until the test lets it go.
+#[derive(Default)]
+struct HeldCredentials {
+    inner: FakeCredentials,
+    hold: Mutex<Option<String>>,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl HeldCredentials {
+    fn hold_next(&self, key: &str) {
+        *self.hold.lock().unwrap() = Some(key.to_owned());
+    }
+}
+
+#[async_trait]
+impl GithubCredentials for HeldCredentials {
+    async fn client_for(
+        &self,
+        ctx: &SecurityContext,
+        key: &str,
+    ) -> Result<Arc<dyn GithubPort>, DomainError> {
+        let held = self
+            .hold
+            .lock()
+            .unwrap()
+            .take_if(|held| *held == key)
+            .is_some();
+        if held {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.client_for(ctx, key).await
+    }
+}
+
 /// A service whose own client, which has no token, sees `anonymous`, with `credentials`.
 async fn service_with(credentials: Arc<FakeCredentials>) -> Arc<Service> {
     service_over(common::inmem_db().await, credentials)
@@ -318,6 +354,62 @@ async fn a_later_sync_naming_no_credential_keeps_the_bound_one() {
         credentials.asked().len(),
         2,
         "the bound secret is read again"
+    );
+}
+
+#[tokio::test]
+async fn a_sync_naming_no_credential_is_refused_if_the_binding_changes_while_it_reads_the_secret() {
+    let tenant = Uuid::new_v4();
+    let credentials = Arc::new(HeldCredentials {
+        inner: FakeCredentials::default()
+            .with(tenant, "A", github_seeing("A"))
+            .with(tenant, "B", github_seeing("B")),
+        ..HeldCredentials::default()
+    });
+    let service = Arc::new(
+        common::build_service(
+            common::inmem_db().await,
+            "https://api.github.com",
+            github_seeing("anonymous"),
+            common::enforcer(),
+            std::time::Duration::from_mins(5),
+        )
+        .with_credentials(Arc::clone(&credentials) as Arc<dyn GithubCredentials>),
+    );
+    let ctx = common::caller_in(tenant);
+    service
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("A"))
+        .await
+        .unwrap();
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("A"));
+
+    credentials.hold_next("A");
+    let unnamed = {
+        let (service, ctx) = (Arc::clone(&service), ctx.clone());
+        tokio::spawn(async move {
+            service
+                .sync_now(&ctx, OWNER, NAME, None, SyncRequest::default())
+                .await
+        })
+    };
+    credentials.reached.notified().await;
+    service
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("B"))
+        .await
+        .unwrap();
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("B"));
+    credentials.release.notify_one();
+
+    let unnamed = unnamed.await.unwrap();
+    assert!(
+        matches!(unnamed, Err(DomainError::Conflict(_))),
+        "the sync that read `A` before `B` was bound must be refused, got {:?}",
+        unnamed.as_ref().err()
+    );
+    assert_eq!(
+        bound_key(&service, &ctx).await.as_deref(),
+        Some("B"),
+        "the refused sync must not put `A` back over the newer binding"
     );
 }
 

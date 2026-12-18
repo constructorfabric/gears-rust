@@ -561,7 +561,6 @@ impl MirrorWorker {
         let options = &run.options;
         let mut next_url: Option<String> = None;
         while !ctx.cancel.is_cancelled() {
-            self.github.wait_for_answer_room(1, options).await?;
             let mut listing = github
                 .get_issues_page(repo, state, since, next_url.as_deref(), options)
                 .await?;
@@ -637,10 +636,9 @@ impl MirrorWorker {
         let options = &run.options;
         let mut page = 1;
         'walk: while !ctx.cancel.is_cancelled() {
-            self.github
-                .wait_for_answer_room(PAGES_AT_ONCE, options)
-                .await?;
-            let requests = (page..page + PAGES_AT_ONCE)
+            let pages_at_once = pages_from(page);
+            let end = page + pages_at_once;
+            let requests = (page..end)
                 .map(|p| github.get_issue_comments_page(repo, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
@@ -659,7 +657,7 @@ impl MirrorWorker {
                     break 'walk;
                 }
             }
-            page += PAGES_AT_ONCE;
+            page += pages_at_once;
         }
         Ok(())
     }
@@ -678,10 +676,9 @@ impl MirrorWorker {
         let options = &run.options;
         let mut page = 1;
         'walk: while !ctx.cancel.is_cancelled() {
-            self.github
-                .wait_for_answer_room(PAGES_AT_ONCE, options)
-                .await?;
-            let requests = (page..page + PAGES_AT_ONCE)
+            let pages_at_once = pages_from(page);
+            let end = page + pages_at_once;
+            let requests = (page..end)
                 .map(|p| github.get_issue_events_page(repo, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
@@ -703,7 +700,7 @@ impl MirrorWorker {
                     break 'walk;
                 }
             }
-            page += PAGES_AT_ONCE;
+            page += pages_at_once;
         }
         Ok(())
     }
@@ -814,10 +811,9 @@ impl MirrorWorker {
         let options = &run.options;
         let mut page = 1;
         'walk: while !ctx.cancel.is_cancelled() {
-            self.github
-                .wait_for_answer_room(PAGES_AT_ONCE, options)
-                .await?;
-            let requests = (page..page + PAGES_AT_ONCE)
+            let pages_at_once = pages_from(page);
+            let end = page + pages_at_once;
+            let requests = (page..end)
                 .map(|p| github.get_pull_requests_page(repo, state, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
@@ -847,7 +843,7 @@ impl MirrorWorker {
                     break 'walk;
                 }
             }
-            page += PAGES_AT_ONCE;
+            page += pages_at_once;
         }
         Ok(high)
     }
@@ -866,10 +862,9 @@ impl MirrorWorker {
         let options = &run.options;
         let mut page = 1;
         'walk: while !ctx.cancel.is_cancelled() {
-            self.github
-                .wait_for_answer_room(PAGES_AT_ONCE, options)
-                .await?;
-            let requests = (page..page + PAGES_AT_ONCE)
+            let pages_at_once = pages_from(page);
+            let end = page + pages_at_once;
+            let requests = (page..end)
                 .map(|p| github.get_pull_request_comments_page(repo, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
@@ -888,7 +883,7 @@ impl MirrorWorker {
                     break 'walk;
                 }
             }
-            page += PAGES_AT_ONCE;
+            page += pages_at_once;
         }
         Ok(())
     }
@@ -1032,7 +1027,6 @@ impl MirrorWorker {
         let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
         let mut swept: HashSet<String> = HashSet::new();
 
-        self.github.wait_for_answer_room(1, options).await?;
         let mut first_page = github.get_commits_page(repo, since, 1, options).await?;
         let head_sha = first_page.head_sha.clone();
         if !page_one_unchanged(&start.sweep, first_page.stage_etag.take(), &mut stage_etags) {
@@ -1077,10 +1071,9 @@ impl MirrorWorker {
         let options = &self.run.options;
         let mut page = from_page;
         'walk: while !ctx.cancel.is_cancelled() {
-            self.github
-                .wait_for_answer_room(PAGES_AT_ONCE, options)
-                .await?;
-            let requests = (page..page + PAGES_AT_ONCE)
+            let pages_at_once = pages_from(page);
+            let end = page + pages_at_once;
+            let requests = (page..end)
                 .map(|p| github.get_commits_page(repo, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let listing = listing?;
@@ -1090,7 +1083,7 @@ impl MirrorWorker {
                     break 'walk;
                 }
             }
-            page += PAGES_AT_ONCE;
+            page += pages_at_once;
         }
         Ok(())
     }
@@ -1107,7 +1100,6 @@ impl MirrorWorker {
         let options = &self.run.options;
         let mut page = 1;
         while !ctx.cancel.is_cancelled() {
-            self.github.wait_for_answer_room(1, options).await?;
             let Some(listing) = github
                 .get_comparison_page(repo, base, head, page, options)
                 .await?
@@ -1134,10 +1126,9 @@ impl MirrorWorker {
         let options = &self.run.options;
         let mut page = 1;
         'walk: while !ctx.cancel.is_cancelled() {
-            self.github
-                .wait_for_answer_room(PAGES_AT_ONCE, options)
-                .await?;
-            let requests = (page..page + PAGES_AT_ONCE)
+            let pages_at_once = pages_from(page);
+            let end = page + pages_at_once;
+            let requests = (page..end)
                 .map(|p| github.get_commit_comments_page(repo, p, options));
             for listing in futures::future::join_all(requests).await {
                 let listing = listing?;
@@ -1147,7 +1138,7 @@ impl MirrorWorker {
                     break 'walk;
                 }
             }
-            page += PAGES_AT_ONCE;
+            page += pages_at_once;
         }
         Ok(())
     }
@@ -1490,6 +1481,12 @@ fn pull_candidates(
             },
         })
         .collect()
+}
+
+/// How many pages to ask for at once from `page` on: page one alone, so an
+/// unchanged or one-page listing costs one request, then two at a time.
+fn pages_from(page: u32) -> u32 {
+    if page == 1 { 1 } else { PAGES_AT_ONCE }
 }
 
 fn page_one_unchanged(

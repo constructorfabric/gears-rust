@@ -113,7 +113,7 @@ impl Service {
         };
         Ok(Some(CredentialBinding {
             sync_sessions: Arc::clone(&self.sync_sessions),
-            scope: self.session_scope(ctx, actions::UPSERT).await?,
+            scope: self.repo_status_scope(ctx, actions::UPSERT).await?,
             session_id,
         }))
     }

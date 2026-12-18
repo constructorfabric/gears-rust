@@ -180,20 +180,15 @@ pub struct IssueListing {
     pub issue_events: Vec<IssueEventRecord>,
     pub contributors: Vec<ContributorRecord>,
     pub stage_etag: Option<(String, String)>,
-    /// Page one of the listing this call reached matched the validator the
-    /// caller passed, so that listing was skipped and every vector above is
-    /// empty.
-    pub unchanged: bool,
     /// The issues walk reached its last page. Unlike `complete`, this stays
     /// true when an `updated_after` bound narrowed the walk: everything asked for was
     /// seen, which is what advancing the watermark needs, even though
     /// reconciliation cannot trust a narrowed walk.
     pub swept_to_end: bool,
-    /// Where the next page of this family is, or `None` once its last page
-    /// has been served. Opaque to the caller, which hands it back unchanged
-    /// as `page_from` to get the page after this one.
+    /// Where the next issues page is, or `None` once the last page has been
+    /// served. Opaque to the caller, which passes it back as `next_url` to
+    /// `get_issues_page` to get the page after this one.
     pub next_url: Option<String>,
-    pub after_next_url: Option<String>,
 }
 
 /// The per-issue sub-resources: reactions and the timeline.
@@ -214,18 +209,9 @@ pub struct PullListing {
     pub review_comments: Vec<ReviewCommentRecord>,
     pub contributors: Vec<ContributorRecord>,
     pub stage_etag: Option<(String, String)>,
-    /// Page one of the listing this call reached matched the validator the
-    /// caller passed, so that listing was skipped and every vector above is
-    /// empty.
-    pub unchanged: bool,
     /// The pull-request walk reached its last page; see
     /// [`IssueListing::swept_to_end`].
     pub swept_to_end: bool,
-    /// Where the next page of this family is, or `None` once its last page
-    /// has been served. Opaque to the caller, which hands it back unchanged
-    /// as `page_from` to get the page after this one.
-    pub next_url: Option<String>,
-    pub after_next_url: Option<String>,
 }
 
 /// One pull request refined: the detail record (which, unlike the listing
@@ -260,17 +246,9 @@ pub struct CommitListing {
     pub contributors: Vec<ContributorRecord>,
     pub stage_etag: Option<(String, String)>,
     pub head_sha: Option<String>,
-    /// Page one matched the validator the caller passed, so no page was
-    /// walked and every vector above is empty.
-    pub unchanged: bool,
     /// The commits walk reached its last page, bounded or not; see
     /// [`IssueListing::swept_to_end`].
     pub swept_to_end: bool,
-    /// Where the next page of this family is, or `None` once its last page
-    /// has been served. Opaque to the caller, which hands it back unchanged
-    /// as `page_from` to get the page after this one.
-    pub next_url: Option<String>,
-    pub after_next_url: Option<String>,
 }
 
 /// What a pull request payload says it holds, for the completeness check.
@@ -368,14 +346,6 @@ pub struct RepoRef<'a> {
 /// Outbound port to GitHub's REST API (implemented in `infra/github`).
 #[async_trait]
 pub trait GithubPort: Send + Sync {
-    async fn wait_for_answer_room(
-        &self,
-        _requests: u32,
-        _options: &FetchOptions,
-    ) -> Result<(), DomainError> {
-        Ok(())
-    }
-
     /// Drop cached responses for one owner, or one `owner/name` repository,
     /// and report how many entries went (DESIGN §4 `clear_cache`). `repo_ids`
     /// are the GitHub ids of the repositories concerned: the pages GitHub

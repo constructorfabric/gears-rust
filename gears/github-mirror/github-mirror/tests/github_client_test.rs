@@ -512,7 +512,7 @@ async fn walk_issue_pages(
     }
 }
 
-/// Every page of the issue family, merged, the way the worker's loop sees it.
+/// Every page of the issue listings, merged, read one page after another.
 async fn walk_issues(
     client: &GithubClient,
     owner: &str,
@@ -526,16 +526,12 @@ async fn walk_issues(
         name,
         repo_id,
     };
-    let stop_at = updated_after.max(options.since);
     let mut all = IssueListing::default();
-    walk_issue_pages(client, repo, "all", stop_at, options, &mut all).await?;
-    if options.since > updated_after {
-        walk_issue_pages(client, repo, "open", updated_after, options, &mut all).await?;
-    }
+    walk_issue_pages(client, repo, "all", updated_after, options, &mut all).await?;
     let mut page_number = 1;
     loop {
         let page = client
-            .get_issue_comments_page(repo, stop_at, page_number, options)
+            .get_issue_comments_page(repo, updated_after, page_number, options)
             .await?;
         let last_page = page.swept_to_end;
         absorb_issue_page(&mut all, page);
@@ -549,12 +545,7 @@ async fn walk_issues(
         let page = client
             .get_issue_events_page(repo, page_number, options)
             .await?;
-        let all_older = !page.issue_events.is_empty()
-            && page
-                .issue_events
-                .iter()
-                .all(|e| stop_at.is_some_and(|bound| instant(&e.created_at) < bound));
-        let last_page = page.swept_to_end || all_older;
+        let last_page = page.swept_to_end;
         absorb_issue_page(&mut all, page);
         if last_page {
             return Ok(all);
@@ -609,16 +600,12 @@ async fn walk_pulls(
         name,
         repo_id,
     };
-    let stop_at = updated_after.max(options.since);
     let mut all = PullListing::default();
-    walk_pull_pages(client, repo, "all", stop_at, options, &mut all).await?;
-    if options.since > updated_after {
-        walk_pull_pages(client, repo, "open", updated_after, options, &mut all).await?;
-    }
+    walk_pull_pages(client, repo, "all", updated_after, options, &mut all).await?;
     let mut page_number = 1;
     loop {
         let page = client
-            .get_pull_request_comments_page(repo, stop_at, page_number, options)
+            .get_pull_request_comments_page(repo, updated_after, page_number, options)
             .await?;
         let last_page = page.swept_to_end;
         absorb_pull_page(&mut all, page);
@@ -2684,233 +2671,6 @@ async fn a_304_on_page_one_still_walks_to_page_two() {
         first_sync.labels.len(),
         "a revalidated listing must not be shorter than the fresh one"
     );
-}
-
-#[tokio::test]
-async fn since_stops_the_pull_walk_and_open_pulls_are_walked_on_their_own() {
-    let server = MockServer::start_async().await;
-    let page_two = format!(
-        "{}/repos/rust-lang/rust/pulls?state=all&page=2",
-        server.base_url()
-    );
-    let page_three = format!(
-        "{}/repos/rust-lang/rust/pulls?state=all&page=3",
-        server.base_url()
-    );
-
-    let pull = |id: i64, number: i64, state: &str, updated: &str| {
-        json!({
-            "id": id, "number": number, "title": "a pr", "state": state,
-            "user": { "id": 75, "login": "erin", "type": "User" },
-            "draft": false, "merged_at": null,
-            "head": { "sha": "h1", "ref": "feature" },
-            "base": { "sha": "b1", "ref": "master" },
-            "html_url": "https://github.com/rust-lang/rust/pull/1",
-            "created_at": "2026-08-01T00:00:00Z",
-            "updated_at": updated, "closed_at": null
-        })
-    };
-
-    let first_page_body = json!([
-        pull(1, 101, "closed", "2026-08-25T00:00:00Z"),
-        pull(2, 102, "closed", "2026-08-21T00:00:00Z"),
-    ]);
-    let second_page_body = json!([
-        pull(3, 103, "open", "2026-08-15T00:00:00Z"),
-        pull(4, 104, "closed", "2026-08-12T00:00:00Z"),
-    ]);
-    let third_page_body = json!([pull(5, 105, "open", "2026-08-05T00:00:00Z")]);
-    let open_page_body = json!([
-        pull(3, 103, "open", "2026-08-15T00:00:00Z"),
-        pull(5, 105, "open", "2026-08-05T00:00:00Z"),
-        pull(6, 106, "open", "2026-07-01T00:00:00Z"),
-    ]);
-
-    let first_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/pulls")
-                .query_param("state", "all")
-                .query_param("sort", "updated")
-                .query_param("direction", "desc")
-                .query_param_exists("per_page")
-                .query_param("page", "1");
-            then.status(200)
-                .header("link", format!("<{page_two}>; rel=\"next\""))
-                .json_body(first_page_body);
-        })
-        .await;
-    let second_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/pulls")
-                .query_param("state", "all")
-                .query_param("page", "2");
-            then.status(200)
-                .header("link", format!("<{page_three}>; rel=\"next\""))
-                .json_body(second_page_body);
-        })
-        .await;
-    let third_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/pulls")
-                .query_param("state", "all")
-                .query_param("page", "3");
-            then.status(200).json_body(third_page_body);
-        })
-        .await;
-    let open_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/pulls")
-                .query_param("state", "open");
-            then.status(200).json_body(open_page_body);
-        })
-        .await;
-    let comments = server
-        .mock_async(|when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/pulls/comments")
-                .query_param("since", "2026-08-20T00:00:00Z");
-            then.status(200).json_body(json!([]));
-        })
-        .await;
-
-    let client = GithubClient::new(server.base_url(), None).expect("client must build");
-    let options = FetchOptions {
-        since: Some("2026-08-20T00:00:00Z".parse().expect("since must parse")),
-        ..opts(ScopeConfig::default())
-    };
-    let stop_at: chrono::DateTime<chrono::Utc> = "2026-08-10T00:00:00Z"
-        .parse()
-        .expect("the stop bound must parse");
-
-    let walked = walk_pulls(&client, "rust-lang", "rust", 42, Some(stop_at), &options)
-        .await
-        .expect("the bounded sweep must walk");
-
-    let mut numbers: Vec<i64> = walked.pull_requests.iter().map(|p| p.number).collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    assert_eq!(
-        numbers,
-        [101, 102, 103, 105, 106],
-        "104 is closed and older than `since`, so it is dropped; 105 and 106 are \
-         open, so the open walk brings them although they are older than `since`"
-    );
-
-    first_page.assert_calls_async(1).await;
-    second_page.assert_calls_async(1).await;
-    third_page.assert_calls_async(0).await;
-    open_page.assert_calls_async(1).await;
-    comments.assert_calls_async(1).await;
-
-    assert!(
-        !walked.complete.is_complete(Listing::PullRequests),
-        "a bounded walk never saw the whole listing, so reconciliation must not \
-         treat what it stored as the full set"
-    );
-}
-
-#[tokio::test]
-async fn the_issue_events_walk_stops_at_the_first_page_older_than_the_last_sync() {
-    let server = MockServer::start_async().await;
-    let page_two = format!(
-        "{}/repos/rust-lang/rust/issues/events?page=2",
-        server.base_url()
-    );
-    let page_three = format!(
-        "{}/repos/rust-lang/rust/issues/events?page=3",
-        server.base_url()
-    );
-    let event = |id: i64, created_at: &str| {
-        json!({
-            "id": id, "event": "labeled",
-            "actor": { "login": "grace" }, "label": { "name": "bug" },
-            "commit_id": null, "created_at": created_at, "issue": { "number": 11 }
-        })
-    };
-
-    for path in [
-        "/repos/rust-lang/rust/issues",
-        "/repos/rust-lang/rust/issues/comments",
-    ] {
-        server
-            .mock_async(move |when, then| {
-                when.method("GET").path(path);
-                then.status(200).json_body(json!([]));
-            })
-            .await;
-    }
-    let first_page_body = json!([
-        event(1, "2026-08-25T00:00:00Z"),
-        event(2, "2026-08-18T00:00:00Z"),
-    ]);
-    let second_page_body = json!([
-        event(3, "2026-08-15T00:00:00Z"),
-        event(4, "2026-08-12T00:00:00Z"),
-    ]);
-    let third_page_body = json!([event(5, "2026-08-05T00:00:00Z")]);
-    let first_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/issues/events")
-                .query_param_exists("per_page")
-                .query_param("page", "1");
-            then.status(200)
-                .header("link", format!("<{page_two}>; rel=\"next\""))
-                .json_body(first_page_body);
-        })
-        .await;
-    let second_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/issues/events")
-                .query_param("page", "2");
-            then.status(200)
-                .header("link", format!("<{page_three}>; rel=\"next\""))
-                .json_body(second_page_body);
-        })
-        .await;
-    let third_page = server
-        .mock_async(move |when, then| {
-            when.method("GET")
-                .path("/repos/rust-lang/rust/issues/events")
-                .query_param("page", "3");
-            then.status(200).json_body(third_page_body);
-        })
-        .await;
-
-    let client = GithubClient::new(server.base_url(), None).expect("client must build");
-    let options = opts(ScopeConfig::default());
-
-    let first_sync = walk_issues(&client, "rust-lang", "rust", 42, None, &options)
-        .await
-        .expect("the first sync must walk");
-    let ids: Vec<i64> = first_sync.issue_events.iter().map(|e| e.id).collect();
-    assert_eq!(
-        ids,
-        [1, 2, 3, 4, 5],
-        "with no last sync, every page is read"
-    );
-    third_page.assert_calls_async(1).await;
-
-    let last_sync = Some(instant("2026-08-20T00:00:00Z"));
-    let repeat_sync = walk_issues(&client, "rust-lang", "rust", 42, last_sync, &options)
-        .await
-        .expect("the repeat sync must walk");
-    let ids: Vec<i64> = repeat_sync.issue_events.iter().map(|e| e.id).collect();
-    assert_eq!(
-        ids,
-        [1, 2, 3, 4],
-        "page one holds an event newer than the last sync, page two holds none, \
-         so the walk ends after page two"
-    );
-    assert!(repeat_sync.swept_to_end);
-    first_page.assert_calls_async(2).await;
-    second_page.assert_calls_async(2).await;
-    third_page.assert_calls_async(1).await;
 }
 
 /// Review threads are the one part of a pull that only GraphQL serves. A

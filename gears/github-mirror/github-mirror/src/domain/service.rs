@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
-use authz_resolver_sdk::{EnforcerError, PolicyEnforcer};
+use authz_resolver_sdk::PolicyEnforcer;
 use chrono::{DateTime, Utc};
 use github_mirror_sdk::{
     Artifact, Branch, CheckRun, Comment, Commit, CommitComment, CommitFile, CommitStatus,
@@ -272,6 +272,41 @@ fn telemetry_json(telemetry: &SessionTelemetry) -> String {
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// One repository's run status: `complete` when its newest accepted session
+/// completed, else `in_progress`. A complete session newer than `latest`, which
+/// finished while the two were read, is the newest accepted one.
+fn repo_sync_status_view(
+    latest: SyncSessionRecord,
+    last_complete: Option<&SyncSessionRecord>,
+    credential_key: Option<String>,
+) -> RepoSyncStatusView {
+    let latest = match last_complete {
+        Some(complete) if complete.created_at >= latest.created_at => complete.clone(),
+        _ => latest,
+    };
+    let finished = latest.status == SessionStatus::Complete;
+    let repo_id = latest
+        .repo_id
+        .or_else(|| last_complete.and_then(|session| session.repo_id));
+    let last_synced_at = if finished {
+        latest.ended_at.clone()
+    } else {
+        last_complete.and_then(|session| session.ended_at.clone())
+    };
+    RepoSyncStatusView {
+        repo_full_name: latest.repo_full_name,
+        repo_id,
+        status: if finished {
+            RepoRunStatus::Complete
+        } else {
+            RepoRunStatus::InProgress
+        },
+        last_session_id: Some(latest.id),
+        last_synced_at,
+        credential_key,
+    }
 }
 
 /// Release the per-repo sync lock, logging a failed release rather than
@@ -3913,40 +3948,6 @@ impl Service {
     /// A repository not yet mirrored, or a lookup the caller may not make,
     /// simply leaves the run status without an id. An unknown enforcer
     /// outcome class is an internal failure and stops the write instead.
-    async fn stored_repo_id(
-        &self,
-        ctx: &SecurityContext,
-        repo_full_name: &str,
-    ) -> Result<Option<i64>, DomainError> {
-        let scope = match self
-            .policy_enforcer
-            .access_scope_with(
-                ctx,
-                &REPO_RESOURCE,
-                actions::LIST,
-                None,
-                &AccessRequest::new()
-                    .resource_property(pep_properties::OWNER_TENANT_ID, ctx.subject_tenant_id()),
-            )
-            .await
-        {
-            Ok(scope) => scope,
-            Err(
-                EnforcerError::AccessDenied(_)
-                | EnforcerError::EvaluationFailed(_)
-                | EnforcerError::CompileFailed(_),
-            ) => return Ok(None),
-            Err(unknown) => return Err(unknown.into()),
-        };
-        Ok(self
-            .repo
-            .find_by_full_name(&scope, repo_full_name)
-            .await
-            .ok()
-            .flatten()
-            .map(|repo| repo.id))
-    }
-
     async fn repo_status_scope(
         &self,
         ctx: &SecurityContext,
@@ -4043,38 +4044,44 @@ impl Service {
         query: &ODataQuery,
         status: Option<RepoRunStatus>,
     ) -> Result<Page<RepoSyncStatusView>, DomainError> {
-        let scope = self.session_scope(ctx, actions::LIST).await?;
-
+        let scope = self.repo_status_scope(ctx, actions::LIST).await?;
         let limit = list_limit(query)?;
-        let wanted = usize::try_from(limit)
-            .unwrap_or(usize::MAX)
-            .saturating_add(1);
-        let mut after = cursor_keys(query, REPO_STATUS_ORDER, 1)?.map(|keys| keys[0].clone());
-        let mut rows = Vec::new();
-        while rows.len() < wanted {
-            let names = self
-                .sync_sessions
-                .list_repo_names(&scope, after.as_deref(), limit.saturating_add(1))
-                .await?;
-            let Some(last) = names.last().cloned() else {
-                break;
-            };
-            for repo_full_name in names {
-                if rows.len() == wanted {
-                    break;
-                }
-                let Some(view) = self
-                    .repo_sync_status_view(ctx, &scope, repo_full_name)
-                    .await?
-                else {
-                    continue;
-                };
-                if status.is_none_or(|status| status == view.status) {
-                    rows.push(view);
-                }
-            }
-            after = Some(last);
-        }
+        let after = cursor_keys(query, REPO_STATUS_ORDER, 1)?.map(|keys| keys[0].clone());
+        let latest = self
+            .sync_sessions
+            .list_latest_accepted(
+                &scope,
+                after.as_deref(),
+                status.map(|status| status == RepoRunStatus::Complete),
+                limit.saturating_add(1),
+            )
+            .await?;
+        let names: Vec<String> = latest
+            .iter()
+            .map(|session| session.repo_full_name.clone())
+            .collect();
+        let complete: HashMap<String, SyncSessionRecord> = self
+            .sync_sessions
+            .find_latest_complete_of(&scope, &names)
+            .await?
+            .into_iter()
+            .map(|session| (session.repo_full_name.clone(), session))
+            .collect();
+        let mut bound: HashMap<String, Option<String>> = self
+            .sync_sessions
+            .find_latest_bound_of(&scope, &names)
+            .await?
+            .into_iter()
+            .map(|session| (session.repo_full_name, session.credential_key))
+            .collect();
+        let rows: Vec<RepoSyncStatusView> = latest
+            .into_iter()
+            .map(|latest| {
+                let credential_key = bound.remove(&latest.repo_full_name).flatten();
+                let last_complete = complete.get(&latest.repo_full_name);
+                repo_sync_status_view(latest, last_complete, credential_key)
+            })
+            .collect();
 
         keyset_page(rows, limit, |last| {
             encode_cursor(
@@ -4083,48 +4090,6 @@ impl Service {
                 vec![last.repo_full_name.clone()],
             )
         })
-    }
-
-    /// One repository's run status: `complete` when its newest accepted
-    /// session completed, else `in_progress`; `None` for a repository with
-    /// no accepted session.
-    async fn repo_sync_status_view(
-        &self,
-        ctx: &SecurityContext,
-        scope: &AccessScope,
-        repo_full_name: String,
-    ) -> Result<Option<RepoSyncStatusView>, DomainError> {
-        let Some(latest) = self
-            .sync_sessions
-            .find_latest_accepted(scope, &repo_full_name)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let last_synced_at = self
-            .sync_sessions
-            .find_latest_complete(scope, &repo_full_name)
-            .await?
-            .and_then(|session| session.ended_at);
-        let credential_key = self
-            .sync_sessions
-            .find_latest_bound(scope, &repo_full_name)
-            .await?
-            .and_then(|session| session.credential_key);
-        let repo_id = self.stored_repo_id(ctx, &repo_full_name).await?;
-        let status = if latest.status == SessionStatus::Complete {
-            RepoRunStatus::Complete
-        } else {
-            RepoRunStatus::InProgress
-        };
-        Ok(Some(RepoSyncStatusView {
-            repo_full_name,
-            repo_id,
-            status,
-            last_session_id: Some(latest.id),
-            last_synced_at,
-            credential_key,
-        }))
     }
 
     /// The repositories a resume should re-run: one named slug, or every
@@ -4138,31 +4103,15 @@ impl Service {
         if let Some(slug) = only {
             return Ok(vec![slug.to_owned()]);
         }
-        let scope = self.session_scope(ctx, actions::LIST).await?;
-        let batch = u64::try_from(RESUME_LIMIT).unwrap_or(u64::MAX);
-        let mut pending = Vec::new();
-        let mut after: Option<String> = None;
-        while pending.len() < RESUME_LIMIT {
-            let names = self
-                .sync_sessions
-                .list_repo_names(&scope, after.as_deref(), batch)
-                .await?;
-            let Some(last) = names.last().cloned() else {
-                break;
-            };
-            for repo_full_name in names {
-                let unfinished = self
-                    .sync_sessions
-                    .find_latest_accepted(&scope, &repo_full_name)
-                    .await?
-                    .is_some_and(|session| session.status != SessionStatus::Complete);
-                if unfinished && pending.len() < RESUME_LIMIT {
-                    pending.push(repo_full_name);
-                }
-            }
-            after = Some(last);
-        }
-        Ok(pending)
+        let scope = self.repo_status_scope(ctx, actions::LIST).await?;
+        let limit = u64::try_from(RESUME_LIMIT).unwrap_or(u64::MAX);
+        Ok(self
+            .sync_sessions
+            .list_latest_accepted(&scope, None, Some(false), limit)
+            .await?
+            .into_iter()
+            .map(|session| session.repo_full_name)
+            .collect())
     }
 
     /// Re-run every repository this tenant still has marked `in_progress`.
@@ -4173,9 +4122,11 @@ impl Service {
     /// GitHub answer `304` for a page that has not changed, and a stored
     /// fingerprint keeps an unchanged entity from being fetched again.
     ///
-    /// Resume takes no per-run scope: `ALGORITHMS.md` §8 has it resolve scope
-    /// from configuration only, so a resumed run collects whatever the gear
-    /// is configured to collect.
+    /// Each repository resumes on the terms of its newest accepted session:
+    /// its stored scope, its `since`, and its `credential_key` while that is
+    /// still a candidate. A run started with a narrow scope keeps that scope
+    /// after a configuration change. A session written before those columns
+    /// existed resumes with the current configured scope and no `since`.
     ///
     /// `only` narrows the operation to one `owner/name` slug, matching the
     /// documented CLI's `resume <ORG/REPO>`. A repository that is not

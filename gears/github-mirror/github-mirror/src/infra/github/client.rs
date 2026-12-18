@@ -529,9 +529,8 @@ impl GithubClient {
             () = cancel.cancelled() => return Err(DomainError::Cancelled),
         };
         let took = started.elapsed();
-        if outcome.is_ok() {
-            self.controller.record_answer_time(took).await;
-        } else {
+        self.controller.record_answer_time(took).await;
+        if outcome.is_err() {
             self.count(
                 telemetry,
                 sent,
@@ -1301,23 +1300,6 @@ fn graphql_answer(body: serde_json::Value) -> Result<serde_json::Value, DomainEr
 const MAX_REDIRECTS: usize = 10;
 
 impl GithubClient {
-    async fn wait_for_room(
-        &self,
-        requests: u32,
-        options: &FetchOptions,
-    ) -> Result<(), DomainError> {
-        let asked = Instant::now();
-        tokio::select! {
-            parked = self.controller.await_answer_room(requests) => {
-                if parked {
-                    options.telemetry.add_rate_limit_wait(asked.elapsed());
-                }
-                Ok(())
-            }
-            () = options.cancel.cancelled() => Err(DomainError::Cancelled),
-        }
-    }
-
     async fn clear_cached_pages(
         &self,
         scope: &AccessScope,
