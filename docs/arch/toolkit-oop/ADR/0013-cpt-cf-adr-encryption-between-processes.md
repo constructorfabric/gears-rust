@@ -11,6 +11,8 @@ date: 2026-12-13
 [#6470](https://github.com/constructorfabric/gears-rust/issues/6470). See [current behavior](#context-and-problem-statement)
 for the baseline on main.
 
+For a step-by-step example of a call between two services, see [How mTLS works in Gears](../MTLS_EXPLAINED.md).
+
 ## Decision Summary
 
 * **Two allowed protections.** ToolKit gains native TLS/mTLS for REST and gRPC between processes, configured through
