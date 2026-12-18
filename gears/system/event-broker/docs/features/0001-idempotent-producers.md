@@ -53,7 +53,7 @@ Idempotent-producer support lets producers retry safely after transport failures
 
 ### 1.3 Actors
 
-- **Producer SDK** (`cf-gears-event-broker-sdk`): calls `POST /v1/producers` to obtain a producer `id` bound to its principal - `DirectProducer` once, when it is built; the outbox producer (`OutboxSetup`) one per outbox partition (see §2.5); populates `meta.producer` / `meta.previous` / `meta.sequence` per the registered mode. `DirectProducer` does not retry: a caller re-publishes the same event (same `id`), and the producer resends it with the numbers it carried. The outbox producer's drain retries a message with the same numbers.
+- **Producer SDK** (`cf-gears-event-broker-sdk`): calls `POST /v1/producers` to obtain a producer `id` bound to its principal - `DirectProducer` once, when it is built; the outbox producer (`TxProducerSetup`) one per outbox partition (see §2.5); populates `meta.producer` / `meta.previous` / `meta.sequence` per the registered mode. `DirectProducer` does not retry: a caller re-publishes the same event (same `id`), and the producer resends it with the numbers it carried. The outbox producer's drain retries a message with the same numbers.
 - **IngestService** (broker): validates `meta`-shape against the registered mode of `meta.producer`; performs chain check; updates `event_broker_producer_sequence` and `event_broker_producer.last_seen_at` (not yet implemented, tracked in #5651) atomically with the outbox enqueue.
 - **Reaper worker** (broker): purges stale `event_broker_producer` rows (per producer-registration TTL, default `P30D`) together with their `event_broker_producer_sequence` rows (not yet implemented, tracked in #5651).
 - **Operator**: invokes `POST /v1/producers/{id}:reset` for chain reset on a live producer; reads `GET /v1/producers/{id}/cursors` for diagnostics.
@@ -123,7 +123,7 @@ Idempotent-producer support lets producers retry safely after transport failures
 
 ### 2.5 Producer Partitions
 
-A producer without partitions uses one producer id for all its topics. A partitioned producer - one whose own work is split into partitions that number their events independently, such as the outbox partitions of the SDK's outbox producer (`OutboxSetup`) - registers one producer id per producer partition, so each id has exactly one sequence space. One id still serves every topic its producer partition publishes to.
+A producer without partitions uses one producer id for all its topics. A partitioned producer - one whose own work is split into partitions that number their events independently, such as the outbox partitions of the SDK's outbox producer (`TxProducerSetup`) - registers one producer id per producer partition, so each id has exactly one sequence space. One id still serves every topic its producer partition publishes to.
 
 The rule is required. A sequence space shared across producer partitions interleaves on a topic's chain: producer partition 3 sends `sequence = 7` after producer partition 9 sent `sequence = 40` on the same topic. Chained mode answers `412`; monotonic mode treats `7` as a duplicate, answers `200 OK` and drops the event silently. The broker cannot tell such an interleave from a retry.
 

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use event_broker_sdk::{
-    EventBrokerApi, EventBrokerError, GtsTypeId, OutboxProducerHandle, OutboxRegistration,
-    OutboxSetup, ProducerMode,
+    EventBrokerApi, EventBrokerError, GtsTypeId, ProducerMode, TxProducerHandle,
+    TxProducerRegistration, TxProducerSetup,
 };
 use tenant_resolver_sdk::{TenantResolverClient, TenantStatus};
 use toolkit_db::outbox::{Outbox, OutboxProfile, Partitions, WorkerTuning};
@@ -139,7 +139,7 @@ impl ProducerReadiness {
 /// The bound producer: the transaction sink and the library worker handle.
 pub struct BoundProducer {
     sink: EventSink,
-    handle: OutboxProducerHandle,
+    handle: TxProducerHandle,
 }
 impl BoundProducer {
     /// The sink transactions enqueue Orders events through.
@@ -228,7 +228,7 @@ fn classify(error: &EventBrokerError) -> BindFailure {
 }
 
 async fn prepare<K: super::events::EventKind>(
-    setup: &OutboxSetup,
+    setup: &TxProducerSetup,
     limit: Duration,
 ) -> Result<(), BindError> {
     let type_id = GtsTypeId::new(K::TYPE_ID);
@@ -286,14 +286,14 @@ pub async fn bind(
     })?;
     let ctx = producer_context(settings)?;
     let root = root_tenant(tenants.as_ref(), &ctx, limit).await?;
-    let built = OutboxSetup::builder()
+    let built = TxProducerSetup::builder()
         .broker(broker)
         .db(db.clone())
         .security_context(ctx)
         .source(SOURCE)
         // No version in the agent: a stored registration compares it verbatim.
         .client_agent(SOURCE)
-        .registration(OutboxRegistration::managed(
+        .registration(TxProducerRegistration::managed(
             ProducerMode::Chained,
             PRODUCER_KEY,
         ))

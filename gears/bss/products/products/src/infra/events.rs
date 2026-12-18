@@ -182,7 +182,7 @@ pub(crate) async fn enqueue_typed<E: BrokerEvent>(
     // sequencer woken now would find nothing committed. `outbox` keeps it for
     // the transaction's end.
     match &outbox.sink {
-        // The SDK's OutboxProducer::enqueue keeps a database error as the source
+        // The SDK's TxProducer::enqueue keeps a database error as the source
         // of EventBrokerError::Outbox; From<EventBrokerError> below recovers it.
         EventSink::Broker(producer) => {
             let subject = event.subject().into_owned();
@@ -204,7 +204,7 @@ pub(crate) async fn enqueue_typed<E: BrokerEvent>(
                 .map_err(EventsError::from)
         }
         EventSink::Interim(queue) => {
-            // The SDK constructor is crate-private and only OutboxProducer::enqueue builds
+            // The SDK constructor is crate-private and only TxProducer::enqueue builds
             // the envelope, which needs a prepared broker/schema cache. Persist its v1 wire
             // format here.
             // Stateless backlog needs no producer registration; the later processor

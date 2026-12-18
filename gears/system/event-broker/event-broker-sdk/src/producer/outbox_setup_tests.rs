@@ -1,4 +1,4 @@
-//! `OutboxSetupBuilder::build`'s checks, the lazy enqueue path and the
+//! `TxProducerSetupBuilder::build`'s checks, the lazy enqueue path and the
 //! `Debug` output of the outbox types, over an in-memory SQLite database and a
 //! broker double that panics on every call: none of these paths may reach the
 //! broker.
@@ -20,7 +20,7 @@ use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
 use crate::gts::EventV1;
 
-use super::{OutboxRegistration, OutboxSetup};
+use super::{TxProducerRegistration, TxProducerSetup};
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.sdk.producer.unit_outbox_orders.v1");
 const EVENT_TYPE: &str =
@@ -52,7 +52,7 @@ struct Options {
     topics: Vec<String>,
     event_type_patterns: Vec<String>,
     source: String,
-    registration: OutboxRegistration,
+    registration: TxProducerRegistration,
     queue: String,
     /// Set on the builder only when present; the SDK default otherwise.
     client_agent: Option<String>,
@@ -64,20 +64,20 @@ impl Options {
             topics: vec![TOPIC.to_owned()],
             event_type_patterns: vec![EVENT_TYPE.to_owned()],
             source: "order-service".to_owned(),
-            registration: OutboxRegistration::Stateless,
+            registration: TxProducerRegistration::Stateless,
             queue: QUEUE.to_owned(),
             client_agent: None,
         }
     }
 
     /// Builds a lazy setup with these options over a fresh database.
-    async fn build(self) -> Result<OutboxSetup, EventBrokerError> {
+    async fn build(self) -> Result<TxProducerSetup, EventBrokerError> {
         self.build_over(sqlite_db(&next_dsn()).await).await
     }
 
     /// As [`Options::build`], over `db`.
-    async fn build_over(self, db: toolkit_db::Db) -> Result<OutboxSetup, EventBrokerError> {
-        let builder = OutboxSetup::builder()
+    async fn build_over(self, db: toolkit_db::Db) -> Result<TxProducerSetup, EventBrokerError> {
+        let builder = TxProducerSetup::builder()
             .broker(no_broker())
             .db(db)
             .security_context(SecurityContext::anonymous())
@@ -166,7 +166,7 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a stateless managed registration",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Stateless, "orders"),
+                registration: TxProducerRegistration::managed(ProducerMode::Stateless, "orders"),
                 ..Options::valid()
             },
             "managed producer registration requires monotonic or chained mode".to_owned(),
@@ -174,7 +174,7 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a blank key",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, "  "),
+                registration: TxProducerRegistration::managed(ProducerMode::Chained, "  "),
                 ..Options::valid()
             },
             "managed producer registration key must not be empty".to_owned(),
@@ -182,7 +182,7 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a key with a trailing space",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, "orders "),
+                registration: TxProducerRegistration::managed(ProducerMode::Chained, "orders "),
                 ..Options::valid()
             },
             "managed producer registration key must not have leading or trailing whitespace"
@@ -191,7 +191,7 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a key with a leading space",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, " orders"),
+                registration: TxProducerRegistration::managed(ProducerMode::Chained, " orders"),
                 ..Options::valid()
             },
             "managed producer registration key must not have leading or trailing whitespace"
@@ -200,7 +200,7 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a key with a trailing tab",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, "orders\t"),
+                registration: TxProducerRegistration::managed(ProducerMode::Chained, "orders\t"),
                 ..Options::valid()
             },
             "managed producer registration key must not have leading or trailing whitespace"
@@ -209,7 +209,10 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a 256-byte key",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, "k".repeat(256)),
+                registration: TxProducerRegistration::managed(
+                    ProducerMode::Chained,
+                    "k".repeat(256),
+                ),
                 ..Options::valid()
             },
             "managed producer registration key must be at most 255 bytes".to_owned(),
@@ -217,7 +220,7 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a too-long key with edge whitespace",
             Options {
-                registration: OutboxRegistration::managed(
+                registration: TxProducerRegistration::managed(
                     ProducerMode::Chained,
                     format!("{} ", "k".repeat(255)),
                 ),
@@ -321,14 +324,20 @@ async fn a_setup_build_refuses_each_invalid_option_before_any_call() {
         (
             "a 255-byte key",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, "k".repeat(255)),
+                registration: TxProducerRegistration::managed(
+                    ProducerMode::Chained,
+                    "k".repeat(255),
+                ),
                 ..Options::valid()
             },
         ),
         (
             "a key with inner whitespace",
             Options {
-                registration: OutboxRegistration::managed(ProducerMode::Chained, "orders created"),
+                registration: TxProducerRegistration::managed(
+                    ProducerMode::Chained,
+                    "orders created",
+                ),
                 ..Options::valid()
             },
         ),
@@ -421,12 +430,12 @@ async fn a_lazy_setup_refuses_an_unprepared_type_without_a_broker_call() {
 /// the builder prints which of those are set and the context's subject id.
 #[tokio::test]
 async fn each_outbox_type_prints_no_context_or_connection() {
-    let builder = OutboxSetup::builder()
+    let builder = TxProducerSetup::builder()
         .broker(no_broker())
         .security_context(SecurityContext::anonymous())
         .source("order-service");
     let managed = Options {
-        registration: OutboxRegistration::managed(ProducerMode::Chained, "orders"),
+        registration: TxProducerRegistration::managed(ProducerMode::Chained, "orders"),
         ..Options::valid()
     };
     let db = sqlite_db(&next_dsn()).await;
@@ -434,7 +443,7 @@ async fn each_outbox_type_prints_no_context_or_connection() {
     let setup_text = format!("{registered:?}");
     let (_queue_builder, binder) = registered.register(Outbox::builder(db.clone()));
     let started = Options {
-        registration: OutboxRegistration::managed(ProducerMode::Chained, "orders"),
+        registration: TxProducerRegistration::managed(ProducerMode::Chained, "orders"),
         ..Options::valid()
     }
     .build_over(db.clone())
@@ -447,7 +456,7 @@ async fn each_outbox_type_prints_no_context_or_connection() {
     assert_eq!(
         format!("{builder:?}"),
         format!(
-            "OutboxSetupBuilder {{ broker: set, db: unset, security_context: Some({}), \
+            "TxProducerSetupBuilder {{ broker: set, db: unset, security_context: Some({}), \
              source: Some(\"order-service\"), registration: None, topics: [], \
              event_type_patterns: [], queue: None, partitions: None, client_agent: None, \
              lazy_schema_loading: false }}",
@@ -456,19 +465,19 @@ async fn each_outbox_type_prints_no_context_or_connection() {
     );
     assert_eq!(
         setup_text,
-        "OutboxSetup { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
+        "TxProducerSetup { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
     );
     assert_eq!(
         format!("{binder:?}"),
-        "OutboxBinder { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
+        "TxProducerBinder { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
     );
     assert_eq!(
         format!("{started:?}"),
-        "OutboxProducerHandle { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
+        "TxProducerHandle { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
     );
     assert_eq!(
         format!("{:?}", started.producer()),
-        "OutboxProducer { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
+        "TxProducer { queue: \"orders-events\", partitions: 4, mode: Chained, .. }"
     );
     started.stop().await;
 }

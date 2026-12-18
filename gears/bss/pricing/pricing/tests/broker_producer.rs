@@ -1,4 +1,4 @@
-//! With an `EventBrokerApi` in the `ClientHub`, pricing binds the broker SDK's `OutboxSetup`
+//! With an `EventBrokerApi` in the `ClientHub`, pricing binds the broker SDK's `TxProducerSetup`
 //! producer to its outbox queue (D-400, Products' pattern): committed events reach the broker, an
 //! interrupted dispatch is retried from the durable envelope, and a rolled-back transaction
 //! delivers nothing.

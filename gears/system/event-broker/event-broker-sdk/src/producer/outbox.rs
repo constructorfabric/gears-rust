@@ -206,7 +206,7 @@ impl ProducerOutboxEnvelope {
     }
 }
 
-/// The queue name the `OutboxSetup::process_outbox_payload*_for_test` hooks
+/// The queue name the `TxProducerSetup::process_outbox_payload*_for_test` hooks
 /// drain as.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]

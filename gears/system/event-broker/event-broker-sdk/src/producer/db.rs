@@ -21,7 +21,7 @@ use super::registration::{
     NewRegistration, ProducerRegistration, ProducerRegistrationStore, RegistrationSlot, Replaced,
 };
 use super::schema_cache::ProducerSchemaCache;
-use super::types::{OutboxRegistration, ValidationTiming};
+use super::types::{TxProducerRegistration, ValidationTiming};
 
 /// One slot's registration: set once per process, by whichever drain first
 /// resolves the slot, and swapped whole when the slot's id is replaced.
@@ -34,8 +34,8 @@ type SlotLock = Arc<AsyncMutex<()>>;
 type DbProducerBuilderState<Broker, Db, Ctx, Source, Registration, Topics, Patterns> =
     PhantomData<(Broker, Db, Ctx, Source, Registration, Topics, Patterns)>;
 
-/// Builds the [`DbProducer`] an [`OutboxSetup`](super::OutboxSetup) runs on.
-/// Checks none of its values: `OutboxSetupBuilder::build` checks each one
+/// Builds the [`DbProducer`] a [`TxProducerSetup`](super::TxProducerSetup) runs on.
+/// Checks none of its values: `TxProducerSetupBuilder::build` checks each one
 /// before it builds this.
 pub(crate) struct DbProducerBuilder<
     Broker = Missing,
@@ -51,7 +51,7 @@ pub(crate) struct DbProducerBuilder<
     ctx: Option<SecurityContext>,
     source: Option<String>,
     client_agent: String,
-    registration: Option<OutboxRegistration>,
+    registration: Option<TxProducerRegistration>,
     topics: Vec<String>,
     event_type_patterns: Vec<String>,
     validation_timing: ValidationTiming,
@@ -117,7 +117,7 @@ impl<B, Db, C, S, R, T, P> DbProducerBuilder<B, Db, C, S, R, T, P> {
 
     pub(crate) fn registration(
         mut self,
-        registration: OutboxRegistration,
+        registration: TxProducerRegistration,
     ) -> DbProducerBuilder<B, Db, C, S, Has, T, P> {
         self.registration = Some(registration);
         self.into_state()
@@ -199,7 +199,7 @@ impl DbProducerBuilder<Has, Has, Has, Has, Has, Has, Has> {
         // Partition ids are registered as their partitions first drain; what
         // is already stored has to agree with this configuration, since a
         // producer id's mode never changes (ADR-0004).
-        if let OutboxRegistration::Managed(managed) = &registration {
+        if let TxProducerRegistration::Managed(managed) = &registration {
             for stored in registration_store.load_all(managed.key()).await? {
                 stored.validate_matches(managed, &self.client_agent)?;
             }
@@ -235,7 +235,7 @@ pub(crate) struct DbProducer {
     /// The `source` stamped on every enqueued event.
     source: String,
     /// How the producer is known to the broker.
-    pub(crate) registration: OutboxRegistration,
+    pub(crate) registration: TxProducerRegistration,
     /// Sent when a partition's id is registered on its first drain, and
     /// stamped on every envelope as its diagnostic client agent.
     client_agent: String,
@@ -265,8 +265,8 @@ impl DbProducer {
     }
 
     /// Prepares every event type the declared patterns match, and the
-    /// declared topics, as
-    /// [`OutboxSetup::prepare_all_event_types`](super::OutboxSetup::prepare_all_event_types)
+    /// declared topics, as `TxProducerSetup`'s
+    /// [`prepare_all_event_types`](super::TxProducerSetup::prepare_all_event_types)
     /// does, with its errors.
     pub(crate) async fn prepare_all(&self) -> Result<(), EventBrokerError> {
         self.cache
@@ -335,7 +335,7 @@ impl DbProducer {
         &self,
         operation: &str,
     ) -> Result<Vec<ProducerRegistration>, EventBrokerError> {
-        let OutboxRegistration::Managed(managed) = &self.registration else {
+        let TxProducerRegistration::Managed(managed) = &self.registration else {
             return Err(EventBrokerError::Internal(format!(
                 "{operation} called on a stateless producer"
             )));
@@ -356,7 +356,7 @@ impl DbProducer {
         queue: &str,
         partition: i64,
     ) -> Result<ProducerId, EventBrokerError> {
-        let OutboxRegistration::Managed(managed) = &self.registration else {
+        let TxProducerRegistration::Managed(managed) = &self.registration else {
             return Err(EventBrokerError::Internal(
                 "a stateless producer has no producer id".to_owned(),
             ));
@@ -494,7 +494,7 @@ impl DbProducer {
         partition: i64,
         rejected: ProducerId,
     ) -> Result<(), EventBrokerError> {
-        let OutboxRegistration::Managed(managed) = &self.registration else {
+        let TxProducerRegistration::Managed(managed) = &self.registration else {
             return Ok(());
         };
         let slot = RegistrationSlot {

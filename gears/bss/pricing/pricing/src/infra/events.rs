@@ -51,8 +51,8 @@ const CONTENT_TYPE: &str =
 /// Where an event is enqueued: the broker SDK's producer outbox, or the holding queue.
 #[derive(Clone)]
 pub enum EventSink {
-    /// The bound `OutboxProducer`: its envelope, its processor.
-    Broker(Box<event_broker_sdk::OutboxProducer>),
+    /// The bound `TxProducer`: its envelope, its processor.
+    Broker(Box<event_broker_sdk::TxProducer>),
     /// The interim envelope on pricing's queue, held by [`PendingProducer`].
     Interim(std::sync::Arc<toolkit_db::outbox::Outbox>),
 }

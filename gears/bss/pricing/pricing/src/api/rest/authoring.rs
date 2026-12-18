@@ -86,7 +86,7 @@ pub struct AuthoringState {
 }
 /// The running outbox processor: the broker SDK's producer, or the holding one.
 enum Pipeline {
-    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
+    Broker(Box<event_broker_sdk::TxProducerHandle>),
     Interim(toolkit_db::outbox::OutboxHandle),
 }
 impl AuthoringState {
@@ -96,7 +96,7 @@ impl AuthoringState {
         self.clock.now().date()
     }
     /// Attach the durable event queue to the runtime database. With an `EventBrokerApi` in
-    /// the hub its processor is the broker SDK's `OutboxSetup` producer; without one it holds every
+    /// the hub its processor is the broker SDK's `TxProducer`; without one it holds every
     /// envelope and reports nothing delivered.
     /// # Errors
     /// Fails initialization if a present broker refuses the producer or the queue cannot start.

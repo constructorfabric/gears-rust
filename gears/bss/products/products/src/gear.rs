@@ -164,7 +164,7 @@ impl BssProductsGear {
 /// Owns the running outbox pipeline until shutdown.
 pub enum OutboxLifetime {
     /// Broker SDK pipeline.
-    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
+    Broker(Box<event_broker_sdk::TxProducerHandle>),
     /// Holding pipeline when no broker is registered.
     Interim(toolkit_db::outbox::OutboxHandle),
 }
@@ -192,7 +192,7 @@ impl toolkit::contracts::DatabaseCapability for BssProductsGear {
 
         // The producer's own registration table, appended for the same reason
         // and on the same terms: the SDK owns it, this chain does not declare
-        // it, and the SDK requires it run *before* an `OutboxSetup` is
+        // it, and the SDK requires it run *before* a `TxProducerSetup` is
         // built. Appended unconditionally rather than only where a broker
         // is configured — a migration set that varies with runtime wiring gives
         // two deployments two different schemas, and the cost here is **one**
