@@ -17,7 +17,8 @@ The `cf-gears-construct-sdk` crate provides:
   schemas are committed under `schemas/`; a test fails when they drift (run it
   with `UPDATE_SCHEMAS=1` after an intended change). The rules a generated schema
   cannot carry are in `gts::check_type_rules`: the screen text's `version` is
-  the SHA-256 digest of its `text` and ends its `provenance`, and the fact
+  the SHA-256 digest of its `text` and ends its `provenance`, which starts with
+  the record's `subject_id` in lower case, and the fact
   candidate's `provenance` and `version` are derived as
   `docs/fact-candidate-identity.md` specifies.
 - The profile schema (`linked_schema`) — the node kinds and link kinds of a person's profile, one GTS graph type each

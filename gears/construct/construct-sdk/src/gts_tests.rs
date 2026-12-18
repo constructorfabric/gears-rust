@@ -286,8 +286,7 @@ fn every_field_takes_the_value_form_its_kind_says() {
 
 #[test]
 fn the_type_rules_apply_only_to_the_fact_candidate_and_the_screen_text() {
-    let record =
-        json!({ "provenance": "not a digest", "version": "v1", "payload": { "value": 1 } });
+    let record = json!({ "subject_id": SCREEN_TEXT_SUBJECT, "provenance": "not a digest", "version": "v1", "payload": { "value": 1 } });
     assert_eq!(check_type_rules(CHAT_MESSAGE_TYPE, &record), Ok(()));
     assert_eq!(check_type_rules(RECORD_BASE_TYPE, &record), Ok(()));
     for (type_id, place) in [
@@ -309,16 +308,20 @@ fn the_type_rules_apply_only_to_the_fact_candidate_and_the_screen_text() {
 const SCREEN_TEXT_VERSION: &str =
     "sha256:92fa008557a7ca9b2b2e2343af689236d78264b9cf21b7c8d410106cd43aee32";
 
+/// The person who saw the screen text.
+const SCREEN_TEXT_SUBJECT: &str = "5d1f2c3a-8b4e-4c6d-9a1b-2c3d4e5f6a7b";
+
 #[test]
-fn a_screen_text_version_is_the_digest_of_its_text_and_ends_its_provenance() {
+fn a_screen_text_provenance_is_its_subject_a_window_and_its_version_the_digest_of_its_text() {
     let screen_text = |provenance: &str, version: &str| {
         json!({
+            "subject_id": SCREEN_TEXT_SUBJECT,
             "provenance": provenance,
             "version": version,
             "payload": { "application": "Slack", "title": "", "text": "Dana, could you review the script?" }
         })
     };
-    let window = format!("screen/8f2c41d0/{SCREEN_TEXT_VERSION}");
+    let window = format!("{SCREEN_TEXT_SUBJECT}/screen/8f2c41d0/{SCREEN_TEXT_VERSION}");
     assert_eq!(
         check_type_rules(SCREEN_TEXT_TYPE, &screen_text(&window, SCREEN_TEXT_VERSION)),
         Ok(())
@@ -329,14 +332,33 @@ fn a_screen_text_version_is_the_digest_of_its_text_and_ends_its_provenance() {
         (window.as_str(), other_digest.as_str(), "/version"),
         (window.as_str(), upper.as_str(), "/version"),
         (window.as_str(), "2026-09-10T09:20:05Z", "/version"),
-        ("screen/8f2c41d0", SCREEN_TEXT_VERSION, "/provenance"),
         (
-            &format!("/{SCREEN_TEXT_VERSION}"),
+            &format!("{SCREEN_TEXT_SUBJECT}/screen/8f2c41d0"),
             SCREEN_TEXT_VERSION,
             "/provenance",
         ),
         (
-            &format!("screen/8f2c41d0{SCREEN_TEXT_VERSION}"),
+            &format!("{SCREEN_TEXT_SUBJECT}//{SCREEN_TEXT_VERSION}"),
+            SCREEN_TEXT_VERSION,
+            "/provenance",
+        ),
+        (
+            &format!("{SCREEN_TEXT_SUBJECT}/screen/8f2c41d0{SCREEN_TEXT_VERSION}"),
+            SCREEN_TEXT_VERSION,
+            "/provenance",
+        ),
+        (
+            &format!("screen/8f2c41d0/{SCREEN_TEXT_VERSION}"),
+            SCREEN_TEXT_VERSION,
+            "/provenance",
+        ),
+        (
+            &format!("9e8d7c6b-8b4e-4c6d-9a1b-2c3d4e5f6a7b/screen/8f2c41d0/{SCREEN_TEXT_VERSION}"),
+            SCREEN_TEXT_VERSION,
+            "/provenance",
+        ),
+        (
+            &format!("{SCREEN_TEXT_SUBJECT}screen/8f2c41d0/{SCREEN_TEXT_VERSION}"),
             SCREEN_TEXT_VERSION,
             "/provenance",
         ),
@@ -348,6 +370,49 @@ fn a_screen_text_version_is_the_digest_of_its_text_and_ends_its_provenance() {
                 rule: TypeRule::Pattern
             }),
             "{provenance} {version}"
+        );
+    }
+}
+
+#[test]
+fn a_screen_text_provenance_starts_with_its_subject_in_lower_case() {
+    let window = format!("{SCREEN_TEXT_SUBJECT}/screen/8f2c41d0/{SCREEN_TEXT_VERSION}");
+    let with_subject = |subject: Value, provenance: &str| {
+        json!({
+            "subject_id": subject,
+            "provenance": provenance,
+            "version": SCREEN_TEXT_VERSION,
+            "payload": { "application": "Slack", "title": "", "text": "Dana, could you review the script?" }
+        })
+    };
+    let upper = SCREEN_TEXT_SUBJECT.to_uppercase();
+
+    assert_eq!(
+        check_type_rules(SCREEN_TEXT_TYPE, &with_subject(json!(upper), &window)),
+        Ok(())
+    );
+    for (subject, provenance, place, rule) in [
+        (
+            json!(upper),
+            format!("{upper}/screen/8f2c41d0/{SCREEN_TEXT_VERSION}"),
+            "/provenance",
+            TypeRule::Pattern,
+        ),
+        (Value::Null, window, "/subject_id", TypeRule::Type),
+        (
+            json!(""),
+            format!("/screen/8f2c41d0/{SCREEN_TEXT_VERSION}"),
+            "/subject_id",
+            TypeRule::Pattern,
+        ),
+    ] {
+        assert_eq!(
+            check_type_rules(SCREEN_TEXT_TYPE, &with_subject(subject, &provenance)),
+            Err(TypeRuleViolation {
+                place: place.to_owned(),
+                rule
+            }),
+            "{provenance}"
         );
     }
 }

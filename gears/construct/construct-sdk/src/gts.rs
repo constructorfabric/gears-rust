@@ -253,7 +253,7 @@ pub struct ChatMessageV1 {
     dir_path = "schemas",
     base = RecordV1,
     type_id = gts_id!("cf.connectors.core.record.v1~cf.construct.screen.text.v1~"),
-    description = "Text the person saw in a window on their computer, not words of their own. It can hold messages and comments of other people, a page, a document or a tracker issue. text is only what is new in the window since it was last read, so a window read again carries the lines it did not show before. application is the application the window belongs to, title the window's title, empty when it has none, and address the address of the browser tab when the window is a browser's: http or https, with no query and no fragment. The record's version is sha256: plus the 64 lower-case hex digits of the SHA-256 digest of the UTF-8 bytes of text. Its provenance is an opaque id or a hash of the window that the reader forms, never the window's title, address or text, then / and the version; it never holds the time of the read, so the same text read again from the same window is the same record. Intake checks the version and the end of the provenance, which this schema cannot express. The record's subject_id is always set: it is the person who saw the window.",
+    description = "Text the person saw in a window on their computer, not words of their own. It can hold messages and comments of other people, a page, a document or a tracker issue. text is only what is new in the window since it was last read, so a window read again carries the lines it did not show before. application is the application the window belongs to, title the window's title, empty when it has none, and address the address of the browser tab when the window is a browser's: http or https, with no query and no fragment. The record's version is sha256: plus the 64 lower-case hex digits of the SHA-256 digest of the UTF-8 bytes of text. Its provenance is the record's subject_id in lower case, then /, an opaque id or a hash of the window that the reader forms, never the window's title, address or text, then / and the version. The subject_id keeps apart two people who see the same text in a shared window. The provenance never holds the time of the read, so the same text read again from the same window is the same record. Intake checks the version and both ends of the provenance, which this schema cannot express. The record's subject_id is always set: it is the person who saw the window.",
     properties = "application,title,address,text",
     traits = about_a_person()
 )]
@@ -440,7 +440,7 @@ impl std::error::Error for TypeRuleViolation {}
 /// derives from, after the schema. The screen text's rules:
 ///
 /// - `version` is `sha256:` plus the 64 lower-case hex digits of the SHA-256 digest of the UTF-8 bytes of `text`;
-/// - `provenance` is a window part, then `/` and the `version`.
+/// - `subject_id` is set, and `provenance` is it in lower case, then `/`, a window part, `/` and the `version`.
 ///
 /// The fact candidate's rules:
 ///
@@ -473,18 +473,25 @@ fn broken(place: String, rule: TypeRule) -> Result<(), TypeRuleViolation> {
 }
 
 fn check_screen_text(record: &serde_json::Value) -> Result<(), TypeRuleViolation> {
+    let subject = match record["subject_id"].as_str() {
+        None => return broken("/subject_id".to_owned(), TypeRule::Type),
+        Some("") => return broken("/subject_id".to_owned(), TypeRule::Pattern),
+        Some(subject) => subject.to_ascii_lowercase(),
+    };
     let text = record["payload"]["text"].as_str().unwrap_or_default();
     let version = format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())));
     if record["version"].as_str() != Some(version.as_str()) {
         return broken("/version".to_owned(), TypeRule::Pattern);
     }
-    let ends_with_version = record["provenance"].as_str().is_some_and(|provenance| {
+    let subject_window_version = record["provenance"].as_str().is_some_and(|provenance| {
         provenance
-            .strip_suffix(version.as_str())
+            .strip_prefix(subject.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_suffix(version.as_str()))
             .and_then(|window| window.strip_suffix('/'))
             .is_some_and(|window| !window.is_empty())
     });
-    if !ends_with_version {
+    if !subject_window_version {
         return broken("/provenance".to_owned(), TypeRule::Pattern);
     }
     Ok(())
