@@ -6,6 +6,8 @@ decision and its rules are in
 [DESIGN.md](../docs/arch/toolkit-oop/DESIGN.md) (§3.9 TLS values, §4 Flight Control Composition). Chart mechanics
 are in [README.md](README.md).
 
+For a diagram of the certificate checks, see [How mTLS works in Gears](https://github.com/constructorfabric/gears-rust/blob/5b9e2af88f403a310a62fdd46d6759717e60f163/docs/arch/toolkit-oop/MTLS_EXPLAINED.md).
+
 Both modes are off by default, and a chart renders exactly as before until you switch them on.
 
 ## Who manages certificates in Gears 1.0?
