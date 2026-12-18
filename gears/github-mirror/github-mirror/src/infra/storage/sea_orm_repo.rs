@@ -2405,48 +2405,49 @@ async fn pull_request_delete_stale_in<C: DBRunner>(
     Ok(result.rows_affected)
 }
 
-async fn pull_request_upsert_in<C: DBRunner>(
+const PULL_REQUEST_LISTING_COLUMNS: [pull_requests::Column; 25] = [
+    pull_requests::Column::AuthorLogin,
+    pull_requests::Column::AuthorJson,
+    pull_requests::Column::AssigneesJson,
+    pull_requests::Column::LabelsJson,
+    pull_requests::Column::CommentsCount,
+    pull_requests::Column::Locked,
+    pull_requests::Column::RequestedReviewersJson,
+    pull_requests::Column::NodeId,
+    pull_requests::Column::RepoId,
+    pull_requests::Column::Number,
+    pull_requests::Column::Title,
+    pull_requests::Column::Body,
+    pull_requests::Column::State,
+    pull_requests::Column::Draft,
+    pull_requests::Column::Merged,
+    pull_requests::Column::HeadSha,
+    pull_requests::Column::BaseSha,
+    pull_requests::Column::CreatedAt,
+    pull_requests::Column::UpdatedAt,
+    pull_requests::Column::ClosedAt,
+    pull_requests::Column::MergedAt,
+    pull_requests::Column::HtmlUrl,
+    pull_requests::Column::HeadRef,
+    pull_requests::Column::BaseRef,
+    pull_requests::Column::ExtractedAt,
+];
+
+async fn write_pull_request_row_in<C: DBRunner>(
     conn: &C,
     scope: &AccessScope,
     tenant_id: Uuid,
-    record: PullRequestRecord,
-) -> Result<PullRequest, DomainError> {
+    record: &PullRequestRecord,
+    update_columns: impl IntoIterator<Item = pull_requests::Column>,
+) -> Result<(), DomainError> {
     let on_conflict = SecureOnConflict::<PullRequestEntity>::columns([
         pull_requests::Column::TenantId,
         pull_requests::Column::Id,
     ])
-    .update_columns([
-        pull_requests::Column::AuthorLogin,
-        pull_requests::Column::AuthorJson,
-        pull_requests::Column::AssigneesJson,
-        pull_requests::Column::LabelsJson,
-        pull_requests::Column::CommentsCount,
-        pull_requests::Column::Locked,
-        pull_requests::Column::RequestedReviewersJson,
-        pull_requests::Column::NodeId,
-        pull_requests::Column::RepoId,
-        pull_requests::Column::Number,
-        pull_requests::Column::Title,
-        pull_requests::Column::Body,
-        pull_requests::Column::State,
-        pull_requests::Column::Draft,
-        pull_requests::Column::Merged,
-        pull_requests::Column::HeadSha,
-        pull_requests::Column::BaseSha,
-        pull_requests::Column::LinesAdded,
-        pull_requests::Column::LinesRemoved,
-        pull_requests::Column::CreatedAt,
-        pull_requests::Column::UpdatedAt,
-        pull_requests::Column::ClosedAt,
-        pull_requests::Column::MergedAt,
-        pull_requests::Column::HtmlUrl,
-        pull_requests::Column::HeadRef,
-        pull_requests::Column::BaseRef,
-        pull_requests::Column::ExtractedAt,
-    ])
+    .update_columns(update_columns)
     .map_err(map_scope_error)?;
 
-    let model = pull_request_active_model(tenant_id, &record);
+    let model = pull_request_active_model(tenant_id, record);
     PullRequestEntity::insert(model.clone())
         .secure()
         .scope_with_model(scope, &model)
@@ -2455,6 +2456,42 @@ async fn pull_request_upsert_in<C: DBRunner>(
         .exec(conn)
         .await
         .map_err(map_scope_error)?;
+    Ok(())
+}
+
+async fn pull_request_listing_upsert_in<C: DBRunner>(
+    conn: &C,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    record: PullRequestRecord,
+) -> Result<(), DomainError> {
+    write_pull_request_row_in(
+        conn,
+        scope,
+        tenant_id,
+        &record,
+        PULL_REQUEST_LISTING_COLUMNS,
+    )
+    .await
+}
+
+async fn pull_request_upsert_in<C: DBRunner>(
+    conn: &C,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    record: PullRequestRecord,
+) -> Result<PullRequest, DomainError> {
+    write_pull_request_row_in(
+        conn,
+        scope,
+        tenant_id,
+        &record,
+        PULL_REQUEST_LISTING_COLUMNS.into_iter().chain([
+            pull_requests::Column::LinesAdded,
+            pull_requests::Column::LinesRemoved,
+        ]),
+    )
+    .await?;
 
     let row = StoredRow::new(record.repo_id, record.number);
     Ok(PullRequest {
@@ -2605,31 +2642,32 @@ async fn commit_delete_stale_in<C: DBRunner>(
     Ok(result.rows_affected)
 }
 
-async fn commit_upsert_in<C: DBRunner>(
+const COMMIT_LISTING_COLUMNS: [commits::Column; 7] = [
+    commits::Column::Message,
+    commits::Column::AuthorLogin,
+    commits::Column::CommitterLogin,
+    commits::Column::AuthoredAt,
+    commits::Column::CommittedAt,
+    commits::Column::HtmlUrl,
+    commits::Column::ExtractedAt,
+];
+
+async fn write_commit_row_in<C: DBRunner>(
     conn: &C,
     scope: &AccessScope,
     tenant_id: Uuid,
-    record: CommitRecord,
-) -> Result<Commit, DomainError> {
+    record: &CommitRecord,
+    update_columns: impl IntoIterator<Item = commits::Column>,
+) -> Result<(), DomainError> {
     let on_conflict = SecureOnConflict::<CommitEntity>::columns([
         commits::Column::TenantId,
         commits::Column::RepoId,
         commits::Column::Sha,
     ])
-    .update_columns([
-        commits::Column::Message,
-        commits::Column::AuthorLogin,
-        commits::Column::CommitterLogin,
-        commits::Column::AuthoredAt,
-        commits::Column::CommittedAt,
-        commits::Column::Additions,
-        commits::Column::Deletions,
-        commits::Column::HtmlUrl,
-        commits::Column::ExtractedAt,
-    ])
+    .update_columns(update_columns)
     .map_err(map_scope_error)?;
 
-    let model = commit_active_model(tenant_id, &record);
+    let model = commit_active_model(tenant_id, record);
     CommitEntity::insert(model.clone())
         .secure()
         .scope_with_model(scope, &model)
@@ -2638,6 +2676,34 @@ async fn commit_upsert_in<C: DBRunner>(
         .exec(conn)
         .await
         .map_err(map_scope_error)?;
+    Ok(())
+}
+
+async fn commit_listing_upsert_in<C: DBRunner>(
+    conn: &C,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    record: CommitRecord,
+) -> Result<(), DomainError> {
+    write_commit_row_in(conn, scope, tenant_id, &record, COMMIT_LISTING_COLUMNS).await
+}
+
+async fn commit_upsert_in<C: DBRunner>(
+    conn: &C,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    record: CommitRecord,
+) -> Result<Commit, DomainError> {
+    write_commit_row_in(
+        conn,
+        scope,
+        tenant_id,
+        &record,
+        COMMIT_LISTING_COLUMNS
+            .into_iter()
+            .chain([commits::Column::Additions, commits::Column::Deletions]),
+    )
+    .await?;
 
     Ok(Commit {
         repo_id: record.repo_id,
@@ -5255,7 +5321,7 @@ impl SyncWriter for SeaOrmSyncWriter {
                         tx,
                         &scope,
                         tenant_id,
-                        pull_request_upsert_in,
+                        pull_request_listing_upsert_in,
                         listing.pull_requests
                     );
                     sync_table!(
@@ -5336,7 +5402,13 @@ impl SyncWriter for SeaOrmSyncWriter {
             .db()
             .transaction_ref_mapped(move |tx| {
                 Box::pin(async move {
-                    sync_table!(tx, &scope, tenant_id, commit_upsert_in, listing.commits);
+                    sync_table!(
+                        tx,
+                        &scope,
+                        tenant_id,
+                        commit_listing_upsert_in,
+                        listing.commits
+                    );
                     sync_table!(
                         tx,
                         &scope,

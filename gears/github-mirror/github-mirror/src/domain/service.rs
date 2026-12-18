@@ -4525,7 +4525,7 @@ impl Service {
             .await?;
         let id = Uuid::new_v4();
         let now = now_rfc3339();
-        let session = SyncSessionRecord {
+        let mut session = SyncSessionRecord {
             id,
             repo_full_name: format!("{owner}/{name}"),
             repo_id: None,
@@ -4585,6 +4585,8 @@ impl Service {
                     key.1
                 )));
             }
+            session.created_at = now_rfc3339();
+            session.updated_at = Some(session.created_at.clone());
             self.sync_sessions
                 .upsert(scope, tenant_id, session.clone())
                 .await?;

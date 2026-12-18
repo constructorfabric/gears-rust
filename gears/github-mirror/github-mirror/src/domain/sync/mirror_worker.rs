@@ -530,7 +530,7 @@ impl MirrorWorker {
                 .await?;
             high = high.max(open_high);
         }
-        self.walk_issue_comments(ctx, stop_at, &start, &mut stage_etags)
+        self.walk_issue_comments(ctx, updated_after, &start, &mut stage_etags)
             .await?;
         self.walk_issue_events(ctx, stop_at, &start, &mut stage_etags)
             .await?;
@@ -779,7 +779,7 @@ impl MirrorWorker {
                 .await?;
             high = high.max(open_high);
         }
-        self.walk_pull_comments(ctx, stop_at, &start, &mut stage_etags)
+        self.walk_pull_comments(ctx, updated_after, &start, &mut stage_etags)
             .await?;
 
         if !ctx.cancel.is_cancelled() && self.moves_watermarks() {
@@ -834,14 +834,13 @@ impl MirrorWorker {
                 high = high_water(&seen, high);
 
                 let candidates = pull_candidates(&listing.pull_requests, start.updated_after);
-                self.seed_refinements(ctx, Entity::PullRequest, candidates)
-                    .await?;
-
                 run.absorb_contributors(std::mem::take(&mut listing.contributors));
                 let pulls = count(&listing.pull_requests);
                 let last_page = listing.swept_to_end;
                 self.writer
                     .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
+                    .await?;
+                self.seed_refinements(ctx, Entity::PullRequest, candidates)
                     .await?;
                 run.tally(|s| s.pull_requests_synced += pulls);
                 if last_page {
@@ -1163,22 +1162,24 @@ impl MirrorWorker {
         let repo_id = run.repo_id()?;
         let with_ci = run.options.scope.collection.actions == CollectionMode::All;
         run.mark_complete(&listing.complete);
+        listing
+            .commits
+            .retain(|commit| swept.insert(commit.sha.clone()));
         let candidates: Vec<RefinementCandidate> = listing
             .commits
             .iter()
-            .filter(|commit| swept.insert(commit.sha.clone()))
             .map(|commit| RefinementCandidate {
                 entity_id: commit.sha.clone(),
                 inputs: commit_inputs(commit, with_ci),
                 priority: TaskPriority::NORMAL,
             })
             .collect();
-        self.seed_refinements(ctx, Entity::Commit, candidates)
-            .await?;
         run.absorb_contributors(std::mem::take(&mut listing.contributors));
         let (commits, comments) = (count(&listing.commits), count(&listing.commit_comments));
         self.writer
             .write_commit_listing(&run.scope, run.tenant_id, repo_id, listing)
+            .await?;
+        self.seed_refinements(ctx, Entity::Commit, candidates)
             .await?;
         run.tally(|s| {
             s.commits_synced += commits;
