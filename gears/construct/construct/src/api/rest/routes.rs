@@ -469,6 +469,7 @@ pub fn register_record_forget_route(
     openapi: &dyn OpenApiRegistry,
     svc: Arc<ConcreteRecordForget>,
 ) -> Router {
+    // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-send
     let forget = OperationBuilder::post(RECORD_FORGET_PATH)
         .operation_id("construct.forget_records")
         .summary("Forget records the connector sent")
@@ -485,7 +486,8 @@ pub fn register_record_forget_route(
              states again after the first goes with the first. A record still waiting to be processed when the \
              call answers can store its facts afterwards. Answers 200 with how many facts were removed, how many \
              stay without the records, and how many stay under review; 503 when a write fails or may have landed, \
-             a link that should go included, and then the identities stay, so a repeat finishes the work.",
+             a link that should go included, and then the identities of that subject and of the later ones stay, so a \
+             repeat finishes the work.",
         )
         .tag("Records")
         .authenticated()
@@ -502,6 +504,7 @@ pub fn register_record_forget_route(
         .error_422(openapi)
         .error_503(openapi)
         .register(Router::new(), openapi);
+    // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-send
 
     router.merge(not_stored(forget)).layer(Extension(svc))
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use super::deletion::DeletionEvent;
 use super::error::DomainError;
 use super::plan::{Change, NodeKey, Origin};
 use super::planner::processing::PlanWriter;
@@ -17,8 +18,8 @@ use super::record_forget::{
 use super::record_intake::{IdentityParts, RecordKey};
 use super::subject_settings::SubjectKey;
 use crate::test_support::{
-    AllowResolver, DenyResolver, FailingWriter, ForgettingConnector, LandsThenFails, context_of,
-    stored_fact,
+    AllowResolver, DenyResolver, FailingWriter, ForgettingConnector, LandsThenFails,
+    RecordingResolver, context_of, stored_fact,
 };
 
 fn record(provenance: &str) -> SourceRecord {
@@ -300,13 +301,81 @@ async fn a_connector_forgets_its_record_in_one_write_and_its_identity_goes() {
     assert_eq!(
         *connector.ids.0.lock().unwrap(),
         [(
-            connector.tenant,
+            connector.key(),
             vec![RecordKey::of(IdentityParts {
                 connector: &connector_id,
                 provenance: "msg-1",
                 version: "v1",
             })]
         )]
+    );
+    assert_eq!(
+        connector.events.taken(),
+        [DeletionEvent::RecordsForgotten {
+            tenant_id: connector.tenant,
+            subject_id: connector.subject,
+            connector: connector.connector,
+            removed: 1,
+            kept: 1,
+            under_review: 0,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_forget_asks_the_policy_service_to_forget_records_of_the_named_tenant() {
+    let connector = ForgettingConnector::new();
+    let resolver = Arc::new(RecordingResolver::default());
+
+    connector
+        .forget(resolver.clone(), &[connector.msg_1()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *resolver.asked.lock().unwrap(),
+        [(
+            "gts.cf.connectors.core.record.v1~".to_owned(),
+            "forget".to_owned(),
+            Some(connector.tenant),
+            Some(connector.tenant.to_string()),
+        )],
+        "one permission check, for the named tenant"
+    );
+}
+
+#[tokio::test]
+async fn a_forget_whose_identities_cannot_go_still_logs_what_it_wrote() {
+    let connector = ForgettingConnector::new();
+    connector
+        .ids
+        .1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let forgotten = connector
+        .forget(Arc::new(AllowResolver), &[connector.msg_1()])
+        .await;
+
+    assert!(
+        matches!(forgotten, Err(DomainError::Unavailable(_))),
+        "{forgotten:?}"
+    );
+    assert_eq!(connector.writer.plans().len(), 1, "the facts are written");
+    assert!(
+        connector.ids.0.lock().unwrap().is_empty(),
+        "the identity stays"
+    );
+    assert_eq!(
+        connector.events.taken(),
+        [DeletionEvent::RecordsForgotten {
+            tenant_id: connector.tenant,
+            subject_id: connector.subject,
+            connector: connector.connector,
+            removed: 1,
+            kept: 1,
+            under_review: 0,
+        }],
+        "the written forget is logged"
     );
 }
 
@@ -389,7 +458,7 @@ async fn a_record_at_the_longest_provenance_and_version_is_forgotten() {
     assert_eq!(
         *connector.ids.0.lock().unwrap(),
         [(
-            connector.tenant,
+            connector.key(),
             vec![RecordKey::of(IdentityParts {
                 connector: &connector_id,
                 provenance: &longest.provenance,
@@ -467,6 +536,11 @@ async fn a_failed_write_is_never_taken_as_written_and_a_repeat_finishes_the_forg
     assert_eq!(identities_after_failures, 0, "the identity stays");
     assert!(repeated.is_ok(), "{repeated:?}");
     assert_eq!(connector.ids.0.lock().unwrap().len(), 1);
+    assert_eq!(
+        connector.events.taken().len(),
+        1,
+        "only the forget that finished is logged"
+    );
 }
 
 #[tokio::test]

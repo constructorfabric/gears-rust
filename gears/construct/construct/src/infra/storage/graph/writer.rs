@@ -607,6 +607,7 @@ fn side_writes(
                 .filter_map(|key| forgotten_node(free(key)?, forgotten)),
         )
         .collect();
+    // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-links
     let unlinks = stored
         .links
         .iter()
@@ -618,6 +619,7 @@ fn side_writes(
         })
         .map(|held| held.edge_key.clone())
         .collect();
+    // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-links
     (nodes, unlinks)
 }
 

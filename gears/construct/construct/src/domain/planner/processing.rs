@@ -14,7 +14,7 @@ use crate::domain::admission::{Admission, AdmissionOutcome};
 use crate::domain::deletion::ProfileGenerations;
 use crate::domain::error::DomainError;
 use crate::domain::plan::{Change, NodeKey, Plan};
-use crate::domain::profile::{Candidate, Profile, owned_by, ownership};
+use crate::domain::profile::{Candidate, Fact, Profile, owned_by, ownership};
 use crate::domain::profile_writes::{WRITE_BUDGET, WRITER_LIMIT};
 use crate::domain::record_intake::{
     DropEvent, DropReason, DropStage, IntakeEvents, ReceivedRecord, RecordKey,
@@ -278,7 +278,19 @@ enum Run {
     Conflict,
     /// A plan that only names held facts again lost a write conflict; it is written again on a new read, without
     /// the model.
-    RestateConflict(Box<Plan>),
+    RestateConflict(Box<Restating>),
+}
+
+/// A plan that only names held facts again, with those facts as the planner read them.
+struct Restating {
+    plan: Plan,
+    held: Vec<Fact>,
+}
+
+/// The facts and the candidates the planner read.
+struct Held {
+    facts: Vec<Fact>,
+    candidates: Vec<Candidate>,
 }
 
 impl Processing {
@@ -359,45 +371,71 @@ impl Processing {
             .for_tenant(record.tenant_id)
             .await
             .map_err(|_| Failure::NoContext)?;
-        let mut restating: Option<Box<Plan>> = None;
+        let mut restating: Option<Box<Restating>> = None;
         for _ in 0..=self.max_reruns {
             let run = match restating.take() {
-                Some(plan) => self.restate_again(&ctx, record, plan).await?,
+                Some(restating) => {
+                    self.restate_again(&ctx, &scope, record, subject_id, *restating)
+                        .await?
+                }
                 None => self.run(&ctx, &scope, record, subject_id).await?,
             };
             match run {
                 Run::Done => return Ok(()),
                 Run::Conflict => {}
-                Run::RestateConflict(plan) => restating = Some(plan),
+                Run::RestateConflict(again) => restating = Some(again),
             }
         }
         Err(Failure::RerunLimit)
     }
 
-    /// Writes `plan`, which only names held facts again, on a new read of the profile: only the facts it named
-    /// that are still there, and nothing when none is.
+    /// Writes a plan that only names held facts again on a new read of the profile, without the model: only the
+    /// facts it named that still hold the value the planner read and are not under review, through the erasure
+    /// check and Admission as the first write; nothing when none is left.
     async fn restate_again(
         &self,
         ctx: &SecurityContext,
+        scope: &AccessScope,
         record: &ReceivedRecord,
-        mut plan: Box<Plan>,
+        subject_id: Uuid,
+        Restating { mut plan, held }: Restating,
     ) -> Result<Run, Failure> {
         let profile = self
             .ports
             .profiles
-            .read(ctx, record.tenant_id, plan.subject_id)
+            .read(ctx, record.tenant_id, subject_id)
             .await
             .map_err(|_| Failure::ProfileRead)?;
         plan.profile_version = profile.version;
-        plan.restated
-            .retain(|key| profile.facts.iter().any(|fact| &fact.node_key == key));
+        // @cpt-begin:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-bear-out
+        plan.restated.retain(|key| {
+            let read = |facts: &[Fact]| {
+                facts
+                    .iter()
+                    .find(|fact| &fact.node_key == key)
+                    .map(|fact| (fact.property.clone(), fact.value.clone()))
+            };
+            read(&profile.facts).is_some_and(|now| read(&held) == Some(now))
+        });
         if plan.stores_nothing() {
             return Ok(Run::Done);
         }
-        match self.write(ctx, &plan).await.map_err(|_| Failure::Write)? {
-            Written::Stored => Ok(Run::Done),
-            Written::Conflict => Ok(Run::RestateConflict(plan)),
+        let owners = ownership(&profile.facts);
+        self.skip_under_review(scope, &mut plan, &owners)
+            .await
+            .map_err(|_| Failure::ReviewRead)?;
+        if plan.stores_nothing() {
+            return Ok(Run::Done);
         }
+        let held = Held {
+            facts: held,
+            candidates: profile.candidates,
+        };
+        let run = self
+            .admit_and_write(ctx, scope, record, subject_id, plan, &[], held)
+            .await;
+        // @cpt-end:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-bear-out
+        run
     }
 
     async fn run(
@@ -414,7 +452,10 @@ impl Processing {
             .await
             .map_err(|_| Failure::ProfileRead)?;
         let owners = ownership(&profile.facts);
-        let held = profile.candidates.clone();
+        let held = Held {
+            facts: profile.facts.clone(),
+            candidates: profile.candidates.clone(),
+        };
         let Some(mut plan) = self.planner.plan(ctx, record, profile).await else {
             return Ok(Run::Done);
         };
@@ -441,6 +482,26 @@ impl Processing {
         let Checked::Verdicts(verdicts) = self.checks.run(&plan).await else {
             return Ok(Run::Done);
         };
+        self.admit_and_write(ctx, scope, record, subject_id, plan, &verdicts, held)
+            .await
+    }
+
+    /// The erasure check, Admission and the write of `plan`; `held` is what the planner read: its candidates
+    /// gate what the plan adds, and its facts are kept for a restating plan that loses a conflict.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the record's context and the plan with what it was planned on"
+    )]
+    async fn admit_and_write(
+        &self,
+        ctx: &SecurityContext,
+        scope: &AccessScope,
+        record: &ReceivedRecord,
+        subject_id: Uuid,
+        plan: Plan,
+        verdicts: &[crate::domain::sensitive_data::Verdict],
+        held: Held,
+    ) -> Result<Run, Failure> {
         // @cpt-begin:cpt-cf-construct-algo-erasure-generation:p1:inst-generation-admit
         // A record taken before an erasure is never stored after it: once the
         // erasure moved the subject's generation on, the record is dropped,
@@ -461,7 +522,7 @@ impl Processing {
         }
         // @cpt-end:cpt-cf-construct-algo-erasure-generation:p1:inst-generation-admit
         let admitted = match self
-            .admit(ctx, scope, plan, &verdicts)
+            .admit(ctx, scope, plan, verdicts)
             .await
             .map_err(|_| Failure::AdmissionRead)?
         {
@@ -471,7 +532,7 @@ impl Processing {
         let mut admitted = admitted;
         self.hold(
             &mut admitted,
-            &held,
+            &held.candidates,
             &signal(&record.connector, RecordKey::of_record(record).as_str()),
         )
         .await
@@ -486,7 +547,10 @@ impl Processing {
         {
             Written::Stored => Ok(Run::Done),
             Written::Conflict if admitted.steps.is_empty() && admitted.candidates.is_none() => {
-                Ok(Run::RestateConflict(Box::new(admitted)))
+                Ok(Run::RestateConflict(Box::new(Restating {
+                    plan: admitted,
+                    held: held.facts,
+                })))
             }
             Written::Conflict => Ok(Run::Conflict),
         }

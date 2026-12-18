@@ -430,10 +430,12 @@ pub fn assemble_with(
     ));
     // @cpt-end:cpt-cf-construct-algo-admin-facts-wire:p2:inst-wire-admin-facts
 
+    let deletion_events = Arc::new(LogDeletionEvents);
     let record_forget = Arc::new(RecordForgetService::new(
         Arc::clone(&profile_writes),
         Arc::clone(&reviews) as _,
         Arc::clone(&deletion) as _,
+        Arc::clone(&deletion_events) as _,
         policy_enforcer.clone(),
     ));
 
@@ -441,7 +443,6 @@ pub fn assemble_with(
     // Erasure and retention run as Construct, so without a processing
     // identity an erasure is marked, serves nothing, and stays marked until
     // one is configured.
-    let deletion_events = Arc::new(LogDeletionEvents);
     // @cpt-begin:cpt-cf-construct-algo-retention-tenant-exit:p2:inst-exit-wire
     // A deleted tenant's exit runs as Construct too, and asks the tenant
     // resolver and graph storage's offboarding.

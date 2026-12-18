@@ -7,8 +7,8 @@ use tokio::time::Instant;
 
 use super::processing::{Changes, ManageDeadlines, Managed, NothingStored, Written};
 use super::test_data::{
-    AGENT, Answer, Chain, Profiles, SUBJECT, TENANT, Writer, adding_rust, done, node_key,
-    screen_text, tool_calls,
+    AGENT, Answer, Chain, LaterReads, Profiles, SUBJECT, TENANT, Writer, adding_rust, done,
+    node_key, screen_text, tool_calls,
 };
 use crate::domain::error::DomainError;
 use crate::domain::model_client::ModelError;
@@ -456,7 +456,7 @@ async fn a_record_that_only_names_facts_gone_since_a_conflict_writes_nothing_aga
     ));
     let chain = Chain {
         profiles: Arc::new(Profiles {
-            reads_with_facts: Some(1),
+            later: LaterReads::NoFacts,
             ..Profiles::default()
         }),
         ..Chain::new(
@@ -469,6 +469,80 @@ async fn a_record_that_only_names_facts_gone_since_a_conflict_writes_nothing_aga
 
     assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
     assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+/// Names Priya, fact 2, again, and the first write loses a conflict.
+fn restating_after_a_conflict(profiles: Profiles) -> Chain {
+    let names_again = Ok(tool_calls(
+        &[(
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+        )],
+        900,
+    ));
+    Chain {
+        profiles: Arc::new(profiles),
+        ..Chain::new(
+            vec![names_again, Ok(done(950))],
+            &[Ok(Written::Conflict), Ok(Written::Stored)],
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_a_fact_whose_value_changed_since_a_conflict_writes_nothing_again()
+{
+    let chain = restating_after_a_conflict(Profiles {
+        later: LaterReads::OtherValues,
+        ..Profiles::default()
+    });
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_a_fact_put_under_review_since_a_conflict_writes_nothing_again() {
+    let chain = restating_after_a_conflict(Profiles::default());
+    let reviews = Arc::clone(&chain.reviews);
+    *chain.profiles.between.lock().unwrap() = Some(Box::new(move || {
+        let mut fact = crate::test_support::stored_fact(
+            crate::domain::profile::Category::PERSON,
+            "person",
+            json!({ "name": "Priya Shah", "space": "work" }),
+            1,
+        );
+        fact.node_key = node_key(2);
+        reviews.open_on(
+            crate::domain::subject_settings::SubjectKey {
+                tenant_id: TENANT,
+                subject_id: SUBJECT,
+            },
+            &fact,
+        );
+    }));
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_again_is_dropped_after_a_conflict_when_an_erasure_ended_since()
+ {
+    let chain = restating_after_a_conflict(Profiles::default());
+    let generations = Arc::clone(&chain.generations);
+    *chain.profiles.between.lock().unwrap() = Some(Box::new(move || generations.erase()));
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+    assert_eq!(
+        chain.events.taken(),
+        dropped(DropStage::Admission, DropReason::ErasedSinceTaken)
+    );
 }
 
 #[tokio::test]
