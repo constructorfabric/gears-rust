@@ -312,7 +312,7 @@ impl std::fmt::Display for DecodeCategory {
 /// error comes from. Its text starts the error's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxRole {
-    /// The producer outbox of an `OutboxSetup` and its `OutboxProducer`.
+    /// The producer outbox of a `TxProducerSetup` and its `TxProducer`.
     Producer,
     /// A consumer's dead-letter outbox, `ConsumerDlqOutbox`.
     DeadLetter,
@@ -426,9 +426,9 @@ pub enum EventBrokerError {
     #[error("too many publishes wait on one topic of this producer (limit {limit})")]
     ProducerBusy { limit: usize },
 
-    /// An `OutboxProducer` was bound to a handle whose outbox has no queue of
+    /// A `TxProducer` was bound to a handle whose outbox has no queue of
     /// its name, or has it with fewer partitions than an event's partition:
-    /// bind the handle started from `OutboxSetup::register`'s builder. Nothing
+    /// bind the handle started from `TxProducerSetup::register`'s builder. Nothing
     /// was written. SDK-local: the broker never answers it.
     #[error("the outbox the producer is bound to has no queue {queue} with its partitions")]
     OutboxQueueMismatch { queue: String },
@@ -1017,7 +1017,7 @@ impl EventBrokerError {
     }
 }
 
-/// Maps the errors of the outbox an `OutboxProducer` writes to. A handle from
+/// Maps the errors of the outbox a `TxProducer` writes to. A handle from
 /// another outbox (no queue of the producer's name, or too few partitions) is
 /// [`EventBrokerError::OutboxQueueMismatch`]; anything else is
 /// [`EventBrokerError::Outbox`] of [`OutboxRole::Producer`], whose source is

@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use event_broker_sdk::{
     ConsumerError, Delivery, EventBrokerError, EventV1, GtsTypeId, HandlerOutcome,
-    LocalDbOffsetManager, OutboxProducer, Sequence, TxCommitHandle, TxEventHandler, gts_id,
+    LocalDbOffsetManager, Sequence, TxCommitHandle, TxEventHandler, TxProducer, gts_id,
 };
 use toolkit_db::{DBProvider, DbError};
 use uuid::Uuid;
@@ -23,8 +23,8 @@ pub struct ReportRequestHandler {
     db: DBProvider<ReportTransactionError>,
     /// The tenant whose requests this handler takes.
     tenant: Uuid,
-    /// This tenant's outbox queue.
-    outbox: OutboxProducer,
+    /// This tenant's producer, enqueuing to its outbox queue.
+    producer: TxProducer,
     replica: ReplicaId,
     /// Commits the offset of a request that can never become a report.
     skip: SkipUndecodable,
@@ -32,19 +32,19 @@ pub struct ReportRequestHandler {
 
 impl ReportRequestHandler {
     /// A handler of `tenant`'s requests that writes to `db` and enqueues its
-    /// results to `outbox`, naming itself `replica`.
+    /// results to `producer`, naming itself `replica`.
     #[must_use]
     pub fn new(
         db: DBProvider<ReportTransactionError>,
         tenant: Uuid,
-        outbox: OutboxProducer,
+        producer: TxProducer,
         replica: ReplicaId,
     ) -> Self {
         let skip = SkipUndecodable::new(db.clone());
         Self {
             db,
             tenant,
-            outbox,
+            producer,
             replica,
             skip,
         }
@@ -154,7 +154,7 @@ impl TxEventHandler<ReportRequestedV1, LocalDbOffsetManager> for ReportRequestHa
 
         // One transaction; `DBProvider::transaction` commits when the closure
         // returns `Ok`.
-        let outbox = self.outbox.clone();
+        let producer = self.producer.clone();
         let committed = self
             .db
             .transaction(move |tx| {
@@ -171,8 +171,8 @@ impl TxEventHandler<ReportRequestedV1, LocalDbOffsetManager> for ReportRequestHa
                     //    Enqueued last, so no earlier failure leaves a wake
                     //    behind; the first wake is discarded if the second
                     //    enqueue fails.
-                    let mut wake = outbox.enqueue(tx, ready).await?;
-                    match outbox.enqueue(tx, completed).await {
+                    let mut wake = producer.enqueue(tx, ready).await?;
+                    match producer.enqueue(tx, completed).await {
                         Ok(second) => wake += second,
                         Err(error) => {
                             wake.discard();

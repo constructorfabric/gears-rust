@@ -17,8 +17,8 @@ use event_broker_sdk::models::ResetScope;
 use event_broker_sdk::producer::IngestOutcome;
 use event_broker_sdk::producer::TEST_QUEUE;
 use event_broker_sdk::{
-    EventPayload, EventV1, GtsInstanceId, GtsTypeId, OutboxProducer, OutboxRegistration,
-    OutboxSetup, ProducerId, ProducerMode, Sequence,
+    EventPayload, EventV1, GtsInstanceId, GtsTypeId, ProducerId, ProducerMode, Sequence,
+    TxProducer, TxProducerRegistration, TxProducerSetup,
 };
 use gts::GtsSchema;
 use toolkit_db::outbox::{Outbox, Partitions, Wake};
@@ -145,12 +145,12 @@ async fn managed_registration_requires_producer_migrations() {
 async fn an_interim_row_written_like_products_drains_through_the_processor() {
     let (db, broker, harness) = fixture().await;
     let faulty = FaultInjectingBroker::new(Arc::clone(&broker));
-    let producer = OutboxSetup::builder()
+    let producer = TxProducerSetup::builder()
         .broker(faulty.clone() as Arc<dyn EventBrokerApi>)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::managed(
+        .registration(TxProducerRegistration::managed(
             ProducerMode::Monotonic,
             "order-service",
         ))
@@ -267,12 +267,12 @@ async fn an_interim_row_written_like_products_drains_through_the_processor() {
 async fn an_interim_row_written_like_pricing_drains_through_the_processor() {
     let (db, broker, harness) = fixture().await;
     let faulty = FaultInjectingBroker::new(Arc::clone(&broker));
-    let producer = OutboxSetup::builder()
+    let producer = TxProducerSetup::builder()
         .broker(faulty.clone() as Arc<dyn EventBrokerApi>)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("bss-pricing")
-        .registration(OutboxRegistration::managed(
+        .registration(TxProducerRegistration::managed(
             ProducerMode::Monotonic,
             "bss-pricing",
         ))
@@ -464,12 +464,12 @@ async fn the_event_types_declared_pointer_drives_the_outbox_partition() {
 #[tokio::test]
 async fn same_topic_partition_maps_to_same_outbox_partition() {
     let (db, broker, _harness) = fixture().await;
-    let producer = OutboxSetup::builder()
+    let producer = TxProducerSetup::builder()
         .broker(broker)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE])
         .queue(QUEUE, Partitions::of(8))
@@ -528,12 +528,12 @@ async fn outbox_processor_replaces_an_unknown_producer_while_draining() {
 #[tokio::test]
 async fn one_queue_can_carry_multiple_topics() {
     let (db, broker, _harness) = fixture().await;
-    let producer = OutboxSetup::builder()
+    let producer = TxProducerSetup::builder()
         .broker(broker)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([TOPIC, TOPIC2])
         .event_type_patterns(["gts.cf.core.events.event.v1~example.sdk.outbox.*"])
         .queue(QUEUE, Partitions::of(4))
@@ -760,12 +760,15 @@ async fn outbox_processor_treats_duplicate_as_ok() {
 async fn an_outbox_duplicate_ack_advances_the_chain() {
     let (db, broker, harness) = fixture().await;
     let faulty = FaultInjectingBroker::new(Arc::clone(&broker));
-    let producer_handle = OutboxSetup::builder()
+    let producer_handle = TxProducerSetup::builder()
         .broker(faulty.clone() as Arc<dyn EventBrokerApi>)
         .db(db.clone())
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::managed(ProducerMode::Chained, "orders"))
+        .registration(TxProducerRegistration::managed(
+            ProducerMode::Chained,
+            "orders",
+        ))
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE])
         .queue(QUEUE, Partitions::of(1))
@@ -1139,13 +1142,13 @@ async fn db_without_producer_migrations() -> toolkit_db::Db {
 /// A stateless setup bound to `EVENT_TYPE_KEYED` (payload-keyed). Its own
 /// helper because `event_type_patterns` fixes which types a setup prepares,
 /// and the keyed type is a different one.
-async fn keyed_producer(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> OutboxSetup {
-    OutboxSetup::builder()
+async fn keyed_producer(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> TxProducerSetup {
+    TxProducerSetup::builder()
         .broker(broker)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE_KEYED])
         .queue(QUEUE, Partitions::of(4))
@@ -1156,7 +1159,7 @@ async fn keyed_producer(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> 
 
 /// The managed chained setup of [`managed_setup`] under client agent
 /// `order-service/1.0`.
-async fn managed_producer(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> OutboxSetup {
+async fn managed_producer(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> TxProducerSetup {
     managed_setup(db, broker, "order-service/1.0")
         .await
         .unwrap()
@@ -1222,7 +1225,7 @@ fn test_tenant() -> Uuid {
     Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
 }
 
-async fn managed_envelope_payload(producer: &OutboxSetup) -> Vec<u8> {
+async fn managed_envelope_payload(producer: &TxProducerSetup) -> Vec<u8> {
     let (_, envelope) = producer.outbox_envelope_for_test(order()).await.unwrap();
     serde_json::to_vec(&envelope).unwrap()
 }
@@ -1282,7 +1285,7 @@ fn assert_message_ok(result: toolkit_db::outbox::MessageResult) {
 }
 
 // ---------------------------------------------------------------------------
-// `OutboxSetup`: the outbox producer built from one setup, started or
+// `TxProducerSetup`: the outbox producer built from one setup, started or
 // registered, enqueuing `EventV1<P>` inside the caller's transaction.
 // ---------------------------------------------------------------------------
 
@@ -1731,12 +1734,15 @@ async fn a_schema_invalid_payload_is_refused_without_its_value() {
 #[tokio::test]
 async fn a_type_prepared_on_the_setup_before_start_is_enqueued() {
     let (db, broker, harness) = fixture().await;
-    let setup = OutboxSetup::builder()
+    let setup = TxProducerSetup::builder()
         .broker(broker)
         .db(db.clone())
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::managed(ProducerMode::Chained, "orders"))
+        .registration(TxProducerRegistration::managed(
+            ProducerMode::Chained,
+            "orders",
+        ))
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE])
         .queue(QUEUE, Partitions::of(4))
@@ -1832,13 +1838,13 @@ const TENANT_BROKER_PARTITION: u32 = 2;
 
 /// A stateless setup of the orders topic, queue `QUEUE` over 4 outbox
 /// partitions, eager: built with every type prepared.
-async fn stateless_setup(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> OutboxSetup {
-    OutboxSetup::builder()
+async fn stateless_setup(db: toolkit_db::Db, broker: Arc<dyn EventBrokerApi>) -> TxProducerSetup {
+    TxProducerSetup::builder()
         .broker(broker)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE])
         .queue(QUEUE, Partitions::of(4))
@@ -1853,13 +1859,16 @@ async fn managed_setup(
     db: toolkit_db::Db,
     broker: Arc<dyn EventBrokerApi>,
     client_agent: &str,
-) -> Result<OutboxSetup, EventBrokerError> {
-    OutboxSetup::builder()
+) -> Result<TxProducerSetup, EventBrokerError> {
+    TxProducerSetup::builder()
         .broker(broker)
         .db(db)
         .security_context(toolkit_security::SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::managed(ProducerMode::Chained, "orders"))
+        .registration(TxProducerRegistration::managed(
+            ProducerMode::Chained,
+            "orders",
+        ))
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE])
         .queue(QUEUE, Partitions::of(4))
@@ -1872,7 +1881,7 @@ async fn managed_setup(
 /// its `Wake` once the transaction committed.
 async fn enqueue_in_tx<P: EventPayload>(
     db: &toolkit_db::Db,
-    producer: &OutboxProducer,
+    producer: &TxProducer,
     event: EventV1<P>,
 ) -> Result<Wake, TxError> {
     let producer = producer.clone();
@@ -1885,7 +1894,7 @@ async fn enqueue_in_tx<P: EventPayload>(
 /// As [`enqueue_in_tx`], for a batch.
 async fn enqueue_batch_in_tx<P: EventPayload>(
     db: &toolkit_db::Db,
-    producer: &OutboxProducer,
+    producer: &TxProducer,
     events: Vec<EventV1<P>>,
 ) -> Result<Wake, TxError> {
     let producer = producer.clone();

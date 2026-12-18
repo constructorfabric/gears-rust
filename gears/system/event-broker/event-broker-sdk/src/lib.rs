@@ -94,8 +94,8 @@ pub use producer::producer_registration_migrations;
 pub use producer::{DirectProducer, DirectProducerBuilder};
 #[cfg(feature = "outbox")]
 pub use producer::{
-    ManagedRegistration, OutboxBinder, OutboxProducer, OutboxProducerHandle, OutboxRegistration,
-    OutboxSetup, OutboxSetupBuilder,
+    ManagedRegistration, TxProducer, TxProducerBinder, TxProducerHandle, TxProducerRegistration,
+    TxProducerSetup, TxProducerSetupBuilder,
 };
 pub use sdk::EventBrokerSdk;
 pub use sequence::Sequence;
