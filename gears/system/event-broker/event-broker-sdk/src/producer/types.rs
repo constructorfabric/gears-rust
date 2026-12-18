@@ -13,7 +13,7 @@ pub(crate) enum ValidationTiming {
 /// How an outbox producer is known to the broker.
 #[cfg(feature = "outbox")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutboxRegistration {
+pub enum TxProducerRegistration {
     /// No producer id: the broker does not deduplicate the producer's events.
     Stateless,
     /// One producer id per outbox partition, registered on the partition's
@@ -22,9 +22,9 @@ pub enum OutboxRegistration {
 }
 
 #[cfg(feature = "outbox")]
-impl OutboxRegistration {
+impl TxProducerRegistration {
     /// A managed registration in `mode`, stored under `key`. Both are checked
-    /// by `OutboxSetupBuilder::build`.
+    /// by `TxProducerSetupBuilder::build`.
     #[must_use]
     pub fn managed(mode: ProducerMode, key: impl Into<String>) -> Self {
         Self::Managed(ManagedRegistration {

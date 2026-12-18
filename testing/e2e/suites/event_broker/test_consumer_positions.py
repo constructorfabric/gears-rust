@@ -1006,7 +1006,8 @@ async def test_seek_any_value_in_retention_range_accepted(api, prefilled_topic):
 async def test_seek_at_timestamp_returns_resolved_integer(api, prefilled_topic):
     """scenario: consumer/positions/1.11-positive-seek-at-timestamp.md
 
-    "at:<ISO-8601>" resolves to the first event at or after that timestamp.
+    "at:<ISO-8601>" resolves to the position immediately before the first event at or
+    after that timestamp, so delivery starts at that event.
     A far-future timestamp clamps to the head, which the fixture recorded, so
     the assertion is concrete.
     """
