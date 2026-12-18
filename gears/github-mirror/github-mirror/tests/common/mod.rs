@@ -305,12 +305,7 @@ impl GithubPort for FakeGithub {
         }
         Ok(CommitListing {
             complete: only(&f.complete, &[Listing::Commits]),
-            commits: f
-                .commits
-                .iter()
-                .filter(|c| not_before(c.committed_at.as_deref(), since))
-                .cloned()
-                .collect(),
+            commits: f.commits.clone(),
             swept_to_end: true,
             ..CommitListing::default()
         })

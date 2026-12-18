@@ -477,6 +477,7 @@ fn opts(scope: ScopeConfig) -> FetchOptions {
 fn full_scope() -> ScopeConfig {
     let mut scope = github_mirror::config::GithubMirrorConfig::default().scope;
     scope.collection.timeline = CollectionMode::Open;
+    scope.collection.actions = CollectionMode::All;
     scope
 }
 
@@ -782,7 +783,7 @@ async fn fetch_repository(
         people.extend(detail.contributors);
     }
 
-    let with_ci = collection.actions != CollectionMode::None;
+    let with_ci = collection.actions == CollectionMode::All;
     let commit_details =
         fetch_commit_details(client, repo, &commits.commits, with_ci, options).await?;
 

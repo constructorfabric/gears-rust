@@ -6916,7 +6916,7 @@ async fn newest_session_per_repo<C: DBRunner>(
                         "ROW_NUMBER() OVER (PARTITION BY tenant_id, repo_full_name \
                          ORDER BY created_at DESC, id DESC)",
                     ),
-                    Alias::new(NEWEST_RANK),
+                    NEWEST_RANK,
                 )
                 .filter(ranked)
         })

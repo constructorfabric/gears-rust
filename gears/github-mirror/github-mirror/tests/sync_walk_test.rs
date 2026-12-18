@@ -18,10 +18,14 @@ const NAME: &str = "rust";
 const SINCE: &str = "2026-08-20T00:00:00Z";
 
 fn scope_of(objects: SyncScope) -> ScopeConfig {
+    scope_with_actions(objects, CollectionMode::None)
+}
+
+fn scope_with_actions(objects: SyncScope, actions: CollectionMode) -> ScopeConfig {
     ScopeConfig {
         objects,
         collection: CollectionScope {
-            actions: CollectionMode::None,
+            actions,
             reactions: CollectionMode::None,
             timeline: CollectionMode::None,
             ..CollectionScope::default()
@@ -290,4 +294,262 @@ async fn the_issue_events_walk_stops_at_the_first_page_older_than_since() {
     second_page.assert_calls_async(1).await;
     third_page.assert_calls_async(1).await;
     fourth_page.assert_calls_async(0).await;
+}
+
+/// One mirror that runs several syncs of `rust-lang/rust` in a row, so a
+/// later sync sees what an earlier one stored.
+struct Mirror {
+    service: Arc<common::ConcreteService>,
+    pump: common::SyncPump,
+    ctx: SecurityContext,
+}
+
+impl Mirror {
+    async fn over(server: &MockServer) -> Self {
+        let github: Arc<dyn GithubPort> =
+            Arc::new(GithubClient::new(server.base_url(), None).expect("client must build"));
+        let service =
+            common::service_with_github(common::inmem_db().await, &server.base_url(), github);
+        let pump = common::SyncPump::take(&service).await;
+        Self {
+            service,
+            pump,
+            ctx: common::caller_in(Uuid::new_v4()),
+        }
+    }
+
+    async fn sync(&mut self, scope: ScopeConfig) {
+        self.service
+            .enqueue_sync(&self.ctx, OWNER, NAME, Some(scope), ForceMode::None, None)
+            .await
+            .expect("the sync must queue");
+        assert_eq!(self.pump.drain(&self.service).await, 1);
+    }
+}
+
+async fn mock_empty_list(server: &MockServer, path: &'static str) {
+    server
+        .mock_async(move |when, then| {
+            when.method("GET").path(path);
+            then.status(200).json_body(json!([]));
+        })
+        .await;
+}
+
+/// Page one of `path` with `etag` and a `next` link to page two. The issues
+/// walk asks page one without a `page` parameter, the others with `page=1`.
+async fn mock_page_one<'a>(
+    server: &'a MockServer,
+    path: &'static str,
+    numbered: bool,
+    etag: &'static str,
+    body: serde_json::Value,
+) -> httpmock::Mock<'a> {
+    let next = format!("<{}{path}?page=2>; rel=\"next\"", server.base_url());
+    server
+        .mock_async(move |when, then| {
+            let when = when.method("GET").path(path);
+            if numbered {
+                when.query_param("page", "1");
+            } else {
+                when.query_param_missing("page");
+            }
+            then.status(200)
+                .header("etag", etag)
+                .header("link", next)
+                .json_body(body);
+        })
+        .await
+}
+
+async fn mock_later_page<'a>(
+    server: &'a MockServer,
+    path: &'static str,
+    page: &'static str,
+) -> httpmock::Mock<'a> {
+    server
+        .mock_async(move |when, then| {
+            when.method("GET").path(path).query_param("page", page);
+            then.status(200).json_body(json!([]));
+        })
+        .await
+}
+
+/// Three syncs of one family: the first walks page two; the second gets the
+/// stored `ETag` back on page one and must not ask for page two; the third
+/// gets a new `ETag` and must walk page two again.
+async fn assert_unchanged_page_one_skips_the_rest(
+    path: &'static str,
+    numbered: bool,
+    objects: SyncScope,
+    body: &serde_json::Value,
+    other_lists: &[&'static str],
+) {
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    for list in other_lists {
+        mock_empty_list(&server, list).await;
+    }
+    let page_two = mock_later_page(&server, path, "2").await;
+    mock_later_page(&server, path, "3").await;
+    let first = mock_page_one(&server, path, numbered, "\"v1\"", body.clone()).await;
+    let mut mirror = Mirror::over(&server).await;
+
+    mirror.sync(scope_of(objects)).await;
+    page_two.assert_calls_async(1).await;
+
+    mirror.sync(scope_of(objects)).await;
+    page_two.assert_calls_async(1).await;
+
+    first.delete_async().await;
+    mock_page_one(&server, path, numbered, "\"v2\"", body.clone()).await;
+    mirror.sync(scope_of(objects)).await;
+    page_two.assert_calls_async(2).await;
+}
+
+#[tokio::test]
+async fn an_unchanged_first_issues_page_skips_the_rest_of_the_walk() {
+    let issue = json!([{
+        "id": 1, "number": 11, "title": "an issue", "state": "closed",
+        "user": { "id": 71, "login": "alice", "type": "User" },
+        "created_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-20T00:00:00Z",
+        "closed_at": "2026-08-20T00:00:00Z",
+        "html_url": "https://github.com/rust-lang/rust/issues/11"
+    }]);
+    assert_unchanged_page_one_skips_the_rest(
+        "/repos/rust-lang/rust/issues",
+        false,
+        SyncScope {
+            issues: true,
+            ..SyncScope::none()
+        },
+        &issue,
+        &[
+            "/repos/rust-lang/rust/issues/comments",
+            "/repos/rust-lang/rust/issues/events",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unchanged_first_pulls_page_skips_the_rest_of_the_walk() {
+    assert_unchanged_page_one_skips_the_rest(
+        "/repos/rust-lang/rust/pulls",
+        true,
+        SyncScope {
+            pull_requests: true,
+            ..SyncScope::none()
+        },
+        &json!([pull(1, 101, "closed", "2026-08-25T00:00:00Z")]),
+        &["/repos/rust-lang/rust/pulls/comments"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unchanged_first_commits_page_skips_the_rest_of_the_walk() {
+    let commit = json!([{
+        "sha": "c1",
+        "commit": {
+            "message": "first",
+            "author": { "date": "2026-08-19T00:00:00Z" },
+            "committer": { "date": "2026-08-19T00:00:00Z" }
+        },
+        "author": { "id": 71, "login": "alice", "type": "User" },
+        "committer": { "id": 72, "login": "bob", "type": "User" }
+    }]);
+    assert_unchanged_page_one_skips_the_rest(
+        "/repos/rust-lang/rust/commits",
+        true,
+        SyncScope {
+            commits: true,
+            ..SyncScope::none()
+        },
+        &commit,
+        &["/repos/rust-lang/rust/comments"],
+    )
+    .await;
+}
+
+fn workflow_run(id: i64, head_sha: &str) -> serde_json::Value {
+    json!({
+        "id": id, "workflow_id": 8, "run_number": id, "run_attempt": 1,
+        "name": "CI", "event": "pull_request", "status": "completed",
+        "conclusion": "success", "head_branch": "feature", "head_sha": head_sha,
+        "actor": { "login": "alice" },
+        "created_at": "2026-08-20T00:00:00Z", "updated_at": "2026-08-20T00:00:00Z",
+        "html_url": format!("https://github.com/rust-lang/rust/actions/runs/{id}")
+    })
+}
+
+#[tokio::test]
+async fn in_open_mode_only_runs_of_open_pull_heads_get_their_jobs() {
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    server
+        .mock_async(|when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/pulls")
+                .query_param("state", "all");
+            then.status(200)
+                .json_body(json!([pull(1, 101, "open", "2026-08-25T00:00:00Z")]));
+        })
+        .await;
+    mock_empty_list(&server, "/repos/rust-lang/rust/pulls/comments").await;
+    for (path, body) in [
+        (
+            "/repos/rust-lang/rust/actions/workflows",
+            json!({ "total_count": 0, "workflows": [] }),
+        ),
+        (
+            "/repos/rust-lang/rust/actions/runs",
+            json!({ "total_count": 2, "workflow_runs": [workflow_run(81, "h1"), workflow_run(82, "c1")] }),
+        ),
+        ("/repos/rust-lang/rust/deployments", json!([])),
+        (
+            "/repos/rust-lang/rust/actions/artifacts",
+            json!({ "total_count": 0, "artifacts": [] }),
+        ),
+    ] {
+        server
+            .mock_async(move |when, then| {
+                when.method("GET").path(path);
+                then.status(200).json_body(body);
+            })
+            .await;
+    }
+    let jobs_of = |run: &'static str| {
+        server.mock_async(move |when, then| {
+            when.method("GET")
+                .path(format!("/repos/rust-lang/rust/actions/runs/{run}/jobs"));
+            then.status(200)
+                .json_body(json!({ "total_count": 0, "jobs": [] }));
+        })
+    };
+    let open_head_jobs = jobs_of("81").await;
+    let other_jobs = jobs_of("82").await;
+    let mut mirror = Mirror::over(&server).await;
+
+    mirror
+        .sync(scope_with_actions(
+            SyncScope {
+                pull_requests: true,
+                ..SyncScope::none()
+            },
+            CollectionMode::Open,
+        ))
+        .await;
+    mirror
+        .sync(scope_with_actions(
+            SyncScope {
+                github_actions: true,
+                ..SyncScope::none()
+            },
+            CollectionMode::Open,
+        ))
+        .await;
+
+    open_head_jobs.assert_calls_async(1).await;
+    other_jobs.assert_calls_async(0).await;
 }
