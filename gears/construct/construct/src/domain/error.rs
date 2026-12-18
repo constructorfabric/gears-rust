@@ -17,6 +17,12 @@ pub enum DomainError {
     #[error("Access forbidden: {0}")]
     Forbidden(String),
 
+    /// A dependency read as the caller did not accept the caller's
+    /// credentials, such as the types registry when it checks a pushed
+    /// record's type. Answered 401, never with the dependency's text.
+    #[error("Unauthenticated: {0}")]
+    Unauthenticated(String),
+
     /// The caller's policy scope leaves the subject's settings out, on a read
     /// or a write. Answered like `Forbidden`; kept apart so callers and the
     /// log can tell it from a policy denial.

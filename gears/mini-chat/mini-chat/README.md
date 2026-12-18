@@ -18,8 +18,9 @@ The gear exposes a REST API only; it registers no clients in ClientHub.
 
 The crate also ships two bundled plugins in `src/infra/plugins/`: `static_model_policy` (gear `static-mini-chat-model-policy-plugin`, serves the model catalog and limits from its config) and `static_audit` (gear `static-mini-chat-audit-plugin`, logs audit events).
 
-Mini Chat runs alongside `types-registry`, `authz-resolver` and `oagw`. It consumes
-`AuthNResolverApi` locally or through the directory. Remote calls use the host workload
+Mini Chat runs alongside `authz-resolver` and `oagw`. It consumes `AuthNResolverApi`
+and the types registry (`PlatformTypesRegistryApi`, for plugin discovery and GTS
+publication) locally or through the directory. Remote calls use the host workload
 credential (`oop_http.internal_auth`) and require HTTPS by default. If the initial exchange
 times out or AuthN is unavailable, the background task retries OAGW provisioning.
 A credential rejection during the first attempt fails startup. During background

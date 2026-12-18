@@ -641,6 +641,10 @@ event carries `reconcile_id` directly.
 
 ## Testing (`test-util`)
 
+Use the mock to test how your gear handles registry responses. To verify that
+the registry accepts a gear's publication, use the [real registry fixture](../types-registry/README.md#testing)
+from the `types-registry` dev-dependency with its own `test-util` feature.
+
 - `testing_platform::MockTypesRegistry` implements both contracts in memory. Seed it
   (`seed`, `Seed`, `seed_inventory`) or write through the contract. Changed Type Schemas
   pass native GTS schema, derivation and trait validation before content or versions change;

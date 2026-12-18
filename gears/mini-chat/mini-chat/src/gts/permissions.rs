@@ -7,9 +7,11 @@
 //! compile-time assert that the literal's prefix matches
 //! `<AuthzPermissionV1 as GtsSchema>::SCHEMA_ID` exactly, so a typo in the
 //! prefix is a build error rather than a silent runtime mismatch. Each
-//! invocation submits an [`InventoryInstance`] entry to the global
-//! inventory collector; `types-registry::init()` picks them up at startup
-//! and validates each payload against the `AuthzPermissionV1` schema.
+//! invocation submits an [`InventoryInstance`] entry to this crate's
+//! collector (and the process-wide one); the mini-chat gear publishes the
+//! collector (`gts_publication`) before any application `init`, and the
+//! types registry validates each payload against the `AuthzPermissionV1`
+//! schema on admission.
 //!
 //! `action` values come from `crate::domain::service::actions` — the same
 //! constants the PEP sees at `access_scope(...)` time.
@@ -33,10 +35,11 @@
 //!
 //! [`AuthzPermissionV1`]: toolkit_gts::AuthzPermissionV1
 //! [`InventoryInstance`]: toolkit_gts::InventoryInstance
-//! [`gts_instance!`]: toolkit_gts::gts_instance
+//! [`gts_instance!`]: toolkit_gts::local::gts_instance
 
 use crate::domain::service::actions;
-use toolkit_gts::{AuthzPermissionV1, gts_id, gts_instance};
+use toolkit_gts::local::gts_instance;
+use toolkit_gts::{AuthzPermissionV1, gts_id};
 
 /// Wildcard `resource_type` for permissions over any mini-chat chat.
 ///
@@ -260,6 +263,22 @@ mod tests {
         gts_id!("cf.toolkit.authz.permission.v1~cf.mini_chat._.model_read.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.mini_chat._.user_quota_read.v1"),
     ];
+
+    /// The crate's own collector, which the gear publishes, holds exactly
+    /// the permission catalogue.
+    #[test]
+    fn the_crate_collector_holds_exactly_the_permissions() {
+        let collected: std::collections::BTreeSet<String> = crate::gts_declarations()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let expected: std::collections::BTreeSet<String> = EXPECTED_PERMISSION_IDS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+
+        assert_eq!(collected, expected);
+    }
 
     fn mini_chat_permission_instances() -> Vec<&'static InventoryInstance> {
         inventory::iter::<InventoryInstance>
