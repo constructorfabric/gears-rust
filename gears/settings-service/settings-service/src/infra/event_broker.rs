@@ -2,9 +2,13 @@
 //!
 //! The broker is never in the gear's `deps` and init never waits on it. The
 //! client looks it up in the `ClientHub` with an answer of "none" rather than a
-//! failure, and on the first success registers the cache topic and the
-//! `cache_invalidate` type and learns the root tenant. Everything the publish
-//! hook needs is read back from that cached state without an await.
+//! failure, and on the first success learns the root tenant. Everything the
+//! publish hook needs is read back from that cached state without an await.
+//!
+//! The client registers nothing: the cache and activation topics and the
+//! `cache_invalidate` and `change_notification` event types are published with
+//! the gear's manifest (`crate::gts`), which the platform registry admits
+//! before any `init`; the broker loads them from there.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,14 +17,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use event_broker_sdk::{Ack, EventBrokerApi, EventBrokerError, EventV1};
-use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
-use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use tracing::{debug, warn};
-use types_registry_sdk::{RegisterResult, TypesRegistryClient};
 use uuid::Uuid;
 
 use crate::domain::activation::{
@@ -31,10 +32,6 @@ use crate::domain::coherence::{
 };
 use crate::domain::platform_scope::PlatformScope;
 use crate::infra::broadcast::{build_broadcasts, build_notifications};
-use crate::infra::event_schemas::{
-    activation_topic_instance, cache_invalidate_event_type_schema, cache_topic_instance,
-    change_notification_event_type_schema,
-};
 use crate::infra::service_identity::service_context;
 
 /// The first wait of every backoff in the broker flows.
@@ -165,7 +162,7 @@ impl Backoff {
 }
 
 /// Run `call` unless `cancel` fires first: `None` when it did. The awaited
-/// calls of the background tasks go through this, so a broker, a registry or a
+/// calls of the background tasks go through this, so a broker or a
 /// resolver that never answers cannot hold the task past the lifecycle's stop.
 pub(crate) async fn or_cancelled<T>(
     cancel: &CancellationToken,
@@ -178,79 +175,13 @@ pub(crate) async fn or_cancelled<T>(
     }
 }
 
-/// The Types Registry as the client needs it: register a topic instance and an
-/// event type schema — the cache topic and the `cache_invalidate` type, the
-/// activation topic and the `change_notification` type — each as one document
-/// with one per-item result.
-#[async_trait]
-pub trait CacheSchemaRegistry: Send + Sync {
-    /// Register a topic instance.
-    ///
-    /// # Errors
-    /// The registry's own, when the call itself fails.
-    async fn register_topic(&self, topic: Value) -> Result<Vec<RegisterResult>, CanonicalError>;
-
-    /// Register an event type schema.
-    ///
-    /// # Errors
-    /// The registry's own, when the call itself fails.
-    async fn register_event_type(
-        &self,
-        schema: Value,
-    ) -> Result<Vec<RegisterResult>, CanonicalError>;
-}
-
-#[async_trait]
-impl CacheSchemaRegistry for Arc<dyn TypesRegistryClient> {
-    async fn register_topic(&self, topic: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-        self.register_instances(vec![topic]).await
-    }
-
-    async fn register_event_type(
-        &self,
-        schema: Value,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        self.register_type_schemas(vec![schema]).await
-    }
-}
-
-/// The one result of a one-document registration, as success or a reason.
-/// "Already registered" is success: registration is idempotent.
-fn registered(
-    what: &str,
-    answer: Result<Vec<RegisterResult>, CanonicalError>,
-) -> Result<(), String> {
-    let results = answer.map_err(|e| format!("registering the {what} failed: {e}"))?;
-    let [result] = <[RegisterResult; 1]>::try_from(results).map_err(|r| {
-        format!(
-            "the registry answered {} results for the one {what}",
-            r.len()
-        )
-    })?;
-    match result {
-        RegisterResult::Ok { .. }
-        | RegisterResult::Err {
-            error: CanonicalError::AlreadyExists { .. },
-            ..
-        } => Ok(()),
-        RegisterResult::Err { error, .. } => {
-            Err(format!("the registry refused the {what}: {error}"))
-        }
-    }
-}
-
 /// The Event Broker as this gear uses it. See the module documentation.
 pub struct EventBrokerClient {
     hub: Arc<ClientHub>,
-    registry: Arc<dyn CacheSchemaRegistry>,
     scope: Arc<dyn PlatformScope>,
     publish_timeout: Duration,
     schedule: Backoff,
     group_alias: String,
-    topic_registered: AtomicBool,
-    type_registered: AtomicBool,
-    activation_topic_registered: AtomicBool,
-    activation_type_registered: AtomicBool,
     root: OnceLock<Uuid>,
     memory: Arc<FailureMemory>,
 }
@@ -264,22 +195,16 @@ impl EventBrokerClient {
     #[must_use]
     pub fn new(
         hub: Arc<ClientHub>,
-        registry: Arc<dyn CacheSchemaRegistry>,
         scope: Arc<dyn PlatformScope>,
         publish_timeout: Duration,
         instance_id: Uuid,
     ) -> Self {
         Self {
             hub,
-            registry,
             scope,
             publish_timeout,
             schedule: Backoff::standard(),
             group_alias: format!("settings-service/{instance_id}"),
-            topic_registered: AtomicBool::new(false),
-            type_registered: AtomicBool::new(false),
-            activation_topic_registered: AtomicBool::new(false),
-            activation_type_registered: AtomicBool::new(false),
             root: OnceLock::new(),
             memory: Arc::new(FailureMemory::default()),
         }
@@ -314,8 +239,6 @@ impl EventBrokerClient {
     #[must_use]
     pub fn state(&self) -> BroadcastState {
         BroadcastState {
-            types_registered: self.topic_registered.load(Ordering::Acquire)
-                && self.type_registered.load(Ordering::Acquire),
             root_tenant_known: self.root.get().is_some(),
         }
     }
@@ -344,19 +267,16 @@ impl EventBrokerClient {
         self.group_alias.clone()
     }
 
-    /// One resolution step. When the hub holds a broker: learn the root tenant
-    /// (once) and register the cache topic and the `cache_invalidate` type
-    /// (once each). `true` when the broker is present and both are done; any
-    /// failure is logged and answered `false`, and the caller waits and calls
-    /// again. Each call into the Tenant Resolver or the Types Registry is cut
-    /// short by `cancel`, answered `false` as well.
+    /// One resolution step. When the hub holds a broker, learn the root tenant
+    /// (once). `true` when the broker is present and the root tenant is known;
+    /// a failure is logged and answered `false`, and the caller waits and
+    /// calls again. The call into the Tenant Resolver is cut short by
+    /// `cancel`, answered `false` as well.
     pub async fn resolve_once(&self, cancel: &CancellationToken) -> bool {
         if self.broker().is_none() {
             return false;
         }
-        let root = self.resolve_root(cancel).await;
-        let registered = self.register_once(cancel).await;
-        root && registered
+        self.resolve_root(cancel).await
     }
 
     async fn resolve_root(&self, cancel: &CancellationToken) -> bool {
@@ -379,106 +299,6 @@ impl EventBrokerClient {
             }
         }
         // @cpt-end:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-4
-    }
-
-    async fn register_once(&self, cancel: &CancellationToken) -> bool {
-        // @cpt-begin:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-5
-        self.register_topic_once(cancel).await && self.register_type_once(cancel).await
-        // @cpt-end:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-5
-    }
-
-    /// Register one document unless `registered` already says it is: the
-    /// registry call is cut short by `cancel`, a refusal is logged at `warn` and
-    /// answered `false`.
-    async fn register_document(
-        cancel: &CancellationToken,
-        registered_flag: &AtomicBool,
-        what: &'static str,
-        call: impl Future<Output = Result<Vec<RegisterResult>, CanonicalError>>,
-    ) -> bool {
-        if registered_flag.load(Ordering::Acquire) {
-            return true;
-        }
-        let Some(answer) = or_cancelled(cancel, call).await else {
-            debug!(what, "registration cancelled");
-            return false;
-        };
-        match registered(what, answer) {
-            Ok(()) => {
-                registered_flag.store(true, Ordering::Release);
-                true
-            }
-            Err(reason) => {
-                warn!(%reason, what, "not registered; retrying");
-                false
-            }
-        }
-    }
-
-    async fn register_topic_once(&self, cancel: &CancellationToken) -> bool {
-        Self::register_document(
-            cancel,
-            &self.topic_registered,
-            "cache topic",
-            self.registry.register_topic(cache_topic_instance()),
-        )
-        .await
-    }
-
-    async fn register_type_once(&self, cancel: &CancellationToken) -> bool {
-        Self::register_document(
-            cancel,
-            &self.type_registered,
-            "cache_invalidate type",
-            self.registry
-                .register_event_type(cache_invalidate_event_type_schema()),
-        )
-        .await
-    }
-
-    /// Whether the activation topic and the `change_notification` type are
-    /// registered: until they are, no notification is published and no scan
-    /// runs.
-    #[must_use]
-    pub fn notifications_registered(&self) -> bool {
-        self.activation_topic_registered.load(Ordering::Acquire)
-            && self.activation_type_registered.load(Ordering::Acquire)
-    }
-
-    /// One registration step of the activation half, run by the delivery loop
-    /// on its tick once the broker resolves: the activation topic, then the
-    /// `change_notification` type as a derived event schema that names the
-    /// activation subject type and keeps the default partition key, each once
-    /// and idempotently. `true` when both are registered; a refusal is logged
-    /// at `warn` and answered `false`, and the next tick registers again.
-    pub async fn register_notifications_once(&self, cancel: &CancellationToken) -> bool {
-        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-11
-        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-12
-        let topic = Self::register_document(
-            cancel,
-            &self.activation_topic_registered,
-            "activation topic",
-            self.registry.register_topic(activation_topic_instance()),
-        )
-        .await;
-        let registered = topic
-            && Self::register_document(
-                cancel,
-                &self.activation_type_registered,
-                "change_notification type",
-                self.registry
-                    .register_event_type(change_notification_event_type_schema()),
-            )
-            .await;
-        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-12
-        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-11
-        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-19
-        // Recorded in the flags above: the publish and the scan stop skipping
-        // for that reason. A publish the broker refuses within its
-        // specification-refresh interval after the first registration is
-        // retried like any refusal, at the next due tick.
-        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-19
-        registered
     }
 
     /// One wait of a background task: the next backoff delay, cut short by
@@ -640,14 +460,6 @@ impl NotificationGateway for EventBrokerClient {
 
     fn root_tenant(&self) -> Option<Uuid> {
         Self::root_tenant(self)
-    }
-
-    fn registered(&self) -> bool {
-        self.notifications_registered()
-    }
-
-    async fn register(&self, cancel: &CancellationToken) -> bool {
-        self.register_notifications_once(cancel).await
     }
 
     fn session(&self) -> Option<Box<dyn BroadcastSink>> {

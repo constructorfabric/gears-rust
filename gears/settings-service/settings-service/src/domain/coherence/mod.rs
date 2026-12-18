@@ -243,8 +243,6 @@ pub trait BroadcastMetrics: Send + Sync {
 #[domain_model]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BroadcastState {
-    /// The cache topic and the `cache_invalidate` type are registered.
-    pub types_registered: bool,
     /// The root tenant's id is cached.
     pub root_tenant_known: bool,
 }
@@ -257,7 +255,6 @@ pub struct RequestBroadcast<'a> {
     metrics: &'a dyn BroadcastMetrics,
     state: BroadcastState,
     change_set_id: Uuid,
-    notifications_registered: bool,
     failed: bool,
 }
 
@@ -297,26 +294,15 @@ impl<'a> RequestBroadcast<'a> {
             metrics,
             state,
             change_set_id,
-            notifications_registered: false,
             failed: false,
         }
     }
 
-    /// Say whether the activation topic and the `change_notification` type are
-    /// registered: until they are, the request's notifications are not
-    /// published.
-    #[must_use]
-    pub const fn with_notifications(mut self, registered: bool) -> Self {
-        self.notifications_registered = registered;
-        self
-    }
-
     /// Whether the request can publish a notification at all: a broker
-    /// resolved, the activation types registered and the root tenant's id
-    /// known.
+    /// resolved and the root tenant's id known.
     #[must_use]
     pub const fn can_notify(&self) -> bool {
-        self.sink.is_some() && self.notifications_registered && self.state.root_tenant_known
+        self.sink.is_some() && self.state.root_tenant_known
     }
 
     /// Publish one `change_notification` of the request, under the same skip
@@ -381,10 +367,7 @@ impl<'a> RequestBroadcast<'a> {
 
     async fn outcome(&mut self, event: EventV1) -> BroadcastResult {
         // @cpt-begin:cpt-cf-settings-service-algo-replica-coherence-outcome:p1:inst-rc-outcome-1
-        let Some(sink) = self
-            .sink
-            .filter(|_| self.state.types_registered && self.state.root_tenant_known)
-        else {
+        let Some(sink) = self.sink.filter(|_| self.state.root_tenant_known) else {
             return BroadcastResult::Skipped;
         };
         // @cpt-end:cpt-cf-settings-service-algo-replica-coherence-outcome:p1:inst-rc-outcome-1

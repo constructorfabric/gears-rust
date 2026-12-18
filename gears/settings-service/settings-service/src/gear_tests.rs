@@ -172,7 +172,6 @@ fn gear_with_writes(
         .set(std::sync::Arc::new(
             crate::infra::event_broker::EventBrokerClient::new(
                 std::sync::Arc::new(toolkit::ClientHub::new()),
-                std::sync::Arc::new(NoRegistry),
                 std::sync::Arc::new(crate::test_support::FixedScope(uuid::Uuid::from_u128(1))),
                 std::time::Duration::from_secs(2),
                 uuid::Uuid::from_u128(2),
@@ -296,28 +295,6 @@ impl settings_service_sdk::api::SettingsReaderClient for NoService {
         _: settings_service_sdk::SecretHandle,
     ) -> Result<secrecy::SecretString, toolkit_canonical_errors::CanonicalError> {
         Err(unavailable().into())
-    }
-}
-
-/// A registry the lifecycle tests never reach: no broker is in their hub.
-struct NoRegistry;
-
-#[async_trait::async_trait]
-impl crate::infra::event_broker::CacheSchemaRegistry for NoRegistry {
-    async fn register_topic(
-        &self,
-        _: serde_json::Value,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-
-    async fn register_event_type(
-        &self,
-        _: serde_json::Value,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
     }
 }
 
@@ -736,8 +713,7 @@ async fn init_binds_the_event_broker_client_without_resolving_the_broker() {
         .expect("init with no broker in the hub");
     let client = gear.event_broker().expect("the client is bound");
     assert!(client.broker().is_none());
-    let state = client.state();
-    assert!(!state.types_registered && !state.root_tenant_known);
+    assert!(!client.state().root_tenant_known);
 }
 
 #[tokio::test]
@@ -1922,6 +1898,51 @@ fn the_publication_manifest_carries_the_catalogue_and_the_sdk_schemas() {
     }
 }
 
+/// The broker fills its specification cache only from the platform registry,
+/// which admits what the gear's manifest carries: the two topics and the two
+/// event types have to ride it, each type on its own topic and allowing the
+/// activation subject type. A join or a publish on a topic missing here is
+/// refused by the broker whatever the gear's grants.
+#[test]
+fn the_publication_manifest_carries_the_broker_topics_and_event_types() {
+    use settings_service_sdk::gts::{
+        ACTIVATION_SUBJECT_TYPE, ACTIVATION_TOPIC_ID, CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID,
+        CHANGE_NOTIFICATION_EVENT_TYPE,
+    };
+    use toolkit::gts_publication::GtsPublicationCapability as _;
+
+    let manifest = SettingsService::default()
+        .descriptor()
+        .build_gts_manifest(&FixedConfig(serde_json::json!({ "config": {} })))
+        .expect("the manifest builds");
+    let document = |id: &str| {
+        let Some((_, document)) = manifest
+            .documents()
+            .iter()
+            .find(|(declared, _)| declared.id() == id)
+        else {
+            panic!("`{id}` is in the manifest");
+        };
+        document.clone()
+    };
+
+    for topic in [CACHE_TOPIC_ID, ACTIVATION_TOPIC_ID] {
+        assert_eq!(document(topic)["id"], topic);
+    }
+    for (event_type, topic) in [
+        (CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID),
+        (CHANGE_NOTIFICATION_EVENT_TYPE, ACTIVATION_TOPIC_ID),
+    ] {
+        let traits = &document(event_type)["x-gts-traits"];
+        assert_eq!(traits["topic"], topic, "`{event_type}` names its topic");
+        assert_eq!(
+            traits["allowed_subject_types"],
+            serde_json::json!([ACTIVATION_SUBJECT_TYPE]),
+            "`{event_type}` allows the activation subject type"
+        );
+    }
+}
+
 /// A category an administrator named like the category segment of a type a
 /// gear then publishes, under another key, costs that published setting
 /// alone: it is not declared, and the Settings gear starts.
@@ -2622,129 +2643,6 @@ fn cache_invalidations(
         .collect()
 }
 
-/// The test registry with registration accepted: the mock refuses to register
-/// anything, and the broker client registers its topic and type once resolved.
-struct AcceptingRegistry(types_registry_sdk::testing::MockTypesRegistryClient);
-
-fn accepted(count: usize) -> Vec<types_registry_sdk::RegisterResult> {
-    (0..count)
-        .map(|_| types_registry_sdk::RegisterResult::Ok {
-            gts_id: "gts.x".to_owned(),
-        })
-        .collect()
-}
-
-#[async_trait::async_trait]
-impl types_registry_sdk::TypesRegistryClient for AcceptingRegistry {
-    async fn register(
-        &self,
-        entities: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(accepted(entities.len()))
-    }
-
-    async fn register_type_schemas(
-        &self,
-        type_schemas: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(accepted(type_schemas.len()))
-    }
-
-    async fn register_instances(
-        &self,
-        instances: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(accepted(instances.len()))
-    }
-
-    async fn get_type_schema(
-        &self,
-        type_id: &str,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError> {
-        self.0.get_type_schema(type_id).await
-    }
-
-    async fn get_type_schema_by_uuid(
-        &self,
-        type_uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError> {
-        self.0.get_type_schema_by_uuid(type_uuid).await
-    }
-
-    async fn get_type_schemas(
-        &self,
-        type_ids: Vec<String>,
-    ) -> std::collections::HashMap<
-        String,
-        Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-    > {
-        self.0.get_type_schemas(type_ids).await
-    }
-
-    async fn get_type_schemas_by_uuid(
-        &self,
-        type_uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<
-        Uuid,
-        Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-    > {
-        self.0.get_type_schemas_by_uuid(type_uuids).await
-    }
-
-    async fn list_type_schemas(
-        &self,
-        query: types_registry_sdk::TypeSchemaQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsTypeSchema>, toolkit_canonical_errors::CanonicalError>
-    {
-        self.0.list_type_schemas(query).await
-    }
-
-    async fn get_instance(
-        &self,
-        id: &str,
-    ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError> {
-        self.0.get_instance(id).await
-    }
-
-    async fn get_instance_by_uuid(
-        &self,
-        uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError> {
-        self.0.get_instance_by_uuid(uuid).await
-    }
-
-    async fn get_instances(
-        &self,
-        ids: Vec<String>,
-    ) -> std::collections::HashMap<
-        String,
-        Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-    > {
-        self.0.get_instances(ids).await
-    }
-
-    async fn get_instances_by_uuid(
-        &self,
-        uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<
-        Uuid,
-        Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-    > {
-        self.0.get_instances_by_uuid(uuids).await
-    }
-
-    async fn list_instances(
-        &self,
-        query: types_registry_sdk::InstanceQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsInstance>, toolkit_canonical_errors::CanonicalError>
-    {
-        self.0.list_instances(query).await
-    }
-}
-
 #[tokio::test]
 async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_contribution_client()
 {
@@ -2764,9 +2662,9 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     let root = Uuid::from_u128(0xa0);
     let broker = Arc::new(recording_broker::RecordingBroker::default());
     let hub = wired_hub();
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(AcceptingRegistry(
+    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
         types_registry_sdk::testing::MockTypesRegistryClient::new(),
-    )));
+    ));
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(
         Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
     );
@@ -2781,8 +2679,8 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     .with_db((*harness.db).clone());
     let gear = SettingsService::default();
     gear.init(&ctx).await.expect("init");
-    // What `serve` does beside the consumer: learn the root and register the
-    // cache topic and type, so the request path may publish.
+    // What `serve` does beside the consumer: learn the root, so the request
+    // path may publish.
     assert!(
         gear.event_broker()
             .expect("bound")

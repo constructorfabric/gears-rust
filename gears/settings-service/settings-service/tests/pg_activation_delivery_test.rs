@@ -43,8 +43,7 @@ use event_broker_sdk::EventV1;
 use serde_json::json;
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::gts::{
-    ACTIVATION_SUBJECT_TYPE, ACTIVATION_TOPIC_ID, CACHE_INVALIDATE_EVENT_TYPE,
-    CHANGE_NOTIFICATION_EVENT_TYPE,
+    ACTIVATION_SUBJECT_TYPE, CACHE_INVALIDATE_EVENT_TYPE, CHANGE_NOTIFICATION_EVENT_TYPE,
 };
 use settings_service_sdk::models::ScopeClass;
 use toolkit_security::{AccessScope, SecurityContext};
@@ -142,17 +141,6 @@ async fn hold_the_scan(
 async fn scan_idle(pg: &PgFixture) {
     until_async("the pass to release its lock", || async {
         pg.advisory_locks().await == 0
-    })
-    .await;
-}
-
-/// The loop registered the activation types with the registry.
-async fn registered(platform: &Platform) {
-    until("the loop to register the activation types", || {
-        platform.registry.has_registered(ACTIVATION_TOPIC_ID)
-            && platform
-                .registry
-                .has_registered(CHANGE_NOTIFICATION_EVENT_TYPE)
     })
     .await;
 }
@@ -284,7 +272,6 @@ async fn a_committed_change_publishes_one_notification_per_pair_after_its_broadc
     };
     let deadlocks = s.pg.deadlocks().await;
     s.serve(1).await;
-    registered(&s.platform).await;
     // The loop is kept out: what follows is the request's own publishing.
     let (_scan_db, scan) = hold_the_scan(&s.pg).await;
     s.platform.broker.forget_published();

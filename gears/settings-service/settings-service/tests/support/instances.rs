@@ -115,7 +115,7 @@ pub struct Rig {
 
 impl Rig {
     /// A rig whose broker is up: the replica's broker client has learned the
-    /// root tenant, and the first tick registers the activation types.
+    /// root tenant.
     pub async fn new(name: &str) -> Option<Self> {
         Self::build(name, true).await
     }

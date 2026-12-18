@@ -15,11 +15,13 @@
 //! what*, so a replica re-reads through its ordinary authorization.
 //!
 //! The event type is a derived schema of the broker's event base and the topic
-//! an instance of its topic base; the broker registers the bases, so the gear
-//! registers these two once the broker resolves. The activation subject type is
-//! this gear's own control-plane type and is published with the gear's manifest
-//! (`gts_publication(...)`), admitted before any application `init`, like the
-//! `setting_type` base; it is declared in the SDK, beside its identifier.
+//! an instance of its topic base. Both — and their activation counterparts
+//! below — are published with the gear's manifest (`gts_publication(...)`),
+//! admitted before any application `init`: `crate::gts` submits what these
+//! builders build, and the broker loads them from the registry. The activation
+//! subject type is this gear's own control-plane type, published with the
+//! manifest as well, like the `setting_type` base; it is declared in the SDK,
+//! beside its identifier.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -130,8 +132,8 @@ fn derived_event_type_schema(
     })
 }
 
-/// The cache topic as an instance of the broker's topic base, ready to
-/// register. Retention is left to the broker's configured default.
+/// The cache topic as an instance of the broker's topic base, as the gear's
+/// manifest carries it. Retention is left to the broker's configured default.
 #[must_use]
 pub fn cache_topic_instance() -> Value {
     json!({
@@ -185,8 +187,9 @@ pub fn change_notification_event_type_schema() -> Value {
     )
 }
 
-/// The activation topic as an instance of the broker's topic base, ready to
-/// register. Retention is left to the broker's configured default.
+/// The activation topic as an instance of the broker's topic base, as the
+/// gear's manifest carries it. Retention is left to the broker's configured
+/// default.
 #[must_use]
 pub fn activation_topic_instance() -> Value {
     json!({

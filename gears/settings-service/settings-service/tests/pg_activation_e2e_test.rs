@@ -732,8 +732,8 @@ async fn a_repeated_notification_is_re_applied_and_its_report_writes_no_second_r
 }
 
 /// *No broker*: a write commits with its state `awaiting` and nothing
-/// published; the loop idles; once the broker appears the loop registers the
-/// types and delivers, and the consumer's group joins, reads and reports.
+/// published; the loop idles; once the broker appears the loop delivers, and
+/// the consumer's group joins, reads and reports.
 #[tokio::test]
 async fn a_write_without_a_broker_stays_awaiting_until_the_broker_appears() {
     let Some(pg) = pg_fixture("activation-e2e").await else {
@@ -784,12 +784,6 @@ async fn a_write_without_a_broker_stays_awaiting_until_the_broker_appears() {
         matches!(handle.states().get(&key), Some(KeyState::Registered { .. })),
         "no broker is not a pending key"
     );
-    assert!(
-        !platform
-            .registry
-            .has_registered(settings_service_sdk::gts::ACTIVATION_TOPIC_ID),
-        "the loop idles until a broker resolves"
-    );
 
     replica.plug_broker(&platform);
     until("the consumer to hear the change", || {
@@ -803,12 +797,6 @@ async fn a_write_without_a_broker_stays_awaiting_until_the_broker_appears() {
             .is_some_and(|s| s.status == "succeeded")
     })
     .await;
-    assert!(
-        platform
-            .registry
-            .has_registered(settings_service_sdk::gts::CHANGE_NOTIFICATION_EVENT_TYPE),
-        "the loop registered the activation types once the broker resolved"
-    );
     assert_eq!(applier.heard()[0].1, json!("one"));
     replica.stop().await;
 }

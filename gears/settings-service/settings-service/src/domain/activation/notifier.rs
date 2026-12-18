@@ -51,8 +51,7 @@ use crate::domain::error::DomainError;
 #[async_trait]
 pub trait NotificationPublisher: Send {
     /// Whether the request can publish a notification at all: a broker
-    /// resolved, the activation types registered and the root tenant's id
-    /// known.
+    /// resolved and the root tenant's id known.
     fn can_notify(&self) -> bool;
 
     /// Whether an earlier publish of the request failed.
@@ -304,15 +303,6 @@ pub trait NotificationGateway: Send + Sync {
     /// The root tenant's id, once the replica's consumer task learned it.
     fn root_tenant(&self) -> Option<Uuid>;
 
-    /// Whether the activation topic and the `change_notification` type are
-    /// registered.
-    fn registered(&self) -> bool;
-
-    /// Register the activation topic and the `change_notification` type,
-    /// idempotently. `true` when both are registered; a refusal is logged by
-    /// the client and answered `false`. Cut short by `cancel`.
-    async fn register(&self, cancel: &CancellationToken) -> bool;
-
     /// A publishing session for the loop's pass: `None` while no broker is in
     /// the hub or the root tenant is unknown.
     fn session(&self) -> Option<Box<dyn BroadcastSink>>;
@@ -345,10 +335,6 @@ pub enum Tick {
     /// No broker resolves, or the root tenant's id is unknown: the gauges were
     /// refreshed and the pass ran its forgetting and orphan sweep only.
     Idle,
-    /// The activation types are not registered (refused or failed): logged,
-    /// retried on the next tick; the pass ran its forgetting and orphan sweep
-    /// only.
-    NotRegistered,
     /// Another replica holds the scan lock: this replica's pass ended at once.
     Skipped,
     /// The pass ran to its end.
@@ -374,7 +360,6 @@ impl Tick {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::NotRegistered => "not_registered",
             Self::Skipped => "skipped",
             Self::Complete { .. } => "complete",
             Self::BrokerLost => "broker_lost",
@@ -472,13 +457,6 @@ impl ActivationNotifier {
     #[must_use]
     pub const fn silent_after(&self) -> u32 {
         self.silent_after
-    }
-
-    /// Whether the activation types are registered: the end-of-request hook
-    /// publishes no notification before.
-    #[must_use]
-    pub fn registered(&self) -> bool {
-        self.gateway.registered()
     }
 
     /// The notification half of the end-of-request hook: per pair the request
@@ -633,8 +611,7 @@ impl ActivationNotifier {
     /// One tick of the delivery loop, after the interval: refresh the gauges,
     /// then run one pass whether or not a broker resolves — its forgetting and
     /// orphan sweep on every tick, its call of silence and its publishing only
-    /// with a broker, the root tenant's id and the registered activation
-    /// types.
+    /// with a broker and the root tenant's id.
     ///
     /// The tick runs inside an `activation.deliver` span, a root of its own,
     /// whose only attribute is the tick's `end`; each pair it re-publishes
@@ -655,7 +632,7 @@ impl ActivationNotifier {
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-8
         self.refresh_gauges().await;
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-8
-        let ready = self.readiness(cancel).await;
+        let ready = self.readiness();
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-13
         let outcome = self.deliver(ready.is_ok(), cancel).await;
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-13
@@ -680,9 +657,8 @@ impl ActivationNotifier {
     }
 
     /// Whether the pass's broker-dependent part may run: `Err` with the tick's
-    /// end when no broker resolves, the root tenant's id is not yet known, or
-    /// the activation types are not — and could not now be — registered.
-    async fn readiness(&self, cancel: &CancellationToken) -> Result<(), Tick> {
+    /// end when no broker resolves or the root tenant's id is not yet known.
+    fn readiness(&self) -> Result<(), Tick> {
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-9
         if !self.gateway.broker_present() {
             tracing::debug!("no broker resolves; the delivery pass forgets and sweeps only");
@@ -697,15 +673,6 @@ impl ActivationNotifier {
             return Err(Tick::Idle);
         }
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-10
-        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-11
-        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-12
-        if !self.gateway.registered() && !self.gateway.register(cancel).await {
-            // The client logged the reason at `warn`; the next tick registers
-            // again, and publishes and the call of silence stay off meanwhile.
-            return Err(Tick::NotRegistered);
-        }
-        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-12
-        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-11
         Ok(())
     }
 

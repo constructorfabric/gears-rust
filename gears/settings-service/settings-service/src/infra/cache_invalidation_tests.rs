@@ -16,9 +16,7 @@ use settings_service_sdk::gts::{
 };
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
-use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
-use types_registry_sdk::RegisterResult;
 use uuid::Uuid;
 
 use super::CacheInvalidationConsumer;
@@ -28,7 +26,7 @@ use crate::domain::platform_scope::PlatformScope;
 use crate::domain::resolution::EffectiveCache;
 use crate::domain::resolution::cache::tests_entry;
 use crate::infra::broker_group::lifecycle_tests as lifecycle;
-use crate::infra::event_broker::{Backoff, CacheSchemaRegistry, EventBrokerClient};
+use crate::infra::event_broker::{Backoff, EventBrokerClient};
 use crate::test_support::scripted_broker::{ScriptedBroker, refused};
 
 const ROOT: Uuid = Uuid::from_u128(0xa0);
@@ -40,38 +38,6 @@ fn tenant(n: u128) -> Uuid {
 // ---------------------------------------------------------------------------
 // Doubles
 // ---------------------------------------------------------------------------
-
-/// A registry that accepts, or refuses every document.
-struct Registry {
-    refuse: bool,
-}
-
-impl Registry {
-    fn answer(&self) -> Vec<RegisterResult> {
-        if self.refuse {
-            vec![RegisterResult::Err {
-                gts_id: None,
-                error: CanonicalError::from(crate::domain::error::DomainError::Internal {
-                    diagnostic: "registry says no".to_owned(),
-                }),
-            }]
-        } else {
-            vec![RegisterResult::Ok {
-                gts_id: "gts.x".to_owned(),
-            }]
-        }
-    }
-}
-
-#[async_trait]
-impl CacheSchemaRegistry for Registry {
-    async fn register_topic(&self, _: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(self.answer())
-    }
-    async fn register_event_type(&self, _: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(self.answer())
-    }
-}
 
 struct Scope;
 
@@ -97,7 +63,7 @@ struct Fixture {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
-fn fixture(registry_refuses: bool, plugged: bool) -> Fixture {
+fn fixture(plugged: bool) -> Fixture {
     let logs = LogBuf::default();
     let guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
@@ -115,9 +81,6 @@ fn fixture(registry_refuses: bool, plugged: bool) -> Fixture {
     let client = Arc::new(
         EventBrokerClient::new(
             Arc::clone(&hub),
-            Arc::new(Registry {
-                refuse: registry_refuses,
-            }),
             Arc::new(Scope),
             Duration::from_secs(2),
             Uuid::from_u128(0x1d),
@@ -233,7 +196,7 @@ fn invalidation(keys: &[&str]) -> Value {
 
 #[tokio::test]
 async fn a_refused_join_is_retried_on_the_one_group_and_leaks_none() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.join_refusals.store(3, Ordering::SeqCst);
     f.start();
     until("the stream to open", || f.broker.opened_streams() == 1).await;
@@ -258,7 +221,7 @@ async fn a_refused_join_is_retried_on_the_one_group_and_leaks_none() {
 
 #[tokio::test]
 async fn a_refused_group_creation_is_retried_until_one_group_is_held() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.create_refusals.store(2, Ordering::SeqCst);
     f.start();
     until("the stream to open", || f.broker.opened_streams() == 1).await;
@@ -269,7 +232,7 @@ async fn a_refused_group_creation_is_retried_until_one_group_is_held() {
 
 #[tokio::test]
 async fn the_join_carries_one_interest_for_the_type_under_the_root_and_seeks_the_latest() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.start();
     until("the stream to open", || f.broker.opened_streams() == 1).await;
 
@@ -297,7 +260,7 @@ async fn the_join_carries_one_interest_for_the_type_under_the_root_and_seeks_the
 
 #[tokio::test]
 async fn a_cache_invalidate_delivery_evicts_the_named_keys_key_wide() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     for (key, t) in [("k.one", 2), ("k.one", 3), ("k.two", 2), ("k.keep", 2)] {
         f.cache.seed(Arc::new(tests_entry(key, tenant(t))));
     }
@@ -324,7 +287,7 @@ async fn a_cache_invalidate_delivery_evicts_the_named_keys_key_wide() {
 
 #[tokio::test]
 async fn another_type_and_a_malformed_body_evict_nothing_and_the_consumer_keeps_running() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.cache.seed(Arc::new(tests_entry("k.one", tenant(2))));
     f.cache.seed(Arc::new(tests_entry("k.last", tenant(2))));
     f.start();
@@ -361,7 +324,7 @@ async fn another_type_and_a_malformed_body_evict_nothing_and_the_consumer_keeps_
 
 #[tokio::test]
 async fn stop_leaves_and_deletes_the_group_once_and_logs_start_and_stop() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.start();
     until("the stream to open", || f.broker.opened_streams() == 1).await;
     let group = f.broker.creates.lock().unwrap()[0];
@@ -383,7 +346,7 @@ async fn stop_leaves_and_deletes_the_group_once_and_logs_start_and_stop() {
 
 #[tokio::test]
 async fn a_failed_delete_on_stop_warns_and_the_task_still_ends() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.delete_fails.store(true, Ordering::SeqCst);
     f.start();
     until("the stream to open", || f.broker.opened_streams() == 1).await;
@@ -396,7 +359,7 @@ async fn a_failed_delete_on_stop_warns_and_the_task_still_ends() {
 
 #[tokio::test]
 async fn a_stream_that_ends_pauses_deletes_the_group_and_resumes_on_a_new_one() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.start();
     until("the first stream", || f.broker.opened_streams() == 1).await;
     let first = f.broker.creates.lock().unwrap()[0];
@@ -427,7 +390,7 @@ async fn a_stream_that_ends_pauses_deletes_the_group_and_resumes_on_a_new_one() 
 
 #[tokio::test]
 async fn a_stream_error_is_a_lost_broker_and_a_failed_delete_still_drops_the_group() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.delete_fails.store(true, Ordering::SeqCst);
     f.start();
     until("the first stream", || f.broker.opened_streams() == 1).await;
@@ -442,7 +405,7 @@ async fn a_stream_error_is_a_lost_broker_and_a_failed_delete_still_drops_the_gro
 
 #[tokio::test]
 async fn a_broker_that_leaves_the_hub_pauses_the_consumer_and_its_return_resumes_it() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.start();
     until("the first stream", || f.broker.opened_streams() == 1).await;
     let first = f.broker.creates.lock().unwrap()[0];
@@ -463,7 +426,7 @@ async fn a_broker_that_leaves_the_hub_pauses_the_consumer_and_its_return_resumes
 
 #[tokio::test]
 async fn a_terminal_control_frame_joins_again_through_the_same_group() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.start();
     until("the first stream", || f.broker.opened_streams() == 1).await;
 
@@ -482,31 +445,8 @@ async fn a_terminal_control_frame_joins_again_through_the_same_group() {
 }
 
 #[tokio::test]
-async fn a_refused_registration_leaves_the_consumer_idle_without_a_group() {
-    let mut f = fixture(true, true);
-    f.start();
-    until("the refusal to be logged", || {
-        f.logs.text().contains("not registered")
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    assert_eq!(
-        f.broker.creates(),
-        0,
-        "no group while registration is refused"
-    );
-    assert!(
-        !f.client.state().types_registered,
-        "and the publish side reads skipped"
-    );
-    f.stop().await;
-    assert!(f.broker.deletes().is_empty());
-}
-
-#[tokio::test]
 async fn a_cancel_while_no_broker_is_resolvable_ends_the_task_cleanly() {
-    let mut f = fixture(false, false);
+    let mut f = fixture(false);
     f.start();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(f.broker.creates(), 0);
@@ -555,7 +495,7 @@ fn consumed_spans(
 
 #[test]
 fn a_delivery_with_a_traceparent_continues_the_carried_trace_and_evicts() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     f.cache.seed(Arc::new(tests_entry("k.one", tenant(2))));
     let carried = format!("00-{CARRIED_TRACE}-00f067aa0ba902b7-01");
     let spans = consumed_spans(&f, Some(&carried));
@@ -575,7 +515,7 @@ fn a_delivery_with_a_traceparent_continues_the_carried_trace_and_evicts() {
 
 #[test]
 fn a_delivery_without_a_traceparent_opens_a_fresh_root_and_still_evicts() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     f.cache.seed(Arc::new(tests_entry("k.one", tenant(2))));
     let spans = consumed_spans(&f, None);
     assert_eq!(spans.len(), 1);
@@ -594,7 +534,7 @@ fn a_delivery_without_a_traceparent_opens_a_fresh_root_and_still_evicts() {
 
 #[test]
 fn every_cache_invalidate_delivery_observes_publish_to_deliver_even_a_malformed_one() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     let metrics = Arc::new(RecordingNotifyMetrics::default());
     let consumer = CacheInvalidationConsumer::new(f.client.clone(), f.cache)
         .with_metrics(Arc::clone(&metrics) as Arc<dyn NotifyMetrics>);
@@ -633,7 +573,7 @@ fn every_cache_invalidate_delivery_observes_publish_to_deliver_even_a_malformed_
 
 #[tokio::test]
 async fn a_join_that_never_returns_does_not_hold_the_stop_and_the_group_is_released() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.join_hangs.store(true, Ordering::SeqCst);
     f.start();
     until("the join to be entered", || {
@@ -662,7 +602,7 @@ async fn a_join_that_never_returns_does_not_hold_the_stop_and_the_group_is_relea
 
 #[tokio::test]
 async fn a_leave_that_never_returns_does_not_starve_the_group_deletion() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     f.broker.leave_hangs.store(true, Ordering::SeqCst);
     let consumer = CacheInvalidationConsumer::new(Arc::clone(&f.client), Arc::clone(&f.cache))
         .with_timing(
@@ -696,7 +636,7 @@ async fn a_leave_that_never_returns_does_not_starve_the_group_deletion() {
 
 #[tokio::test]
 async fn a_group_creation_that_never_returns_does_not_hold_the_stop() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.create_hangs.store(true, Ordering::SeqCst);
     f.start();
     until("the creation to be entered", || {
@@ -723,7 +663,7 @@ async fn a_group_creation_that_never_returns_does_not_hold_the_stop() {
 
 #[tokio::test]
 async fn a_join_that_never_returns_is_abandoned_for_the_broker_the_hub_holds_now() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.join_hangs.store(true, Ordering::SeqCst);
     f.start_with_call_deadline(Duration::from_millis(50));
     until("the join to be entered", || {
@@ -764,7 +704,7 @@ async fn a_join_that_never_returns_is_abandoned_for_the_broker_the_hub_holds_now
 
 #[tokio::test]
 async fn a_group_creation_that_never_returns_is_abandoned_for_the_broker_the_hub_holds_now() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.create_hangs.store(true, Ordering::SeqCst);
     f.start_with_call_deadline(Duration::from_millis(50));
     until("the creation to be entered", || {
@@ -793,7 +733,7 @@ async fn a_group_creation_that_never_returns_is_abandoned_for_the_broker_the_hub
 
 #[tokio::test]
 async fn a_join_answered_with_a_missing_group_creates_another_group() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.join_group_gone.store(1, Ordering::SeqCst);
     f.start();
 
@@ -824,7 +764,7 @@ async fn a_join_answered_with_a_missing_group_creates_another_group() {
 
 #[tokio::test]
 async fn a_broker_that_ends_every_stream_at_once_is_not_retried_in_a_hot_loop() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.broker.streams_end_at_once.store(true, Ordering::SeqCst);
     f.start();
     until("six groups to have been created", || {
@@ -846,7 +786,7 @@ async fn a_broker_that_ends_every_stream_at_once_is_not_retried_in_a_hot_loop() 
 
 #[tokio::test]
 async fn the_first_frame_resets_the_backoff() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     let consumer = CacheInvalidationConsumer::new(Arc::clone(&f.client), Arc::clone(&f.cache));
     let mut pause = f.client.backoff();
     pause.next();
@@ -875,7 +815,7 @@ async fn the_first_frame_resets_the_backoff() {
 
 #[tokio::test]
 async fn a_terminal_control_frame_does_not_reset_the_backoff() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     let consumer = CacheInvalidationConsumer::new(Arc::clone(&f.client), Arc::clone(&f.cache));
     let mut pause = f.client.backoff();
     pause.next();
@@ -898,7 +838,7 @@ async fn a_terminal_control_frame_does_not_reset_the_backoff() {
 
 #[tokio::test]
 async fn a_quiet_stream_that_stays_open_long_enough_resets_the_backoff() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     let consumer = CacheInvalidationConsumer::new(Arc::clone(&f.client), Arc::clone(&f.cache))
         .with_timing(
             Duration::from_secs(2),
@@ -932,7 +872,7 @@ async fn a_quiet_stream_that_stays_open_long_enough_resets_the_backoff() {
 
 #[tokio::test]
 async fn deliveries_already_waiting_on_the_stream_are_evicted_in_one_call_over_their_union() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     for (key, t) in [("k.one", 2), ("k.one", 3), ("k.two", 2), ("k.keep", 2)] {
         f.cache.seed(Arc::new(tests_entry(key, tenant(t))));
     }
@@ -970,7 +910,7 @@ async fn deliveries_already_waiting_on_the_stream_are_evicted_in_one_call_over_t
 
 #[tokio::test]
 async fn a_terminal_frame_behind_a_delivery_still_lets_the_delivery_evict_first() {
-    let f = fixture(false, true);
+    let f = fixture(true);
     f.cache.seed(Arc::new(tests_entry("k.one", tenant(2))));
     let consumer = CacheInvalidationConsumer::new(Arc::clone(&f.client), Arc::clone(&f.cache));
     let mut pause = f.client.backoff();
@@ -996,7 +936,7 @@ async fn a_terminal_frame_behind_a_delivery_still_lets_the_delivery_evict_first(
 
 #[tokio::test]
 async fn a_stop_during_a_rejoins_leave_still_leaves_the_subscription_before_the_delete() {
-    let mut f = fixture(false, true);
+    let mut f = fixture(true);
     f.start();
     until("the stream to open", || f.broker.opened_streams() == 1).await;
     let group = f.broker.creates.lock().unwrap()[0];
@@ -1037,7 +977,7 @@ struct CacheHarness(Fixture);
 
 impl CacheHarness {
     fn new() -> Self {
-        Self(fixture(false, true))
+        Self(fixture(true))
     }
 }
 

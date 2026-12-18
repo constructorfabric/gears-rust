@@ -167,7 +167,6 @@ impl LockMetrics for RecordingLockMetrics {
 // ---------------------------------------------------------------------------
 
 use event_broker_sdk::EventV1;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -805,19 +804,13 @@ pub struct Gate {
 }
 
 /// A [`NotificationGateway`] double: a broker that may be absent, a root that
-/// may be unknown, registration that may be refused, and a publishing session
-/// that records what it is handed and answers as scripted.
+/// may be unknown, and a publishing session that records what it is handed and
+/// answers as scripted.
 pub struct FakeNotifications {
     /// Whether the hub holds a broker.
     pub broker: Arc<std::sync::atomic::AtomicBool>,
     /// The root tenant's id, once known.
     pub root: Mutex<Option<Uuid>>,
-    /// Whether the activation types are registered.
-    pub registered: std::sync::atomic::AtomicBool,
-    /// Whether the next registration succeeds.
-    pub registration_succeeds: std::sync::atomic::AtomicBool,
-    /// How many registrations were attempted.
-    pub registrations: AtomicUsize,
     /// The events the session was handed, in order.
     pub published: Arc<Mutex<Vec<EventV1>>>,
     /// What the next publishes do; once empty, they are accepted.
@@ -829,15 +822,12 @@ pub struct FakeNotifications {
 }
 
 impl FakeNotifications {
-    /// A ready gateway: a broker, a known root, registered types.
+    /// A ready gateway: a broker and a known root.
     #[must_use]
     pub fn ready() -> Arc<Self> {
         Arc::new(Self {
             broker: Arc::new(true.into()),
             root: Mutex::new(Some(Uuid::from_u128(0xa0))),
-            registered: true.into(),
-            registration_succeeds: true.into(),
-            registrations: AtomicUsize::new(0),
             published: Arc::default(),
             script: Arc::default(),
             gate: Arc::default(),
@@ -901,19 +891,6 @@ impl NotificationGateway for FakeNotifications {
 
     fn root_tenant(&self) -> Option<Uuid> {
         *self.root.lock().expect("root")
-    }
-
-    fn registered(&self) -> bool {
-        self.registered.load(Ordering::SeqCst)
-    }
-
-    async fn register(&self, _cancel: &CancellationToken) -> bool {
-        self.registrations.fetch_add(1, Ordering::SeqCst);
-        let ok = self.registration_succeeds.load(Ordering::SeqCst);
-        if ok {
-            self.registered.store(true, Ordering::SeqCst);
-        }
-        ok
     }
 
     fn session(&self) -> Option<Box<dyn BroadcastSink>> {

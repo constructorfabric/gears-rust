@@ -42,7 +42,6 @@ impl RecordingGateway {
         Self {
             broker: true,
             state: BroadcastState {
-                types_registered: true,
                 root_tenant_known: true,
             },
             root: Some(root),
