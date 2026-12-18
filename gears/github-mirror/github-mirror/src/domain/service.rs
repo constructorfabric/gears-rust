@@ -47,7 +47,7 @@ use super::repo::{
 };
 use super::scope::ScopeConfig;
 use super::sync::conversations::{self, group_conversations};
-use super::sync::mirror_worker::CredentialBinding;
+use super::sync::mirror_worker::JobSession;
 use super::sync::{
     ChangeGate, Family, MirrorWorker, RepoPhaseRunner, RunState, SessionTelemetry, SweepWatermark,
     TaskFailure, TaskKind, Worker,
@@ -5296,9 +5296,10 @@ impl Service {
     }
 
     /// `session_id`, `credential_key_is_candidate` and `github` are the job's:
-    /// the client it reads with, and the session whose candidate key is bound
-    /// once Discovery has read the repository with it. `None` reads with the
-    /// service's own client and leaves the binding alone.
+    /// the client it reads with, and the session Discovery stores the
+    /// repository id on and binds a candidate key to once it has read the
+    /// repository with it. `None` reads with the service's own client and
+    /// leaves the session alone.
     #[allow(
         clippy::too_many_arguments,
         reason = "the run's own inputs, as `sync_repository` takes them, plus the credential"
@@ -5362,11 +5363,11 @@ impl Service {
             },
         ));
         let outcome = match self
-            .credential_binding(ctx, session_id, credential_key_is_candidate)
+            .job_session(ctx, session_id, credential_key_is_candidate)
             .await
         {
-            Ok(binding) => {
-                self.run_phases(&run, self.github_for(github), binding, progress, cancel)
+            Ok(session) => {
+                self.run_phases(&run, self.github_for(github), session, progress, cancel)
                     .await
             }
             Err(e) => Err(e),
@@ -5459,7 +5460,7 @@ impl Service {
         &self,
         run: &Arc<RunState>,
         github: Arc<dyn GithubPort>,
-        binding: Option<CredentialBinding>,
+        session: Option<JobSession>,
         progress: &SyncProgress,
         cancel: &CancellationToken,
     ) -> Result<SyncSummary, DomainError> {
@@ -5478,7 +5479,7 @@ impl Service {
                 Arc::clone(run),
                 self.config.scope,
             )
-            .with_credential_binding(binding),
+            .with_job_session(session),
         );
         let runner = RepoPhaseRunner::new(
             vec![worker],

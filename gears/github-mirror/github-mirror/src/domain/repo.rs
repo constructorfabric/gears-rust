@@ -1764,6 +1764,15 @@ pub trait SyncSessionRepository: Send + Sync {
         session_id: Uuid,
     ) -> Result<bool, DomainError>;
 
+    /// Store the repository id Discovery read on the session. `false` when no
+    /// session row changed.
+    async fn record_repo_id(
+        &self,
+        scope: &AccessScope,
+        session_id: Uuid,
+        repo_id: i64,
+    ) -> Result<bool, DomainError>;
+
     /// The heartbeat's write: `progress_percent`, `telemetry_json` and
     /// `updated_at` only, so a tick never overwrites the rest of the row with
     /// a stale copy.

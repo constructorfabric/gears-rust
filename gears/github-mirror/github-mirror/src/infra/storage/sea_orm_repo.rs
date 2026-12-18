@@ -6195,6 +6195,24 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
         Ok(result.rows_affected > 0)
     }
 
+    async fn record_repo_id(
+        &self,
+        scope: &AccessScope,
+        session_id: Uuid,
+        repo_id: i64,
+    ) -> Result<bool, DomainError> {
+        let conn = self.db.conn()?;
+        let result = SyncSessionEntity::update_many()
+            .secure()
+            .scope_with(scope)
+            .filter(sea_orm::Condition::all().add(sync_sessions::Column::Id.eq(session_id)))
+            .col_expr(sync_sessions::Column::RepoId, Expr::value(repo_id))
+            .exec(&conn)
+            .await
+            .map_err(map_scope_error)?;
+        Ok(result.rows_affected > 0)
+    }
+
     async fn record_heartbeat(
         &self,
         scope: &AccessScope,

@@ -255,30 +255,44 @@ impl RunState {
     }
 }
 
-/// The credential a sync names, bound to the repository once Discovery has
-/// read it with that credential (gears-rust#5970).
+/// The session of the job a run serves: Discovery stores the repository id
+/// on it, and binds the repository to the credential the sync names
+/// (gears-rust#5970).
 #[domain_model]
-pub struct CredentialBinding {
+pub struct JobSession {
     pub sync_sessions: Arc<dyn SyncSessionRepository>,
     /// The scope the session row is written in.
     pub scope: AccessScope,
-    /// The session whose `credential_key` the repository is bound to.
+    /// The session Discovery writes to.
     pub session_id: Uuid,
+    /// Whether the session's `credential_key` is a candidate to bind.
+    pub binds_credential: bool,
 }
 
-impl CredentialBinding {
-    /// Bind `repo_full_name` to the session's credential.
+impl JobSession {
+    /// Store `repo_id` on the session and bind `repo_full_name` to the
+    /// session's candidate credential.
     ///
     /// # Errors
     /// As the session table answers, and `Internal` when it holds no row for
     /// the session: a missing row is a bug or a concurrent delete, and the run
     /// must not go on as if the repository were bound.
-    pub async fn write(&self, repo_full_name: &str) -> Result<(), DomainError> {
-        let bound = self
+    pub async fn record_discovery(
+        &self,
+        repo_full_name: &str,
+        repo_id: i64,
+    ) -> Result<(), DomainError> {
+        let mut written = self
             .sync_sessions
-            .bind_credential_key(&self.scope, self.session_id)
+            .record_repo_id(&self.scope, self.session_id, repo_id)
             .await?;
-        if bound {
+        if self.binds_credential {
+            written &= self
+                .sync_sessions
+                .bind_credential_key(&self.scope, self.session_id)
+                .await?;
+        }
+        if written {
             return Ok(());
         }
         if self
@@ -288,7 +302,7 @@ impl CredentialBinding {
             .is_none()
         {
             return Err(DomainError::internal(format!(
-                "no session for {repo_full_name} to bind its credential to"
+                "no session for {repo_full_name} to record its discovery on"
             )));
         }
         Ok(())
@@ -305,7 +319,7 @@ pub struct MirrorWorker {
     pull_requests: Arc<dyn PullRequestRepository>,
     run: Arc<RunState>,
     configured_scope: ScopeConfig,
-    binding: Option<CredentialBinding>,
+    session: Option<JobSession>,
 }
 
 impl MirrorWorker {
@@ -327,17 +341,17 @@ impl MirrorWorker {
             pull_requests,
             run,
             configured_scope,
-            binding: None,
+            session: None,
         }
     }
 
-    /// Bind the repository to the sync's named credential as soon as
-    /// Discovery has read it, before any later phase runs: a run that stops
-    /// partway leaves the repository bound, so its resume reads with the
-    /// same credential.
+    /// Record Discovery on the job's session as soon as it has read the
+    /// repository, before any later phase runs: a run that stops partway
+    /// leaves the session with the repository id and the repository bound,
+    /// so its resume reads with the same credential.
     #[must_use]
-    pub fn with_credential_binding(mut self, binding: Option<CredentialBinding>) -> Self {
-        self.binding = binding;
+    pub fn with_job_session(mut self, session: Option<JobSession>) -> Self {
+        self.session = session;
         self
     }
 
@@ -464,9 +478,9 @@ impl MirrorWorker {
         run.tally(|s| s.repository.clone_from(&stored.full_name));
         // A failed write fails Discovery and so the sync: a repository read
         // with a tenant credential must not be left to a read without a token.
-        if let Some(binding) = &self.binding {
-            binding
-                .write(&format!("{}/{}", run.owner, run.name))
+        if let Some(session) = &self.session {
+            session
+                .record_discovery(&format!("{}/{}", run.owner, run.name), stored.id)
                 .await?;
         }
 

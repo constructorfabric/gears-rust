@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::{EnqueueScopes, Service, actions};
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::GithubPort;
-use crate::domain::sync::mirror_worker::CredentialBinding;
+use crate::domain::sync::mirror_worker::JobSession;
 
 impl Service {
     /// Hand the service the clients a sync takes when its request names a
@@ -96,25 +96,26 @@ impl Service {
         github.map_or_else(|| Arc::clone(&self.github), Arc::clone)
     }
 
-    /// What Discovery writes once the session's candidate key has read the
-    /// repository, so later syncs keep using it; `None` without a session,
-    /// and for a key that is not a candidate, which binds nothing.
+    /// The session Discovery writes once it has read the repository: the
+    /// repository id, and the binding of a candidate key, so later syncs keep
+    /// using it; `None` without a session.
     ///
     /// # Errors
     /// `Forbidden` and the like when the caller may not write the session.
-    pub(super) async fn credential_binding(
+    pub(super) async fn job_session(
         &self,
         ctx: &SecurityContext,
         session_id: Option<Uuid>,
         credential_key_is_candidate: bool,
-    ) -> Result<Option<CredentialBinding>, DomainError> {
-        let Some(session_id) = session_id.filter(|_| credential_key_is_candidate) else {
+    ) -> Result<Option<JobSession>, DomainError> {
+        let Some(session_id) = session_id else {
             return Ok(None);
         };
-        Ok(Some(CredentialBinding {
+        Ok(Some(JobSession {
             sync_sessions: Arc::clone(&self.sync_sessions),
             scope: self.repo_status_scope(ctx, actions::UPSERT).await?,
             session_id,
+            binds_credential: credential_key_is_candidate,
         }))
     }
 }
