@@ -503,11 +503,21 @@ switch is best done together with a restart of its workers.
 
 ### Certificate sources
 
-* **Kubernetes.** cert-manager issues the certificates. `deploy/helm/toolkit-common` gets an optional `Certificate`
-  template (the operator supplies the `issuerRef`) or takes an existing Secret, mounts it, and renders the `tls`
-  config and the probe port. Defaults favour short-lived certificates, since this ADR adds no revocation list.
-* **Elsewhere** (VMs, bare metal, Virtuozzo, Profile 2 multi-host). The operator places PEM files from any CA
-  (corporate PKI, Vault PKI, step-ca, OpenSSL) and renews them in place; ToolKit picks up the change.
+In Gears 1.0, native TLS and mTLS use PEM files. The operator arranges certificate issuance, renewal and
+delivery to each process, rotates the CA and monitors expiry. ToolKit validates the files and
+[reloads them for new connections](#rotation). It does not request or renew certificates.
+
+* **Kubernetes.** Use an existing Secret or supply an `issuerRef` so cert-manager can issue and renew
+  certificates. The Helm charts mount the Secret and configure TLS and the probe port. With cert-manager, the charts
+  request short-lived certificates by default because Gears 1.0 does not check revocation lists.
+* **VMs, bare metal, Virtuozzo and multi-host Profile 2.** The operator or a local agent updates the PEM files
+  in place.
+
+[Gears 1.1](https://github.com/constructorfabric/gears-rust/issues/6784) will show how to automate certificate
+renewal with an external CA. The main example uses
+[Smallstep `step-ca` on VMs](https://github.com/constructorfabric/gears-rust/issues/6785).
+A separate example uses [cert-manager on Kubernetes](https://github.com/constructorfabric/gears-rust/issues/6786).
+Both examples use the existing PEM file support in Gears 1.0 and require no changes to ToolKit.
 
 ### Consequences
 
