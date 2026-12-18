@@ -25,7 +25,7 @@ fn probe_router() -> Router {
     let readiness = readiness(Vec::<String>::new());
     let late = LateRoutes::default();
     late.publish(Router::new(), Arc::from("{\"openapi\":\"3.1.0\"}"));
-    build_probe_router(readiness, late)
+    build_probe_router(readiness, late, ProbeRoutes::WithOpenApi)
 }
 
 #[tokio::test]
@@ -48,7 +48,11 @@ async fn healthz_is_always_ok() {
 #[tokio::test]
 async fn readyz_reports_503_until_deps_resolved_then_200() {
     let readiness = readiness(["billing"]);
-    let app = build_probe_router(Arc::clone(&readiness), LateRoutes::default());
+    let app = build_probe_router(
+        Arc::clone(&readiness),
+        LateRoutes::default(),
+        ProbeRoutes::WithOpenApi,
+    );
 
     let resp = app
         .clone()
@@ -109,7 +113,11 @@ async fn readyz_503_when_draining() {
     let readiness = readiness(Vec::<String>::new());
     readiness.mark_startup_complete();
     readiness.set_draining(true);
-    let app = build_probe_router(Arc::clone(&readiness), LateRoutes::default());
+    let app = build_probe_router(
+        Arc::clone(&readiness),
+        LateRoutes::default(),
+        ProbeRoutes::WithOpenApi,
+    );
 
     let resp = app
         .oneshot(
@@ -375,6 +383,8 @@ async fn e2e_startup_readiness_transition_and_graceful_shutdown() {
         // No authenticator: the raw routes run only in development mode.
         auth_disabled: true,
         labels: std::collections::BTreeMap::new(),
+        tls: None,
+        handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
     };
 
     let mut server = super::OopHttpServer::start(Arc::clone(&readiness), options, cancel.clone())
@@ -466,6 +476,8 @@ async fn attach_forwards_configured_labels_to_directory_registration() {
         internal_authenticator: None,
         auth_disabled: false,
         labels: labels.clone(),
+        tls: None,
+        handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
     };
 
     let mut server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -526,6 +538,8 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
         internal_authenticator: None,
         auth_disabled: false,
         labels: std::collections::BTreeMap::new(),
+        tls: None,
+        handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
     };
 
     let server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -572,6 +586,8 @@ async fn user_advertise_uri_is_not_overwritten_by_ephemeral_bind_port() {
         internal_authenticator: None,
         auth_disabled: false,
         labels: std::collections::BTreeMap::new(),
+        tls: None,
+        handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
     };
 
     let server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -620,6 +636,8 @@ async fn gear_handler_receives_connect_info_through_fallback() {
         // No authenticator: the raw routes run only in development mode.
         auth_disabled: true,
         labels: std::collections::BTreeMap::new(),
+        tls: None,
+        handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
     };
 
     let mut server = super::OopHttpServer::start(readiness, options, cancel.clone())
@@ -2339,5 +2357,192 @@ mod request_limits {
                 (StatusCode::OK, Bytes::from_static(b"abcd"))
             );
         }
+    }
+}
+
+/// `oop_http.tls` on the real serve path (ADR-0013): the TLS listener serves
+/// the gear routes and the `OpenAPI` documents, the plaintext probe sidecar
+/// only the probes, and gear handlers see the peer chain.
+mod tls {
+    use axum::Extension;
+    use axum::extract::ConnectInfo;
+    use toolkit_security::tls::{ClientAuth, PeerCertificates};
+
+    use super::*;
+    use crate::runtime::tls_test_pki::TestPki;
+
+    async fn start(
+        pki: &TestPki,
+        client_auth: ClientAuth,
+        probe: Option<SocketAddr>,
+    ) -> (OopHttpServer, SocketAddr, CancellationToken) {
+        let addr = free_addr();
+        let cancel = CancellationToken::new();
+        let options = OopServeOptions::new(
+            "tls-gear".to_owned(),
+            "i-1".to_owned(),
+            format!("https://{addr}"),
+            addr,
+            Arc::new(E2eDirectory::default()),
+        )
+        .with_auth_disabled(true)
+        .with_probe_bind_addr(probe)
+        .with_tls(Some(pki.server_tls(client_auth)));
+        let mut server =
+            OopHttpServer::start(readiness(Vec::<String>::new()), options, cancel.clone())
+                .await
+                .expect("server should bind");
+        server
+            .attach(
+                Router::new()
+                    .route("/ping", get(|| async { "pong" }))
+                    .route(
+                    "/peer",
+                    get(
+                        |ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                         peer: Option<Extension<PeerCertificates>>| async move {
+                            format!(
+                                "{} {}",
+                                peer.map_or(0, |Extension(p)| p.chain().len()),
+                                addr.ip()
+                            )
+                        },
+                    ),
+                ),
+                "{\"openapi\":\"3.1.0\"}".to_owned(),
+                OopRoutePolicy::default(),
+            )
+            .expect("attach");
+        (server, addr, cancel)
+    }
+
+    async fn https_get(client: &toolkit_http::HttpClient, url: &str) -> (u16, String) {
+        let response = client.get(url).send().await.expect("request");
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap_or_default())
+    }
+
+    async fn stop(server: OopHttpServer, cancel: &CancellationToken) {
+        cancel.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(5), server.join())
+            .await
+            .expect("server should shut down promptly after cancel");
+        assert!(joined.is_ok(), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn the_tls_listener_serves_openapi_and_the_sidecar_only_probes() {
+        let pki = TestPki::new();
+        let probe = free_addr();
+        let (server, addr, cancel) = start(&pki, ClientAuth::Required, Some(probe)).await;
+        let client = TestPki::http_client(pki.client_bundle(Some(false)));
+
+        assert_eq!(
+            https_get(&client, &format!("https://{addr}/ping")).await,
+            (200, "pong".to_owned())
+        );
+        for path in ["/.well-known/openapi.json", "/openapi.json", "/healthz"] {
+            assert_eq!(
+                https_get(&client, &format!("https://{addr}{path}")).await.0,
+                200,
+                "{path} on the TLS listener"
+            );
+        }
+        // Plaintext to the TLS port gets no HTTP answer.
+        assert_eq!(http_get(addr, "/healthz").await, None);
+
+        assert_eq!(http_get(probe, "/healthz").await, Some(200));
+        assert_eq!(http_get(probe, "/readyz").await, Some(200));
+        assert_eq!(http_get(probe, "/health").await, Some(200));
+        for path in ["/.well-known/openapi.json", "/openapi.json", "/ping"] {
+            assert_eq!(
+                http_get(probe, path).await,
+                Some(404),
+                "{path} must not be served by the plaintext sidecar of a TLS listener"
+            );
+        }
+        stop(server, &cancel).await;
+    }
+
+    #[tokio::test]
+    async fn without_tls_the_sidecar_still_serves_openapi() {
+        let addr = free_addr();
+        let probe = free_addr();
+        let cancel = CancellationToken::new();
+        let options = OopServeOptions::new(
+            "plain-gear".to_owned(),
+            "i-1".to_owned(),
+            format!("http://{addr}"),
+            addr,
+            Arc::new(E2eDirectory::default()),
+        )
+        .with_auth_disabled(true)
+        .with_probe_bind_addr(Some(probe));
+        let mut server =
+            OopHttpServer::start(readiness(Vec::<String>::new()), options, cancel.clone())
+                .await
+                .expect("server should bind");
+        server
+            .attach(Router::new(), "{}".to_owned(), OopRoutePolicy::default())
+            .expect("attach");
+        assert_eq!(
+            http_get(probe, "/.well-known/openapi.json").await,
+            Some(200)
+        );
+        assert_eq!(http_get(probe, "/openapi.json").await, Some(200));
+        stop(server, &cancel).await;
+    }
+
+    #[tokio::test]
+    async fn gear_handlers_see_connect_info_and_the_peer_chain() {
+        let pki = TestPki::new();
+        let (server, addr, cancel) = start(&pki, ClientAuth::Optional, None).await;
+        let with_cert = TestPki::http_client(pki.client_bundle(Some(false)));
+        let without = TestPki::http_client(pki.client_bundle(None));
+        assert_eq!(
+            https_get(&with_cert, &format!("https://{addr}/peer")).await,
+            (200, "1 127.0.0.1".to_owned())
+        );
+        assert_eq!(
+            https_get(&without, &format!("https://{addr}/peer")).await,
+            (200, "0 127.0.0.1".to_owned())
+        );
+        stop(server, &cancel).await;
+    }
+
+    #[tokio::test]
+    async fn required_refuses_clients_without_an_installation_certificate() {
+        let pki = TestPki::new();
+        let (server, addr, cancel) = start(&pki, ClientAuth::Required, None).await;
+        for identity in [None, Some(true)] {
+            let client = TestPki::http_client(pki.client_bundle(identity));
+            let result = client.get(&format!("https://{addr}/ping")).send().await;
+            assert!(result.is_err(), "{identity:?}: {result:?}");
+        }
+        stop(server, &cancel).await;
+    }
+
+    #[tokio::test]
+    async fn a_dead_tls_accept_loop_fails_the_server_and_cancels_the_process() {
+        let (listener, _tx) =
+            crate::runtime::tls_listener::tests::listener_with_loop(tokio::spawn(async {
+                panic!("accept loop bug")
+            }));
+        let cancel = CancellationToken::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_loop(
+                MainListener::Tls(listener),
+                Router::new(),
+                DrainGuard::new(readiness(Vec::<String>::new())),
+                None,
+                Duration::from_millis(100),
+                cancel.clone(),
+            ),
+        )
+        .await
+        .expect("the serve loop ends");
+        assert!(result.is_err(), "{result:?}");
+        assert!(cancel.is_cancelled(), "the process is told to shut down");
     }
 }

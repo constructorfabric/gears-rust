@@ -28,7 +28,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 | Unit & integration testing (philosophy, patterns, infrastructure) | `12_unit_testing.md` | |
 | E2E testing (philosophy, patterns, infrastructure) | `13_e2e_testing.md` | |
 | DB behavior testing & audit (rules with no exceptions, audit method; choices with a price in TRADEOFFS) | `14_db_behavior_testing.md` | `docs/arch/database/TRADEOFFS.md` |
-| TLS between processes (`tls` bundles, `tls.between_processes`, `clients.*.tls`) | `09_oop_grpc_sdk_pattern.md` (§ TLS between processes) | `docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md` |
+| TLS between processes (`tls` bundles, `tls.between_processes`, `clients.*.tls`, `oop_http.tls`) | `09_oop_grpc_sdk_pattern.md` (§ TLS between processes) | `docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md` |
 | HTTP client (TLS, retries, timeouts, concurrency, OTel tracing, auth hook) | | `docs/adrs/toolkit/0001-toolkit-hyper-tower-http-client.md` |
 | Client circuit breaker (`toolkit-resilience`, generated contract clients) | | `docs/adrs/toolkit/0005-toolkit-client-circuit-breaker.md` |
 | AuthN/AuthZ, PolicyEnforcer, PEP enforcement | `06_authn_authz_secure_orm.md` | `docs/arch/authorization/DESIGN.md` |

@@ -259,8 +259,9 @@ pub struct OopHttpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_limits: Option<crate::runtime::OopRequestLimits>,
     /// Base URL other services use to reach this instance (registered as the
-    /// instance's REST endpoint). Defaults to `http://<listen_addr>` with an
-    /// unspecified host (`0.0.0.0`) rewritten to `127.0.0.1`.
+    /// instance's REST endpoint). Defaults to `http://<listen_addr>` (`https`
+    /// with `tls`) with an unspecified host (`0.0.0.0`) rewritten to
+    /// `127.0.0.1`.
     #[serde(default)]
     pub advertise_uri: Option<String>,
     /// Allow a loopback / unspecified `advertise_uri` (`127.0.0.1`, `::1`,
@@ -298,6 +299,21 @@ pub struct OopHttpConfig {
     /// config file rather than via env.
     #[serde(default, deserialize_with = "de_labels_scalar_to_string")]
     pub labels: std::collections::BTreeMap<String, String>,
+    /// Serve the main listener over TLS from a bundle of `tls.bundles`
+    /// (ADR-0013, `cpt-cf-adr-encryption-between-processes`):
+    ///
+    /// ```yaml
+    /// oop_http:
+    ///   tls:
+    ///     bundle: internal        # needs certificate + private_key
+    ///     client_auth: required   # none (default) | optional | required (need `ca`)
+    /// ```
+    ///
+    /// The default `advertise_uri` becomes `https://…` and an `http://` one is
+    /// refused; the probe sidecar (`probe_bind_addr`) stays plaintext and serves
+    /// only `/healthz`, `/readyz` and `/health`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<toolkit_security::tls::ListenerTlsConfig>,
 }
 
 fn default_drain_timeout_secs() -> u64 {

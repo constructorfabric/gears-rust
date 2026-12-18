@@ -21,6 +21,11 @@
 //!   matching the in-process (`api-gateway`) path. The drain guard also catches
 //!   panics so a panic can neither drop the client connection nor leak the
 //!   in-flight counter (which would otherwise stall graceful drain).
+//! - **TLS** — with [`OopServeOptions::tls`] (`oop_http.tls`, ADR-0013
+//!   `cpt-cf-adr-encryption-between-processes`) the main listener serves TLS
+//!   through a [`TlsListener`](super::TlsListener); the plaintext probe
+//!   sidecar then serves only `/healthz`, `/readyz` and `/health`, and the
+//!   `OpenAPI` documents only on the TLS listener.
 //! - **Request/trace context** — the outermost `trace_context_middleware`
 //!   continues the inbound W3C `traceparent` and scopes the inbound
 //!   `x-request-id` (`toolkit_trace_context::with_request_id`), so the gear's
@@ -56,11 +61,13 @@ use url::Url;
 use cf_system_sdks::directory::{DirectoryClient, RegisterInstanceInfo, ServiceEndpoint};
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_http_middleware::{RouteAuthPolicy, TenantPlane, layer_route_auth_with};
+use toolkit_security::tls::ServerTls;
 use toolkit_security::{DynBearerAuthenticator, DynInternalAuthenticator};
 use toolkit_trace_context::{TRACEPARENT, parse_trace_id};
 
 use super::presence_manager::{PresenceManager, ReportedStateSource};
 use super::readiness::ReadinessState;
+use super::tls_listener::{TlsListener, TlsListenerOptions, TlsMakeService};
 use crate::api::canonical_error_middleware;
 use crate::api::operation_builder::{OperationSpec, RouteTimeout};
 
@@ -206,6 +213,11 @@ pub struct OopServeOptions {
     /// Stable addressing labels (k8s `matchLabels` style) advertised with this
     /// instance's directory registration for label-based selection.
     pub labels: BTreeMap<String, String>,
+    /// Server TLS of the main listener (`oop_http.tls`); `None` serves
+    /// plaintext. With TLS the probe sidecar serves only the probes.
+    pub tls: Option<Arc<ServerTls>>,
+    /// How long a client has to complete its TLS handshake (with `tls`).
+    pub handshake_timeout: Duration,
 }
 
 impl OopServeOptions {
@@ -238,6 +250,8 @@ impl OopServeOptions {
             internal_authenticator: None,
             auth_disabled: false,
             labels: BTreeMap::new(),
+            tls: None,
+            handshake_timeout: super::DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -321,6 +335,21 @@ impl OopServeOptions {
         self.labels = labels;
         self
     }
+
+    /// Serve the main listener over TLS (`oop_http.tls`).
+    #[must_use]
+    pub fn with_tls(mut self, tls: Option<Arc<ServerTls>>) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// Override the TLS handshake timeout (default
+    /// [`DEFAULT_HANDSHAKE_TIMEOUT`](super::DEFAULT_HANDSHAKE_TIMEOUT)).
+    #[must_use]
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
 }
 
 impl std::fmt::Debug for OopServeOptions {
@@ -342,6 +371,8 @@ impl std::fmt::Debug for OopServeOptions {
                 &self.internal_authenticator.is_some(),
             )
             .field("labels", &self.labels)
+            .field("tls", &self.tls)
+            .field("handshake_timeout", &self.handshake_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -408,8 +439,8 @@ struct ProbeState {
 /// composed gear router. Probes are live as soon as the listener binds.
 fn build_outer_router(readiness: Arc<ReadinessState>, late: LateRoutes) -> Router {
     let fallback_late = late.clone();
-    build_probe_router(readiness, late).fallback_service(tower::util::service_fn(
-        move |req: Request| {
+    build_probe_router(readiness, late, ProbeRoutes::WithOpenApi).fallback_service(
+        tower::util::service_fn(move |req: Request| {
             let late = fallback_late.clone();
             async move {
                 match late.gear() {
@@ -420,25 +451,43 @@ fn build_outer_router(readiness: Arc<ReadinessState>, late: LateRoutes) -> Route
                     None => Ok::<_, std::convert::Infallible>(starting_response()),
                 }
             }
-        },
-    ))
+        }),
+    )
 }
 
-/// Build the framework probe router: `/healthz`, `/readyz`, `/health`, and the
-/// well-known `OpenAPI` discovery path.
+/// Which routes a probe router serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeRoutes {
+    /// `/healthz`, `/readyz` and `/health` only: the plaintext sidecar of a
+    /// TLS listener (ADR-0013), where the `OpenAPI` documents must not leak.
+    ProbesOnly,
+    /// The probes and the `OpenAPI` documents.
+    WithOpenApi,
+}
+
+/// Build the framework probe router: `/healthz`, `/readyz`, `/health`, and,
+/// with [`ProbeRoutes::WithOpenApi`], the well-known `OpenAPI` discovery path.
 ///
 /// These routes carry no tenant JWT and are never subject to the drain guard or
 /// the auth middlewares (they must respond during startup and drain).
-fn build_probe_router(readiness: Arc<ReadinessState>, late: LateRoutes) -> Router {
+fn build_probe_router(
+    readiness: Arc<ReadinessState>,
+    late: LateRoutes,
+    served: ProbeRoutes,
+) -> Router {
     let state = ProbeState { readiness, late };
 
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/health", get(health))
-        .route("/.well-known/openapi.json", get(openapi))
-        .route("/openapi.json", get(openapi))
-        .with_state(state)
+        .route("/health", get(health));
+    let router = match served {
+        ProbeRoutes::ProbesOnly => router,
+        ProbeRoutes::WithOpenApi => router
+            .route("/.well-known/openapi.json", get(openapi))
+            .route("/openapi.json", get(openapi)),
+    };
+    router.with_state(state)
 }
 
 /// Liveness: always `200` with plain body `ok` once the server is listening.
@@ -793,7 +842,7 @@ async fn trace_context_middleware(req: Request, next: Next) -> Response {
 /// # Errors
 /// Returns an error if the server task fails.
 async fn serve_loop(
-    listener: tokio::net::TcpListener,
+    listener: MainListener,
     router: Router,
     drain_guard: DrainGuard,
     sidecar: Option<(tokio::net::TcpListener, Router)>,
@@ -819,12 +868,24 @@ async fn serve_loop(
         None => None,
     };
 
-    // Main server: graceful shutdown waits for cancellation, then drains.
+    // A TLS listener whose accept loop died accepts nothing more: stop
+    // serving and fail, rather than look alive.
+    let listener_failure = match &listener {
+        MainListener::Plain(_) => CancellationToken::new(),
+        MainListener::Tls(listener) => listener.failure(),
+    };
+
+    // Main server: graceful shutdown waits for cancellation (or a listener
+    // failure), then drains.
     let shutdown = {
         let cancel = cancel.clone();
         let guard = drain_guard.clone();
+        let failure = listener_failure.clone();
         async move {
-            cancel.cancelled().await;
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = failure.cancelled() => {}
+            }
             // Drain step 1/2: flip readiness to 503 and start rejecting new work.
             guard.begin_drain();
             tracing::info!("OoP HTTP server draining (graceful shutdown)");
@@ -833,13 +894,19 @@ async fn serve_loop(
         }
     };
 
-    let result = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
-    .map_err(anyhow::Error::from);
+    let result = match listener {
+        MainListener::Plain(listener) => axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(anyhow::Error::from),
+        MainListener::Tls(listener) => axum::serve(listener, TlsMakeService::new(router))
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(anyhow::Error::from),
+    };
 
     if let Some(handle) = sidecar {
         handle.abort();
@@ -850,7 +917,20 @@ async fn serve_loop(
         }
     }
 
+    if listener_failure.is_cancelled() {
+        // Shut the process down: the gear can no longer be reached.
+        cancel.cancel();
+        return Err(anyhow::anyhow!(
+            "the OoP TLS listener stopped accepting connections"
+        ));
+    }
     result
+}
+
+/// The main listener: plaintext, or TLS (`oop_http.tls`).
+enum MainListener {
+    Plain(tokio::net::TcpListener),
+    Tls(TlsListener),
 }
 
 /// Owns an `OoP` gear's HTTP surface across the startup boundary.
@@ -958,10 +1038,27 @@ impl OopHttpServer {
             }
         }
         options.listen_addr = bound;
-        tracing::info!(
-            addr = %options.listen_addr,
-            "OoP HTTP server bound (probes live; gear routes attach after start)"
-        );
+        let listener = if let Some(tls) = &options.tls {
+            tracing::info!(
+                addr = %options.listen_addr,
+                bundle = tls.bundle().name(),
+                client_auth = %tls.client_auth(),
+                fips = tls.fips(),
+                "OoP HTTP server bound with TLS (probes live; gear routes attach after start)"
+            );
+            MainListener::Tls(TlsListener::new(
+                listener,
+                Arc::clone(tls),
+                &TlsListenerOptions::new("oop_http")
+                    .with_handshake_timeout(options.handshake_timeout),
+            )?)
+        } else {
+            tracing::info!(
+                addr = %options.listen_addr,
+                "OoP HTTP server bound (probes live; gear routes attach after start)"
+            );
+            MainListener::Plain(listener)
+        };
 
         let outer = build_outer_router(Arc::clone(&readiness), late.clone());
 
@@ -969,10 +1066,16 @@ impl OopHttpServer {
             let probe_listener = tokio::net::TcpListener::bind(addr).await?;
             let bound_probe = probe_listener.local_addr()?;
             options.probe_bind_addr = Some(bound_probe);
-            tracing::info!(addr = %bound_probe, "OoP probe sidecar bound");
+            // A TLS listener keeps the OpenAPI documents off the plaintext port.
+            let routes = if options.tls.is_some() {
+                ProbeRoutes::ProbesOnly
+            } else {
+                ProbeRoutes::WithOpenApi
+            };
+            tracing::info!(addr = %bound_probe, ?routes, "OoP probe sidecar bound");
             Some((
                 probe_listener,
-                build_probe_router(Arc::clone(&readiness), late.clone()),
+                build_probe_router(Arc::clone(&readiness), late.clone(), routes),
             ))
         } else {
             None

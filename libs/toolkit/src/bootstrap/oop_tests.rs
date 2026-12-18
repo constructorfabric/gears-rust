@@ -974,7 +974,7 @@ mod advertise_uri {
         }
         // The generated default (unspecified bind -> loopback) is exactly the
         // unset-advertise_uri trap and must be rejected too.
-        let default = default_advertise_uri("0.0.0.0:8080".parse().unwrap());
+        let default = default_advertise_uri("0.0.0.0:8080".parse().unwrap(), false);
         assert!(validate_advertise_uri(&default, false).is_err());
     }
 
@@ -991,7 +991,7 @@ mod advertise_uri {
             validate_advertise_uri(uri, true).unwrap();
         }
         // The default still passes its own validation with the opt-out.
-        let default = default_advertise_uri("0.0.0.0:8080".parse().unwrap());
+        let default = default_advertise_uri("0.0.0.0:8080".parse().unwrap(), false);
         validate_advertise_uri(&default, true).unwrap();
     }
 }
@@ -1140,6 +1140,95 @@ mod directory_client_bootstrap {
     }
 }
 
+/// `oop_http.tls` reaches the serve options (ADR-0013): the server TLS of the
+/// named bundle and an `https` default advertised URI; an `http` advertise is
+/// refused.
+mod listener_tls {
+    use super::*;
+    use crate::bootstrap::config::OopHttpConfig;
+    use crate::directory::test_support::ManagerDirectoryClient;
+    use crate::runtime::GearManager;
+    use crate::runtime::tls_test_pki::TestPki;
+    use toolkit_contract::runtime::tls::ClientTlsContext;
+    use toolkit_security::tls::{BetweenProcesses, ClientAuth};
+
+    async fn options(extra: serde_json::Value, pki: &TestPki) -> Result<OopServeOptions> {
+        let mut raw = serde_json::json!({
+            "listen_addr": "127.0.0.1:8443",
+            "allow_loopback_advertise": true,
+            "tls": {"bundle": "internal", "client_auth": "required"},
+        });
+        if let (Some(raw), Some(extra)) = (raw.as_object_mut(), extra.as_object()) {
+            raw.extend(extra.clone());
+        }
+        let cfg: OopHttpConfig = serde_json::from_value(raw).expect("valid oop_http");
+        let directory: Arc<dyn DirectoryClient> =
+            Arc::new(ManagerDirectoryClient::new(Arc::new(GearManager::new())));
+        let mut bundles = std::collections::BTreeMap::new();
+        bundles.insert("internal".to_owned(), pki.server_bundle(true));
+        let context = ClientTlsContext::new(BetweenProcesses::None, bundles, None).unwrap();
+        build_oop_serve_options(
+            &cfg,
+            "gear",
+            Uuid::new_v4(),
+            None,
+            Duration::from_secs(5),
+            directory,
+            Some(&context),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_default_advertise_is_https_and_the_listener_serves_tls() {
+        let pki = TestPki::new();
+        let options = options(serde_json::json!({}), &pki).await.unwrap();
+        assert_eq!(options.advertise_uri, "https://127.0.0.1:8443");
+        let tls = options.tls.expect("listener TLS");
+        assert_eq!(tls.client_auth(), ClientAuth::Required);
+        assert_eq!(
+            options.handshake_timeout,
+            crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_advertise_with_tls_is_refused() {
+        let pki = TestPki::new();
+        let err = options(
+            serde_json::json!({"advertise_uri": "http://127.0.0.1:8443"}),
+            &pki,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("is not https"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_bundle_is_refused() {
+        let pki = TestPki::new();
+        let err = options(serde_json::json!({"tls": {"bundle": "other"}}), &pki)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("oop_http.tls.bundle: TLS bundle `other` is not defined"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn default_advertise_uri_follows_tls() {
+        assert_eq!(
+            default_advertise_uri("0.0.0.0:8443".parse().unwrap(), true),
+            "https://127.0.0.1:8443"
+        );
+        assert_eq!(
+            default_advertise_uri("[::]:8080".parse().unwrap(), false),
+            "http://[::1]:8080"
+        );
+    }
+}
+
 /// `oop_http.auth_disabled` reaches the serve options: off when omitted, as written
 /// otherwise.
 mod auth_disabled {
@@ -1166,6 +1255,7 @@ mod auth_disabled {
             None,
             Duration::from_secs(5),
             directory,
+            None,
         )
         .await
         .expect("options build")
@@ -2217,6 +2307,8 @@ mod request_limits {
                 internal_authenticator,
                 auth_disabled,
                 labels,
+                tls,
+                handshake_timeout,
             } = tokio::time::timeout(
                 BOUND,
                 build_oop_serve_options(
@@ -2226,6 +2318,7 @@ mod request_limits {
                     Some("1.2.3".to_owned()),
                     Duration::from_secs(5),
                     Arc::clone(&directory),
+                    None,
                 ),
             )
             .await
@@ -2273,6 +2366,8 @@ mod request_limits {
                 )
             );
             assert!(Arc::ptr_eq(&actual_directory, &directory));
+            assert!(tls.is_none(), "no oop_http.tls, no listener TLS");
+            assert_eq!(handshake_timeout, crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT);
         }
     }
 }
