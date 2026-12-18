@@ -60,6 +60,8 @@ pub enum ToolRefusal {
     OwnsNewNodes(usize),
     #[error("the person forgot this {kind}; do not add it again")]
     Forgotten { kind: String },
+    #[error("this record only adds; do not remove or replace")]
+    OnlyAdds,
     #[error("the profile holds one `{kind}`, and it is {number}; use replace {number}")]
     SecondNode { kind: String, number: usize },
     #[error("this plan already adds a `{kind}`, and the profile holds one only")]

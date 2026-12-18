@@ -258,8 +258,9 @@ deployment configuration.
    and the verdicts to Admission, which answers within the 20-second write budget or admits nothing, so the write
    starts within the budget of the settings read that let it. A plan without steps, or an admitted plan with every value blocked, stores nothing -
    `inst-process-chain`
-4. [ ] - `p1` - A fact candidate's or a screen text's plan loses every remove and replace step before the checks
-   run, so such a record only adds, whatever it made the model answer. A screen text therefore never closes or
+4. [ ] - `p1` - For a fact candidate or a screen text the agent loop refuses every remove and replace call, so no
+   value taken away lets the model add again a node, a single node or a link the profile holds; the plan also loses
+   any such step before the checks run. Such a record only adds, whatever it made the model answer. A screen text therefore never closes or
    removes a commitment: the person or a chat message does - `inst-process-candidate`
 5. [ ] - `p1` - The writer stores the admitted plan in one write that expects the profile version the plan was built
    on, awaited for at most 90 seconds; past that the write may still land, and the record is dropped as a failed

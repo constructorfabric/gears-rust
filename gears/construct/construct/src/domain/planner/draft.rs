@@ -91,6 +91,7 @@ pub struct PlanDraft<'a> {
     /// What the person forgot, and which of it this plan does not add again.
     marks: Vec<Mark>,
     not_again: NotAgain,
+    only_adds: bool,
     pub(super) version: Option<u64>,
     pub(super) steps: Vec<DraftStep>,
 }
@@ -108,6 +109,7 @@ impl<'a> PlanDraft<'a> {
             taken_links: HashSet::new(),
             marks: profile.marks,
             not_again: NotAgain::Nothing,
+            only_adds: false,
             version: profile.version,
             steps: Vec::new(),
         }
@@ -124,11 +126,12 @@ impl<'a> PlanDraft<'a> {
         self
     }
 
-    /// The draft of a plan that only guesses what to add: a node the person forgot from any message is not added
-    /// again.
+    /// The draft of a plan that only guesses what to add: it refuses to remove or replace, and a node the person forgot
+    /// from any message is not added again.
     #[must_use]
     pub fn for_guess(mut self) -> Self {
         self.not_again = NotAgain::Any;
+        self.only_adds = true;
         self
     }
 
@@ -211,6 +214,7 @@ impl<'a> PlanDraft<'a> {
     /// @cpt-dod:cpt-cf-construct-dod-planner-tools:p1
     pub fn apply(&mut self, call: &ToolCall) -> Result<String, ToolRefusal> {
         match call.name.as_str() {
+            REPLACE | REMOVE if self.only_adds => Err(ToolRefusal::OnlyAdds),
             ADD => self.add(parse_arguments(&call.arguments)?),
             LINK => self.link(parse_arguments(&call.arguments)?),
             REPLACE => self.replace(parse_arguments(&call.arguments)?),

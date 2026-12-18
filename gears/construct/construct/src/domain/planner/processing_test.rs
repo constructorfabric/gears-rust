@@ -309,6 +309,47 @@ async fn only_adds(record: &ReceivedRecord) {
     );
 }
 
+/// A removal or a replacement is refused when the model calls it, not only dropped from the plan: else what it took
+/// from the draft would let the model add again a node, a single node or a link the profile still holds.
+#[tokio::test]
+async fn a_record_that_only_adds_cannot_add_again_what_a_refused_step_took_away() {
+    for record in [candidate(), screen_text()] {
+        let calls = [
+            ("remove", json!({ "number": 1, "confidence": 0.7 })),
+            (
+                "add",
+                json!({ "kind": "me", "value": { "name": "Dana" }, "confidence": 0.7 }),
+            ),
+            (
+                "replace",
+                json!({ "number": 3, "value": { "name": "Orion" }, "confidence": 0.7 }),
+            ),
+            (
+                "add",
+                json!({ "kind": "project", "value": { "name": "Atlas" }, "confidence": 0.7 }),
+            ),
+            ("remove", json!({ "number": 5, "confidence": 0.7 })),
+            (
+                "link",
+                json!({ "kind": "works_on", "from": 2, "to": 3, "fields": { "role": "lead" }, "confidence": 0.7 }),
+            ),
+        ];
+        let chain = Chain::new(
+            vec![Ok(tool_calls(&calls, 900)), Ok(done(950))],
+            &[Ok(Written::Stored)],
+        );
+
+        chain.process(&record).await;
+
+        assert_eq!(
+            chain.writer.plans(),
+            [],
+            "{}: the profile keeps its one `me`, its Atlas and its link",
+            record.envelope.type_id
+        );
+    }
+}
+
 /// The fact `number` of the test profile, of `category`, under an open review request.
 fn node_under_review(
     chain: &Chain,
