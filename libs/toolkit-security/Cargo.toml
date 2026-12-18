@@ -30,6 +30,8 @@ jwt = ["dep:jsonwebtoken", "dep:base64", "dep:spki", "dep:serde_json"]
 fips = ["dep:rustls-fips-shim", "dep:rustls-corecrypto-provider", "rustls-corecrypto-provider/fips", "dep:rustls-cng-crypto", "dep:security-framework", "dep:win-crypto-ng"]
 # Enables `internal_auth_cache::CachingInternalAuthenticator`.
 internal-auth-cache = ["dep:tokio", "dep:base64", "dep:serde_json", "dep:parking_lot"]
+# Enables `tls::TlsBundle::watch`, the polling reloader of a TLS bundle.
+tls-reload = ["dep:tokio", "tokio/rt", "tokio/macros"]
 
 [dependencies]
 rustls = { workspace = true }
@@ -39,6 +41,9 @@ pkcs1 = { version = "0.7", features = ["alloc"] }
 pkcs8 = { workspace = true }
 pem-rfc7468 = { version = "1", default-features = false }
 sec1 = { workspace = true }
+# Reads the validity window, names and public key of bundle certificates.
+# Already in the graph through pkcs8/sec1; parsing only, no cryptography.
+der = "0.7"
 spki = { version = "0.7", optional = true }
 jsonwebtoken = { workspace = true, optional = true }
 subtle = "2"
@@ -67,6 +72,9 @@ rustls-cng-crypto = { workspace = true, optional = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+# CA, leaf and client certificates for the TLS bundle tests.
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 pem-rfc7468 = { version = "1", features = ["std"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }

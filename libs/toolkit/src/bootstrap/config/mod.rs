@@ -134,6 +134,90 @@ pub struct AppConfig {
     /// instead of the legacy gRPC-only lifecycle (`cpt-cf-component-oop-bootstrap`).
     #[serde(default)]
     pub oop_http: Option<OopHttpConfig>,
+    /// TLS between processes: named bundles, the default client bundle and
+    /// the inter-process protection mode (ADR-0013,
+    /// `cpt-cf-adr-encryption-between-processes`). Loaded and checked at
+    /// start-up by [`crate::bootstrap::tls::ProcessTls`].
+    #[serde(default, skip_serializing_if = "TlsConfig::is_empty")]
+    pub tls: TlsConfig,
+}
+
+/// `tls`: the process's TLS bundles and inter-process protection mode.
+///
+/// ```yaml
+/// tls:
+///   between_processes: none     # none (default) | native | mesh
+///   # mesh: istio               # required with `mesh`; logged at start-up
+///   bundles:
+///     internal:
+///       certificate: /etc/gears/tls/tls.crt
+///       private_key: /etc/gears/tls/tls.key
+///       ca: /etc/gears/tls/ca.crt
+///       min_version: tls12      # tls12 (default) | tls13
+///       reload_interval: 30s    # default 30s; 0s turns reloading off
+///   client:
+///     bundle: internal          # default bundle of every inter-process client
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// How inter-process traffic is protected.
+    #[serde(default)]
+    pub between_processes: toolkit_security::tls::BetweenProcesses,
+    /// The declared mesh (free text), required with `between_processes: mesh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<String>,
+    /// Named bundles.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bundles: std::collections::BTreeMap<String, TlsBundleConfig>,
+    /// Defaults for inter-process clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<TlsClientConfig>,
+}
+
+impl TlsConfig {
+    /// Nothing configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `tls.bundles.<name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsBundleConfig {
+    /// PEM certificate chain, leaf first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<PathBuf>,
+    /// PEM private key: PKCS#8, PKCS#1 (RSA) or SEC1 (EC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<PathBuf>,
+    /// PEM trust bundle: the complete trust set for peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<PathBuf>,
+    /// Lowest TLS version.
+    #[serde(default)]
+    pub min_version: toolkit_security::tls::TlsMinVersion,
+    /// How often the files are re-read; `0s` turns reloading off.
+    #[serde(
+        default = "default_tls_reload_interval",
+        with = "toolkit_utils::humantime_serde"
+    )]
+    pub reload_interval: std::time::Duration,
+}
+
+fn default_tls_reload_interval() -> std::time::Duration {
+    toolkit_security::tls::DEFAULT_RELOAD_INTERVAL
+}
+
+/// `tls.client`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsClientConfig {
+    /// The bundle every inter-process client uses unless its own
+    /// `clients.*.tls.bundle` names another.
+    pub bundle: String,
 }
 
 impl Default for AppConfig {
@@ -148,6 +232,7 @@ impl Default for AppConfig {
             gears: HashMap::new(),
             vendor: VendorConfig::new(),
             oop_http: None,
+            tls: TlsConfig::default(),
         }
     }
 }

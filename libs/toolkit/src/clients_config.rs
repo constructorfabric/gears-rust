@@ -83,6 +83,80 @@ pub fn provided_wiring(
     serde_json::from_value(Value::Object(merged)).map_err(|e| anyhow::anyhow!("{path}: {e}"))
 }
 
+/// Every client of gear `gear` that its `clients` section configures, with
+/// its config path: `clients.defaults` (the tuning of every client the
+/// section does not list), each `clients.consumes.<dep>` and each remote
+/// `clients.provides.<contract>`, the latter two over `defaults`. Empty
+/// without a section. Used by start-up checks that must see every client
+/// before any is wired (ADR-0013: bundle names, `native` rules).
+///
+/// # Errors
+/// The section or an entry is malformed, as for [`consumer_wiring`].
+pub fn configured_tunings(
+    cfg: &dyn ConfigProvider,
+    gear: &str,
+) -> anyhow::Result<Vec<(String, ClientTuning)>> {
+    let Some(section) = section(cfg, gear)? else {
+        return Ok(Vec::new());
+    };
+    let mut tunings = Vec::new();
+    if section.get("defaults").is_some() {
+        let path = format!("gears.{gear}.clients.defaults");
+        let merged = merged(section, None, &path, &[])?;
+        let tuning = serde_json::from_value(Value::Object(merged))
+            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        tunings.push((path, tuning));
+    }
+    for (group, own_keys) in [("consumes", CONSUMER_KEYS), ("provides", PROVIDED_KEYS)] {
+        let Some(entries) = section.get(group) else {
+            continue;
+        };
+        let entries = as_object(entries, &format!("gears.{gear}.clients.{group}"))?;
+        for name in entries.keys() {
+            let path = format!("gears.{gear}.clients.{group}.{name}");
+            let entry = entry(section, group, name, gear)?;
+            let merged = merged(section, entry, &path, own_keys)?;
+            let tuning = if group == "consumes" {
+                serde_json::from_value::<ConsumerWiring>(Value::Object(merged)).map(|w| w.tuning)
+            } else {
+                match serde_json::from_value::<ClientWiring>(Value::Object(merged)) {
+                    Ok(ClientWiring::Local) => continue,
+                    Ok(ClientWiring::Rest { tuning, .. } | ClientWiring::Grpc { tuning, .. }) => {
+                        Ok(tuning)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+            tunings.push((path, tuning));
+        }
+    }
+    Ok(tunings)
+}
+
+/// Check every client that the `clients` sections of `gears` configure
+/// against the process TLS settings (ADR-0013): a named bundle exists and,
+/// under `native`, has a `ca`, and `require_tls` is not `false`. Run at
+/// start-up for the gears linked into the binary, before any is wired; gears
+/// of other binaries in a shared config are not checked.
+///
+/// # Errors
+/// A section is malformed, or a client breaks a rule; the message names the
+/// config path.
+pub fn check_client_tls<'a>(
+    cfg: &dyn ConfigProvider,
+    gears: impl IntoIterator<Item = &'a str>,
+    tls: &toolkit_contract::runtime::tls::ClientTlsContext,
+) -> anyhow::Result<()> {
+    for gear in gears {
+        for (path, tuning) in configured_tunings(cfg, gear)? {
+            tls.check_client(tuning.tls_bundle_name(), tuning.require_tls)
+                .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The gear's `clients` object, with its own keys and `defaults` checked.
 fn section<'a>(
     cfg: &'a dyn ConfigProvider,

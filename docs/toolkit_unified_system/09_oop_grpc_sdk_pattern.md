@@ -62,6 +62,72 @@ gears:
   Restarts keep the instance id, which the host passes in `TOOLKIT_INSTANCE_ID`, and the host deregisters the
   crashed instance first. See `docs/arch/toolkit-oop/DESIGN.md`, Profile 2
 
+## TLS between processes (`tls`)
+
+The decision of record is
+[ADR-0013](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)
+(`cpt-cf-adr-encryption-between-processes`). Implemented so far: TLS bundles, their reload,
+the REST client and the client-side checks of each mode (TLS-1 of #6470). Server listeners and
+gRPC follow, so start-up refuses `native` and `mesh` until those checks exist; use `none` with
+a bundle to give REST clients a private CA and a client certificate today.
+
+Each process reads its own `tls` section; an OoP child does not take it from the host.
+
+```yaml
+tls:
+  between_processes: none          # none (default) | native | mesh
+  # mesh: istio                    # required with `mesh`; free text, logged at start-up
+  bundles:
+    internal:
+      certificate: /etc/gears/tls/tls.crt   # PEM chain, leaf first
+      private_key: /etc/gears/tls/tls.key   # PEM: PKCS#8, PKCS#1 or SEC1
+      ca: /etc/gears/tls/ca.crt             # PEM: the complete trust set for peers
+      min_version: tls12                    # tls12 (default) | tls13
+      reload_interval: 30s                  # default 30s; 0s turns reloading off
+  client:
+    bundle: internal               # default bundle of every inter-process client
+
+gears:
+  orders:
+    clients:
+      consumes:
+        billing:
+          tls:
+            bundle: internal       # this client's bundle instead of tls.client.bundle
+```
+
+| Key | Meaning |
+|-----|---------|
+| `tls.between_processes` | `none`: no declaration, clients follow `require_tls` and the build default. `native`: every inter-process REST client requires TLS and has a bundle with `ca`. `mesh`: you declare that a mesh protects the hops. The process cannot verify this: an unset `require_tls` is `false`, also in a FIPS build, so a client then accepts a plaintext `http` endpoint, and a missing or partly deployed mesh leaves that hop unencrypted without an error. A FIPS build logs that the channel is outside its FIPS boundary. Declare `mesh` only when its mTLS, peer identity included, is enforced on every hop the gears dial; prefer `native` where you cannot confirm that, or where the channel must stay inside the FIPS boundary. |
+| `tls.mesh` | The declared mesh. Required, and non-empty, with `mesh`; ignored with a warning otherwise. |
+| `tls.bundles.<name>` | A named bundle. `certificate` and `private_key` go together (the identity presented for mTLS); `ca` replaces the WebPKI roots and any `tls_roots`. A bundle needs an identity, a `ca`, or both. |
+| `tls.client.bundle` | The bundle of every inter-process client that names none, including clients wired through the directory, the edge reverse proxy, the `OpenAPI` spec fetcher and the `publish-gts` job. |
+| `clients.*.tls.bundle` | Under `gears.<gear>.clients.defaults`, `.consumes.<dep>` or `.provides.<contract>`: the bundle of that client. REST only for now; a gRPC client logs that it ignores the key. |
+
+Start-up stops with an error naming the config path when:
+
+- a key is unknown, a bundle name is undefined, or a bundle file is unreadable;
+- a certificate chain is out of order, the leaf is expired or not valid yet, the key does not
+  match the leaf, or the crypto provider (the FIPS one in a FIPS build) refuses the key;
+- under `native`: `tls.client.bundle` is missing or has no `ca`, a client names a bundle without
+  `ca`, or a client sets `require_tls: false`;
+- under `mesh`: `tls.mesh` is missing or empty.
+
+Every `reload_interval`, the bundle files are re-read. New material is checked like at start-up
+and swapped in whole, identity and trust together; new connections use it, open connections keep
+theirs. Pooled connections count as open: an idle one closes after the client's pool idle timeout
+(90 s by default), but one reused without such a pause keeps the old material until either side
+closes it, since clients set no maximum connection lifetime. A failed reload keeps the previous
+material, logs an error naming the bundle and the file, and counts the failure
+(`toolkit.tls.bundle.reload_failures`, attribute `bundle`, with `otel`). A failure that repeats on
+every poll is logged and counted once, but the files are validated again on every poll, so a
+renewal staged before its `notBefore` is picked up once it becomes valid.
+
+Under `native`, a client still allows plaintext to a loopback IP literal (`127.0.0.0/8`, `::1`),
+a UDS or a named pipe. A host name gets no exemption, `localhost` included. Outside `native`, an
+explicit `require_tls: true` refuses every plaintext endpoint, loopback included; under `native`
+it changes nothing.
+
 ## OoP Bootstrap Library
 
 ### Bootstrap entry point

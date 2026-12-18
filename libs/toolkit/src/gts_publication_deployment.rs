@@ -120,14 +120,26 @@ fn publisher_tunings(
                 wiring
                     .tuning
                     .with_internal_token_provider(job.internal_token_provider.clone())
+                    .with_client_tls(job.client_tls.clone())
             } else {
                 job.clone()
             };
             if job.require_tls == Some(true) {
                 tuning.require_tls = Some(true);
             }
+            // Under `native`, plaintext stays allowed to a loopback IP literal,
+            // a UDS or a named pipe (ADR-0013 "Exemptions").
+            let local_plaintext = tuning.allows_local_plaintext()
+                && toolkit_security::tls::is_local_endpoint(&endpoint.to_string());
+            tuning.check_tls().map_err(|e| {
+                anyhow::anyhow!(
+                    "gears.{}.clients (consumes.{} over defaults): {e}",
+                    descriptor.gear,
+                    descriptor.provider
+                )
+            })?;
             anyhow::ensure!(
-                !tuning.effective_require_tls() || https,
+                !tuning.effective_require_tls() || https || local_plaintext,
                 "gears.{}.clients (consumes.{} over defaults) requires TLS{}, but registry \
                  endpoint is not https",
                 descriptor.gear,
