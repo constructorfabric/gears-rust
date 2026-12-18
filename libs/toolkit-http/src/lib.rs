@@ -55,6 +55,7 @@ mod config;
 mod connector;
 /// Error types returned by the HTTP client.
 mod error;
+mod h2_tls_connector;
 mod layers;
 pub mod otel;
 /// Request builder types.
@@ -77,6 +78,9 @@ pub use config::{
     RetryTrigger, TlsRootConfig, TransportSecurity, is_idempotent_method,
 };
 pub use error::{HttpError, InvalidUriKind, ProxyErrorKind};
+/// TLS connector for gRPC channels (ADR-0013): `https` and ALPN `h2` only, on
+/// the same rustls config funnel and TLS bundles as the REST client.
+pub use h2_tls_connector::H2TlsConnector;
 #[cfg(feature = "otel")]
 pub use layers::{ClassifyFn, MetricsLayer, MetricsService, default_classify};
 pub use layers::{

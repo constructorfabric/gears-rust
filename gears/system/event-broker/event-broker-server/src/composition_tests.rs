@@ -49,6 +49,7 @@ fn context() -> OopCompositionContext {
     OopCompositionContext {
         cancel: CancellationToken::new(),
         internal_token_provider: None,
+        client_tls: None,
     }
 }
 
@@ -347,8 +348,172 @@ async fn an_unusable_remote_uri_fails_before_the_factory_returns_a_proxy() {
     let err = super::compose_production(&remote, &context()).expect_err("reject invalid SDK URI");
     assert_eq!(
         err,
+        OopCompositionError::InvalidConfig {
+            field: "gears.cluster-sdk.clients.consumes.cluster"
+        }
+    );
+}
+
+/// The process TLS settings in `mode`, with the default bundle `internal`: a CA,
+/// as `native` requires of a client.
+fn tls_context(
+    mode: toolkit::contract_support::runtime::tls::BetweenProcesses,
+) -> OopCompositionContext {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use toolkit::contract_support::runtime::tls::{ClientTlsContext, TlsBundle};
+    use toolkit_security::tls::TlsBundleSpec;
+
+    // Already installed is fine.
+    drop(toolkit_security::tls::configured_provider().install_default());
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().expect("a CA key"))
+        .expect("a CA certificate");
+    // Read once: the bundle keeps the loaded material and does not reload.
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("ca.crt");
+    std::fs::write(&path, ca.pem()).expect("a PEM file");
+    let spec =
+        TlsBundleSpec::new(None, None, Some(path)).with_reload_interval(std::time::Duration::ZERO);
+    let bundle = TlsBundle::load("internal", spec).expect("a valid bundle");
+    let bundles = std::collections::BTreeMap::from([("internal".to_owned(), bundle)]);
+    OopCompositionContext {
+        client_tls: Some(
+            ClientTlsContext::new(mode, bundles, Some("internal"))
+                .expect("the default bundle is defined"),
+        ),
+        ..context()
+    }
+}
+
+fn native_context() -> OopCompositionContext {
+    tls_context(toolkit::contract_support::runtime::tls::BetweenProcesses::Native)
+}
+
+fn remote_at(endpoint: &str) -> AppConfig {
+    remote_with(&json!({"grpc_endpoint":endpoint}))
+}
+
+/// Remote mode with `entry` as `gears.cluster-sdk.clients.consumes.cluster`.
+fn remote_with(entry: &Value) -> AppConfig {
+    let mut remote = config("standalone", &json!({"mode":"remote"}));
+    remote.gears.insert(
+        "cluster-sdk".into(),
+        json!({"clients":{"consumes":{"cluster":entry}}}),
+    );
+    remote
+}
+
+/// Under `tls.between_processes: native` the remote cluster client refuses a
+/// plaintext endpoint named by host before any channel exists (ADR-0013), so
+/// the platform credential is never sent in cleartext.
+#[tokio::test]
+async fn native_refuses_a_plaintext_remote_cluster_named_by_host() {
+    let err = super::compose_production(
+        &remote_at("http://cluster.platform.svc.cluster.local:50051"),
+        &native_context(),
+    )
+    .expect_err("native refuses a plaintext cluster endpoint off the host");
+    assert_eq!(
+        err,
         OopCompositionError::ClientConstruction {
             component: "remote cluster client"
+        }
+    );
+}
+
+/// Under `native` an `https` cluster endpoint connects over TLS, and a
+/// loopback IP literal stays exempt; mode `none` keeps plaintext to a host.
+#[tokio::test]
+async fn the_remote_cluster_client_follows_the_tls_mode() {
+    for (endpoint, ctx) in [
+        (
+            "https://cluster.platform.svc.cluster.local:50051",
+            native_context(),
+        ),
+        ("http://127.0.0.1:50051", native_context()),
+        ("http://cluster.platform.svc.cluster.local:50051", context()),
+    ] {
+        let composed = super::compose_production(&remote_at(endpoint), &ctx)
+            .unwrap_or_else(|err| panic!("{endpoint}: expected a client, got {err:?}"));
+        composed
+            .cleanup
+            .finish()
+            .await
+            .expect("empty remote cleanup");
+    }
+}
+
+/// The entry's `require_tls` and `tls.bundle` apply as in the cluster-sdk
+/// wiring. In the modes without a plaintext rule of their own, `require_tls:
+/// true` refuses an `http` endpoint, a loopback one included, and an undefined
+/// bundle is an error in every mode. The test has no Tokio runtime and building
+/// a channel needs one, so each refusal comes before a channel exists.
+#[test]
+fn the_remote_cluster_client_honours_its_own_tls_settings() {
+    use toolkit::contract_support::runtime::tls::BetweenProcesses;
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Mesh,
+        BetweenProcesses::Native,
+    ] {
+        let mut refused = vec![json!({
+            "grpc_endpoint":"https://cluster.platform.svc.cluster.local:50051",
+            "tls":{"bundle":"nope"},
+        })];
+        if mode != BetweenProcesses::Native {
+            refused.extend(
+                [
+                    "http://cluster.platform.svc.cluster.local:50051",
+                    "http://127.0.0.1:50051",
+                ]
+                .map(|endpoint| json!({"grpc_endpoint":endpoint,"require_tls":true})),
+            );
+        }
+        for entry in refused {
+            let err = super::compose_production(&remote_with(&entry), &tls_context(mode))
+                .err()
+                .unwrap_or_else(|| panic!("{mode:?} {entry}: expected a refusal"));
+            assert_eq!(
+                err,
+                OopCompositionError::ClientConstruction {
+                    component: "remote cluster client"
+                },
+                "{mode:?} {entry}"
+            );
+        }
+    }
+}
+
+/// `https` satisfies `require_tls`, and a defined bundle is accepted.
+#[tokio::test]
+async fn an_https_remote_cluster_composes_with_its_own_tls_settings() {
+    let entry = json!({
+        "grpc_endpoint":"https://cluster.platform.svc.cluster.local:50051",
+        "require_tls":true,
+        "tls":{"bundle":"internal"},
+    });
+    let mode = toolkit::contract_support::runtime::tls::BetweenProcesses::None;
+    super::compose_production(&remote_with(&entry), &tls_context(mode))
+        .expect("an https endpoint with a defined bundle")
+        .cleanup
+        .finish()
+        .await
+        .expect("empty remote cleanup");
+}
+
+/// A misspelt key in the entry fails the offline check instead of being
+/// ignored.
+#[test]
+fn an_unknown_key_of_the_remote_cluster_entry_is_refused() {
+    let entry = json!({"grpc_endpoint":"http://127.0.0.1:1","requires_tls":true});
+    let err = super::validate(&remote_with(&entry))
+        .err()
+        .expect("an unknown key fails validation");
+    assert_eq!(
+        err,
+        OopCompositionError::InvalidConfig {
+            field: "gears.cluster-sdk.clients.consumes.cluster"
         }
     );
 }

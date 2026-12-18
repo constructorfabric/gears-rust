@@ -222,7 +222,7 @@ fn https(tcp: ProxyConnector, config: rustls::ClientConfig, allow_http: bool) ->
 
 /// The client config for one bundle snapshot: its `ca` replaces every other
 /// root, its identity is presented when the server asks for one.
-fn bundle_config(
+pub fn bundle_config(
     material: &TlsMaterial,
     fallback_roots: Option<&rustls::RootCertStore>,
     min_version: TlsVersion,
@@ -243,7 +243,7 @@ fn bundle_config(
     tls::build_client_config_with(roots, min_version, identity)
 }
 
-fn stricter(a: TlsVersion, b: TlsMinVersion) -> TlsVersion {
+pub fn stricter(a: TlsVersion, b: TlsMinVersion) -> TlsVersion {
     match (a, b) {
         (TlsVersion::Tls13, _) | (_, TlsMinVersion::Tls13) => TlsVersion::Tls13,
         _ => TlsVersion::Tls12,

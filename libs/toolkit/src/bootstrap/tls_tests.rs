@@ -117,7 +117,6 @@ fn no_tls_section_loads_mode_none() {
     let tls = load("").unwrap();
     assert_eq!(tls.mode(), BetweenProcesses::None);
     assert!(tls.client_context().bundles().is_empty());
-    tls.refuse_unenforced_mode().unwrap();
 }
 
 #[test]
@@ -175,8 +174,7 @@ fn unknown_bundle_names_are_refused_in_every_mode() {
     assert!(err.contains("bundel"), "{err}");
 }
 
-/// The `native` client checks run at start-up for every configured client,
-/// before the staging refusal.
+/// The `native` client checks run at start-up for every configured client.
 #[test]
 fn native_mode_refusals() {
     let pki = Pki::new();
@@ -216,15 +214,12 @@ fn native_mode_refusals() {
     ));
     assert!(err.contains("has no `ca`"), "{err}");
 
-    // A valid native configuration loads, and then the staging refusal
-    // stops it.
+    // A valid native configuration loads.
     let tls = load(&with_default(
         "consumes:\n        billing:\n          require_tls: true\n",
     ))
     .unwrap();
     assert_eq!(tls.mode(), BetweenProcesses::Native);
-    let err = tls.refuse_unenforced_mode().unwrap_err().to_string();
-    assert!(err.contains("`native` is not enforced yet"), "{err}");
 }
 
 #[test]
@@ -241,8 +236,6 @@ fn mesh_needs_a_declared_mesh() {
             .with_client_tls(Some(tls.client_context()))
             .effective_require_tls()
     );
-    let err = tls.refuse_unenforced_mode().unwrap_err().to_string();
-    assert!(err.contains("`mesh` is not enforced yet"), "{err}");
 
     // Declared outside mesh: a warning, not an error.
     load("tls:\n  mesh: istio\n").unwrap();
@@ -263,13 +256,38 @@ fn clients_of_gears_not_linked_are_not_checked() {
     load_linked(&yaml, &[]).unwrap();
 }
 
+/// Start-up accepts every mode once its checks pass (TLS-1 to TLS-3 enforce
+/// both): `native` with a client bundle that has a `ca`, and `mesh` with a
+/// declared mesh and no TLS at all, pass `load_process_tls`; an incomplete
+/// `native` still stops it.
 #[test]
-fn staging_refuses_native_and_mesh() {
-    assert!(refuse_unenforced_mode(BetweenProcesses::None).is_ok());
-    assert!(refuse_unenforced_mode(BetweenProcesses::Native).is_err());
-    assert!(refuse_unenforced_mode(BetweenProcesses::Mesh).is_err());
-    let config = parse("tls:\n  between_processes: mesh\n  mesh: istio\n").unwrap();
-    assert!(load_process_tls(&config).is_err());
+fn start_up_accepts_native_and_mesh() {
+    let pki = Pki::new();
+    let native = parse(&format!(
+        "tls:\n  between_processes: native\n{}  client:\n    bundle: internal\n",
+        pki.bundles_yaml()
+    ))
+    .unwrap();
+    let tls = load_process_tls(&native).unwrap();
+    assert_eq!(tls.mode(), BetweenProcesses::Native);
+    assert!(
+        tls.client_context().default_bundle().is_some(),
+        "the default client bundle is set"
+    );
+
+    let mesh = parse("tls:\n  between_processes: mesh\n  mesh: istio\n").unwrap();
+    assert_eq!(
+        load_process_tls(&mesh).unwrap().mode(),
+        BetweenProcesses::Mesh
+    );
+
+    let incomplete = parse(&format!(
+        "tls:\n  between_processes: native\n{}",
+        pki.bundles_yaml()
+    ))
+    .unwrap();
+    let err = format!("{:#}", load_process_tls(&incomplete).unwrap_err());
+    assert!(err.contains("needs a client bundle"), "{err}");
 }
 
 #[test]
@@ -600,6 +618,23 @@ mod oop_listener {
             tls: true,
         };
         check(&pki, &loopback).unwrap();
+    }
+
+    /// A loopback bind under `native` is exempt from the SAN rule, but a
+    /// mismatch still warns, as it does outside `native`.
+    #[test]
+    #[tracing_test::traced_test]
+    fn native_loopback_san_mismatch_warns() {
+        let pki = TestPki::new();
+        let case = Case {
+            mode: NATIVE,
+            listen: "127.0.0.1:8443",
+            advertise: "https://billing.gears.svc:8443",
+            explicit: true,
+            tls: true,
+        };
+        check(&pki, &case).unwrap();
+        assert!(logs_contain("matches no SAN of the TLS leaf certificate"));
     }
 
     #[test]

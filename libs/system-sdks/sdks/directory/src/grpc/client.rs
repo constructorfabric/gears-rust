@@ -208,6 +208,7 @@ impl DirectoryGrpcClient {
     /// It will return an error when it fails
     pub async fn connect_no_retry(uri: impl Into<String>, cfg: &GrpcClientConfig) -> Result<Self> {
         let uri_string = uri.into();
+        toolkit_transport_grpc::client::refuse_https_without_tls(&uri_string)?;
 
         // Create endpoint with timeouts from config
         let endpoint = tonic::transport::Endpoint::from_shared(uri_string)?

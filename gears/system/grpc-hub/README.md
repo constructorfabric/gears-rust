@@ -65,6 +65,58 @@ gears:
       internal_auth_cache_ttl_secs: 30
 ```
 
+## TLS
+
+[ADR-0013](../../../docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)
+(`cpt-cf-adr-encryption-between-processes`). `tls` serves TLS on a TCP `listen_addr` with a
+bundle from the process `tls.bundles` section:
+
+```yaml
+tls:
+  between_processes: native
+  bundles:
+    internal:
+      certificate: /etc/gears/tls/tls.crt
+      private_key: /etc/gears/tls/tls.key
+      ca: /etc/gears/tls/ca.crt
+
+gears:
+  grpc_hub:
+    config:
+      listen_addr: "0.0.0.0:50051"
+      advertise_addr: "grpc-hub.gears.svc.cluster.local:50051" # host must be a SAN of the leaf
+      tls:
+        bundle: internal          # needs certificate + private_key
+        client_auth: required     # none (default) | optional | required (need `ca`)
+```
+
+- The TLS listener of `oop_http` (`toolkit::runtime::TlsIncoming`, tokio-rustls on the process
+  rustls provider), here with ALPN `h2` only: a client that offers ALPN protocols without `h2` is
+  refused during the handshake, and one that offers no ALPN at all completes it and then fails
+  at HTTP/2. tonic's own TLS features stay off. Each handshake runs in its own task with a 10 s timeout, so a client that never finishes its
+  handshake does not hold up accepts; at most 1024 handshakes run at once, and a connection
+  beyond that is closed at once. A rotated bundle applies to new connections; open ones keep
+  theirs.
+- `client_auth: optional` verifies a client certificate when one is presented (a foreign-CA one
+  is still refused); `required` refuses a connection without a certificate from the bundle's
+  `ca` during the handshake. The verified chain reaches services as the request extension
+  `grpc_hub::TlsConnectInfo`; nothing authorizes on it, platform-plane authentication stays with
+  `internal_auth`.
+- With `tls` set, the endpoint registered in the directory and the bound endpoint handed to
+  Profile 2 children (`TOOLKIT_DIRECTORY_ENDPOINT`) are `https://`. The bound endpoint uses the
+  `advertise_addr` host, or else the bound IP (`127.0.0.1` / `[::1]` for an unspecified bind).
+- Start-up errors: an undefined bundle, a bundle without `certificate`/`private_key`,
+  `client_auth: optional | required` with a bundle without `ca`, and `tls` on a UDS or named-pipe
+  listener. Under `between_processes: native`, a listener not bound
+  to loopback needs `tls` and an `advertise_addr` whose host is a SAN of the leaf, and a
+  plaintext listener may advertise only a loopback IP literal. Under `mesh`, `tls` on a listener
+  not bound to loopback is refused. Otherwise an `advertise_addr` host that is not a SAN of the
+  leaf is logged as a warning. These are the rules of the `oop_http` listener.
+- A failed handshake closes the connection, counts in `toolkit.tls.handshake.failures`
+  (attributes `listener = grpc_hub`, `reason`) and emits a rate-limited audit event on the
+  tracing target `toolkit::tls::audit`; the fields and reasons are in ADR-0013 "Failure
+  behaviour".
+
 ## License
 
 Licensed under Apache-2.0.

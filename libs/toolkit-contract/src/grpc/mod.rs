@@ -184,11 +184,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// Applies `config.timeout` per call (enforced in the channel; not sent to the
 /// server as `grpc-timeout`), a connect timeout, and HTTP/2 keepalive so a
-/// dead peer is noticed while idle. Needs no network to build.
+/// dead peer is noticed while idle. An `https` endpoint connects over TLS
+/// ([`tls_connector`]); `http`, `unix:` and named-pipe endpoints use tonic's
+/// own connector. Needs no network to build.
 ///
 /// # Errors
 /// [`TransportError::Network`] when [`check_tls`] refuses the endpoint, when
-/// the URI is invalid, or when called outside a Tokio runtime.
+/// the URI is invalid, when the TLS config cannot be built, or when called
+/// outside a Tokio runtime.
 pub fn lazy_channel(
     config: &crate::runtime::config::ClientConfig,
 ) -> Result<tonic::transport::Channel, TransportError> {
@@ -199,34 +202,69 @@ pub fn lazy_channel(
         ));
     }
     let endpoint = configured_endpoint(config)?;
+    if crate::runtime::config::is_https(&config.base_url) {
+        return Ok(endpoint.connect_with_connector_lazy(tls_connector(config)?));
+    }
     Ok(endpoint.connect_lazy())
 }
 
-/// Check `config.base_url` before a channel is built.
+/// Connect a channel to `config.base_url` now: the eager counterpart of
+/// [`lazy_channel`], with the same checks, settings and TLS.
 ///
-/// tonic is built without TLS here, and without it tonic connects to an
-/// `https://` URI over plain TCP. So an `https` endpoint is refused rather
-/// than silently sent in cleartext, and since every endpoint is then
-/// plaintext, `require_tls` refuses them all, so the process-scoped platform
-/// credential is never sent over cleartext h2c (`cpt-cf-adr-two-plane-auth`).
-/// See [`ClientConfig::check_tls_scheme`] for the FIPS default and the
-/// plaintext opt-in warning.
+/// # Errors
+/// [`TransportError::Network`] when [`check_tls`] refuses the endpoint, the
+/// URI is invalid, the TLS config cannot be built, or the connection fails.
+pub async fn connect_channel(
+    config: &crate::runtime::config::ClientConfig,
+) -> Result<tonic::transport::Channel, TransportError> {
+    check_tls(config)?;
+    let endpoint = configured_endpoint(config)?;
+    let channel = if crate::runtime::config::is_https(&config.base_url) {
+        endpoint
+            .connect_with_connector(tls_connector(config)?)
+            .await
+    } else {
+        endpoint.connect().await
+    };
+    channel.map_err(TransportError::network)
+}
+
+/// The TLS connector of an `https` endpoint (ADR-0013): ALPN `h2`, the
+/// client's TLS bundle (`config.tls_bundle`, set from `clients.*.tls` or
+/// `tls.client.bundle`) or the `WebPKI` roots without one, built on the
+/// process rustls provider like the REST client's. tonic's own TLS features
+/// stay off.
+///
+/// # Errors
+/// [`TransportError::Network`] when the client config cannot be built from
+/// the bundle.
+pub fn tls_connector(
+    config: &crate::runtime::config::ClientConfig,
+) -> Result<toolkit_http::H2TlsConnector, TransportError> {
+    toolkit_http::H2TlsConnector::new(config.tls_bundle.clone(), Some(CONNECT_TIMEOUT)).map_err(
+        |e| TransportError::network(format!("gRPC client: cannot build the TLS config: {e}")),
+    )
+}
+
+/// Check `config.base_url` before a channel is built: an unresolved TLS
+/// setting (an undefined bundle) is refused, and so is a plaintext endpoint
+/// when TLS is required, so neither the bearer token nor the process-scoped
+/// platform credential is sent over cleartext h2c
+/// (`cpt-cf-adr-two-plane-auth`, ADR-0013). Under
+/// `tls.between_processes: native` a loopback IP literal, a UDS or a named
+/// pipe stays allowed, a host name (`localhost` included) does not. An
+/// `https` endpoint is accepted: the channel connects over TLS. See
+/// [`ClientConfig::check_tls_scheme`] for the FIPS default and the plaintext
+/// opt-in warning.
 ///
 /// [`ClientConfig::check_tls_scheme`]: crate::runtime::config::ClientConfig::check_tls_scheme
 ///
 /// # Errors
-/// [`TransportError::Network`] for an `https` endpoint, or for a plaintext
-/// one when TLS is required.
+/// [`TransportError::Network`] for an unresolved TLS setting, or for a
+/// plaintext endpoint when TLS is required.
 pub fn check_tls(config: &crate::runtime::config::ClientConfig) -> Result<(), TransportError> {
     if let Some(error) = config.tls_error() {
         return Err(TransportError::network(format!("gRPC client: {error}")));
-    }
-    if crate::runtime::config::is_https(&config.base_url) {
-        return Err(TransportError::network(format!(
-            "gRPC client: TLS is not supported yet and tonic would connect to an \
-             https endpoint in plaintext; refusing {}",
-            config.base_url,
-        )));
     }
     config
         .check_tls_scheme()
@@ -234,11 +272,13 @@ pub fn check_tls(config: &crate::runtime::config::ClientConfig) -> Result<(), Tr
 }
 
 /// The tonic endpoint for `config`: per-call timeout, connect timeout and
-/// HTTP/2 keepalive.
+/// HTTP/2 keepalive. It carries no TLS, so it stays private: channels are
+/// built by [`lazy_channel`] and [`connect_channel`], which add the TLS
+/// connector for `https`.
 ///
 /// # Errors
 /// [`TransportError::Network`] for an invalid URI.
-pub fn configured_endpoint(
+fn configured_endpoint(
     config: &crate::runtime::config::ClientConfig,
 ) -> Result<tonic::transport::Endpoint, TransportError> {
     Ok(
@@ -350,18 +390,45 @@ mod tests {
     }
 
     #[test]
-    fn an_https_endpoint_is_refused_since_tonic_has_no_tls_here() {
+    fn an_https_endpoint_is_accepted_and_plaintext_follows_require_tls() {
         use crate::runtime::config::ClientConfig;
         for url in ["https://svc:50051", " HTTPS://svc:50051"] {
             for require_tls in [false, true] {
                 let config = ClientConfig::new(url).with_require_tls(require_tls);
-                let err = check_tls(&config).unwrap_err().to_string();
-                assert!(err.contains("TLS is not supported"), "{url}: {err}");
+                assert!(
+                    check_tls(&config).is_ok(),
+                    "{url} require_tls={require_tls}"
+                );
             }
         }
         let plain = ClientConfig::new("http://svc:50051");
         assert!(check_tls(&plain.clone().with_require_tls(false)).is_ok());
         assert!(check_tls(&plain.with_require_tls(true)).is_err());
+    }
+
+    /// Under `native` (`allow_local_plaintext`), plaintext is refused before
+    /// a channel exists, except to a loopback IP literal, a UDS or a named
+    /// pipe; `localhost` by name gets no exemption.
+    #[test]
+    fn native_refuses_plaintext_except_to_a_local_endpoint() {
+        use crate::runtime::config::ClientConfig;
+        let native = |url: &str| {
+            ClientConfig::new(url)
+                .with_require_tls(true)
+                .with_local_plaintext(true)
+        };
+        for url in [
+            "http://127.0.0.1:50051",
+            "http://[::1]:50051",
+            "unix:///run/gears/hub.sock",
+        ] {
+            assert!(check_tls(&native(url)).is_ok(), "{url}");
+        }
+        for url in ["http://localhost:50051", "http://orders.gears.svc:50051"] {
+            let err = check_tls(&native(url)).unwrap_err().to_string();
+            assert!(err.contains("native"), "{url}: {err}");
+        }
+        assert!(check_tls(&native("https://orders.gears.svc:50051")).is_ok());
     }
 
     #[test]

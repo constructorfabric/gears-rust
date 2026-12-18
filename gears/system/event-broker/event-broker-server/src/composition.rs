@@ -1,15 +1,20 @@
 use std::{sync::Arc, time::Duration};
 
-use cluster_sdk::{ClusterClient, RemoteClusterClient, observability::otel::OtelClusterMetrics};
+use cluster_sdk::{
+    ClusterClient, observability::otel::OtelClusterMetrics, wiring::static_remote_client,
+};
 use event_broker::{
     DeploymentMode, EventBrokerConfig, ExternallyManagedDirectoryPresence,
     config::{ProcessClusterConfig, checks},
 };
 use toolkit::bootstrap::{AppConfig, OopComposition, OopCompositionContext, OopCompositionError};
+use toolkit::clients_config::consumer_wiring;
+use toolkit::contract_support::wiring::ClientTuning;
 use toolkit::runtime::{ClientCleanup, ClientRegistration};
 
 use crate::cluster_memory::{EbMemoryOptions, RunningMemory, prepare_memory};
 
+const CLUSTER_CLIENT: &str = "gears.cluster-sdk.clients.consumes.cluster";
 const ENDPOINT: &str = "gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint";
 
 /// Validated broker registration name and cluster binding ready for client construction.
@@ -20,7 +25,7 @@ pub struct Plan<'a> {
 
 enum Cluster<'a> {
     Memory(EbMemoryOptions),
-    Remote(&'a str),
+    Remote(RemoteCluster<'a>),
 }
 
 fn invalid(field: &'static str) -> OopCompositionError {
@@ -32,7 +37,14 @@ enum ConfiguredCluster<'broker, 'app> {
         profiles: &'broker [String],
         sweep_interval: Duration,
     },
-    Remote(&'app str),
+    Remote(RemoteCluster<'app>),
+}
+
+/// The cluster process and how to reach it, from [`CLUSTER_CLIENT`].
+struct RemoteCluster<'a> {
+    endpoint: &'a str,
+    /// The entry's client settings; `tls.bundle` and `require_tls` apply.
+    tuning: Box<ClientTuning>,
 }
 
 fn process_rule(error: &checks::Error) -> Option<OopCompositionError> {
@@ -98,7 +110,7 @@ pub fn validate(config: &AppConfig) -> Result<Plan<'_>, OopCompositionError> {
             sweep_interval,
             metrics: Arc::new(OtelClusterMetrics::from_global_meter("eb-memory")),
         }),
-        ConfiguredCluster::Remote(endpoint) => Cluster::Remote(endpoint),
+        ConfiguredCluster::Remote(remote) => Cluster::Remote(remote),
     };
     Ok(Plan { name, cluster })
 }
@@ -249,7 +261,15 @@ fn resolve_cluster<'broker, 'app>(
                 .and_then(|value| value.as_str())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| invalid(ENDPOINT))?;
-            Ok(ConfiguredCluster::Remote(endpoint))
+            // The reader of the cluster-sdk wiring, so both see the same settings.
+            let tuning = consumer_wiring(config, "cluster-sdk", "cluster")
+                .map_err(|_| invalid(CLUSTER_CLIENT))?
+                .map(|wiring| wiring.tuning)
+                .unwrap_or_default();
+            Ok(ConfiguredCluster::Remote(RemoteCluster {
+                endpoint,
+                tuning: Box::new(tuning),
+            }))
         }
     }
 }
@@ -303,13 +323,19 @@ fn compose(
                 cleanup,
             )
         }
-        Cluster::Remote(endpoint) => {
-            let client = RemoteClusterClient::connect_lazy(
-                endpoint,
-                context.internal_token_provider.as_ref(),
-            )
-            .map_err(|_| OopCompositionError::ClientConstruction {
-                component: "remote cluster client",
+        Cluster::Remote(RemoteCluster { endpoint, tuning }) => {
+            let tuning = ClientTuning {
+                internal_token_provider: context.internal_token_provider.clone(),
+                ..tuning.with_client_tls(context.client_tls.clone())
+            };
+            let client = static_remote_client(endpoint, &tuning).map_err(|err| {
+                // The reason (a plaintext endpoint refused by `native` or
+                // `require_tls`, an undefined bundle) is logged; the error
+                // category stays static.
+                tracing::error!(error = %err, "event-broker: cannot build the remote cluster client");
+                OopCompositionError::ClientConstruction {
+                    component: "remote cluster client",
+                }
             })?;
             (
                 ClientRegistration::remote::<dyn ClusterClient>(Arc::new(client)),

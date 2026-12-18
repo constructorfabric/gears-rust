@@ -74,6 +74,17 @@ impl ClientTlsContext {
         })
     }
 
+    /// These settings with the bundle named `name` as the default one: the view
+    /// of a process-level client ([`Self::process_grpc_connector`]) that has its
+    /// own `tls.bundle`. `None` keeps the default bundle.
+    ///
+    /// # Errors
+    /// `name` is not a defined bundle.
+    pub fn with_default_bundle(mut self, name: Option<&str>) -> Result<Self, String> {
+        self.default_bundle = self.resolve(name)?;
+        Ok(self)
+    }
+
     /// The inter-process protection mode.
     #[must_use]
     pub fn mode(&self) -> BetweenProcesses {
@@ -173,6 +184,58 @@ impl ClientTlsContext {
             )),
             Some(_) => Ok(()),
         }
+    }
+
+    /// The TLS connector of a gRPC client to the `DirectoryService` at
+    /// `endpoint` (`TOOLKIT_DIRECTORY_ENDPOINT`, api-gateway's
+    /// `gateway_proxy.directory_endpoint`): [`Self::process_grpc_connector`]
+    /// for the client named `directory`.
+    ///
+    /// # Errors
+    /// See [`Self::process_grpc_connector`].
+    pub fn directory_connector(
+        &self,
+        endpoint: &str,
+    ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        self.process_grpc_connector("directory", endpoint)
+    }
+
+    /// The TLS connector of a process-level gRPC client with no per-client
+    /// settings (the directory client, the cluster remote client), for
+    /// `endpoint`, checked against the mode before any channel exists, so no
+    /// credential is sent to a refused endpoint:
+    ///
+    /// - `https`: a connector on the default client bundle
+    ///   (`tls.client.bundle`), or the `WebPKI` roots without one.
+    /// - anything else: `None` (tonic's own connector). Under `native` only a
+    ///   loopback IP literal, a UDS or a named pipe is allowed; a host name,
+    ///   `localhost` included, is refused (ADR-0013 "Exemptions").
+    ///
+    /// `client` names the client in messages.
+    ///
+    /// # Errors
+    /// The endpoint is refused under `native`, or the TLS config cannot be
+    /// built from the bundle.
+    pub fn process_grpc_connector(
+        &self,
+        client: &str,
+        endpoint: &str,
+    ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        if crate::runtime::config::is_https(endpoint) {
+            return toolkit_http::H2TlsConnector::new(self.default_bundle.clone(), None)
+                .map(Some)
+                .map_err(|e| format!("{client} client: cannot build the TLS config: {e}"));
+        }
+        if self.mode == BetweenProcesses::Native
+            && !toolkit_security::tls::is_local_endpoint(endpoint)
+        {
+            return Err(format!(
+                "{client} endpoint {endpoint}: tls.between_processes is native, so it must be \
+                 dialled over https, or in plaintext only at a loopback IP literal, a UDS or a \
+                 named pipe (a host name, localhost included, gets no exemption)"
+            ));
+        }
+        Ok(None)
     }
 
     /// Configure `builder` for a process-level inter-process client that has

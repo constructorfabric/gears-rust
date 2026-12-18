@@ -53,8 +53,7 @@ pub struct ClientTuning {
 
     /// TLS settings of this client (ADR-0013): `tls.bundle` names the bundle
     /// in the process's `tls.bundles` used instead of `tls.client.bundle`.
-    /// REST only for now; a gRPC client accepts the key but does not apply it
-    /// (a warning is logged when such a client is wired).
+    /// REST and gRPC clients apply it alike.
     #[serde(default)]
     pub tls: Option<ClientTlsSettings>,
 
@@ -143,10 +142,9 @@ impl ClientTuning {
     ///
     /// Used to warn when a gRPC client is wired: it reads the endpoint,
     /// `timeout`, `retry`, `require_tls` and `circuit_breaker`. The pool and
-    /// concurrency knobs are REST-only, gRPC streams do not reconnect yet, so
-    /// `stream_reconnect` (or `sse_reconnect`) is not applied either, and gRPC
-    /// TLS (ADR-0013, a later step) is not there yet, so neither is `tls`.
-    /// Returns their names (empty when none are set).
+    /// concurrency knobs are REST-only, and gRPC streams do not reconnect yet,
+    /// so `stream_reconnect` (or `sse_reconnect`) is not applied either. `tls`
+    /// is applied (ADR-0013). Returns their names (empty when none are set).
     #[must_use]
     pub fn grpc_ignored_knobs(&self) -> Vec<&'static str> {
         let mut set = Vec::new();
@@ -161,9 +159,6 @@ impl ClientTuning {
         }
         if self.max_concurrent_requests.is_some() {
             set.push("max_concurrent_requests");
-        }
-        if self.tls.is_some() {
-            set.push("tls");
         }
         set
     }

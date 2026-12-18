@@ -220,7 +220,8 @@ impl Builder {
         let endpoint = format!("http://{addr}");
         // Lazy, so building it proves the client needs no reachable server even
         // though one happens to be up (invariant I6).
-        let client = RemoteClusterClient::connect_lazy(&endpoint, None).expect("a valid endpoint");
+        let client =
+            RemoteClusterClient::connect_lazy(&endpoint, None, None).expect("a valid endpoint");
 
         ServedGear {
             addr,
@@ -249,7 +250,7 @@ impl ServedGear {
     /// reaches the server.
     #[must_use]
     pub fn client_with(&self, provider: Option<&InternalTokenProvider>) -> RemoteClusterClient {
-        RemoteClusterClient::connect_lazy(&self.endpoint, provider).expect("a valid endpoint")
+        RemoteClusterClient::connect_lazy(&self.endpoint, provider, None).expect("a valid endpoint")
     }
 
     /// Stop serving, then stop the gear.
