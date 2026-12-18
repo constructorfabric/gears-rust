@@ -264,11 +264,19 @@ Types Registry becomes ready when its storage and seed set are ready; it never w
 
 - [ ] `p2` - **ID**: `cpt-cf-types-registry-constraint-tenant-hierarchy`
 
-Visibility of a tenant-owned entity is the directed descendant relation, so most reads require the requesting subject tenant's ancestor chain. It is obtained from `tenant-resolver` with barrier traversal disabled, cached within the 10 ms lookup budget, and versioned into the freshness validator.
+A self-managed tenant inherits contracts from its ancestors (ADR-0009). The same barrier restricts which descendants an ancestor can name as Context Tenant. Types Registry selects the `tenant-resolver` mode by purpose.
 
-During admission, the worker also needs the candidate owner's ancestor chain to check tenant-owned dependencies (§3.2). Global candidates may depend only on global targets and need no hierarchy lookup.
+| Purpose | Call and mode |
+|---|---|
+| Determine contract visibility for the subject or check dependencies for the candidate owner during admission | `get_ancestors` with `BarrierMode::Ignore`. Include the tenant itself and its full ancestor chain. |
+| Verify that a tenant caller may name a different Context Tenant | `is_ancestor` with `BarrierMode::Respect`, subject as ancestor and Context Tenant as descendant. Require platform authorization. |
+| Evaluate availability for an authorized Context Tenant | `get_ancestors` with `BarrierMode::Ignore` to include inherited contracts. Reuse the subject chain when the tenants coincide. |
 
-The tenant PDP is the second read-path dependency, added by `cpt-cf-types-registry-tech-read-authorization`: an unreachable one fails a tenant-plane read closed — a request that would return only global entries included — exactly as it fails a registration, while a completed deny or empty scope only empties the tenant-owned part, and because this gear precedes every registrant, that outage is platform-wide rather than local. Both dependencies are cached, and neither is consulted on the platform plane.
+For example, in `T1 → T2 → T3` with self-managed `T2`, contracts owned by `T1` remain visible to `T2` and `T3` subject to their read grants. A tenant caller in `T1` cannot name `T2` or `T3` as Context Tenant. Changing the self-managed flag can change that authorization without changing contract inheritance.
+
+Cache the full chains within the 10 ms lookup budget and include their versions in freshness validators. Global candidates may depend only on global targets and need no hierarchy lookup.
+
+The tenant PDP is the second read-path dependency, added by `cpt-cf-types-registry-tech-read-authorization`: an unreachable one fails a tenant-plane read closed — a request that would return only global entries included — exactly as it fails a registration, while a completed deny or empty scope only empties the tenant-owned part, and because this gear precedes every registrant, that outage is platform-wide rather than local. Platform reads bypass the tenant PDP. A platform read naming a Context Tenant still needs its availability chain.
 
 **ADRs**: `cpt-cf-types-registry-adr-tenant-ownership-visibility-authority`, `cpt-cf-types-registry-adr-tenant-availability-evaluation`
 
@@ -687,7 +695,7 @@ OR (ownership_scope = TENANT
 
 Grouping the whole DNF inside the tenant branch preserves the ancestor check even when a branch constrains only `ownership_scope`. Global rows remain readable.
 
-The block is schematic over logical values; `database.sql` encodes the scope as a smallint and forces `owner_tenant_id` NULL for a global row. The chain comes from the Tenant Hierarchy Client of §3.2 — cached, barrier traversal disabled, its version in the freshness validator — and the predicate rides `idx_tr_entity_visibility` on `(ownership_scope, owner_tenant_id, lifecycle_status, gts_id)`, whose chunking that file already describes as one global range plus one range per ancestor. Lifecycle is not part of visibility: a deleted entity still resolves, carrying deleted state.
+The block is schematic over logical values; `database.sql` encodes the scope as a smallint and forces `owner_tenant_id` NULL for a global row. The chain comes from the Tenant Hierarchy Client of §3.2 — cached with `BarrierMode::Ignore`, its version in the freshness validator — and the predicate rides `idx_tr_entity_visibility` on `(ownership_scope, owner_tenant_id, lifecycle_status, gts_id)`, whose chunking that file already describes as one global range plus one range per ancestor. Lifecycle is not part of visibility: a deleted entity still resolves, carrying deleted state.
 
 Excluded, invisible and unissued keys all return `not_found`, preserving the four `EntityLookup` states. Even a 500-key `batchGet`, a batch resolution or a discovery page costs one evaluation (`cpt-cf-types-registry-nfr-lookup-latency`). Managed discovery filters before the page limit, keeping pages full. Federated results pass the same checks in memory before exposure and may yield short pages.
 
@@ -705,7 +713,7 @@ Cache allow and deny decisions under the platform rules (*Authorization Decision
 
 The SDK sees neither owner IDs nor, over REST, PDP decisions. It can reuse a fresh global snapshot within its representation scope. For tenant-owned entities it needs a registry-confirmed read for the same entity and read context. Discovery supplies no such proof. See [The client-side cache](#the-client-side-cache) for scope and keying, and P0 SPEC C6 for credential equivalence and expiry before reusing PDP-backed answers.
 
-Pass a named Context Tenant in `tenant_context.root_id` for policy evaluation. Separately, the PDP-authorized `tenant-resolver.is_ancestor` call verifies the subject-to-context relation and supplies the validator's chain version (§3.3).
+For tenant reads naming a different Context Tenant, pass its ID in `tenant_context.root_id` with `barrier_mode = respect` for policy evaluation. Verify the relation with the PDP-authorized `is_ancestor` call before using the Context Tenant's chain or returning a conditional result. A cached full chain cannot establish permission to cross a barrier. The chain supplies the validator input (§3.3).
 
 Planes divide as everywhere else. A platform gear's startup reconciliation batch-reads under `PlatformSecurityContext` and is exempt; a tenant-plane registrant's reconciliation read sees its tenant-owned entities only under `read`, like any other tenant read, which is why `cpt-cf-types-registry-tech-inventory-registration` step 1 is subject to this subsection.
 
@@ -971,24 +979,26 @@ A Registry Source Plugin registers as a well-known GTS Instance of a Types Regis
 
 The base schema provides the plugin `id`, `vendor`, lower-wins `priority`, and generic `properties`. The derived schema adds one thing: a set of Source Claims, each a GTS Identifier pattern. Nothing else is declared — the federation contract is total, so implementing the trait is the whole obligation and there is no profile to state or check, and entity kind is not declared either because the trailing `~` of each identifier already carries it (ADR-0007). `source_claim.priority` and `source_claim.plugin_entity_gts_id` project the base `priority` and `id`.
 
-Registration is ordinary platform-plane Instance admission under ADR-0012, including operation, idempotency, and audit; there is no separate plugin API. Outside the transaction, the Control-Plane Validator rejects malformed claims and overlap with active claims, retired reservations, managed identifier ranges, or entity-reference authority identifiers reclassified from current Managed Type Schemas.
+Registration uses ordinary platform-plane Instance admission under ADR-0012, including operation, idempotency and audit. Outside the transaction, the Control-Plane Validator checks the proposed patterns for valid syntax and pairwise disjointness. It rejects overlap with other plugins' active claims, any retired reservation, managed identifier ranges or entity-reference authority identifiers reclassified from current Managed Type Schemas.
+
+On revision, every active pattern of this Instance must be contained in a proposed pattern under the rooted prefix rules of ADR-0011. An unchanged or broader pattern can satisfy this check. Reject the item if any coverage would be lost, including during startup reconciliation and Dry Run. A rejected revision leaves the Instance, its claims and the routing generation unchanged.
 
 The commit transaction atomically:
 
 1. advances `entity_write_order`, thereby claiming it as the transaction's **first statement, before any read**;
 2. takes every affected `version_family` lock;
-3. rechecks the proposed patterns against active and retired claims, managed `entity.gts_id` rows, and authority identifiers reclassified from current Managed Type Schemas;
-4. admits the Instance and writes its `source_claim` projection;
+3. rechecks coverage against the Instance's current active claims and repeats the overlap checks against other plugins' active claims, all retired reservations, managed `entity.gts_id` rows and authority identifiers reclassified from current Managed Type Schemas;
+4. admits the Instance and updates its active `source_claim` projection atomically, preserving all previously covered space;
 5. advances `routing.state_seq` — the routing generation — as the transaction's closing mutation.
 
 `entity_write_order` serializes overlap validation because string uniqueness cannot constrain intersecting patterns such as `gts.acme.*` and `gts.acme.foo.*`. The final `routing` advance reloads claims and invalidates federated cursors; it is not a second lock. P1 compilation into the same binary changes neither this contract nor ADR-0011's boundary.
 
 Retirement is explicit governance, never a liveness reaction: an unreachable plugin retains its claims and dependent requests fail closed. A retired reservation cannot transfer at runtime. The registry stores none of the predecessor's external identifiers or revisions with which to verify a successor's continuity claim, so ADR-0011 defines no takeover operation.
 
-Replacing code behind the same plugin GTS Identity is an ordinary Instance revision: projection and generation change, with no reservation. Changing the plugin identity instead requires either ADR-0013 purge, which releases the namespace, or preferably a shipped migration that retargets it while continuously reserved. Such a migration must:
+Replacing code behind the same plugin GTS Identity follows the same coverage rule. Only deletion of the Instance retires its claims. Changing the plugin identity instead requires either ADR-0013 purge, which releases the namespace, or preferably a shipped migration that retargets it while continuously reserved. Such a migration must:
 
 - follow the common writer order, advancing `routing.state_seq` last to invalidate routing, cursors, and freshness validators;
-- keep the successor Instance document consistent with `source_claim`, because ordinary validation later re-derives the projection and would remove undeclared rows.
+- include the retargeted patterns in the successor Instance document so later revisions preserve their coverage.
 
 The P2 Validation Hook declaration remains D1 in §4.
 
@@ -1000,7 +1010,7 @@ These policy-free adapters and maintenance job are defined together to avoid emp
 |---|---|---|---|
 | Registry Storage | `cpt-cf-types-registry-component-registry-storage` | SeaORM repositories over the authoritative database; owns backend-portable range predicates, UUID representation, set-membership chunking, and compare-and-swap | Contains no domain rules; never consulted as a cache |
 | Operation Store | `cpt-cf-types-registry-component-operation-store` | Public async operations with scoped key and request fingerprint, per-ID preconditions, state, results, and diagnostics; atomically enqueues operation UUIDs through dedicated `toolkit-db` outbox tables. Times out stalled operations and sweeps retained, unpinned terminal ones | The operation is the request receipt. Outbox tables own leases, attempts, retries, and dead letters; registry tables own client-visible state. Payloads contain no candidate content. Sweeping touches neither admitted content nor identity and is not ADR-0013 purge |
-| Tenant Hierarchy Client | `cpt-cf-types-registry-component-tenant-hierarchy-client` | Ancestor chain of a tenant from `tenant-resolver` with barrier traversal disabled, cached with a version participating in the freshness validator | Does not interpret tenancy semantics; supplies the chain only |
+| Tenant Hierarchy Client | `cpt-cf-types-registry-component-tenant-hierarchy-client` | Fetches full chains with `BarrierMode::Ignore` and checks subject-to-context ancestry with `BarrierMode::Respect` (§2.2) | Keeps cached chains separate from authorization decisions |
 | Plugin Client Adapter | `cpt-cf-types-registry-component-plugin-client-adapter` | Scoped ClientHub access to Registry Source Plugins, timeouts, concurrency limits, and per-source failure classification | Applies no platform policy to responses; conformance validation belongs to the federation router |
 | Purge Job | `cpt-cf-types-registry-component-purge-job` | Synchronous operator purge/dry run by GTS pattern. Follows the common writer order; removes Source Claims before referenced plugin revisions, Instances before Type Schemas, then empty families; advances the routing generation last; and returns a per-ID report. Operation history remains subject to ordinary retention | Never scheduled; disabled by default. Rechecks deletion and minor-suffix preconditions (ADR-0013). Creates no operation, candidate, or request-identity row: the sole mutation outside ADR-0012's async path |
 
@@ -1115,10 +1125,11 @@ Optional `dry_run` defaults false and preserves the `202` operation shape. It ru
 
 `items` is non-empty and synchronously capped by `limits.batch_candidates` (default 100). Reconciliation forms batches using a `batch_size` within that limit. A permanent submission refusal stops reconciliation and returns its structured error report. The registry never returns `ResourceExhausted` on submission, so this category signals gateway throttling. Reconciliation honors retry hints from both `ResourceExhausted` and `ServiceUnavailable` within the shared deadline. A failed read delays the next pass. After a failed submission or poll, reconciliation waits at least the indicated delay and replays the same request under the same key. Only failures without a hint count towards the transport attempt limit. A future submission quota must carry a retry hint or use another category. The canonical category and context decide, the same for local and remote clients, never the HTTP status. Each batch has its own admission overlay; candidates awaiting dependencies in other batches can retry on later reconciliation passes.
 
-Each item contains its GTS Identifier, authored GTS JSON and optional
-`expected_resource_version`: present requires that version; absent requires
-nonexistence. A creation colliding with an existing ID, including a
-tombstone, is accepted as an operation whose item fails `already_exists`.
+Each item requires a canonical `gts_id` and an authored JSON document in `content`.
+For an Instance, `gts_id` alone identifies the entity. Its content need not include an ID.
+Omit `expected_resource_version` for creation or supply a positive version for a revision.
+
+A creation colliding with an existing ID, including a tombstone, is accepted as an operation whose item fails `already_exists`.
 An update with an absent target, an ownership mismatch or a stale version on an active target fails `precondition_failed`. Only a matching owner can receive `entity_deleted` for a tombstone.
 The identifier is authoritative; a Type Schema's
 `$id` must spell the same identity as `gts://<gts_id>` or acceptance
@@ -1279,7 +1290,7 @@ The `fr-type-query-assistance` filter forms map as follows:
 
 | Parameter | Where | Meaning |
 |---|---|---|
-| `items[]` | body | Each the authored GTS JSON plus an optional `expected_resource_version` — present, the entity must still be at that version; absent, it must not exist, and `0` is rejected — and an optional `skip_compatibility_check` waiving the cross-minor compatibility check for that candidate alone (ADR-0004), rejected where the deployment has not enabled the waiver (§3.8) or where the candidate has no such check to waive. Non-empty, at most 100 |
+| `items[]` | body | 1–100 items. Each requires `gts_id` (canonical GTS Identifier) and `content` (authored JSON). Omit `expected_resource_version` to create or supply a positive version to update. The optional `skip_compatibility_check` flag waives only this item's cross-minor check (ADR-0004). The registry rejects the waiver if disabled (§3.8) or inapplicable. |
 | `dry_run` | body | Runs the whole check sequence and commits nothing. Defaults to false |
 | `publisher` | body | Required on the platform plane: `{ "name", "version" }` — the actual registrant and its own SemVer version, applying to every item. It orders publications per entity (§3.2, *Publication ordering*). Refused on the tenant plane |
 
@@ -1679,6 +1690,8 @@ pub struct DeleteItem {
 pub enum OwnershipScope { Global, Tenant(TenantId) }
 
 pub struct RegisterItem {
+    /// Authoritative for Instances and Type Schemas. A schema's `$id` must equal `gts://<gts_id>`.
+    pub gts_id: GtsId,
     pub content: JsonDocument,
     /// Some(v): must remain at v. None: must not exist.
     pub expected_resource_version: Option<u64>,
@@ -1793,7 +1806,7 @@ The SDK sends a validator only when the held snapshot covers the requested proje
 
 Invisible and never-issued references both return `not_found` (ADR-0009). When P1 adds federation, unresolved references walk plugins in order in one batch per plugin without ADR-0007 memoization or circuit breaking.
 
-Availability is also a read and is in the default set. Tenant-plane `tenant_id` defaults to the subject tenant. Naming another calls `tenant-resolver.is_ancestor` with the propagated `SecurityContext`, subject tenant as ancestor, named Context Tenant as descendant, and barrier traversal disabled; `false`, authorization denial, absence, or resolver failure is a fail-closed refusal. This is the platform-authorized relation check required by the PRD, not a registry `read` grant. The platform plane has no default.
+Availability is also a read and is in the default set. Tenant-plane `tenant_id` defaults to the subject tenant. Naming another calls `tenant-resolver.is_ancestor` with the propagated `SecurityContext`, subject tenant as ancestor, named Context Tenant as descendant, and `BarrierMode::Respect`. A false result, authorization denial, absent tenant or resolver failure rejects the request. This is the platform-authorized relation check required by the PRD, not a registry `read` grant. The platform plane has no default.
 
 Visibility always uses the subject; availability uses the Context Tenant. Mixing them would let an ancestor disclose a descendant's private contracts by naming it.
 
@@ -2144,7 +2157,7 @@ Every internal dependency sits on a read or write path rather than on startup. `
 
 | Dependency Gear | Interface Used | Purpose |
 |---|---|---|
-| `tenant-resolver` | SDK client | Subject ancestor chain for tenant-plane visibility; optional Context Tenant chain for availability; and the authorized subject→Context Tenant `is_ancestor` check. Barrier traversal is disabled. Chains are cached independently per tenant and their versions occupy their respective validator fields |
+| `tenant-resolver` | SDK client | Full chains for visibility, admission and availability use `BarrierMode::Ignore`. The tenant-plane `is_ancestor` check uses `BarrierMode::Respect` (§2.2). Chains are cached independently per tenant and their versions occupy their respective validator fields |
 | `api-gateway` | Axum router registration | Hosts the authenticated tenant-plane REST surface of §3.3 |
 | Registry Source Plugins | ToolKit scoped ClientHub | Live delegation to External Registry Sources. Read-only with respect to Types Registry state under ADR-0011, and compiled into the same binary in P1 |
 
@@ -2278,12 +2291,16 @@ sequenceDiagram
         Z-->>A: Deny, or allow under constraints over ownership_scope / owner_tenant_id
         Note over A: A deny or an empty scope excludes tenant-owned rows;<br/>global rows stay readable
         Note over Z: Evaluated before any chain fetch or entity<br/>lookup, so refusal cannot depend on what exists
-        A->>T: Subject ancestor chain, authorize named Context Tenant
+        A->>T: Subject ancestor chain (Ignore)
         opt Context Tenant differs
-            A->>T: Context Tenant ancestor chain (cached separately)
+            A->>T: is_ancestor(subject, context) with Respect
+            break relation denied, false or unresolved
+                A-->>C: Refuse the request
+            end
+            A->>T: Context Tenant ancestor chain (Ignore, cached separately)
         end
     else platform plane naming a Context Tenant
-        A->>T: Named Context Tenant ancestor chain
+        A->>T: Named Context Tenant ancestor chain (Ignore)
     end
     A->>D: One keyed read per entity under visibility and constraints, no history scan
     Note over A,D: Visibility uses the subject chain and never the Context<br/>Tenant one, availability uses the Context Tenant chain —<br/>platform reads add ownership_scope = GLOBAL instead
