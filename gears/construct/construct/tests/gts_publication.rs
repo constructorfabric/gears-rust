@@ -64,12 +64,12 @@ async fn the_construct_manifest_admits_on_an_isolated_registry() {
         ids.iter()
             .filter(|id| id.starts_with(PERMISSION_BASE))
             .count(),
-        14,
+        15,
         "every construct permission is published: {ids:?}"
     );
     assert_eq!(
         documents.len(),
-        construct_sdk::gts::RECORD_TYPES.len() + 14,
+        construct_sdk::gts::RECORD_TYPES.len() + 15,
         "construct publishes nothing else: {ids:?}"
     );
 

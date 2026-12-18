@@ -38,6 +38,7 @@ fn fact(category: Category, property: &str, value: serde_json::Value) -> StoredF
         value,
         owner: None,
         learned: Vec::new(),
+        sources: crate::domain::profile_read::Sources::default(),
         origin: OriginKind::Connector,
         stored_at: OffsetDateTime::UNIX_EPOCH,
         produced_at: None,
@@ -1223,6 +1224,7 @@ fn learned(tool: &str, message: &str) -> crate::domain::profile_read::LearnedFro
     crate::domain::profile_read::LearnedFrom {
         tool: tool.to_owned(),
         message: Some(message.to_owned()),
+        record: None,
     }
 }
 

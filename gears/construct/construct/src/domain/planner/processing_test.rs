@@ -379,6 +379,99 @@ fn project_under_review(chain: &Chain) {
 }
 
 #[tokio::test]
+async fn a_record_that_only_names_facts_again_is_written_without_those_under_review() {
+    let atlas = (
+        "add",
+        json!({ "kind": "project", "value": { "name": "Atlas" }, "confidence": 0.9 }),
+    );
+    let priya = (
+        "add",
+        json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+    );
+    let chain = Chain::new(
+        vec![Ok(tool_calls(&[atlas, priya], 900)), Ok(done(950))],
+        &[Ok(Written::Stored)],
+    );
+    project_under_review(&chain);
+
+    chain.process(&record()).await;
+
+    let plans = chain.writer.plans();
+    let [plan] = plans.as_slice() else {
+        panic!("one write: {plans:?}");
+    };
+    assert!(plan.steps.is_empty(), "{plan:?}");
+    assert_eq!(plan.restated, [node_key(2)]);
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_again_is_written_again_after_a_conflict_without_the_model()
+{
+    let names_again = Ok(tool_calls(
+        &[(
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+        )],
+        900,
+    ));
+    let chain = Chain::new(
+        vec![names_again, Ok(done(950))],
+        &[Ok(Written::Conflict), Ok(Written::Stored)],
+    );
+
+    chain.process(&record()).await;
+
+    let plans = chain.writer.plans();
+    let [first, again] = plans.as_slice() else {
+        panic!("a write and one again: {plans:?}");
+    };
+    assert!(
+        first.steps.is_empty() && again.steps.is_empty(),
+        "{plans:?}"
+    );
+    assert_eq!(first.restated, [node_key(2)]);
+    assert_eq!(again.restated, [node_key(2)]);
+    assert_eq!(
+        (first.profile_version, again.profile_version),
+        (Some(7), Some(8)),
+        "written again on the new read"
+    );
+    assert_eq!(
+        chain.model.requests().len(),
+        2,
+        "one planner run of two rounds"
+    );
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_gone_since_a_conflict_writes_nothing_again() {
+    let names_again = Ok(tool_calls(
+        &[(
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+        )],
+        900,
+    ));
+    let chain = Chain {
+        profiles: Arc::new(Profiles {
+            reads_with_facts: Some(1),
+            ..Profiles::default()
+        }),
+        ..Chain::new(
+            vec![names_again, Ok(done(950))],
+            &[Ok(Written::Conflict), Ok(Written::Stored)],
+        )
+    };
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
 async fn a_step_on_a_fact_under_review_is_dropped_and_the_rest_written() {
     let remove_skill = ("remove", json!({ "number": 3, "confidence": 0.9 }));
     let replace_role = (

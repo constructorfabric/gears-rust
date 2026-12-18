@@ -33,6 +33,7 @@ use crate::domain::planner::processing::{
 use crate::domain::profile_read::{CategoryCheck, ProfileReadPorts, ProfileReadService};
 use crate::domain::profile_schema::{DefaultSchemas, ProfileSchemas, SchemaEffects};
 use crate::domain::profile_writes::{ProfileWrites, WRITE_BUDGET};
+use crate::domain::record_forget::RecordForgetService;
 use crate::domain::record_intake::{
     DropEvent, DropReason, DropStage, IntakeEvents, RecordHandOff, RecordKey,
 };
@@ -172,6 +173,8 @@ pub struct Pipeline {
     /// Manage-facts, on the worker's processing chain; not configured when processing is not.
     pub manage: Arc<ManageFacts>,
     pub erasure: Arc<ErasureService>,
+    /// A connector's forget of the records it sent.
+    pub record_forget: Arc<RecordForgetService>,
     /// The cluster leader's deletion job.
     pub deletion_job: Arc<DeletionJob>,
     /// The tenants' retention periods, which intake checks a record against.
@@ -427,6 +430,13 @@ pub fn assemble_with(
     ));
     // @cpt-end:cpt-cf-construct-algo-admin-facts-wire:p2:inst-wire-admin-facts
 
+    let record_forget = Arc::new(RecordForgetService::new(
+        Arc::clone(&profile_writes),
+        Arc::clone(&reviews) as _,
+        Arc::clone(&deletion) as _,
+        policy_enforcer.clone(),
+    ));
+
     // @cpt-begin:cpt-cf-construct-algo-erasure-wire:p1:inst-wire-deletion
     // Erasure and retention run as Construct, so without a processing
     // identity an erasure is marked, serves nothing, and stays marked until
@@ -485,6 +495,7 @@ pub fn assemble_with(
                 MANAGE_BUDGET,
             )),
             erasure,
+            record_forget,
             deletion_job,
             retention: periods,
             generations: deletion,
@@ -554,6 +565,7 @@ pub fn assemble_with(
         admin_facts,
         manage,
         erasure,
+        record_forget,
         deletion_job,
         retention: periods,
         generations: deletion,

@@ -606,6 +606,7 @@ Construct offers three surfaces. REST and the Rust SDK realize `cpt-cf-construct
 | Method | Path | Description | Permission | Stability |
 |--------|------|-------------|------------|-----------|
 | `POST` | `/api/construct/v1/records` | Connector intake: received, repeat or refused | Send records | unstable |
+| `POST` | `/api/construct/v1/records/forget` | A connector forgets records it sent: a fact whose value one of them wrote goes, and so does one that came only from them and that no person wrote; any other fact that names them, and one under review, stays without them. A record bears a fact out only when the planner names it again, which is best effort | Forget sent records | unstable |
 | `GET` | `/api/construct/v1/subjects/{subject_id}/profile` | Profile read by category for applications | Read profiles | unstable |
 | `GET` | `/api/construct/v1/subjects/{subject_id}/facts` | The subject's own view of all facts with origin | Control the profiles one owns | unstable |
 | `DELETE` | `/api/construct/v1/subjects/{subject_id}/facts/{fact_id}` | Delete one fact | Control the profiles one owns | unstable |
