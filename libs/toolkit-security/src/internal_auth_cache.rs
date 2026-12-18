@@ -498,7 +498,7 @@ impl<A: InternalAuthenticator> CachingInternalAuthenticator<A> {
     /// phases.
     ///
     /// Split out so a test can drive a deterministic TTL-expiry check (e.g.
-    /// `now + ttl + 1ms`) instead of a real `tokio::time::sleep` — this
+    /// `now + 1h`) instead of a real `tokio::time::sleep` — this
     /// crate's `Instant`-based cache cannot be virtualized by
     /// `tokio::time::pause`. `authenticate` is simply the
     /// `Instant::now()`-sampling production wrapper.
@@ -506,6 +506,9 @@ impl<A: InternalAuthenticator> CachingInternalAuthenticator<A> {
     /// The instant used to timestamp a freshly-stored entry is still
     /// re-sampled internally *after* the backend round-trip (never derived
     /// from `now`) so a slow backend call never erodes the effective TTL.
+    /// A test's expiry check must therefore sit far past the TTL: an entry
+    /// stored a few milliseconds after the test's `t0` is still live at
+    /// `t0 + ttl + 1ms`.
     ///
     /// cancel-safe: dropping this future early loses only a would-be cache
     /// insert or single-flight slot — the lock and its `inflight` entry are
@@ -952,7 +955,8 @@ mod tests {
         // Deterministic via `authenticate_at`, not a real sleep: this crate's
         // cache samples `Instant::now()` internally, which `tokio::time::pause`
         // cannot virtualize, so a real-time sleep would be both wall-clock
-        // dependent and slow.
+        // dependent and slow. The check sits far past the TTL because the
+        // entry is stamped with real time after `t0`, not with `t0` itself.
         let cached =
             CachingInternalAuthenticator::new(CountingAuth::new(), Duration::from_millis(20))
                 .unwrap();
@@ -962,7 +966,7 @@ mod tests {
         assert_eq!(cached.inner.calls(), 1);
 
         cached
-            .authenticate_at("tok", t0 + Duration::from_millis(21))
+            .authenticate_at("tok", t0 + Duration::from_hours(1))
             .await
             .unwrap();
         assert_eq!(
@@ -1019,10 +1023,11 @@ mod tests {
         // Step past the negative-cache window with the injected instant rather
         // than a real sleep: this cache keys off `std::time::Instant`, which
         // `tokio::time::pause` cannot virtualize, so a sleep here would burn a
-        // real second and still drift on a loaded runner.
+        // real second and still drift on a loaded runner. The rejection is
+        // stamped with real time after `t0`, so step far past the window.
         cached.inner.set_mode(Mode::Succeed);
         let identity = cached
-            .authenticate_at("bad", t0 + NEGATIVE_CACHE_TTL + Duration::from_millis(1))
+            .authenticate_at("bad", t0 + Duration::from_hours(1))
             .await
             .unwrap();
         assert_eq!(
