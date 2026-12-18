@@ -260,13 +260,6 @@ pub struct WorkerTuning {
     pub active_interval: Duration,
     /// Safety-net poll interval while Idle (poker timer).
     /// If no notifier fires within this window, the worker wakes.
-    ///
-    /// For the processor the poker matters only while the partition is Idle:
-    /// it never shortens the backoff after a handler `Retry` (see
-    /// `retry_base` / `retry_max`), so a short `idle_interval` does not make
-    /// a failing handler retry faster. Publishes to the partition likewise
-    /// wake only an Idle processor. A tick that fires during a backoff wakes
-    /// the processor as soon as it next goes Idle.
     pub idle_interval: Duration,
     /// Subtracted per consecutive Proceed (ramp-down step).
     pub ramp_step: Duration,
