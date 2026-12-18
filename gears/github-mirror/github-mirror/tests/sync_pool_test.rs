@@ -14,7 +14,8 @@ use axum::http::{Method, Request, StatusCode};
 use github_mirror::api::rest::routes::{ConcreteService, register_routes};
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    CommitListing, DeclaredCounts, FetchOptions, GithubPort, IssueListing, PullListing, RepoRef,
+    CommitListing, DeclaredCounts, FetchOptions, GithubPort, IssueListing, ListingState,
+    PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -130,7 +131,7 @@ impl GithubPort for GatedGithub {
     async fn get_issues_page(
         &self,
         repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<chrono::DateTime<chrono::Utc>>,
         next_url: Option<&str>,
         options: &FetchOptions,
@@ -164,7 +165,7 @@ impl GithubPort for GatedGithub {
     async fn get_pull_requests_page(
         &self,
         repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         options: &FetchOptions,
@@ -189,13 +190,10 @@ impl GithubPort for GatedGithub {
     async fn get_commits_page(
         &self,
         repo: RepoRef<'_>,
-        since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<CommitListing, DomainError> {
-        self.inner
-            .get_commits_page(repo, since, page, options)
-            .await
+        self.inner.get_commits_page(repo, page, options).await
     }
 
     async fn get_commit_comments_page(

@@ -11,7 +11,7 @@ use authz_resolver_sdk::{
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, FetchedRepository, GithubPort, IssueListing,
-    Listing, ListingCompleteness, PullListing, RepoRef,
+    Listing, ListingCompleteness, ListingState, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommentRecord, CommitCommentRecord,
@@ -156,14 +156,14 @@ impl GithubPort for FakeGithub {
     async fn get_issues_page(
         &self,
         _repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<chrono::DateTime<chrono::Utc>>,
         _next_url: Option<&str>,
         _options: &FetchOptions,
     ) -> Result<IssueListing, DomainError> {
         let f = self.fixture()?;
         Ok(IssueListing {
-            complete: if since.is_some() || state != "all" {
+            complete: if since.is_some() || state != ListingState::All {
                 ListingCompleteness::none()
             } else {
                 only(&f.complete, &[Listing::Issues])
@@ -171,11 +171,11 @@ impl GithubPort for FakeGithub {
             issues: f
                 .issues
                 .iter()
-                .filter(|i| state == "all" || i.state == "open")
+                .filter(|i| state == ListingState::All || i.state == "open")
                 .filter(|i| not_before(Some(&i.updated_at), since))
                 .cloned()
                 .collect(),
-            contributors: if state == "all" {
+            contributors: if state == ListingState::All {
                 f.contributors.clone()
             } else {
                 Vec::new()
@@ -239,7 +239,7 @@ impl GithubPort for FakeGithub {
     async fn get_pull_requests_page(
         &self,
         _repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         _since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         _options: &FetchOptions,
@@ -252,7 +252,7 @@ impl GithubPort for FakeGithub {
             });
         }
         Ok(PullListing {
-            complete: if state == "all" {
+            complete: if state == ListingState::All {
                 only(&f.complete, &[Listing::PullRequests])
             } else {
                 ListingCompleteness::none()
@@ -260,7 +260,7 @@ impl GithubPort for FakeGithub {
             pull_requests: f
                 .pull_requests
                 .iter()
-                .filter(|p| state == "all" || p.state == "open")
+                .filter(|p| state == ListingState::All || p.state == "open")
                 .cloned()
                 .collect(),
             swept_to_end: true,
@@ -293,7 +293,6 @@ impl GithubPort for FakeGithub {
     async fn get_commits_page(
         &self,
         _repo: RepoRef<'_>,
-        since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         _options: &FetchOptions,
     ) -> Result<CommitListing, DomainError> {
@@ -305,11 +304,7 @@ impl GithubPort for FakeGithub {
             });
         }
         Ok(CommitListing {
-            complete: if since.is_some() {
-                ListingCompleteness::none()
-            } else {
-                only(&f.complete, &[Listing::Commits])
-            },
+            complete: only(&f.complete, &[Listing::Commits]),
             commits: f
                 .commits
                 .iter()

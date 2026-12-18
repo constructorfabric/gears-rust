@@ -1687,9 +1687,15 @@ pub struct SyncSessionRecord {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub updated_at: Option<String>,
+    /// The scope the session ran with, so a resume runs on the same terms.
+    /// `None` for a session written before the column existed.
     pub scope: Option<ScopeConfig>,
+    /// The request's `since`, kept for a resume.
     pub since: Option<DateTime<Utc>>,
+    /// The credential key the session read GitHub with.
     pub credential_key: Option<String>,
+    /// `credential_key` was named by the request and is not bound yet: it
+    /// becomes the repository's binding once Discovery succeeds with it.
     pub credential_key_is_candidate: bool,
 }
 
@@ -1708,6 +1714,8 @@ pub trait SyncSessionRepository: Send + Sync {
         id: Uuid,
     ) -> Result<Option<SyncSessionRecord>, DomainError>;
 
+    /// The newest session of `repo_full_name` the queue accepted: any but a
+    /// `failed` session that never started.
     async fn find_latest_accepted(
         &self,
         scope: &AccessScope,

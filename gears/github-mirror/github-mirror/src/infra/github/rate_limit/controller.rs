@@ -474,6 +474,8 @@ impl RateLimitController {
         true
     }
 
+    /// Charge `took`, the time GitHub spent answering one request, to the
+    /// token's answer-time budget.
     pub async fn record_answer_time(&self, took: Duration) {
         self.inner
             .lock()
@@ -482,6 +484,8 @@ impl RateLimitController {
             .push_back((Instant::now(), took));
     }
 
+    /// Wait until the answer time spent in the last 60 s leaves room for
+    /// `requests` more under the 85.5 s budget. `true` when it had to wait.
     pub async fn await_answer_room(&self, requests: u32) -> bool {
         let mut parked = false;
         while let Some(wait) = self.answer_room_wait(requests).await {

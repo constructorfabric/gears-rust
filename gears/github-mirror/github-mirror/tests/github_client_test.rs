@@ -3,7 +3,8 @@
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     ActionsListing, CommitListing, FetchOptions, FetchedRepository, ForceMode, GithubPort,
-    IssueListing, Listing, ListingCompleteness, MetadataListing, PullDetail, PullListing, RepoRef,
+    IssueListing, Listing, ListingCompleteness, ListingState, MetadataListing, PullDetail,
+    PullListing, RepoRef,
 };
 use github_mirror::domain::ports::telemetry_sink::TelemetrySink;
 use github_mirror::domain::repo::{
@@ -494,7 +495,7 @@ fn absorb_issue_page(all: &mut IssueListing, page: IssueListing) {
 async fn walk_issue_pages(
     client: &GithubClient,
     repo: RepoRef<'_>,
-    state: &str,
+    state: ListingState,
     since: Option<chrono::DateTime<chrono::Utc>>,
     options: &FetchOptions,
     all: &mut IssueListing,
@@ -527,7 +528,15 @@ async fn walk_issues(
         repo_id,
     };
     let mut all = IssueListing::default();
-    walk_issue_pages(client, repo, "all", updated_after, options, &mut all).await?;
+    walk_issue_pages(
+        client,
+        repo,
+        ListingState::All,
+        updated_after,
+        options,
+        &mut all,
+    )
+    .await?;
     let mut page_number = 1;
     loop {
         let page = client
@@ -568,7 +577,7 @@ fn absorb_pull_page(all: &mut PullListing, page: PullListing) {
 async fn walk_pull_pages(
     client: &GithubClient,
     repo: RepoRef<'_>,
-    state: &str,
+    state: ListingState,
     since: Option<chrono::DateTime<chrono::Utc>>,
     options: &FetchOptions,
     all: &mut PullListing,
@@ -601,7 +610,15 @@ async fn walk_pulls(
         repo_id,
     };
     let mut all = PullListing::default();
-    walk_pull_pages(client, repo, "all", updated_after, options, &mut all).await?;
+    walk_pull_pages(
+        client,
+        repo,
+        ListingState::All,
+        updated_after,
+        options,
+        &mut all,
+    )
+    .await?;
     let mut page_number = 1;
     loop {
         let page = client
@@ -632,7 +649,6 @@ async fn walk_commits(
     owner: &str,
     name: &str,
     repo_id: i64,
-    updated_after: Option<chrono::DateTime<chrono::Utc>>,
     options: &FetchOptions,
 ) -> Result<CommitListing, DomainError> {
     let repo = RepoRef {
@@ -643,9 +659,7 @@ async fn walk_commits(
     let mut all = CommitListing::default();
     let mut page_number = 1;
     loop {
-        let page = client
-            .get_commits_page(repo, updated_after, page_number, options)
-            .await?;
+        let page = client.get_commits_page(repo, page_number, options).await?;
         let last_page = page.swept_to_end;
         absorb_commit_page(&mut all, page);
         if last_page {
@@ -731,7 +745,7 @@ async fn fetch_repository(
         PullListing::default()
     };
     let commits = if objects.commits {
-        walk_commits(client, owner, name, repo_id, None, options).await?
+        walk_commits(client, owner, name, repo_id, options).await?
     } else {
         CommitListing::default()
     };
@@ -2214,7 +2228,7 @@ async fn an_unchanged_first_page_stops_the_issue_sweep_before_page_two() {
                 name: "rust",
                 repo_id: 42,
             },
-            "all",
+            ListingState::All,
             None,
             None,
             &options,
@@ -2249,8 +2263,6 @@ async fn a_walk_bounded_by_the_watermark_is_swept_to_its_end_but_never_complete(
         ("/repos/rust-lang/rust/issues", gh_issues_json()),
         ("/repos/rust-lang/rust/issues/comments", json!([])),
         ("/repos/rust-lang/rust/issues/events", json!([])),
-        ("/repos/rust-lang/rust/commits", gh_commits_json()),
-        ("/repos/rust-lang/rust/comments", json!([])),
     ] {
         server
             .mock_async(move |when, then| {
@@ -2282,15 +2294,6 @@ async fn a_walk_bounded_by_the_watermark_is_swept_to_its_end_but_never_complete(
          this walk proves nothing and reconciliation must not delete on it"
     );
     assert!(!issues.complete.is_complete(Listing::Comments));
-
-    let commits = walk_commits(&client, "rust-lang", "rust", 42, watermark, &options)
-        .await
-        .expect("the bounded commits walk must succeed");
-    assert!(commits.swept_to_end);
-    assert!(
-        !commits.complete.is_complete(Listing::Commits),
-        "the commits walk carries the same bound and the same rule"
-    );
 }
 
 #[tokio::test]
@@ -2360,7 +2363,7 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
     let stored_pulls = Some(("/pulls".to_owned(), "W/\"pulls-page-one\"".to_owned()));
     assert_eq!(pulls.stage_etag, stored_pulls);
     pulls_second.assert_calls_async(1).await;
-    let commits = walk_commits(&client, "rust-lang", "rust", 42, None, &options)
+    let commits = walk_commits(&client, "rust-lang", "rust", 42, &options)
         .await
         .expect("the first commit sweep must walk");
     let stored_commits = Some(("/commits".to_owned(), "W/\"commits-page-one\"".to_owned()));
@@ -2374,7 +2377,7 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
                 name: "rust",
                 repo_id: 42,
             },
-            "all",
+            ListingState::All,
             None,
             1,
             &options,
@@ -2396,7 +2399,6 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
                 name: "rust",
                 repo_id: 42,
             },
-            None,
             1,
             &options,
         )

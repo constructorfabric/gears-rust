@@ -5,7 +5,7 @@ use toolkit_security::AccessScope;
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, GithubPort, IssueListing, Listing,
-    ListingCompleteness, PullListing, RateLimitQuota, RepoRef,
+    ListingCompleteness, ListingState, PullListing, RateLimitQuota, RepoRef,
 };
 use crate::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -104,7 +104,7 @@ impl GithubPort for GithubClient {
     async fn get_issues_page(
         &self,
         repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<DateTime<Utc>>,
         next_url: Option<&str>,
         options: &FetchOptions,
@@ -132,7 +132,7 @@ impl GithubPort for GithubClient {
         let mut complete = ListingCompleteness::default();
         complete.set(
             Listing::Issues,
-            state == "all" && since.is_none() && fetched.next_url.is_none(),
+            state == ListingState::All && since.is_none() && fetched.next_url.is_none(),
         );
         Ok(IssueListing {
             complete,
@@ -228,7 +228,7 @@ impl GithubPort for GithubClient {
     async fn get_pull_requests_page(
         &self,
         repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<DateTime<Utc>>,
         page: u32,
         options: &FetchOptions,
@@ -259,7 +259,7 @@ impl GithubPort for GithubClient {
         let mut complete = ListingCompleteness::default();
         complete.set(
             Listing::PullRequests,
-            state == "all" && since.is_none() && last_page,
+            state == ListingState::All && since.is_none() && last_page,
         );
         Ok(PullListing {
             complete,
@@ -322,7 +322,6 @@ impl GithubPort for GithubClient {
     async fn get_commits_page(
         &self,
         repo: RepoRef<'_>,
-        since: Option<DateTime<Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<CommitListing, DomainError> {
@@ -332,8 +331,7 @@ impl GithubPort for GithubClient {
             repo_id,
         } = repo;
         let url = self.absolute(&format!(
-            "/repos/{owner}/{name}/commits?per_page={FIRST_PAGE_SIZE}{}&page={page}",
-            updated_after_param(since)
+            "/repos/{owner}/{name}/commits?per_page={FIRST_PAGE_SIZE}&page={page}"
         ));
         let fetched: FetchedPage<Vec<GhCommit>> = self.get_page(&url, options).await?;
         let contributors = derive_commit_people(repo_id, &fetched.parsed, &[]).into_records();
@@ -348,10 +346,7 @@ impl GithubPort for GithubClient {
             None
         };
         let mut complete = ListingCompleteness::default();
-        complete.set(
-            Listing::Commits,
-            since.is_none() && fetched.next_url.is_none(),
-        );
+        complete.set(Listing::Commits, fetched.next_url.is_none());
         Ok(CommitListing {
             complete,
             commits: fetched

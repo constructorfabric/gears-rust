@@ -27,7 +27,7 @@ use super::worker::{Worker, WorkerContext};
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::{
     ActionsListing, CommitDetail, CommitListing, FetchOptions, GithubPort, IssueDetail, Listing,
-    ListingCompleteness, MetadataListing, PullDetail, RepoRef,
+    ListingCompleteness, ListingState, MetadataListing, PullDetail, RepoRef,
 };
 use crate::domain::repo::{
     CommitRecord, ContributorRecord, IssueRecord, PullRequestRecord, PullRequestRepository,
@@ -37,16 +37,21 @@ use crate::domain::scope::{CollectionMode, ScopeConfig};
 
 const PAGES_AT_ONCE: u32 = 2;
 
+/// What a family's walk leaves for the next run once it reached its end.
 #[domain_model]
 #[derive(Debug, Clone, Default)]
 pub struct SweptEnd {
+    /// Page one's `ETag` of each listing walked, by listing path.
     pub stage_etags: BTreeMap<String, String>,
 }
 
+/// What the commits walk leaves for the next run once it reached its end.
 #[domain_model]
 #[derive(Debug, Clone, Default)]
 pub struct CommitSweptEnd {
     pub swept: SweptEnd,
+    /// The default branch's head this walk saw, the base of the next run's
+    /// comparison.
     pub head_sha: Option<String>,
 }
 
@@ -515,13 +520,20 @@ impl MirrorWorker {
         let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
 
         let mut high = self
-            .walk_issues(ctx, "all", stop_at, &start, &mut swept, &mut stage_etags)
+            .walk_issues(
+                ctx,
+                ListingState::All,
+                stop_at,
+                &start,
+                &mut swept,
+                &mut stage_etags,
+            )
             .await?;
         if options.since > updated_after {
             let open_high = self
                 .walk_issues(
                     ctx,
-                    "open",
+                    ListingState::Open,
                     updated_after,
                     &start,
                     &mut swept,
@@ -547,7 +559,7 @@ impl MirrorWorker {
     async fn walk_issues(
         &self,
         ctx: &WorkerContext,
-        state: &str,
+        state: ListingState,
         since: Option<DateTime<Utc>>,
         start: &SweepStart,
         swept: &mut HashSet<i64>,
@@ -638,8 +650,8 @@ impl MirrorWorker {
         'walk: while !ctx.cancel.is_cancelled() {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
-            let requests = (page..end)
-                .map(|p| github.get_issue_comments_page(repo, since, p, options));
+            let requests =
+                (page..end).map(|p| github.get_issue_comments_page(repo, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
@@ -678,8 +690,7 @@ impl MirrorWorker {
         'walk: while !ctx.cancel.is_cancelled() {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
-            let requests = (page..end)
-                .map(|p| github.get_issue_events_page(repo, p, options));
+            let requests = (page..end).map(|p| github.get_issue_events_page(repo, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
@@ -761,13 +772,20 @@ impl MirrorWorker {
         let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
 
         let mut high = self
-            .walk_pulls(ctx, "all", stop_at, &start, &mut swept, &mut stage_etags)
+            .walk_pulls(
+                ctx,
+                ListingState::All,
+                stop_at,
+                &start,
+                &mut swept,
+                &mut stage_etags,
+            )
             .await?;
         if options.since > updated_after {
             let open_high = self
                 .walk_pulls(
                     ctx,
-                    "open",
+                    ListingState::Open,
                     updated_after,
                     &start,
                     &mut swept,
@@ -797,7 +815,7 @@ impl MirrorWorker {
     async fn walk_pulls(
         &self,
         ctx: &WorkerContext,
-        state: &str,
+        state: ListingState,
         since: Option<DateTime<Utc>>,
         start: &SweepStart,
         swept: &mut HashSet<i64>,
@@ -813,8 +831,8 @@ impl MirrorWorker {
         'walk: while !ctx.cancel.is_cancelled() {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
-            let requests = (page..end)
-                .map(|p| github.get_pull_requests_page(repo, state, since, p, options));
+            let requests =
+                (page..end).map(|p| github.get_pull_requests_page(repo, state, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
@@ -864,8 +882,8 @@ impl MirrorWorker {
         'walk: while !ctx.cancel.is_cancelled() {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
-            let requests = (page..end)
-                .map(|p| github.get_pull_request_comments_page(repo, since, p, options));
+            let requests =
+                (page..end).map(|p| github.get_pull_request_comments_page(repo, since, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
@@ -1023,11 +1041,10 @@ impl MirrorWorker {
             .watermark
             .start_commit_sweep(&run.scope, repo_id, options.force.refetches_all())
             .await?;
-        let since = start.sweep.updated_after;
         let mut stage_etags: BTreeMap<String, String> = BTreeMap::new();
         let mut swept: HashSet<String> = HashSet::new();
 
-        let mut first_page = github.get_commits_page(repo, since, 1, options).await?;
+        let mut first_page = github.get_commits_page(repo, 1, options).await?;
         let head_sha = first_page.head_sha.clone();
         if !page_one_unchanged(&start.sweep, first_page.stage_etag.take(), &mut stage_etags) {
             let compared = match (start.last_head_sha.as_deref(), head_sha.as_deref()) {
@@ -1041,7 +1058,7 @@ impl MirrorWorker {
                 self.save_commit_listing(ctx, first_page, &mut swept)
                     .await?;
                 if !last_page {
-                    self.walk_commits(ctx, since, 2, &mut swept).await?;
+                    self.walk_commits(ctx, 2, &mut swept).await?;
                 }
             }
         }
@@ -1062,7 +1079,6 @@ impl MirrorWorker {
     async fn walk_commits(
         &self,
         ctx: &WorkerContext,
-        since: Option<DateTime<Utc>>,
         from_page: u32,
         swept: &mut HashSet<String>,
     ) -> Result<(), DomainError> {
@@ -1073,8 +1089,7 @@ impl MirrorWorker {
         'walk: while !ctx.cancel.is_cancelled() {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
-            let requests = (page..end)
-                .map(|p| github.get_commits_page(repo, since, p, options));
+            let requests = (page..end).map(|p| github.get_commits_page(repo, p, options));
             for listing in futures::future::join_all(requests).await {
                 let listing = listing?;
                 let last_page = listing.swept_to_end;
@@ -1128,8 +1143,7 @@ impl MirrorWorker {
         'walk: while !ctx.cancel.is_cancelled() {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
-            let requests = (page..end)
-                .map(|p| github.get_commit_comments_page(repo, p, options));
+            let requests = (page..end).map(|p| github.get_commit_comments_page(repo, p, options));
             for listing in futures::future::join_all(requests).await {
                 let listing = listing?;
                 let last_page = listing.swept_to_end;

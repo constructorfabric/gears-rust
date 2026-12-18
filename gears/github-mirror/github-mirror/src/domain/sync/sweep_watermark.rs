@@ -83,10 +83,13 @@ pub struct SweepStart {
     pub stage_etags: BTreeMap<String, String>,
 }
 
+/// Where the commits walk of this run starts.
 #[domain_model]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommitSweepStart {
     pub sweep: SweepStart,
+    /// The head the last finished walk saw: compare from it to read only the
+    /// commits pushed since.
     pub last_head_sha: Option<String>,
 }
 
@@ -206,6 +209,9 @@ impl SweepWatermark {
             .await
     }
 
+    /// [`Self::promote`] for the commits family, which also keeps the head the
+    /// walk saw as the base of the next run's comparison.
+    ///
     /// # Errors
     /// `Database`/`Internal` when the watermark row cannot be read or written.
     pub async fn promote_commits(

@@ -57,8 +57,7 @@ async fn sync_with_since(
 ) -> Arc<common::ConcreteService> {
     let github: Arc<dyn GithubPort> =
         Arc::new(GithubClient::new(server.base_url(), None).expect("client must build"));
-    let service =
-        common::service_with_github(common::inmem_db().await, &server.base_url(), github);
+    let service = common::service_with_github(common::inmem_db().await, &server.base_url(), github);
     let mut pump = common::SyncPump::take(&service).await;
     service
         .enqueue_sync(

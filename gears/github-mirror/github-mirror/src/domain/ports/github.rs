@@ -60,6 +60,23 @@ impl ForceMode {
     }
 }
 
+/// Which items a listing returns, by state: GitHub's `state` query parameter.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingState {
+    All,
+    Open,
+}
+
+impl std::fmt::Display for ListingState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::All => "all",
+            Self::Open => "open",
+        })
+    }
+}
+
 /// One GitHub rate-limit pool, as `GET /rate_limit` reports it.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -344,6 +361,19 @@ pub struct RepoRef<'a> {
 }
 
 /// Outbound port to GitHub's REST API (implemented in `infra/github`).
+///
+/// Every `get_*_page` method reads exactly one page and returns it, so a
+/// listing of any size is walked and stored page by page and never held in
+/// memory whole (`cpt-cf-github-mirror-fr-memory-efficiency`). The other
+/// `get_*` methods read one object, or a list that is short by nature (a
+/// repository's labels, one pull request's files), in full. The port calls
+/// GitHub only when asked, and the worker never asks for an object type the
+/// run's scope switched off.
+///
+/// # Errors
+/// Every read answers `NotFound` when GitHub answers 404, `AccessLost` when
+/// GitHub refuses the token (401/403), `Cancelled` when the run is cancelled,
+/// and `Internal` for any other failure.
 #[async_trait]
 pub trait GithubPort: Send + Sync {
     /// Drop cached responses for one owner, or one `owner/name` repository,
@@ -393,15 +423,26 @@ pub trait GithubPort: Send + Sync {
     /// `Internal` when GitHub cannot be reached or answers something else.
     async fn rate_limit(&self) -> Result<Vec<RateLimitQuota>, DomainError>;
 
+    /// One page of `GET /repos/{owner}/{name}/issues` for `state`, newest
+    /// update first, narrowed to issues updated since `since`. `next_url` is
+    /// the page to read, taken from the page before; `None` reads page one.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_issues_page(
         &self,
         repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<DateTime<Utc>>,
         next_url: Option<&str>,
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/issues/comments`, newest
+    /// update first, narrowed to comments updated since `since`.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_issue_comments_page(
         &self,
         repo: RepoRef<'_>,
@@ -410,6 +451,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/issues/events`, newest
+    /// first. GitHub takes no `since` here, so the caller decides when to stop.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_issue_events_page(
         &self,
         repo: RepoRef<'_>,
@@ -417,15 +463,27 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/pulls` for `state`, newest
+    /// update first. GitHub takes no `since` here: the page is marked
+    /// `swept_to_end` once it holds only pulls older than `since`, and closed
+    /// pulls older than `options.since` are left out.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_pull_requests_page(
         &self,
         repo: RepoRef<'_>,
-        state: &str,
+        state: ListingState,
         since: Option<DateTime<Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/pulls/comments`, newest
+    /// update first, narrowed to review comments updated since `since`.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_pull_request_comments_page(
         &self,
         repo: RepoRef<'_>,
@@ -434,14 +492,23 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/commits` on the default
+    /// branch, newest first. Page one also carries the head SHA.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_commits_page(
         &self,
         repo: RepoRef<'_>,
-        since: Option<DateTime<Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<CommitListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/comments`: the commit
+    /// comments of the whole repository.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_commit_comments_page(
         &self,
         repo: RepoRef<'_>,
@@ -449,6 +516,13 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<CommitListing, DomainError>;
 
+    /// Page `page` of `GET /repos/{owner}/{name}/compare/{base}...{head}`: the
+    /// commits pushed since `base`. `None` when the two cannot be compared
+    /// in a straight line (a force push, an unknown `base`, a list GitHub cut
+    /// short), so the caller walks `/commits` instead.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_comparison_page(
         &self,
         repo: RepoRef<'_>,
@@ -458,60 +532,103 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Option<CommitListing>, DomainError>;
 
+    /// Every label of the repository: `GET /repos/{owner}/{name}/labels`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_labels(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<LabelRecord>, DomainError>;
 
+    /// Every milestone, open and closed: `GET /repos/{owner}/{name}/milestones`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_milestones(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<MilestoneRecord>, DomainError>;
 
+    /// Every release: `GET /repos/{owner}/{name}/releases`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_releases(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<ReleaseRecord>, DomainError>;
 
+    /// Every branch: `GET /repos/{owner}/{name}/branches`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_branches(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<BranchRecord>, DomainError>;
 
+    /// Every tag: `GET /repos/{owner}/{name}/tags`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_tags(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<TagRecord>, DomainError>;
 
+    /// Every workflow: `GET /repos/{owner}/{name}/actions/workflows`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_workflows(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<WorkflowRecord>, DomainError>;
 
+    /// The newest workflow runs: the first pages of
+    /// `GET /repos/{owner}/{name}/actions/runs`, up to a fixed page cap.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_newest_workflow_runs(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<WorkflowRunRecord>, DomainError>;
 
+    /// Every deployment: `GET /repos/{owner}/{name}/deployments`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_deployments(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<DeploymentRecord>, DomainError>;
 
+    /// The newest artifacts: the first pages of
+    /// `GET /repos/{owner}/{name}/actions/artifacts`, up to a fixed page cap.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_newest_artifacts(
         &self,
         repo: RepoRef<'_>,
         options: &FetchOptions,
     ) -> Result<Vec<ArtifactRecord>, DomainError>;
 
+    /// Every reaction on issue or pull request `number`:
+    /// `GET /repos/{owner}/{name}/issues/{number}/reactions`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_issue_reactions(
         &self,
         repo: RepoRef<'_>,
@@ -519,6 +636,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<IssueReactionRecord>, DomainError>;
 
+    /// The timeline of issue `number`:
+    /// `GET /repos/{owner}/{name}/issues/{number}/timeline`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_issue_timeline(
         &self,
         repo: RepoRef<'_>,
@@ -526,6 +648,12 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<IssueTimelineEventRecord>, DomainError>;
 
+    /// Pull request `number` in full (`GET /repos/{owner}/{name}/pulls/{number}`),
+    /// with the line totals, and the counts GitHub declares for the
+    /// completeness check.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_pull_request(
         &self,
         repo: RepoRef<'_>,
@@ -533,6 +661,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError>;
 
+    /// Every review of pull request `number`, and the people who wrote them:
+    /// `GET /repos/{owner}/{name}/pulls/{number}/reviews`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_pull_request_reviews(
         &self,
         repo: RepoRef<'_>,
@@ -540,6 +673,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError>;
 
+    /// Every file pull request `number` changes:
+    /// `GET /repos/{owner}/{name}/pulls/{number}/files`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_pull_request_files(
         &self,
         repo: RepoRef<'_>,
@@ -547,6 +685,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<PullRequestFileRecord>, DomainError>;
 
+    /// Every commit of pull request `number`:
+    /// `GET /repos/{owner}/{name}/pulls/{number}/commits`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_pull_request_commits(
         &self,
         repo: RepoRef<'_>,
@@ -554,6 +697,12 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<PullRequestCommitRecord>, DomainError>;
 
+    /// The review threads of pull request `number`, which only GraphQL
+    /// serves, up to a fixed page cap. The flag is `false` when the walk did
+    /// not finish, so the pull is not fully refined.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_review_threads(
         &self,
         repo: RepoRef<'_>,
@@ -561,6 +710,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError>;
 
+    /// Commit `sha` in full (`GET /repos/{owner}/{name}/commits/{sha}`), with
+    /// its stats and the files it changes.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_commit(
         &self,
         repo: RepoRef<'_>,
@@ -568,6 +722,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError>;
 
+    /// Every status of commit `sha`:
+    /// `GET /repos/{owner}/{name}/commits/{sha}/statuses`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_commit_statuses(
         &self,
         repo: RepoRef<'_>,
@@ -575,6 +734,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<CommitStatusRecord>, DomainError>;
 
+    /// Every check run of commit `sha`:
+    /// `GET /repos/{owner}/{name}/commits/{sha}/check-runs`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_commit_check_runs(
         &self,
         repo: RepoRef<'_>,
@@ -582,6 +746,11 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<CheckRunRecord>, DomainError>;
 
+    /// Every job of workflow run `run_id`:
+    /// `GET /repos/{owner}/{name}/actions/runs/{run_id}/jobs`, all pages.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_workflow_run_jobs(
         &self,
         repo: RepoRef<'_>,
@@ -589,6 +758,10 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<Vec<WorkflowJobRecord>, DomainError>;
 
+    /// The repository itself: `GET /repos/{owner}/{name}`.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read.
     async fn get_repository(
         &self,
         owner: &str,

@@ -6125,7 +6125,10 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             return Ok(Vec::new());
         }
         let ranked = sea_orm::Condition::all()
-            .add(sync_sessions::Column::RepoFullName.is_in(repo_full_names.iter().map(String::as_str)))
+            .add(
+                sync_sessions::Column::RepoFullName
+                    .is_in(repo_full_names.iter().map(String::as_str)),
+            )
             .add(sync_sessions::Column::Status.eq(SessionStatus::Complete.as_str()));
         let conn = self.db.conn()?;
         newest_session_per_repo(&conn, scope, ranked, sea_orm::Condition::all(), None).await
@@ -6163,7 +6166,10 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             return Ok(Vec::new());
         }
         let ranked = sea_orm::Condition::all()
-            .add(sync_sessions::Column::RepoFullName.is_in(repo_full_names.iter().map(String::as_str)))
+            .add(
+                sync_sessions::Column::RepoFullName
+                    .is_in(repo_full_names.iter().map(String::as_str)),
+            )
             .add(sync_sessions::Column::CredentialKeyIsCandidate.eq(false));
         let conn = self.db.conn()?;
         newest_session_per_repo(&conn, scope, ranked, sea_orm::Condition::all(), None).await

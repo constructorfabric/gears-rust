@@ -8,8 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    CommitListing, DeclaredCounts, FetchOptions, ForceMode, GithubPort, IssueListing, PullListing,
-    RepoRef,
+    CommitListing, DeclaredCounts, FetchOptions, ForceMode, GithubPort, IssueListing, ListingState,
+    PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -34,7 +34,7 @@ impl GithubPort for NeverAnswers {
     async fn get_issues_page(
         &self,
         _repo: RepoRef<'_>,
-        _state: &str,
+        _state: ListingState,
         _since: Option<chrono::DateTime<chrono::Utc>>,
         _next_url: Option<&str>,
         _options: &FetchOptions,
@@ -64,7 +64,7 @@ impl GithubPort for NeverAnswers {
     async fn get_pull_requests_page(
         &self,
         _repo: RepoRef<'_>,
-        _state: &str,
+        _state: ListingState,
         _since: Option<chrono::DateTime<chrono::Utc>>,
         _page: u32,
         _options: &FetchOptions,
@@ -85,7 +85,6 @@ impl GithubPort for NeverAnswers {
     async fn get_commits_page(
         &self,
         _repo: RepoRef<'_>,
-        _since: Option<chrono::DateTime<chrono::Utc>>,
         _page: u32,
         _options: &FetchOptions,
     ) -> Result<CommitListing, DomainError> {

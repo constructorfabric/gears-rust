@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
 use authz_resolver_sdk::PolicyEnforcer;
+use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
 use chrono::{DateTime, Utc};
 use github_mirror_sdk::{
     Artifact, Branch, CheckRun, Comment, Commit, CommitComment, CommitFile, CommitStatus,
@@ -613,14 +613,22 @@ pub struct QueuedSync {
     pub status: SessionStatus,
 }
 
+/// One repository's run status, as `GET /sync-status` lists it, read from
+/// the repository's sync sessions.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoSyncStatusView {
+    /// `owner/name`.
     pub repo_full_name: String,
+    /// GitHub's id of the repository, once a sync has discovered it.
     pub repo_id: Option<i64>,
+    /// `complete` when the newest accepted session completed, else `in_progress`.
     pub status: RepoRunStatus,
+    /// The newest accepted session.
     pub last_session_id: Option<Uuid>,
+    /// When the newest complete session ended.
     pub last_synced_at: Option<String>,
+    /// The credential key the repository is bound to.
     pub credential_key: Option<String>,
 }
 
@@ -650,6 +658,8 @@ pub struct SyncJob {
     /// `max_concurrent_tasks` for it.
     pub max_concurrent_tasks: Option<NonZeroUsize>,
     pub access_scope: AccessScope,
+    /// The request named `credential_key` itself, so the repository binds to
+    /// it once Discovery reads the repository with it.
     pub credential_key_is_candidate: bool,
     /// The client this run reads GitHub with, resolved when the sync was
     /// requested.

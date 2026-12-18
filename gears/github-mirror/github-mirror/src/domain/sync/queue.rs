@@ -176,6 +176,8 @@ impl TaskQueue {
         self.seeded.notify_one();
     }
 
+    /// Wait until a task is queued, so a runner with nothing to claim wakes
+    /// as soon as an Indexing task seeds new work.
     pub async fn task_seeded(&self) {
         self.seeded.notified().await;
     }
