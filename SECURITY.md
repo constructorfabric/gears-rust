@@ -22,7 +22,7 @@ Report vulnerabilities via:
 ### Response Timeline
 
 - Acknowledgment: 48 hours
-- Fix target: 7-90 days from disclosure, depending on severity
+- Fix target: 7-90 days from receipt of the report, depending on severity
 - Credit: Provided in security advisory (unless anonymity requested)
 
 ## Developer Security Practices

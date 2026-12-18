@@ -146,10 +146,14 @@ is the affected gear and `<test>` the name of the regression test.
 - **Red and green:** `make GEAR=<gear> GEAR_TEST_ARGS='<test>' test` runs the
   regression test over the gear's crates and their dependents. It fails
   before the fix and passes after it.
-- **Before approval:** `make check` runs the repository's full local gate:
-  formatting, Constructor Studio validation, Docker pins, clippy, link check,
-  dependency and FIPS policy, architecture lints, GTS docs and the workspace
-  tests. A docs-only change needs only `make lychee`, which is what
+- **Before approval:** `make GEAR= GEAR_TEST_ARGS= check` runs the
+  repository's full local gate: formatting, Constructor Studio validation,
+  Docker pins, clippy, link check, dependency and FIPS policy, architecture
+  lints, GTS docs and the workspace tests. The empty overrides matter:
+  `GEAR` and `GEAR_TEST_ARGS` are make variables with `?=` defaults
+  ([gears.mk](../../.gears-dna/gears.mk)), so a value exported in a
+  gear-scoped shell would narrow the test lane and still report a pass. A
+  docs-only change needs only `make lychee`, which is what
   [docs.yml](../../.github/workflows/docs.yml) runs.
 
 Two release checks have no make target:
@@ -200,6 +204,18 @@ on the fork's pull requests
 ([GitHub docs][gh-fork-create], [GitHub docs][gh-fork-merge]); the approval
 and the report take their place.
 
+The fork was created from public `main` as it was then, and public
+development continues while the advisory is private, so the fix is verified
+together with the public `main` it will land on. Before posting the report,
+merge current public `main` into the fix branch and run the checks on that
+tree. If public `main` gains commits after the report, repeat: merge them,
+rerun the checks, post a fresh report and get a fresh approval. GitHub
+blocks only a textual merge conflict ([GitHub docs][gh-fork-merge]) — a
+semantic conflict with the new `main`, such as a moved API or a changed
+test, is caught here or not at all, because no status check runs in the fork
+and public CI runs after the merge, gating neither the release nor the
+advisory (step 5 below).
+
 Merging is blocked while any open fork pull request has merge conflicts, and
 only one pull request can target the fork's `main`
 ([GitHub docs][gh-fork-merge]).
@@ -221,6 +237,21 @@ only one pull request can target the fork's `main`
    ([RELEASING.md](../RELEASING.md#how-the-flow-works)). Keep the window
    between the merge and the release as short as possible: the merged diff
    already reveals the fix, so users need the upgrade to exist.
+
+   **When the fix touches only crates release-plz does not release.** Crates
+   with no `version` field, or with `publish = false` and no `git_only`
+   entry in [`release-plz.toml`](../../release-plz.toml), are skipped
+   completely — no version bump, no tag, no changelog, no release
+   ([RELEASING.md](../RELEASING.md#what-gets-published)). The Release PR
+   carries no patched version for them, so the patched version is the one of
+   each released artifact that contains the fix: a `git_only` package is
+   version-managed and tagged from the Release PR, and its image and chart
+   are published from that tag. Check the release's tree for the fix before the
+   advisory names it (step 4). If no released artifact contains it, no
+   released version was affected and no advisory is published ([the
+   unreleased-code
+   case](#when-we-publish-an-advisory--and-when-not)); record that in the fix
+   report.
 4. **Publish the advisory** from the advisory page
    ([GitHub docs][gh-publish]), naming the affected and the patched versions
    that the release has just published. This is the disclosure, and it comes
