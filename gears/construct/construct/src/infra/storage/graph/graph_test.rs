@@ -613,6 +613,7 @@ async fn a_subject_without_a_profile_reads_empty() {
             facts: Vec::new(),
             links: Vec::new(),
             marks: Vec::new(),
+            candidates: Vec::new(),
         }
     );
 }
@@ -775,6 +776,7 @@ async fn a_root_written_outside_construct_refuses_every_write_as_a_defect() {
     let unchanged = Root {
         removals: BTreeSet::from([FactKey("construct:elsewhere".to_owned())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
     .payload(profiles.subject, &PayloadCounter, 1)
     .unwrap();
@@ -1063,6 +1065,7 @@ async fn a_listed_key_that_is_not_a_fact_of_the_root_is_never_deleted() {
     let planted = Root {
         removals: BTreeSet::from([FactKey(their_key.clone())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
     .payload(profiles.subject, &PayloadCounter, 2)
     .unwrap();

@@ -152,6 +152,9 @@ pub struct ProcessingConfig {
     pub max_tokens: NonZeroU64,
     /// How many times a record is planned again after a write conflict.
     pub max_reruns: u32,
+    /// How many distinct messages must say a new entity before it is shown; until then it is held as a
+    /// candidate. 1 shows an entity from the first message.
+    pub promotion_signals: usize,
     /// Run processing although no sensitive-data check exists yet, so every
     /// planned value Admission lets through is stored. Off by default: a
     /// deployment opts in knowingly, and without it received records are
@@ -167,6 +170,7 @@ impl Default for ProcessingConfig {
             max_rounds: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
             max_tokens: NonZeroU64::new(32_000).unwrap_or(NonZeroU64::MIN),
             max_reruns: 2,
+            promotion_signals: crate::domain::planner::candidates::PROMOTION_SIGNALS,
             run_without_sensitive_data_checks: false,
         }
     }
@@ -301,6 +305,11 @@ impl ConstructConfig {
                 "processing.max_reruns must be at most {MAX_RERUNS}, not {}",
                 processing.max_reruns
             )));
+        }
+        if processing.promotion_signals == 0 {
+            return Err(InvalidConfig(
+                "processing.promotion_signals must be at least 1".to_owned(),
+            ));
         }
         if processing.max_rounds.get() > MAX_ROUNDS {
             return Err(InvalidConfig(format!(

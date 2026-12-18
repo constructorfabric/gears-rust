@@ -92,6 +92,7 @@ pub(super) fn profile() -> Profile {
             fields: json!({ "role": "lead" }),
         }],
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
 }
 
@@ -209,6 +210,8 @@ pub(super) struct Profiles {
     pub(super) failing: bool,
     pub(super) hanging: bool,
     pub(super) readers: Mutex<Vec<Uuid>>,
+    /// The candidates the profile holds.
+    pub(super) candidates: Mutex<Vec<crate::domain::profile::Candidate>>,
 }
 
 #[async_trait]
@@ -227,7 +230,10 @@ impl ProfileSource for Profiles {
         if self.failing {
             Err(DomainError::Unavailable("graph storage is down".to_owned()))
         } else {
-            Ok(profile())
+            Ok(Profile {
+                candidates: self.candidates.lock().expect("lock").clone(),
+                ..profile()
+            })
         }
     }
 }
@@ -323,6 +329,8 @@ pub(super) struct Chain {
     pub(super) events: Arc<RecordingEvents>,
     pub(super) reviews: Arc<crate::test_support::MemoryReviews>,
     pub(super) generations: Arc<crate::test_support::SharedGeneration>,
+    /// How many distinct messages make a candidate a node; 1 holds nothing back.
+    pub(super) promotion: usize,
 }
 
 impl Chain {
@@ -343,6 +351,7 @@ impl Chain {
             events,
             reviews: Arc::default(),
             generations: Arc::default(),
+            promotion: 1,
         }
     }
 
@@ -365,6 +374,30 @@ impl Chain {
         self.processing()
             .manage(&ctx, &scope, &agent_message(), deadlines)
             .await
+    }
+
+    /// A manage-facts call for a message that says `message`.
+    pub(super) async fn manage_saying(
+        &self,
+        message: &str,
+        deadlines: ManageDeadlines,
+    ) -> Result<Managed, DomainError> {
+        let (ctx, scope) = processing_context(TENANT);
+        let message = AgentMessage {
+            message: message.to_owned(),
+            ..agent_message()
+        };
+        self.processing()
+            .manage(&ctx, &scope, &message, deadlines)
+            .await
+    }
+
+    /// The candidates the last write left, which the next read of the profile gives.
+    pub(super) fn keep_candidates(&self) {
+        let plans = self.writer.plans();
+        if let Some(held) = plans.last().and_then(|plan| plan.candidates.clone()) {
+            *self.profiles.candidates.lock().expect("lock") = held;
+        }
     }
 
     pub(super) fn processing(&self) -> Processing {
@@ -393,6 +426,7 @@ impl Chain {
             },
             2,
         )
+        .with_promotion(self.promotion)
     }
 
     pub(super) fn reads(&self) -> usize {

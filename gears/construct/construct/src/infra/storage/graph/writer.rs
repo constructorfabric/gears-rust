@@ -24,7 +24,7 @@ use super::fact::{
     UNKNOWN_ENTITY_KIND, fact_node, fact_of, learned_of, link_payload, of_removed_kind,
 };
 use super::reader::{MAX_FACTS, Stored, read_generation, read_stored};
-use super::root::{MAX_MARKS, ProfileVersion, Root};
+use super::root::{MAX_CANDIDATES, MAX_MARKS, ProfileVersion, Root};
 use super::types::GraphTypes;
 use super::{
     CAS_CONFLICT, ContextSubject, DEFAULT_CALL_TIMEOUT, bounded, graph_error, subject_in_context,
@@ -33,7 +33,7 @@ use crate::domain::deletion::{KnownTenants, ProfileGenerations, ProfileRoots, Ro
 use crate::domain::error::DomainError;
 use crate::domain::plan::{Change, NodeKey, Origin, Plan};
 use crate::domain::planner::processing::{PlanWriter, Written};
-use crate::domain::profile::Mark;
+use crate::domain::profile::{Candidate, Mark};
 use crate::domain::profile::{FactCount, FullProfile};
 use crate::domain::profile_schema::{DefaultSchemas, ProfileSchemas};
 use crate::domain::subject_settings::SubjectKey;
@@ -633,6 +633,39 @@ fn marks_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Mark> {
     marks.split_off(skip)
 }
 
+/// The candidates the root holds after `plan`: the plan's, when it changes them, else what the root held. A node the
+/// plan removes takes its candidate with it: what a person deleted is not held for a later message to bring back.
+/// The newest [`MAX_CANDIDATES`].
+fn candidates_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Candidate> {
+    let mut held = plan
+        .candidates
+        .clone()
+        .unwrap_or_else(|| stored.root.candidates.clone());
+    for step in &plan.steps {
+        let Change::RemoveEntity { entity } = &step.change else {
+            continue;
+        };
+        for removed in with_owned(stored, entity) {
+            held.retain(|candidate| candidate.owner.as_ref() != Some(&removed));
+            let Some(node) = stored.facts.iter().find(|node| node.node_key == removed.0) else {
+                continue;
+            };
+            let Ok(fact) = fact_of(schema, node) else {
+                continue;
+            };
+            let Some(kind) = fact.category.kind(schema) else {
+                continue;
+            };
+            let Some(key) = Mark::identity(kind.key, &fact.value) else {
+                continue;
+            };
+            held.retain(|candidate| candidate.kind != fact.category.name() || candidate.key != key);
+        }
+    }
+    let skip = held.len().saturating_sub(MAX_CANDIDATES);
+    held.split_off(skip)
+}
+
 /// Add to `marks` one for each message the removed stored `node` was learned from.
 fn marks_of(schema: &Schema, node: &NodeView, marks: &mut Vec<Mark>) {
     let Ok(fact) = fact_of(schema, node) else {
@@ -750,6 +783,7 @@ fn batch(
     let root_now = Root {
         removals: listed,
         marks: marks_after(schema, stored, plan),
+        candidates: candidates_after(schema, stored, plan),
     };
     let payload = root_now.payload(subject.subject_id, versions, versions.next(stored.version)?)?;
     nodes.push(NodeSpec {

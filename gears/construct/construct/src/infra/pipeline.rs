@@ -513,20 +513,23 @@ pub fn assemble_with(
     )
     .with_catalogs(Arc::clone(&catalogs));
     let (checks, admission) = value_stages(cfg, settings, Arc::clone(&events) as _);
-    let processing = Arc::new(Processing::new(
-        planner,
-        checks,
-        admission,
-        ProcessingPorts {
-            contexts: Arc::clone(&contexts),
-            profiles: reader,
-            writer,
-            events: Arc::clone(&events),
-            reviews: reviews as _,
-            generations: Arc::clone(&deletion) as _,
-        },
-        cfg.config().processing.max_reruns,
-    ));
+    let processing = Arc::new(
+        Processing::new(
+            planner,
+            checks,
+            admission,
+            ProcessingPorts {
+                contexts: Arc::clone(&contexts),
+                profiles: reader,
+                writer,
+                events: Arc::clone(&events),
+                reviews: reviews as _,
+                generations: Arc::clone(&deletion) as _,
+            },
+            cfg.config().processing.max_reruns,
+        )
+        .with_promotion(cfg.config().processing.promotion_signals),
+    );
     // @cpt-begin:cpt-cf-construct-algo-profile-reader-wire:p1:inst-wire-manage
     let manage = Arc::new(ManageFacts::new(
         Arc::clone(&processing),

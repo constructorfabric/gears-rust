@@ -9,11 +9,12 @@ use uuid::Uuid;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::agent::{AgentMessage, Planner};
+use super::candidates::{PROMOTION_SIGNALS, gate, signal};
 use crate::domain::admission::{Admission, AdmissionOutcome};
 use crate::domain::deletion::ProfileGenerations;
 use crate::domain::error::DomainError;
 use crate::domain::plan::{Change, NodeKey, Plan};
-use crate::domain::profile::{Profile, owned_by, ownership};
+use crate::domain::profile::{Candidate, Profile, owned_by, ownership};
 use crate::domain::profile_writes::{WRITE_BUDGET, WRITER_LIMIT};
 use crate::domain::record_intake::{
     DropEvent, DropReason, DropStage, IntakeEvents, ReceivedRecord,
@@ -122,10 +123,13 @@ pub struct Processing {
     admission: Admission,
     ports: ProcessingPorts,
     max_reruns: u32,
+    /// How many distinct messages a candidate needs to become a node.
+    promotion: usize,
 }
 
 #[derive(Clone, Copy)]
 enum Failure {
+    Schema,
     NotPlanned,
     NoContext,
     ProfileRead,
@@ -139,9 +143,11 @@ enum Failure {
 impl Failure {
     fn stage(self) -> DropStage {
         match self {
-            Self::NotPlanned | Self::NoContext | Self::ProfileRead | Self::ReviewRead => {
-                DropStage::Planner
-            }
+            Self::NotPlanned
+            | Self::NoContext
+            | Self::ProfileRead
+            | Self::ReviewRead
+            | Self::Schema => DropStage::Planner,
             Self::AdmissionRead | Self::ErasedSinceTaken => DropStage::Admission,
             Self::Write | Self::RerunLimit => DropStage::Writer,
         }
@@ -160,6 +166,7 @@ impl Failure {
         match self {
             Self::NotPlanned | Self::RerunLimit | Self::ErasedSinceTaken => self.reason().name(),
             Self::NoContext => "no_context",
+            Self::Schema => "schema_unavailable",
             Self::ProfileRead => "profile_read_failed",
             Self::ReviewRead => "review_read_failed",
             Self::AdmissionRead => "admission_read_failed",
@@ -213,6 +220,8 @@ pub enum NothingStored {
     Timeout,
     /// Every step touched a fact under an open review request.
     UnderReview,
+    /// What the message said fits a kind and matches nothing stored, so it is held as a candidate and not shown yet.
+    Held,
     Dropped(DropReason),
 }
 
@@ -224,6 +233,7 @@ impl NothingStored {
             Self::NoChange => "no_change",
             Self::Timeout => "timeout",
             Self::UnderReview => "under_review",
+            Self::Held => "held",
             Self::Dropped(reason) => reason.name(),
         }
     }
@@ -249,7 +259,7 @@ pub enum Managed {
 
 /// A plan ready to write, or why there is none.
 enum Prepared {
-    Write(Plan),
+    Write(Box<Plan>),
     Nothing(NothingStored),
 }
 
@@ -275,7 +285,36 @@ impl Processing {
             admission,
             ports,
             max_reruns,
+            promotion: PROMOTION_SIGNALS,
         }
+    }
+
+    /// The same processing with a candidate becoming a node at `promotion` distinct messages.
+    #[must_use]
+    pub fn with_promotion(mut self, promotion: usize) -> Self {
+        self.promotion = promotion;
+        self
+    }
+
+    /// Holds what `plan` adds as candidates, as [`gate`] does, over the candidates `held` the profile has.
+    async fn hold(
+        &self,
+        plan: &mut Plan,
+        held: &[Candidate],
+        signal: &str,
+    ) -> Result<(), DropReason> {
+        if self.promotion <= 1 {
+            return Ok(());
+        }
+        let catalog = self
+            .planner
+            .catalog_for(SubjectKey {
+                tenant_id: plan.tenant_id,
+                subject_id: plan.subject_id,
+            })
+            .await?;
+        gate(&catalog, plan, held, signal, self.promotion);
+        Ok(())
     }
 
     /// Processes `record` to its end: stored, or dropped with its drop event.
@@ -332,6 +371,7 @@ impl Processing {
             .await
             .map_err(|_| Failure::ProfileRead)?;
         let owners = ownership(&profile.facts);
+        let held = profile.candidates.clone();
         let Some(mut plan) = self.planner.plan(ctx, record, profile).await else {
             return Ok(Run::Done);
         };
@@ -385,7 +425,15 @@ impl Processing {
             AdmissionOutcome::Admitted(admitted) => admitted.plan,
             AdmissionOutcome::Dropped(_) => return Ok(Run::Done),
         };
-        if admitted.steps.is_empty() {
+        let mut admitted = admitted;
+        self.hold(
+            &mut admitted,
+            &held,
+            &signal(&record.connector, &record.envelope.provenance),
+        )
+        .await
+        .map_err(|_| Failure::Schema)?;
+        if admitted.steps.is_empty() && admitted.candidates.is_none() {
             return Ok(Run::Done);
         }
         match self
@@ -424,7 +472,7 @@ impl Processing {
                 return Ok(nothing_stored(message, NothingStored::Timeout));
             };
             let plan = match prepared? {
-                Prepared::Write(plan) => plan,
+                Prepared::Write(plan) => *plan,
                 Prepared::Nothing(nothing) => return Ok(nothing_stored(message, nothing)),
             };
             match self
@@ -433,6 +481,9 @@ impl Processing {
                 .write_by(ctx, &plan, deadlines.answer)
                 .await?
             {
+                Written::Stored if plan.steps.is_empty() => {
+                    return Ok(nothing_stored(message, NothingStored::Held));
+                }
                 Written::Stored => return Ok(Managed::Stored(Changes::of(&plan))),
                 Written::Conflict => {}
             }
@@ -455,6 +506,7 @@ impl Processing {
             .read(ctx, message.tenant_id, message.subject_id)
             .await?;
         let owners = ownership(&profile.facts);
+        let held = profile.candidates.clone();
         let mut plan = match self.planner.plan_message(ctx, message, profile).await {
             Ok(plan) => plan,
             Err(reason) => return Ok(Prepared::Nothing(NothingStored::Dropped(reason))),
@@ -482,10 +534,21 @@ impl Processing {
                 return Ok(Prepared::Nothing(NothingStored::Dropped(reason)));
             }
         };
-        if admitted.steps.is_empty() {
+        let mut admitted = admitted;
+        if let Err(reason) = self
+            .hold(
+                &mut admitted,
+                &held,
+                &signal(&format!("agent:{}", message.agent), &message.message),
+            )
+            .await
+        {
+            return Ok(Prepared::Nothing(NothingStored::Dropped(reason)));
+        }
+        if admitted.steps.is_empty() && admitted.candidates.is_none() {
             return Ok(Prepared::Nothing(NothingStored::NoChange));
         }
-        Ok(Prepared::Write(admitted))
+        Ok(Prepared::Write(Box::new(admitted)))
     }
 }
 

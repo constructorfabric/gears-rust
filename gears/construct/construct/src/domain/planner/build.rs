@@ -98,6 +98,7 @@ impl PlanDraft<'_> {
             origin,
             profile_version: self.version,
             steps,
+            candidates: None,
         }
     }
 }
