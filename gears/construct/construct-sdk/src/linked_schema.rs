@@ -560,7 +560,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "project",
-            "A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task.",
+            "A project the person works on or follows: a named piece of work (a product, a feature, a study, a pilot) with a goal, in several stages, running over time. Not a folder, routine work or a one-off request.",
             vec![
                 name("The project's name."),
                 status("Where the project stands, in a word or two."),
