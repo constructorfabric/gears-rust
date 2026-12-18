@@ -141,7 +141,7 @@ fn clean(value: &impl std::fmt::Debug) -> bool {
 #[derive(Clone, Copy)]
 enum Category {
     Unauthenticated,
-    Unavailable,
+    Unavailable(Option<u64>),
     Internal,
 }
 
@@ -149,9 +149,9 @@ impl Category {
     fn matches(self, error: &CanonicalError) -> bool {
         match self {
             Self::Unauthenticated => matches!(error, CanonicalError::Unauthenticated { .. }),
-            Self::Unavailable => {
+            Self::Unavailable(retry_after_seconds) => {
                 matches!(error, CanonicalError::ServiceUnavailable { .. })
-                    && error.retry_after_seconds().is_none()
+                    && error.retry_after_seconds() == retry_after_seconds
             }
             Self::Internal => matches!(error, CanonicalError::Internal { .. }),
         }
@@ -187,7 +187,7 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
         "status": 401,
         "detail": SENTINEL,
     });
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         (
             "plaintext 401",
             401,
@@ -218,7 +218,7 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
             "text/plain",
             format!("bad gateway: {SENTINEL}"),
             &[],
-            Category::Unavailable,
+            Category::Unavailable(None),
         ),
         (
             "plaintext 504",
@@ -226,15 +226,23 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
             "text/plain",
             format!("gateway timeout: {SENTINEL}"),
             &[],
-            Category::Unavailable,
+            Category::Unavailable(None),
         ),
         (
             "plaintext 503",
             503,
             "text/plain",
             format!("busy: {SENTINEL}"),
+            &[],
+            Category::Unavailable(None),
+        ),
+        (
+            "plaintext 503 with Retry-After",
+            503,
+            "text/plain",
+            format!("busy: {SENTINEL}"),
             &[("retry-after", "7")],
-            Category::Unavailable,
+            Category::Unavailable(Some(7)),
         ),
         (
             "an unknown outcome tag",
@@ -276,7 +284,7 @@ async fn peer_failure_text_never_reaches_a_result_the_adapter_or_the_logs() {
             let adapter = AuthNResolverBearerAuthenticator::new(api);
             let mapped = adapter.authenticate("presented").await;
             let expected = match category {
-                Category::Unavailable => matches!(mapped, Err(AuthNError::Unavailable)),
+                Category::Unavailable(_) => matches!(mapped, Err(AuthNError::Unavailable)),
                 _ => matches!(&mapped, Err(AuthNError::Other(text)) if text == ADAPTER_TEXT),
             };
             assert!(expected, "{name} via {client}: the adapter's fixed answer");
