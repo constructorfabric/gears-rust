@@ -269,7 +269,7 @@ impl GroupSpec for CacheInvalidationConsumer {
         self.client.backoff()
     }
 
-    /// Resolve the broker, the root tenant and the cache types first.
+    /// Resolve the broker and the root tenant first.
     async fn prepare(&self, cancel: &CancellationToken) -> bool {
         self.client.resolve_until_ready(cancel).await
     }

@@ -12,19 +12,12 @@ use event_broker_sdk::{
     PartitionRange, ProducerCursors, ProducerId, ProducerMode, ResetScope, SeekPosition,
     SeekResult, Subscription, SubscriptionAssignment, SubscriptionId, Topic, TopicSegment,
 };
-use serde_json::Value;
-use settings_service_sdk::gts::{
-    ACTIVATION_SUBJECT_TYPE, ACTIVATION_TOPIC_ID, CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID,
-    CHANGE_NOTIFICATION_EVENT_TYPE,
-};
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
-use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
-use types_registry_sdk::RegisterResult;
 use uuid::Uuid;
 
-use super::{Backoff, CacheSchemaRegistry, EventBrokerClient};
+use super::{Backoff, EventBrokerClient};
 use crate::domain::activation::testing::{LogBuf, capture, logged};
 use crate::domain::activation::{ActivationPairs, NotificationGateway};
 use crate::domain::coherence::testing::CountingMetrics;
@@ -110,61 +103,6 @@ event_broker_impl! {
     ]
 }
 
-/// A registry that refuses a scripted number of calls per document, can answer
-/// "already registered", and records what it was asked to register.
-#[derive(Default)]
-struct ScriptedRegistry {
-    topic_refusals: AtomicUsize,
-    type_refusals: AtomicUsize,
-    already_registered: bool,
-    topics: Mutex<Vec<Value>>,
-    types: Mutex<Vec<Value>>,
-}
-
-impl ScriptedRegistry {
-    fn answer(&self, refusals: &AtomicUsize) -> Vec<RegisterResult> {
-        let refused = refusals
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        let id = Some("gts.x".to_owned());
-        if refused {
-            vec![RegisterResult::Err {
-                gts_id: id,
-                error: CanonicalError::from(DomainError::Internal {
-                    diagnostic: "registry says no".to_owned(),
-                }),
-            }]
-        } else if self.already_registered {
-            vec![RegisterResult::Err {
-                gts_id: id,
-                error: CanonicalError::from(DomainError::Conflict {
-                    detail: "already registered".to_owned(),
-                }),
-            }]
-        } else {
-            vec![RegisterResult::Ok {
-                gts_id: "gts.x".to_owned(),
-            }]
-        }
-    }
-}
-
-#[async_trait]
-impl CacheSchemaRegistry for ScriptedRegistry {
-    async fn register_topic(&self, topic: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-        self.topics.lock().unwrap().push(topic);
-        Ok(self.answer(&self.topic_refusals))
-    }
-
-    async fn register_event_type(
-        &self,
-        schema: Value,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        self.types.lock().unwrap().push(schema);
-        Ok(self.answer(&self.type_refusals))
-    }
-}
-
 /// A scope that fails a scripted number of times, then answers.
 struct ScriptedScope {
     failures: AtomicUsize,
@@ -198,14 +136,12 @@ const ROOT: Uuid = Uuid::from_u128(0xa0);
 
 struct Fixture {
     hub: Arc<ClientHub>,
-    registry: Arc<ScriptedRegistry>,
     scope: Arc<ScriptedScope>,
     client: Arc<EventBrokerClient>,
 }
 
-fn fixture(registry: ScriptedRegistry, scope_failures: usize, timeout: Duration) -> Fixture {
+fn fixture(scope_failures: usize, timeout: Duration) -> Fixture {
     let hub = Arc::new(ClientHub::new());
-    let registry = Arc::new(registry);
     let scope = Arc::new(ScriptedScope {
         failures: AtomicUsize::new(scope_failures),
         asked: AtomicUsize::new(0),
@@ -214,7 +150,6 @@ fn fixture(registry: ScriptedRegistry, scope_failures: usize, timeout: Duration)
     let client = Arc::new(
         EventBrokerClient::new(
             Arc::clone(&hub),
-            Arc::clone(&registry) as Arc<dyn CacheSchemaRegistry>,
             Arc::clone(&scope) as Arc<dyn PlatformScope>,
             timeout,
             Uuid::from_u128(0x1d),
@@ -224,16 +159,11 @@ fn fixture(registry: ScriptedRegistry, scope_failures: usize, timeout: Duration)
             Duration::from_millis(8),
         )),
     );
-    Fixture {
-        hub,
-        registry,
-        scope,
-        client,
-    }
+    Fixture { hub, scope, client }
 }
 
 fn plain() -> Fixture {
-    fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2))
+    fixture(0, Duration::from_secs(2))
 }
 
 fn plug(f: &Fixture, mode: Mode) -> Arc<ScriptedBroker> {
@@ -265,105 +195,45 @@ async fn init_state_is_nothing_resolved_and_nothing_asked() {
     let f = plain();
     assert!(f.client.broker().is_none());
     assert_eq!(f.client.root_tenant(), None);
-    let state = f.client.state();
-    assert!(!state.types_registered && !state.root_tenant_known);
+    assert!(!f.client.state().root_tenant_known);
     assert_eq!(f.scope.asked.load(Ordering::SeqCst), 0);
-    assert!(f.registry.topics.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn no_broker_means_not_ready_and_nothing_is_registered_or_asked() {
+async fn no_broker_means_not_ready_and_nothing_is_asked() {
     let f = plain();
     assert!(!f.client.resolve_once(&CancellationToken::new()).await);
-    assert!(f.registry.topics.lock().unwrap().is_empty());
-    assert!(f.registry.types.lock().unwrap().is_empty());
     assert_eq!(f.scope.asked.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn the_first_resolution_registers_both_schemas_and_learns_the_root_tenant() {
+async fn the_first_resolution_learns_the_root_tenant() {
     let f = plain();
     plug(&f, Mode::Accept);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
 
-    let topics = f.registry.topics.lock().unwrap();
-    assert_eq!(topics.len(), 1);
-    assert_eq!(topics[0]["id"], CACHE_TOPIC_ID);
-    let types = f.registry.types.lock().unwrap();
-    assert_eq!(types.len(), 1);
-    assert!(types[0].to_string().contains(CACHE_INVALIDATE_EVENT_TYPE));
-
-    let state = f.client.state();
-    assert!(state.types_registered && state.root_tenant_known);
+    assert!(f.client.state().root_tenant_known);
     assert_eq!(f.client.root_tenant(), Some(ROOT));
     assert!(f.client.broker().is_some());
 }
 
 #[tokio::test]
-async fn a_second_resolution_registers_and_asks_nothing_again() {
+async fn a_second_resolution_asks_nothing_again() {
     let f = plain();
     plug(&f, Mode::Accept);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
-    assert_eq!(f.registry.topics.lock().unwrap().len(), 1);
-    assert_eq!(f.registry.types.lock().unwrap().len(), 1);
     assert_eq!(f.scope.asked.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn already_registered_is_success() {
-    let f = fixture(
-        ScriptedRegistry {
-            already_registered: true,
-            ..Default::default()
-        },
-        0,
-        Duration::from_secs(2),
-    );
-    plug(&f, Mode::Accept);
-    assert!(f.client.resolve_once(&CancellationToken::new()).await);
-    assert!(f.client.state().types_registered);
-}
-
-#[tokio::test]
-async fn a_refused_registration_warns_leaves_types_unregistered_and_is_retried() {
-    let f = fixture(
-        ScriptedRegistry {
-            type_refusals: AtomicUsize::new(1),
-            ..Default::default()
-        },
-        0,
-        Duration::from_secs(2),
-    );
-    plug(&f, Mode::Accept);
-    let (buf, _guard) = capture();
-
-    assert!(!f.client.resolve_once(&CancellationToken::new()).await);
-    let state = f.client.state();
-    assert!(!state.types_registered, "the type half is still missing");
-    assert!(state.root_tenant_known, "the root tenant is independent");
-    let log = logged(&buf);
-    assert!(
-        log.contains("WARN") && log.contains("refused the cache_invalidate type"),
-        "{log}"
-    );
-
-    assert!(f.client.resolve_once(&CancellationToken::new()).await);
-    assert!(f.client.state().types_registered);
-    // The topic registered the first time is not registered again.
-    assert_eq!(f.registry.topics.lock().unwrap().len(), 1);
-    assert_eq!(f.registry.types.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
 async fn an_unavailable_root_tenant_is_not_known_and_is_retried() {
-    let f = fixture(ScriptedRegistry::default(), 1, Duration::from_secs(2));
+    let f = fixture(1, Duration::from_secs(2));
     plug(&f, Mode::Accept);
 
     assert!(!f.client.resolve_once(&CancellationToken::new()).await);
     let state = f.client.state();
     assert!(!state.root_tenant_known);
-    assert!(state.types_registered);
     assert!(f.client.publishing_context().is_none());
 
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
@@ -522,7 +392,7 @@ async fn the_publishing_context_names_the_root_tenant_once_known() {
 
 #[tokio::test]
 async fn a_stalled_broker_times_out() {
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_millis(30));
+    let f = fixture(0, Duration::from_millis(30));
     plug(&f, Mode::Stall);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
     let session = f.client.session().expect("a session");
@@ -572,7 +442,7 @@ async fn without_a_broker_there_is_no_session() {
 
 #[tokio::test]
 async fn a_session_has_no_publishing_context_before_the_root_tenant_is_known() {
-    let f = fixture(ScriptedRegistry::default(), 1, Duration::from_secs(2));
+    let f = fixture(1, Duration::from_secs(2));
     plug(&f, Mode::Accept);
     assert!(!f.client.resolve_once(&CancellationToken::new()).await);
     assert!(f.client.session().is_none());
@@ -654,29 +524,12 @@ impl PlatformScope for HungScope {
     }
 }
 
-/// A registry that never answers.
-struct HungRegistry;
-
-#[async_trait]
-impl CacheSchemaRegistry for HungRegistry {
-    async fn register_topic(&self, _: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-        std::future::pending().await
-    }
-    async fn register_event_type(&self, _: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-        std::future::pending().await
-    }
-}
-
-fn hung_client(
-    registry: Arc<dyn CacheSchemaRegistry>,
-    scope: Arc<dyn PlatformScope>,
-) -> (Arc<ClientHub>, Arc<EventBrokerClient>) {
+fn hung_client(scope: Arc<dyn PlatformScope>) -> (Arc<ClientHub>, Arc<EventBrokerClient>) {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn EventBrokerApi>(ScriptedBroker::new(Mode::Accept) as Arc<dyn EventBrokerApi>);
     let client = Arc::new(
         EventBrokerClient::new(
             Arc::clone(&hub),
-            registry,
             scope,
             Duration::from_secs(2),
             Uuid::from_u128(0x1d),
@@ -710,18 +563,7 @@ async fn ends_within_when_cancelled(client: Arc<EventBrokerClient>) {
 
 #[tokio::test]
 async fn a_tenant_resolver_that_never_answers_does_not_hold_the_stop() {
-    let (_hub, client) = hung_client(Arc::new(ScriptedRegistry::default()), Arc::new(HungScope));
-    ends_within_when_cancelled(client).await;
-}
-
-#[tokio::test]
-async fn a_types_registry_that_never_answers_does_not_hold_the_stop() {
-    let scope = Arc::new(ScriptedScope {
-        failures: AtomicUsize::new(0),
-        asked: AtomicUsize::new(0),
-        root: ROOT,
-    });
-    let (_hub, client) = hung_client(Arc::new(HungRegistry), scope);
+    let (_hub, client) = hung_client(Arc::new(HungScope));
     ends_within_when_cancelled(client).await;
 }
 
@@ -736,128 +578,8 @@ fn the_group_alias_names_the_instance() {
 }
 
 // ---------------------------------------------------------------------------
-// The activation half of the registration
+// The activation half
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn the_activation_types_are_unregistered_until_the_delivery_loop_registers_them() {
-    let f = plain();
-    plug(&f, Mode::Accept);
-    assert!(!f.client.notifications_registered());
-    // The cache half's resolution registers the cache documents and nothing
-    // of the activation half.
-    assert!(f.client.resolve_once(&CancellationToken::new()).await);
-    assert!(!f.client.notifications_registered());
-    assert!(
-        f.registry
-            .topics
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|t| t["id"] != ACTIVATION_TOPIC_ID)
-    );
-}
-
-#[tokio::test]
-async fn the_activation_topic_and_type_are_registered_once_and_idempotently() {
-    let f = plain();
-    plug(&f, Mode::Accept);
-    let cancel = CancellationToken::new();
-    assert!(f.client.register_notifications_once(&cancel).await);
-    assert!(f.client.notifications_registered());
-    assert!(f.client.register_notifications_once(&cancel).await);
-
-    let topics = f.registry.topics.lock().unwrap();
-    assert_eq!(topics.len(), 1, "registered once");
-    assert_eq!(topics[0]["id"], ACTIVATION_TOPIC_ID);
-    let types = f.registry.types.lock().unwrap();
-    assert_eq!(types.len(), 1, "registered once");
-    let schema = types[0].to_string();
-    assert!(schema.contains(CHANGE_NOTIFICATION_EVENT_TYPE), "{schema}");
-    assert!(schema.contains(ACTIVATION_SUBJECT_TYPE), "{schema}");
-    assert!(schema.contains(ACTIVATION_TOPIC_ID), "{schema}");
-}
-
-#[tokio::test]
-async fn already_registered_activation_documents_count_as_registered() {
-    let f = fixture(
-        ScriptedRegistry {
-            already_registered: true,
-            ..Default::default()
-        },
-        0,
-        Duration::from_secs(2),
-    );
-    plug(&f, Mode::Accept);
-    assert!(
-        f.client
-            .register_notifications_once(&CancellationToken::new())
-            .await
-    );
-    assert!(f.client.notifications_registered());
-}
-
-#[tokio::test]
-async fn a_refused_activation_registration_warns_and_is_retried_without_redoing_the_topic() {
-    let f = fixture(
-        ScriptedRegistry {
-            type_refusals: AtomicUsize::new(1),
-            ..Default::default()
-        },
-        0,
-        Duration::from_secs(2),
-    );
-    plug(&f, Mode::Accept);
-    let (buf, _guard) = capture();
-    let cancel = CancellationToken::new();
-
-    assert!(!f.client.register_notifications_once(&cancel).await);
-    assert!(!f.client.notifications_registered());
-    let log = logged(&buf);
-    assert!(
-        log.contains("WARN") && log.contains("change_notification type"),
-        "{log}"
-    );
-
-    assert!(f.client.register_notifications_once(&cancel).await);
-    assert!(f.client.notifications_registered());
-    assert_eq!(
-        f.registry.topics.lock().unwrap().len(),
-        1,
-        "the topic stays registered"
-    );
-    assert_eq!(f.registry.types.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn a_refused_activation_topic_keeps_the_type_unregistered_too() {
-    let f = fixture(
-        ScriptedRegistry {
-            topic_refusals: AtomicUsize::new(1),
-            ..Default::default()
-        },
-        0,
-        Duration::from_secs(2),
-    );
-    plug(&f, Mode::Accept);
-    let cancel = CancellationToken::new();
-    assert!(!f.client.register_notifications_once(&cancel).await);
-    assert!(
-        f.registry.types.lock().unwrap().is_empty(),
-        "the type waits for its topic"
-    );
-    assert!(f.client.register_notifications_once(&cancel).await);
-}
-
-#[tokio::test]
-async fn a_registration_cut_short_by_the_stop_is_not_registered() {
-    let f = plain();
-    plug(&f, Mode::Accept);
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    assert!(!f.client.register_notifications_once(&cancel).await);
-    assert!(!f.client.notifications_registered());
-}
 
 #[tokio::test]
 async fn the_notification_gateway_reads_the_clients_state() {
@@ -875,9 +597,6 @@ async fn the_notification_gateway_reads_the_clients_state() {
         NotificationGateway::root_tenant(f.client.as_ref()),
         Some(ROOT)
     );
-    assert!(!NotificationGateway::registered(f.client.as_ref()));
-    assert!(NotificationGateway::register(f.client.as_ref(), &CancellationToken::new()).await);
-    assert!(NotificationGateway::registered(f.client.as_ref()));
 }
 
 #[tokio::test]
@@ -921,16 +640,11 @@ async fn a_stalled_notification_times_out_once_and_skips_the_requests_remaining_
     use crate::domain::activation::{
         ActivationNotifier, NotificationGateway, NotificationStore, NotifyMetrics, ScanLock,
     };
-    // The activation types registered, the publish timeout 50 ms, a broker that
-    // accepts nothing in time: two pairs of one request cost one timeout.
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_millis(50));
+    // The publish timeout 50 ms, a broker that accepts nothing in time: two
+    // pairs of one request cost one timeout.
+    let f = fixture(0, Duration::from_millis(50));
     plug(&f, Mode::Stall);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
-    assert!(
-        f.client
-            .register_notifications_once(&CancellationToken::new())
-            .await
-    );
     let repo = InMemoryNotificationRepo::new();
     let (t1, t2) = (
         Uuid::from_u128(0xc1).to_string(),
@@ -1029,7 +743,7 @@ fn published(broker: &ScriptedBroker) -> usize {
 async fn a_broker_accepting_each_publish_just_inside_the_timeout_costs_the_request_one_budget() {
     // Each publish is accepted 1.5 s in, inside the 2 s timeout: bounded per
     // publish only, four tenants would hold the request for 6 s.
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2));
+    let f = fixture(0, Duration::from_secs(2));
     let broker = plug(&f, Mode::Slow(Duration::from_millis(1500)));
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
     let (hook, metrics) = hook(&f);
@@ -1057,7 +771,7 @@ async fn a_broker_accepting_each_publish_just_inside_the_timeout_costs_the_reque
 #[tokio::test(start_paused = true)]
 async fn the_budget_covers_the_notifications_on_the_same_session_and_an_exhausted_session_attempts_nothing()
  {
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2));
+    let f = fixture(0, Duration::from_secs(2));
     let broker = plug(&f, Mode::Slow(Duration::from_millis(1500)));
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
 
@@ -1085,7 +799,7 @@ async fn the_budget_covers_the_notifications_on_the_same_session_and_an_exhauste
 
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_publish_mutes_the_next_requests_for_the_cooling_window_only() {
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2));
+    let f = fixture(0, Duration::from_secs(2));
     let broker = plug(&f, Mode::Stall);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
     let (hook, metrics) = hook(&f);
@@ -1112,7 +826,7 @@ async fn a_timed_out_publish_mutes_the_next_requests_for_the_cooling_window_only
 
 #[tokio::test(start_paused = true)]
 async fn a_broker_side_refusal_mutes_the_next_request_and_a_refused_grant_does_not() {
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2));
+    let f = fixture(0, Duration::from_secs(2));
     let broker = plug(&f, Mode::Deny);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
     let (hook, metrics) = hook(&f);
@@ -1138,7 +852,7 @@ async fn a_healthy_broker_over_the_request_budget_counts_the_cut_publish_skipped
     // request touched 25 tenants, more than one budget holds. The publish in
     // flight at the budget is the request's running out of time, not the
     // broker's failing.
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2));
+    let f = fixture(0, Duration::from_secs(2));
     let broker = plug(&f, Mode::Slow(Duration::from_millis(150)));
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
     let (hook, metrics) = hook(&f);
@@ -1169,7 +883,7 @@ async fn a_healthy_broker_over_the_request_budget_counts_the_cut_publish_skipped
 
 #[tokio::test(start_paused = true)]
 async fn a_publish_that_exceeds_its_own_timeout_still_mutes_the_request_path() {
-    let f = fixture(ScriptedRegistry::default(), 0, Duration::from_secs(2));
+    let f = fixture(0, Duration::from_secs(2));
     plug(&f, Mode::Stall);
     assert!(f.client.resolve_once(&CancellationToken::new()).await);
 

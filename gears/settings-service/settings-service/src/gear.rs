@@ -887,7 +887,6 @@ impl SettingsService {
             .set(Arc::new(
                 crate::infra::event_broker::EventBrokerClient::new(
                     ctx.client_hub(),
-                    Arc::new(self.types()?),
                     Arc::clone(platform_scope),
                     publish_timeout,
                     ctx.instance_id(),

@@ -24,7 +24,7 @@ use super::{
 /// What the hook reads from the broker client when a request ends. Nothing here
 /// awaits: the broker is a hub lookup, the rest is cached state.
 pub trait BroadcastGateway: Send + Sync {
-    /// The registration and root-tenant state.
+    /// The root-tenant state.
     fn state(&self) -> BroadcastState;
 
     /// The root tenant's id, once learned.
@@ -49,7 +49,6 @@ fn log_skipped(change_set_id: Uuid, skipped: usize, state: BroadcastState) {
     tracing::debug!(
         %change_set_id,
         skipped,
-        types_registered = state.types_registered,
         root_tenant_known = state.root_tenant_known,
         "cache_invalidate not published; peers converge within cache_ttl_seconds"
     );
@@ -194,8 +193,7 @@ impl CoherencePublisher {
             self.metrics.as_ref(),
             state,
             change_set_id,
-        )
-        .with_notifications(self.notifier.as_ref().is_some_and(|n| n.registered()));
+        );
         // @cpt-end:cpt-cf-settings-service-flow-replica-coherence-publish:p1:inst-rc-publish-5
         let ctx = BroadcastContext {
             root_tenant: root,
@@ -206,7 +204,7 @@ impl CoherencePublisher {
             // One body per tenant touched, in first-touch order, wrapped in the
             // broker-native envelope and split where a key set would not fit.
             // The events are built whatever the broker's state: with no broker
-            // or the types unregistered each is counted `skipped` by the outcome.
+            // each is counted `skipped` by the outcome.
             let events = self.gateway.broadcasts(&touched.resolve(root), &ctx);
             let built = events.len();
             // @cpt-begin:cpt-cf-settings-service-flow-replica-coherence-publish:p1:inst-rc-publish-6

@@ -4,9 +4,8 @@
 //!
 //! Level 1 rows of DESIGN-activation §7 (group B): *Delivery loop re-publish*,
 //! *Split notification*, *Orphan row swept*, *Publish timeout and skip*; and
-//! the lifecycle rows — registration refused and retried, delivery idle while
-//! the root is unknown, a missing `produce` grant, the broker lost mid-pass,
-//! `stop` during a pass.
+//! the lifecycle rows — delivery idle while the root is unknown, a missing
+//! `produce` grant, the broker lost mid-pass, `stop` during a pass.
 //!
 //! Log-capture assertions assume one process per test (nextest, as the gear's
 //! `make` targets run) and may flake under plain `cargo test`.
@@ -86,39 +85,6 @@ async fn an_unknown_root_tenant_idles_the_tick_and_publishes_nothing() {
         0,
         "the lock is released"
     );
-    assert_eq!(r.gateway.registrations.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn a_refused_registration_ends_the_tick_and_is_retried_on_the_next() {
-    let r = rig();
-    r.repo.add("gear-x", T1, KEY_A, change_ref(1));
-    r.gateway.registered.store(false, Ordering::SeqCst);
-    r.gateway
-        .registration_succeeds
-        .store(false, Ordering::SeqCst);
-    assert_eq!(r.notifier.tick(&no_cancel()).await, Tick::NotRegistered);
-    assert_eq!(r.gateway.registrations.load(Ordering::SeqCst), 1);
-    assert!(
-        r.gateway.events().is_empty(),
-        "no publish, no due scan meanwhile"
-    );
-    assert_eq!(r.repo.scans.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        r.repo.sweeps.load(Ordering::SeqCst),
-        1,
-        "the forgetting and the sweep still run"
-    );
-    // The registry answers on the next tick: the pass runs in the same tick.
-    r.gateway
-        .registration_succeeds
-        .store(true, Ordering::SeqCst);
-    assert_eq!(
-        r.notifier.tick(&no_cancel()).await,
-        Tick::Complete { published: 1 }
-    );
-    assert_eq!(r.gateway.registrations.load(Ordering::SeqCst), 2);
-    assert_eq!(r.gateway.events().len(), 1);
 }
 
 #[tokio::test]
@@ -1327,14 +1293,6 @@ impl crate::domain::activation::NotificationGateway for PoisonedGateway {
 
     fn root_tenant(&self) -> Option<uuid::Uuid> {
         self.inner.root_tenant()
-    }
-
-    fn registered(&self) -> bool {
-        self.inner.registered()
-    }
-
-    async fn register(&self, cancel: &CancellationToken) -> bool {
-        self.inner.register(cancel).await
     }
 
     fn session(&self) -> Option<Box<dyn crate::domain::broker_sink::BroadcastSink>> {

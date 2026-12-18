@@ -260,16 +260,16 @@ async fn a_refused_notification_is_one_warn_skips_the_rest_and_leaves_the_rows_u
     let r = rig();
     r.repo.add("gear-x", T1, KEY_A, change_ref(1));
     r.repo.add("gear-y", T1, KEY_A, change_ref(2));
-    // The broadcast is accepted; every publish of the session is refused after
-    // it: the first notification fails, the second pair is skipped.
+    // The request touched no value, so it broadcasts nothing; every publish of
+    // the session is refused: the first notification fails, the second pair is
+    // skipped.
     let mut gateway = RecordingGateway::ready(Uuid::from_u128(0xa0));
     gateway.refuse = true;
-    gateway.state.types_registered = false;
     let broadcast = Arc::new(gateway);
     let (hook, _) = hook_over(&r, &broadcast);
     let (buf, _guard) = capture();
     hook.publish_value_writes(
-        [write(KEY_A, Uuid::from_u128(0xc1))],
+        Vec::<ChangeOutcome>::new(),
         Uuid::new_v4(),
         &pairs_of(&[("gear-x", T1), ("gear-y", T1)]),
     )
@@ -284,8 +284,8 @@ async fn a_refused_notification_is_one_warn_skips_the_rest_and_leaves_the_rows_u
 }
 
 #[tokio::test]
-async fn no_broker_types_unregistered_or_root_unknown_publish_no_notification() {
-    for variant in ["no broker", "unregistered", "root unknown"] {
+async fn no_broker_or_root_unknown_publish_no_notification() {
+    for variant in ["no broker", "root unknown"] {
         let r = rig();
         r.repo.add("gear-x", T1, KEY_A, change_ref(1));
         let mut gateway = RecordingGateway::ready(Uuid::from_u128(0xa0));
@@ -299,9 +299,6 @@ async fn no_broker_types_unregistered_or_root_unknown_publish_no_notification() 
         }
         let broadcast = Arc::new(gateway);
         let (_, metrics) = publisher(&broadcast);
-        if variant == "unregistered" {
-            r.gateway.registered.store(false, Ordering::SeqCst);
-        }
         let hook = Arc::new(
             CoherencePublisher::new(
                 Arc::clone(&broadcast) as Arc<dyn BroadcastGateway>,

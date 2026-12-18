@@ -4,14 +4,13 @@
 //! what stays `awaiting`, calling silent what had its report timeout, and
 //! forgetting what stayed silent for a day.
 //!
-//! The task owns the tick; its retries — the broker lookup, the activation
-//! types' registration — ride on it, so no separate backoff is kept. Each tick
-//! is the domain's [`ActivationNotifier::tick`]: the gauges are refreshed and
-//! one pass runs under the scan lock whether or not a broker resolves — its
-//! forgetting and orphan sweep always, its call of silence and its publishing
-//! only with a broker, a known root tenant and the activation types
-//! registered. The stop keeps every `awaiting` state: a pass in flight is
-//! abandoned and the lock released.
+//! The task owns the tick; its retries — the broker lookup among them — ride on
+//! it, so no separate backoff is kept. Each tick is the domain's
+//! [`ActivationNotifier::tick`]: the gauges are refreshed and one pass runs
+//! under the scan lock whether or not a broker resolves — its forgetting and
+//! orphan sweep always, its call of silence and its publishing only with a
+//! broker and a known root tenant. The stop keeps every `awaiting` state: a
+//! pass in flight is abandoned and the lock released.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,7 +102,7 @@ fn stopped() {
 fn log(tick: Tick) {
     match tick {
         Tick::Complete { published } if published > 0 => published_line(published),
-        Tick::NotRegistered | Tick::Failed | Tick::BrokerLost | Tick::Stalled => ended_early(tick),
+        Tick::Failed | Tick::BrokerLost | Tick::Stalled => ended_early(tick),
         Tick::Complete { .. } | Tick::Idle | Tick::Skipped | Tick::Cancelled => quiet(tick),
     }
 }

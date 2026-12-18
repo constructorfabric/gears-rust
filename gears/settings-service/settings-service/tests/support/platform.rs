@@ -704,8 +704,7 @@ event_broker_impl! {
 // ---------------------------------------------------------------------------
 
 /// A Types Registry that serves the value type the setting validates against
-/// and accepts everything the gear registers (the cache topic and the event
-/// type), recording it.
+/// and accepts everything the gear registers, recording it.
 pub struct RegistryDouble {
     pub inner: MockTypesRegistryClient,
     pub registered: Mutex<Vec<Value>>,
@@ -746,18 +745,6 @@ impl RegistryDouble {
         Arc::new(Self {
             inner: MockTypesRegistryClient::new().with_type_schemas(types),
             registered: Mutex::new(Vec::new()),
-        })
-    }
-
-    /// Whether a document with this id was registered.
-    pub fn has_registered(&self, id: &str) -> bool {
-        self.registered.lock().unwrap().iter().any(|document| {
-            ["$id", "id"].iter().any(|field| {
-                document
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| v.trim_start_matches("gts://") == id)
-            })
         })
     }
 

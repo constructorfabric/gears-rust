@@ -18,26 +18,6 @@ fn write(key: &str, tenant: Uuid) -> ChangeOutcome {
 }
 
 #[tokio::test]
-async fn types_not_registered_counts_one_skipped_per_built_event_and_publishes_nothing() {
-    let mut gateway = RecordingGateway::ready(Uuid::new_v4());
-    gateway.state.types_registered = false;
-    let gateway = Arc::new(gateway);
-    let (hook, metrics) = publisher(&gateway);
-    hook.publish_value_writes(
-        [
-            write("a", Uuid::from_u128(1)),
-            write("b", Uuid::from_u128(1)),
-            write("a", Uuid::from_u128(2)),
-        ],
-        Uuid::new_v4(),
-        &ActivationPairs::new(),
-    )
-    .await;
-    assert_eq!(metrics.all(), ["skipped", "skipped"]);
-    assert!(gateway.events().is_empty());
-}
-
-#[tokio::test]
 async fn an_unknown_root_tenant_builds_nothing_and_counts_one_skipped_per_tenant_touched() {
     let mut gateway = RecordingGateway::ready(Uuid::new_v4());
     gateway.root = None;

@@ -19,7 +19,6 @@ use crate::domain::resolution::cache::tests_entry;
 use crate::domain::resolution::{EffectiveCache, scope_class};
 
 const READY: BroadcastState = BroadcastState {
-    types_registered: true,
     root_tenant_known: true,
 };
 
@@ -236,8 +235,7 @@ async fn a_publish_cut_by_the_budget_counts_skipped_not_failed() {
         Err(PublishError::BudgetSpent),
     ]);
     let metrics = Counts::default();
-    let mut request =
-        RequestBroadcast::new(Some(&sink), &metrics, READY, Uuid::nil()).with_notifications(true);
+    let mut request = RequestBroadcast::new(Some(&sink), &metrics, READY, Uuid::nil());
     assert_eq!(request.publish(one_event()).await, BroadcastResult::Skipped);
     assert_eq!(metrics.all(), ["skipped"]);
     assert!(!request.has_failed(), "the broker did not fail");
@@ -253,8 +251,7 @@ async fn a_spent_budget_skips_the_remaining_broadcasts_and_notifications_unattem
     use crate::domain::broker_sink::NotificationResult;
     let sink = ScriptedSink::default();
     let metrics = Counts::default();
-    let mut request =
-        RequestBroadcast::new(Some(&sink), &metrics, READY, Uuid::nil()).with_notifications(true);
+    let mut request = RequestBroadcast::new(Some(&sink), &metrics, READY, Uuid::nil());
     assert_eq!(request.publish(one_event()).await, BroadcastResult::Sent);
     *sink.spent.lock().unwrap() = true;
     let results = request.publish_all(vec![one_event(), one_event()]).await;
@@ -277,25 +274,10 @@ async fn no_broker_counts_skipped_per_tenant() {
 }
 
 #[tokio::test]
-async fn unregistered_types_count_skipped_and_publish_nothing() {
-    let sink = ScriptedSink::default();
-    let metrics = Counts::default();
-    let state = BroadcastState {
-        types_registered: false,
-        root_tenant_known: true,
-    };
-    let mut request = RequestBroadcast::new(Some(&sink), &metrics, state, Uuid::nil());
-    assert_eq!(request.publish(one_event()).await, BroadcastResult::Skipped);
-    assert_eq!(sink.calls(), 0);
-    assert_eq!(metrics.all(), ["skipped"]);
-}
-
-#[tokio::test]
 async fn an_unknown_root_tenant_counts_skipped_per_tenant_touched() {
     let sink = ScriptedSink::default();
     let metrics = Counts::default();
     let state = BroadcastState {
-        types_registered: true,
         root_tenant_known: false,
     };
     let mut request = RequestBroadcast::new(Some(&sink), &metrics, state, Uuid::nil());
