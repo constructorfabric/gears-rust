@@ -6,8 +6,9 @@ does what, when an advisory is published, how a fix reaches `main`, and which
 checks replace CI while the work is private.
 
 The intake channels, response targets and disclosure order come from the
-[security policy](../../SECURITY.md). This page follows that order: the
-advisory is published before the patch release.
+[security policy](../../SECURITY.md). This page follows that order: the fix
+merges first, the patch release ships at once, and the advisory is published
+after it, naming the released patched version.
 
 ## Optionality and maturity levels
 
@@ -127,7 +128,8 @@ advisory: it records the affected and fixed versions, but there is no embargo.
    ([GitHub docs][gh-fork-merge]). The button merges every open pull request
    in the fork at once, so close all other open fork pull requests first. The
    two release checks in "Verification before merge" pass before the merge;
-   they keep the merge from publishing a crate ahead of the advisory.
+   they keep the merge push itself from publishing the fixed crate, so the
+   patch release happens in the Release PR merge that follows.
 
 ## Verification before merge
 
@@ -167,14 +169,15 @@ Two release checks have no make target:
 Why the release checks: release-plz publishes every manifest version not yet
 on crates.io on every push to `main`
 ([RELEASING.md](../RELEASING.md#releasing-automated)). A version bump merged
-with the fix would publish the fixed crate before the advisory. A manifest
-version left on `main` by a failed publish would be published by the merge
-itself, ahead of the advisory
-([RELEASING.md](../RELEASING.md#how-the-flow-works)). So: no bump, and every
-affected publishable crate already on crates.io; publish a missing one first
-([RELEASING.md](../RELEASING.md#emergency--manual-release)), then merge. Rerun
-the second check if an affected crate's manifest version on `main` changed
-after the report was posted — a Release PR merging is one way that happens.
+with the fix would publish the fixed crate on the merge itself, before the
+patch release is cut. A manifest version left on `main` by a failed publish
+would be published by the merge itself, ahead of the Release PR that cuts the
+patch release ([RELEASING.md](../RELEASING.md#how-the-flow-works)). So: no
+bump, and every affected publishable crate already on crates.io; publish a
+missing one first ([RELEASING.md](../RELEASING.md#emergency--manual-release)),
+then merge. Rerun the second check if an affected crate's manifest version on
+`main` changed after the report was posted — a Release PR merging is one way
+that happens.
 
 **Who runs it:** the code owner, or a collaborator on request, whenever the
 fix branch changes. **Where the results go:** a comment on the fork's pull
@@ -203,26 +206,34 @@ only one pull request can target the fork's `main`
 
 ## What to do when we publish an advisory
 
-1. **Complete the advisory before the merge.** Affected versions, the patched
-   version, severity, CWE, a description a user can understand, and credit for
-   the reporter if they want it. The fixed version must be on the advisory
-   *before the merge* — publishing without it leaves users with no safe
-   version to update to ([GitHub docs][gh-publish]).
+1. **Complete the advisory before the merge.** Affected versions, severity,
+   CWE, a description a user can understand, and credit for the reporter if
+   they want it. One field waits for the release flow: the patched version is
+   the one the Release PR publishes, so add it when that PR opens or updates
+   (step 3), and check it against the published release before publishing.
+   Publishing without it leaves users with no safe version to update to
+   ([GitHub docs][gh-publish]).
 2. **Merge the fix** (step 6 of the flow). The merge puts the fix on public
    `main`.
-3. **Publish the advisory** from the advisory page ([GitHub docs][gh-publish]).
-   This is the disclosure, and it comes before the patch release, in the order
-   the [security policy](../../SECURITY.md#disclosure-process) publishes. Do
-   not wait for the first public CI run. Publishing deletes the temporary
+3. **Ship the patch release at once.** The merge makes release-plz open or
+   update a Release PR with the version bump for the fix; merging it is what
+   releases — that push publishes the crates and creates the GitHub release
+   ([RELEASING.md](../RELEASING.md#how-the-flow-works)). Keep the window
+   between the merge and the release as short as possible: the merged diff
+   already reveals the fix, so users need the upgrade to exist.
+4. **Publish the advisory** from the advisory page
+   ([GitHub docs][gh-publish]), naming the affected and the patched versions
+   that the release has just published. This is the disclosure, and it comes
+   after the patch release, as the [OpenSSF guide][ossf-vd] and the
+   [RustSec guide][rustsec-guide] advise: publish the advisory only once a
+   fixed version is there to upgrade to. Publishing deletes the temporary
    private fork ([GitHub docs][gh-publish]); after that the fix lives only on
-   public `main`.
-4. **Watch the first public CI run.** It runs on `main` after the merge. If it
-   fails, fix it with a follow-up pull request against `main`. Do not revert
-   the fix: a revert puts the vulnerable code back on `main`.
-5. **Ship the patch release.** The release automation produces the Release PR
-   that carries the fix as the patch release ([RELEASING.md](../RELEASING.md));
-   merge it. The GitHub release notes are the notification in the disclosure
-   process.
+   public `main`. The advisory and the GitHub release notes are the
+   notification — there is no separate announcement.
+5. **Watch the first public CI run.** It runs on `main` after the merge and
+   does not gate the release or the advisory. If it fails, fix it with a
+   follow-up pull request against `main`. Do not revert the fix: a revert puts
+   the vulnerable code back on `main`.
 6. **Answer the reporter,** with the published advisory and the fixed version.
 7. **Optional CVE.** Request one from the advisory page
    ([GitHub docs][gh-cve]) and add the ID to the advisory when it is assigned.
@@ -237,8 +248,8 @@ only one pull request can target the fork's `main`
   them ([GitHub docs][gh-fork-create]).
 - The regression test merges only together with the fix, on the same fork
   branch and in the same merge — never as a separate public commit.
-- The merge to public `main` makes the fix public. Publication and the patch
-  release follow promptly, in the order the [security
+- The merge to public `main` makes the fix public. The patch release follows
+  at once and the advisory right after it, in the order the [security
   policy](../../SECURITY.md#disclosure-process) publishes.
 
 ## Sources
@@ -247,6 +258,8 @@ only one pull request can target the fork's `main`
 - [Collaborating in a temporary private fork to resolve a repository security vulnerability][gh-fork-create] — GitHub Docs (section anchors cited inline above)
 - [Creating a repository security advisory][gh-advisory-create] — GitHub Docs (the draft advisory is private until published; the interim intake record)
 - [Publishing a repository security advisory][gh-publish] — GitHub Docs
+- [Guide to implementing a coordinated vulnerability disclosure process for open source projects][ossf-vd] — OpenSSF (cut a release and publicly disclose the issue)
+- [RustSec advisory-db maintainer's guide][rustsec-guide] — RustSec (publish once the fix ships; ask upstream for a point release if the fix is only in git)
 - [Security policy](../../SECURITY.md) — intake channels, response targets, disclosure order
 - [docs/RELEASING.md](../RELEASING.md) — release automation
 - [.github/workflows/gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml), [docs.yml](../../.github/workflows/docs.yml) — the CI lanes the checks mirror
@@ -260,3 +273,5 @@ only one pull request can target the fork's `main`
 [gh-fork-merge]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability#merging-changes-in-a-security-advisory
 [gh-publish]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/publishing-a-repository-security-advisory#publishing-a-security-advisory
 [gh-cve]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/publishing-a-repository-security-advisory#requesting-a-cve-identification-number-optional
+[ossf-vd]: https://github.com/ossf/oss-vulnerability-guide/blob/main/maintainer-guide.md
+[rustsec-guide]: https://github.com/rustsec/advisory-db/blob/main/MAINTAINERS_GUIDE.md
