@@ -1,5 +1,5 @@
 //! Candidates: what fits a kind and matches nothing stored is held, not shown, until enough distinct messages have
-//! said it.
+//! said it. A step at confidence 0.9 or more is stored at once; the signal count applies to the weaker steps.
 
 use std::collections::HashSet;
 

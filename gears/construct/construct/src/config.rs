@@ -153,7 +153,8 @@ pub struct ProcessingConfig {
     /// How many times a record is planned again after a write conflict.
     pub max_reruns: u32,
     /// How many distinct messages must say a new entity before it is shown; until then it is held as a
-    /// candidate. 1 shows an entity from the first message.
+    /// candidate. 1 shows an entity from the first message. A step the planner is at least 0.9 sure of is
+    /// stored at once; this applies to the weaker steps.
     pub promotion_signals: usize,
     /// Run processing although no sensitive-data check exists yet, so every
     /// planned value Admission lets through is stored. Off by default: a
