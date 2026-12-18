@@ -557,11 +557,11 @@ When no compile-time plugin AND no service directory entry exist for a required 
 
 #### Proxy Wiring Lifecycle Phase
 
+> Under the [proposed amendment to ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6285 will add opt-in binding. An application consumer must be able to acquire a declared client during initialization before its provider is ready. Cyclic declarations must be supported. An early call must fail promptly. A missing required binding must prevent readiness. Existing consumers must continue to work without changes.
+
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-proxy-wiring-phase`
 
 The gear host runtime SHALL include a proxy wiring phase in the lifecycle: plugin discovery (inventory) -> compile-time registrations (init) -> proxy wiring -> post-init. Proxy wiring SHALL only instantiate REST proxies for traits with no compile-time registration.
-
-> **Amended (2026-12-13).** Proxy wiring moves to right before each gear's own `init`, after the providers it consumes in the same process have run `init`; start-up order comes from `#[toolkit::consumes]` instead of `deps`. Owner: [ADR-0004 amendment](./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries). Not implemented yet (#6285).
 
 - **Rationale**: Deterministic lifecycle ordering ensures compile-time plugins always take precedence.
 - **Actors**: `cpt-cf-binding-actor-host-runtime`

@@ -135,10 +135,9 @@ async fn a_problem_503_from_the_backend_is_not_counted() {
 
 #[tokio::test]
 async fn a_refused_connection_counts_and_runs_the_failure_hook() {
-    let addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    // Nothing listens on port 1, and the OS never hands it out for port 0. A
+    // port freed by a dropped listener could be taken by a parallel test.
+    let addr = "127.0.0.1:1";
     let hooks = Arc::new(AtomicUsize::new(0));
     let hook = {
         let hooks = Arc::clone(&hooks);
@@ -153,16 +152,18 @@ async fn a_refused_connection_counts_and_runs_the_failure_hook() {
     let url = format!("http://{addr}/x");
 
     for _ in 0..2 {
-        assert!(matches!(
-            call(&config, &url).await,
-            Err(TransportError::Network(_))
-        ));
+        let result = call(&config, &url).await;
+        assert!(
+            matches!(result, Err(TransportError::Network(_))),
+            "expected a refused connection, got {result:?}"
+        );
     }
     assert_eq!(hooks.load(Ordering::SeqCst), 2);
-    assert!(matches!(
-        call(&config, &url).await,
-        Err(TransportError::CircuitOpen { .. })
-    ));
+    let result = call(&config, &url).await;
+    assert!(
+        matches!(result, Err(TransportError::CircuitOpen { .. })),
+        "expected CircuitOpen, got {result:?}"
+    );
 }
 
 #[tokio::test]

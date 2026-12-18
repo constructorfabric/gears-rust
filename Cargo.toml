@@ -454,6 +454,7 @@ cf-gears-cluster-conformance = { version = "0.3.18", path = "gears/system/cluste
 # System gears SDKs
 account-management-sdk = { package = "cf-gears-account-management-sdk", version = "0.10.3", path = "gears/system/account-management/account-management-sdk" }
 cluster-sdk = { package = "cf-gears-cluster-sdk", version = "0.3.10", path = "gears/system/cluster/cluster-sdk" }
+authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "gears/system/authn-resolver/authn-resolver-sdk" }
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "gears/system/types-registry/types-registry-sdk" }
 tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.16", path = "gears/system/tenant-resolver/tenant-resolver-sdk" }
 authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1", path = "gears/system/authz-resolver/authz-resolver-sdk" }
@@ -566,7 +567,7 @@ async-stream = { version = "0.3" }
 # High-performance data structures
 dashmap = "6.1"
 arc-swap = "1.7"
-lru = "0.18.2"
+lru = "0.18.3"
 
 # Security
 zeroize = { version = "1", features = ["derive"] }
@@ -1004,12 +1005,12 @@ ignored-paths = ["**/tests/ui/**", "**/tests/trybuild/**"]
 # cargo-shear cannot trace usage through proc-macro expansion, so these appear unused.
 ignored = [
     "account-management",
-    "authn-resolver",
     "authz-resolver",
     "credstore",
     "grpc_hub",
     "oagw",
     "resource-group",
+    "settings-service",
     "tenant-resolver",
     "types-registry",
     "usage-collector",

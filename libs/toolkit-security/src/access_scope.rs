@@ -2040,7 +2040,7 @@ mod tests {
     // --- ScopeFilter::InGroup ---
 
     const MEMBER_TYPE: &str =
-        toolkit_gts::gts_id!("cf.core.rg.group.v1~example.core.rg.member.v1~");
+        toolkit_gts::gts_id!("cf.core.rg.group.v2~example.core.rg.member.v1~");
 
     #[test]
     fn scope_filter_in_group_constructor() {

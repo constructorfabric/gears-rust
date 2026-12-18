@@ -314,6 +314,7 @@ impl OneStepPath {
                             change,
                             confidence: None,
                         }],
+                        candidates: None,
                     };
                     // @cpt-end:cpt-cf-construct-algo-review-queue-correct:p1:inst-correct-plan
                     // @cpt-begin:cpt-cf-construct-algo-review-queue-correct:p1:inst-correct-admit

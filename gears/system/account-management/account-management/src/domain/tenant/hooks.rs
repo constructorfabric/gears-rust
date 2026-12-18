@@ -8,16 +8,26 @@
 //! order) before the `IdP` deprovision call and before the final DB
 //! teardown.
 //!
-//! Failure semantics are explicit:
+//! Registration order is execution order, not a dependency order: a failing
+//! hook does not stop the hooks after it. The pipeline runs them all and
+//! acts on the strongest failure (`Terminal` over `Retryable`), so a later
+//! hook MUST NOT rely on an earlier one having succeeded. Every hook re-runs
+//! on the next attempt, so every hook MUST be idempotent.
 //!
-//! * [`HookError::Retryable`] defers the tenant to the next retention
-//!   tick. The pipeline does NOT touch the `IdP` or the DB rows when any
-//!   hook returns `Retryable`.
-//! * [`HookError::Terminal`] skips the tenant for this tick and emits a
-//!   structured audit record; an operator must intervene. Subsequent
-//!   ticks will retry (the row is still
-//!   `status = Deleted AND deleted_at IS NOT NULL`), but the
-//!   pipeline will not make progress until the hook itself succeeds.
+//! Failure semantics are explicit. Any failure stops the attempt before the
+//! `IdP` deprovision and the tenant-row deletion; what else happens depends
+//! on the strongest failure:
+//!
+//! * [`HookError::Retryable`], when no hook returns `Terminal`: the pipeline
+//!   only releases its retention claim, and the next tick retries the
+//!   tenant.
+//! * [`HookError::Terminal`] parks the tenant: the pipeline stamps
+//!   `terminal_failure_at` on its row and emits a structured audit record,
+//!   and the retention scan skips stamped rows, so later ticks do NOT
+//!   retry it. It wins over `Retryable` when hooks disagree, and a
+//!   panicking hook counts as `Terminal`. An operator must fix the cause
+//!   and clear `terminal_failure_at` for the tenant to be picked up again.
+//!   Use it only for failures retrying cannot fix.
 
 use std::sync::Arc;
 
@@ -31,8 +41,8 @@ use uuid::Uuid;
 pub enum HookError {
     /// Transient — the pipeline defers the tenant to the next tick.
     Retryable { detail: String },
-    /// Terminal — operator intervention required. The pipeline skips the
-    /// tenant for this tick and emits an audit record.
+    /// Terminal — operator intervention required. The pipeline parks the
+    /// tenant (see the module docs) and emits an audit record.
     Terminal { detail: String },
 }
 

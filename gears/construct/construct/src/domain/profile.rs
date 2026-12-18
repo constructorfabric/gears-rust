@@ -121,6 +121,22 @@ impl Mark {
     }
 }
 
+/// What a subject's messages have said about something that fits a kind and matches no stored node. It is held, and
+/// not shown anywhere, until enough distinct messages have said it; then it becomes a node of its kind.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub kind: String,
+    /// What names the candidate in its kind, as [`Mark::identity`] gives it.
+    pub key: String,
+    /// The fields of the latest message that said it.
+    pub value: Value,
+    /// The node that would own it, when its kind is an entry kind.
+    pub owner: Option<NodeKey>,
+    /// The messages that said it, each once.
+    pub signals: Vec<String>,
+}
+
 /// Each owned node's key with its owner's, for [`owned_by`], from nodes given as a key and the owner's key. Copies keys
 /// only.
 #[must_use]
@@ -180,6 +196,8 @@ pub struct Profile {
     pub links: Vec<Link>,
     /// What the person forgot, with the message it came from.
     pub marks: Vec<Mark>,
+    /// What is held and not shown yet.
+    pub candidates: Vec<Candidate>,
 }
 
 /// A profile that holds, or would hold, more facts than it may: more than one

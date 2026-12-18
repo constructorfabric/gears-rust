@@ -11,6 +11,9 @@
 //! `#[toolkit::provides]` the same `PaymentApi`). See
 //! `tests/provider_consumer.rs` for the two-gear boot.
 
+// Private: the gear is found through its inventory registration, not by name.
+#[cfg(feature = "oop_remote_authn")]
+mod authn_bridge;
 pub mod cluster;
 pub mod domain;
 pub mod gear;

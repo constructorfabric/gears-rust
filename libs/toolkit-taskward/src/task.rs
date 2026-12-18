@@ -71,6 +71,7 @@ pub struct WorkerBuilder<P = ()> {
     cancel: CancellationToken,
     bulkhead: Bulkhead,
     notifiers: Vec<Arc<Notify>>,
+    idle_notifiers: Vec<Arc<Notify>>,
     listeners: Vec<Arc<dyn WorkerListener<P>>>,
     panic_policy: PanicPolicy,
     pacing: Option<PacingConfig>,
@@ -85,6 +86,7 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
             cancel,
             bulkhead: Bulkhead::default(),
             notifiers: Vec::new(),
+            idle_notifiers: Vec::new(),
             listeners: Vec::new(),
             panic_policy: PanicPolicy::default(),
             pacing: None,
@@ -93,9 +95,29 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
     }
 
     /// Subscribe to an external notification source.
+    ///
+    /// It wakes the worker from [`Directive::Idle`] and also ends a
+    /// [`Directive::Sleep`] early.
     #[must_use]
     pub fn notifier(mut self, notify: Arc<Notify>) -> Self {
         self.notifiers.push(notify);
+        self
+    }
+
+    /// Subscribe to a notification source that only wakes the worker from
+    /// [`Directive::Idle`]; a [`Directive::Sleep`] runs to its full length
+    /// regardless of it.
+    ///
+    /// Use this for a safety-net timer such as a [`poker`](crate::poker):
+    /// a `Sleep` is usually a deliberate pause (a retry backoff, say), and a
+    /// periodic tick shorter than that pause would otherwise cut it short.
+    /// A wake sent with [`Notify::notify_one`] during a `Sleep` is not lost:
+    /// it is kept as a permit, so the next `Idle` after the sleep wakes at
+    /// once. The [`poker`](crate::poker) sends its ticks that way. A wake sent
+    /// with [`Notify::notify_waiters`] while nobody is idle is dropped.
+    #[must_use]
+    pub fn idle_notifier(mut self, notify: Arc<Notify>) -> Self {
+        self.idle_notifiers.push(notify);
         self
     }
 
@@ -148,6 +170,7 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
             name: self.name,
             action,
             notifiers: self.notifiers,
+            idle_notifiers: self.idle_notifiers,
             cancel: self.cancel,
             bulkhead: self.bulkhead,
             listeners: self.listeners,
@@ -167,6 +190,8 @@ pub struct WorkerTask<A: WorkerAction> {
     name: String,
     action: A,
     notifiers: Vec<Arc<Notify>>,
+    /// Consulted only while Idle, never during a Sleep.
+    idle_notifiers: Vec<Arc<Notify>>,
     cancel: CancellationToken,
     bulkhead: Bulkhead,
     listeners: Vec<Arc<dyn WorkerListener<A::Payload>>>,
@@ -244,10 +269,12 @@ impl<A: WorkerAction> WorkerTask<A> {
                     tokio::select! {
                         () = self.cancel.cancelled() => break,
                         () = wait_any(&self.notifiers) => {}
+                        () = wait_any(&self.idle_notifiers) => {}
                     }
                 }
                 Directive::Sleep(d, ()) => {
-                    // Soft sleep — rest for up to d, wake early on notification.
+                    // Soft sleep — rest for up to d, wake early on a notifier.
+                    // Idle-only notifiers (pokers) are deliberately not raced.
                     current_pace = self.pacing.active_interval;
                     self.notify_listeners(|l| l.on_sleep(d));
                     tokio::select! {
@@ -738,6 +765,66 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
         // Total elapsed: ~50ms (cancel), well under 100ms of original sleep
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleep_ignores_idle_poker() {
+        // A retry-style Sleep (100ms) longer than the poker interval (10ms)
+        // must run to its full length: only Idle listens to the poker.
+        let cancel = CancellationToken::new();
+        let start_notify = Arc::new(Notify::new());
+        start_notify.notify_one(); // break the initial Idle
+        let action = MockAction::new(vec![
+            Ok(Directive::sleep(Duration::from_millis(100))),
+            Ok(Directive::idle()),
+        ]);
+        let count = action.call_count();
+        let (poke, _poker) = crate::poker(Duration::from_millis(10), cancel.clone());
+        let worker = WorkerBuilder::new("test", cancel.clone())
+            .pacing(zero_pacing())
+            .notifier(start_notify)
+            .idle_notifier(poke)
+            .build(action);
+        let handle = tokio::spawn(worker.run());
+
+        // Nine poker ticks into the sleep: still only the first pass.
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1, "poker cut the sleep short");
+
+        // The sleep ends on its own timer; the pass after it returns Idle,
+        // and the poker (its tick kept as a permit) wakes Idle at once.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            3,
+            "poker must still wake Idle"
+        );
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wakes_on_idle_notifier() {
+        let cancel = CancellationToken::new();
+        let idle_notify = Arc::new(Notify::new());
+        idle_notify.notify_one(); // break the initial Idle
+        let action = MockAction::new(vec![Ok(Directive::idle())]);
+        let count = action.call_count();
+        let worker = WorkerBuilder::new("test", cancel.clone())
+            .pacing(zero_pacing())
+            .idle_notifier(Arc::clone(&idle_notify))
+            .build(action);
+        let handle = tokio::spawn(worker.run());
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        idle_notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        handle.await.unwrap();
     }
 
     // ---- Multi-Notifier Tests ----

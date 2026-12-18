@@ -163,11 +163,17 @@ impl<'a> StartAttempts<'a> {
             match signed_in {
                 Ok(identity) => identities.push(Arc::new(identity)),
                 Err(error) => {
+                    let message = match error.kind {
+                        SignInFailure::Refused { .. } => {
+                            "worker service token refused by the identity provider"
+                        }
+                        _ => "worker sign-in failed",
+                    };
                     tracing::warn!(
                         tenant = %error.tenant_id,
                         client_id = %error.client_id,
                         kind = %error.kind,
-                        "worker service token refused by the identity provider"
+                        "{message}"
                     );
                     failures.push(error);
                 }

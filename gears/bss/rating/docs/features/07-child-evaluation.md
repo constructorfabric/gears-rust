@@ -435,7 +435,7 @@ The following sections keep the runtime procedures of these namespaces — their
                               if engine ≥ c.requested_engine and (not c.requested_rebind or b resolved
                                  at or after the latest pending rebind_as_of):
                                   UPDATE child SET requested_* = null
-                              wake += Outbox.enqueue(rating.rollup, fact_id)   -- Wake, fired after COMMIT
+                              wake += Outbox.enqueue(rating.rollup, fact_id)   -- Wake; in a toolkit transaction the commit fires it
   COMMIT ; ack
   ```
 

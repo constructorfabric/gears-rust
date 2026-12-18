@@ -11,6 +11,8 @@ use time::OffsetDateTime;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
+use super::profile::Candidate;
+
 /// The graph storage key of a node. The model never sees one; the planner
 /// maps its numbered values back to node keys and gives each new entity a new
 /// one.
@@ -263,6 +265,9 @@ pub struct Plan {
     /// without a profile yet.
     pub profile_version: Option<u64>,
     pub steps: Vec<Step>,
+    /// The candidates the profile holds once the plan is written, when the plan changes them; none leaves them as
+    /// they are.
+    pub candidates: Option<Vec<Candidate>>,
 }
 
 /// Where a text piece sits in a plan: the step, the property within it, and

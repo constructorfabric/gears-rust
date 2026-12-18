@@ -13,7 +13,6 @@ use account_management_sdk::idp_service_account::{
 };
 use secrecy::SecretString;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
@@ -25,7 +24,8 @@ use crate::domain::kc::client::KcAdminClient;
 use crate::domain::kc::factory::KeycloakAdminClientFactory;
 use crate::domain::kc::transport::truncate_2kb;
 use crate::domain::kc_provisioning::{
-    PROVISIONING_TENANT_ID_ATTR, ambiguous_from_kc_error, encode_component,
+    PROVISIONING_TENANT_ID_ATTR, ambiguous_from_kc_error, attach_default_client_scope,
+    encode_component, kc_json, list_client_scopes,
 };
 use crate::domain::ports::metrics::{
     FailureMetricsPort, FailureVariant, PluginOp, SaOp, SaOpMetricsPort,
@@ -67,34 +67,7 @@ pub fn validate_name(name: &str) -> Result<(), PluginError> {
     }
 }
 
-/// Decode a Keycloak JSON response body, mapping a non-2xx status →
-/// [`PluginError::KcRest`] (truncated + redacted body) and a decode failure →
-/// [`PluginError::KcRest`] carrying the serde message. Shared by the read
-/// helpers (`resolve_scopes` / `list_owned_reps` / `lookup_client` / `sa_user`)
-/// so the non-2xx + decode shape cannot drift between them.
-fn kc_json<T: DeserializeOwned>(
-    method: &'static str,
-    path_template: &'static str,
-    status: u16,
-    body: &str,
-) -> Result<T, PluginError> {
-    if !(200..=299).contains(&status) {
-        return Err(PluginError::KcRest {
-            method,
-            path_template: path_template.into(),
-            status: KcStatusKind::Http(status),
-            body_first_2kb: redact_secrets(&truncate_2kb(body)),
-        });
-    }
-    serde_json::from_str(body).map_err(|e| PluginError::KcRest {
-        method,
-        path_template: path_template.into(),
-        status: KcStatusKind::Http(status),
-        body_first_2kb: format!("json decode: {e}"),
-    })
-}
-
-// Field subset of Keycloak's `ClientRepresentation`, decoded by `kc_json` above.
+// Field subset of Keycloak's `ClientRepresentation`, decoded by `kc_json`.
 #[allow(unknown_lints, de0101_no_serde_in_contract)]
 #[domain_model]
 #[derive(Deserialize)]
@@ -116,15 +89,6 @@ struct SaClientRep {
 #[derive(Deserialize)]
 struct SecretRep {
     value: SecretString,
-}
-
-// Field subset of Keycloak's `ClientScopeRepresentation`; same as `SaClientRep`.
-#[allow(unknown_lints, de0101_no_serde_in_contract)]
-#[domain_model]
-#[derive(Deserialize)]
-struct ScopeRep {
-    id: Uuid,
-    name: String,
 }
 
 /// Return true when a KC attribute is exactly the expected scalar value.
@@ -324,23 +288,17 @@ impl ServiceAccountFacade {
             .await
             .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcSaAttrSet, e))?;
 
-        for (scope_name, scope_uuid) in &resolved_scopes {
-            let scope_name = scope_name.clone();
+        for (_, scope_uuid) in &resolved_scopes {
             let scope_uuid = *scope_uuid;
             self.kc_factory
-                .with_reactive_401_bootstrap(|bootstrap| {
-                    let client_id = client_id.clone();
-                    let scope_name = scope_name.clone();
-                    async move {
-                        self.attach_scope_by_uuid(
-                            &bootstrap,
-                            &client_id,
-                            client_uuid,
-                            scope_uuid,
-                            &scope_name,
-                        )
-                        .await
-                    }
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    attach_default_client_scope(
+                        &bootstrap,
+                        &self.admin_base(),
+                        client_uuid,
+                        scope_uuid,
+                    )
+                    .await
                 })
                 .await
                 .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcClientScopeAttach, e))?;
@@ -379,12 +337,7 @@ impl ServiceAccountFacade {
         bootstrap: &KcAdminClient,
         scope_names: &[String],
     ) -> Result<Vec<(String, Uuid)>, PluginError> {
-        let path_template = "/admin/realms/{realm}/client-scopes";
-        let list_url = format!("{}/client-scopes", self.admin_base());
-        let (status, body) = bootstrap
-            .raw_request("GET", &list_url, None, path_template)
-            .await?;
-        let scopes: Vec<ScopeRep> = kc_json("GET", path_template, status, &body)?;
+        let scopes = list_client_scopes(bootstrap, &self.admin_base()).await?;
         let mut resolved = Vec::with_capacity(scope_names.len());
         for name in scope_names {
             let uuid = scopes
@@ -683,50 +636,6 @@ impl ServiceAccountFacade {
             });
         }
         Ok(user_id)
-    }
-
-    /// Attach a pre-resolved scope uuid as a client default scope.
-    async fn attach_scope_by_uuid(
-        &self,
-        bootstrap: &KcAdminClient,
-        client_id: &str,
-        client_uuid: Uuid,
-        scope_uuid: Uuid,
-        scope_name: &str,
-    ) -> Result<(), PluginError> {
-        let put_url = format!(
-            "{}/clients/{client_uuid}/default-client-scopes/{scope_uuid}",
-            self.admin_base(),
-        );
-        let (status, body) = bootstrap
-            .raw_request(
-                "PUT",
-                &put_url,
-                None,
-                "/admin/realms/{realm}/clients/{uuid}/default-client-scopes/{scope}",
-            )
-            .await
-            .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcClientScopeAttach, e))?;
-        // Without this carve-out the wrapper would never see a 401.
-        if status == 401 {
-            return Err(PluginError::KcRest {
-                method: "PUT",
-                path_template: "/admin/realms/{realm}/clients/{uuid}/default-client-scopes/{scope}"
-                    .into(),
-                status: KcStatusKind::Http(401),
-                body_first_2kb: redact_secrets(&truncate_2kb(&body)),
-            });
-        }
-        if !(200..=299).contains(&status) {
-            return Err(PluginError::AmbiguousCreated {
-                stage: AmbiguousStage::KcClientScopeAttach,
-                detail: format!(
-                    "client '{client_id}': kc:PUT /admin/realms/{{realm}}/clients/{{uuid}}/default-client-scopes/{scope_name} -> {status}: {}",
-                    redact_secrets(&truncate_2kb(&body))
-                ),
-            });
-        }
-        Ok(())
     }
 
     /// `GET` or `POST` `.../clients/{uuid}/client-secret` → wrapped secret value.

@@ -77,26 +77,6 @@ its directory presence stays `Serving`. In-process, the `readiness` check on `/h
 `oop_child_failed`. The OoP `/readyz` body also carries `failed_children`, omitted when empty. Unresolved
 dependencies and draining still take precedence.
 
-### Amendment, 2026-12-13: readiness and order come from `#[toolkit::consumes]`
-
-Readiness gates on the consumed dependencies of the whole process, not on `deps`: the dependency of every
-`ConsumerRegistration` the runtime wires. `#[toolkit::consumes]` generates one for a gear, and a linked SDK can submit
-its own, as cluster-sdk does (`gears/system/cluster/cluster-sdk/src/wiring.rs`), so a gear can gain a readiness
-dependency without declaring it. The runtime already works this way (proxy-wiring phase,
-`libs/toolkit/src/runtime/host_runtime.rs`): a dependency bound to a remote client gates `/readyz` until the directory
-resolves it, and a co-located provider or a static address is resolved when it is wired. Where this ADR says `deps`
-for readiness, read these registrations; "remote consumed dependencies" below means their remote ones.
-
-Start-up order inside a process moves from `deps` to `#[toolkit::consumes]` edges and a soft `after`, and each
-consumer is wired right before its own `init`. The owner of that decision is the
-[contract-binding ADR-0004 amendment of 2026-12-13](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#amendment-2026-12-13-start-up-order-linking-and-client-entries); it is not implemented yet.
-
-Profile 2 spawn order: the host spawns its OoP children after its own start-up. It holds no registrations of the
-child gears, so it cannot compute a topological order for them. Children are spawned in a deterministic order,
-sorted by gear name; correctness does not depend on the order (eventual readiness). Today the order is the iteration
-order of the `gears` config map, a `HashMap` (`build_oop_spawn_options` in `libs/toolkit/src/bootstrap/run.rs`), and
-can change from run to run; #6285 step 2a makes it deterministic.
-
 ### Consequences
 
 * The ToolKit OoP runtime (`toolkit::bootstrap::oop`) must manage a background task that retries registration with Flight
@@ -110,8 +90,8 @@ can change from run to run; #6285 step 2a makes it deterministic.
   unset) is to multiplex probes on the main port — convenient for local dev, not recommended for production.
 * Liveness returns `200 OK` as soon as the HTTP server is listening (process is alive, not deadlocked).
 * **Readiness has four states** mapped to the gear lifecycle:
-    - **Starting** → `503` with body `{"state":"starting","unresolved_deps":[...]}`. Returned until all remote
-      consumed dependencies are resolved AND the gear's registered healthcheck reports it can serve (`Healthy`/`Degraded`).
+    - **Starting** → `503` with body `{"state":"starting","unresolved_deps":[...]}`. Returned until all `deps` are
+      resolved AND the gear's registered healthcheck reports it can serve (`Healthy`/`Degraded`).
     - **Ready** → `200` with body `{"state":"ready"}`. Gear is fully serving traffic.
     - **Degraded** → `200` with body `{"state":"degraded"}`. The gear's healthcheck returned
       `Degraded` (e.g. Redis down, but cache fallback is acceptable). Still serves traffic; operators read `/health`
@@ -147,9 +127,9 @@ can change from run to run; #6285 step 2a makes it deterministic.
   preparation window. Early probes prevent a normal GTS wait from exhausting the HTTP liveness window.
 * In Profile 1, topo-sort orders each startup group. Readiness also waits for the process's GTS preparation;
   it is not assumed to be satisfied merely because providers are in process.
-* In Profile 2 (Self-Hosted), Flight Control starts first, then spawns workers. Workers retry
-  registration until Flight Control is reachable (typically immediate since it starts first). Children are spawned
-  in gear-name order once #6285 step 2a lands (amendment of 2026-12-13); correctness does not depend on the order.
+* In Profile 2 (Self-Hosted), Flight Control starts first (it has no deps), then spawns workers. Workers retry
+  registration until Flight Control is reachable (typically immediate since it starts first). Deps resolve quickly
+  because the host can start workers in topo order, but correctness does not depend on this ordering.
 * Generated REST clients must handle `503` from not-yet-ready targets gracefully — retry with backoff, surface
   `ServiceUnavailable` to caller.
 
@@ -239,9 +219,9 @@ The OoP bootstrap (`toolkit::bootstrap::oop`) gains these framework-managed beha
 │     └─ on Flight Control restart: re-register            │
 │                                                          │
 │  3. Background: resolve_dependencies()                   │
-│     └─ for each remote dep without a static address:     │
+│     └─ for each dep in gear.deps:                        │
 │        └─ DirectoryService.ResolveRestService(dep)       │
-│        └─ on resolved: mark the dep resolved             │
+│        └─ on resolved: wire REST client into ClientHub   │
 │     └─ when all critical deps resolved: readyz = true    │
 │                                                          │
 │  4. Background: heartbeat (existing)                     │
@@ -296,17 +276,13 @@ The `503` status comes from `ready: false`.
 
 ### Interaction with Existing `deps` Macro
 
-As amended on 2026-12-13, readiness comes from `#[toolkit::consumes]`; `deps` only orders `init` inside a process
-until it is replaced:
+The `deps` field semantics expand per profile:
 
-| Profile                  | Start-up order inside a process                                | Readiness gating                         | Blocking?                                  |
-|--------------------------|----------------------------------------------------------------|------------------------------------------|--------------------------------------------|
-| Profile 1 (Embedded)     | Topo-sort: `deps` today, then `#[toolkit::consumes]` + `after` | Remote consumed deps only                | Yes (sequential, in-process)               |
-| Profile 2 (Self-Hosted)  | Same, per process; children spawned sorted by gear name        | Remote consumed deps                     | No (eventual)                              |
-| Profile 3 (K8s Native)   | Same, per process                                              | Remote consumed deps                     | No (eventual, k8s schedules independently) |
-
-Remote consumed deps are process-wide and include registrations a linked SDK submits, such as cluster-sdk's. One with a
-static address is resolved when it is wired.
+| Profile                  | `deps` used for                              | Blocking?                                  |
+|--------------------------|----------------------------------------------|--------------------------------------------|
+| Profile 1 (Embedded)     | Topo-sort startup order                      | Yes (sequential, in-process)               |
+| Profile 2 (Self-Hosted) | Readiness gating + topo-hint for spawn order | No (eventual, spawn order is best-effort)  |
+| Profile 3 (K8s Native)   | Readiness gating only                        | No (eventual, k8s schedules independently) |
 
 The GTS admission barrier applies in every profile; publication failure exits after cleanup.
 
@@ -324,3 +300,7 @@ This decision directly addresses the following requirements or design elements:
 * `cpt-cf-component-oop-bootstrap` — The OoP bootstrap component implements all retry, registration, and probe logic.
 * `cpt-cf-component-k8s-packaging` — Helm charts configure probes to `/healthz` and `/readyz` via `toolkit-common`library
   chart.
+
+## Proposed clarification of 2026-12-18
+
+Under the [proposed amendment to ADR-0004](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), the readiness inputs in this decision are required consumed contracts. References to `gear.deps` in the historical sequence describe the legacy model. Acquiring a handle does not mark its provider ready. Bindings introduce no additional spawn or drain order. Start listeners before waiting for joint readiness.

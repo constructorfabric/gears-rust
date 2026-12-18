@@ -140,6 +140,15 @@ impl Planner {
         }
     }
 
+    /// The catalog of the person `key`, for the steps after planning.
+    ///
+    /// # Errors
+    ///
+    /// The drop reason when the person's schema cannot be read.
+    pub async fn catalog_for(&self, key: SubjectKey) -> Result<Arc<Catalog>, DropReason> {
+        self.catalog_of(key).await.map_err(Failure::reason)
+    }
+
     /// The plan for `record` over `profile`. `None` means the record was dropped, and its drop event has been sent.
     ///
     /// @cpt-dod:cpt-cf-construct-dod-planner-loop:p1
