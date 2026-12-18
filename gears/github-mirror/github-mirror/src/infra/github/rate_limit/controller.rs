@@ -59,6 +59,9 @@ struct Inner {
     /// When [`Inner::authoritative`] was captured (for the [`PROBE_COOLDOWN`]).
     authoritative_at: Option<Instant>,
     answers: VecDeque<(Instant, Duration)>,
+    /// The quickest answer seen, about the network's round trip: taken off
+    /// every answer, so the budget counts GitHub's own time.
+    fastest_answer: Option<Duration>,
 }
 
 impl Default for Inner {
@@ -73,6 +76,7 @@ impl Default for Inner {
             authoritative: None,
             authoritative_at: None,
             answers: VecDeque::new(),
+            fastest_answer: None,
         }
     }
 }
@@ -474,14 +478,15 @@ impl RateLimitController {
         true
     }
 
-    /// Charge `took`, the time GitHub spent answering one request, to the
-    /// token's answer-time budget.
+    /// Charge `took`, the time one request waited for its answer, to the
+    /// token's answer-time budget, less the quickest answer seen: that much
+    /// is the network's round trip, not time GitHub spent.
     pub async fn record_answer_time(&self, took: Duration) {
-        self.inner
-            .lock()
-            .await
-            .answers
-            .push_back((Instant::now(), took));
+        let mut g = self.inner.lock().await;
+        let fastest = g.fastest_answer.map_or(took, |fastest| fastest.min(took));
+        g.fastest_answer = Some(fastest);
+        g.answers
+            .push_back((Instant::now(), took.saturating_sub(fastest)));
     }
 
     /// Wait until the answer time spent in the last 60 s leaves room for
@@ -944,6 +949,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_network_round_trip_is_not_charged_to_the_budget() {
+        let ctrl = RateLimitController::new();
+        ctrl.record_answer_time(Duration::from_millis(150)).await;
+        for _ in 0..200 {
+            ctrl.record_answer_time(Duration::from_millis(450)).await;
+        }
+        assert_eq!(
+            ctrl.answer_room_wait(1).await,
+            None,
+            "200 answers of 450 ms over a 150 ms round trip charge 60 s, not 90 s"
+        );
+    }
+
+    #[tokio::test]
     async fn answers_older_than_the_window_are_dropped() {
         let ctrl = RateLimitController::new();
         answered(
@@ -960,9 +979,13 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_answer_counts_toward_the_budget() {
         let ctrl = RateLimitController::new();
+        ctrl.record_answer_time(Duration::from_millis(100)).await;
         for _ in 0..57 {
-            ctrl.record_answer_time(Duration::from_millis(1_500)).await;
+            ctrl.record_answer_time(Duration::from_millis(1_600)).await;
         }
-        assert!(ctrl.answer_room_wait(1).await.is_some());
+        assert!(
+            ctrl.answer_room_wait(1).await.is_some(),
+            "57 answers of 1.6 s over a 100 ms round trip charge 85.5 s"
+        );
     }
 }

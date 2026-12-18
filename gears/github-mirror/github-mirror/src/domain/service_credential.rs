@@ -98,7 +98,8 @@ impl Service {
 
     /// The session Discovery writes once it has read the repository: the
     /// repository id, and the binding of a candidate key, so later syncs keep
-    /// using it; `None` without a session.
+    /// using it; `None` without a session. Written in the session scope, the
+    /// one `start_session` wrote the same row in.
     ///
     /// # Errors
     /// `Forbidden` and the like when the caller may not write the session.
@@ -113,7 +114,7 @@ impl Service {
         };
         Ok(Some(JobSession {
             sync_sessions: Arc::clone(&self.sync_sessions),
-            scope: self.repo_status_scope(ctx, actions::UPSERT).await?,
+            scope: self.session_scope(ctx, actions::UPSERT).await?,
             session_id,
             binds_credential: credential_key_is_candidate,
         }))
