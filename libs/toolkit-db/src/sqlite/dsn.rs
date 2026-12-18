@@ -21,8 +21,11 @@ use std::path::Path;
 /// bootstrap config. The triple-slash `sqlite:///W:/x` form is avoided because `sqlx` keeps
 /// the leading slash and would open `/W:/x`. UNC paths (`\\srv\share\x`, also verbatim
 /// `\\?\UNC\...`) become `sqlite:////srv/share/x`, which `sqlx` trims to `//srv/share/x`.
-/// `sqlx` percent-decodes the path, so on Windows a literal `%` is written as `%25` and
-/// `a%20b.db` still opens `a%20b.db`, not `a b.db`.
+///
+/// `sqlx` splits the DSN at the first `?` and percent-decodes the path, so on every platform
+/// `%`, `?` and `#` in the path are written as `%25`, `%3F` and `%23`: `a%20b.db` still opens
+/// `a%20b.db`, and a `?` in a directory name does not start the query. A path that is not
+/// valid UTF-8 is converted lossily, as [`Path::display`] does.
 #[must_use]
 pub fn sqlite_file_dsn(path: &Path) -> String {
     file_dsn(&path.display().to_string(), cfg!(windows))
@@ -30,7 +33,7 @@ pub fn sqlite_file_dsn(path: &Path) -> String {
 
 fn file_dsn(s: &str, windows: bool) -> String {
     if !windows {
-        return format!("sqlite://{s}");
+        return format!("sqlite://{}", escape_path(s));
     }
 
     let native = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -40,13 +43,20 @@ fn file_dsn(s: &str, windows: bool) -> String {
     } else {
         s.to_owned()
     };
-    let p = native.replace('%', "%25").replace('\\', "/");
+    let p = escape_path(&native).replace('\\', "/");
 
     if p.starts_with("//") {
         format!("sqlite://{p}")
     } else {
         format!("sqlite:{p}")
     }
+}
+
+/// Escape the characters `sqlx` would otherwise read as DSN syntax in a path.
+fn escape_path(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23")
 }
 
 /// Split a `SQLite` DSN into its database part and its query part.
@@ -357,14 +367,44 @@ mod tests {
     }
 
     #[test]
-    fn a_percent_in_a_windows_file_name_survives_sqlx_decoding() {
+    fn dsn_syntax_characters_in_a_file_name_survive_sqlx_parsing() {
         use std::str::FromStr;
 
-        let dsn = file_dsn(r"W:\tmp\a%20b.db", true);
-        assert_eq!(dsn, "sqlite:W:/tmp/a%2520b.db");
-        assert!(url::Url::parse(&format!("{dsn}?mode=rwc")).is_ok());
-        let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("{dsn}?mode=rwc"))
-            .expect("sqlx accepts the DSN");
-        assert_eq!(opts.get_filename(), Path::new("W:/tmp/a%20b.db"));
+        let cases = [
+            (
+                r"W:\tmp\a%20b.db",
+                true,
+                "sqlite:W:/tmp/a%2520b.db",
+                "W:/tmp/a%20b.db",
+            ),
+            (r"W:\t#1\a.db", true, "sqlite:W:/t%231/a.db", "W:/t#1/a.db"),
+            (
+                "/tmp/a%20b.db",
+                false,
+                "sqlite:///tmp/a%2520b.db",
+                "/tmp/a%20b.db",
+            ),
+            (
+                "/tmp/q?x/a.db",
+                false,
+                "sqlite:///tmp/q%3Fx/a.db",
+                "/tmp/q?x/a.db",
+            ),
+            (
+                "/tmp/t#1/a.db",
+                false,
+                "sqlite:///tmp/t%231/a.db",
+                "/tmp/t#1/a.db",
+            ),
+        ];
+        for (input, windows, dsn, file) in cases {
+            let got = file_dsn(input, windows);
+            assert_eq!(got, dsn, "input {input:?} windows={windows}");
+            let full = format!("{got}?mode=rwc");
+            assert!(url::Url::parse(&full).is_ok(), "{full}");
+            let opts =
+                sqlx::sqlite::SqliteConnectOptions::from_str(&full).expect("sqlx accepts the DSN");
+            assert_eq!(opts.get_filename(), Path::new(file), "{full}");
+        }
     }
 }
