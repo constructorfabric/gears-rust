@@ -582,6 +582,76 @@ mod discovery_tests {
         assert!(is_internal(&error), "{error:?}");
     }
 
+    /// Discover over the platform REST client. Only a throttling response with
+    /// a retry hint qualifies as an outage under the discovery policy.
+    #[tokio::test]
+    async fn remote_registry_failures_during_model_policy_discovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use toolkit::contract_support::runtime::config::{ClientConfig, RetryConfig};
+        use types_registry_sdk::{PLATFORM_BASE_PATH, PlatformTypesRegistryApiRestClient};
+
+        for (status, hint, expected) in [
+            (StatusCode::TOO_MANY_REQUESTS, Some("7"), 503),
+            (StatusCode::TOO_MANY_REQUESTS, None, 500),
+            (StatusCode::GATEWAY_TIMEOUT, None, 503),
+        ] {
+            let called = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&called);
+            let registry = Router::new().route(
+                &format!("{PLATFORM_BASE_PATH}/entities"),
+                axum::routing::get(move || async move {
+                    seen.store(true, Ordering::Relaxed);
+                    let mut headers = HeaderMap::new();
+                    if let Some(seconds) = hint {
+                        headers.insert(header::RETRY_AFTER, seconds.parse().unwrap());
+                    }
+                    (status, headers, "private gateway detail")
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = ClientConfig::new(format!("http://{}", listener.local_addr().unwrap()))
+                .with_require_tls(false)
+                .with_retry(RetryConfig::off());
+            let server =
+                tokio::spawn(async move { axum::serve(listener, registry).await.unwrap() });
+            let hub = Arc::new(ClientHub::new());
+            let client = PlatformTypesRegistryApiRestClient::new(config).unwrap();
+            hub.register::<dyn PlatformTypesRegistryApi>(Arc::new(client));
+            let gateway = ModelPolicyGateway::new(hub, "acme".to_owned());
+
+            let error = gateway
+                .get_policy_plugin()
+                .await
+                .err()
+                .expect("listing failed");
+            server.abort();
+            assert!(
+                called.load(Ordering::Relaxed),
+                "expected a platform listing"
+            );
+            let problem = Problem::from(CanonicalError::from(error));
+            assert_eq!(
+                problem.status,
+                Some(expected),
+                "gateway {status}, hint {hint:?}: {problem:?}"
+            );
+            if expected == 503 {
+                // Mini-chat advertises its own retry delay.
+                assert_eq!(problem.context["retry_after_seconds"], 5);
+            } else {
+                assert!(problem.context.get("retry_after_seconds").is_none());
+            }
+            assert!(
+                !serde_json::to_string(&problem)
+                    .unwrap()
+                    .contains("private gateway detail")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_registry_outage_is_unavailable_and_not_cached() {
         let hub = Arc::new(ClientHub::new());
