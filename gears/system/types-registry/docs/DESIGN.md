@@ -57,7 +57,7 @@ Registration and deletion use one asynchronous read/reconcile/conditional-write 
 | `cpt-cf-types-registry-fr-gts-validation` | All GTS semantics come from `gts-rust`; the managed profile adds Draft-07 and identifier restrictions, while federation does not reinterpret source content. See §2.2, *Admission Pipeline*, and *Compatibility & Evolution Policy* in §3.2. |
 | `cpt-cf-types-registry-fr-ref-tracking` | Flat managed dependency edges for derivation, `$ref`, and Instance-to-schema relationships; used for deletion safety and impact analysis. An entity reference (`x-gts-type-ref` / `x-gts-instance-ref`) creates no edge. See *Dependency Graph & Deletion Safety* in §3.2. |
 | `cpt-cf-types-registry-fr-type-query-assistance` | Exact managed matching in SQL over stored parsed segments, GTS matcher confirmation of external results, source-major federation, and a bounded complete Registry Reference set. See *Query Assistance & Discovery* in §3.2. |
-| `cpt-cf-types-registry-fr-tenant-ownership` | Global or tenant ownership stored on each Managed Entity; tenant visibility follows the directed descendant relation, computed from the subject tenant; `read`/`list` decisions narrow its tenant-owned part by ownership constraints, never widen it; confirmed global-only lookups need no registry decision. A denied `read` produces a miss for each affected key. A denied `list` stops discovery. See *Visibility Resolver* and *Read authorization* in §3.2. |
+| `cpt-cf-types-registry-fr-tenant-ownership` | Global or tenant ownership stored on each Managed Entity; tenant visibility follows the directed descendant relation, computed from the subject tenant; `read`/`list` decisions narrow its tenant-owned part by ownership constraints, never widen it; confirmed global-only lookups need no registry decision. Under the proposed ADR-0009 exception, a denied `read` produces a miss for each affected key. A denied `list` stops discovery. See *Visibility Resolver* and *Read authorization* in §3.2. |
 | `cpt-cf-types-registry-fr-registration-authority` | Global writes use `PlatformSecurityContext`; tenant creation requires a Region grant per identifier. Tenant revisions and deletions require the corresponding action and a matching owner per target. See *Tenant-plane authorization* and *Platform-plane authorization* in §3.2. |
 | `cpt-cf-types-registry-fr-registration-policy` | Closed-by-default creation policy over admitted vendors and tenant ownership, resolved exact-then-longest per parameter before authorization. See *Registration policy* in §3.2. |
 | `cpt-cf-types-registry-fr-tenant-availability` | Registry-computed verdict from entity state and the Context Tenant's ancestor chain; P1 requires no dependency-closure traversal. See *Availability Evaluator* in §3.2. |
@@ -713,7 +713,9 @@ The block is schematic over logical values; `database.sql` encodes the scope as 
 
 Excluded, invisible and unissued keys all return `not_found`, preserving the four `EntityLookup` states. Even a 500-key `batchGet`, a batch resolution or a discovery page costs at most one registry evaluation (`cpt-cf-types-registry-nfr-lookup-latency`). Managed discovery filters before the page limit, keeping pages full. Federated results pass the same checks in memory before exposure and may yield short pages.
 
-**Keyed reads.** Under the proposed ADR-0009 exception, an explicit registry `read` denial (`AccessDenial::Pdp`) or a valid scope matching nothing (`ScopeMatchesNothing`) stops access to tenant-owned entries. Skip the tenant query and discard any prefetched tenant data. Return the ordinary missing-key response for tenant-owned and unresolved keys, regardless of lifecycle, key spelling or conditional headers. An exact GET returns `404` with the same error body as an absent key. Both batch methods return `200` with per-key `not_found` and retain eligible global results. Never return an identity, `ETag`, `304`, `unchanged` or denial reason for a hidden key.
+**Keyed reads.** An explicit registry `read` denial (`AccessDenial::Pdp`) or an empty compiled scope (`ScopeMatchesNothing`) stops access to tenant-owned entries. Skip the tenant query and discard any prefetched tenant data. Until the ADR-0009 exception is approved, the platform default for either denial is `403` for the whole request.
+
+**Proposed exception pending [#6776](https://github.com/constructorfabric/gears-rust/issues/6776).** Under this proposal, return the ordinary missing-key response for tenant-owned and unresolved keys, regardless of lifecycle, key spelling or conditional headers. An exact GET returns `404` with the same error body as an absent key. Both batch methods return `200` with per-key `not_found` and retain eligible global results. Never return an identity, `ETag`, `304`, `unchanged` or denial reason for a hidden key.
 
 **Other outcomes.** A denied `list` stops discovery with `403`. If a required decision is unavailable and no valid cached decision exists, fail the whole request with `503`. Missing or empty outer constraints on an allow remain a compilation failure (`500`). Neither error returns partial results. Apply the [platform PEP rules](../../../../docs/arch/authorization/DESIGN.md#pep-enforcement) to malformed responses. Per-key source failures retain their separate batch semantics.
 
@@ -747,7 +749,7 @@ Five Instances of `gts.cf.toolkit.authz.permission.v1~`, submitted through the s
 | `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_read.v1` | `read` | once if any key is tenant-owned or unresolved, skipped for confirmed global-only requests |
 | `gts.cf.toolkit.authz.permission.v1~cf.types_registry._.entity_list.v1` | `list` | once per request, constraints over ownership, Region-free in P1 |
 
-P1 read grants constrain ownership. The release gives every authenticated tenant subject baseline `read` and `list` grants with `eq(ownership_scope, TENANT)`, so a gear expanding a type filter sees the user's visible subtree. Effective policy **replaces** this baseline. A subject limited to its own contracts receives only `eq(owner_tenant_id, <its tenant>)`. For global-only discovery the PDP permits `list` with a constraint matching no tenant rows, such as `eq(ownership_scope, GLOBAL)`. A `read` denial yields missing tenant keys as described in *Read authorization*. Unioning either restriction with the baseline would restore the full visible subtree. The baseline depends on the deferred binding in §4.
+P1 read grants constrain ownership. The release gives every authenticated tenant subject baseline `read` and `list` grants with `eq(ownership_scope, TENANT)`, so a gear expanding a type filter sees the user's visible subtree. Effective policy **replaces** this baseline. A subject limited to its own contracts receives only `eq(owner_tenant_id, <its tenant>)`. For global-only discovery the PDP permits `list` with a constraint matching no tenant rows, such as `eq(ownership_scope, GLOBAL)`. The proposed ADR-0009 exception for `read` denials is described in *Read authorization*. Unioning either restriction with the baseline would restore the full visible subtree. The baseline depends on the deferred binding in §4.
 
 Three absences are deliberate. `purge` has no permission because the grant-free platform plane gates it by deployment policy (ADR-0013). `GET /operations/{operation_id}` has none because it returns a request receipt rather than entity state, and its idempotency scope already binds plane, owning tenant, and principal more tightly than a grant would — the enforcer governs the entity-state reads above, not this receipt. Derivation has none because it is a `create` of the derived candidate, bounded by registration policy.
 
@@ -1784,7 +1786,7 @@ Exact reads return deleted entities as deleted/unavailable rather than conflatin
 
 `gts_id`, `gts_uuid`, `kind`, `lifecycle_status` and `ownership` are mandatory on every returned entity, outside `$select` — like the freshness validator below. A projection that names only `content` still identifies the entity, says whether it is a Type Schema or an Instance, carries its status, and says whether it is global — which lets a client cache serve global entities to every authenticated reader (*The client-side cache*) — so a caller selecting documents knows which of them apply and can tell a retired contract from an active one; absence is already `404`/`not_found`.
 
-A key excluded by visibility, a registry `read` denial or the permitted scope is indistinguishable from an absent one. Confirmed global-only lookups need no registry decision.
+A key excluded by visibility or the permitted scope is indistinguishable from an absent one. ADR-0009 proposes the same response for a registry `read` denial. Confirmed global-only lookups need no registry decision.
 
 ##### Field selection
 
@@ -2251,7 +2253,7 @@ sequenceDiagram
             break required decision unavailable
                 A-->>C: Fail the whole request (503)
             end
-            Note over A: Denied read yields missing tenant keys only. Write authorization is independent.
+            Note over A: Proposed ADR-0009 exception: denied read yields missing tenant keys.<br/>Write authorization is independent.
         end
     end
     A->>D: Read identity + current projections under visibility rules
@@ -2357,7 +2359,7 @@ sequenceDiagram
             break required decision unavailable
                 A-->>C: Fail the entire request (503)
             end
-            Note over A: On read denial skip tenant access, retain global hits<br/>and report denied and unresolved keys as missing
+            Note over A: Proposed ADR-0009 exception: on read denial skip tenant access,<br/>retain global hits and report denied and unresolved keys as missing
         end
         A->>T: Subject ancestor chain (Ignore)
     end

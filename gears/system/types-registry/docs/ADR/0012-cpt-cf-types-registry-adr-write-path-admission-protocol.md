@@ -134,7 +134,7 @@ A new registration request has exactly one successful acceptance result: `202 Ac
 
 A synchronous `200 OK / unchanged` acceptance for an all-equal batch is not offered either — see *Sub-choices within the selected option*, below.
 
-An all-equal batch is reachable: content identical to what was just read satisfies `match_resource_version(v)` without another writer. It is a redundant submission, not a race the server must resolve.
+An all-equal batch can satisfy `match_resource_version(v)` without a concurrent write. With publisher ordering enabled, platform publishers submit equal content to confirm the publisher stamp.
 
 The preconditions rule out the raced form:
 
@@ -146,7 +146,7 @@ The preconditions rule out the raced form:
   content write advances an active entity's version, even if that write
   makes the content equal. A tombstone instead yields `entity_deleted`.
 
-`unchanged` is therefore a **guarantee** rather than an acceptance path: a redundant submission creates no revision and no `resource_version` increment. The operation's per-candidate result records that outcome.
+The worker records `unchanged` as a per-candidate result. It guarantees that the update creates no revision and leaves `resource_version` intact, even when it advances the publisher stamp.
 
 The acceptance transaction stores the operation and its candidates and enqueues the operation UUID through the ToolKit transactional outbox. Request identity and workflow state are one record. A separate request record would exist only to hold a synchronous no-op receipt, and with no such path there is no request without an operation. The operation carries the scoped `Idempotency-Key`, its fingerprint, the plane, and the principal. The outbox owns leases, retry, duplicate delivery, and dead letters; the operation owns client-visible progress. A worker performs checks outside a long transaction and commits bounded admission units in short transactions.
 
@@ -244,7 +244,7 @@ Each exact candidate GTS Identifier has one result with status `pending`, `runni
 
 * deletion is a lifecycle transition with no redundant branch;
 * creation declares `must_not_exist`, which fails once the entity exists;
-* only a candidate carrying the `resource_version` it read can be proved redundant.
+* only an update matching the current `resource_version` can confirm equal content.
 
 The database enforces the first two restrictions.
 
@@ -333,7 +333,7 @@ Types Registry provides a closed in-process validator for these platform-defined
 ### Consequences
 
 * Real registration work always costs at least acceptance plus operation polling; the SDK hides that loop for callers that want a terminal result.
-* Every accepted POST costs an operation, its candidate rows, an outbox message, and a poll. The startup helper avoids the POST entirely, so no correct path pays this.
+* Every accepted POST costs an operation, its candidate rows, an outbox message, and a poll. Before publisher ordering, the startup helper skips the POST when all definitions match. With ordering enabled, platform reconciliation pays this cost even for equal definitions to confirm the publisher stamp.
 * Request identity needs no storage of its own: the operation is the receipt, so replay and conflict semantics cost one unique constraint rather than a second table and a second insert per write.
 * The content-equality rule is implemented once, in the worker, instead of also as a whole-batch predicate under a row lock in the request handler.
 * Clients distinguish request retry from a new reconciliation attempt. Reusing a completed key does not ask the server to compare against today's state.
@@ -347,7 +347,7 @@ Types Registry provides a closed in-process validator for these platform-defined
 This decision is confirmed when:
 
 * every accepted request returns `202` with an operation UUID without waiting for admission, and no successful acceptance has any other shape;
-* an all-equal request is accepted as an ordinary operation whose candidates all terminate `unchanged`, and no storage path produces a request record without an operation;
+* an all-equal update batch is accepted as an ordinary operation. Each candidate that passes all admission checks, including publisher ordering when enabled, terminates `unchanged`. No storage path produces a request record without an operation;
 * a matching key replay returns the same operation even after another request changes current state;
 * the same scoped key with another fingerprint is rejected;
 * two callers on different planes may use the same key value without collision, and so may two principals in one tenant;
@@ -400,15 +400,14 @@ This decision is confirmed when:
 * Good, because a redundant raw POST terminates in one round trip.
 * Bad, because strict replay of the no-op requires a separate durable receipt, and therefore a second table holding the optional half of a one-to-one relation.
 * Bad, because the whole-batch equality predicate duplicates, under a row lock in the request handler, a rule the worker already applies per candidate.
-* Bad, because the state it optimizes is reached only by a caller that reconciled and submitted anyway, and such a caller would not have sent the request.
+* Bad, because content equality alone cannot establish whether a platform publisher may advance the stamp or must receive `superseded`.
 
 ### Always asynchronous with no synchronous no-op path
 
 * Good, because no successful acceptance has a second shape, so the response depends on nothing at all.
 * Good, because request identity and workflow state collapse into one record, sparing a table, a foreign key, an insert per write, and a `disposition` discriminator.
 * Good, because the content-equality rule has exactly one implementation and no row-locked snapshot read remains on the acceptance path.
-* Bad, because a redundant submission now costs an operation, its rows, an outbox message, and a poll.
-* Bad, because `unchanged` appears in both vocabularies while being unreachable for a correct caller, which reads as dead vocabulary until explained.
+* Bad, because even a batch that only confirms publisher stamps costs an operation, its rows, an outbox message, and a poll.
 
 ### All-or-nothing batch
 
@@ -430,7 +429,7 @@ This decision is confirmed when:
 
 Alternatives considered while shaping the option above, recorded here rather than in *Decision Outcome*, which states what was chosen.
 
-A synchronous `200 OK / unchanged` acceptance for an all-equal batch is not offered either, and the reason is not economy of response shapes. The state such a path would optimize is reached only by a caller that read current state, compared it, found equality, and submitted anyway — which is a caller defect rather than a workflow, since a caller that reconciled sends no POST at all. The optimization belongs there, where it costs nothing, and §Startup places it there.
+A synchronous `200 OK / unchanged` shortcut would bypass the worker's admission checks. Before publisher ordering, startup reconciliation can skip an all-equal batch locally. With ordering enabled, even identical content can advance the publisher stamp or fail as `superseded`. The worker decides each outcome under the write-order claim.
 
 It is a mode rather than a separate validation operation for one reason. A separate operation is a second implementation of the ordered check sequence, and the two drift; a drifted check that passes before deployment and fails at admission is the exact failure a pre-deployment gate exists to prevent. As a mode it is the same code path with the commit suppressed, so drift is not merely discouraged but unrepresentable. It is consequently orthogonal to `kind` rather than three further values in it.
 
@@ -442,7 +441,7 @@ It is a mode rather than a separate validation operation for one reason. A separ
 
 Per-candidate outcomes keep “some candidates were rejected” distinct from “the worker gave up,” which a merged operation outcome would obscure.
 
-The governing rule is: **status distinguishes effects; reason distinguishes causes**. `succeeded` changed the entity, through a revision or a lifecycle transition. `unchanged` proved the submission redundant and changed nothing. All failed ways of producing nothing differ only by reason.
+Outside Dry Run, `succeeded` records a revision or a lifecycle transition. `unchanged` confirms equal authored content and may advance only the publisher stamp. A `failed` item changes nothing and carries the reason.
 
 ## More Information
 
