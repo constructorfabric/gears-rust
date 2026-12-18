@@ -519,6 +519,18 @@ pub struct OperationSpec {
 }
 
 impl OperationSpec {
+    /// Whether this route is for other processes rather than external clients
+    /// (ADR-0013 `cpt-cf-adr-encryption-between-processes`, "Flight Control
+    /// internal listener"): a route that is not [`exposed`](Self::exposed),
+    /// which includes every platform-plane route, since platform
+    /// authentication suppresses exposure. A REST host with an internal
+    /// listener serves internal routes there; external clients reach only
+    /// exposed routes through the edge.
+    #[must_use]
+    pub fn is_internal(&self) -> bool {
+        !self.exposed || self.auth == RouteAuth::Platform
+    }
+
     /// Replace a response with the same status and content type while retaining
     /// headers that were already declared for that response. The declared
     /// response becomes the most recent response so subsequent headers attach

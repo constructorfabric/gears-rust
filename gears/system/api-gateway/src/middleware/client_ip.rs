@@ -31,8 +31,13 @@ use toolkit::http::ClientIp;
 /// in order. An entry that is not valid UTF-8 is unparseable but keeps its
 /// position. More than one `X-Real-IP` line is ambiguous (the client may have
 /// sent one of them) and is ignored, as is a non-UTF-8 one.
+///
+/// On the internal listener the peer address is always used, whatever
+/// `trusted_proxy_hops` says.
 pub(crate) fn resolve(req: &Request, trusted_proxy_hops: usize) -> Option<IpAddr> {
-    if trusted_proxy_hops == 0 {
+    // `trusted_proxy_hops` counts the proxies in front of the edge; callers
+    // reach the internal listener directly (ADR-0013), so there it is 0.
+    if trusted_proxy_hops == 0 || crate::internal_listener::arrived_internal(req) {
         return peer_ip(req);
     }
     let headers = req.headers();
@@ -106,6 +111,25 @@ mod tests {
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
     use tower::ServiceExt;
+
+    /// On the internal listener the peer address is used whatever
+    /// `trusted_proxy_hops` says (ADR-0013): no proxy stands in front of it.
+    #[test]
+    fn the_internal_listener_uses_the_peer_address() {
+        let mut req = Request::builder()
+            .uri("/")
+            .header("x-forwarded-for", "203.0.113.7")
+            .header("x-real-ip", "203.0.113.8")
+            .body(Body::empty())
+            .unwrap();
+        let peer: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        assert_eq!(resolve(&req, 1), Some("203.0.113.7".parse().unwrap()));
+        req.extensions_mut()
+            .insert(crate::internal_listener::ListenerSurface::Internal);
+        assert_eq!(resolve(&req, 1), Some(peer.ip()));
+        assert_eq!(resolve(&req, 2), Some(peer.ip()));
+    }
 
     /// What a handler behind the middleware sees.
     async fn seen(trusted_proxy_hops: usize, req: Request) -> String {

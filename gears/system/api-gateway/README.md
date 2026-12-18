@@ -26,6 +26,75 @@ gears:
         # max_request_timeout: 2m   # optional upper bound for route declarations
 ```
 
+### Internal listener (Flight Control)
+
+In Flight Control the gateway can serve the routes other processes call on a
+second listener, so that listener can require client certificates while the
+edge listener (`bind_addr`) keeps serving external clients and the kubelet
+probes ([ADR-0013](../../../docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md),
+"Flight Control internal listener").
+
+```yaml
+gears:
+  api-gateway:
+    config:
+      bind_addr: "0.0.0.0:8080"              # edge listener, unchanged
+      internal_bind_addr: "0.0.0.0:8443"     # internal listener
+      internal_advertise_uri: "https://flight-control-internal.gears.svc.cluster.local:8443"
+      internal_tls:                          # same shape as oop_http.tls
+        bundle: internal                     # a name from tls.bundles
+        client_auth: required                # none | optional | required
+      internal_routes_on_edge: true          # default; the secure profile sets false
+```
+
+- **Internal routes** are the operations that are not exposed
+  (`OperationSpec::is_internal`: no `.exposed()`, and every
+  `.platform_authenticated()` route), such as the types-registry routes and
+  the REST projection of a co-hosted authz-resolver. In Flight Control this
+  includes `/service-discovery/v1/gears`, which the edge stops serving with
+  `internal_routes_on_edge: false`. The internal listener serves only these:
+  `/docs`, `/openapi.json`, the health probes, exposed routes and the reverse
+  proxy answer 404 there. During start-up it answers a route that is not
+  attached yet with the same retryable `503` starting response as the edge.
+- Both listeners serve one router with one middleware stack, so an internal
+  route has the same tenant and platform auth layers on either listener; a
+  client certificate is not a platform identity. A refused route gets the
+  same answer as a path that matches no route (404, or `503` during
+  start-up), with or without credentials, so the answer itself does not
+  tell a refused route from an unknown path; it passes the access log and
+  metrics. This hides nothing that is secret: the edge `/openapi.json` and
+  `/docs` list every registered operation, internal ones included, whatever
+  `internal_routes_on_edge` says. On the
+  edge this means that with `internal_routes_on_edge: false` an unknown path
+  is a 404 before authentication. Known gap: with `gateway_proxy` enabled
+  (as in the Flight Control chart), unknown paths on the edge still go
+  through authentication to the proxy, so any caller can tell a refused route
+  from an unknown path there: by status without credentials (404 against
+  401), by the problem detail with them ("Not Found" against the proxy's "no
+  upstream route registered").
+- `trusted_proxy_hops` applies to the edge only: on the internal listener the
+  client address (`ClientIp`, IP throttling keys) is the peer address, and
+  forwarding headers are ignored.
+- The edge keeps serving the internal routes by default, so workers with a
+  static edge endpoint keep working during the rollout. With
+  `internal_routes_on_edge: false` the edge answers 404 for them, before auth.
+- The service directory advertises `internal_advertise_uri` for the gears the
+  gateway hosts, in place of `advertise_uri`. Unset, it is derived from the
+  bound address and `prefix_path`, `https` when `internal_tls` is set. An
+  unspecified `internal_bind_addr` (`0.0.0.0`, `::`) without it is a start-up
+  error.
+- `internal_advertise_uri` follows the rules of `oop_http.advertise_uri`: an
+  `http` URI with `internal_tls` is refused; under
+  `tls.between_processes: native` the listener needs `internal_tls` unless it
+  is bound to loopback, a non-loopback advertised URI must be `https`, and a
+  non-loopback bind needs an explicit URI whose host a certificate SAN names.
+  Under `native`, every process that runs api-gateway needs
+  `internal_bind_addr`.
+- `internal_advertise_uri`, `internal_tls` and `internal_routes_on_edge: false`
+  without `internal_bind_addr` are start-up errors.
+- TLS handshake failures are audited and counted with
+  `listener = "api_gateway_internal"`.
+
 ### Request timeout
 
 `defaults.request_timeout` is the deadline for a handler to produce a response,
