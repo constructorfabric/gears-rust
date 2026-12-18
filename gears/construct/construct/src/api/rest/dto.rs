@@ -189,7 +189,7 @@ pub enum ManageOutcomeDto {
 #[toolkit_macros::api_dto(response)]
 pub struct ManageFactsResponse {
     pub outcome: ManageOutcomeDto,
-    /// Why nothing was stored: `no_change`, `timeout`, `under_review`, or a drop reason such as `personalization_off`. It never names
+    /// Why nothing was stored: `no_change`, `timeout`, `under_review`, `held` (a new entity is held as a candidate until more messages say it), or a drop reason such as `personalization_off`. It never names
     /// a blocked value.
     pub reason: Option<String>,
     pub added: usize,

@@ -190,6 +190,7 @@ fn profile(case: &Case, catalog: &Catalog) -> Profile {
             .collect(),
         links: Vec::new(),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
 }
 
@@ -1069,6 +1070,7 @@ fn canned_profile(kinds: &[(&str, &str)]) -> (Profile, Vec<NodeKey>) {
             facts,
             links: Vec::new(),
             marks: Vec::new(),
+            candidates: Vec::new(),
         },
         keys,
     )
@@ -1088,6 +1090,7 @@ fn canned_plan(changes: Vec<(&str, Change)>) -> Plan {
                 confidence: None,
             })
             .collect(),
+        candidates: None,
     }
 }
 
