@@ -169,6 +169,7 @@ async fn remove_record_ids(
             .filter(
                 Condition::all()
                     .add(record_ids::Column::TenantId.eq(tenant_id))
+                    .add(which.clone())
                     .add(
                         record_ids::Column::RecordKey
                             .is_in(batch.into_iter().map(|row| row.record_key)),
