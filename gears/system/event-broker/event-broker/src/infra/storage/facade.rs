@@ -182,9 +182,10 @@ impl Storage {
         }
     }
 
-    /// The point a chained publish passes inside its transaction just before
-    /// it reads the producer heads (on `SQLite`: before it takes the write
-    /// lock).
+    /// The point a chained publish passes just before it reads the producer
+    /// heads: inside the transaction on `PostgreSQL` and `MySQL`; before it
+    /// begins the transaction on `SQLite`, whose immediate `BEGIN` takes the
+    /// write lock up front.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn before_head_read_pause(&self) -> &crate::test_support::PausePoint {
@@ -1447,14 +1448,20 @@ mod tests {
         }
     }
 
-    /// Two members seeding the same partition at once: one write is held
-    /// inside its transaction before its upsert while the other creates the
-    /// row and commits. The held write is not refused: it commits later, so
-    /// its offset stands, in the one row the cursor has. The database has a
-    /// production-sized pool, because the held write's transaction keeps its
-    /// connection while the other write runs on a second one.
+    /// Two members seeding the same partition at once: the offset-7 write is
+    /// held inside its transaction before its upsert, and the offset-5 write
+    /// waits for the write lock that transaction holds. The 7 commits first
+    /// and the waiting 5 commits last, so the one cursor row keeps the last
+    /// writer's offset, 5. The order follows from the write lock, not from
+    /// elapsed time. The database has a production-sized pool, because the
+    /// held write's transaction keeps its connection while the other write
+    /// waits on a second one.
     #[tokio::test]
     async fn two_first_writes_of_one_cursor_both_succeed() {
+        use sea_orm::{
+            ConnectionTrait, Database, SqliteTransactionMode, TransactionOptions, TransactionTrait,
+        };
+
         let gear_db = crate::test_support::gear_db::GearDb::Sqlite
             .migrated()
             .await;
@@ -1480,23 +1487,57 @@ mod tests {
         pause.arm();
         let held = {
             let storage = Arc::clone(&storage);
-            let cursor = cursor_at(5);
+            let cursor = cursor_at(7);
             tokio::spawn(async move { storage.put_cursors(std::slice::from_ref(&cursor)).await })
         };
         tokio::time::timeout(BOUND, pause.reached())
             .await
             .expect("the first write reaches the pause point");
 
-        tokio::time::timeout(BOUND, storage.put_cursors(&[cursor_at(7)]))
+        // The held transaction already holds SQLite's write lock, so a second
+        // connection that asks for it with no busy wait is refused at once.
+        let contender = Database::connect(&gear_db.dsn)
             .await
-            .expect("the second write finishes")
-            .expect("the second write succeeds");
+            .expect("a second raw connection");
+        contender
+            .execute_unprepared("PRAGMA busy_timeout = 0")
+            .await
+            .expect("no busy wait on the second connection");
+        let refused = contender
+            .begin_with_options(TransactionOptions {
+                isolation_level: None,
+                access_mode: None,
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            })
+            .await;
+        let Err(error) = refused else {
+            panic!("the held write did not take the database write lock");
+        };
+        assert!(
+            error.to_string().contains("(code: 5)"),
+            "the second connection is refused as busy: {error}"
+        );
+        contender
+            .close()
+            .await
+            .expect("close the second connection");
+
+        let waiting = {
+            let storage = Arc::clone(&storage);
+            let cursor = cursor_at(5);
+            tokio::spawn(async move { storage.put_cursors(std::slice::from_ref(&cursor)).await })
+        };
         pause.release();
         let held = tokio::time::timeout(BOUND, held)
             .await
             .expect("the held write finishes")
             .expect("the held write's task");
         assert_eq!(held.map_err(|err| format!("{err:?}")), Ok(()));
+        let waiting = tokio::time::timeout(BOUND, waiting)
+            .await
+            .expect("the waiting write finishes")
+            .expect("the waiting write's task");
+        assert_eq!(waiting.map_err(|err| format!("{err:?}")), Ok(()));
 
         let found = storage
             .find_cursor(&group.id, &topic, 2)

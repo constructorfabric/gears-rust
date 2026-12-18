@@ -28,6 +28,7 @@ from .conftest import (
     TOPIC_STREAM,
     TRACE_ID,
     SseFrameReader,
+    segments_manifest,
 )
 from .test_consumer_subscriptions import _created_subscription_id
 from .test_publish_consume import _read_case_window, _stream_instant
@@ -943,7 +944,7 @@ async def _open_metadata_window(
     assert (fence.status_code, fence.content, fence.headers.get("preference-applied")) == (
         201, b"", "wait=10",
     )
-    manifest = await client.get("/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0})
+    manifest = await segments_manifest(client, TOPIC_STREAM, 0)
     assert (manifest.status_code, manifest.headers.get("content-type")) == (200, "application/json")
     snapshot = manifest.json()
     assert set(snapshot) == {

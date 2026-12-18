@@ -21,8 +21,9 @@
 //! (taking its outbox rows with it) and the whole transaction runs again,
 //! re-reading the heads and answering duplicate, `412` or accept against
 //! them. `SQLite` has one writer at a time and renders no row lock, so there
-//! the transaction takes the write lock before it reads (see
-//! [`take_write_lock`]) and the compare-and-set always holds. Database
+//! the transaction holds the write lock before it reads: an immediate `BEGIN`
+//! takes it at once, and on a deferred one [`take_write_lock`] takes it before
+//! the first head read. Either way the compare-and-set always holds. Database
 //! contention (deadlock, serialization failure, `SQLite` busy) is retried by
 //! the same loop.
 //!
@@ -166,9 +167,11 @@ struct Attempt {
     pauses: ChainPauses,
 }
 
-/// The two points where a test holds a chained publish inside its
-/// transaction: before its head reads (and before the write lock on
-/// `SQLite`), and after them, before anything is written.
+/// The two points where a test holds a chained publish: just before its head
+/// reads, and after them, before anything is written. The first sits before
+/// the transaction on `SQLite`, whose immediate `BEGIN` takes the write lock,
+/// and inside it on `PostgreSQL` and `MySQL`; the second is inside it on every
+/// backend.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone)]
 pub(super) struct ChainPauses {
@@ -257,6 +260,13 @@ impl Attempt {
         self,
         db: &Db,
     ) -> Result<(Vec<ProducerIdempotencyOutcome>, Wake), AttemptError> {
+        // `SQLite` takes its write lock at `BEGIN` (immediate transactions),
+        // so the last point another writer can move a head this attempt reads
+        // is here, before the transaction opens.
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.backend == DbBackend::Sqlite {
+            self.pauses.before_head_read.pass().await;
+        }
         if self.backend == DbBackend::MySql {
             let read_committed = TxConfig {
                 isolation: Some(TxIsolationLevel::ReadCommitted),
@@ -284,12 +294,16 @@ impl Attempt {
         let runs = ChainRun::split(&requests);
         if let Some(first) = runs.first() {
             // The last point where another writer can still move a head this
-            // attempt reads: before the locking reads, and before the write
-            // lock on `SQLite`.
+            // attempt reads: on `PostgreSQL` and `MySQL` inside the
+            // transaction, before the locking reads. On `SQLite` that point is
+            // before `BEGIN`, which takes the write lock (`transact`).
             #[cfg(any(test, feature = "test-utils"))]
-            pauses.before_head_read.pass().await;
-            // `SQLite` takes its write lock once, before the first head read,
-            // with the first run's key; every later read then runs under it.
+            if backend != DbBackend::Sqlite {
+                pauses.before_head_read.pass().await;
+            }
+            // `SQLite` holds the database write lock from here on: an
+            // immediate `BEGIN` took it, and on a deferred one this statement
+            // takes it with the first run's key.
             if backend == DbBackend::Sqlite {
                 take_write_lock(tx, first).await?;
             }
@@ -466,7 +480,10 @@ async fn enqueue(
 /// (`SQLITE_BUSY`), without waiting - under a burst of first publishes that
 /// exhausts any retry budget. Writing first makes the transaction wait its
 /// turn (`busy_timeout`) instead, and read a head nobody else can move. The
-/// statement changes nothing: it rewrites the head, if any, to itself.
+/// statement changes nothing: it rewrites the head, if any, to itself. An
+/// immediate `BEGIN` already holds the lock, so the statement finds it taken;
+/// it keeps this guarantee for a deferred `BEGIN`, where the transaction is
+/// still a reader at this point.
 async fn take_write_lock(tx: &DbTx<'_>, run: &ChainRun) -> Result<(), AttemptError> {
     producer_sequence::Entity::update_many()
         .secure()

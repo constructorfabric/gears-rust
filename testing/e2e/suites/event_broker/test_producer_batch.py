@@ -28,6 +28,7 @@ import pytest
 from .conftest import (
     API_BASE,
     DEFAULT_TENANT_ID,
+    segments_manifest,
     EVENT_TYPE_KEYED,
     EVENT_TYPE_STREAM,
     EVENT_TYPE_LONGPOLL,
@@ -288,7 +289,7 @@ async def test_batch_late_validation_failure_rejected_422(api):
     }
 
     async with api() as client:
-        resp = await client.get(f"/topics/segments?topic={TOPIC_STRICT}&partition=0")
+        resp = await segments_manifest(client, TOPIC_STRICT, 0, budget=5.0)
     assert resp.status_code == 200
     assert resp.json() == {
         "topic": TOPIC_STRICT,
@@ -312,9 +313,7 @@ async def test_batch_without_events_is_refused_as_empty_batch_400(api):
         assert first_marker.status_code == 201
         assert first_marker.content == b""
         assert first_marker.headers["preference-applied"] == "wait=10"
-        before_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0}
-        )
+        before_resp = await segments_manifest(client, TOPIC_STREAM, 0)
         assert before_resp.status_code == 200
         assert before_resp.headers["content-type"] == "application/json"
         before = before_resp.json()
@@ -363,7 +362,7 @@ async def test_batch_without_events_is_refused_as_empty_batch_400(api):
             },
         }
 
-        after = await client.get("/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0})
+        after = await segments_manifest(client, TOPIC_STREAM, 0)
         assert after.status_code == 200
         assert after.headers["content-type"] == "application/json"
         assert after.json() == before
@@ -676,9 +675,7 @@ async def test_batch_with_an_event_over_the_size_limit_rejected_413(api):
         assert first_marker.status_code == 201
         assert first_marker.content == b""
         assert first_marker.headers["preference-applied"] == "wait=10"
-        before_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0}
-        )
+        before_resp = await segments_manifest(client, TOPIC_STREAM, 0)
         assert before_resp.status_code == 200
         assert before_resp.headers["content-type"] == "application/json"
         before = before_resp.json()
@@ -734,9 +731,7 @@ async def test_batch_with_an_event_over_the_size_limit_rejected_413(api):
         assert last_marker.status_code == 201
         assert last_marker.content == b""
         assert last_marker.headers["preference-applied"] == "wait=10"
-        after_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0}
-        )
+        after_resp = await segments_manifest(client, TOPIC_STREAM, 0)
         assert after_resp.status_code == 200
         assert after_resp.headers["content-type"] == "application/json"
         after = after_resp.json()
@@ -850,9 +845,7 @@ async def test_batch_with_one_event_in_an_unreachable_tenant_returns_403(api):
         assert first_marker.status_code == 201
         assert first_marker.content == b""
         assert first_marker.headers["preference-applied"] == "wait=10"
-        before_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_KEYED, "partition": 0}
-        )
+        before_resp = await segments_manifest(client, TOPIC_KEYED, 0)
         assert before_resp.status_code == 200
         assert before_resp.headers["content-type"] == "application/json"
         before = before_resp.json()
@@ -919,9 +912,7 @@ async def test_batch_with_one_event_in_an_unreachable_tenant_returns_403(api):
         assert last_marker.status_code == 201
         assert last_marker.content == b""
         assert last_marker.headers["preference-applied"] == "wait=10"
-        after_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_KEYED, "partition": 0}
-        )
+        after_resp = await segments_manifest(client, TOPIC_KEYED, 0)
         assert after_resp.status_code == 200
         assert after_resp.headers["content-type"] == "application/json"
         after = after_resp.json()

@@ -15,6 +15,7 @@ use cluster_sdk::leader::LeaderElectionBackend;
 use cluster_sdk::lock::DistributedLockBackend;
 use cluster_sdk::{ClusterClient, ClusterError};
 use http_body_util::BodyExt;
+use sea_orm::{DbBackend, DbErr, RuntimeErr};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
@@ -24,10 +25,14 @@ use toolkit::directory::{
     DirectoryClient, RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo,
 };
 use toolkit::{ClientHub, Gear, GearCtx, HealthcheckStatus, RestApiCapability};
+use toolkit_db::outbox::OutboxError;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{BACKEND_STOP_GRACE, EventBrokerModule, Supervisor, start_backends, stop_backends};
+use super::{
+    BACKEND_STOP_GRACE, EventBrokerModule, OUTBOX_START_ATTEMPTS, OUTBOX_START_RETRY_DELAY,
+    Supervisor, start_backends, stop_backends,
+};
 use crate::ExternallyManagedDirectoryPresence;
 use crate::config::{DeploymentMode, EventBrokerConfig, RegistrationConfig};
 use crate::domain::cluster::EventBrokerCluster;
@@ -1348,5 +1353,105 @@ async fn stopping_backends_waits_out_one_shared_grace_then_cancels() {
         (*second, *first),
         (elapsed, elapsed),
         "the cancelled deadline ends every waiting stop at once"
+    );
+}
+
+#[tokio::test]
+async fn a_retryable_contention_error_is_retried_until_the_call_succeeds() {
+    let calls = AtomicUsize::new(0);
+
+    let result = EventBrokerModule::retry_on_contention(
+        DbBackend::Sqlite,
+        OUTBOX_START_ATTEMPTS,
+        Duration::ZERO,
+        || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if attempt < 3 {
+                    Err(OutboxError::Database(DbErr::Query(RuntimeErr::Internal(
+                        "error returned from database: (code: 5) database is locked".to_owned(),
+                    ))))
+                } else {
+                    Ok(())
+                }
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "{result:?}");
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_non_retryable_error_returns_at_once() {
+    let calls = AtomicUsize::new(0);
+
+    let result: Result<(), OutboxError> = EventBrokerModule::retry_on_contention(
+        DbBackend::Sqlite,
+        OUTBOX_START_ATTEMPTS,
+        Duration::ZERO,
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(OutboxError::Database(DbErr::Query(RuntimeErr::Internal(
+                    "UNIQUE constraint failed: event_broker_spec_cache.gts_id".to_owned(),
+                ))))
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let Err(OutboxError::Database(DbErr::Query(RuntimeErr::Internal(message)))) = result else {
+        panic!("the non-retryable error is returned unchanged: {result:?}");
+    };
+    assert_eq!(
+        message,
+        "UNIQUE constraint failed: event_broker_spec_cache.gts_id"
+    );
+}
+
+#[tokio::test]
+async fn a_persistent_contention_error_stops_at_the_bound() {
+    let calls = AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+
+    let result: Result<(), OutboxError> = EventBrokerModule::retry_on_contention(
+        DbBackend::Sqlite,
+        5,
+        Duration::from_millis(100),
+        || {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let message = format!(
+                "error returned from database: (code: 5) database is locked, attempt {attempt}"
+            );
+            async move {
+                Err(OutboxError::Database(DbErr::Query(RuntimeErr::Internal(
+                    message,
+                ))))
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    let Err(OutboxError::Database(DbErr::Query(RuntimeErr::Internal(message)))) = result else {
+        panic!("the last contention error is returned: {result:?}");
+    };
+    assert_eq!(
+        message,
+        "error returned from database: (code: 5) database is locked, attempt 5"
+    );
+    // Five attempts mean four waits between them.
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the four 100 ms waits: {:?}",
+        started.elapsed()
+    );
+    // The ingest outbox start passes exactly these constants.
+    assert_eq!(
+        (OUTBOX_START_ATTEMPTS, OUTBOX_START_RETRY_DELAY),
+        (5, Duration::from_millis(100))
     );
 }

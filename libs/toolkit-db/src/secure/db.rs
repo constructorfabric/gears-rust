@@ -68,9 +68,8 @@ use crate::{DbError, DbHandle};
 /// concurrent load). It balances:
 ///
 /// - resilience against transient lock-contention failures detected by
-///   [`crate::contention::is_retryable_contention`] (`PostgreSQL`
-///   serialization failures / deadlocks, `MySQL`/`InnoDB` deadlocks,
-///   `SQLite` `BUSY` / `BUSY_SNAPSHOT`);
+///   [`crate::contention::is_retryable_contention`], whose doc comment holds
+///   the retryable errors per backend;
 /// - bounded latency on the hot path — the success path pays no backoff at
 ///   all, and even a fully-exhausted retry sequence only ever waits through
 ///   `RETRY_BACKOFF_MAX`-capped, millisecond-scale delays (see
@@ -755,8 +754,7 @@ impl Db {
     /// lock-contention failures.
     ///
     /// Retry detection is delegated to [`crate::contention::is_retryable_contention`],
-    /// which is backend-aware (`PostgreSQL` serialization failure / deadlock,
-    /// `MySQL`/`InnoDB` deadlock, `SQLite` `BUSY` / `BUSY_SNAPSHOT`). The caller
+    /// whose doc comment holds the retryable errors per backend. The caller
     /// supplies a small `extract_db_err` accessor that reaches into the domain
     /// error `E` and returns the underlying [`sea_orm::DbErr`], if any — that is
     /// the only piece of glue the helper needs from the caller.
@@ -771,7 +769,7 @@ impl Db {
     ///   mode). The helper itself is isolation-agnostic — pick whichever
     ///   level the operation needs:
     ///   - [`TxConfig::default()`] — engine default. Right for retry on
-    ///     `SQLite` (BUSY) or `MySQL`/`InnoDB` (deadlocks happen at any
+    ///     `SQLite` or `MySQL`/`InnoDB` (deadlocks happen at any
     ///     isolation level), or for `PostgreSQL` work that doesn't need
     ///     stronger guarantees than `READ COMMITTED`.
     ///   - [`TxConfig::serializable()`] — full `SERIALIZABLE`. Right when

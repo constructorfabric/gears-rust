@@ -746,49 +746,63 @@ fn pipe_lines(n: u64) -> String {
 // Margin: no line is ever written, so the run makes no request and waits on
 // the line mailbox; the signal is sent SIGNAL_AT after the spawn, which on
 // an idle machine is past the child's start, and PRODUCE_EXIT_BOUND covers
-// only the teardown. The blocking stdin read must not hold the exit. Nothing
-// the child does before the first line marks the handler as armed, so a
-// signal that lands before it is not an outcome: the attempt (no exit code)
-// is discarded and the scenario starts again with a fresh spawn, at most
-// SIGNAL_ATTEMPTS times; any other wrong outcome fails at once.
+// only the teardown. The blocking stdin read must not hold the exit, and the
+// input end stays out of the child, open for the whole attempt: a closed
+// input reads as a clean end of the run and exits 0. Nothing the child does
+// before the first line marks the handler as armed, so a signal that lands
+// before it is not an outcome: the attempt (no exit code) is discarded and
+// the scenario starts again with a fresh spawn, at most SIGNAL_ATTEMPTS
+// times; any other wrong outcome fails at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_ends_produce_while_stdin_waits() {
     for attempt in 1..=SIGNAL_ATTEMPTS {
-        let Ok(child) = spawned_pipe("http://127.0.0.1:1").spawn() else {
+        let Ok(mut child) = spawned_pipe("http://127.0.0.1:1").spawn() else {
             panic!("eventctl did not start");
         };
         let Some(pid) = child.id() else {
             panic!("eventctl has no pid");
         };
+        // The input end is held out of the child for the whole attempt:
+        // `wait` would close it.
+        let _stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
 
         tokio::time::sleep(SIGNAL_AT).await;
         kill("-INT", pid);
-        let Ok(finished) = tokio::time::timeout(PRODUCE_EXIT_BOUND, child.wait_with_output()).await
-        else {
+        let Ok(finished) = tokio::time::timeout(PRODUCE_EXIT_BOUND, child.wait()).await else {
             panic!(
                 "eventctl did not exit within {} s of the signal",
                 PRODUCE_EXIT_BOUND.as_secs()
             );
         };
-        let Ok(out) = finished else {
+        let Ok(status) = finished else {
             panic!("cannot wait for eventctl");
         };
+        let mut stdout_bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut stdout_bytes)
+            .await
+            .expect("stdout is read");
+        let mut stderr_bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut stderr_bytes)
+            .await
+            .expect("stderr is read");
 
-        if out.status.code().is_none() {
+        if status.code().is_none() {
             eprintln!(
                 "attempt {attempt}/{SIGNAL_ATTEMPTS} discarded: the signal \
                  landed before the handler armed (no exit code)"
             );
             continue;
         }
-        let Ok(stdout) = String::from_utf8(out.stdout) else {
+        let Ok(stdout) = String::from_utf8(stdout_bytes) else {
             panic!("stdout is not UTF-8");
         };
-        let Ok(stderr) = String::from_utf8(out.stderr) else {
+        let Ok(stderr) = String::from_utf8(stderr_bytes) else {
             panic!("stderr is not UTF-8");
         };
 
-        assert_eq!(out.status.code(), Some(130));
+        assert_eq!(status.code(), Some(130));
         assert_eq!(stdout, "");
         assert_eq!(stderr, "");
         return;
@@ -937,20 +951,18 @@ async fn a_pipes_stalled_stdout_reader_does_not_hold_the_exit() {
     );
 }
 
-/// The stderr line the answered-but-signalled pipe publish leaves: the
-/// answered batch's result lines are not written, and the line read after
-/// the batch (the one whose push closed it) is the one named.
-const UNSENT_AFTER_ANSWERED: &str =
-    "eventctl: lines 901-901 were read and not sent; re-run from line 901\n";
-
-// Margin: the first eight batches' reports fill the never-read stdout pipe
-// (800 result lines of about 78 bytes, just under the 64 KiB buffer), so the
-// gated ninth batch's report is the write that would block. The signal is
-// sent while the ninth batch's request is held at the gate; SIGNAL_GAP keeps
-// the kill ahead of the release, so the signal is what the publish's wait
-// sees, and PRODUCE_EXIT_BOUND (5 s) covers the end from it: the 1 s gap
-// plus processing, the rest slack. A report write after the answer would
-// block on the full pipe and hold the exit past the bound.
+// Margin: the reports of the batches before the answered one fill the
+// never-read stdout pipe, one result line per answered event, so 800 result
+// lines of about 78 bytes (just under the 64 KiB buffer) come only from full
+// 100-line batches; the gated ninth batch's report is the write that would
+// block. The signal is sent while the ninth batch's request is held at the
+// gate; SIGNAL_GAP keeps the kill ahead of the release, so the signal is what
+// the publish's wait sees, and PRODUCE_EXIT_BOUND (5 s) covers the end from
+// it: the 1 s gap plus processing, the rest slack. A report write after the
+// answer would block on the full pipe and hold the exit past the bound. The
+// line numbers asserted below are derived from the answered batch's size,
+// not assumed. They cover a push-closed batch only: one flushed by the
+// deadline arm with no line read after it names nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout() {
     let (reached, mut seen) = mpsc::channel(1);
@@ -958,6 +970,8 @@ async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout()
     let hold = Arc::new(tokio::sync::Mutex::new(hold));
     let batches = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&batches);
+    let answered_events = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::clone(&answered_events);
     let url = served(
         Router::new()
             .route(
@@ -966,8 +980,9 @@ async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout()
             )
             .route(
                 BATCH_PATH,
-                post(move || {
+                post(move |body: String| {
                     let counted = Arc::clone(&counted);
+                    let answered = Arc::clone(&answered);
                     let reached = reached.clone();
                     let hold = Arc::clone(&hold);
                     async move {
@@ -976,6 +991,12 @@ async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout()
                         // releases it.
                         let call = counted.fetch_add(1, Ordering::Relaxed);
                         if call == 8 {
+                            let batch: serde_json::Value =
+                                serde_json::from_str(&body).expect("the batch body is JSON");
+                            let Some(events) = batch["events"].as_array() else {
+                                panic!("the batch body carries its events: {batch}");
+                            };
+                            answered.store(events.len(), Ordering::Relaxed);
                             reached.send(()).await.ok();
                             let mut gate = hold.lock().await;
                             // A dropped sender (the test ended without
@@ -1037,15 +1058,40 @@ async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout()
     };
 
     assert_eq!(status.code(), Some(130));
-    assert_eq!(stderr, UNSENT_AFTER_ANSWERED);
-    // The earlier batches' results were written; the answered batch's were
-    // not, its first line's result included.
-    assert!(
-        stdout.contains(r#""line":800,"#),
-        "the earlier batches' results are on stdout: {stdout}"
+    // Every batch before the answered one was reported, so the sent lines
+    // run without a gap from 1.
+    let mut result_lines = Vec::new();
+    for line in stdout.lines() {
+        let result: serde_json::Value = serde_json::from_str(line).expect("a result line is JSON");
+        result_lines.push(
+            result["line"]
+                .as_u64()
+                .expect("a result line names its line"),
+        );
+    }
+    let Some(last_sent) = result_lines.iter().copied().max() else {
+        panic!("the earlier batches' results are on stdout: {stdout}");
+    };
+    assert_eq!(
+        result_lines,
+        (1..=last_sent).collect::<Vec<u64>>(),
+        "stdout holds one result per sent line and none above: {stdout}"
     );
-    assert!(
-        !stdout.contains(r#""line":801,"#),
-        "the answered batch's first result is absent: {stdout}"
+    // The answered batch was the lines right after the last one sent, so
+    // the line whose push closed it, the one the interruption names, is
+    // N = M + k + 1.
+    let answered_batch = answered_events.load(Ordering::Relaxed) as u64;
+    let named: u64 = stderr
+        .split_once("lines ")
+        .and_then(|(_, range)| range.split_once('-'))
+        .and_then(|(first, _)| first.parse().ok())
+        .unwrap_or_else(|| panic!("the stderr line names its range: {stderr}"));
+    assert_eq!(named, last_sent + answered_batch + 1, "N is M + k + 1");
+    assert_eq!(
+        stderr,
+        format!(
+            "eventctl: lines {named}-{named} were read and not sent; re-run from line {named}\n"
+        ),
+        "the unsent range starts at the line after the answered batch"
     );
 }

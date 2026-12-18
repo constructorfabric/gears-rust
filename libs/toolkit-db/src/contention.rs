@@ -22,11 +22,17 @@
 //!   > due to serialization failures."
 //!   > — [PostgreSQL docs, Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-SERIALIZABLE)
 //!
-//! * **`SQLite`** — `SQLITE_BUSY` (code 5) and `SQLITE_BUSY_SNAPSHOT` (code 517).
-//!   `SQLite` supports only one writer at a time; concurrent writers receive
-//!   `SQLITE_BUSY` when the `busy_timeout` expires, or `SQLITE_BUSY_SNAPSHOT`
-//!   immediately when a WAL snapshot cannot be upgraded.
+//! * **`SQLite`**: `SQLITE_BUSY` (code 5), `SQLITE_BUSY_SNAPSHOT` (code 517),
+//!   and the two `SQLITE_LOCKED` (code 6) concurrent-writer shapes: a deadlock
+//!   between connected writers and a shared-cache table lock that names its
+//!   table. `SQLite` supports only one writer at a time; concurrent writers
+//!   receive `SQLITE_BUSY` when the `busy_timeout` expires, or
+//!   `SQLITE_BUSY_SNAPSHOT` immediately when a WAL snapshot cannot be upgraded.
+//!   A bare `database table is locked` is the same connection's own lock and
+//!   stays non-retryable.
 //!   See [Result Codes — SQLITE_BUSY](https://www.sqlite.org/rescode.html#busy).
+//!   The code-6 shapes are documented under the
+//!   [SQLITE_LOCKED result code](https://www.sqlite.org/rescode.html#locked).
 //!
 //! # Backend dispatch
 //!
@@ -76,14 +82,30 @@ const SQLITE_BUSY_CODE: &str = "(code: 5)";
 const SQLITE_BUSY_SNAPSHOT_CODE: &str = "(code: 517)";
 const SQLITE_LOCKED_MSG: &str = "database is locked";
 
+/// `SQLite` `SQLITE_LOCKED` (code 6) shapes that clear on retry.
+///
+/// A shared-cache table lock names the table it could not lock; a deadlock
+/// between connected writers names itself. A bare `database table is locked`
+/// carries neither and stays non-retryable.
+const SQLITE_LOCKED_CODE: &str = "(code: 6)";
+const SQLITE_DEADLOCK_MSG: &str = "database is deadlocked";
+const SQLITE_TABLE_LOCKED_PREFIX: &str = "database table is locked: ";
+
 /// Returns `true` if the error is a transient lock-contention error that is
 /// safe to retry.
 ///
 /// Covers:
-/// * `MySQL` / `MariaDB` deadlock — SQLSTATE `40001`
+/// * `MySQL` / `MariaDB`: an `InnoDB` deadlock (SQLSTATE `40001` or a
+///   message holding `deadlock`), the Galera/wsrep conflicts (`wsrep detected
+///   deadlock/conflict`, `transaction failed due to certification error`,
+///   `transaction cannot be certified`, `write-set conflict`, `transaction
+///   rolled back due to certification failure`), and `try restarting
+///   transaction`
 /// * `PostgreSQL` serialization failure (`40001`) / deadlock (`40P01`)
 /// * `SQLite` `SQLITE_BUSY` (code 5) — `busy_timeout` expired
 /// * `SQLite` `SQLITE_BUSY_SNAPSHOT` (code 517) — WAL snapshot conflict
+/// * `SQLite` `SQLITE_LOCKED` (code 6) deadlock, and a shared-cache table lock
+///   that names its table
 ///
 /// Detection is based on the error's string representation, which avoids a
 /// direct dependency on `sqlx` types.
@@ -169,8 +191,23 @@ fn contains_sqlstate(msg: &str, sqlstate: &str) -> bool {
 }
 
 fn is_sqlite_busy(msg: &str) -> bool {
-    (msg.contains(SQLITE_BUSY_CODE) || msg.contains(SQLITE_BUSY_SNAPSHOT_CODE))
-        && msg.contains(SQLITE_LOCKED_MSG)
+    if msg.contains(SQLITE_BUSY_CODE) || msg.contains(SQLITE_BUSY_SNAPSHOT_CODE) {
+        return msg.contains(SQLITE_LOCKED_MSG);
+    }
+    msg.contains(SQLITE_LOCKED_CODE)
+        && (msg.contains(SQLITE_DEADLOCK_MSG) || names_a_locked_table(msg))
+}
+
+/// Whether a `SQLITE_LOCKED` (code 6) message names the table it could not
+/// lock.
+///
+/// A shared-cache table lock names its table and clears once the writer
+/// releases it. A bare `database table is locked` names none: it is the same
+/// connection locking its own table, so a retry re-runs the same statement
+/// and livelocks.
+fn names_a_locked_table(msg: &str) -> bool {
+    msg.split_once(SQLITE_TABLE_LOCKED_PREFIX)
+        .is_some_and(|(_, table)| !table.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -366,6 +403,45 @@ mod tests {
             "Execution Error: error returned from database: (code: 517) database is locked",
         );
         assert!(is_retryable_contention(DbBackend::Sqlite, &err));
+    }
+
+    // ── SQLite LOCKED (code 6) ──────────────────────────────────────
+    //
+    // Code 6 covers both a deadlock between connected writers and a
+    // same-connection table lock. Only the two concurrent-writer shapes are
+    // retryable; a bare table lock would livelock on retry.
+
+    #[test]
+    fn sqlite_locked_deadlock_is_retryable() {
+        let err = exec_err(
+            "Execution Error: error returned from database: (code: 6) database is deadlocked",
+        );
+        assert!(is_retryable_contention(DbBackend::Sqlite, &err));
+    }
+
+    #[test]
+    fn sqlite_locked_table_named_is_retryable() {
+        let err = exec_err(
+            "Execution Error: error returned from database: (code: 6) database table is locked: \
+             outbox_messages",
+        );
+        assert!(is_retryable_contention(DbBackend::Sqlite, &err));
+    }
+
+    #[test]
+    fn sqlite_locked_bare_table_is_not_retryable() {
+        let err = exec_err(
+            "Execution Error: error returned from database: (code: 6) database table is locked",
+        );
+        assert!(!is_retryable_contention(DbBackend::Sqlite, &err));
+
+        let err = exec_err(
+            "Execution Error: error returned from database: (code: 6) database table is locked: ",
+        );
+        assert!(
+            !is_retryable_contention(DbBackend::Sqlite, &err),
+            "the table-lock prefix with no table name names no table"
+        );
     }
 
     // ── Cross-engine isolation ──────────────────────────────────────

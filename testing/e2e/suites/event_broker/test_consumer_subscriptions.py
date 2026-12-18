@@ -41,6 +41,7 @@ from .conftest import (
     TOKEN_PRINCIPAL_A,
     TOKEN_PRINCIPAL_B,
     SseFrameReader,
+    segments_manifest,
     TRACE_ID,
 )
 
@@ -309,9 +310,7 @@ async def test_parallelism_multiple_subscriptions(api, test_env):
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -1558,9 +1557,7 @@ async def test_third_join_triggers_rebalance(api):
     async with api() as client, AsyncExitStack() as streams:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers.get("content-type")) == json_ok
             snapshot = manifest.json()
             assert isinstance(snapshot, dict)

@@ -37,6 +37,7 @@ from .conftest import (
     TOPIC_STRICT,
     TRACE_ID,
     SseFrameReader,
+    segments_manifest,
 )
 from .test_consumer_subscriptions import _created_subscription_id
 from .test_publish_consume import _read_case_window, _stream_instant
@@ -126,13 +127,12 @@ async def test_publish_prefer_wait_201_event_is_readable(api, test_env):
         "data": {"order_id": "order-900", "total_cents": 200},
     }
     marker = {**event, "id": "e4bdf020-852d-580b-9ed8-9f5711279235"}
-    params = {"topic": TOPIC_STREAM, "partition": 0}
     async with api() as client:
         fence = await client.post("/events", json=marker, headers={"Prefer": "wait=10"})
         assert (fence.status_code, fence.content, fence.headers.get("preference-applied")) == (
             201, b"", "wait=10",
         )
-        before = await client.get("/topics/segments", params=params)
+        before = await segments_manifest(client, TOPIC_STREAM, 0)
         assert (before.status_code, before.headers.get("content-type")) == (200, "application/json")
         before_body = before.json()
         assert set(before_body) == {
@@ -148,7 +148,7 @@ async def test_publish_prefer_wait_201_event_is_readable(api, test_env):
         assert (
             published.status_code, published.content, published.headers.get("preference-applied")
         ) == (201, b"", "wait=10")
-        after = await client.get("/topics/segments", params=params)
+        after = await segments_manifest(client, TOPIC_STREAM, 0)
         assert (after.status_code, after.headers.get("content-type")) == (200, "application/json")
         after_body = after.json()
         assert set(after_body) == set(before_body)
@@ -611,9 +611,7 @@ async def test_an_event_over_the_size_limit_returns_413(api):
         assert first_marker.status_code == 201
         assert first_marker.content == b""
         assert first_marker.headers["preference-applied"] == "wait=10"
-        before_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0}
-        )
+        before_resp = await segments_manifest(client, TOPIC_STREAM, 0)
         assert before_resp.status_code == 200
         assert before_resp.headers["content-type"] == "application/json"
         before = before_resp.json()
@@ -669,9 +667,7 @@ async def test_an_event_over_the_size_limit_returns_413(api):
         assert last_marker.status_code == 201
         assert last_marker.content == b""
         assert last_marker.headers["preference-applied"] == "wait=10"
-        after_resp = await client.get(
-            "/topics/segments", params={"topic": TOPIC_STREAM, "partition": 0}
-        )
+        after_resp = await segments_manifest(client, TOPIC_STREAM, 0)
         assert after_resp.status_code == 200
         assert after_resp.headers["content-type"] == "application/json"
         after = after_resp.json()

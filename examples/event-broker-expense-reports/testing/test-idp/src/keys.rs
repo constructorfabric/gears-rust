@@ -93,3 +93,7 @@ impl Keys {
         key.sign(&claims.into_payload(issuer, issued_at))
     }
 }
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod keys_tests;

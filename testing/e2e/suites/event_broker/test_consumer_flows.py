@@ -25,6 +25,7 @@ from .conftest import (
     API_BASE,
     DEFAULT_SUBJECT_ID,
     DEFAULT_TENANT_ID,
+    segments_manifest,
     EVENT_TYPE_4P,
     EVENT_TYPE_STREAM,
     SUBJECT_TYPE,
@@ -59,9 +60,7 @@ async def test_two_consumer_rebalance(api, test_env):
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -247,9 +246,7 @@ async def test_positions_not_set_recovery(api):
         )
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -526,9 +523,7 @@ async def test_path_a_consumer_reconnects_from_exact_offset(api, test_env):
         )
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -891,9 +886,7 @@ async def test_gain_and_terminate(api, test_env, disconnect):
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
