@@ -10,6 +10,10 @@ use crate::domain::profile::{Candidate, Mark};
 /// How many distinct messages must say something before it becomes a node of its kind.
 pub const PROMOTION_SIGNALS: usize = 2;
 
+/// The confidence from which a step is stored at once: the planner is sure, so one message is enough. A weaker step
+/// waits for [`PROMOTION_SIGNALS`] distinct messages.
+pub const PROMOTION_CONFIDENCE: f32 = 0.9;
+
 /// The signal of a message said through `tool`: the tool and a digest of the whole message. The message text itself
 /// is not kept, so what Admission and the checks removed from a plan is not stored again as a signal.
 #[must_use]
@@ -20,7 +24,8 @@ pub fn signal(tool: &str, message: &str) -> String {
 }
 
 /// Holds the entities `plan` adds, except those whose candidate the message `signal` has now taken to
-/// [`PROMOTION_SIGNALS`]: the plan keeps those, and the candidate is gone. A held entity leaves the plan, with the
+/// [`PROMOTION_SIGNALS`], and the steps the planner is sure of ([`PROMOTION_CONFIDENCE`]): the plan keeps those, and
+/// the candidate is gone. A held entity leaves the plan, with the
 /// steps that need it: the entities it would own and the links to it. The candidates the profile holds after the
 /// plan go in `plan.candidates`, when they changed.
 ///
@@ -75,7 +80,10 @@ pub fn gate(
                 if !said_before {
                     signals.push(signal.to_owned());
                 }
-                if signals.len() >= promotion {
+                let sure = step
+                    .confidence
+                    .is_some_and(|confidence| confidence >= PROMOTION_CONFIDENCE);
+                if sure || signals.len() >= promotion {
                     kept.push(step);
                 } else if let (true, Some(existing)) = (said_before, existing) {
                     // The same message again is the one signal it was: the candidate stays as it is.
