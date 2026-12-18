@@ -59,3 +59,32 @@ jobs:
           helm template demo "$chart" >/dev/null
           helm template demo "$chart" -f "$chart/values-postgres.yaml" >/dev/null
           helm template demo "$chart" -f "$chart/values-mysql.yaml" >/dev/null
+
+      - name: Helm template (TLS between processes)
+        run: |
+          for chart in \
+            apps/cf-gears-flight-control/deploy/helm/flight-control \
+            examples/toolkit/hello/deploy/helm/hello \
+            examples/toolkit/api-contracts/deploy/helm/api-contracts \
+            examples/toolkit/api-contracts/deploy/helm/api-contracts-consumer; do
+            helm template demo "$chart" --set tls.enabled=true --set tls.secretName=gears-tls >/dev/null
+            helm template demo "$chart" --set tls.enabled=true --set tls.betweenProcesses=native \
+              --set directoryEndpoint=https://flight-control:50051 \
+              --set tls.certManager.enabled=true --set tls.certManager.issuerRef.name=gears-ca >/dev/null
+            helm template demo "$chart" --set tls.betweenProcesses=mesh --set tls.mesh=istio >/dev/null
+            if helm template demo "$chart" --set tls.certManager.enabled=true \
+                --set tls.certManager.issuerRef.name=gears-ca >/dev/null 2>&1; then
+              echo "::error::$chart: certManager.enabled without tls.enabled must fail"; exit 1
+            fi
+          done
+          # An operator override in tls.config wins over the chart defaults (merged last).
+          fc=apps/cf-gears-flight-control/deploy/helm/flight-control
+          out=$(helm template demo "$fc" --set tls.enabled=true --set tls.secretName=gears-tls \
+            --set tls.config.gears.api-gateway.config.internal_routes_on_edge=false)
+          grep -q 'internal_routes_on_edge: false' <<<"$out" \
+            || { echo "::error::tls.config override of internal_routes_on_edge was dropped"; exit 1; }
+          # The reverse proxy dials its own pod's grpc-hub; the certificate covers 127.0.0.1.
+          out=$(helm template demo "$fc" --set tls.enabled=true --set tls.listeners=false \
+            --set tls.certManager.enabled=true --set tls.certManager.issuerRef.name=gears-ca)
+          grep -q -- '- 127.0.0.1' <<<"$out" && grep -q -- '- demo-flight-control-internal$' <<<"$out" \
+            || { echo "::error::Flight Control certificate lacks the 127.0.0.1 or -internal SAN"; exit 1; }
