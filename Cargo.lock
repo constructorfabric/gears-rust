@@ -1267,6 +1267,7 @@ dependencies = [
  "mimalloc",
  "mockall",
  "parking_lot",
+ "secrecy",
  "serde",
  "serde_json",
  "tokio",

@@ -154,7 +154,8 @@ The list form expands to the same registrations as one attribute per contract. A
 twice on one struct, in one list or across stacked attributes, is a compile error.
 
 `transport = grpc` (top level, or on one entry) consumes the contract over gRPC; `transport = rest`
-is the default:
+is the default. Which scenario uses which transport and auth plane is listed in
+[toolkit-oop DESIGN § 3.11](../../toolkit-oop/DESIGN.md#311-transport-per-scenario):
 
 ```rust
 #[toolkit::consumes(contract = payments_sdk::PaymentApi, from = "payments", transport = grpc)]

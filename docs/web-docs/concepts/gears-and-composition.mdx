@@ -16,8 +16,8 @@ A **gear** is a vertically-sliced, self-contained capability. Each gear:
   models, and errors;
 - **owns its data** behind a secure ORM layer (no raw connections);
 - **is discovered at link time** and initialized in dependency order by the runtime;
-- **composes** with other gears through the typed `ClientHub` (in-process) or gRPC
-  (out-of-process), behind the same SDK trait;
+- **composes** with other gears through the typed `ClientHub`: a direct call in-process, a generated
+  REST client (gRPC opt-in) out-of-process, behind the same SDK trait;
 - **is extensible** through plugins and the [Global Type System](https://github.com/GlobalTypeSystem/gts-rust).
 
 ## The three-tier hierarchy
@@ -56,8 +56,8 @@ The **same gear** can run two ways, chosen by configuration rather than code:
 
 - **In-process** — the gear is compiled into the host binary and resolved through
   `ClientHub` as a direct call.
-- **Out-of-process** — the gear runs as its own service; consumers get a gRPC client that
-  implements the very same SDK trait.
+- **Out-of-process** — the gear runs as its own service; consumers get a generated REST client
+  (or a gRPC client, if the contract opts in) that implements the very same SDK trait.
 
 This is what lets one codebase deploy as a single node, as multiple processes, or as
 Kubernetes services.
@@ -66,7 +66,7 @@ Kubernetes services.
 
 Three mechanisms make composition work, each with its own page:
 
-- **[SDK contracts and ClientHub](../sdk-and-clienthub/)** — the facade-trait pattern and how gears resolve each other in-process or over gRPC behind the same trait.
+- **[SDK contracts and ClientHub](../sdk-and-clienthub/)** — the facade-trait pattern and how gears resolve each other in-process or over REST (gRPC opt-in) behind the same trait.
 - **[Plugins and extension points](../plugins-and-extension-points/)** — how a gear accepts multiple replaceable implementations behind a stable surface.
 - **[Runtime and lifecycle](../runtime-and-lifecycle/)** — how gears are discovered and initialized in dependency order.
 

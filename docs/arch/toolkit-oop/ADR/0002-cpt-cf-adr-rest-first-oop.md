@@ -41,6 +41,10 @@ communicate via a gRPC bridge, native REST, or a sidecar proxy?
 
 ## Decision Outcome
 
+[Transport per Scenario](../DESIGN.md#311-transport-per-scenario) specifies the transport and auth plane for each
+supported 1.0 scenario (#6280). Use REST for tenant calls across nodes. Directory and cluster coordination use gRPC.
+The example tenant gRPC projection is restricted to the same host pending per-method auth selection (#5927).
+
 Chosen option: "Native REST", because it leverages the existing OperationBuilder/Axum investment, requires no proto
 dependency for REST gears, is debuggable with standard tools, and aligns with how the industry builds microservices.
 gRPC remains available as an opt-in for performance-critical internal paths but is not required for standard gear
