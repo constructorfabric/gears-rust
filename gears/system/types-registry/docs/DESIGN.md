@@ -593,7 +593,7 @@ Deletion follows the same writer order. The worker resolves each key against man
 
 For an authorized target, the worker checks `ACTIVE` status, the positive `expected_resource_version`, and absence of direct registered dependants before atomically marking the entity `DELETED`, incrementing `resource_version`, and recording the outcome. A new deletion of a tombstone fails `not_active` regardless of the supplied version. Replaying the request that deleted it returns that operation instead. A new `$ref`, derivation or conformance edge to a visible tombstone fails `dependency_deleted`, naming the target. A deleted predecessor still serves as a cross-minor baseline, which is no edge. Deleting a Registry Source Plugin also stamps `retired_at` on active claims and advances the `routing` generation last; source unreachability never triggers deletion.
 
-The unique family row is the ownership authority. Creation uses backend-specific insert-if-absent followed by a locked read. Creation, revision, and deletion all require the owner derived from the request context to match the stored family owner. The entity's owner is only a SecureORM projection and changes while this lock is held.
+The unique family row is the ownership authority. Creation uses backend-specific insert-if-absent followed by a locked read. If an existing family has a different owner, the worker rejects the creation with `already_exists` before reporting any family-specific diagnostics, even if the proposed version is new. Dry Run applies the same rule to the snapshot. Creation, revision, and deletion all require the owner derived from the request context to match the stored family owner. The entity's owner is only a SecureORM projection and changes while this lock is held.
 
 Under the same lock, ADR-0004's version-stripped family key (`v1~`, `v1.4~`, and `v2~` reach one row) enforces three non-stored rules:
 
@@ -787,7 +787,7 @@ These regions do not ship open because `~*` matches both Instances and derived t
 
 Policy gates declared creation: absent `expected_resource_version` means creation; present means revision. Revisions and deletions bypass policy, so closing a region blocks new entities without freezing existing ones. Correcting an accidental opening requires deletion and ADR-0013 purge. Policy is not stored on revisions (§3.8).
 
-**The bypass is conditional on the claim being verified, not on the claim.** `expected_resource_version` is what the caller *says*; the entity's existence is what makes it true. The gate may only be skipped where the commit transaction enforces the precondition — creation requires the identifier absent, a revision requires the stored `resource_version` to match — so that a candidate whose identifier does not exist is refused rather than committed as a creation the gate never saw. Without that pairing, naming a version is enough to register inside a closed region, which is a control bypass and not a cosmetic gap: until the precondition lands, acceptance refuses a positive `expected_resource_version` on a *registration* candidate outright and the gate stays unconditional; deletion, which is exempt from the gate and always names a positive version, is unaffected.
+**The registration commit enforces the declared action.** Under the locks in *Committing one admission unit*, a creation requires an absent identifier. An update requires an existing entity with matching ownership and `resource_version`. A caller cannot use a positive version to create in a closed Region, even if the target disappears before commit.
 
 A policy refusal is a configuration error returned before the PDP. It names the failed region and parameter, differs from invalid identifier and denied grant, and reveals no existence state.
 
@@ -1164,7 +1164,7 @@ ItemError {
 | `publisher_mismatch` | `stored_publisher`, `offered_publisher` — another `publisher_name` holds the entity, so nothing was written (§3.2, *Publication ordering*) |
 | other current reasons | `{}` (currently) |
 
-Results preserve request order. A registration result names its identifier. A deletion result echoes the submitted GTS Identifier or the submitted `gts_uuid`, even for an absent target. The operation stores UUIDs in lowercase hyphenated form, as does `:batchGet` for its response keys. Replaying a UUID in another spelling identifies the same operation. Real `succeeded` and `unchanged` results also contain `resource_version`.
+Results preserve request order. A registration result names its identifier. A deletion result echoes the original request's GTS Identifier or `gts_uuid`, even for an absent target. The operation stores UUIDs in lowercase hyphenated form, as does `:batchGet` for its response keys. Replaying a UUID in another spelling identifies the same operation. Real `succeeded` and `unchanged` results also contain `resource_version`.
 
 Dry-run `succeeded` omits `resource_version` because none was allocated; dry-run `unchanged` returns the existing version because the real operation would also write nothing. `ck_tr_operation_item_state` enforces the stored `result_revision_no` and `result_resource_version` states. Public results omit revision number; future writes precondition on `resource_version`.
 
@@ -1306,7 +1306,7 @@ A tenant may mix both key forms in one request. Acceptance checks the tenant's `
 
 The worker resolves each key and verifies the stored family owner before checking lifecycle, version and dependants (§3.2). An absent target or ownership mismatch fails only that item with `precondition_failed`. Platform batches require a publisher and can delete only global entities.
 
-For deletion, normalize each key to its UUID for fingerprinting and duplicate detection, deriving it locally for a GTS Identifier. Preserve the original classified key for the operation result. On either plane, an identifier and its UUID count as the same target for duplicate detection and replay. A duplicate refusal names both item positions.
+For deletion, normalize each key to its UUID for fingerprinting and duplicate detection, deriving it locally for a GTS Identifier. On either plane, an identifier and its UUID count as the same target. Replaying under the same idempotency key with the other key form and otherwise identical inputs returns the stored operation, including the key form from the first submission. A duplicate refusal names both item positions.
 
 The precondition is in the body and not in `If-Match` for the reason the name gives: one header cannot express several preconditions, and a batch has one per item. `:batchDelete` rather than `:delete` because the name should say what a reader will find in the body — an array — and because it then reads as the sibling of `:batchGet` that it is.
 
