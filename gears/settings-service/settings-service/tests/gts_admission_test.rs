@@ -221,11 +221,11 @@ async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
         under_the_real_registry(|reports| Arc::new(Publisher(reports)) as Arc<dyn Gear>)
             .await
             .expect("every document is admitted");
-    // The two setting bases, the resource-type stubs, the value-type
-    // catalogue and one permission per enforced pair.
+    // The two setting bases, the resource-type stubs, the activation subject
+    // type, the value-type catalogue and one permission per enforced pair.
     assert_eq!(
         published,
-        2 + 3 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
+        2 + 3 + 1 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
     );
 }
 
