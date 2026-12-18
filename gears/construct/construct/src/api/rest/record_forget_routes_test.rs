@@ -79,7 +79,7 @@ async fn a_connector_is_answered_200_with_the_counts_and_its_record_identity_goe
     assert_eq!(
         *connector.ids.0.lock().unwrap(),
         [(
-            connector.tenant,
+            connector.key(),
             vec![RecordKey::of(IdentityParts {
                 connector: &connector_id,
                 provenance: "msg-1",

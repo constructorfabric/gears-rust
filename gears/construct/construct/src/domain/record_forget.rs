@@ -15,6 +15,7 @@ use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 
+use super::deletion::{DeletionEvent, DeletionEvents};
 use super::error::DomainError;
 use super::plan::{Forgetting, NodeKey, Origin};
 use super::planner::processing::Written;
@@ -55,11 +56,12 @@ pub struct Forgotten {
 /// Where the identities of received records are kept.
 #[async_trait]
 pub trait RecordIdRemoval: Send + Sync {
-    /// Removes the identities `keys` of the tenant's records; how many there were.
+    /// Removes the identities `keys` of records sent for the subject `key`; how many there were. An identity sent
+    /// for another subject stays.
     async fn remove_ids(
         &self,
         scope: &AccessScope,
-        tenant_id: Uuid,
+        key: SubjectKey,
         keys: &[RecordKey],
     ) -> Result<u64, DomainError>;
 }
@@ -91,18 +93,23 @@ pub(crate) fn decide(
     records: &[SourceRecord],
     under_review: &BTreeSet<NodeKey>,
 ) -> Decision {
+    // @cpt-begin:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-names
     let names = |fact: &StoredFact| records.iter().any(|r| fact.sources.names(r));
+    // @cpt-end:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-names
     let ownership = owners(
         facts
             .iter()
             .map(|fact| (&fact.node_key, fact.owner.as_ref())),
     );
     let by_key = |key: &NodeKey| facts.iter().find(|fact| &fact.node_key == key);
+    // @cpt-begin:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-sourceless
     let owns_one_named = |fact: &StoredFact| {
         owned_by(&ownership, &fact.node_key)
             .iter()
             .any(|owned| by_key(owned).is_some_and(names))
     };
+    // @cpt-end:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-sourceless
+    // @cpt-begin:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-goes
     let goes = |fact: &StoredFact| {
         let value_forgotten = fact
             .sources
@@ -113,6 +120,8 @@ pub(crate) fn decide(
             && (value_forgotten || (fact.sources.only_from(records) && !fact.sources.person_mark))
             && !under_review.contains(&fact.node_key)
     };
+    // @cpt-end:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-goes
+    // @cpt-begin:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-owned
     let removable: BTreeSet<&NodeKey> = facts
         .iter()
         .filter(|fact| {
@@ -123,6 +132,7 @@ pub(crate) fn decide(
         })
         .map(|fact| &fact.node_key)
         .collect();
+    // @cpt-end:cpt-cf-construct-algo-record-intake-forget-decide:p1:inst-decide-owned
     let pruned: Vec<&StoredFact> = facts
         .iter()
         .filter(|fact| names(fact) && !removable.contains(&fact.node_key))
@@ -150,13 +160,14 @@ pub(crate) fn decide(
     }
 }
 
-/// The record forget: authorizes the connector, forgets its records in each subject's profile, then removes their
-/// identities.
+/// The record forget: authorizes the connector, forgets its records in each subject's profile, removes their
+/// identities and logs an audit event for the subject.
 #[domain_model]
 pub struct RecordForgetService {
     writes: Arc<ProfileWrites>,
     reviews: Arc<dyn FactsUnderReview>,
     ids: Arc<dyn RecordIdRemoval>,
+    events: Arc<dyn DeletionEvents>,
     policy_enforcer: PolicyEnforcer,
 }
 
@@ -166,12 +177,14 @@ impl RecordForgetService {
         writes: Arc<ProfileWrites>,
         reviews: Arc<dyn FactsUnderReview>,
         ids: Arc<dyn RecordIdRemoval>,
+        events: Arc<dyn DeletionEvents>,
         policy_enforcer: PolicyEnforcer,
     ) -> Self {
         Self {
             writes,
             reviews,
             ids,
+            events,
             policy_enforcer,
         }
     }
@@ -183,13 +196,16 @@ impl RecordForgetService {
     ///
     /// An invalid value for no records, more than [`MAX_FORGOTTEN_RECORDS`], or a provenance or version longer than
     /// a record has; a permission error for a caller the platform does not authorize; unavailable when a profile
-    /// cannot be read or written, and then the identities stay, so a repeat finishes the work.
+    /// cannot be read or written because a store is unavailable, and then the identities of that subject and of every
+    /// later one stay, so a repeat finishes the work; internal for a stored fact the reader cannot read, and the
+    /// identities stay too.
     pub async fn forget(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
         records: &[ForgottenRecord],
     ) -> Result<Forgotten, DomainError> {
+        // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-authorize
         if records.is_empty() || records.len() > MAX_FORGOTTEN_RECORDS {
             return Err(DomainError::InvalidValue {
                 field: "records",
@@ -220,7 +236,10 @@ impl RecordForgetService {
                     .resource_property(pep_properties::OWNER_TENANT_ID, tenant_id),
             )
             .await?;
-        let connector = ctx.subject_id().to_string();
+        let connector_id = ctx.subject_id();
+        let connector = connector_id.to_string();
+        // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-authorize
+        // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-group
         let mut by_subject: BTreeMap<Uuid, Vec<SourceRecord>> = BTreeMap::new();
         for record in records {
             by_subject
@@ -233,34 +252,39 @@ impl RecordForgetService {
                 });
         }
         let deadline = self.writes.deadline();
+        // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-group
         let mut forgotten = Forgotten::default();
         for (subject_id, records) in &by_subject {
-            let done = self
-                .forget_in(
-                    SubjectKey {
-                        tenant_id,
-                        subject_id: *subject_id,
-                    },
-                    &connector,
-                    records,
-                    deadline,
-                )
-                .await?;
+            let key = SubjectKey {
+                tenant_id,
+                subject_id: *subject_id,
+            };
+            let done = self.forget_in(key, &connector, records, deadline).await?;
+            // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-identities
+            self.events.record(DeletionEvent::RecordsForgotten {
+                tenant_id,
+                subject_id: *subject_id,
+                connector: connector_id,
+                removed: done.removed,
+                kept: done.kept,
+                under_review: done.under_review,
+            });
+            let keys: Vec<RecordKey> = records
+                .iter()
+                .map(|record| {
+                    RecordKey::of(IdentityParts {
+                        connector: &record.connector,
+                        provenance: &record.provenance,
+                        version: &record.version,
+                    })
+                })
+                .collect();
+            self.ids.remove_ids(&scope, key, &keys).await?;
+            // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-identities
             forgotten.removed += done.removed;
             forgotten.kept += done.kept;
             forgotten.under_review += done.under_review;
         }
-        let keys: Vec<RecordKey> = records
-            .iter()
-            .map(|record| {
-                RecordKey::of(IdentityParts {
-                    connector: &connector,
-                    provenance: &record.provenance,
-                    version: &record.version,
-                })
-            })
-            .collect();
-        self.ids.remove_ids(&scope, tenant_id, &keys).await?;
         Ok(forgotten)
     }
 
@@ -279,7 +303,9 @@ impl RecordForgetService {
             ProfileWrites::before_write(deadline, "forget", self.writes.construct(key.tenant_id))
                 .await?;
         let (construct, scope) = (&construct, &scope);
-        self.writes
+        // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-write
+        let written = self
+            .writes
             .with_reruns(deadline, "forget", move || async move {
                 let current = ProfileWrites::before_write(
                     deadline,
@@ -322,6 +348,8 @@ impl RecordForgetService {
                 WriteError::MaybeWritten(err) => DomainError::Unavailable(format!(
                     "forgetting the records may have landed; send it again: {err}"
                 )),
-            })
+            });
+        // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-write
+        written
     }
 }

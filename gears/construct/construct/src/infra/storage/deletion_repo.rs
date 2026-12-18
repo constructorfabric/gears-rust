@@ -190,17 +190,20 @@ impl RecordIdRemoval for DeletionTables {
     async fn remove_ids(
         &self,
         scope: &AccessScope,
-        tenant_id: Uuid,
+        key: SubjectKey,
         keys: &[RecordKey],
     ) -> Result<u64, DomainError> {
         let conn = self.db.conn().map_err(DomainError::from)?;
         remove_record_ids(
             &conn,
             scope,
-            tenant_id,
-            Condition::all().add(
-                record_ids::Column::RecordKey.is_in(keys.iter().map(|key| key.as_str().to_owned())),
-            ),
+            key.tenant_id,
+            Condition::all()
+                .add(record_ids::Column::SubjectId.eq(key.subject_id))
+                .add(
+                    record_ids::Column::RecordKey
+                        .is_in(keys.iter().map(|key| key.as_str().to_owned())),
+                ),
         )
         .await
     }

@@ -915,25 +915,34 @@ async fn a_schema_change_that_read_no_row_conflicts_with_an_erasure_that_finishe
 }
 
 #[tokio::test]
-async fn a_forget_removes_the_named_identities_of_the_tenant_and_no_other() {
+async fn a_forget_removes_the_named_identities_of_the_subject_and_no_other() {
     use crate::domain::record_forget::RecordIdRemoval as _;
 
     let t = tables().await;
     let (key, neighbour) = (subject(), subject());
+    let other_subject = SubjectKey {
+        subject_id: Uuid::new_v4(),
+        ..key
+    };
     let forgotten = t.add_identity(key).await;
     t.add_identity(key).await;
+    let of_other_subject = t.add_identity(other_subject).await;
     let elsewhere = t.add_identity(neighbour).await;
 
     let removed = t
         .store
-        .remove_ids(&tenant_scope(key), key.tenant_id, &[forgotten, elsewhere])
+        .remove_ids(
+            &tenant_scope(key),
+            key,
+            &[forgotten, of_other_subject, elsewhere],
+        )
         .await
         .unwrap();
 
     assert_eq!(removed, 1);
     assert_eq!(
         t.identities().await,
-        2,
-        "the tenant's other identity and another tenant's stay"
+        3,
+        "the subject's other identity, another subject's and another tenant's stay"
     );
 }

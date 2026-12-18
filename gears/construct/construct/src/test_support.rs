@@ -2960,19 +2960,26 @@ pub fn add_fresh_kind() -> crate::domain::profile_schema::SchemaChange {
     }
 }
 
-/// The identities of received records removed, per tenant.
+/// The identities of received records removed, per subject; every removal fails as unavailable while the flag is
+/// set.
 #[derive(Default)]
-pub struct MemoryRecordIds(pub std::sync::Mutex<Vec<(Uuid, Vec<RecordKey>)>>);
+pub struct MemoryRecordIds(
+    pub std::sync::Mutex<Vec<(crate::domain::subject_settings::SubjectKey, Vec<RecordKey>)>>,
+    pub std::sync::atomic::AtomicBool,
+);
 
 #[async_trait]
 impl RecordIdRemoval for MemoryRecordIds {
     async fn remove_ids(
         &self,
         _scope: &AccessScope,
-        tenant_id: Uuid,
+        key: crate::domain::subject_settings::SubjectKey,
         keys: &[RecordKey],
     ) -> Result<u64, DomainError> {
-        self.0.lock().unwrap().push((tenant_id, keys.to_vec()));
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DomainError::Unavailable("the database is down".to_owned()));
+        }
+        self.0.lock().unwrap().push((key, keys.to_vec()));
         Ok(keys.len() as u64)
     }
 }
@@ -2989,6 +2996,7 @@ pub struct ForgettingConnector {
     pub writer: Arc<MemoryWriter>,
     pub reviews: Arc<MemoryReviews>,
     pub ids: Arc<MemoryRecordIds>,
+    pub events: Arc<RecordingDeletionEvents>,
 }
 
 impl ForgettingConnector {
@@ -3024,6 +3032,15 @@ impl ForgettingConnector {
             writer,
             reviews: Arc::default(),
             ids: Arc::default(),
+            events: Arc::default(),
+        }
+    }
+
+    /// The subject of the connector's records.
+    pub fn key(&self) -> crate::domain::subject_settings::SubjectKey {
+        crate::domain::subject_settings::SubjectKey {
+            tenant_id: self.tenant,
+            subject_id: self.subject,
         }
     }
 
@@ -3049,6 +3066,7 @@ impl ForgettingConnector {
             Arc::new(writes),
             Arc::clone(&self.reviews) as _,
             Arc::clone(&self.ids) as _,
+            Arc::clone(&self.events) as _,
             PolicyEnforcer::new(resolver),
         )
     }

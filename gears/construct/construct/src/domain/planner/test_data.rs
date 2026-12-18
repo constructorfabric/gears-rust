@@ -230,11 +230,28 @@ pub(super) struct Profiles {
     pub(super) hanging: bool,
     /// The person's forget marks, on every read.
     pub(super) marks: Vec<Mark>,
-    /// How many first reads find the facts; every later read finds none. `None`: every read finds them.
-    pub(super) reads_with_facts: Option<u64>,
+    /// What every read after the first finds.
+    pub(super) later: LaterReads,
+    /// Runs once, at the second read, as a change that lands between two reads.
+    pub(super) between: Mutex<Option<Between>>,
     pub(super) readers: Mutex<Vec<Uuid>>,
     /// The candidates the profile holds.
     pub(super) candidates: Mutex<Vec<crate::domain::profile::Candidate>>,
+}
+
+/// A change that lands between two reads.
+pub(super) type Between = Box<dyn FnOnce() + Send>;
+
+/// What a read after the first finds.
+#[derive(Default)]
+pub(super) enum LaterReads {
+    /// The facts of the first.
+    #[default]
+    Same,
+    /// No facts.
+    NoFacts,
+    /// The same nodes, each with another value.
+    OtherValues,
 }
 
 #[async_trait]
@@ -257,17 +274,25 @@ impl ProfileSource for Profiles {
         if self.failing {
             Err(DomainError::Unavailable("graph storage is down".to_owned()))
         } else {
+            if reads == 2
+                && let Some(between) = self.between.lock().expect("lock").take()
+            {
+                between();
+            }
             let mut read = Profile {
                 marks: self.marks.clone(),
                 candidates: self.candidates.lock().expect("lock").clone(),
                 ..profile()
             };
             read.version = read.version.map(|first| first + reads - 1);
-            if self
-                .reads_with_facts
-                .is_some_and(|with_facts| reads > with_facts)
-            {
-                read.facts.clear();
+            match (reads > 1, &self.later) {
+                (false, _) | (true, LaterReads::Same) => {}
+                (true, LaterReads::NoFacts) => read.facts.clear(),
+                (true, LaterReads::OtherValues) => {
+                    for fact in &mut read.facts {
+                        fact.value = json!({ "name": "Someone else" });
+                    }
+                }
             }
             Ok(read)
         }
