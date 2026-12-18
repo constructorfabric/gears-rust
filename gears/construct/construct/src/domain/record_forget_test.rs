@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::json;
+use uuid::Uuid;
 
 use super::deletion::DeletionEvent;
 use super::error::DomainError;
@@ -326,9 +327,15 @@ async fn a_connector_forgets_its_record_in_one_write_and_its_identity_goes() {
 async fn a_forget_asks_the_policy_service_to_forget_records_of_the_named_tenant() {
     let connector = ForgettingConnector::new();
     let resolver = Arc::new(RecordingResolver::default());
+    let caller_of_another_tenant = context_of(connector.connector, Uuid::new_v4());
 
     connector
-        .forget(resolver.clone(), &[connector.msg_1()])
+        .service(resolver.clone())
+        .forget(
+            &caller_of_another_tenant,
+            connector.tenant,
+            &[connector.msg_1()],
+        )
         .await
         .unwrap();
 
