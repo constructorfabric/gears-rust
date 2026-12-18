@@ -97,7 +97,6 @@ tower = { workspace = true, features = ["util"] }
 # listener, an OIDC backend against a mock IdP (key, JWKS, counted token endpoint), raw HTTP.
 oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../plugins/oidc-authn-plugin", features = ["test-util"] }
 toolkit-http = { workspace = true }
-toolkit-http-middleware = { workspace = true }
 httpmock = { workspace = true }
 jsonwebtoken = { workspace = true }
 rcgen = { workspace = true }

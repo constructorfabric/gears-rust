@@ -1622,7 +1622,6 @@ dependencies = [
  "cf-gears-toolkit-contract",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-http",
- "cf-gears-toolkit-http-middleware",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",

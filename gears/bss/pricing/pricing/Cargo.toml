@@ -7,10 +7,10 @@ description = "PriceBook pricing gear"
 [lib]
 name = "bss_pricing"
 
-# Shared test helpers reached only through `#[path = "../<dir>/mod.rs"]`, which
-# cargo-shear cannot follow, so it reports the files as unlinked. They are compiled.
+# A shared test helper reached only through `#[path = "../<dir>/mod.rs"]`, which
+# cargo-shear cannot follow, so it reports the file as unlinked. It is compiled.
 [package.metadata.cargo-shear]
-ignored-paths = ["tests/common/mod.rs", "tests/policy_support/mod.rs"]
+ignored-paths = ["tests/policy_support/mod.rs"]
 
 [lints]
 workspace = true

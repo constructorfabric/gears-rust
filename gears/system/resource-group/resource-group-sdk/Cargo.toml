@@ -31,12 +31,6 @@ rest-server = ["toolkit-contract/rest-server", "dep:axum"]
 # Real OTEL propagation + client metrics in the generated REST clients.
 otel = ["rest-client", "toolkit-contract/otel"]
 
-# `#[toolkit::contract]` puts `#[::async_trait::async_trait]` on the traits it
-# generates; cargo-shear misses it because `--expand` expands that attribute
-# away before it scans.
-[package.metadata.cargo-shear]
-ignored = ["async-trait"]
-
 [dependencies]
 # Per ADR 0005 the trait boundary is `CanonicalError`; the SDK ships
 # `ResourceGroupError` as an opt-in `From<CanonicalError>` projection
