@@ -101,6 +101,7 @@ async fn start_outbox(
     let handle = Outbox::builder(db.db())
         .table_prefix(OUTBOX_TABLE_PREFIX)
         .expect("the default group's prefix is valid")
+        .processor_tuning(crate::infra::workers::ingest_outbox::processor_tuning())
         .queue(INGEST_QUEUE_NAME, Partitions::of(outbox_partitions.get()))
         .leased(IngestOutboxHandler::new(
             Arc::clone(&spec_manager),
