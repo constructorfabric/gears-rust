@@ -47,6 +47,20 @@ fn every_record_type_is_in_the_link_time_inventory() {
     }
 }
 
+/// The SDK's own collector, which the Construct gear publishes, holds the
+/// record types and nothing else.
+#[test]
+fn the_crate_collector_holds_exactly_the_record_types() {
+    let collected: std::collections::BTreeSet<String> = crate::gts_declarations()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let expected: std::collections::BTreeSet<String> =
+        RECORD_TYPES.iter().map(|id| (*id).to_owned()).collect();
+
+    assert_eq!(collected, expected);
+}
+
 #[test]
 fn every_record_type_validates_in_a_gts_store_and_only_the_base_is_abstract() {
     let mut store = store();

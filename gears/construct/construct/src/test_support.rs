@@ -485,57 +485,18 @@ pub fn example_records() -> Vec<serde_json::Value> {
     ]
 }
 
-/// The record types of the SDK, as the types registry serves them after it
-/// drained the link-time inventory: the base, and each derived type with the
-/// base as its parent.
-pub fn sdk_record_type_schemas() -> Vec<types_registry_sdk::GtsTypeSchema> {
-    use types_registry_sdk::{GtsTypeId, GtsTypeSchema};
-
-    let registered =
-        toolkit_gts::all_inventory_type_schemas().expect("the inventory schemas parse");
-    let schema = |type_id: &str| -> serde_json::Value {
-        registered
-            .iter()
-            .find(|schema| schema["$id"] == format!("gts://{type_id}"))
-            .cloned()
-            .expect("the SDK submits every record type")
-    };
-    let base = Arc::new(
-        GtsTypeSchema::try_new(
-            GtsTypeId::new(construct_sdk::gts::RECORD_BASE_TYPE),
-            schema(construct_sdk::gts::RECORD_BASE_TYPE),
-            None,
-            None,
-        )
-        .expect("base type"),
-    );
-    let mut schemas = vec![(*base).clone()];
-    for type_id in construct_sdk::gts::RECORD_TYPES
-        .into_iter()
-        .filter(|type_id| *type_id != construct_sdk::gts::RECORD_BASE_TYPE)
-    {
-        schemas.push(
-            GtsTypeSchema::try_new(
-                GtsTypeId::new(type_id),
-                schema(type_id),
-                None,
-                Some(Arc::clone(&base)),
-            )
-            .expect("derived type"),
-        );
-    }
-    schemas
+/// A mock types registry holding every Type Schema and Instance of this
+/// binary's GTS inventory, which includes the SDK's record types.
+pub fn record_types_registry() -> Arc<types_registry_sdk::testing_platform::MockTypesRegistry> {
+    let registry = Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
+    registry.seed_inventory();
+    registry
 }
 
 /// A `ClientHub` with a types registry that knows the SDK's record types.
 pub fn hub_with_record_types() -> Arc<toolkit::client_hub::ClientHub> {
-    use types_registry_sdk::TypesRegistryClient;
-    use types_registry_sdk::testing::MockTypesRegistryClient;
-
     let hub = Arc::new(toolkit::client_hub::ClientHub::new());
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_type_schemas(sdk_record_type_schemas()));
-    hub.register::<dyn TypesRegistryClient>(registry);
+    record_types_registry().install(&hub);
     hub
 }
 
@@ -751,6 +712,7 @@ pub fn connector_plan(steps: Vec<Step>) -> Plan {
         },
         profile_version: Some(3),
         steps,
+        candidates: None,
     }
 }
 
@@ -1297,6 +1259,7 @@ pub async fn run_graph_offboarding(store: &graph_storage::infra::fake_store::Fak
 /// opted in.
 pub fn unchecked_processing() -> crate::config::ProcessingConfig {
     crate::config::ProcessingConfig {
+        promotion_signals: 1,
         run_without_sensitive_data_checks: true,
         ..crate::config::ProcessingConfig::default()
     }

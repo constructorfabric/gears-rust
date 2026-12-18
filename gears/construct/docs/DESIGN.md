@@ -645,7 +645,7 @@ The SDK offers the same operations as REST, under the same permissions. It is th
 
 | Dependency Gear | Interface Used | Purpose |
 |-------------------|----------------|----------|
-| [Types registry](../../system/types-registry/docs/DESIGN.md) | SDK client | Resolve a record's type and base types; hold Construct's profile types |
+| [Types registry](../../system/types-registry/docs/DESIGN.md) | SDK: tenant API (`TypesRegistryApi`) and GTS publication | Resolve a record's type and base types as the pushing connector; the gear publishes its record types and permissions before `init` |
 | [AuthN resolver](../../system/authn-resolver/README.md) | SDK client | The caller's identity on every request |
 | [AuthZ resolver](../../system/authz-resolver/README.md) | SDK client | A decision for every operation and category |
 | [Tenant resolver](../../system/tenant-resolver/README.md) | SDK client | The caller's tenant on every request |

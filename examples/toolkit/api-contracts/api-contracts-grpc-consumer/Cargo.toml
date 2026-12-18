@@ -14,14 +14,14 @@ name = "cf_api_contracts_grpc_consumer"
 
 [features]
 default = []
-# OoP binary (api-contracts-grpc-consumer-oop): bootstrap + embedded authn stack.
+# OoP binary (api-contracts-grpc-consumer-oop): bootstrap + embedded authn stack over the
+# platform types registry (found in the directory, never embedded).
 oop_module = [
     "dep:clap",
     "dep:mimalloc",
     "toolkit/bootstrap",
     "dep:authn-resolver",
     "dep:static-authn-plugin",
-    "dep:types-registry",
 ]
 
 [lints]
@@ -52,7 +52,6 @@ clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 authn-resolver = { package = "cf-gears-authn-resolver", path = "../../../../gears/system/authn-resolver/authn-resolver", optional = true }
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
-types-registry = { package = "cf-gears-types-registry", path = "../../../../gears/system/types-registry/types-registry", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

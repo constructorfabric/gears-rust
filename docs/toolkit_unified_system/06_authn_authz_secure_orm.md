@@ -712,7 +712,7 @@ For development and testing, Gears provide static AuthN and AuthZ plugins:
   - `accept_all`: any non-empty token maps to a default identity
   - `static_tokens`: specific tokens map to specific identities (subject_id, tenant_id, scopes)
 
-- **Static AuthZ plugin** — uses the requested context root, falling back to the subject tenant. It denies an absent or nil tenant and requests containing group selectors. On a permit it emits an `in` branch for supported `owner_tenant_id`. With `tenant_hierarchy` it also emits subtree branches for supported `owner_tenant_id` and `id`. If none apply, the response has empty constraints. Use a PDP with owner-based policies for endpoints that require an `owner_id` constraint. [Plugin implementation](../../gears/system/authz-resolver/plugins/static-authz-plugin/src/domain/service.rs)
+- **Static AuthZ plugin** — uses the requested context root, falling back to the subject tenant. It denies an absent or nil tenant, requests containing group selectors, and subjects listed in its `denied_subjects` config. On a permit it emits an `in` branch for supported `owner_tenant_id`. With `tenant_hierarchy` it also emits subtree branches for supported `owner_tenant_id` and `id`. If none apply, the response has empty constraints. Use a PDP with owner-based policies for endpoints that require an `owner_id` constraint. [Plugin implementation](../../gears/system/authz-resolver/plugins/static-authz-plugin/src/domain/service.rs)
 
 ### Feature flags
 

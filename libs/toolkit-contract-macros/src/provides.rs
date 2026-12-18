@@ -42,7 +42,7 @@ pub struct ProvidedContract {
     /// In-process factory. Required when `transports` includes `local`; a
     /// provider served only remotely (its in-process access goes through
     /// another seam) omits it.
-    pub local: Option<Path>,
+    pub local: Option<Expr>,
     /// Transports the contract is exposed over; defaults to local only.
     pub transports: Vec<Transport>,
     /// Optional override for the generated REST client type path.
@@ -75,7 +75,7 @@ pub enum Transport {
 /// Optional keys of one contract, before defaults are applied.
 #[derive(Clone, Default)]
 struct Settings {
-    local: Option<Path>,
+    local: Option<Expr>,
     transports: Option<Vec<Transport>>,
     rest_client: Option<Path>,
     grpc_client: Option<Path>,
@@ -97,11 +97,14 @@ impl Settings {
         let key = &kv.key;
         let value = kv.value.clone();
         match key.to_string().as_str() {
+            "local" => {
+                per_contract(key)?;
+                self.local = Some(local_factory(value)?);
+            }
             "transports" => self.transports = Some(into_transports(value, key)?),
             "policies" => self.policies = Some(into_exprs(value, key)?),
             name => {
                 let path_slot = match name {
-                    "local" => Some(&mut self.local),
                     "rest_client" => Some(&mut self.rest_client),
                     "grpc_client" => Some(&mut self.grpc_client),
                     "ir_fn" => Some(&mut self.ir_fn),
@@ -159,7 +162,7 @@ impl Parse for ProvidesAttr {
                 (None, true) => {
                     return Err(args.error_at(
                         entry,
-                        "missing required arg `local = path::to::factory_fn` \
+                        "missing required arg `local = path::to::factory_fn` or `local = self.method` \
                          (required when `transports` includes `local`)",
                     ));
                 }
@@ -185,6 +188,24 @@ impl Parse for ProvidesAttr {
             });
         }
         Ok(Self { contracts })
+    }
+}
+
+/// The generated method supplies both arguments. Accept a function path or
+/// a method on this gear, without a call or an arbitrary receiver expression.
+fn local_factory(value: Expr) -> SynResult<Expr> {
+    match &value {
+        Expr::Path(_) => Ok(value),
+        Expr::Field(field)
+            if matches!(field.member, syn::Member::Named(_))
+                && matches!(field.base.as_ref(), Expr::Path(p) if p.path.is_ident("self")) =>
+        {
+            Ok(value)
+        }
+        _ => Err(syn::Error::new_spanned(
+            value,
+            "`local` expects a function path or `self.method`",
+        )),
     }
 }
 
@@ -284,7 +305,7 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
         )
     });
 
-    let local_path = attr.local.as_ref();
+    let factory = attr.local.as_ref();
     let transports = &attr.transports;
     let enable_local = transports.contains(&Transport::Local);
     let enable_rest = transports.contains(&Transport::Rest);
@@ -345,11 +366,11 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
     };
 
     // Build the match arms based on enabled transports.
-    let local_arm = if let (true, Some(local_path)) = (enable_local, local_path) {
+    let local_arm = if let (true, Some(factory)) = (enable_local, factory) {
         quote! {
             ::toolkit_contract::wiring::ClientWiring::Local => {
                 let __policies = #policy_stack_expr;
-                #local_path(ctx, __policies)?
+                #factory(ctx, __policies)?
             }
         }
     } else {
@@ -505,6 +526,29 @@ mod tests {
         let mut attr = parse_all(args)?;
         assert_eq!(attr.contracts.len(), 1);
         Ok(attr.contracts.remove(0))
+    }
+
+    #[test]
+    fn local_factories_can_mix_methods_and_function_paths() {
+        let attr =
+            parse_all("contract = [sdk::A(local = self.build_a), sdk::B(local = Self::build_b)]")
+                .expect("parses");
+        let item = syn::parse_quote!(
+            struct Gear;
+        );
+        let out = super::generate(&attr, &item).unwrap().to_string();
+        assert!(out.contains("self . build_a (ctx , __policies)"), "{out}");
+        assert!(out.contains("Self :: build_b (ctx , __policies)"), "{out}");
+    }
+
+    #[test]
+    fn local_method_requires_the_gear_receiver_and_no_arguments() {
+        for factory in ["other.build", "self.0", "self.inner.build", "self.build()"] {
+            let err = parse(&format!("contract = sdk::Api, local = {factory}"))
+                .err()
+                .expect(factory);
+            assert!(err.to_string().contains("self.method"), "{err}");
+        }
     }
 
     #[test]

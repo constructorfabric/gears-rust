@@ -2284,6 +2284,7 @@ mod request_limits {
                 version,
                 advertise_uri,
                 listen_addr,
+                listener,
                 probe_bind_addr,
                 drain_timeout,
                 heartbeat_interval,
@@ -2350,6 +2351,7 @@ mod request_limits {
                 )
             );
             assert!(Arc::ptr_eq(&actual_directory, &directory));
+            assert!(listener.is_none(), "the host binds `listen_addr` itself");
         }
     }
 }

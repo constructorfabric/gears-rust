@@ -29,7 +29,7 @@ This design extends the ToolKit gear system to support out-of-process deployment
 transparency**: the same Rust trait, OperationBuilder routes, and ClientHub wiring work across all three deployment
 profiles without source changes. **Flight Control** is the minimal platform control-plane deployment unit — it runs the
 orchestrator (`service-discovery` / `DirectoryService`), the transport + edge (`grpc-hub`, `api-gateway`), and edge JWT
-validation (`authn-resolver`), coordinating OoP gear lifecycle, discovery, and gateway registration. The AuthZ plane and
+validation through a local or remote `authn-resolver`, coordinating OoP gear lifecycle, discovery, and gateway registration. The AuthZ plane and
 application gears run out-of-process. The architecture is built on four pillars:
 
 1. **OoP gears run their own HTTP server** using the same ToolKit middleware stack (OperationBuilder, error handling,
@@ -70,7 +70,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | NFR ID                            | NFR Summary                  | Allocated To                                               | Design Response                                                                           | Verification Approach                                            |
 |-----------------------------------|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------|
 | `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; UDS transport on same-host | Automated benchmark: 1000 echo requests, measure p95             |
-| `cpt-cf-nfr-per-hop-revalidation`  | One JWT verify per hop (~0.5 ms) | `api-gateway` authn + OoP `security_context_middleware` | Each hop re-validates via `authn-resolver` with cached JWKS (cpt-cf-adr-two-plane-auth); single IdP trust root | Latency benchmark + forged-signature rejection test |
+| `cpt-cf-nfr-per-hop-revalidation`  | Validate JWT at each hop (~0.5 ms locally with cached JWKS) | `api-gateway` authn + OoP `security_context_middleware` | Each hop uses a local resolver or a remote resolver over a protected channel (cpt-cf-adr-two-plane-auth). | Latency benchmark + forged-signature rejection test + plaintext refusal with `require_tls` |
 | `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | `toolkit-http` timeout + connection error → mapped to 503 Problem response                 | Integration test: stop target, assert 503                        |
 
 #### Key ADRs
@@ -165,9 +165,11 @@ internal paths but MUST NOT be required for standard gear communication.
 
 - [ ] `p1` - **ID**: `cpt-cf-principle-per-hop-revalidation`
 
-The JWT is re-validated at **every hop** via AuthN Resolver (~0.5 ms with cached JWKS); the IdP signature is the trust
-root, not the transport. Each gear reconstructs `SecurityContext` from the validated claims. There is no fast path that
-skips signature verification — `PeerAuthenticated` (platform plane) never substitutes for tenant-plane validation.
+At **every hop**, the host validates the JWT through AuthN Resolver and reconstructs `SecurityContext` from the result.
+The resolver verifies the IdP signature. A host using a remote resolver also relies on the authenticity and integrity
+of the resolver's response. Protect that hop with verified TLS or a trusted mesh as described in
+[ADR-0008](ADR/0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology). The SDK may reuse a validated result for
+the same token within the documented cache window. `PeerAuthenticated` never substitutes for tenant-plane validation.
 
 **ADRs**: `cpt-cf-adr-two-plane-auth`
 
@@ -502,7 +504,8 @@ The existing `api-gateway` gear (`gears/system/api-gateway/src/gear.rs`) impleme
 - `ApiGatewayCapability` trait (`rest_prepare` / `rest_finalize`) which directly wires in-process gear routes into the
   shared Axum router.
 - `OpenApiRegistry` trait for collecting `OperationSpec` entries and building OpenAPI docs.
-- Auth middleware that validates JWT via `AuthNResolverClient` and inserts `SecurityContext` into request extensions.
+- Auth middleware that validates the bearer via `AuthNResolverApi::authenticate()` and inserts `SecurityContext` into
+  request extensions.
 - An HTTP server (`serve` lifecycle method) that binds to a socket and serves the finalized router.
 - The `OperationSpec` already has `exposed: bool` which can drive which routes are registered in the gateway for
   external access.
@@ -694,7 +697,8 @@ Pipeline:
 ##### Why this component exists
 
 When a gear runs out-of-process, the tenant `SecurityContext` must be rebuilt on the far side of each hop. The chosen
-model (cpt-cf-adr-two-plane-auth) forwards the original `Authorization: Bearer <jwt>` as-is and **re-validates** it at every hop,
+model (cpt-cf-adr-two-plane-auth) sends the context's bearer in `Authorization: Bearer <token>` (the token this hop
+validated, or the plugin's `access_token` when it supplied one) and **re-validates** it at every hop,
 reconstructing `SecurityContext` from the validated claims — rather than serializing the context into an envelope. This
 component owns that single-header propagation + re-validation path. Because `bearer_token` is `#[serde(skip)]`, there is
 no serialized context on the wire anyway: the JWT in the header is the only thing carried, and the receiving gear
@@ -705,7 +709,7 @@ rebuilds the full context (including the bearer token) from it.
 - `SecurityContext` (`libs/toolkit-security/src/context.rs`) uses `SecretString` (from `secrecy` crate) for
   `bearer_token`, with `#[serde(skip)]`.
 - `toolkit-security/src/bin_codec.rs` already provides `encode_bin(ctx) -> Vec<u8>` and
-  `decode_bin(bytes) -> SecurityContext` using postcard with a version byte prefix (`SECCTX_BIN_VERSION = 1`). Since
+  `decode_bin(bytes) -> SecurityContext` using postcard with a version byte prefix (`SECCTX_BIN_VERSION`). Since
   postcard respects serde attributes, `bearer_token` is excluded from the binary encoding.
 - `toolkit-transport-grpc` already provides `attach_secctx(meta, ctx)` and `extract_secctx(meta)` for gRPC binary
   metadata using the key `"x-secctx-bin"`. This works because gRPC binary metadata (keys ending in `-bin`) carries raw
@@ -717,13 +721,14 @@ rebuilds the full context (including the bearer token) from it.
 
 ##### Responsibility scope
 
-- Define the single-header HTTP propagation contract: `Authorization: Bearer <jwt>` carries the original token,
-  forwarded as-is across hops.
+- Define the single-header HTTP propagation contract: `Authorization: Bearer <token>` carries the context's bearer —
+  the token this hop validated, or the plugin's `access_token` when it supplied one.
 - Provide `attach_bearer_http(request, secctx)` — sets `Authorization: Bearer <jwt>` from `secctx.bearer_token()` on an
   outgoing request. No binary encoding.
-- Provide Axum middleware (`security_context_middleware`) that extracts the bearer token and **re-validates it** via
-  `AuthNResolverClient::authenticate()`, then inserts the reconstructed `SecurityContext` into request extensions. One
-  code path; no `x-secctx-bin` decode.
+- Provide Axum middleware (`security_context_middleware`) that extracts the bearer token and **re-validates it** via the
+  host's `DynBearerAuthenticator` (`toolkit-security`; the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`,
+  in process or through the remote resolver), then inserts the reconstructed `SecurityContext` into request extensions.
+  One code path; no `x-secctx-bin` decode.
 - `encode_bin` / `decode_bin` remain for in-process gRPC metadata only (Profile 1).
 
 ##### Responsibility boundaries
@@ -820,11 +825,12 @@ plane (user JWT) or the platform plane (gear identity), not both. The two planes
 
 When both middlewares are installed, `InternalAuthMiddleware` (platform plane) runs before `security_context_middleware` (tenant
 plane). On a system call it sets `PeerAuthenticated { name }` for workload-policy decisions; on a user-propagated call
-`security_context_middleware` **re-validates** the JWT via `AuthNResolverClient` and reconstructs `SecurityContext`.
+`security_context_middleware` **re-validates** the JWT via the host's `DynBearerAuthenticator` and reconstructs
+`SecurityContext`.
 
-Note: `PeerAuthenticated` is **not** a prerequisite for trusting the user context — the JWT is self-authenticating, so
-`security_context_middleware` re-validates it regardless of peer trust. There is no unsigned envelope to gate behind peer
-authentication.
+The forwarding gear's `PeerAuthenticated` status has no bearing on tenant validation.
+`security_context_middleware` checks the bearer regardless of that status. If the check uses a remote AuthN resolver,
+the client still needs a protected channel to that resolver.
 
 ###### `PeerAuthenticated` vs `PlatformSecurityContext`
 
@@ -944,7 +950,7 @@ boundary.
 
 The existing plugin pattern (uniform across authn-resolver, authz-resolver, mini-chat):
 
-1. **SDK crate** defines a plugin trait (e.g., `AuthNResolverPluginClient`) and a GTS spec type (e.g.,
+1. **SDK crate** defines a plugin trait (e.g., `AuthNResolverPluginBackend`) and a GTS spec type (e.g.,
    `AuthNResolverPluginSpecV1`).
 2. **Plugin gear** registers itself with types-registry via `BaseToolkitPluginV1<SpecV1>` (vendor, priority,
    properties) and registers `Arc<dyn PluginTrait>` on ClientHub via
@@ -980,10 +986,10 @@ The approach makes ClientHub scoped resolution transport-transparent:
 
 Key design decisions:
 
-1. **`#[toolkit::plugin(trait = AuthNResolverPluginClient)]` macro** generates:
+1. **`#[toolkit::plugin(trait = AuthNResolverPluginBackend)]` macro** generates:
     - **Server side**: REST (or gRPC) endpoints for each trait method. Plugin author implements the trait; the macro
       wraps it with HTTP handlers.
-    - **Client side**: `RemoteAuthNResolverPluginClient` struct implementing `AuthNResolverPluginClient` that calls the
+    - **Client side**: `RemoteAuthNResolverPluginBackend` struct implementing `AuthNResolverPluginBackend` that calls the
       remote endpoints via `toolkit-http`, with SecurityContext propagation.
     - **Wiring**: `wire_plugin_client(hub, gts_id, endpoint)` that registers the remote client on ClientHub scoped.
 
@@ -1123,7 +1129,7 @@ and no bespoke gateway admin API is needed. Notes:
 | service-discovery   | DirectoryClient SDK              | Service registration and discovery for OoP gears     |
 | grpc-hub              | gRPC server hosting              | Hosts DirectoryService gRPC endpoint                   |
 | api-gateway           | ToolKitGatewayProvider (internal) | Reverse-proxy routes for OoP gear public APIs        |
-| authn-resolver        | AuthNResolverClient SDK          | JWT validation at gateway edge                         |
+| authn-resolver        | AuthNResolverApi SDK             | Bearer validation at the edge and at every OoP hop     |
 | toolkit-http           | HttpClient                       | Transport for generated REST clients and gateway proxy |
 | toolkit-security       | SecurityContext                  | Auth context propagation                               |
 | toolkit-transport-grpc | gRPC metadata helpers            | SecurityContext gRPC propagation (existing)            |
@@ -1480,7 +1486,7 @@ spawns, as Kubernetes does for pods in Profile 3:
 - Each gear is an independent k8s Deployment + Service.
 - Public API ingress follows the edge mode (§ 3.10): **Mode A** keeps the built-in api-gateway (in the platform pod) as the edge; **Mode B** uses an external gateway (Kong, Tyk, Envoy).
 - k8s DNS provides service discovery; DirectoryService is optional for metadata.
-- The minimal Flight Control control-plane unit (service-discovery, grpc-hub, types-registry, api-gateway, authn-resolver) runs as the platform pod (see § Flight Control Composition). The AuthZ plane (authz-resolver + its trust-coupled chain tenant-resolver + resource-group, kept together in one unit) runs as its own pod and serves `/evaluate` via directory resolution. Higher-level platform services (account-management, credstore) run as their own pods; account-management remains trust-coupled to the AuthZ plane until `am.system` migrates to S2S credentials.
+- The minimal Flight Control control-plane unit (service-discovery, grpc-hub, types-registry, api-gateway, optional authn-resolver) runs as the platform pod (see § Flight Control Composition). The AuthZ plane (authz-resolver + its trust-coupled chain tenant-resolver + resource-group, kept together in one unit) runs as its own pod and serves `/evaluate` via directory resolution. Higher-level platform services (account-management, credstore) run as their own pods; account-management remains trust-coupled to the AuthZ plane until `am.system` migrates to S2S credentials.
 
 > **Amended by [ADR-0009 (Instance-Addressable Discovery)](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md)** for role-split / sharded gears:
 > - *"Each gear is an independent Deployment + Service"* holds for a single-role gear, but a gear running in differentiated **roles** or **sharded** maps to *multiple* role-qualified names — hence *multiple* Deployments/StatefulSets and *multiple* Services, one per role-name — not a single Service in front of the whole gear. Shard-targeted role-names advertise a **per-instance-addressable** endpoint (not a shared VIP); the workload mechanism (`StatefulSet` + headless Service or a self-registering `Deployment`) is the gear developer's choice.
@@ -1912,17 +1918,20 @@ The flow for REST clients:
 
 ### SecurityContext Reconstruction
 
-The OoP middleware extracts the bearer token from the `Authorization` header and re-validates it via
-`AuthNResolverClient::authenticate()`, which returns a fully-populated `SecurityContext` (including the bearer token).
-There is no `x-secctx-bin` envelope on the HTTP path.
+The OoP middleware extracts the bearer token from the `Authorization` header and re-validates it via the host's
+`DynBearerAuthenticator`: the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`, which returns a fully
+populated `SecurityContext` (its bearer is the presented token, or the plugin's `access_token` when it exchanged one).
+A host with the resolver gear gets the adapter from the resolver's `init`; a host without one publishes it over its
+`#[toolkit::consumes]` client (`publish_bearer_authenticator`, in a gear's `post_init`), and the runtime reads it after
+the `start` phase. There is no `x-secctx-bin` envelope on the HTTP path.
 
 ```rust
-use toolkit_security::SecurityContext;
+use toolkit_security::{AuthNError, DynBearerAuthenticator, SecurityContext};
 
-// Tenant-plane reconstruction: re-validate the JWT at every hop.
+// Tenant-plane reconstruction: re-validate the bearer at every hop.
 async fn secctx_from_request(
     headers: &HeaderMap,
-    authn: &AuthNResolverClient,
+    authn: &DynBearerAuthenticator,
 ) -> Result<SecurityContext, SecurityContextHttpError> {
     let token = headers
         .get("authorization")
@@ -1930,12 +1939,15 @@ async fn secctx_from_request(
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(SecurityContextHttpError::MissingAuth)?;
 
-    // Signature + claims check, JWKS-cached (~0.5 ms on hit). Returns a fully
-    // populated SecurityContext, so no post-deserialization bearer-token merge.
-    authn
-        .authenticate(token)
-        .await
-        .map_err(|_| SecurityContextHttpError::Unauthorized)
+    // Signature + claims check (JWKS-cached in process; a remote resolver call
+    // unless the SDK cache answers). Returns a fully populated SecurityContext,
+    // so no post-deserialization bearer-token merge. An unavailable backend is
+    // a 503, never a 401 and never anonymous.
+    authn.authenticate(token).await.map_err(|err| match err {
+        AuthNError::InvalidToken => SecurityContextHttpError::Unauthorized,
+        AuthNError::Unavailable => SecurityContextHttpError::Unavailable,
+        _ => SecurityContextHttpError::Internal,
+    })
 }
 
 fn attach_bearer_http(request: &mut Request, secctx: &SecurityContext) -> Result<()> {
@@ -1950,8 +1962,8 @@ fn attach_bearer_http(request: &mut Request, secctx: &SecurityContext) -> Result
 
 ### SecurityContext API Gap
 
-On the HTTP path this is irrelevant: the OoP middleware obtains `SecurityContext` from
-`AuthNResolverClient::authenticate()`, which already populates the bearer token. The gap applies only to the
+On the HTTP path this is irrelevant: the OoP middleware obtains `SecurityContext` from the bearer authenticator, which
+already populates the bearer token. The gap applies only to the
 in-process gRPC `decode_bin` path.
 
 The current `SecurityContext` struct has private fields and exposes `bearer_token()` as a getter only. There is no
@@ -1978,7 +1990,7 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 | grpc-hub | gRPC transport for the directory + platform-plane RPCs | Stateless. | Hosts the DirectoryService gRPC endpoint. |
 | api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) on one HTTP server | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. |
 | types-registry | GTS catalogue | Database-backed admission and reads; the legacy in-memory catalogue remains during migration. | System startup prepares registry seeds; application GTS publication waits for admission before application `init`. Legacy finalization runs after application `init`. |
-| authn-resolver | Edge JWT validation (bearer token → tenant `SecurityContext`) | No DB; JWKS cache only. | Stateless. Runs at the edge here and also embeds in each OoP pod for per-hop re-validation. |
+| authn-resolver (optional) | Edge bearer validation | In-memory plugin caches | A linked resolver serves the gateway locally and can serve workers remotely. Without a linked resolver, the gateway discovers a dedicated resolver through the directory. |
 
 ##### One directory per installation
 

@@ -654,7 +654,10 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
              /plan-revisions/{id}/checks, and missing: the ids the tenant does not hold or the \
              caller's plan-read scope does not admit (that door's 404). One stored read and one \
              Products call over the union of SKUs. An answer that is all missing makes no \
-             Products call. The plans list gains no ready flag (D-460). Refusals: 400 \
+             Products call. The information row DESCRIPTORS names the tenant's GL code and tax \
+             category from the Settings Service, read once for the whole set, and names neither \
+             while they cannot be read (D-557). The plans list gains no ready flag (D-460). \
+             Refusals: 400 \
              QUERY_INVALID for an empty list, more than 50 ids, a repeated id, a repeated \
              revision_ids key, a malformed id, or any other key; Products' own refusal; 503 \
              REGISTRY_UNAVAILABLE.",
@@ -684,7 +687,9 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
             "Returns every check of the revision on its sale date (coverage, SKUs, references, \
              book), whether it may be submitted, and quorum_required, the plan_revision quorum a \
              submit will need (D-481). The SKUs are read fresh, as they are now and not as of \
-             the sale date. An item with no entry keeps the row \
+             the sale date. The information row DESCRIPTORS names the tenant's GL code and tax \
+             category from the Settings Service; while they cannot be read it names neither, and \
+             the answer stays 200 with ready unchanged (D-557). An item with no entry keeps the row \
              ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512), and an item \
              priced per_unit whose recurring or one-time SKU has no unit keeps ITEM_SKU_UNIT_MISSING \
              red (D-565). A unit that a SKU change gives from a later date turns that row green at \

@@ -624,6 +624,27 @@ impl TryFrom<Problem> for CanonicalError {
 
 The GTS type URI is matched against the known set of 16 GTS identifiers to dispatch to the correct variant.
 
+#### REST client fallback
+
+The [REST client](../../../libs/toolkit-contract/src/runtime/canonical.rs) preserves the category, context and status override of a valid canonical `Problem`. Its context alone supplies any retry hint in the resulting error. If the body is missing or cannot be converted to a canonical error, the HTTP response status takes precedence over any conflicting status in the body.
+
+| HTTP status | Canonical category | Fallback context |
+|---|---|---|
+| 401 | `Unauthenticated` | Response preview as the reason |
+| 403 | `PermissionDenied` | Synthetic resource, response preview as the reason |
+| 404 | `NotFound` | Synthetic resource |
+| 409 | `AlreadyExists` | Synthetic resource |
+| 429 | `ResourceExhausted` | One provider quota violation with the optional retry hint |
+| 503 | `ServiceUnavailable` | Optional retry hint in `context.retry_after_seconds` |
+| 504 | `DeadlineExceeded` | The gateway timed out waiting for an upstream response |
+| All others, including 502 | `Internal` | Server-side diagnostic only |
+
+Synthetic resources use `unknown` for both type and name. For 429 and 503 the client accepts numeric [`Retry-After`](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) values in seconds and raises zero to one second. Missing, malformed and HTTP-date values leave the hint unset. The client omits gateway text from the public details of 429, 503 and 504.
+
+REST callers use these categories to distinguish throttling, temporary unavailability and timeouts. A bare 502 signals an upstream fault without identifying a time or capacity limit. A local client timeout also maps to `DeadlineExceeded`, even if no HTTP response arrived. The category alone cannot establish whether the provider processed a request.
+
+The [gRPC fallback table](https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md) applies to gRPC calls missing `grpc-status`. It groups 429, 502, 503 and 504 under `UNAVAILABLE`. REST clients retain the distinctions above so callers can apply the appropriate retry policy and report the cause.
+
 ### 3.4 Construction Paths
 
 Two entry points converge into the same `CanonicalError` type. These are the **only** construction paths — direct variant construction and internal constructors are inaccessible from outside the crate (enforced by `#[non_exhaustive]` on all variants and `pub(crate)` on internal constructors):

@@ -17,9 +17,12 @@ use tokio_util::sync::CancellationToken;
 pub enum Directive<P = ()> {
     /// More work available — re-execute immediately.
     Proceed(P),
-    /// No work — wait for any configured notifier (or cancellation if none).
+    /// No work — wait for any configured notifier, idle-only notifiers
+    /// included (or cancellation if none).
     Idle(P),
-    /// Soft sleep — listen for notifiers, wake early if notified before duration elapses.
+    /// Soft sleep — listen for notifiers, wake early if notified before
+    /// duration elapses. Idle-only notifiers (see
+    /// `WorkerBuilder::idle_notifier`) are not listened to.
     Sleep(Duration, P),
 }
 

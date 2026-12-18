@@ -1034,6 +1034,9 @@ reconciler, a minute at the default profile.
   transaction (the toolkit's `outbox::in_transaction` and main's gears). The engine's `apply` returns nothing,
   so the subjects would need a second mechanism. An error after an enqueue would also drop an unfired `Wake`,
   which the toolkit logs as a leak.
+- **The commit hook.** In a toolkit transaction an enqueue's wake fires at the transaction's
+  commit; the handle a subject or `TxOutbox` holds settles after the commit and is a spent
+  no-op on those enqueues, so the connection path is where the manual fire remains.
 
 **Source:** Main sync of 2026-09-29 (sync report, port 3; toolkit-db `2bfc76aec`); pricing phase 8 plan rev 2
 (run 8.2b).

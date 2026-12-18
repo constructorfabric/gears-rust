@@ -214,6 +214,7 @@ fn example_calls() -> Vec<Example> {
                     facts,
                     links,
                     marks: Vec::new(),
+                    candidates: Vec::new(),
                 },
                 calls,
             )

@@ -108,9 +108,7 @@ impl Gear for OidcAuthNPluginGear {
         // The runtime admitted the instance (`plugin_instance`) before `init`:
         // register the scoped plugin client under the same canonical GTS
         // instance-id scope, the one authn-resolver looks up.
-        plugin
-            .register(&ctx.client_hub())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        plugin.register(&ctx.client_hub())?;
         info!("oidc AuthN plugin admitted and bound");
         Ok(())
     }

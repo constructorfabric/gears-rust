@@ -207,7 +207,7 @@ pub struct UserV1 {
 /// Mirrors the established `AuthNResolverPluginSpecV1` pattern from
 /// `cf-gears-authn-resolver-sdk::gts` so plugin discovery is
 /// uniform across the Gears plugin contracts (`IdpPluginClient`,
-/// `AuthNResolverPluginClient`, `TenantResolverPluginClient`, …).
+/// `AuthNResolverPluginBackend`, `TenantResolverPluginClient`, …).
 ///
 /// # Instance ID Format
 ///

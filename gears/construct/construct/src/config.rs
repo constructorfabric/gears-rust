@@ -152,6 +152,9 @@ pub struct ProcessingConfig {
     pub max_tokens: NonZeroU64,
     /// How many times a record is planned again after a write conflict.
     pub max_reruns: u32,
+    /// How many distinct messages must say a new entity before it is shown; until then it is held as a
+    /// candidate. 1 shows an entity from the first message.
+    pub promotion_signals: usize,
     /// Run processing although no sensitive-data check exists yet, so every
     /// planned value Admission lets through is stored. Off by default: a
     /// deployment opts in knowingly, and without it received records are
@@ -167,6 +170,7 @@ impl Default for ProcessingConfig {
             max_rounds: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
             max_tokens: NonZeroU64::new(32_000).unwrap_or(NonZeroU64::MIN),
             max_reruns: 2,
+            promotion_signals: crate::domain::planner::candidates::PROMOTION_SIGNALS,
             run_without_sensitive_data_checks: false,
         }
     }
@@ -203,6 +207,9 @@ impl Default for AdmissionConfig {
 
 /// The most times a record may be planned again after a write conflict.
 pub const MAX_RERUNS: u32 = 10;
+
+/// The most signals a candidate may need before it is shown.
+pub const MAX_PROMOTION_SIGNALS: usize = 10;
 /// The most model rounds the planner may be capped at for one record.
 pub const MAX_ROUNDS: u32 = 64;
 /// The most tokens the planner may be capped at for one record.
@@ -300,6 +307,13 @@ impl ConstructConfig {
             return Err(InvalidConfig(format!(
                 "processing.max_reruns must be at most {MAX_RERUNS}, not {}",
                 processing.max_reruns
+            )));
+        }
+        if processing.promotion_signals == 0 || processing.promotion_signals > MAX_PROMOTION_SIGNALS
+        {
+            return Err(InvalidConfig(format!(
+                "processing.promotion_signals must be from 1 to {MAX_PROMOTION_SIGNALS}, not {}",
+                processing.promotion_signals
             )));
         }
         if processing.max_rounds.get() > MAX_ROUNDS {

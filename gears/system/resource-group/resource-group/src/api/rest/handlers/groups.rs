@@ -31,7 +31,7 @@ pub async fn list_groups(
     // Actor sends request to RG REST endpoint with JWT bearer token (any RG
     // REST endpoint terminates here once routed by axum).
     // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-2
-    // API Gateway: authenticate JWT via AuthNResolverClient → SecurityContext
+    // API Gateway: authenticate JWT via AuthNResolverApi → SecurityContext
     // {subject_id, subject_tenant_id} (extracted as Extension below).
     Extension(ctx): Extension<SecurityContext>,
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-2

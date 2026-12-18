@@ -781,9 +781,9 @@ async fn service_principal_reads_are_asked_for_the_seller_with_no_caller_context
 
 #[tokio::test]
 async fn a_revoked_seller_grant_is_publicly_unavailable_and_operator_only_denied() {
-    use super::doubles::{FakePricing, FakeProducts, FakeResolver};
+    use super::doubles::{FakePricing, FakeProducts, fake_resolver};
     use crate::config::CommercialIdentityConfig;
-    use crate::infra::gate::authority::{AuthnAuthority, CommercialAuthority};
+    use crate::infra::gate::authority::commercial_authority;
     use crate::infra::gate::pricing_read::PricingCatalogReads;
 
     let (budget, sink) = recording_budget();
@@ -803,10 +803,11 @@ async fn a_revoked_seller_grant_is_publicly_unavailable_and_operator_only_denied
         client_secret: secrecy::SecretString::from("x"),
         scopes: Vec::new(),
     };
-    let authority: Arc<dyn CommercialAuthority> = Arc::new(AuthnAuthority::new(
-        Arc::new(FakeResolver::new(Uuid::from_u128(0x0bd5), SELLER)),
+    let authority = commercial_authority(
+        Some(fake_resolver(Uuid::from_u128(0x0bd5), SELLER)),
         &[identity],
-    ));
+    )
+    .unwrap();
     let catalog = PricingCatalogReads::new(
         pricing.clone(),
         Arc::new(FakeProducts::default()),

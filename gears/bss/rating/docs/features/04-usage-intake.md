@@ -398,7 +398,7 @@ The following sections keep the runtime procedures of these namespaces — their
       -- a Peak / TimeWeighted input is still counted: the child of a meter whose declaration
       -- has one fails unsupported_input_fold (R-06); the record itself is never rejected for it
     UPDATE bss_rating__source_checkpoint SET cursor = page.next_cursor, updated_at = now()
-  COMMIT; wake.fire()                                  -- Wake::fire after commit (toolkit_db outbox)
+  COMMIT; wake.fire()                                  -- toolkit_db outbox: on a connection fired after COMMIT; in a toolkit transaction the commit fires it
   short or empty page → the reader is caught up; it polls again after rating.usage_feed.poll_interval
   ```
 

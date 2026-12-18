@@ -46,10 +46,12 @@ use crate::infra::tenant_defaults::SettingsServiceDefaults;
 /// read, with tenant-scoped storage and an in-process client.
 ///
 /// @cpt-dod:cpt-cf-construct-dod-gear-foundation-anatomy:p1
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "construct",
-    deps = [authz_resolver, types_registry, graph_storage],
-    capabilities = [rest, db, stateful]
+    deps = [authz_resolver, graph_storage],
+    capabilities = [rest, db, stateful],
+    gts_publication(crates = [crate, construct_sdk]),
 )]
 pub struct ConstructGear {
     intake: OnceLock<Arc<ConcreteIntake>>,
