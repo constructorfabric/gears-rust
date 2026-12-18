@@ -560,3 +560,69 @@ async fn in_open_mode_only_runs_of_open_pull_heads_get_their_jobs() {
     open_head_jobs.assert_calls_async(1).await;
     other_jobs.assert_calls_async(0).await;
 }
+
+fn gh_commit(sha: &str, date: &str) -> serde_json::Value {
+    json!({
+        "sha": sha,
+        "commit": {
+            "message": format!("commit {sha}"),
+            "author": { "date": date },
+            "committer": { "date": date }
+        },
+        "author": { "id": 71, "login": "alice", "type": "User" },
+        "committer": { "id": 72, "login": "bob", "type": "User" }
+    })
+}
+
+#[tokio::test]
+async fn a_repeat_sync_reads_only_the_commits_pushed_since_the_head_it_saw() {
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    mock_empty_list(&server, "/repos/rust-lang/rust/comments").await;
+    let page_two = mock_later_page(&server, "/repos/rust-lang/rust/commits", "2").await;
+    let first = mock_page_one(
+        &server,
+        "/repos/rust-lang/rust/commits",
+        true,
+        "\"v1\"",
+        json!([gh_commit("c1", "2026-08-19T00:00:00Z")]),
+    )
+    .await;
+    let compare = server
+        .mock_async(|when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/compare/c1...c2");
+            then.status(200).json_body(json!({
+                "status": "ahead",
+                "total_commits": 1,
+                "commits": [gh_commit("c2", "2026-08-21T00:00:00Z")]
+            }));
+        })
+        .await;
+    let commits = SyncScope {
+        commits: true,
+        ..SyncScope::none()
+    };
+    let mut mirror = Mirror::over(&server, scope_of(commits)).await;
+
+    mirror.sync(scope_of(commits)).await;
+    page_two.assert_calls_async(1).await;
+    compare.assert_calls_async(0).await;
+
+    first.delete_async().await;
+    mock_page_one(
+        &server,
+        "/repos/rust-lang/rust/commits",
+        true,
+        "\"v2\"",
+        json!([
+            gh_commit("c2", "2026-08-21T00:00:00Z"),
+            gh_commit("c1", "2026-08-19T00:00:00Z")
+        ]),
+    )
+    .await;
+    mirror.sync(scope_of(commits)).await;
+
+    compare.assert_calls_async(1).await;
+    page_two.assert_calls_async(1).await;
+}

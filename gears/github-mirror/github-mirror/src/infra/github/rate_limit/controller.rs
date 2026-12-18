@@ -928,6 +928,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admit_waits_until_the_answer_time_budget_has_room() {
+        let ctrl = RateLimitController::new();
+        answered(
+            &ctrl,
+            57,
+            Duration::from_millis(1_500),
+            Duration::from_millis(59_800),
+        )
+        .await;
+
+        let asked = Instant::now();
+        let parked = tokio::time::timeout(Duration::from_secs(5), ctrl.admit())
+            .await
+            .expect("admit must return once the old answers leave the window")
+            .expect("admit");
+
+        assert!(parked, "85.5 s of answers in the window must park the request");
+        assert!(
+            asked.elapsed() >= Duration::from_millis(100),
+            "answers 59.8 s old leave the 60 s window after about 200 ms, got {:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn the_pages_about_to_start_and_in_flight_count_toward_the_budget() {
         let ctrl = RateLimitController::new();
         answered(&ctrl, 55, Duration::from_millis(1_500), Duration::ZERO).await;

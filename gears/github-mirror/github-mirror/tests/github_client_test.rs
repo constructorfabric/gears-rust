@@ -3019,3 +3019,97 @@ async fn check_rate_limit_reads_every_pool_with_core_and_graphql_first() {
         Some(1_700_003_600)
     );
 }
+
+async fn mock_comparison(server: &MockServer, status: u16, body: serde_json::Value) {
+    server
+        .mock_async(move |when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/compare/b1...h2")
+                .query_param("page", "1");
+            then.status(status).json_body(body);
+        })
+        .await;
+}
+
+async fn compare_b1_to_h2(server: &MockServer) -> Option<CommitListing> {
+    GithubClient::new(server.base_url(), None)
+        .expect("client must build")
+        .get_comparison_page(
+            RepoRef {
+                owner: "rust-lang",
+                name: "rust",
+                repo_id: 42,
+            },
+            "b1",
+            "h2",
+            1,
+            &opts(ScopeConfig::default()),
+        )
+        .await
+        .expect("a comparison read must not fail the sync")
+}
+
+#[tokio::test]
+async fn a_comparison_ahead_of_the_base_lists_only_the_new_commits() {
+    let server = MockServer::start_async().await;
+    mock_comparison(
+        &server,
+        200,
+        json!({ "status": "ahead", "total_commits": 1, "commits": gh_commits_json() }),
+    )
+    .await;
+
+    let listing = compare_b1_to_h2(&server)
+        .await
+        .expect("a linear history is read through the comparison");
+
+    let shas: Vec<&str> = listing.commits.iter().map(|c| c.sha.as_str()).collect();
+    assert_eq!(shas, ["c1"]);
+    assert!(listing.swept_to_end, "one page with no next link is the end");
+}
+
+#[tokio::test]
+async fn a_diverged_comparison_falls_back_to_the_full_walk() {
+    let server = MockServer::start_async().await;
+    mock_comparison(
+        &server,
+        200,
+        json!({ "status": "diverged", "total_commits": 1, "commits": gh_commits_json() }),
+    )
+    .await;
+
+    assert_eq!(
+        compare_b1_to_h2(&server).await,
+        None,
+        "a force-push left the base off the history, so the commits must be walked in full"
+    );
+}
+
+#[tokio::test]
+async fn a_comparison_cut_short_on_page_one_falls_back_to_the_full_walk() {
+    let server = MockServer::start_async().await;
+    mock_comparison(
+        &server,
+        200,
+        json!({ "status": "ahead", "total_commits": 300, "commits": gh_commits_json() }),
+    )
+    .await;
+
+    assert_eq!(
+        compare_b1_to_h2(&server).await,
+        None,
+        "GitHub reports 300 commits but sent one page of 1 with no next link"
+    );
+}
+
+#[tokio::test]
+async fn a_comparison_github_cannot_find_falls_back_to_the_full_walk() {
+    let server = MockServer::start_async().await;
+    mock_comparison(&server, 404, json!({ "message": "Not Found" })).await;
+
+    assert_eq!(
+        compare_b1_to_h2(&server).await,
+        None,
+        "a base GitHub no longer knows means the commits must be walked in full"
+    );
+}

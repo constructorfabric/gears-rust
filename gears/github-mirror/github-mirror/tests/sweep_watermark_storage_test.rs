@@ -8,7 +8,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use github_mirror::domain::repo::{SyncWatermarkRecord, SyncWatermarkRepository};
 use github_mirror::domain::sync::SweepWatermark;
-use github_mirror::domain::sync::mirror_worker::SweptEnd;
+use github_mirror::domain::sync::mirror_worker::{CommitSweptEnd, SweptEnd};
 use github_mirror::domain::sync::task::Family;
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmSyncWatermarkRepository;
 use toolkit_db::{DBProvider, DbError};
@@ -262,4 +262,59 @@ async fn promoting_a_repository_that_never_swept_writes_nothing() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn the_commit_walk_keeps_its_head_for_the_next_run_unless_forced() {
+    let f = Fixture::new().await;
+    f.sweep
+        .stage(
+            &f.scope,
+            f.tenant,
+            REPO,
+            Family::Commits,
+            Some(at("2026-09-01T11:00:00Z")),
+        )
+        .await
+        .unwrap();
+    f.sweep
+        .promote_commits(
+            &f.scope,
+            f.tenant,
+            REPO,
+            CommitSweptEnd {
+                swept: SweptEnd {
+                    stage_etags: BTreeMap::from([("/commits".to_owned(), "W/\"c1\"".to_owned())]),
+                },
+                head_sha: Some("abc123".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let row = f
+        .store
+        .find(&f.scope, REPO, Family::Commits.as_str())
+        .await
+        .unwrap()
+        .expect("the commits row must exist");
+    assert_eq!(row.last_head_sha.as_deref(), Some("abc123"));
+
+    let start = f
+        .sweep
+        .start_commit_sweep(&f.scope, REPO, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        start.last_head_sha.as_deref(),
+        Some("abc123"),
+        "the next run compares from the head this walk saw"
+    );
+
+    let forced = f
+        .sweep
+        .start_commit_sweep(&f.scope, REPO, true)
+        .await
+        .unwrap();
+    assert_eq!(forced.last_head_sha, None, "force walks every commit again");
 }

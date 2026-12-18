@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use github_mirror::infra::storage::migrations::Migrator;
-use sea_orm_migration::sea_orm::{ConnectionTrait, Database};
+use sea_orm_migration::sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 
 #[tokio::test]
@@ -350,4 +350,85 @@ async fn the_credential_binding_migration_carries_on_after_a_partial_run() {
             "{table}.credential_key must exist after the retry"
         );
     }
+}
+
+#[tokio::test]
+async fn m0006_puts_the_terms_on_the_newest_accepted_session_and_pads_whole_second_times() {
+    let conn = Database::connect("sqlite::memory:")
+        .await
+        .expect("in-memory database must connect");
+    Migrator::up(&conn, Some(5))
+        .await
+        .expect("m0001 to m0005 must apply");
+    conn.execute_unprepared(
+        "INSERT INTO gm_repo_sync_status \
+         (tenant_id, repo_full_name, status, last_session_id, credential_key, credential_key_pending, scope_json) \
+         VALUES ('t1', 'acme/api', 'in_progress', 'refused', 'bound-key', 'new-key', '{\"objects\":\"issues\"}')",
+    )
+    .await
+    .expect("the run status must insert");
+    conn.execute_unprepared(
+        "INSERT INTO gm_sync_sessions \
+         (tenant_id, id, repo_full_name, status, created_at, started_at, ended_at, updated_at) VALUES \
+         ('t1', 'finished', 'acme/api', 'complete', '2026-12-01T10:00:00Z', '2026-12-01T10:00:01Z', '2026-12-01T10:05:00Z', '2026-12-01T10:05:00Z'), \
+         ('t1', 'stopped', 'acme/api', 'interrupted', '2026-12-02T10:00:00Z', '2026-12-02T10:00:01Z', '2026-12-02T10:03:00Z', '2026-12-02T10:03:00Z'), \
+         ('t1', 'refused', 'acme/api', 'failed', '2026-12-03T10:00:00.123456Z', NULL, '2026-12-03T10:00:00.123456Z', '2026-12-03T10:00:00.123456Z')",
+    )
+    .await
+    .expect("the sessions must insert");
+
+    Migrator::up(&conn, None).await.expect("m0006 must apply");
+
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT id, credential_key, credential_key_is_candidate, scope_json, created_at, started_at \
+             FROM gm_sync_sessions ORDER BY created_at",
+        ))
+        .await
+        .expect("the sessions must read");
+    let sessions: Vec<(String, Option<String>, bool, Option<String>, String, Option<String>)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "id").unwrap(),
+                row.try_get("", "credential_key").unwrap(),
+                row.try_get("", "credential_key_is_candidate").unwrap(),
+                row.try_get("", "scope_json").unwrap(),
+                row.try_get("", "created_at").unwrap(),
+                row.try_get("", "started_at").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sessions,
+        vec![
+            (
+                "finished".to_owned(),
+                Some("bound-key".to_owned()),
+                false,
+                None,
+                "2026-12-01T10:00:00.000000Z".to_owned(),
+                Some("2026-12-01T10:00:01.000000Z".to_owned()),
+            ),
+            (
+                "stopped".to_owned(),
+                Some("new-key".to_owned()),
+                true,
+                Some(r#"{"objects":"issues"}"#.to_owned()),
+                "2026-12-02T10:00:00.000000Z".to_owned(),
+                Some("2026-12-02T10:00:01.000000Z".to_owned()),
+            ),
+            (
+                "refused".to_owned(),
+                Some("bound-key".to_owned()),
+                false,
+                None,
+                "2026-12-03T10:00:00.123456Z".to_owned(),
+                None,
+            ),
+        ],
+        "every session gets the bound key; the pending key and the scope go to the newest \
+         accepted session, not the refused one; whole-second times gain six digits"
+    );
 }
