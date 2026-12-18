@@ -94,13 +94,13 @@ Out of scope:
   plaintext.
 * **Option B**: Native only — ToolKit always terminates TLS/mTLS itself, also under a mesh.
 * **Option C**: Both — native TLS/mTLS, off by default, configured through named bundles; a declared external mesh is an
-  allowed alternative; the secure installation profile requires one of the two.
+  allowed alternative; the secure installation profile requires one of the two for non-local traffic.
 
 ## Decision Outcome
 
 Chosen option: **Option C — both**. ToolKit gets native TLS and mTLS for REST and gRPC between processes. It is off by
 default and configured declaratively through named TLS bundles in the style of Spring Boot SSL bundles. A service mesh
-is an allowed alternative, in which case native TLS stays off. The secure installation profile (#6292) requires one of
+is an allowed alternative, in which case native TLS stays off. For non-local traffic the secure installation profile (#6292) requires one of
 the two — native mTLS, or an explicitly declared external mesh — so processes never talk plain HTTP to each other by
 accident.
 
@@ -111,12 +111,13 @@ A process-level setting declares how inter-process traffic is protected:
 ```yaml
 tls:
   between_processes: native   # none (default) | native | mesh
-  mesh: istio                 # required with `mesh`; free text, logged at start-up
+  secure_profile: true        # default false
+  # For mesh, replace native with mesh and set mesh: istio.
 ```
 
 | Mode | Meaning | Start-up checks |
 |---|---|---|
-| `none` (default) | Nothing is declared. Behaviour as before this ADR; individual listeners and clients may still enable TLS. | None. Refused by the secure profile, see [Secure installation profile](#secure-installation-profile). |
+| `none` (default) | Nothing is declared. Behaviour as before this ADR; individual listeners and clients may still enable TLS. | With the secure profile only local listeners and destinations are allowed. See [Secure installation profile](#secure-installation-profile). |
 | `native` | ToolKit encrypts every inter-process hop. | Every inter-process TCP listener that is not loopback-only (`oop_http`, grpc-hub, api-gateway's internal listener) has a `tls` block; Flight Control has its internal listener configured; every inter-process client has a bundle and requires TLS; every advertised URI that is not loopback is `https` and names a host (see [TLS bundles](#tls-bundles) on SANs). An explicit `require_tls: false` on an inter-process client is a start-up error. |
 | `mesh` | A mesh encrypts and authenticates every inter-process hop; ToolKit speaks plaintext to its local proxy. | `mesh` is non-empty; no inter-process listener has a `tls` block (no double encryption). Clients follow the endpoint scheme. The internal listener of Flight Control is optional. |
 
@@ -411,14 +412,32 @@ SPIFFE phase. Until then each call is authenticated by the tenant JWT or the pla
 
 ### Secure installation profile
 
-The secure installation profile (#6292) runs one check at start-up, implemented in ToolKit bootstrap and called by the
-profile:
+The transport check is enabled by `tls.secure_profile` (Helm `tls.secureProfile`, default false).
+Bootstrap validates listeners and configured clients. Check each discovered endpoint again before connecting,
+including after a provider restart. A consumer binding retains its own credential and TLS context. Reusing an
+endpoint must never transfer a client identity between consumers. A failed handshake never enables plaintext.
+
+| Mode | Profile off | Profile on |
+|---|---|---|
+| `none` | Existing behaviour, optional TLS per hop | Local channels only, including discovered endpoints |
+| `native` | TLS outside local exemptions, staged client authentication | Mutual TLS outside local exemptions |
+| `mesh` | Named external mesh | Operator enforces strict mutual authentication and routing policy |
+
+Local exemptions cover loopback IP literals, Unix sockets and named pipes. They never relax a stricter client policy.
+The secure profile rejects `client_auth: optional` even on loopback. A shared mesh listener needs an ingress policy
+that excludes internal routes from external traffic. ToolKit cannot check that policy.
+
+These guarantees cover clients that ToolKit configures. Audit every independently constructed SDK client before enabling the profile for a deployment. Such a client must receive the process TLS policy before it can join a protected topology. Track SDK integration and verification in [#6470](https://github.com/constructorfabric/gears-rust/issues/6470).
+
+The transport check alone cannot certify a production installation. #6292 also requires a real IdP and platform
+authentication. A trusted certificate does not confer application permissions. Workload identity derived from
+SPIFFE remains a separate decision under ADR-0006.
 
 * `between_processes: none` is refused, unless every inter-process listener of the process is loopback, UDS or a
   named pipe at start-up. In that case the profile also makes every inter-process client refuse a non-loopback
   endpoint at connect time, since directory-resolved endpoints are not known at start-up.
-* `between_processes: native` additionally requires `client_auth: required` on every inter-process listener
-  (including Flight Control's internal listener), a client bundle with `certificate`, `private_key` and `ca`, and
+* `between_processes: native` additionally requires `client_auth: required` on every non-local inter-process listener
+  (including Flight Control's non-local internal listener), a client bundle with `certificate`, `private_key` and `ca`, and
   `https` on every advertised and configured inter-process endpoint that is not loopback (a loopback advertised URI
   is exempt).
 * `between_processes: mesh` passes the mode checks above; the install guide lists the requirement-7 conditions as
