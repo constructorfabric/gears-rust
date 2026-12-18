@@ -191,7 +191,7 @@ The plugin produces a `SecurityContext` (defined in `toolkit-security`) with fie
 
 - [x] `p2` - **ID**: `cpt-cf-authn-plugin-constraint-gts-identity`
 
-The plugin is identified by a chained GTS schema ID: `gts.cf.core.toolkit.plugin.v1~cf.core.authn_resolver.plugin.v1~`. The OIDC plugin instance is registered with vendor key `"constructorfabric"` via `AuthNResolverPluginSpecV1::gts_make_instance_id(...)`. This identity is used for ClientHub registration and vendor-based plugin selection.
+The plugin is identified by a chained GTS schema ID: `gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~`. The OIDC plugin instance is registered with vendor key `"constructorfabric"` via `AuthNResolverPluginSpecV1::gts_make_instance_id(...)`. This identity is used for ClientHub registration and vendor-based plugin selection.
 
 **ADRs**: Platform convention — GTS schema identity defined by ToolKit plugin framework.
 
@@ -723,8 +723,8 @@ The OIDC plugin integrates with Gears' plugin framework using GTS identifiers, C
 
 | Aspect | Value |
 |--------|-------|
-| Base schema | `gts.cf.core.toolkit.plugin.v1~` |
-| Plugin schema | `gts.cf.core.toolkit.plugin.v1~cf.core.authn_resolver.plugin.v1~` |
+| Base schema | `gts.cf.toolkit.plugins.plugin.v1~` |
+| Plugin schema | `gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~` |
 | OIDC instance ID | Generated via `AuthNResolverPluginSpecV1::gts_make_instance_id(...)` |
 
 **ClientHub Registration** (at startup):
@@ -754,7 +754,7 @@ flowchart TD
 
 | Field | Value | Description |
 |-------|-------|-------------|
-| `gts_schema_id` | `gts.cf.core.toolkit.plugin.v1~cf.core.authn_resolver.plugin.v1~` | Plugin type identity |
+| `gts_schema_id` | `gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~` | Plugin type identity |
 | `vendor_key` | `"constructorfabric"` | Unique vendor identifier for selection |
 | `priority` | `100` | Default priority (lower = preferred); configurable |
 | `display_name` | `"OIDC AuthN Resolver"` | Human-readable name for diagnostics |
