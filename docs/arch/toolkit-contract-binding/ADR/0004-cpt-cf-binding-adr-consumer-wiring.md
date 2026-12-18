@@ -644,12 +644,19 @@ Before application `init` the runtime turns each demand into a `ClientHub` plan 
 
 Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
 
+### Provider lifecycle
+
+Application initialization stays serial. A gear implements `Gear` explicitly. The default `init` succeeds without work, so a gear with no lifecycle hooks can use `impl Gear for MyGear {}`.
+
+After a provider's `init` succeeds, HostRuntime runs its eligible `#[provides]` wiring before starting the next gear, within the same startup timeout. A failed hook skips automatic wiring. A wiring failure aborts startup. Conditional providers decide from initialized state. A required local binding cannot silently switch to a remote proxy if its provider skips registration. Existing explicit wiring by the same owner satisfies the automatic step.
+
 ### Readiness for bound clients
 
-- A call before the target exists fails fast with `BINDING_PENDING`.
-- A first bind during `init` gates readiness on the provider.
-- A local provider's registration must exist once `init` returns. A remote proxy must exist once consumer wiring completes.
-- A first bind outside `init` requires its target at once.
+A first bind during `init` adds a readiness requirement. Validate the local registration once the consumer has bound the handle and the provider has completed its wiring step. Validate a remote proxy after consumer wiring. Missing required targets fail startup at these checkpoints. A first bind outside `init` requires its target immediately.
+
+A handle can exist before its target. Invoking it in that interval returns `BINDING_PENDING` before dispatch. Waiting could block a later provider in the same startup sequence. Once a proxy exists, endpoint discovery uses normal transport errors and retry policy within the caller's deadline. A discovery miss does not become `BINDING_PENDING`. Never infer that replaying a write is safe from a timeout.
+
+A cycle of handles is valid. Do not require mutual calls during initialization or wait for joint readiness before serving routes. Keep normal route publication and discovery readiness checks. Directory registration alone cannot establish domain readiness. When a local invariant is required, check it in health reporting and guard the affected operations directly. A 503 on `/readyz` does not prevent calls.
 
 ### Scopes and transport
 
@@ -663,6 +670,4 @@ The runtime retains the remote client's TLS context, credentials and discovery s
 
 Contract dependencies add no startup or drain edges. Do not introduce `after`. The current system bootstrap, GTS publication barrier, `get()` and legacy `deps` retain their semantics. Parallelizing initialization is independent work. The composition root explicitly links the implementations it runs. Remove a gear's legacy dependencies only after auditing its initialization calls and verifying its binary composition.
 
-A cycle of handles is valid. Application code must avoid recursive business calls and mutual waits during initialization. Remote registration does not prove that the service can perform a domain operation. Retain the normal discovery readiness gate and use a functional health check when required. Never wait for peer readiness before serving the routes needed for convergence.
-
-Verify both registration orders and overlapping initialization in a mixed HostRuntime. Exercise missing and ambiguous targets, early calls, readiness recovery, REST and gRPC, two consumers with different settings, endpoint replacement and release of cyclic handles on shutdown. Keep legacy call sites working throughout the migration. Final removal of `deps` is tracked separately in #6384.
+Verify both registration orders in a mixed HostRuntime, failed initialization and conditional providers. Exercise missing and ambiguous targets, early calls, readiness recovery, REST and gRPC, two consumers with different settings, endpoint replacement and release of cyclic handles on shutdown. Keep legacy call sites working throughout the migration. Final removal of `deps` is tracked separately in #6384.

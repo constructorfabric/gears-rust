@@ -413,6 +413,22 @@ The prototype generates the lazy path from `#[toolkit::contract]`, which emits a
 
 In this prototype, hand-written traits and contracts whose errors cannot be constructed from `CanonicalError` are ineligible. A weak cache avoids ownership cycles. Each consumer’s remote proxy retains its discovery, TLS and authentication settings.
 
+HostRuntime invokes the generated callback only for the matching concrete local provider. An initialized-state predicate controls conditional contracts in Account Management. Factories that need temporary inputs can opt out with `auto_wire = false` and wire explicitly. Generic and remote-only cases retain their existing paths. A direct call to `Gear::init` alone does not run the host callback. Discard the startup hub on failure.
+
+#### Why serial initialization is sufficient
+
+The cold-start experiment used two cyclic consumers with parallel initialization and a shared deadline per call. Both topologies converged with handles alone or a single caller. Mutual calls produced different results depending on publication.
+
+| Both gears call during init | Embedded | Two REST workers |
+|---|---|---|
+| Before either registers | Deadline | Deadline |
+| After local registration | Success | Deadline |
+| With experimental early serving | Success | Success while both workers returned 503 on `/readyz` |
+
+Directory showed both early workers as registered. One subsequently failed initialization. The survivor retained a write in memory. Keep the existing serving boundary. Schedule cross-process work that needs live peers when routes are available, with bounded retries where safe. Moving it to `post_init` alone cannot guarantee reachability.
+
+All six serial orders of Account Management, Tenant Resolver and Resource Group passed the embedded startup experiment. The split topology also started in both process orders. These checks cover startup. A separate experiment observed an empty hierarchy root on a ready service, so readiness for hierarchy operations needs a local root check independent of peers.
+
 ### D1: Two-Layer Trait Architecture
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-decision-two-layer-architecture`
