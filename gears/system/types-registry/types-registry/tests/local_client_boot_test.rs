@@ -525,12 +525,18 @@ impl Host<'_> {
     }
 
     async fn run(self) -> Outcome {
-        let dsn = format!(
-            "{}?mode=rwc",
-            toolkit_db::sqlite_file_dsn(&self.dir.path().join("boot.db"))
+        // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`, which
+        // the probes that connect directly use.
+        let database_file = self.dir.path().join("boot.db");
+        let database = json!({
+            "engine": "sqlite",
+            "path": std::path::absolute(&database_file)
+                .expect("absolute SQLite test path")
+                .to_str()
                 .expect("SQLite test path is UTF-8")
-        );
-        let database = json!({ "dsn": dsn, "pool": { "max_conns": 4 } });
+                .to_owned(),
+            "pool": { "max_conns": 4 },
+        });
         let mut registry_entry = json!({ "config": self.registry_config });
         if self.database {
             registry_entry["database"] = database.clone();

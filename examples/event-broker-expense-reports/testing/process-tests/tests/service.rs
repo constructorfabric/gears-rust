@@ -1924,7 +1924,7 @@ async fn migrating_twice_before_run_leaves_nothing_to_apply_at_start() {
     // Declared before every process that uses it, so it is dropped after them.
     let database = ReportsDatabase::create();
     let shared = Changes {
-        env: vec![("REPORTS_DATABASE_URL", database.dsn())],
+        env: vec![("REPORTS_DATABASE_URL", database.config_dsn())],
         unset: Vec::new(),
         line_edits: Vec::new(),
     };

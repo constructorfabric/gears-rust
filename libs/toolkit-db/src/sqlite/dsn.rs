@@ -15,13 +15,15 @@ use std::path::Path;
 /// `sea-orm`'s `Database::connect`, which runs [`url::Url::parse`] first, and `sqlx`'s
 /// `SqliteConnectOptions::from_str`, which strips the `sqlite://` / `sqlite:` scheme.
 ///
-/// On Unix this is `sqlite://<path>`. On Windows `sqlite://W:\x\db` fails `Url::parse` (the
+/// On Unix this is `sqlite://<path>`; a relative path gets a `./` prefix (`sqlite://./a b/db`),
+/// since `sqlite://a b/db` or `sqlite:123` would be read as a host or port. On Windows `sqlite://W:\x\db` fails `Url::parse` (the
 /// drive letter is read as `host:port`), so backslashes become `/` and a drive path is emitted
 /// as `sqlite:W:/x/db`. Only this plain drive-letter form `sqlite:C:/...` matches what
 /// `libs/toolkit/src/bootstrap/config/mod.rs` emits; that code does not escape `%`/`?`/`#` nor
 /// handle `\\?\` / UNC paths. The triple-slash `sqlite:///W:/x` form is avoided because `sqlx` keeps
 /// the leading slash and would open `/W:/x`. UNC paths (`\\srv\share\x`, also verbatim
-/// `\\?\UNC\...`) become `sqlite:////srv/share/x`, which `sqlx` trims to `//srv/share/x`.
+/// `\\?\UNC\...`) become `sqlite:////srv/share/x`, which `sqlx` trims to `//srv/share/x`. A Windows relative path (neither
+/// rooted nor a drive path) also gets `./`: `sqlite:./rel/x`.
 ///
 /// `sqlx` splits the DSN at the first `?` and percent-decodes the path, so on every platform
 /// `%`, `?` and `#` in the path are written as `%25`, `%3F` and `%23`: `a%20b.db` still opens
@@ -45,7 +47,14 @@ pub fn sqlite_file_dsn(path: &Path) -> std::io::Result<String> {
 
 fn file_dsn(s: &str, windows: bool) -> String {
     if !windows {
-        return format!("sqlite://{}", escape_path(s));
+        let p = escape_path(s);
+        // A relative path after `sqlite://` would read its first segment as a URL host, and
+        // `sqlite:123` as a port, so it gets a `./` prefix.
+        return if p.starts_with('/') {
+            format!("sqlite://{p}")
+        } else {
+            format!("sqlite://./{p}")
+        };
     }
 
     let native = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -59,9 +68,17 @@ fn file_dsn(s: &str, windows: bool) -> String {
 
     if p.starts_with("//") {
         format!("sqlite://{p}")
-    } else {
+    } else if p.starts_with('/') || has_drive_prefix(&p) {
         format!("sqlite:{p}")
+    } else {
+        format!("sqlite:./{p}")
     }
+}
+
+/// Whether `p` starts with a drive letter and a colon, as in `C:/x`.
+fn has_drive_prefix(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// Escape the characters `sqlx` would otherwise read as DSN syntax in a path.
@@ -340,13 +357,13 @@ mod tests {
     fn file_dsn_variants_parse_and_split() {
         use std::str::FromStr;
 
-        let cases: [(&str, bool, &str, &str); 7] = [
+        let cases: [(&str, bool, &str, &str); 12] = [
             ("/tmp/a.db", false, "sqlite:///tmp/a.db", "/tmp/a.db"),
             (
                 r"W:\tmp\a.db",
                 false,
-                r"sqlite://W:\tmp\a.db",
-                r"W:\tmp\a.db",
+                r"sqlite://./W:\tmp\a.db",
+                r"./W:\tmp\a.db",
             ),
             (r"W:\tmp\a.db", true, "sqlite:W:/tmp/a.db", "W:/tmp/a.db"),
             (
@@ -367,7 +384,17 @@ mod tests {
                 "sqlite:////srv/share/a.db",
                 "//srv/share/a.db",
             ),
-            (r"rel\a.db", true, "sqlite:rel/a.db", "rel/a.db"),
+            (r"rel\a.db", true, "sqlite:./rel/a.db", "./rel/a.db"),
+            (r"sqlite:123", true, "sqlite:./sqlite:123", "./sqlite:123"),
+            (r"\rooted\a.db", true, "sqlite:/rooted/a.db", "/rooted/a.db"),
+            (
+                "my data/db.sqlite",
+                false,
+                "sqlite://./my data/db.sqlite",
+                "./my data/db.sqlite",
+            ),
+            ("sqlite:123", false, "sqlite://./sqlite:123", "./sqlite:123"),
+            ("rel/a.db", false, "sqlite://./rel/a.db", "./rel/a.db"),
         ];
         for (input, windows, dsn, file) in cases {
             let got = file_dsn(input, windows);

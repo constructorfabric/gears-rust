@@ -71,13 +71,18 @@ fn read() -> BatchGetEntitiesRequest {
 #[tokio::test]
 async fn a_host_that_links_the_registry_keeps_both_local_apis() {
     let dir = common::TestDir::new("tr-consumes-local");
-    let dsn = format!(
-        "{}?mode=rwc",
-        toolkit_db::sqlite_file_dsn(&dir.path().join("consumes.db"))
-            .expect("SQLite test path is UTF-8")
-    );
+    // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
+    let database_file = dir.path().join("consumes.db");
     let registry_entry = json!({
-        "database": { "dsn": dsn, "pool": { "max_conns": 4 } },
+        "database": {
+            "engine": "sqlite",
+            "path": std::path::absolute(&database_file)
+                .expect("absolute SQLite test path")
+                .to_str()
+                .expect("SQLite test path is UTF-8")
+                .to_owned(),
+            "pool": { "max_conns": 4 },
+        },
         "config": { "entities": [{
             "$id": format!("gts://{CF_SEEDED}"),
             "$schema": "http://json-schema.org/draft-07/schema#",
