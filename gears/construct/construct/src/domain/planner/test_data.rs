@@ -222,13 +222,16 @@ impl ProcessingContexts for Contexts {
     }
 }
 
-/// The profile of [`profile`], for the test's subject. It keeps the subject of the context of each read.
+/// The profile of [`profile`], for the test's subject, one version newer on each read. It keeps the subject of the
+/// context of each read.
 #[derive(Default)]
 pub(super) struct Profiles {
     pub(super) failing: bool,
     pub(super) hanging: bool,
     /// The person's forget marks, on every read.
     pub(super) marks: Vec<Mark>,
+    /// How many first reads find the facts; every later read finds none. `None`: every read finds them.
+    pub(super) reads_with_facts: Option<u64>,
     pub(super) readers: Mutex<Vec<Uuid>>,
     /// The candidates the profile holds.
     pub(super) candidates: Mutex<Vec<crate::domain::profile::Candidate>>,
@@ -243,18 +246,30 @@ impl ProfileSource for Profiles {
         subject_id: Uuid,
     ) -> Result<Profile, DomainError> {
         assert_eq!((tenant_id, subject_id), (TENANT, SUBJECT));
-        self.readers.lock().expect("lock").push(ctx.subject_id());
+        let reads = {
+            let mut readers = self.readers.lock().expect("lock");
+            readers.push(ctx.subject_id());
+            readers.len() as u64
+        };
         if self.hanging {
             std::future::pending::<()>().await;
         }
         if self.failing {
             Err(DomainError::Unavailable("graph storage is down".to_owned()))
         } else {
-            Ok(Profile {
+            let mut read = Profile {
                 marks: self.marks.clone(),
                 candidates: self.candidates.lock().expect("lock").clone(),
                 ..profile()
-            })
+            };
+            read.version = read.version.map(|first| first + reads - 1);
+            if self
+                .reads_with_facts
+                .is_some_and(|with_facts| reads > with_facts)
+            {
+                read.facts.clear();
+            }
+            Ok(read)
         }
     }
 }

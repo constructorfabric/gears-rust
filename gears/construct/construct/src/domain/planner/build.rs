@@ -2,12 +2,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::draft::{DraftStep, NodeRef, PlanDraft};
-use crate::domain::plan::{Change, NodeKey, Origin, Plan, Property, Step};
+use crate::domain::plan::{Change, Forgetting, NodeKey, Origin, Plan, Property, Step};
 
 impl PlanDraft<'_> {
     /// The plan the draft's steps make. Each node is one entity of its category with one property, whose value is
     /// the object of the node's fields. Each added node gets a new node key in the tenant. A replaced node keeps its
-    /// key, so its links and the nodes it owns stay. A link is a step of its link kind.
+    /// key, so its links and the nodes it owns stay. A link is a step of its link kind. A connector's plan also names
+    /// the stored nodes its record named again; a person's plan has no record to add.
     ///
     /// @cpt-dod:cpt-cf-construct-dod-planner-plan:p1
     #[must_use]
@@ -92,10 +93,17 @@ impl PlanDraft<'_> {
                 },
             })
             .collect();
+        let restated = if matches!(origin, Origin::Connector { .. }) {
+            self.restated
+        } else {
+            Vec::new()
+        };
         Plan {
             tenant_id,
             subject_id,
             origin,
+            restated,
+            forgetting: Forgetting::default(),
             profile_version: self.version,
             steps,
             candidates: None,

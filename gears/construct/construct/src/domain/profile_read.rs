@@ -76,6 +76,79 @@ impl OriginKind {
 pub struct LearnedFrom {
     pub tool: String,
     pub message: Option<String>,
+    /// The record that wrote the node or bore it out, for a record's write.
+    pub record: Option<SourceRecord>,
+}
+
+/// A record a node came from: the connector that sent it and the record's identity within the connector.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRecord {
+    pub connector: String,
+    pub provenance: String,
+    pub version: String,
+}
+
+/// The most characters of a provenance a place written before places named records holds.
+pub const OLDER_PLACE_MESSAGE_LIMIT: usize = 500;
+
+/// A place a connector taught a node before places named records: the connector, and the record's provenance as the
+/// place's message holds it.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OlderPlace {
+    pub connector: String,
+    pub message: String,
+}
+
+impl OlderPlace {
+    /// Whether `record` taught the node at this place.
+    #[must_use]
+    pub fn is_of(&self, record: &SourceRecord) -> bool {
+        self.connector == record.connector
+            && self
+                .message
+                .chars()
+                .eq(record.provenance.chars().take(OLDER_PLACE_MESSAGE_LIMIT))
+    }
+}
+
+/// The records a node came from, and whether it carries a person's mark, so that it stays when they are forgotten.
+#[domain_model]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sources {
+    /// The records that wrote the node or bore it out, the newest last.
+    pub records: Vec<SourceRecord>,
+    /// The places connectors taught the node before places named records.
+    pub older: Vec<OlderPlace>,
+    /// The record that wrote the node's value, none when a person wrote it last.
+    pub value_from: Option<SourceRecord>,
+    /// An agent acting for the person, a reviewer or an administrator wrote the node.
+    pub person_mark: bool,
+}
+
+impl Sources {
+    /// Whether the node came from `record`.
+    #[must_use]
+    pub fn names(&self, record: &SourceRecord) -> bool {
+        self.records.contains(record) || self.older.iter().any(|place| place.is_of(record))
+    }
+
+    /// Whether every record the node came from is one of `records`; true when it came from none.
+    #[must_use]
+    pub fn only_from(&self, records: &[SourceRecord]) -> bool {
+        self.records.iter().all(|record| records.contains(record))
+            && self
+                .older
+                .iter()
+                .all(|place| records.iter().any(|record| place.is_of(record)))
+    }
+
+    /// Whether the node came from no record.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.older.is_empty()
+    }
 }
 
 /// One stored fact as a reader sees it: its key, category, property and value,
@@ -91,6 +164,7 @@ pub struct StoredFact {
     pub owner: Option<NodeKey>,
     /// The tools and messages the node was learned from, the newest last.
     pub learned: Vec<LearnedFrom>,
+    pub sources: Sources,
     pub origin: OriginKind,
     pub stored_at: OffsetDateTime,
     pub produced_at: Option<OffsetDateTime>,

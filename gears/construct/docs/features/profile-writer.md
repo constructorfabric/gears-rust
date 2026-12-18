@@ -124,10 +124,13 @@ security context's is refused.
    per-person prefix, `u` and the person's subject id as 32 hex digits, so two people's kinds never collide in one
    tenant - `inst-fact-node`
 2. [ ] - `p1` - The node's `payload` holds one property, named like the kind, whose value is the object of the node's
-   fields, and `origin`; `learned`, the tool and the message of each write that touched it, newest last, at most 50;
-   `record` when the node came from a record; and `owner`, the key of the node that owns it, for an entry kind;
-   nothing else. The kind name is the plain key the model writes
-   (`cpt-cf-construct-principle-model-never-sees-ids`) - `inst-fact-property`
+   fields, and `origin`; `learned`, the tool and the message of each write that touched it, with the `record` of each
+   record that wrote it or bore it out, once each, newest last, at most 50, the oldest that no person wrote dropped;
+   `record` when its last write came from a record; and `owner`, the key of the node that owns it, for an entry kind;
+   nothing else. The kind name is the plain key the model writes (`cpt-cf-construct-principle-model-never-sees-ids`).
+   A fact under review that a connector's forget left without sources stays. A review that keeps it writes nothing,
+   so it stays until a later forget takes a fact it owns; a forget of an unrelated record leaves it -
+   `inst-fact-property`
 3. [ ] - `p1` - A plan step adds, replaces or removes the whole value: a change to one field is a replace of the node.
    A replace changes the node where it stands, under its key, so its links and the nodes it owns stay -
    `inst-fact-fields`
