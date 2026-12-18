@@ -66,6 +66,7 @@ A fact candidate is a fact a connector found about the person, with its own `con
 ## Confidence
 
 - 1.0: the person states it plainly.
+- 0.9: a name the text calls a project, or describes as work with a goal, a deadline or stages, even if the person does not say "project".
 - 0.7: the person states it with doubt ("I think", "probably") or as a near plan.
 - A fact candidate: its own `confidence`, never more.
 
