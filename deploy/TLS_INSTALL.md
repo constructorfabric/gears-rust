@@ -8,6 +8,22 @@ are in [README.md](README.md).
 
 Both modes are off by default, and a chart renders exactly as before until you switch them on.
 
+## Who manages certificates in Gears 1.0?
+
+For native TLS and mTLS, you arrange for certificates to be issued, renewed and delivered to each process.
+You also rotate the certificate authority (CA) and set up expiry alerts. On VMs, an agent can update the PEM
+files in place. On Kubernetes, use cert-manager with your own issuer or supply a Secret that you keep up to date.
+
+Gears checks the PEM files every 30 seconds by default. It applies valid updates to new connections without
+a restart. If an update fails validation, Gears keeps the last valid bundle. **Gears does not issue or renew
+certificates.** Set up renewal before the first certificate expires.
+
+The [Gears 1.1 deployment examples](https://github.com/constructorfabric/gears-rust/issues/6784) will show how
+to automate renewal with an external CA. The main example uses
+[Smallstep `step-ca` on VMs](https://github.com/constructorfabric/gears-rust/issues/6785).
+A separate example uses [cert-manager on Kubernetes](https://github.com/constructorfabric/gears-rust/issues/6786).
+Both use the PEM file support in Gears 1.0 and require no changes to ToolKit.
+
 ## Choose a mode
 
 | Mode | Set | Who encrypts | Use when |
