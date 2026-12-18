@@ -300,3 +300,7 @@ This decision directly addresses the following requirements or design elements:
 * `cpt-cf-component-oop-bootstrap` — The OoP bootstrap component implements all retry, registration, and probe logic.
 * `cpt-cf-component-k8s-packaging` — Helm charts configure probes to `/healthz` and `/readyz` via `toolkit-common`library
   chart.
+
+## Proposed clarification of 2026-12-18
+
+Under the [proposed amendment to ADR-0004](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), the readiness inputs in this decision are required consumed contracts. References to `gear.deps` in the historical sequence describe the legacy model. Acquiring a handle does not mark its provider ready. Bindings introduce no additional spawn or drain order. Start listeners before waiting for joint readiness.

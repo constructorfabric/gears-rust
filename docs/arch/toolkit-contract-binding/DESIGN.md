@@ -405,6 +405,8 @@ Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. The se
 
 ## 3. Key Decisions
 
+> Under the [proposed amendment to ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6285 will add opt-in binding. Before application initialization the runtime can plan bindings by consumer and contract. The first explicit `bind()` installs a forwarding client. Provider metadata determines local eligibility. Transport clients retain per-consumer discovery, TLS and authentication settings. Existing lookups keep the current proxy wiring phase.
+
 ### D1: Two-Layer Trait Architecture
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-decision-two-layer-architecture`

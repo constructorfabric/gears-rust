@@ -17,6 +17,7 @@ date: 2026-06-02
 4. [Decision Outcome](#decision-outcome)
 5. [Pros and Cons of the Options](#pros-and-cons-of-the-options)
 6. [More Information](#more-information)
+7. [Proposed amendment of 2026-12-18](#lazy-contract-bindings)
 
 ## Context and Problem Statement
 
@@ -619,3 +620,49 @@ Document the current pattern; require authors to configure static endpoints.
   wired client used a hardcoded `ClientTuning::default()`. It now parses `clients.consumes.<dep>` into
   `ConsumerWiring` (optional `endpoint` + flattened `ClientTuning`) and threads it through `WireFn`
   into the resolving client — the caller-owned config specified for remote contracts.
+
+## Lazy contract bindings
+
+**Proposed on 2026-12-18 for #6286.** The accepted decision above continues to apply to existing consumers. The local prototype exercises this extension. Delivery is tracked in #6285.
+
+A consumer declares `#[toolkit::consumes(contract = billing_sdk::BillingApi, from = "billing")]` and can acquire the handle in its application gear's `init`.
+
+```rust
+let billing = ctx.client_hub().bind::<dyn billing_sdk::BillingApi>()?;
+```
+
+Acquiring a handle does not wait for billing to start. An undeclared or ambiguous binding fails at acquisition with the consumer, contract and provider information. A provider present only as a transport endpoint does not imply a local implementation.
+
+### Acquiring a handle
+
+Application gears of one process may bind a consumed contract lazily. `#[toolkit::contract]` generates a private adapter and a forwarding client that resolves its target on every call through `LazyLocal`. `#[toolkit::consumes]` submits a `LazyLocalDemand` with the contract's `LazyLocalContract`. `#[toolkit::provides]` submits a `ProviderRegistration` for each locally served contract.
+
+Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract `TypeId` and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind` on the consumer's own view installs the handle.
+
+- If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. That is its impl or its `clients.provides` transport client.
+- Otherwise the handle resolves only the consumer's own remote proxy.
+
+Both paths share one generated forwarder and weak cache. System providers are never bound lazily. Contracts without a lazy client, such as hand-written traits or contracts whose errors do not convert from `CanonicalError`, get no `Installer` and are never planned. `Probe` picks the installer at expansion.
+
+### Readiness for bound clients
+
+- A call before the target exists fails fast with `BINDING_PENDING`.
+- A first bind during `init` gates readiness on the provider.
+- A local provider's registration must exist once `init` returns. A remote proxy must exist once consumer wiring completes.
+- A first bind outside `init` requires its target at once.
+
+### Scopes and transport
+
+Scopes are optional and installed explicitly by composition. Ordinary plans have none. Strict registrations reject duplicates. Legacy scoped registrations replace the old target and invalidate its cache.
+
+Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
+
+The runtime retains the remote client's TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Scope selection and remote plugin discovery are separate proposals under #6191.
+
+### Incremental migration and confirmation
+
+Contract dependencies add no startup or drain edges. Do not introduce `after`. The current system bootstrap, GTS publication barrier, `get()` and legacy `deps` retain their semantics. Parallelizing initialization is independent work. The composition root explicitly links the implementations it runs. Remove a gear's legacy dependencies only after auditing its initialization calls and verifying its binary composition.
+
+A cycle of handles is valid. Application code must avoid recursive business calls and mutual waits during initialization. Remote registration does not prove that the service can perform a domain operation. Retain the normal discovery readiness gate and use a functional health check when required. Never wait for peer readiness before serving the routes needed for convergence.
+
+Verify both registration orders and overlapping initialization in a mixed HostRuntime. Exercise missing and ambiguous targets, early calls, readiness recovery, REST and gRPC, two consumers with different settings, endpoint replacement and release of cyclic handles on shutdown. Keep legacy call sites working throughout the migration. Final removal of `deps` is tracked separately in #6384.

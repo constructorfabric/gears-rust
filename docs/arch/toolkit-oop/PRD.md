@@ -320,20 +320,12 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 1. Start the HTTP server immediately and serve liveness probe (`/healthz` → 200).
 2. In the background, retry registration with Flight Control (DirectoryService) using exponential backoff until
    successful. Re-register on connection loss.
-3. In the background, resolve all dependencies declared in the gear's `deps` via DirectoryService. Wire REST clients
-   into ClientHub as dependencies become available.
-4. Serve readiness probe (`/readyz`) returning 503 with unresolved dependency list until all critical `deps` are
-   resolved and the gear's registered healthcheck reports `Healthy`/`Degraded`; then 200.
-5. Serve diagnostics endpoint (`/health`) returning the full `HealthcheckReport` (`status` + per-component `components`),
-   `200` for `Healthy`/`Degraded` and `503` for `Unhealthy`.
-6. Gear developers MUST NOT write retry loops, health-check polling, or registration code. The `deps` declaration in
-   `#[toolkit::gear(deps = [...])]` is the only input required.
+3. Resolve required contracts declared in `#[consumes]` through the configured transport and discovery. Under the proposed #6285 extension, a local implementation can also satisfy an explicit binding.
+4. Return 503 from `/readyz` while required bindings are unresolved or health checks are unhealthy. Return 200 once ready or degraded.
+5. Serve the full health report on `/health`.
+6. Gear developers MUST NOT implement discovery retry loops, health polling or registration. The runtime owns these operations. Legacy `deps` still constrains startup for consumers that rely on it.
 
-Gears with no `deps` (e.g., service-discovery, types-registry) become ready immediately after `start()`.
-
-- **Rationale**: Kubernetes-native — no init containers, no deployment ordering, no single point of failure. Gears
-  start independently and converge to ready state. Readiness probes gate traffic naturally. The same `deps` metadata
-  already used for topo-sort in Profile 1 drives readiness gating in Profiles 2 and 3.
+- **Rationale**: A handle may be available before its provider. Application contract cycles must be able to converge without a startup ordering cycle.
 - **Actors**: `cpt-cf-actor-oop-worker`
 
 #### Internal Gear Authentication

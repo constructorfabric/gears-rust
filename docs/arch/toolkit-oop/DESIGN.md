@@ -1039,7 +1039,7 @@ Key design decisions:
 | Method | Path               | Description                                  | Response                                                             | Stability |
 |--------|--------------------|----------------------------------------------|----------------------------------------------------------------------|-----------|
 | `GET`  | `/healthz`         | Liveness probe — process is up               | `200` + plain text body `ok` (from listener bind, before `start()`)    | stable    |
-| `GET`  | `/readyz`          | Readiness probe — critical `deps` resolved **and** gear healthcheck reports `Healthy` or `Degraded` | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
+| `GET`  | `/readyz`          | Readiness probe — required contract bindings resolved **and** gear healthcheck reports `Healthy` or `Degraded` | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
 | `GET`  | `/health`          | Diagnostic health report                     | `200`/`503` + full `HealthcheckReport` JSON (`status` + `components`) | stable    |
 | `GET`  | `/.well-known/openapi.json` | Gear's OpenAPI spec (canonical discovery path; fetched by the service directory at registration) | `200` + JSON                                                         | stable    |
 | `*`    | `/{gear-routes}` | Gear-specific routes from OperationBuilder | per-gear                                                           |
@@ -1249,7 +1249,7 @@ sequenceDiagram
             end
         end
     and Background: resolve deps
-        loop For each dep in gear.deps
+        loop For each required consumed contract
             Worker->>Dir: ResolveRestService(dep_name)
             alt dep not yet registered
                 Dir-->>Worker: not found
@@ -1320,7 +1320,7 @@ sequenceDiagram
         Pod->>GWP: register_routes(gear, openapi, svc_url)
         GWP->>GWP: Kong Admin API → create route/service
     and Background: resolve deps
-        loop For each dep in gear.deps
+        loop For each required consumed contract
             Pod->>Dir: ResolveRestService(dep)
             Dir-->>Pod: ServiceEndpoint (or retry)
             Pod->>Pod: wire REST client into ClientHub
