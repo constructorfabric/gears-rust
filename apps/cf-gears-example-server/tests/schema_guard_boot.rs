@@ -20,7 +20,7 @@ fn cf_gears_binary() -> String {
 async fn seed(home: &std::path::Path, gear: &str, file: &str, table: &str) {
     let dir = home.join(gear);
     std::fs::create_dir_all(&dir).unwrap();
-    let dsn = format!("sqlite://{}?mode=rwc", dir.join(file).display());
+    let dsn = format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&dir.join(file)));
     let conn = Database::connect(dsn).await.unwrap();
     conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,

@@ -81,7 +81,7 @@ pub async fn test_db() -> Arc<DBProvider<DbError>> {
 /// connection against the same database. The caller owns the temporary
 /// directory and drops it to clean up.
 pub async fn test_db_file(path: &std::path::Path) -> Arc<DBProvider<DbError>> {
-    let dsn = format!("sqlite://{}?mode=rwc", path.display());
+    let dsn = format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(path));
     provider_for(&dsn, 4).await
 }
 
@@ -89,7 +89,10 @@ pub async fn test_db_file(path: &std::path::Path) -> Arc<DBProvider<DbError>> {
 /// read snapshot. Matches the interleaving tested under PostgreSQL/MySQL
 /// `REPEATABLE READ`; rollback journaling would block the writer.
 pub async fn test_db_file_wal(path: &std::path::Path) -> Arc<DBProvider<DbError>> {
-    let dsn = format!("sqlite://{}?mode=rwc&journal_mode=wal", path.display());
+    let dsn = format!(
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(path)
+    );
     provider_for(&dsn, 4).await
 }
 

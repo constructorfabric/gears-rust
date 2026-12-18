@@ -7,6 +7,47 @@
 //! and rewrites backslashes.
 
 use std::collections::HashMap;
+use std::path::Path;
+
+/// Build a `SQLite` file DSN (without a query string) from a filesystem path.
+///
+/// Callers append their own `?mode=...` parameters. The result must survive two parsers:
+/// `sea-orm`'s `Database::connect`, which runs [`url::Url::parse`] first, and `sqlx`'s
+/// `SqliteConnectOptions::from_str`, which strips the `sqlite://` / `sqlite:` scheme.
+///
+/// On Unix this is `sqlite://<path>`. On Windows `sqlite://W:\x\db` fails `Url::parse` (the
+/// drive letter is read as `host:port`), so backslashes become `/` and a drive path is emitted
+/// as `sqlite:W:/x/db`, consistent with the `sqlite:C:/...` form produced by the Toolkit
+/// bootstrap config. The triple-slash `sqlite:///W:/x` form is avoided because `sqlx` keeps
+/// the leading slash and would open `/W:/x`. UNC paths (`\\srv\share\x`, also verbatim
+/// `\\?\UNC\...`) become `sqlite:////srv/share/x`, which `sqlx` trims to `//srv/share/x`.
+/// `sqlx` percent-decodes the path, so on Windows a literal `%` is written as `%25` and
+/// `a%20b.db` still opens `a%20b.db`, not `a b.db`.
+#[must_use]
+pub fn sqlite_file_dsn(path: &Path) -> String {
+    file_dsn(&path.display().to_string(), cfg!(windows))
+}
+
+fn file_dsn(s: &str, windows: bool) -> String {
+    if !windows {
+        return format!("sqlite://{s}");
+    }
+
+    let native = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.to_owned()
+    };
+    let p = native.replace('%', "%25").replace('\\', "/");
+
+    if p.starts_with("//") {
+        format!("sqlite://{p}")
+    } else {
+        format!("sqlite:{p}")
+    }
+}
 
 /// Split a `SQLite` DSN into its database part and its query part.
 ///
@@ -271,5 +312,59 @@ mod tests {
         let (clean_dsn, pairs) = extract_sqlite_pragmas("sqlite:///test.db?&&wal=true&");
         assert_eq!(clean_dsn, "sqlite:///test.db");
         assert_eq!(pairs.get("wal"), Some(&"true".to_owned()));
+    }
+
+    #[test]
+    fn file_dsn_variants_parse_and_split() {
+        let cases: [(&str, bool, &str, &str); 7] = [
+            ("/tmp/a.db", false, "sqlite:///tmp/a.db", "/tmp/a.db"),
+            (
+                r"W:\tmp\a.db",
+                false,
+                r"sqlite://W:\tmp\a.db",
+                r"W:\tmp\a.db",
+            ),
+            (r"W:\tmp\a.db", true, "sqlite:W:/tmp/a.db", "W:/tmp/a.db"),
+            (
+                r"\\?\W:\tmp\a.db",
+                true,
+                "sqlite:W:/tmp/a.db",
+                "W:/tmp/a.db",
+            ),
+            (
+                r"\\srv\share\a.db",
+                true,
+                "sqlite:////srv/share/a.db",
+                "//srv/share/a.db",
+            ),
+            (
+                r"\\?\UNC\srv\share\a.db",
+                true,
+                "sqlite:////srv/share/a.db",
+                "//srv/share/a.db",
+            ),
+            (r"rel\a.db", true, "sqlite:rel/a.db", "rel/a.db"),
+        ];
+        for (input, windows, dsn, file) in cases {
+            let got = file_dsn(input, windows);
+            assert_eq!(got, dsn, "input {input:?} windows={windows}");
+            assert_eq!(split_sqlite_dsn(&got).0, file);
+            if windows || !input.contains('\\') {
+                assert!(url::Url::parse(&format!("{got}?mode=rwc")).is_ok());
+            }
+            assert_eq!(split_sqlite_dsn(&format!("{got}?mode=rwc")).0, file);
+        }
+    }
+
+    #[test]
+    fn a_percent_in_a_windows_file_name_survives_sqlx_decoding() {
+        use std::str::FromStr;
+
+        let dsn = file_dsn(r"W:\tmp\a%20b.db", true);
+        assert_eq!(dsn, "sqlite:W:/tmp/a%2520b.db");
+        assert!(url::Url::parse(&format!("{dsn}?mode=rwc")).is_ok());
+        let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("{dsn}?mode=rwc"))
+            .expect("sqlx accepts the DSN");
+        assert_eq!(opts.get_filename(), Path::new("W:/tmp/a%20b.db"));
     }
 }

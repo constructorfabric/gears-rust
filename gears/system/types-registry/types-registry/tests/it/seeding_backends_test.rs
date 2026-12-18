@@ -249,8 +249,8 @@ async fn wait_for_mariadb(dsn: &str) {
 async fn seeding_behaves_on_sqlite_control() {
     let dir = common::TestDir::new("tr-seed-backends");
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("seed.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("seed.db"))
     );
     assert_single_instance_seeding(&dsn, "sqlite").await;
 }

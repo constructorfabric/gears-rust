@@ -57,7 +57,7 @@ impl Lite {
     }
 
     fn dsn(&self) -> String {
-        format!("sqlite://{}?mode=rwc", self.path.display())
+        format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&self.path))
     }
 
     async fn pool(&self) -> toolkit_db::Db {

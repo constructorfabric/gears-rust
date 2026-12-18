@@ -88,8 +88,8 @@ async fn serve_on(
 ) -> PlatformServer {
     let dir = super::TestDir::new("tr-platform-tcp");
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("platform.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("platform.db"))
     );
     let db = super::provider_for_with_outbox(&dsn, 8).await;
     let config = TypesRegistryConfig::default();

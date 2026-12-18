@@ -161,8 +161,8 @@ impl ConfigProvider for Config {
 async fn a_legacy_only_registry_serves_only_legacy_and_is_not_discovered() {
     let dir = common::TestDir::new("tr-legacy-only");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("legacy-only.db").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("legacy-only.db"))
     );
     let registry_entry = json!({
         "database": { "dsn": dsn, "pool": { "max_conns": 4 } },

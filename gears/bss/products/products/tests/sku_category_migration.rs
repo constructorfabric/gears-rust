@@ -56,7 +56,7 @@ impl Lite {
     }
 
     fn dsn(&self) -> String {
-        format!("sqlite://{}?mode=rwc", self.path.display())
+        format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&self.path))
     }
 
     /// The gear's whole migration list through the toolkit runner, on its own pool; `without`

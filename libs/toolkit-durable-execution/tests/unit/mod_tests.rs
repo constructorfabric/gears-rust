@@ -87,7 +87,7 @@ async fn schema_migrations_are_repeatable_and_namespaced() -> anyhow::Result<()>
 async fn library_migrations_coexist_with_gear_migrations_and_catch_up() -> anyhow::Result<()> {
     use sea_orm::{ConnectionTrait, Statement};
     let path = std::env::temp_dir().join(format!("durable-migrations-{}.db", uuid::Uuid::new_v4()));
-    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let url = format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&path));
     let db = connect_db(&url, ConnectOpts::default()).await?;
 
     // An existing database that only has the gear's own schema and the journal.

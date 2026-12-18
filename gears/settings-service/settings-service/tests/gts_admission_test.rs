@@ -161,7 +161,10 @@ async fn under_the_real_registry<T: Send + 'static>(
 ) -> Result<T, String> {
     let dir = std::env::temp_dir().join(format!("settings-gts-admission-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let dsn = format!("sqlite://{}?mode=rwc", dir.join("registry.db").display());
+    let dsn = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.join("registry.db"))
+    );
     let registry_entry =
         json!({ "config": {}, "database": { "dsn": dsn, "pool": { "max_conns": 4 } } });
     let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(

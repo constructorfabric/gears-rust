@@ -689,7 +689,7 @@ fn stored() -> (StatusCode, String) {
 /// its own that waits up to [`SWEEP_BOUND`] for SQLite's lock, closed before
 /// it returns.
 async fn feed_partition_bounds(event_log: &Path) -> Vec<Value> {
-    let dsn = format!("sqlite://{}?mode=ro", event_log.display());
+    let dsn = format!("{}?mode=ro", toolkit_db::sqlite_file_dsn(event_log));
     let mut options = ConnectOptions::new(dsn.as_str());
     options
         .max_connections(1)

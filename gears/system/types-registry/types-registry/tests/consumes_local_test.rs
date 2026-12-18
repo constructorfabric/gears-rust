@@ -72,8 +72,8 @@ fn read() -> BatchGetEntitiesRequest {
 async fn a_host_that_links_the_registry_keeps_both_local_apis() {
     let dir = common::TestDir::new("tr-consumes-local");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("consumes.db").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("consumes.db"))
     );
     let registry_entry = json!({
         "database": { "dsn": dsn, "pool": { "max_conns": 4 } },

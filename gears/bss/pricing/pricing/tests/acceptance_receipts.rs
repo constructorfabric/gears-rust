@@ -25,8 +25,8 @@ async fn pool(dsn: &str) -> DBProvider<DbError> {
 async fn database() -> (DBProvider<DbError>, tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("receipts.db").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("receipts.db"))
     );
     let db = toolkit_db::connect_db(&dsn, ConnectOpts::default())
         .await

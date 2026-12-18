@@ -163,8 +163,8 @@ async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
 async fn the_registry_serves_platform_publications_while_its_application_group_waits() {
     let dir = common::TestDir::new("tr-bootstrap-endpoint");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("registry.db").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("registry.db"))
     );
     let sections = HashMap::from([(
         "types-registry".to_owned(),

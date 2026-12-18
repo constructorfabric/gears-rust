@@ -699,7 +699,7 @@ async fn acceptance_reads_no_entity_state() {
     let path = dir.path().join("registry.db");
     let db = test_db_file(&path).await;
 
-    let raw = Database::connect(format!("sqlite://{}?mode=rwc", path.display()))
+    let raw = Database::connect(format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&path)))
         .await
         .expect("raw connection");
     raw.execute_raw(Statement::from_string(

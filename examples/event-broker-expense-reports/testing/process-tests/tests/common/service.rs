@@ -326,8 +326,8 @@ impl ReportsDatabase {
     /// drops the query and creates the file when it is missing.
     fn dsn_in(directory: &Path) -> String {
         format!(
-            "sqlite://{}?mode=rwc",
-            directory.join(REPORTS_DATABASE_FILE).display()
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&directory.join(REPORTS_DATABASE_FILE))
         )
     }
 }

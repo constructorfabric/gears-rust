@@ -684,7 +684,10 @@ async fn file_db() -> (
     let dir = std::env::temp_dir().join(format!("rg-race-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let dir = TempDir(dir);
-    let dsn = format!("sqlite://{}?mode=rwc", dir.0.join("rg.db").display());
+    let dsn = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.0.join("rg.db"))
+    );
     let db = toolkit_db::connect_db(
         &dsn,
         toolkit_db::ConnectOpts {

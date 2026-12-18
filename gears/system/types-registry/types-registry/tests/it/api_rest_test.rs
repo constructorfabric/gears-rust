@@ -219,8 +219,8 @@ async fn router_and_db_setup(
 ) -> (TestApi, Arc<DBProvider<DbError>>) {
     let dir = common::TestDir::new("tr-api");
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("api.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("api.db"))
     );
     let db = common::provider_for_with_outbox(&dsn, 8).await;
     let openapi = TestOpenApi::default();

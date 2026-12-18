@@ -340,7 +340,7 @@ async fn probe_cache(
     if tenant_read(1, false).await? != before {
         return Err("the two APIs disagree before the change".to_owned());
     }
-    let db = Database::connect(format!("sqlite://{}?mode=rw", database.display()))
+    let db = Database::connect(format!("{}?mode=rw", toolkit_db::sqlite_file_dsn(database)))
         .await
         .map_err(|e| format!("open the database: {e}"))?;
     db.execute_raw(Statement::from_string(
@@ -409,7 +409,7 @@ async fn probe_identity(
         return Err(format!("the two APIs disagree: {tenant_before} / {uuid}"));
     }
 
-    let db = Database::connect(format!("sqlite://{}?mode=rw", database.display()))
+    let db = Database::connect(format!("{}?mode=rw", toolkit_db::sqlite_file_dsn(database)))
         .await
         .map_err(|e| format!("open the database: {e}"))?;
     db.execute_raw(Statement::from_string(
@@ -520,8 +520,8 @@ impl Host<'_> {
 
     async fn run(self) -> Outcome {
         let dsn = format!(
-            "sqlite://{}?mode=rwc",
-            self.dir.path().join("boot.db").display()
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&self.dir.path().join("boot.db"))
         );
         let database = json!({ "dsn": dsn, "pool": { "max_conns": 4 } });
         let mut registry_entry = json!({ "config": self.registry_config });
@@ -744,7 +744,7 @@ fn base_instances(count: usize) -> Vec<(GtsId, Value)> {
 /// One count from the registry's tables, read after the host is gone.
 async fn count(dir: &common::TestDir, sql: &str) -> i64 {
     let path = dir.path().join("boot.db");
-    let db = Database::connect(format!("sqlite://{}?mode=ro", path.display()))
+    let db = Database::connect(format!("{}?mode=ro", toolkit_db::sqlite_file_dsn(&path)))
         .await
         .expect("open the boot database");
     db.query_one_raw(Statement::from_string(

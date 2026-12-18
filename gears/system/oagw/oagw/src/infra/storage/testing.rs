@@ -92,7 +92,7 @@ impl SqliteFile {
 
     /// The file's DSN, for a plain connection that writes raw SQL.
     pub(crate) fn dsn(&self) -> String {
-        format!("sqlite://{}?mode=rwc", self.0.display())
+        format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&self.0))
     }
 }
 

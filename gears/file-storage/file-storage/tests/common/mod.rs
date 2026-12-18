@@ -61,7 +61,7 @@ pub const GTS: &str = gts_id!("cf.fstorage.file.type.v1~x.test.file.type.v1~");
 pub async fn build_db_with_dsn(tag: &str) -> (Arc<DBProvider<DbError>>, String) {
     let mut path = std::env::temp_dir();
     path.push(format!("cf-fs-{tag}-{}.db", Uuid::now_v7().simple()));
-    let dsn = format!("sqlite://{}?mode=rwc", path.display());
+    let dsn = format!("{}?mode=rwc", toolkit_db::sqlite_file_dsn(&path));
     let opts = ConnectOpts {
         max_conns: Some(1),
         min_conns: Some(1),
