@@ -399,9 +399,9 @@ The system **MUST** support key-value tags on tasks. Keys (up to 128 characters)
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-resource-refs`
 
-A task **MAY** carry a bounded list of resource references, each naming a platform resource by type (GTS identifier) and ID. References **MUST** be filterable in search (§5.17), included in task-scoped lifecycle events (§5.10), and tenant-scoped like all task data. The maximum number per task is configurable.
+A task **MAY** carry a bounded list of resource references, each naming a platform resource by type (GTS identifier) and ID. References **MUST** be filterable in search (§5.17), included in task-scoped lifecycle events (§5.10) with their type and ID only, and tenant-scoped like all task data. The maximum number per task is configurable.
 
-**Verified or not**: a reference is a claim made by the creator, not a proof of access. Each reference carries a `verified` flag. It is `true` only when a creator-authority check of the task type (§5.11 Creator authority) confirmed, at creation, that the creator may act on that resource; otherwise it is `false`. Search, events, and the claim response show the flag. Consumers and workers **MUST NOT** treat an unverified reference as proof that the creator may access the resource.
+**Verified or not**: a reference is a claim made by the creator, not a proof of access. Each reference carries a `verified` flag. It is `true` only when a creator-authority check of the task type (§5.11 Creator authority) confirmed, at creation, that the creator may act on that resource; otherwise it is `false`. Reads, search, and the claim response show the flag. Events do not carry it (§5.10). Consumers and workers **MUST NOT** treat an unverified reference as proof that the creator may access the resource.
 
 - **Rationale**: Consumers need "all tasks touching this resource" views. Payload search is out of scope, so a standard field is the only way to offer them. An explicit flag keeps a creator from using a reference to point privileged workers or downstream consumers at a resource the creator cannot reach.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-event-broker`
@@ -943,6 +943,7 @@ The system **MUST** publish lifecycle events to the platform Event Broker. Suppo
 **Delivery contract**:
 
 - Each event carries the stable event ID from the history.
+- **No authorization data in events**: events carry resource references with their type and ID only, never `verified`, the checked action, or its expiry. An event is a snapshot and can arrive late, so it is not a basis for access decisions. A consumer that acts on a resource **MUST** read the task (or use the task lookup, §5.11) and make its own access decision.
 - A state change and its events **MUST** be recorded atomically in the database of the task's domain (§5.19), even when the Event Broker is down; events are delivered later, in order per task.
 - Delivery is **at-least-once**. Consumers, including the engine's own event-wait matcher, **MUST** deduplicate on the event ID.
 
@@ -981,7 +982,7 @@ Every access **MUST** be authorized by the platform policy decision point (AuthZ
 
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 
-- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
+- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
 **Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
@@ -1023,6 +1024,65 @@ All task work happens inside a tenant, so every task operation **MUST** use a te
 - **Loss of access stops work.** Every worker call except the heartbeat checks `claim` again, so a revoked worker cannot save progress, checkpoints, or results; revocation takes effect at the worker's next such call. On an explicit denial — or when the PDP allows the call but its constraints no longer cover the task the worker holds — the engine returns the task to the queue as a voluntary release (no budget, attempt, or blacklist change) and answers `403`; the worker **MUST** stop. A task is never left `running` because its worker lost the right to it. If the PDP cannot be reached, the call fails with `503` and nothing changes.
 
 - **Rationale**: Shared workers with broad rights are the usual path to privilege escalation in a task engine. Following the platform's two-plane model and the Durable Execution rule ("worker identity does not replace the execution owner") keeps the task's tenant in force for every action. Creator checks close the remaining gap inside a tenant: the platform has no token exchange, so the only moment the engine can prove the creator's own rights is the create request, which carries the creator's context.
+- **Actors**: `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-platform-admin`
+
+#### Creator Check Age
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-creator-check-age`
+
+A creator check (§5.11 Worker Principals) proves the creator's rights only at creation. The engine cannot repeat it later, because it keeps no credential of the creator. So the engine **MUST** limit how long a check counts:
+
+- Each verified resource reference **MUST** record the checked `action`, the time of the check (`checked_at`), and the time when the check stops counting (`verified_until`).
+- `verified_until` is `checked_at` plus the verification age. A task type **MAY** set the age in its `authority` trait. Without it, the engine default applies (default 1 day). A type that asks for more than the trust limit (§5.12; default 30 days for platform-owned types, 7 days for tenant-owned types) cannot be created.
+- After `verified_until`, the reference **MUST** be treated as not verified. Reads, search, and the claim response show both `verified` and `verified_until`, so every reader can see the age.
+- Retries, requeues, waits, pauses, and re-enqueue **MUST NOT** extend `verified_until`. Only a new task, with a new creator check, gets a new one.
+- The SDK **MUST** give a worker only references that are verified, not expired, and checked for the action the worker asks for. A worker that needs an expired reference **MUST NOT** use it. It fails the task with a non-retryable error (code `AUTHORITY_EXPIRED`, fault `task`), so the creator can submit the task again.
+
+- **Rationale**: Without a limit, a check made once stays "verified" for the whole life of the task, even after the creator lost access. A time limit bounds that window. Recording the action stops a check for one action (for example `read`) from being used for another (for example `delete`).
+- **Actors**: `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-api-consumer`
+
+#### Task Lookup for Resource Gears
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-lookup`
+
+A worker calls other gears with its own identity. The gear that owns the data (the **resource gear**) often knows rules that the PDP does not know, for example who owns a record or who it is shared with. The engine **MUST** help a resource gear check, at the moment of use, that a call is really made for a running task and for that task's creator:
+
+- **Task context**: the worker SDK **MUST** add a task context (task ID and lease epoch) to every call the worker makes to another gear for a task.
+- **Task lookup**: the engine **MUST** offer a lookup of one task. It returns only: owner tenant, task type, creator (`created_by`), owner subject (`owner_id`), state, lease holder, lease epoch, and the resource references with `action` and `verified_until`. It never returns input, context, output, or entries. It returns only tasks that have not ended; a task that ended, does not exist, or is hidden gets `404`.
+- **Authorization**: the lookup needs the task action `lookup` (§5.11), which allows nothing else. It is meant for the service subjects of resource gears.
+- **Helper for resource gears**: the SDK **MUST** offer one helper that confirms a task context. It accepts the call only if the task is `claimed` or `running`, the caller is the current lease holder, the lease epoch matches, and the task's owner tenant is the resource's tenant. It also returns the creator and owner subject, so the resource gear can apply its own rule (for example "the creator owns this record or it is shared with them"). Optionally, it checks that the resource is a verified, not expired reference of the task for the requested action.
+- A resource gear **MUST NOT** keep a positive lookup result longer than a short, configured time (default 5 seconds), so a requeue, reassignment, or end of the task stops access quickly.
+
+The resource gear decides; the engine only confirms the task. With this, a resource gear can refuse a call when the creator has lost access to the record, even if the PDP checks only the tenant.
+
+- **Rationale**: The PDP plugins that ship with the platform check only the tenant, and the engine cannot repeat creator checks. The resource gear can check its own data at the moment of use. It only needs to know, reliably, which task a call is for and who created it. The lease holder check stops a worker from acting for a task it does not hold.
+- **Actors**: `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-api-consumer`
+
+#### Subject Offboarding
+
+- [ ] `p3` - **ID**: `cpt-cf-task-engine-fr-subject-offboarding`
+
+When the platform reports that a subject was deprovisioned or removed from a tenant, the engine **MUST** act on that subject's unfinished tasks, where it is the creator (`created_by`) or the owner subject (`owner_id`). When a tenant is deleted, the same applies to all unfinished tasks of that tenant.
+
+- A task type **MAY** choose the action with a trait: `pause` (default; Task Pause, §5.1), `cancel`, or `none`. A tenant deletion always cancels.
+- The engine applies the action in bounded batches. Each step is safe to repeat, and every task is handled once, even after a crash.
+- Each change is recorded with the reason `subject_offboarded` and no actor (the engine caused it).
+
+**Dependency**: the platform does not report these changes yet. Account management plans tenant and user lifecycle events for the Events and Audit Bus, and offers tenant lifecycle hooks. This requirement starts when one of them is available.
+
+- **Rationale**: Losing access because of offboarding is the most common reason for stale rights. Pausing or cancelling the tasks right away closes this case for every task type, without waiting for creator check age or for a check in each resource gear.
+- **Actors**: `cpt-cf-task-engine-actor-platform-admin`
+
+#### Delegated Access and Capability Tokens
+
+- [ ] `p4` - **ID**: `cpt-cf-task-engine-fr-delegated-access`
+
+When the platform offers these features, the engine **MUST** support them:
+
+- **Delegated access check** ([constructorfabric/gears-rust#6819](https://github.com/constructorfabric/gears-rust/issues/6819)): a resource gear asks the PDP about the task's creator, at the moment of use. The worker SDK sends the creator with the task context, and the task lookup (above) confirms the creator and the lease holder. Worker service subjects hold no direct rights on resources.
+- **Capability tokens** ([constructorfabric/gears-rust#6820](https://github.com/constructorfabric/gears-rust/issues/6820)): the engine gives the worker short-lived signed tokens for exactly the resources and actions of the task. It issues them at claim and renews them at heartbeat, only after a delegated access check. The tokens are bound to the lease epoch, and the engine stops renewing them when the lease ends.
+
+- **Rationale**: These platform features move the access decision to the resource gear and the PDP, and remove the worker's wide rights. The engine holds the data they need (creator, lease holder, lease epoch, resource references), so it must expose it in the form they need.
 - **Actors**: `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-platform-admin`
 
 ### 5.12 GTS Extension Points
@@ -1143,7 +1203,7 @@ The system **MUST** define a GTS base type for task entry types (`gts.cf.core.ta
 
 The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 
-- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, reassign, and accept a reassignment;
+- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
 - queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
@@ -1578,6 +1638,8 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] A type with a derived dedup identity accepts creates with or without a key (a sent key has no effect on the identity), answers a duplicate with `409`, and gives different subjects under `subject` scope independent tasks
 - [ ] Supersession: a newer order value cancels the in-flight task (result `superseded`, `superseded_by` set, capacity freed) atomically with the new insert; an equal value is a replay; a lower value is rejected `STALE_ORDER`, even after the newer task finished; a caller without `cancel` on the old task gets `403` and nothing changes
 - [ ] No worker can claim a paused task. A resumed task keeps its priority and age. A leased task keeps its lease and shows `pause_requested`. The creator, the owner subject, and a tenant administrator can pause and resume a task; another subject of the tenant without `pause` gets `403` (or `404` without `read`)
+- [ ] After `verified_until`, a reference is reported as not verified, the SDK does not give it to the worker, and no retry, requeue, or re-enqueue extends it
+- [ ] The task lookup returns only the listed fields, only for tasks that have not ended, and only with `lookup`; the resource gear helper refuses a task context from a worker that is not the current lease holder or has an old lease epoch
 - [ ] Tenant A cannot see or change tenant B's tasks
 - [ ] Every permission boundary is enforced through PDP decisions
 - [ ] Bulk operations authorize each task and return per-task outcomes
@@ -1628,7 +1690,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] No read response embeds a list longer than its configured cap; a task's complete event history is readable page by page
 - [ ] For a type with a license requirement, a create or re-enqueue whose owner tenant (or creator, with `subject: creator`) is not granted the resource returns `403` `LICENSE_FEATURE_REQUIRED` and stores nothing; with the License Resolver unreachable it returns `503`; claims, retries, and completions of already admitted tasks are not affected; switching the license off applies to the next create
 - [ ] Re-enqueuing a `dead_lettered` or `failed` task resets both retry budgets, clears the old result, restarts the lifetime timeout, and returns `409` if another task now holds its dedup identity
-- [ ] For a `creator_verified` type, a creator who may not perform a checked action on a referenced resource gets `403` and no task is stored, even when the type's workers may perform it; a PDP decision the engine cannot fully evaluate is also refused; references not covered by a check are stored and published with `verified = false`
+- [ ] For a `creator_verified` type, a creator who may not perform a checked action on a referenced resource gets `403` and no task is stored, even when the type's workers may perform it; a PDP decision the engine cannot fully evaluate is also refused; references not covered by a check are stored with `verified = false`, and events carry no `verified` flag
 - [ ] A tenant-owned type declaring `authority.mode = worker` cannot be created
 - [ ] With the per-tenant event-wait limits full, arming or setting another event wait returns `429` (`EVENT_WAIT_LIMIT`) and the worker keeps its lease; one tenant at its limits does not raise event-wait resume latency for another tenant above the timer-accuracy bound
 - [ ] A match expression that exceeds its evaluation budget never matches; after the configured number of consecutive failures its condition resolves with reason `eval_budget_exceeded` and applies `on_timeout`

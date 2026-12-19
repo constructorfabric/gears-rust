@@ -153,8 +153,23 @@
               ]
             },
             "default": []
+          },
+          "max_verification_age_secs": {
+            "description": "How long a creator check counts, in seconds. After this time a verified resource reference is treated as not verified, and workers must not use it. Retries, requeues, waits, pauses, and re-enqueue do not extend it. Absent means the engine default (1 day). A value above the engine trust limit (30 days for platform-owned types, 7 days for tenant-owned types by default) makes the type non-creatable.",
+            "type": "integer",
+            "minimum": 1
           }
         }
+      },
+      "on_subject_removed": {
+        "description": "What happens to unfinished tasks of this type when the platform reports that their creator or owner subject was deprovisioned or removed from the tenant. 'pause' (default): the tasks are paused. 'cancel': the tasks are cancelled. 'none': nothing changes. When a tenant is deleted, its tasks are always cancelled. Used only once the platform reports such removals.",
+        "type": "string",
+        "enum": [
+          "pause",
+          "cancel",
+          "none"
+        ],
+        "default": "pause"
       },
       "license": {
         "description": "License requirement. The engine asks the License Resolver, before every create and re-enqueue of a task of this type, whether the resource is granted; not granted rejects the request with 403 LICENSE_FEATURE_REQUIRED, an unavailable resolver with 503. Not checked on claim, retry, resume, or completion. Absent means no license check.",

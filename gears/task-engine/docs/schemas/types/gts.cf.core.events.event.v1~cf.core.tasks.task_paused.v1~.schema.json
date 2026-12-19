@@ -31,7 +31,7 @@
               "format": "uuid"
             },
             "resource_refs": {
-              "description": "The task's resource references, carried on task-scoped events so consumers can route per resource without a read-back.",
+              "description": "The task's resource references (type and ID only), carried on task-scoped events so consumers can route per resource without a read-back. Events never carry authorization data: a consumer that acts on a resource reads the task and makes its own access decision.",
               "type": "array",
               "items": {
                 "type": "object",
@@ -46,16 +46,11 @@
                     "description": "Identifier of the referenced resource.",
                     "type": "string",
                     "maxLength": 1024
-                  },
-                  "verified": {
-                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource. False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
-                    "type": "boolean"
                   }
                 },
                 "required": [
                   "resource_type",
-                  "resource_id",
-                  "verified"
+                  "resource_id"
                 ]
               }
             },
