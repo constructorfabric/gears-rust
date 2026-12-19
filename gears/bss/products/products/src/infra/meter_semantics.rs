@@ -159,7 +159,7 @@ fn mismatch(id: &MeterId) -> CanonicalError {
 
 /// A store failure is 503 (decision 5). A stored row that does not read stays 500, with a fixed detail:
 /// a permanent fault, so pricing forwards it instead of answering a retryable 503.
-fn store_failure(error: &RepoError) -> CanonicalError {
+pub(crate) fn store_failure(error: &RepoError) -> CanonicalError {
     if matches!(error, RepoError::CorruptRow(_)) {
         return derived_usage_types::corrupt_row(error);
     }
@@ -168,7 +168,7 @@ fn store_failure(error: &RepoError) -> CanonicalError {
 }
 
 /// The stored digest, 64 lowercase hex digits, as pricing's 32 bytes; `None` for any other text.
-fn decode_digest(hex: &str) -> Option<Digest> {
+pub(crate) fn decode_digest(hex: &str) -> Option<Digest> {
     fn nibble(c: u8) -> Option<u8> {
         match c {
             b'0'..=b'9' => Some(c - b'0'),

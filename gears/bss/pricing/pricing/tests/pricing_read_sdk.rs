@@ -1080,3 +1080,393 @@ async fn plan_labels_bound_the_distinct_ids_before_authorization() {
     let ids: Vec<Uuid> = answered.items.iter().map(|l| l.plan_id).collect();
     assert_eq!(ids, vec![held_id]);
 }
+
+/// One decision the service read policy was asked: the label (`price`, `plan`), the action, the
+/// decision's context tenant, its tenant mode, the `owner_tenant_id` the request names and the
+/// resource id.
+type Asked = (
+    String,
+    String,
+    Option<uuid::Uuid>,
+    Option<authz_resolver_sdk::models::TenantMode>,
+    Option<uuid::Uuid>,
+    Option<uuid::Uuid>,
+);
+
+/// D-567: the decision point as the service read path meets it, recording every decision. A
+/// platform service subject holds only the `label:action` grants it is given, assigned at
+/// `assigned_at`; any other subject holds every grant at its own tenant. The scope is `In([t])`
+/// at the tenant of the matching assignment, as the platform's decision point materializes a
+/// `RootOnly` scope (D-555): `assigned_at` for a service subject, its own tenant for any other.
+struct ServicePolicy {
+    assigned_at: uuid::Uuid,
+    grants: Vec<&'static str>,
+    seen: std::sync::Mutex<Vec<Asked>>,
+}
+impl ServicePolicy {
+    fn assigned_at(tenant: uuid::Uuid, grants: &[&'static str]) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            assigned_at: tenant,
+            grants: grants.to_vec(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+    fn seen(&self) -> Vec<Asked> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+#[async_trait::async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for ServicePolicy {
+    async fn evaluate(
+        &self,
+        _: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::EvaluationRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        use authz_resolver_sdk::{
+            Constraint, EvaluationResponse, EvaluationResponseContext, InPredicate, Predicate,
+        };
+        use toolkit_security::pep_properties::OWNER_TENANT_ID;
+        let uuid_of = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<uuid::Uuid>().ok())
+        };
+        let label = request
+            .resource
+            .resource_type
+            .trim_start_matches("gts.cf.bss.pricing.")
+            .trim_end_matches(".v1~")
+            .to_owned();
+        let tc = request.context.tenant_context.clone();
+        self.seen.lock().unwrap().push((
+            label.clone(),
+            request.action.name.clone(),
+            tc.as_ref().and_then(|tc| tc.root_id),
+            tc.map(|tc| tc.mode),
+            uuid_of(request.resource.properties.get(OWNER_TENANT_ID)),
+            request.resource.id,
+        ));
+        let service = request
+            .subject
+            .subject_type
+            .as_deref()
+            .is_some_and(|t| bss_pricing::authz::SERVICE_SUBJECT_TYPES.contains(&t));
+        let grant = format!("{label}:{}", request.action.name);
+        let (decision, anchor) = if service {
+            (self.grants.contains(&grant.as_str()), self.assigned_at)
+        } else {
+            let home = uuid_of(request.subject.properties.get("tenant_id"));
+            (true, home.unwrap_or_default())
+        };
+        Ok(EvaluationResponse {
+            decision,
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        OWNER_TENANT_ID,
+                        vec![anchor],
+                    ))],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// The fixture's reads under `policy`.
+fn reads_under(
+    f: &ReadFixture,
+    policy: &std::sync::Arc<ServicePolicy>,
+) -> bss_pricing::api::pricing_read::PricingReadProvider {
+    bss_pricing::api::pricing_read::PricingReadProvider::new(
+        f.fixture.state.clone(),
+        std::sync::Arc::new(authz_resolver_sdk::PolicyEnforcer::new(policy.clone())),
+    )
+}
+
+/// A principal of `home` with `subject_type`.
+fn principal(subject_type: &str, home: uuid::Uuid) -> toolkit_security::SecurityContext {
+    toolkit_security::SecurityContext::builder()
+        .subject_id(uuid::Uuid::new_v4())
+        .subject_tenant_id(home)
+        .subject_type(subject_type)
+        .build()
+        .unwrap()
+}
+
+/// The decision of the service read path: `label × service_read` in `catalog`, `RootOnly`, with
+/// the catalog as the owner and `id` as the resource.
+fn service_read(label: &str, catalog: uuid::Uuid, id: uuid::Uuid) -> Asked {
+    (
+        label.to_owned(),
+        "service_read".to_owned(),
+        Some(catalog),
+        Some(authz_resolver_sdk::models::TenantMode::RootOnly),
+        Some(catalog),
+        Some(id),
+    )
+}
+
+/// The `read` gate at the caller's own tenant (D-523): no context tenant, `RootOnly`, the catalog
+/// named as the owner and `id` as the resource.
+fn own_read(label: &str, catalog: uuid::Uuid, id: uuid::Uuid) -> Asked {
+    (
+        label.to_owned(),
+        "read".to_owned(),
+        None,
+        Some(authz_resolver_sdk::models::TenantMode::RootOnly),
+        Some(catalog),
+        Some(id),
+    )
+}
+
+const SERVICE_GRANTS: &[&str] = &["price:service_read", "plan:service_read"];
+
+/// D-567: a platform service principal homed in another tenant (the platform root) reads a price
+/// and resolves a revision of the seller's catalog, each on one `service_read` decision in the
+/// seller's tenant, for both spellings of the service subject type. It gets the answers the
+/// seller's own reader gets, and resolve still reads the SKU versions as pricing's system actor in
+/// the seller's tenant (D-424): the principal needs no Products grant.
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_reads_and_resolves_on_service_read() {
+    let f = ReadFixture::new().await;
+    let seller = f.ctx.subject_tenant_id();
+    let own_price = f
+        .provider
+        .price(&f.ctx, f.price_query.clone())
+        .await
+        .unwrap();
+    let own_bindings = f
+        .provider
+        .resolve(&f.ctx, f.resolve_query.clone())
+        .await
+        .unwrap();
+    for subject_type in bss_pricing::authz::SERVICE_SUBJECT_TYPES {
+        let policy = ServicePolicy::assigned_at(seller, SERVICE_GRANTS);
+        let reads = reads_under(&f, &policy);
+        let root = principal(subject_type, uuid::Uuid::new_v4());
+
+        let price = reads.price(&root, f.price_query.clone()).await.unwrap();
+        assert_eq!(price, own_price, "{subject_type}");
+        assert_eq!(
+            policy.seen(),
+            vec![service_read("price", seller, f.price_query.price_id)],
+            "{subject_type}"
+        );
+
+        let before = f.catalog.version_readers.lock().unwrap().len();
+        let bindings = reads.resolve(&root, f.resolve_query.clone()).await.unwrap();
+        assert_eq!(bindings, own_bindings, "{subject_type}");
+        assert_eq!(
+            policy.seen(),
+            vec![
+                service_read("price", seller, f.price_query.price_id),
+                service_read("plan", seller, f.resolve_query.revision_id),
+            ],
+            "{subject_type}"
+        );
+        let version_readers = f.catalog.version_readers.lock().unwrap()[before..].to_vec();
+        assert!(!version_readers.is_empty(), "{subject_type}");
+        assert!(
+            version_readers.iter().all(|(id, kind, tenant)| {
+                *id == bss_products_sdk::PRICING_SYSTEM_ACTOR
+                    && kind.as_deref() == Some(bss_products_sdk::PRICING_SYSTEM_SUBJECT_TYPE)
+                    && *tenant == seller
+            }),
+            "{subject_type}: {version_readers:?}"
+        );
+    }
+}
+
+/// D-567, as D-555 found: the decision point materializes a `RootOnly` scope at the tenant of
+/// the matching assignment. A role assigned at the platform root answers `In([root])`, which
+/// does not hold the seller, so both reads are refused 403 after their one decision.
+#[tokio::test]
+async fn a_service_read_scope_without_the_catalog_tenant_is_refused() {
+    let f = ReadFixture::new().await;
+    let seller = f.ctx.subject_tenant_id();
+    let root = uuid::Uuid::new_v4();
+    let policy = ServicePolicy::assigned_at(root, SERVICE_GRANTS);
+    let reads = reads_under(&f, &policy);
+    let principal = principal(bss_pricing::authz::SERVICE_SUBJECT_TYPES[0], root);
+
+    let refused = reads
+        .price(&principal, f.price_query.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    let refused = reads
+        .resolve(&principal, f.resolve_query.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        policy.seen(),
+        vec![
+            service_read("price", seller, f.price_query.price_id),
+            service_read("plan", seller, f.resolve_query.revision_id),
+        ]
+    );
+}
+
+/// D-567: `service_read` is a permission of its own. A service principal of another tenant whose
+/// role at the seller names only `price:read` and `plan:read` is refused 403: the path asks
+/// `service_read`, which the role does not name. Each refused read is its own price or plan 403.
+#[tokio::test]
+async fn a_role_that_names_only_read_does_not_reach_the_service_read() {
+    let f = ReadFixture::new().await;
+    let seller = f.ctx.subject_tenant_id();
+    let policy = ServicePolicy::assigned_at(seller, &["price:read", "plan:read"]);
+    let reads = reads_under(&f, &policy);
+    let principal = principal(
+        bss_pricing::authz::SERVICE_SUBJECT_TYPES[1],
+        uuid::Uuid::new_v4(),
+    );
+
+    let refused = reads
+        .price(&principal, f.price_query.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        refused.resource_type(),
+        Some("gts.cf.bss.pricing.price.v1~"),
+        "{refused:?}"
+    );
+    let refused = reads
+        .resolve(&principal, f.resolve_query.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        refused.resource_type(),
+        Some("gts.cf.bss.pricing.plan.v1~"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        policy.seen(),
+        vec![
+            service_read("price", seller, f.price_query.price_id),
+            service_read("plan", seller, f.resolve_query.revision_id),
+        ]
+    );
+}
+
+/// D-567, unchanged callers. A service subject of the catalog's own tenant asks `read` there (a
+/// role that names only `service_read` does not reach it), and so does a user of another tenant,
+/// which the `read` gate refuses. A service subject naming a nil catalog tenant never takes the
+/// path. The root principal's `current_revision` keeps `plan:read` at its own tenant, which
+/// refuses it: only `price` and `resolve` take the service read path.
+#[tokio::test]
+async fn other_callers_and_other_reads_keep_the_read_gate() {
+    use bss_pricing_sdk::read::PlanQuery;
+    let f = ReadFixture::new().await;
+    let seller = f.ctx.subject_tenant_id();
+    let price_id = f.price_query.price_id;
+    let revision_id = f.resolve_query.revision_id;
+
+    // A service subject of the seller's own tenant whose role names `read`: read there.
+    let policy = ServicePolicy::assigned_at(seller, &["price:read", "plan:read"]);
+    let reads = reads_under(&f, &policy);
+    let own = principal(bss_pricing::authz::SERVICE_SUBJECT_TYPES[0], seller);
+    reads.price(&own, f.price_query.clone()).await.unwrap();
+    reads.resolve(&own, f.resolve_query.clone()).await.unwrap();
+    assert_eq!(
+        policy.seen(),
+        vec![
+            own_read("price", seller, price_id),
+            own_read("plan", seller, revision_id),
+        ]
+    );
+
+    // The same subject whose role names only `service_read`: refused, still asked `read`.
+    let policy = ServicePolicy::assigned_at(seller, SERVICE_GRANTS);
+    let reads = reads_under(&f, &policy);
+    for refused in [
+        reads.price(&own, f.price_query.clone()).await.unwrap_err(),
+        reads
+            .resolve(&own, f.resolve_query.clone())
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(refused.status_code(), 403, "{refused:?}");
+    }
+    assert_eq!(
+        policy.seen(),
+        vec![
+            own_read("price", seller, price_id),
+            own_read("plan", seller, revision_id),
+        ]
+    );
+
+    // A user of another tenant: the `read` gate at its own tenant, which refuses it.
+    let policy = ServicePolicy::assigned_at(seller, SERVICE_GRANTS);
+    let reads = reads_under(&f, &policy);
+    let stranger = principal("user", uuid::Uuid::new_v4());
+    for refused in [
+        reads
+            .price(&stranger, f.price_query.clone())
+            .await
+            .unwrap_err(),
+        reads
+            .resolve(&stranger, f.resolve_query.clone())
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(refused.status_code(), 403, "{refused:?}");
+    }
+    assert_eq!(
+        policy.seen(),
+        vec![
+            own_read("price", seller, price_id),
+            own_read("plan", seller, revision_id),
+        ]
+    );
+
+    // A root principal naming a nil catalog tenant: the `read` gate, which refuses it.
+    let policy = ServicePolicy::assigned_at(seller, SERVICE_GRANTS);
+    let reads = reads_under(&f, &policy);
+    let root = principal(
+        bss_pricing::authz::SERVICE_SUBJECT_TYPES[0],
+        uuid::Uuid::new_v4(),
+    );
+    let mut nil = f.price_query.clone();
+    nil.catalog.tenant_id = uuid::Uuid::nil();
+    let refused = reads.price(&root, nil).await.unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(policy.seen()[0].1, "read");
+
+    // The root principal's `current_revision`: `plan:read` at its own tenant, refused.
+    let policy = ServicePolicy::assigned_at(seller, SERVICE_GRANTS);
+    let reads = reads_under(&f, &policy);
+    let refused = reads
+        .current_revision(
+            &root,
+            PlanQuery {
+                catalog: f.price_query.catalog.clone(),
+                plan_id: f
+                    .provider
+                    .resolve(&f.ctx, f.resolve_query.clone())
+                    .await
+                    .unwrap()
+                    .plan_id,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(policy.seen().len(), 1);
+    assert_eq!(policy.seen()[0].0, "plan");
+    assert_eq!(policy.seen()[0].1, "read");
+    assert_eq!(policy.seen()[0].2, None, "no context tenant: its own");
+}
