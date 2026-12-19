@@ -916,6 +916,10 @@ async fn a_replica_id_longer_than_64_bytes_fails_start_up_naming_it() {
 /// tenant A's producer prepared its event types at the running broker, holds
 /// that name.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads the host name from /proc/sys/kernel/hostname (Linux only)"
+)]
 async fn a_worker_without_replica_id_uses_its_host_name() {
     let binaries = Binaries::from_env();
     let idp = TestIdp::spawn("expense-reports").await;
