@@ -2758,7 +2758,7 @@ sessionScan (per shard held by this instance; ADR-0017):
       # step 2: requeue its tasks in batches of session_requeue_batch, each a normal liveness failure
       for t in TaskState::find().filter(session_id = s.id AND state_code IN (claimed, running))
                                .limit(session_requeue_batch):
-        liveness_failure(t, guard_extra = (session_id = s.id))
+        expire_task(t, liveness_guard = (session_id = s.id))   # same cause precedence as the deadline scan
 
 deadlineScan (per shard held by this instance):
   loop every lease_scan_interval (default ≤ 1s):
@@ -2769,12 +2769,17 @@ deadlineScan (per shard held by this instance):
               AND bg_slot >= lo AND bg_slot < hi)    # shard predicate (§3.8), inside each index
       .limit(lease_scan_limit).all()               # plain ORM SELECT, no locking
     for each due task t:
-      # cause precedence: an execution timeout is task-attributed and terminal, so it wins over liveness
+      expire_task(t, liveness_guard = <predicate of the cause>)   # assignment timeout or expired hand-off
+
+expire_task(t, liveness_guard):
+      # ONE shared expiry step for BOTH scans, so the outcome never depends on which scan (or which shard:
+      # sessions shard by session_id, tasks by task_id, §3.8) reaches the task first.
+      # Cause precedence: an execution timeout is task-attributed and terminal, so it wins over liveness.
       if t.state == running AND t.execution_deadline < now:
         r = finalize(t, timed_out, route = dlq_or_failed, guard = guard(t, execution), extra = [taskTimedOut])
         # an execution timeout is attributed to the task and is not counted toward the blacklist
       else:
-        liveness_failure(t, guard_extra = <predicate of the cause>)   # assignment timeout or expired hand-off
+        liveness_failure(t, guard_extra = liveness_guard)
 
 liveness_failure(t, guard_extra):
       # ONE guarded update per transition: repeats the observed epoch and token (NULL-safe) and the cause,
