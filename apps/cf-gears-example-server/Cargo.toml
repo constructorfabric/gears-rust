@@ -219,3 +219,5 @@ tempfile = { workspace = true }
 serde-saphyr = { workspace = true }
 # `tests/schema_guard_boot.rs` seeds a legacy table into an isolated data root.
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+# `tests/schema_guard_boot.rs` builds its SQLite DSN with `toolkit_db::sqlite_file_dsn`.
+toolkit-db = { workspace = true, features = ["sqlite"] }

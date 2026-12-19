@@ -2890,6 +2890,7 @@ dependencies = [
  "cf-gears-tenant-resolver",
  "cf-gears-timescaledb-usage-collector-plugin",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-db",
  "cf-gears-tr-authz-plugin",
  "cf-gears-types-registry",
  "cf-gears-usage-collector",
@@ -6894,6 +6895,7 @@ version = "0.1.0"
 dependencies = [
  "cf-gears-event-broker-sdk",
  "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-db",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
  "event-broker-expense-reports-test-idp",

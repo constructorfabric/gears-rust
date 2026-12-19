@@ -36,8 +36,9 @@ impl ScratchDatabase {
     async fn create() -> Self {
         let dir = tempfile::tempdir().expect("a temp dir");
         let dsn = format!(
-            "sqlite://{}?mode=rwc",
-            dir.path().join("reports.db").to_string_lossy()
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&dir.path().join("reports.db"))
+                .expect("SQLite test path is UTF-8")
         );
         let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
             .await
