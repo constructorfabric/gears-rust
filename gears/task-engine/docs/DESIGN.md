@@ -587,7 +587,7 @@ Reference schemas for every entity below live under [`schemas/`](./schemas/) (`t
 | `gts.cf.core.tasks.task.v1~` | Base type | Task type base. Concrete task types are **derived at runtime by consuming gears** (not shipped here); determines input/output schemas; may declare concurrency limits, a derived dedup identity (`dedup`) with optional supersession (`supersede`), progress settings (`progress_events`: `none`/`milestones`/`all`, `progress_flush_interval_secs`), and type defaults (`default_queue`, `timeouts`, `retry_policy`, `retention_days`) via traits. |
 | `gts.cf.core.tasks.queue.v1~` | Base type | Queue. `kind` is `dispatch` (default) or `dead_letter`. A `dead_letter` queue (well-known instance `dead_letter`) only holds parked `dead_lettered` tasks: it is never claimable and declares no dispatch settings; the `dead_lettered` state says the task ended and can be re-enqueued, the queue says where it is parked (DLQ listing, metrics, PDP queue constraints). Dispatch queues (well-known instances `default`, `system`; `system` is `operated_by: platform`) declare who runs them (`operated_by`), optional `accepted_types`, concurrency, queue depth limit (`queue_max_queue_depth`), timeouts, retry, DLQ, worker blacklist (`blacklist_failure_threshold`, `blacklist_duration_minutes`), and optional default progress settings (`progress_events`, `progress_flush_interval_secs`). |
 | `gts.cf.core.tasks.entry.v1~` | Base type | Task entry type base, with pre-defined derived kinds `entry_work`/`entry_observation`/`entry_issue`/`entry_note`/`entry_measurement`. |
-| `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` | Derived types (×22) | Lifecycle event types — derived from the Event Broker base event type `gts.cf.core.events.event.v1~`; each narrows `data` to its payload contract and fixes the `topic`, `partition_key`, and `allowed_subject_types` traits. See §3.2 Event Producer. |
+| `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` | Derived types (×24) | Lifecycle event types — derived from the Event Broker base event type `gts.cf.core.events.event.v1~`; each narrows `data` to its payload contract and fixes the `topic`, `partition_key`, and `allowed_subject_types` traits. See §3.2 Event Producer. |
 | `gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1` | Instance | Outbound lifecycle-events topic (instance of the Event Broker topic type). Retention `P30D` is the broker **replay horizon**, deliberately shorter than task retention (100 days): a consumer that falls further behind loses broker events but can recover the authoritative history from `GET /tasks/{id}/events` (`te_events`, kept for the task's full retention). |
 | `gts.cf.core.events.consumer_group.v1~cf.core.tasks.task_engine.v1` | Instance | Named inbound consumer group for event wait conditions. |
 | `gts.cf.toolkit.authz.permission.v1~cf.task_engine._.<name>.v1` | Instances (×11) | Permission instances: task permissions (`task_create/read/update/resolve/delete/claim/cancel/expedite`, `tasks_admin`; resource type `gts.cf.core.tasks.task.v1~`) and queue permissions (`queue_read`, `queue_configure`; resource type `gts.cf.core.tasks.queue.v1~`) per [PERMISSION_GTS_TYPE.md](../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md); fields `id`/`resource_type`/`action`/`display_name`. |
@@ -871,7 +871,7 @@ On SQLite (dev/test/low-volume) partitioning is unavailable: the same tables are
 Lifecycle events are published via the **Event Broker SDK managed outbox producer** (`event_broker_sdk::DbProducer` + `ProducerOutboxQueue`, `outbox` feature) — the Task Engine does **not** hand-roll an outbox table, a relay, or a broker-delivery handler. Publishing through the Event Broker SDK is a **mandated platform standard** (all gears use it), so there is no ADR for the choice itself; the producer-surface, dedup-mode, and partitioning decisions below are the only Task-Engine-specific detail.
 
 Design:
-- Lifecycle events are `TypedEvent` structs covering the full PRD §5.10 event-type set: `TaskCreated`, `TaskQueued`, `TaskClaimed`, `TaskStarted`, `TaskCompleted`, `TaskFailed`, `TaskCancelRequested`, `TaskCancelled`, `TaskCheckpointed`, `TaskProgressed`, `TaskWaiting`, `TaskResumed`, `TaskRetrying`, `TaskReassigned`, `TaskDeadLettered`, `TaskTimedOut`, `SlaBreached`, `WaitConditionSet`, `WaitConditionSatisfied`, `WaitTimedOut`, `WorkerBlacklisted`, `ConfigUpdated`. Naming: the struct name is PascalCase (`TaskCreated`), the short name used in this document and in the API is camelCase (`taskCreated`), `te_events` stores its enum discriminant (`event_type_code`), and the GTS type-name segment is its snake_case form (`…cf.core.tasks.task_created.v1~`). Each event's `type` is a Task-Engine **derived event type** of the Event Broker base event type — `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` (e.g. `…cf.core.tasks.task_claimed.v1~`) — registered in `types_registry` at startup. Each type narrows `data` to its payload contract and fixes its traits: `topic` (`gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`), `partition_key` (`/subject`), and `allowed_subject_types`; see [`schemas/types/`](./schemas/types/). The Task Engine does **not** define an event/topic base type of its own — these derive from the Event Broker base types. Each emitted event also carries a **stable unique event ID** (the `te_events.id` assigned in the same transaction) and `subject = task_id` with `subject_type` = the task's GTS type (task-scoped events allow any type derived from `gts.cf.core.tasks.task.v1~`). Queue-scoped events (`ConfigUpdated` — one per affected queue per config save, see §3.3 `/admin/config` — and `WorkerBlacklisted`) use the queue ID as `subject` and the queue type `gts.cf.core.tasks.queue.v1~` as `subject_type`; `WorkerBlacklisted` carries the worker identity in `data.worker`. `TaskReassigned`, `WorkerBlacklisted`, and `ConfigUpdated` back the "MUST be recorded in the event history" requirements in PRD §5.6 and §5.2. `TaskProgressed` is emitted only by the Progress Cache flush (§3.2 Progress Cache). Task-scoped events also carry the task's current `queue` and, when a subject's API or worker call caused the event, that subject as `actor` (absent for engine-caused events such as timeouts and cascades), so consumers can route and audit without reading the task back. Published events never carry a task error's `message` or `context`, because they are free text that may echo payload data (PRD §6.1 Data Protection); `taskFailed` and `taskRetrying` carry only `domain`, `code`, `fault`, and `retryable`. Task-scoped event payloads carry the task's `resource_refs` (PRD §5.1 Resource References) so consumers can route per resource without a read-back. Consumers dedup on the stable event ID (at-least-once delivery); wait-condition resolution is idempotent so a duplicate event cannot satisfy a wait twice
+- Lifecycle events are `TypedEvent` structs covering the full PRD §5.10 event-type set: `TaskCreated`, `TaskQueued`, `TaskClaimed`, `TaskStarted`, `TaskCompleted`, `TaskFailed`, `TaskCancelRequested`, `TaskCancelled`, `TaskCheckpointed`, `TaskProgressed`, `TaskWaiting`, `TaskResumed`, `TaskRetrying`, `TaskReassigned`, `TaskDeadLettered`, `TaskTimedOut`, `SlaBreached`, `WaitConditionSet`, `WaitConditionSatisfied`, `WaitTimedOut`, `WorkerBlacklisted`, `ConfigUpdated`, `QueueHeld`, `QueueReleased`. Naming: the struct name is PascalCase (`TaskCreated`), the short name used in this document and in the API is camelCase (`taskCreated`), `te_events` stores its enum discriminant (`event_type_code`), and the GTS type-name segment is its snake_case form (`…cf.core.tasks.task_created.v1~`). Each event's `type` is a Task-Engine **derived event type** of the Event Broker base event type — `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` (e.g. `…cf.core.tasks.task_claimed.v1~`) — registered in `types_registry` at startup. Each type narrows `data` to its payload contract and fixes its traits: `topic` (`gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`), `partition_key` (`/subject`), and `allowed_subject_types`; see [`schemas/types/`](./schemas/types/). The Task Engine does **not** define an event/topic base type of its own — these derive from the Event Broker base types. Each emitted event also carries a **stable unique event ID** (the `te_events.id` assigned in the same transaction) and `subject = task_id` with `subject_type` = the task's GTS type (task-scoped events allow any type derived from `gts.cf.core.tasks.task.v1~`). Queue-scoped events (`ConfigUpdated` — one per affected queue per config save, see §3.3 `/admin/config` — `WorkerBlacklisted`, `QueueHeld`, and `QueueReleased`) use the queue ID as `subject` and the queue type `gts.cf.core.tasks.queue.v1~` as `subject_type`; `WorkerBlacklisted` carries the worker identity in `data.worker`. `TaskReassigned`, `WorkerBlacklisted`, and `ConfigUpdated` back the "MUST be recorded in the event history" requirements in PRD §5.6 and §5.2. `TaskProgressed` is emitted only by the Progress Cache flush (§3.2 Progress Cache). Task-scoped events also carry the task's current `queue` and, when a subject's API or worker call caused the event, that subject as `actor` (absent for engine-caused events such as timeouts and cascades), so consumers can route and audit without reading the task back. Published events never carry a task error's `message` or `context`, because they are free text that may echo payload data (PRD §6.1 Data Protection); `taskFailed` and `taskRetrying` carry only `domain`, `code`, `fault`, and `retryable`. Task-scoped event payloads carry the task's `resource_refs` (PRD §5.1 Resource References) so consumers can route per resource without a read-back. Consumers dedup on the stable event ID (at-least-once delivery); wait-condition resolution is idempotent so a duplicate event cannot satisfy a wait twice
 - **One producer and outbox per task domain** (§3.8), since an event can commit with its state change only in the task's own database. At startup, in each domain database, `event_producer.rs` runs the SDK producer-registration and toolkit-db outbox migrations, builds a `DbProducer` (`EventBrokerApi` from `ClientHub`, `DbDeduplication::managed(ProducerMode::Monotonic)`, identity `task-engine/<domain>`) and binds a `ProducerOutboxQueue` named `<outbox_queue>-<domain>`
 - Domain services **enqueue** each event in the state-change transaction on the task's domain producer: `producers[domain].enqueue(&txn, TaskClaimed { .. })`. The SDK does not call the broker while the txn is open. `ConfigUpdated` uses the `default` domain (home of `te_runtime_config`); `WorkerBlacklisted` uses the queue's domain. Per-task order holds, because a task never changes domain; queue-scoped events from different domains have no mutual order
 - The SDK owns delivery, idempotent-producer dedup, `(topic, broker_partition)` → outbox-partition mapping (per-task ordering via subject), leasing, backoff, retries, dead-lettering, and vacuum. All backend-specific claiming (`SKIP LOCKED` / single-writer) lives inside the SDK / `toolkit-db`, not the Task Engine
@@ -1105,8 +1105,10 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 |---|---|---|---|
 | `GET` | `/tasks` | Search tasks (paginated, filtered, sorted) | `read` |
 | `GET` | `/tasks/count` | Capped count of the tasks a search would return (same `$filter` and bounds; §3.3 Search Parameters) | `read` |
-| `GET` | `/queues` | List queues with stats | `read` on queues (`queue_read`) |
-| `GET` | `/queues/{id}` | Queue detail with depth/counts | `read` on queues (`queue_read`) |
+| `GET` | `/queues` | List queues with stats and hold state (`held`, `held_since`, `held_by`, `reason`, `until`) | `read` on queues (`queue_read`) |
+| `GET` | `/queues/{id}` | Queue detail with depth/counts and hold state | `read` on queues (`queue_read`) |
+| `POST` | `/admin/queues/{id}/hold` | Hold a queue (body: `reason`, optional `until`): claims skip it, creates continue (PRD §5.2 Queue Hold; §3.7 `te_queue_holds`). Idempotent: holding a held queue updates `reason`/`until` | `configure` on queues (`queue_configure`) |
+| `POST` | `/admin/queues/{id}/release` | Release a held queue; releasing an unheld queue is a no-op `200` | `configure` on queues (`queue_configure`) |
 | `GET` | `/tasks/{id}/events` | Task event history | `read` |
 
 #### Bulk Operation Endpoints
@@ -1887,6 +1889,25 @@ Written once at creation. **Partitioned** like `te_tags`; rescued rows move to `
 
 **Indexes**: PK `(task_id, resource_type_id, resource_id, ring_slot)`; `ix_te_resource_refs_lookup` on `(owner_tenant_id, resource_type_id, resource_id, task_id)` (per partition) — tenant-scoped "all tasks touching this resource" filtering, in creation order. Max rows per task: `max_resource_refs_per_task` (§4.1); excess rejected with `invalid_argument` `400`.
 
+#### `te_queue_holds`
+
+Admin holds of queues (PRD §5.2 Queue Hold). One row per held queue, in the queue's domain database. Queues are platform-owned, so the table is not tenant-owned (`#[secure(unrestricted)]`); only the admin hold endpoints (queue `configure`) write it.
+
+| Column | Type | Notes |
+|---|---|---|
+| `queue_id` | UUID (PK) | The held queue |
+| `reason` | VARCHAR(1024) | Operator's reason (required) |
+| `held_by` | VARCHAR(256) | Subject that set the hold |
+| `held_at` | TIMESTAMP | |
+| `until` | TIMESTAMP (nullable) | Automatic release time; `NULL` = until released by hand |
+
+**Behaviour**:
+- **Propagation**: each node keeps the set of held queues of its domains in memory and refreshes it every `queue_holds.refresh_ms` (default 1000); the node that serves the hold or release call updates its own set at once. A claim on another node can therefore still take tasks of a just-held queue for up to one refresh interval; the hold response says so (`propagation_ms`).
+- **Claims**: `try_claim_once` drops held queues from the claim's queue set before any read (like blacklisted queues, §4.6 Task Assignment), and a hold whose `until` has passed counts as released. A claim whose queues are all held returns `204`, never `400`.
+- **Release**: by hand (delete the row) or automatically — the maintenance loop deletes rows whose `until` has passed. Either way one `queueReleased` event is written in the same transaction (actor absent for an automatic release), and a `newTask` signal is sent for the queue after commit so parked claims wake up.
+- **Queue timeouts**: a `queue_timeout` timer that fires for a task of a held queue does not end it; it is re-armed one full queue timeout later. A queue timeout therefore never ends a task during a hold; lifetime timeouts are unaffected.
+- **Events**: `queueHeld` (written by the hold call, also when it changes `reason`/`until`) and `queueReleased`, queue-scoped like `configUpdated` (subject = the queue).
+
 #### `te_worker_blacklist`
 
 | Column | Type | Notes |
@@ -2133,6 +2154,8 @@ gears:
       claim_poll_interval_ms: 1000        # cross-node long-poll wake-up: per-node queue-watcher probe interval, jittered ±20% (§3.2 Signal System)
       counter_shards: 8                   # max shards for any concurrency or backlog row, global or per tenant; effective = min(8, limit/32) (§3.7 Hot-row rules)
       slot_reconcile_interval_secs: 300   # recompute the counter tables' used values from task rows (§3.7)
+      queue_holds:
+        refresh_ms: 1000                  # how often each node reloads the held-queue set (§3.7 te_queue_holds)
       create_plan_retries: 3              # create restarts from the top (pre-plan, PDP checks, transaction) when the plan changed; then 409 aborted (§4.6 Task Creation Admission)
 
       max_payload_size_bytes: 65536       # 64 KiB per task/entry (uncompressed canonical JSON, aggregate input+context+output)
@@ -2427,6 +2450,7 @@ coalesced_claim(group, waiter):
 try_claim_once(queues, want, waiters, scope):
   reject 400 invalid_argument if any queue has kind = dead_letter         # DLQs are never dispatched (PRD §5.8)
   queues = dedupe(queues) minus queues every waiter is blacklisted on      # ≤ claim_max_queues (checked at parse: 400)
+           minus held queues (node hold set, §3.7 te_queue_holds)       # all held → nothing eligible (204)
   ex = Exclusions::from(saturation_cache)   # scopes this node found full in the last claim_saturation_ttl_ms:
                                             #   queues{q} · queue_tenants{(q, tenant)} · types{type} · type_tenants{(tenant, type)}
 
@@ -2741,7 +2765,8 @@ procTimers (×N workers, per shard held by this instance):
       load task (across domains if needed)
       if task is terminal, or timer.expected_state_code is set and differs from task state_code → mark timer completed and skip
       match timer.timer_type_code:                 # only durable absolute-deadline timers live here
-        queue_timeout    → finalize(t, timed_out, route = dlq_or_failed, extra = [taskTimedOut])
+        queue_timeout    → if t.queue is held (§3.7 te_queue_holds): re-arm at now + queue timeout, no state change
+                           else finalize(t, timed_out, route = dlq_or_failed, extra = [taskTimedOut])
         lifetime_timeout → TERMINAL, overrides retry/lease: finalize(t, timed_out, route = dlq_or_failed, extra = [taskTimedOut])
         sla_deadline     → outbox.enqueue(slaBreached) (task continues; non-terminal)
         scheduled        → transition from scheduled to queued, emit newTask signal
@@ -3057,6 +3082,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-concurrency-overrides` | §4.1 Configuration (concurrency_overrides) |
 | `cpt-cf-task-engine-fr-runtime-config` | §3.3 Admin Endpoints; §4.1 Configuration |
 | `cpt-cf-task-engine-fr-queue-introspection` | §3.2 QueueService; §3.3 Queue Endpoints |
+| `cpt-cf-task-engine-fr-queue-hold` | §3.3 Queue Endpoints (`/admin/queues/{id}/hold`, `/release`); §3.7 `te_queue_holds`; §4.6 Task Assignment (held queues skipped), Timer Processing (queue timeout re-armed) |
 | `cpt-cf-task-engine-fr-delayed-enqueue` | §3.1 State Machine (scheduled state); §3.2 TimerService |
 | `cpt-cf-task-engine-fr-timeouts` | §3.1 State Transition Table; §3.2 TimerService; ADR-0003 |
 | `cpt-cf-task-engine-fr-priority-aging` | §3.2 RetentionService (Priority aging); §4.1 Configuration (priority_aging) |

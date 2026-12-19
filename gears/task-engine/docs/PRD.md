@@ -486,11 +486,28 @@ Queue settings (concurrency limits, depth limits, default priority, timeouts, re
 - **Rationale**: Operators tune limits without a deployment; authorization and audit keep changes controlled and traceable.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
 
+#### Queue Hold
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-queue-hold`
+
+An administrator **MUST** be able to **hold** a queue, so no new work of that queue starts, without cancelling anything, and to release the hold by hand or at a set time (`until`). While a queue is held:
+
+- creates (and bulk moves and re-enqueues into it) are still accepted and admitted as usual, including queue depth limits (§5.2 Queue Depth Limits), so a long hold pushes back on producers with `429` once the queue is full;
+- no queued task of the queue is claimed; claims skip it and keep serving the other queues they name;
+- claimed and running tasks keep their leases and finish normally — a hold never takes a task from its worker;
+- timers keep running: scheduled tasks become queued and resumed waits return to the queue, where they also stay held;
+- queue timeouts do not end tasks of the held queue; lifetime timeouts still do.
+
+Holding and releasing need the queue `configure` action (§5.11), take a `reason`, apply on every engine node within a short refresh interval (a claim already in progress on another node may still complete), are shown by queue introspection (held, since when, by whom, why, until when), and are recorded as `queueHeld` and `queueReleased` events. A hold deliberately blocks the head of its queue; the "no head-of-line blocking" rule of §5.2 is about limits.
+
+- **Rationale**: During an incident or maintenance, operators need to stop work from starting without cancelling it. Queue-level pause is standard in job systems (BullMQ, Sidekiq, Hatchet). API consumers cannot park single tasks (§5.4), so the hold is the way to stop work without cancelling it.
+- **Actors**: `cpt-cf-task-engine-actor-platform-admin`
+
 #### Queue Introspection
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-queue-introspection`
 
-The system **MUST** show, per queue: queue depth, running count, concurrency limits, effective depth limits, and the number of tasks in each state.
+The system **MUST** show, per queue: queue depth, running count, concurrency limits, effective depth limits, the number of tasks in each state, and its hold state (§5.2 Queue Hold).
 
 - **Rationale**: Operators need these numbers for capacity planning, autoscaling, and alerts.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
@@ -545,7 +562,7 @@ The system **SHOULD** raise the priority of tasks that have waited in a queue lo
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-wait-conditions`
 
-A task **MUST** be able to wait durably for a condition. Wait conditions are fixed engine concepts, not GTS types, with four kinds: timer, event, input, and children ([ADR-0004](ADR/0004-wait-condition-model.md)). Only the worker that holds the task's lease sets the conditions (an API consumer cannot park a task: that would race with the claim and revoke a lease mid-run); the task moves to `waiting` and goes back to `queued` when they are satisfied.
+A task **MUST** be able to wait durably for a condition. Wait conditions are fixed engine concepts, not GTS types, with four kinds: timer, event, input, and children ([ADR-0004](ADR/0004-wait-condition-model.md)). Only the worker that holds the task's lease sets the conditions (an API consumer cannot park a task: that would race with the claim and revoke a lease mid-run; an operator who must stop work from starting holds the queue instead, §5.2 Queue Hold); the task moves to `waiting` and goes back to `queued` when they are satisfied.
 
 **Waiting parks the task**: while `waiting`, a task holds no worker, lease, or concurrency slot, however long it waits. Setting a wait ends the worker's lease (a later call with the old token fails `LEASE_LOST`), and resuming needs a new claim with a new lease. The set-wait call **MAY** include a checkpoint, so the worker that resumes the task can continue from it; the resumed worker also receives the wait result (event header, provided input, child counts, or a timeout note). A `waiting` task counts against the deferred limit (§5.2), so parking **MAY** be refused (`429`); resuming never is.
 
@@ -889,7 +906,7 @@ The history **MUST** always be complete, whatever the publishing policy (below) 
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-event-publishing`
 
-The system **MUST** publish lifecycle events to the platform Event Broker. Supported event types: `taskCreated`, `taskQueued`, `taskClaimed`, `taskStarted`, `taskCompleted`, `taskFailed`, `taskCancelled`, `taskCancelRequested`, `taskCheckpointed`, `taskProgressed`, `taskWaiting`, `taskResumed`, `taskRetrying`, `taskReassigned`, `taskDeadLettered`, `taskTimedOut`, `slaBreached`, `waitConditionSet`, `waitConditionSatisfied`, `waitTimedOut`, `workerBlacklisted`, `configUpdated`. `taskTimedOut` is published when a task ends because of a timeout (§5.3); `taskProgressed` only as enabled by the progress event mode (§5.7).
+The system **MUST** publish lifecycle events to the platform Event Broker. Supported event types: `taskCreated`, `taskQueued`, `taskClaimed`, `taskStarted`, `taskCompleted`, `taskFailed`, `taskCancelled`, `taskCancelRequested`, `taskCheckpointed`, `taskProgressed`, `taskWaiting`, `taskResumed`, `taskRetrying`, `taskReassigned`, `taskDeadLettered`, `taskTimedOut`, `slaBreached`, `waitConditionSet`, `waitConditionSatisfied`, `waitTimedOut`, `workerBlacklisted`, `configUpdated`, `queueHeld`, `queueReleased`. `taskTimedOut` is published when a task ends because of a timeout (§5.3); `taskProgressed` only as enabled by the progress event mode (§5.7).
 
 **Delivery contract**:
 
@@ -933,7 +950,7 @@ Every access **MUST** be authorized by the platform policy decision point (AuthZ
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 
 - **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
-- **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration, §5.2). Seeing or tuning queues never grants access to task data.
+- **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
 **Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
 
