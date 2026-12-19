@@ -420,6 +420,24 @@ A task **MUST** carry an optional **notes** field: free text that people and wor
 - **Rationale**: Users who run jobs keep notes on them (why the job runs, what to look at), and workers want to leave a short human-readable status. Task entries (§5.5) are immutable audit records, so they cannot hold a note that is corrected later. Storing who wrote the current notes tells readers whose words they are.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-platform-admin`
 
+#### Recycle Bin (Soft Delete)
+
+- [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-task-trash`
+
+The creator of a task (`created_by`) and an administrator of the task's tenant **MUST** be able to move a task to the **recycle bin** (trash, soft delete) and to **restore** it from there.
+
+- **Any state**: a task can be trashed in any state. A task that has not ended is cancelled in the same step (mode `graceful` by default, or `forced` if the call asks for it, §5.1 Task Cancellation); it moves to the trash at once and ends when the cancellation completes. Trashing an unfinished task therefore also needs the `cancel` action. A `cancellable=false` task can be trashed only with `forced`, which needs no extra right beyond `cancel`.
+- **Children**: trashing a parent also trashes its children (§5.9), and cancels the unfinished ones as above, even when the parent sets `propagate_cancel=false`. Restoring the parent restores the children that were trashed with it, and only those.
+- **Hidden by default**: a trashed task **MUST NOT** appear in reads unless the caller asks for it. A read of a trashed task (`GET /tasks/{id}` and its entries, events, and wait conditions) returns `404` unless it carries `include_deleted=true`. Search and count leave trashed tasks out by default; the parameter `deleted` selects `exclude` (default), `include`, or `only`. A caller who may not read the task gets `404` either way.
+- **Read-only while trashed**: a trashed task cannot be renamed, edited, retried, paused, resumed, or named as a parent or predecessor; these calls get `404` like a missing task. The worker that still holds the lease of a task being cancelled keeps its lease and finishes as usual (it sees the cancel request on its heartbeat).
+- **Restore**: a restore makes the task visible again in the state it is in. It does not undo a cancellation: a task that was cancelled when it was trashed stays `cancelled`, and its creator can create it again or retry it if it had failed before. Trashing a trashed task, or restoring a task that is not trashed, changes nothing.
+- **Deleting for good**: there is no call that deletes a task at once. Retention (§5.14) removes trashed tasks like any other finished task, counted from the time they finished.
+- **Authorization**: trash and restore need the task action `delete` (§5.11), plus `cancel` when the task has not ended. The engine sends `created_by` to the PDP and applies the constraints it returns, so policies give `delete` to creators (constraint on `created_by`) and to tenant administrators. A lease gives no right to trash a task.
+- **History**: each trash and restore is recorded in the task history with the subject who did it. Trash and restore are not published to the Event Broker; the cancellation of an unfinished task is, as usual.
+
+- **Rationale**: Users clean up lists of old or wrong jobs and sometimes change their mind. A recycle bin hides tasks without losing their history, and restore brings them back. Deleting rows at once would break the retention ring (§5.14), so final removal stays with retention.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
+
 #### Tags and Classification
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-tags`
@@ -1052,7 +1070,7 @@ Every access **MUST** be authorized by the platform policy decision point (AuthZ
 
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 
-- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `retry`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `retry` allows only retrying a failed task (§5.8 Manual Retry). `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
+- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `retry`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `retry` allows only retrying a failed task (§5.8 Manual Retry). `delete` allows only moving a task to the recycle bin and restoring it (§5.1 Recycle Bin); tasks are removed for good only by retention. `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
 **Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only renames (§5.1 Task Name), tag changes, notes edits (§5.1 Task Notes), and child limit changes (§5.9 Child Concurrency Limit) that an API consumer makes to a task it does not hold; a worker edits the notes of its own task with its lease and `claim`; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
@@ -1273,7 +1291,7 @@ The system **MUST** define a GTS base type for task entry types (`gts.cf.core.ta
 
 The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 
-- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, retry (§5.8 Manual Retry), rename (§5.1 Task Name), notes edit (§5.1 Task Notes), reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
+- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, retry (§5.8 Manual Retry), rename (§5.1 Task Name), notes edit (§5.1 Task Notes), trash and restore (§5.1 Recycle Bin), reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
 - queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
@@ -1342,7 +1360,7 @@ The system **MUST** provide a `task-engine-sdk` crate with: a client trait for a
 The system **MUST** provide paged search over tasks with:
 
 - **detail levels**: `tiny` (ID, state, type), `short` (adds name, priority, queue, assignee, times), `long` (adds input, output, context, progress, tags, notes with their owner), `full` (adds a **bounded** event history, waits, entries, dependencies);
-- filters on standard fields: state, assignee, queue, type, tags, resource references, age, urgency, priority, dependencies;
+- filters on standard fields: state, assignee, queue, type, tags, resource references, age, urgency, priority, dependencies; trashed tasks are left out unless the `deleted` parameter asks for them (§5.1 Recycle Bin);
 - sorting by creation time (default, newest first) or, for finished tasks only, by finish time, always with the task ID as tie-breaker so paging is stable. Other sort keys are rejected (`400`), because only these orders are served by an index at the capacity profile;
 - cursor-based paging that follows the platform query conventions (ToolKit OData: `$filter`, `$orderby`, `$select`, `$top`, opaque cursor; no offset paging and no totals on a page), and a separate count-only query.
 
@@ -1714,6 +1732,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] No worker can claim a paused task. A resumed task keeps its priority and age. A leased task keeps its lease and shows `pause_requested`. The creator, the owner subject, and a tenant administrator can pause and resume a task; another subject of the tenant without `pause` gets `403` (or `404` without `read`)
 - [ ] After `verified_until`, a reference is reported as not verified, the SDK does not give it to the worker, and no retry, requeue, or re-enqueue extends it
 - [ ] The task lookup returns only the listed fields, only for tasks that have not ended, and only with `lookup`; the resource gear helper refuses a task context from a worker that is not the current lease holder or has an old lease epoch
+- [ ] The creator and a tenant administrator can trash and restore a task; a trashed task is missing from reads and search unless `include_deleted=true` or `deleted=include|only` is given; trashing an unfinished task cancels it and needs `cancel`; trashing a parent trashes its children and restoring it restores only those; a restored task keeps its state; another subject without `delete` gets `403` (or `404` without `read`)
 - [ ] Tenant A cannot see or change tenant B's tasks
 - [ ] Every permission boundary is enforced through PDP decisions
 - [ ] Bulk operations authorize each task and return per-task outcomes

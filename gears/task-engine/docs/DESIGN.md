@@ -299,6 +299,7 @@ classDiagram
         +bool cancellable
         +bool cancel_requested
         +Option~DateTime~ paused_at
+        +Option~DateTime~ deleted_at
         +Option~Uuid~ parent_task_id
         +bool wait_for_children
         +bool propagate_cancel
@@ -605,6 +606,16 @@ Running tasks are in neither set. Re-entry happens at most once per claim with a
 - **Change** (`PUT /tasks/{id}/child-limit`, PRD §5.9): body `max_active_children` (1 to `max_active_children_cap`) and, for the worker path, `lease_token`. The API path needs `update`; the PDP gets `created_by` and the constraints go into the guarded update, as for `pause` (§3.1 Task pause). The worker path is fenced like every worker write and needs `claim`. One transaction locks the counter row, then the parent row (counters first, §3.7), sets `limit_value` and `max_active_children`, and writes a `childLimitChanged` history row with the actor and the old and new values (history only, not published to the Event Broker). A raise inserts a `child_admit` timer. A lower value takes nothing away: the guard admits no child until `used` is below it. A parent without a counter row (created without a limit) answers `400`. A parent that has ended answers `400`.
 - **Row lifetime**: the row stays while any child of the parent is live, also after the parent ends (`propagate_cancel = false`). Counter reconciliation (§3.7) recounts `used` from the active `parent_limited` children and deletes the row of an ended parent with no live children.
 
+**ID**: `cpt-cf-task-engine-design-task-trash`
+
+**Recycle bin** (PRD §5.1 Recycle Bin, p2). Trash is a flag on the task's state row: `deleted_at`, `deleted_by`, and `trash_root_id` on `te_task_state` (live) and `te_task_results` (terminal); `finalize()` copies them (§3.7). Nothing is deleted: retention removes trashed tasks with their slot, as any other task.
+
+- **Trash** (`POST /tasks/{id}/trash`, action `delete`; body: optional `cancel_mode` `graceful` (default) or `forced`): prefetch the task, call the PDP for `delete` with `created_by` in `resource.properties` (creator policy `created_by eq <caller>`, tenant administrator policy only the tenant constraint), and, if the task has not ended, also for `cancel`. One transaction sets `deleted_at = now`, `deleted_by`, `trash_root_id = <task id>` with a guarded update `WHERE deleted_at IS NULL` under the caller's `AccessScope`, writes a `taskTrashed` history row (actor; history only, not published), and, for a task that has not ended, runs the cancellation of the requested mode in the same transaction (§3.2 TaskService; `cancellable = false` allows only `forced`). A task already in the trash: `200`, nothing changes. A terminal task of an old bucket takes the ring fence first (§3.7 *Ring fence*).
+- **Children**: trash continues to every child through the cascade mechanism (§4.6 Cascades, `cascade_kind` = `trash`), whatever `propagate_cancel` says: each step sets the flag with `trash_root_id` = the root, guarded `WHERE deleted_at IS NULL`, and cancels a child that has not ended. Only the first call is authorized, as for cancel propagation.
+- **Restore** (`POST /tasks/{id}/restore`, action `delete`): guarded update `WHERE deleted_at IS NOT NULL AND trash_root_id = <task id>` that clears the three columns, plus a `taskRestored` history row; then a `cascade_kind` = `untrash` cascade clears the flag on the children whose `trash_root_id` is this task. A child trashed on its own keeps its own root and stays in the trash. Restoring a task that is not trashed, or one that was trashed with its parent (its root is another task): `200`, nothing changes, and the response says which task to restore. The state is not changed: a cancellation is not undone.
+- **Order**: as for pause, a `trash` cascade timer records the root's `deleted_at` in `cascade_generation`; each batch locks the root row first and stops unless the root still matches (`trash`: `deleted_at` equals the recorded value; `untrash`: `deleted_at IS NULL`). So a slow trash batch cannot flag a child after a restore.
+- **Reads**: every client read of tasks adds `deleted_at IS NULL` unless the request sets `include_deleted=true` (single task and its entries, events, and wait conditions) or `deleted=include|only` (search and count, §3.3 Search Parameters). Writes that name a task (rename, notes, retry, pause, resume, child limit, tags, input, as a parent or predecessor) add the same filter, so a trashed task answers `404`. Worker calls with a lease, cancellation, timers, cascades, and retention do not filter: a trashed task that is still being cancelled ends normally.
+
 **ID**: `cpt-cf-task-engine-design-task-name`
 
 **Task name** (PRD §5.1 Task Name). The name lives in `te_tasks` (`name`, `name_set_by`, `name_set_at`, §3.7), which is written at creation and changed only by a rename. A rename (`PUT /tasks/{id}/name`, action `update`) prefetches the task (live or terminal), calls the PDP with `created_by` in `resource.properties`, and puts the returned constraints into the guarded update of the `te_tasks` row, as for `pause` (§3.1 Task pause): a creator policy returns `created_by eq <caller>`, a tenant administrator policy only the tenant constraint. The same transaction writes a `taskRenamed` history row (`te_events`: actor, old name, new name; history only, not published). A task of an old bucket takes the ring fence first, like a tag change (§3.7 *Ring fence*); a retained task updates `te_tasks_retained`. A name over `name_max_chars` → `400` before the transaction. Renaming to the current name changes nothing and writes no history row. Worker calls never change the name.
@@ -805,6 +816,7 @@ Key methods:
 - `cancel_task(ctx, id, mode) → Result<Task>`
 - `update_tags(ctx, id, set, remove) → Result<Task>`
 - `rename(ctx, id, name) → Result<Task>` (§3.1 Task name)
+- `trash(ctx, id, cancel_mode) → Result<Task>` and `restore(ctx, id) → Result<Task>` (§3.1 Recycle bin)
 - `update_notes(ctx, id, text, expected_version, lease_token) → Result<TaskNotes>` (§3.1 Task notes)
 - `checkpoint(ctx, id, data) → Result<Task>`
 - `start_task(ctx, id) → Result<Task>`
@@ -1050,7 +1062,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 | `update` | Rename a task, or change the tags, the notes, or the child limit of a task the caller does not hold (no lease token). Policies that should let only the creator do it use a constraint on `created_by`; tenant administrators get it without one | `PUT /tasks/{id}/name`, `PATCH /tasks/{id}/tags`, `PUT /tasks/{id}/notes`, `PUT /tasks/{id}/child-limit` |
 | `resolve` | Answer an input wait of a task the caller does not hold | `POST /wait-conditions/{id}/resolve` only; grants no other change |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
-| `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
+| `delete` | Move a task to the recycle bin and restore it (PRD §5.1 Recycle Bin); allows nothing else. Policies give it to the task's creator (constraint on `created_by`) and to tenant administrators. Trashing a task that has not ended also needs `cancel`. Rows are removed for good **only** by engine-internal retention (§3.2 RetentionService), never by a client call | `/tasks/{id}/trash`, `/tasks/{id}/restore` |
 | `claim` | Claim tasks and drive the execution path (every lease-fenced call except the heartbeat) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
 | `cancel` | Cancel tasks (single and bulk) | `/tasks/{id}/cancel`, `/tasks/bulk/cancel` |
 | `pause` | Pause and resume a task; allows nothing else. Policies give it to the task's creator or owner subject (constraint on `created_by` / `owner_id`) and to tenant administrators (§3.1 Task pause) | `/tasks/{id}/pause`, `/tasks/{id}/resume` |
@@ -1195,6 +1207,8 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
+| `POST` | `/tasks/{id}/trash` | Move the task and its children to the recycle bin (PRD §5.1 Recycle Bin; §3.1 Recycle bin). Body: optional `cancel_mode` (`graceful` default, or `forced`) used when the task has not ended. Trashing a trashed task changes nothing | `delete` (+ `cancel` when the task has not ended) |
+| `POST` | `/tasks/{id}/restore` | Restore the task and the children trashed with it. The task keeps its state | `delete` |
 | `PUT` | `/tasks/{id}/name` | Rename the task (PRD §5.1 Task Name; §3.1 Task name). Body: `name` (empty clears it). Also allowed after the task has ended. A lease token gives no right here | `update` |
 | `PUT` | `/tasks/{id}/notes` | Replace the task's notes (PRD §5.1 Task Notes; §3.1 Task notes). Body: `text` (empty clears), optional `expected_version`, and `lease_token` when the lease holder calls. Returns text, owner, time, and version. Also allowed after the task has ended | `update`, or `claim` with the task's lease |
 
@@ -1282,6 +1296,8 @@ Any other key → `invalid_argument` `400` naming the allowed keys. The engine a
 With several filters in one query, the database picks the most selective of these indexes and applies the other filters inside its range. The live table gets no extra search indexes on purpose (§3.7 *Live table maintenance*). The search-latency NFR is measured with these filters.
 
 **Bounds** (PRD §5.17): a search that can return terminal tasks must have a `created_at` range of at most `search_max_window_days`; without one the engine adds `created_at ge now − search_default_window_days`. A wider range → `invalid_argument` `400`. The range becomes a `ring_slot IN (…)` filter on the history ring (§3.7), so the cost does not grow with stored history and touches at most the slots that cover the window. A search whose `state` filter allows only non-terminal states reads only the live table and has no window. The extractor rejects `$top=0` and does not cap page size, so the handler clamps `$top` to `search_max_top` (`search_max_top_full` at `view=full`).
+
+**Trashed tasks** (`deleted`, a plain query parameter): `exclude` (default) adds `deleted_at IS NULL`, `include` adds nothing, `only` adds `deleted_at IS NOT NULL` and uses `ix_te_task_results_tenant_deleted` for terminal tasks (§3.1 Recycle bin). Any other value → `400`. The count query takes the same parameter.
 
 **Detail level** (`view`, a plain query parameter, not a `$` option): `tiny`, `short` (default), `long`, or `full`; any other value → `400`. The view decides which fields and relations are loaded; `$select` then narrows the item's top-level fields within that view (a field outside the view → `400`). Relations are embedded by the Task Engine at `view=full`, never through `$expand`:
 
@@ -1646,6 +1662,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `bg_slot` | SMALLINT NOT NULL | Background slot `0..1023`, computed once at creation from `task_id` (§3.8 Sharded background loops); never changes |
 | `assignment_deadline` | TIMESTAMP (nullable) | Absolute deadline for the worker to `start` after a claim; set at claim, cleared at start; never extended by heartbeat |
 | `execution_deadline` | TIMESTAMP (nullable) | Absolute deadline for the current claimed run; set at every `start` from the task's effective execution timeout (never `NULL` while `running`), cleared on leaving `running`; never extended by heartbeat. With worker-session leases (ADR-0017) this is what bounds a hung handler in a live worker process |
+| `deleted_at`, `deleted_by`, `trash_root_id` | TIMESTAMP, UUID, UUID (all nullable) | Set while the task is in the recycle bin (§3.1 Recycle bin): when, by whom, and the task whose trash call put it there (itself, or the parent of a cascade). `deleted_at IS NOT NULL` is the flag. Copied to `te_task_results` by `finalize()` |
 | `superseded_by` | UUID (nullable) | Set in the supersession transaction (PRD §5.1 Task Supersession); when set, the terminal `cancelled` transition stamps `result_code = superseded` regardless of the result a `graceful`-mode worker reports, and the `taskCancelled` event carries `superseded_by` |
 | `run_after` | TIMESTAMP (nullable) | Set only in `scheduled`; cleared when the task leaves `scheduled`. Invariant: a task enters `queued` only when `run_after` is `NULL` or has passed (§3.1 transition table), so dispatch never filters on it |
 | `dead_lettered_from` | UUID (nullable) | Set on every transition to `dead_lettered`, which also sets `queue_id` to the queue's DLQ; a manual retry moves the task back to this queue |
@@ -1685,7 +1702,7 @@ Heartbeats never write this table (ADR-0017); it changes only on claims, state t
 - **MySQL/MariaDB**: InnoDB purges old row versions in the background; alert on purge lag (history list length) instead.
 - **Benchmark**: the throughput benchmark (ADR-0008) also runs for at least one hour at 1,000 creates/s and checks that claim p99 does not grow over time.
 
-#### `te_task_results` — terminal task state (written once at the terminal transition)
+#### `te_task_results` — terminal task state (written once at the terminal transition; later changed only by trash and restore)
 
 Same columns as `te_task_state` minus the live-only dispatch/lease columns (`run_after`, `session_id`, `handoff_until`, `assignment_deadline`, `execution_deadline`, `resume_pending`, `queue_slot_shard`, `type_slot_shard`, `tenant_queue_slot_shard`, `tenant_type_slot_shard`, `backlog_shard`, `bg_slot`), plus:
 
@@ -1695,7 +1712,7 @@ Same columns as `te_task_state` minus the live-only dispatch/lease columns (`run
 | `lease_token` | UUID (nullable) | Final holder's token, for idempotent completion replay (§3.2 TaskService) |
 | `predecessors` | JSON (nullable) | Predecessor list and mode, copied from `te_dependencies` at the terminal transition |
 
-**Partitioning**: ring slot (`ring_slot`, derived from the UUID v7 `task_id`), aligned with `te_tasks` (ADR-0009). **Indexes** (per partition): PK `(task_id, ring_slot)`; `ix_te_task_results_tenant_id` `(owner_tenant_id, task_id)` and `(owner_tenant_id, state_code, task_id)` for tenant-scoped search in creation order; `ix_te_task_results_tenant_terminal` `(owner_tenant_id, state_code, terminal_at, task_id)` for search by finish time and DLQ inspection; `ix_te_task_results_tenant_type` `(owner_tenant_id, type_id, task_id)` and `ix_te_task_results_tenant_queue` `(owner_tenant_id, queue_id, task_id)` for search filtered by type or queue (§3.3 Search Parameters); `(terminal_at)` for retention. Rows are written once, so these indexes cost one insert each and no update churn.
+**Partitioning**: ring slot (`ring_slot`, derived from the UUID v7 `task_id`), aligned with `te_tasks` (ADR-0009). **Indexes** (per partition): PK `(task_id, ring_slot)`; `ix_te_task_results_tenant_id` `(owner_tenant_id, task_id)` and `(owner_tenant_id, state_code, task_id)` for tenant-scoped search in creation order; `ix_te_task_results_tenant_deleted` `(owner_tenant_id, task_id)` WHERE `deleted_at IS NOT NULL` for the recycle bin view (`deleted=only`, §3.3); `ix_te_task_results_tenant_terminal` `(owner_tenant_id, state_code, terminal_at, task_id)` for search by finish time and DLQ inspection; `ix_te_task_results_tenant_type` `(owner_tenant_id, type_id, task_id)` and `ix_te_task_results_tenant_queue` `(owner_tenant_id, queue_id, task_id)` for search filtered by type or queue (§3.3 Search Parameters); `(terminal_at)` for retention. Rows are written once, so these indexes cost one insert each and no update churn.
 
 #### `te_concurrency_slots` and `te_tenant_concurrency_slots`
 
@@ -1941,8 +1958,8 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | `status_code` | TINYINT / SMALLINT | Stable `TimerStatus` enum discriminant (`pending`, `claimed`, `completed`) |
 | `claimed_by` | VARCHAR(128) (nullable) | Processing instance identifier |
 | `claim_until` | TIMESTAMP (nullable) | Processing lease deadline |
-| `cascade_kind` | TINYINT / SMALLINT (nullable) | `cascade` timers only: `children`, `successors`, `pause`, `unpause`, or `offboarding` (§4.6 Cascades; §3.1 Task pause) |
-| `cascade_generation` | TIMESTAMP (nullable) | `pause` cascade timers only: the root's `paused_at` when the cascade started; a batch whose root no longer carries it stops (§3.1 Task pause, *Order*) |
+| `cascade_kind` | TINYINT / SMALLINT (nullable) | `cascade` timers only: `children`, `successors`, `pause`, `unpause`, `trash`, `untrash`, or `offboarding` (§4.6 Cascades; §3.1 Task pause; §3.1 Recycle bin) |
+| `cascade_generation` | TIMESTAMP (nullable) | `pause` and `trash` cascade timers only: the root's `paused_at` (or `deleted_at`) when the cascade started; a batch whose root no longer carries it stops (§3.1 Task pause, *Order*) |
 | `cascade_after_task_id` | UUID (nullable) | `cascade` timers only: resume cursor (last processed dependent) |
 | `created_at` | TIMESTAMP | |
 
@@ -3204,7 +3221,7 @@ cascade(source_task, kind):                            # inside the source task'
 COMMIT
 
 cascade timer fires (timer wheel, sharded like every timer, §4.6 Timer Wheel):
-  pause / unpause only: lock the root row; stop (DELETE the timer) unless the root still matches the cascade
+  pause / unpause / trash / untrash only (trash: deleted_at = cascade_generation; untrash: deleted_at IS NULL): lock the root row; stop (DELETE the timer) unless the root still matches the cascade
                (pause: paused_at = cascade_generation; unpause: paused_at IS NULL)   # §3.1 Task pause, Order
   same body as cascade(): next batch after after_task_id, guarded updates, re-arm the timer if more remain,
   else DELETE the cascade timer
@@ -3340,6 +3357,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-progress` | §3.2 Progress Cache; §3.3 Progress endpoint |
 | `cpt-cf-task-engine-fr-progress-events` | §3.1 GTS Base Types (progress traits); §3.2 Progress Cache (settings resolution, flush-time emission); §3.2 Event Producer (`TaskProgressed`); §4.1 `progress_policies` |
 | `cpt-cf-task-engine-fr-retry` | §3.1 State Machine (retry transitions); §4.6 Backoff Computation |
+| `cpt-cf-task-engine-fr-task-trash` | §3.1 Recycle bin (`cpt-cf-task-engine-design-task-trash`); §3.2 TaskService (`trash`, `restore`); §3.3 Authorization Model (`delete`), task endpoints, Search Parameters (`deleted`); §3.7 `te_task_state` / `te_task_results` (`deleted_at`), `te_timers.cascade_kind`; §4.6 Cascades |
 | `cpt-cf-task-engine-fr-task-name` | §3.1 Task name (`cpt-cf-task-engine-design-task-name`); §3.2 TaskService (`rename`); §3.3 Authorization Model (`update`), task endpoints, search views; §3.7 `te_tasks` (`name`) |
 | `cpt-cf-task-engine-fr-task-notes` | §3.1 Task notes (`cpt-cf-task-engine-design-task-notes`); §3.2 TaskService (`update_notes`); §3.3 Authorization Model (`update`), task endpoints, search views; §3.7 `te_task_notes` |
 | `cpt-cf-task-engine-fr-child-concurrency` | §3.1 State Machine (held child rows), Child limit (`cpt-cf-task-engine-design-child-limit`); §3.3 Authorization Model (`update`), task endpoints; §3.7 `te_task_state` (`max_active_children`, `parent_limited`, `held_reason`), `te_tenant_concurrency_slots` (`parent_children`); §4.6 Cascades (*Child admit*); ADR-0019 |
