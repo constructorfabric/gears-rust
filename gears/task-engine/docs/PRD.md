@@ -1098,8 +1098,8 @@ The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 - task create, read, claim, start, heartbeat (single and batch), progress, checkpoint, release, complete, cancel, reassign, and accept a reassignment;
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
-- queues: list, inspect, and configure;
-- dependencies: add and remove;
+- queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
+- dependencies: set only at creation, no endpoint to change them (§5.9);
 - search with filters, sorting, detail levels, and cursor paging, plus a capped count query (§5.17);
 - bulk operations (§5.18), DLQ inspection and re-enqueue (§5.8);
 - task event history, paged — the complete history of a task;
