@@ -89,7 +89,7 @@ How it works:
 * Creator checks run once, at creation: the engine holds no creator credential later, so a right revoked afterwards is not seen by existing tasks. Accepted; types that need a short window keep their lifetime timeout short.
 * A PDP result that only the resource's owning gear can evaluate makes creation fail closed. Such work uses gear-mediated creation, which puts the decision where the data is.
 * Creation of a checked type costs one PDP call per checked reference, run concurrently and bounded by `trust_limits.max_creator_checks` and `max_resource_refs_per_task`; unchecked types cost nothing extra.
-* Losing `claim` stops a worker at its next call.
+* Losing `claim` stops a worker at its next PDP-checked call. Heartbeats are not checked, so they keep the session alive until then; the assignment and execution deadlines still bound the task.
 * Publishing into tenants behind a barrier depends on the broker's tenant check allowing the publishing subject there by policy; the open question is tracked in DESIGN §3.2 Event Producer.
 
 ### Confirmation
@@ -99,7 +99,7 @@ How it works:
 * Tests check that a platform worker gets no task behind a barrier from other queues.
 * Tests check that a creator without the checked action on a referenced resource gets `403` and no task is stored, even when the worker has the right; that a PDP result with constraints the engine cannot evaluate is refused; that unchecked references are stored with `verified = false`; and that events carry no `verified` flag.
 * Tests check that every published event carries the task's owner tenant and is produced by the publishing subject, including for a tenant behind a barrier, and that with the publishing grant removed task operations still succeed, the history stays complete, and an alert fires.
-* Tests check that after `claim` is revoked the next worker call returns `403` and the task is queued again with no budget change.
+* Tests check that after `claim` is revoked the next PDP-checked worker call returns `403` and the task is queued again with no budget change.
 * Tests check that an event wait is refused without `consume` on its topic, event type, or subject type; that a wait set under a constrained `consume` grant never matches an event outside the constraint; and that a grant with constraints the engine cannot evaluate refuses the wait.
 * Review checks that no task path uses `PlatformSecurityContext`, and that the publishing and consuming subjects are never used to authorize a task operation.
 
