@@ -178,7 +178,8 @@ graph TB
 
     EP -->|lifecycle events| EventBroker
 
-    SDK[TaskEngineApi SDK] -->|in-process| TS
+    SDK[TaskEngineApi SDK] -->|in-process, or REST when the gear runs out of process| TE_API
+    SDK -->|in-process| TS
     SDK -->|in-process| QS
     SDK -->|in-process| WCS
 
@@ -255,7 +256,7 @@ No other request-path access to a tenant-owned table uses `allow_all()`.
 
 **ID**: `cpt-cf-task-engine-constraint-single-binary`
 
-Single-executable deployment via Gears framework. No external broker or cache dependencies required (Cluster cache is optional).
+Single-executable deployment via Gears framework, in-process or as an out-of-process gear with the same code (§3.8 Out-of-process deployment, p1). No external broker or cache dependencies required (Cluster cache is optional).
 
 **ID**: `cpt-cf-task-engine-constraint-multi-sql`
 
@@ -739,7 +740,10 @@ The SDK trait (`TaskEngineApi`) and the REST API handler are **security-equivale
 ```
 REST path:  HTTP Request → AuthN middleware → SecurityContext → Handler → Domain Service → PolicyEnforcer → SecureConn → DB
 SDK path:   Caller passes SecurityContext → Local Client Adapter → Domain Service → PolicyEnforcer → SecureConn → DB
+OoP path:   Caller passes SecurityContext → SDK REST client → (bearer token) → REST path above
 ```
+
+When the Task Engine runs out of process (§3.8 Out-of-process deployment), `ClientHub` returns the SDK's REST client instead of the local adapter. It calls the same REST API, so the OoP path is the REST path and keeps the same security.
 
 Every `TaskEngineApi` method requires `&SecurityContext` as its first parameter (per ToolKit SDK-first pattern). The local client adapter (`domain/local_client.rs`) implements the SDK trait and delegates to domain services, passing `SecurityContext` through. Domain services call `PolicyEnforcer` for authorization decisions and `SecureConn` for tenant-scoped DB access — identical to the REST handler path.
 
@@ -2118,11 +2122,23 @@ PostgreSQL and SQLite support partial indexes (`CREATE INDEX … WHERE …`); My
 
 **ID**: `cpt-cf-task-engine-design-deployment`
 
-The Task Engine runs as a single-binary Gears gear. In the default deployment:
+The Task Engine runs as a single-binary Gears gear, in-process or out of process (see below). In the default deployment:
 
 - One or more Task Engine instances behind a load balancer
 - Shared database (PostgreSQL recommended for production)
 - Optional Cluster gear integration for distributed ready-task cache
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-design-oop-deployment`
+
+**Out-of-process deployment** (p1). The Task Engine **MUST** run both in-process (ToolKit `RuntimeKind::Local`, the default) and as an out-of-process gear (`runtime.type: oop`, [ToolKit OoP pattern](../../../docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md), [toolkit-oop DESIGN](../../../docs/arch/toolkit-oop/DESIGN.md)), from the same code and the same configuration. Choosing the profile is a deployment decision; no gear code and no consumer code changes.
+
+- **Own binary**: the gear ships an OoP entry point (`toolkit::bootstrap::oop`) next to its in-process registration. In OoP mode it runs its own HTTP server with the REST API (§3.3), its background loops, its event consumer, and its outbox, exactly as in-process.
+- **SDK client**: `task-engine-sdk` provides a REST client that implements `TaskEngineApi` over the REST API (REST-first, [toolkit-oop ADR-0002](../../../docs/arch/toolkit-oop/ADR/0002-cpt-cf-adr-rest-first-oop.md)). Consumers get it from `ClientHub` after Directory resolution; with the in-process profile they get the local adapter. gRPC is opt-in later (ADR-0013).
+- **Worker helpers work remotely**: the lease handle, the heartbeat loop, release of dropped leases, and the touch interval (§3.2) run in the consumer's process on top of `TaskEngineApi`, so they behave the same with the local adapter and with the REST client. The SDK REST client sets its request timeout above `claim_max_wait_secs`, so a long-poll claim is not cut off.
+- **Security**: every OoP call carries the caller's bearer token and is authorized like any REST call (§3.3 SDK security). The engine's platform-plane calls (License Resolver, Event Broker, Types Registry) go through `ClientHub` and work the same from the OoP process.
+- **No in-process shortcuts**: nothing outside the engine may rely on in-process state of the engine. Signals (§3.2) stay internal wake-up hints; correctness comes from the database, so several OoP instances can run against one database like several in-process instances.
+- **Readiness**: the OoP process reports readiness through the platform health mechanism (database connectivity, migrations, startup recovery, §4.3); consumers treat the engine as eventually ready ([toolkit-oop ADR-0005](../../../docs/arch/toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md)) and retry `503`.
+- **Tests**: the end-to-end suite runs against both profiles.
 
 Multiple instances share the database and coordinate **without any DB-specific SQL in the Task Engine** (see [ADR/0008-atomic-claim-strategy.md](ADR/0008-atomic-claim-strategy.md)):
 - **Atomic claim** (ADR-0008, `proposed`): the ToolKit secure claim primitive (`toolkit_db::secure::claim`) reads per-queue candidates with plain scoped reads, reserves counters with guarded updates before any task write, and claims with guarded `queued → claimed` updates; a claim may take up to `max_tasks` tasks, and each node runs at most one database claim per waiter group. The same protocol runs on PostgreSQL, MySQL/MariaDB (at `READ COMMITTED`), and SQLite. The new ToolKit dependency is `toolkit_db::secure::claim` (not yet available; exit criterion of ADR-0008; tracked in [#5477](https://github.com/constructorfabric/gears-rust/issues/5477) and [#5478](https://github.com/constructorfabric/gears-rust/issues/5478)).
