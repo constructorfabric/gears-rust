@@ -126,7 +126,10 @@ jobs:
               if not gear_pkg:
                   raise RuntimeError(f"Unable to resolve package metadata for scope {scope_rel}")
 
-              cmd = f"make GEAR={gear} gear-ci"
+              # Scope to every package under the gear's directory: the default
+              # GEAR_NAME_REGEXP matches only <gear> and <gear>-sdk, which would
+              # skip plugins nested in the gear (e.g. account-management/plugins/*).
+              cmd = f"make GEAR={gear} GEAR_PKG_DIRS={scope_rel} GEAR_NAME_REGEXP='.*' gear-ci"
 
               return scope_kind, gear, gear_pkg, cmd
 
@@ -268,7 +271,10 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: cargo-hack, nextest, cargo-llvm-cov
+          # cargo-gears resolves GEAR=<gear> to -p flags in gears.mk; without it
+          # GEAR_PKGS is empty and fmt/clippy silently check the whole workspace.
+          # Keep in step with CARGO_GEARS_VERSION in .gears-dna/gears.mk.
+          tool: cargo-hack, nextest, cargo-llvm-cov, cargo-gears@0.0.8
 
       # This workflow never runs on a push to main, so it only reads the
       # shared build cache.
