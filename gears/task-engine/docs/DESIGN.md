@@ -1065,7 +1065,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 |---|---|---|---|
 | `POST` | `/tasks` | Create task. `urgency: critical` also needs `expedite`; `parent_task_id` needs `parent_lease_token` (the parent's lease, held by the caller); each predecessor needs `read` (PRD §5.9) | `create` |
 | `GET` | `/tasks/{id}` | Get task by ID | `read` |
-| `POST` | `/tasks/claim` | Claim up to `max_tasks` tasks (default 1, at most `claim_max_batch`) from queue(s) (long-poll). Body carries `worker_id` (required, PRD §5.6 Worker identity), optional `session_id` (ADR-0017), `queues[]`, `max_tasks`, `timeout`. Response: `session_id`, `heartbeat_interval_secs`, `claims: [{task, lease}]` | `claim` |
+| `POST` | `/tasks/claim` | Claim up to `max_tasks` tasks (default 1, at most `claim_max_batch`) from queue(s) (long-poll). Body carries `worker_id` (required, PRD §5.6 Worker identity), optional `session_id` (ADR-0017), `queues[]`, `max_tasks`, `timeout`, optional `domain` (required only when a named queue has more than one domain, PRD §5.19 *Fixed task domain, queue domain set*; otherwise derived from the queues). Response: `session_id`, `domain`, `heartbeat_interval_secs`, `claims: [{task, lease}]`; each `lease` also carries `domain` and `session_id`, and the SDK routes every worker call by the lease's domain | `claim` |
 | `POST` | `/tasks/{id}/start` | Start claimed task | `claim` |
 | `POST` | `/tasks/{id}/heartbeat` | Heartbeat: renews the task's worker session (and so every lease of that session); returns the control response for this task | authenticated, no PDP call (session subject guard) |
 | `POST` | `/tasks/heartbeat` | **Batch heartbeat**: body `{session_id, leases: [{task_id, lease_token}]}` (up to `heartbeat_batch_max`, default 500). One write renews the session; one read checks the leases; per-task result (`ok` + control response, or `LEASE_LOST`) | authenticated, no PDP call (session subject guard) |
@@ -1105,7 +1105,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 |---|---|---|---|
 | `GET` | `/tasks` | Search tasks (paginated, filtered, sorted) | `read` |
 | `GET` | `/tasks/count` | Capped count of the tasks a search would return (same `$filter` and bounds; §3.3 Search Parameters) | `read` |
-| `GET` | `/queues` | List queues with stats and hold state (`held`, `held_since`, `held_by`, `reason`, `until`) | `read` on queues (`queue_read`) |
+| `GET` | `/queues` | List queues with stats, hold state (`held`, `held_since`, `held_by`, `reason`, `until`), and `domains` (the queue's domain set: primary first; one entry unless an online move is in progress, PRD §5.19) | `read` on queues (`queue_read`) |
 | `GET` | `/queues/{id}` | Queue detail with depth/counts and hold state | `read` on queues (`queue_read`) |
 | `POST` | `/admin/queues/{id}/hold` | Hold a queue (body: `reason`, optional `until`): claims skip it, creates continue (PRD §5.2 Queue Hold; §3.7 `te_queue_holds`). Idempotent: holding a held queue updates `reason`/`until` | `configure` on queues (`queue_configure`) |
 | `POST` | `/admin/queues/{id}/release` | Release a held queue; releasing an unheld queue is a no-op `200` | `configure` on queues (`queue_configure`) |

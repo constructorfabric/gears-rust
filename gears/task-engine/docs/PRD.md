@@ -1207,13 +1207,20 @@ The system **MUST** support **task domains** that send different task classes to
 
 **Type rules**: a domain **MAY** list task type patterns. A type that matches them (first matching domain wins) **MUST** only be placed in queues of that domain. Task types are registered at runtime, so this is checked on every create, bulk move, and re-enqueue, not at startup; a violation is rejected (`400`, `TASK_DOMAIN_MISMATCH`, naming the type, queue, and domains).
 
-**Routing changes**: a change applies only to new tasks; existing tasks never move between databases. A queue change that would leave unfinished tasks in their old domain **MUST** stop startup with an error naming the queues. Moving a live queue to another domain needs draining its unfinished tasks first. A re-enqueue into a queue that now routes to another domain is rejected (`400`, `TASK_DOMAIN_MISMATCH`).
+**Routing changes**: a change applies only to new tasks; existing tasks never move between databases. A queue change that would leave unfinished tasks in their old domain **MUST** stop startup with an error naming the queues. Until online queue moves exist, moving a live queue to another domain needs draining its unfinished tasks first (a queue hold, §5.2, stops claims but not creates, so producers must be pointed away first). A re-enqueue into a queue that now routes to another domain is rejected (`400`, `TASK_DOMAIN_MISMATCH`).
+
+**Fixed task domain, queue domain set**: a task's domain is set when it is created and **MUST NOT** change. A queue has a **domain set**: its one primary domain, plus — only while a future online queue move lasts — the domain it is moving from. Without moves (all of p1–p3 as specified) the set has one member. The API **MUST** already carry what a move would need, so adding moves later is not a breaking change:
+
+- the claim response carries, per lease, the task's domain, and the session it belongs to (sessions are per domain), and every worker call is routed to the task's domain from the lease;
+- `GET /queues` and `GET /queues/{id}` return each queue's domain set, so the SDK knows when it would need one claim loop per domain;
+- the claim request accepts an optional `domain`; it is required only when a named queue has more than one domain, and a claim always stays in one domain;
+- dispatch order (§5.2) is promised within a domain only.
 
 **One domain per atomic operation**: a claim, a parent with its children, and a predecessor with its successor **MUST** each stay in one domain; requests that cross domains are rejected (`400`).
 
 **Events per domain**: each domain keeps its own outgoing events (§5.10). An incoming event that satisfies waits in several domains **MUST** be applied exactly once in each, without a cross-database transaction.
 
-**Reads across domains**: a read filtered by queue, or by a type that has a type rule, uses that one domain. Any other read **SHOULD** cover all domains with consistent sorting and paging. DLQ inspection **MUST** cover all domains unless it is filtered by a source queue (§5.8).
+**Reads across domains**: a read filtered by queue covers that queue's domain set (one domain unless a move is in progress); a read filtered by a type that has a type rule uses that one domain. Any other read **SHOULD** cover all domains with consistent sorting and paging. DLQ inspection **MUST** cover all domains unless it is filtered by a source queue (§5.8).
 
 - **Rationale**: Heavy system tasks can live apart from user-facing tasks, so they do not compete for I/O, and each class gets its own retention.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`

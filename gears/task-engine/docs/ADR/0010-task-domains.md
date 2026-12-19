@@ -67,7 +67,8 @@ How it works:
 ### Consequences
 
 * Startup checks only queue routing: a change that would move a queue that still has live tasks in its old domain stops startup with a clear error.
-* Changing the domain of a live queue means draining its live tasks first. Rows are never moved between databases. Type rules can change at any time; they affect only new tasks.
+* Changing the domain of a live queue means draining its live tasks first. Rows are never moved between databases.
+* Forward compatibility for online moves (not designed yet): a task's domain is fixed at creation; a queue exposes a **domain set** (primary, plus the source domain while a move would last) in `GET /queues`; leases carry their domain and session; claims accept an optional `domain`; dispatch order is promised per domain. With no moves the set has one member, so this costs nothing now and lets a move be added later without breaking the API. Type rules can change at any time; they affect only new tasks.
 * A re-enqueue into a queue that now routes to another domain is rejected.
 * The shipped queues work with any routing: `default` and `system` can live in different domains and still share the `dead_letter` queue.
 * Fan-out reads need a merged cursor across domains (DESIGN §4.6 Multi-Shard Search).
