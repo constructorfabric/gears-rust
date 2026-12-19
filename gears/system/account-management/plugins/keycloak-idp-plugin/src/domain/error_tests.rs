@@ -85,6 +85,25 @@ fn created_realm_exists_detail_format() {
 }
 
 #[test]
+fn adopted_realm_refused_detail_and_metric_label_are_stable() {
+    let e = PluginError::AdoptedRealmRefused {
+        realm: "partner-acme".into(),
+        reason: "the plugin created it for another tenant".into(),
+    };
+    assert_eq!(
+        format!("{e}"),
+        "adopted realm 'partner-acme' refused: the plugin created it for another tenant"
+    );
+    assert_eq!(failure_variant_label(&e), "adopted_realm_refused");
+}
+
+#[test]
+fn connect_status_renders_and_is_retryable() {
+    assert_eq!(KcStatusKind::Connect.to_string(), "connect");
+    assert!(KcStatusKind::Connect.is_retryable());
+}
+
+#[test]
 fn realm_create_not_retained_detail_and_metric_label_are_stable() {
     let e = PluginError::RealmCreateNotRetained {
         realm: "partner-acme".into(),

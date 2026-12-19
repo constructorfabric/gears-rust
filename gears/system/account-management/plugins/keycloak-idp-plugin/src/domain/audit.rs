@@ -101,11 +101,15 @@ pub fn emit_tenant_bound(
 }
 
 /// `kind = "tenant.unbound"` — fired on every `deprovision_tenant` success
-/// (including 404/410 "already gone" branches). `already_absent = true` when
-/// the deprovision short-circuited because metadata was `None` (the
-/// `am.system` missing-metadata branch) or the tenant group came back
-/// 404/410. `removed_realm = true` when Created-mode last-tenant teardown
-/// also `DELETE`d the realm.
+/// (including 404/410 "already gone" branches). `already_absent` is about the
+/// tenant's binding, not about any realm: it is `true` when the tenant group
+/// came back 404/410, or when metadata was `None` (the tenant was never
+/// bound) and the missing-metadata branch removed nothing, whether it found
+/// no realm of the tenant's or kept one (a foreign realm, or one another
+/// tenant is bound to; a WARN names that realm). `removed_realm = true` when
+/// the deprovision `DELETE`d the realm: Created-mode last-tenant teardown, or
+/// the missing-metadata branch removing the realm a failed create left
+/// behind.
 pub fn emit_tenant_unbound(
     actor: &SecurityContext,
     tenant_id: Uuid,

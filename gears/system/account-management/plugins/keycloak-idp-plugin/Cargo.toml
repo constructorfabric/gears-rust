@@ -54,7 +54,7 @@ regex.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 serde-saphyr = { workspace = true }
 wiremock.workspace = true
