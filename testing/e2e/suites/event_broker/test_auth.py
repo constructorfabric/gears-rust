@@ -37,6 +37,7 @@ from .conftest import (
     TOPIC_SEL_PREFIX,
     TOPIC_STREAM,
     TRACE_ID,
+    segments_manifest,
 )
 from .test_consumer_stream import _live_heartbeat, _stream_instant
 from .test_consumer_subscriptions import _created_subscription_id, _subscription_created_at
@@ -702,9 +703,7 @@ async def test_publish_across_a_barrier_with_the_grant_returns_202(_barrier_publ
     async def read_manifests(client):
         manifests = []
         for partition in partitions:
-            response = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition},
-            )
+            response = await segments_manifest(client, topic, partition)
             assert (response.status_code, response.headers["content-type"]) == (
                 200, "application/json",
             )
@@ -1607,10 +1606,9 @@ def _refused_by_policy(path: str, resource_type: str) -> dict:
 async def test_segments_for_a_topic_the_caller_may_not_read_return_403_before_404(api):
     """scenario: auth/1.12-negative-segments-topic-not-authorized.md"""
     path = "/topics/segments"
-    registered = {"topic": TOPIC_STREAM, "partition": 0}
     unregistered = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.unregistered.v1"
     async with api(TOKEN_PRINCIPAL_A) as owner, api(TOKEN_DELETED_TENANT) as caller:
-        before = await owner.get(path, params=registered)
+        before = await segments_manifest(owner, TOPIC_STREAM, 0)
         for topic in (TOPIC_STREAM, unregistered):
             resp = await caller.get(path, params={"topic": topic, "partition": 0})
             assert resp.status_code == 403
@@ -1627,7 +1625,7 @@ async def test_segments_for_a_topic_the_caller_may_not_read_return_403_before_40
                     "resource_type": "gts.cf.core.events.topic.v1~",
                 },
             }
-        after = await owner.get(path, params=registered)
+        after = await segments_manifest(owner, TOPIC_STREAM, 0)
 
     manifests = []
     for resp in (before, after):

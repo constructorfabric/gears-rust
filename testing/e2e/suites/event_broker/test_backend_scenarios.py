@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
+import threading
 import uuid
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 
+from . import conftest
 from .conftest import (
     API_BASE,
     BACKEND,
@@ -35,6 +39,7 @@ from .conftest import (
     EVENT_TYPE_DRAIN,
     EVENT_TYPE_RETENTION,
     EVENT_TYPE_SLOW_PUBLISH,
+    PROBE_PRODUCER_ID,
     REQUEST_TIMEOUT,
     RETENTION_DURATION_S,
     RETENTION_SEGMENT_EVENTS,
@@ -48,6 +53,8 @@ from .conftest import (
     TOPIC_SLOW_PUBLISH,
     TRACE_ID,
     SseFrameReader,
+    segments_manifest,
+    wait_provisioned,
 )
 from .test_consumer_subscriptions import _created_subscription_id
 
@@ -304,7 +311,7 @@ async def test_a_consumer_joined_before_any_publish_receives_the_first_event(api
         assert (seek.status_code, seek.headers.get("content-type")) == (200, "application/json")
         start = 0
         assert seek.json() == {"positions": {topic: [{"partition": 0, "value": start}]}}
-        before = await client.get("/topics/segments", params={"topic": topic, "partition": 0})
+        before = await segments_manifest(client, topic, 0)
         assert (before.status_code, before.headers.get("content-type")) == (200, "application/json")
         assert before.json() == {
             "topic": topic,
@@ -339,7 +346,7 @@ async def test_a_consumer_joined_before_any_publish_receives_the_first_event(api
             frame = await _read_sse_event(reader, deadline)
             assert set(frame) == {"kind", "payload"}, frame
 
-        after = await client.get("/topics/segments", params={"topic": topic, "partition": 0})
+        after = await segments_manifest(client, topic, 0)
     assert (after.status_code, after.headers.get("content-type")) == (200, "application/json")
     manifest = after.json()
     segments = manifest.pop("segments")
@@ -621,17 +628,41 @@ BYTES_EVENTS = 2500
 BYTES_PAD = "x" * 1000
 
 
-BYTES_TIMEOUT_S = 90
-# Leave room for the independent final seek after the publish, floor poll and read.
-BYTES_FINAL_S = 5
+# Per-phase bounds, each above the same phase's worst measured run; the test's
+# docstring holds the measurement and the arithmetic to BYTES_TIMEOUT_S.
+BYTES_PUBLISH_S = 45
+BYTES_FLOOR_S = 15
+BYTES_READ_S = 20
+BYTES_SEEK_S = 15
+
+# The four phase bounds sum to 95 s; 10 s of headroom covers building the
+# batch and the client, so the pytest timeout outlasts every phase bound and
+# each failure names its own phase.
+BYTES_TIMEOUT_S = 105
 
 
 @pytest.mark.backend_sensitive
 @pytest.mark.timeout(BYTES_TIMEOUT_S, func_only=True)
 async def test_retention_by_bytes_keeps_a_suffix_within_the_bound(api, test_env):
-    """Retention by bytes (feature 0007 §2.6) keeps a suffix through the head."""
+    """Retention by bytes (feature 0007 §2.6) keeps a suffix through the head.
+
+    One bound per phase, above that phase's worst measured run on this machine
+    (2026-12-18, thirty runs, 2500 events of about 1 KB on the memory event
+    log): publish 11.7 s, subscribe and floor poll 0.0 s over 1 poll, read
+    0.3 s over 444 events, final floor seek 0.1 s. Green CI runs have taken
+    1.7x to 1.9x this machine, so each bound spends at least 1.9x on the
+    measured time, or the phase's protocol minimum where that is larger:
+    publish 11.7 x 1.9 = 22.2 s; a suite run under load did not finish the
+    publish within 25.0 s, so the bound is 45 s; floor 0.0 s and final seek 0.1 s, bound
+    15 s each, the three 5 s request timeouts of their create group, create
+    subscription and seek; read 0.3 x 1.9 = 0.6 s, bound 20 s, above the 15 s
+    single-frame wait so a dead stream reports the read stall before its
+    phase. The bounds sum to 95 s; 10 s of headroom to build the batch and the
+    clients makes BYTES_TIMEOUT_S 105 s. The PostgreSQL lane measured the same
+    test at 4.1 s (3f89f6003's message; not re-measured here, because docker
+    does not run on this machine).
+    """
     clock = asyncio.get_running_loop().time
-    deadline = clock() + BYTES_TIMEOUT_S - BYTES_FINAL_S
     interest = [_interest(TOPIC_BYTES, EVENT_TYPE_BYTES)]
     published = [
         {**_event(26, EVENT_TYPE_BYTES, n), "data": {"n": n, "pad": BYTES_PAD}}
@@ -641,19 +672,48 @@ async def test_retention_by_bytes_keeps_a_suffix_within_the_bound(api, test_env)
     delivered = []
     async with api() as client:
         started = clock()
+        phase, phase_started = "the publish", clock()
         try:
-            async with asyncio.timeout_at(deadline):
-                phase, phase_started = "the publish", clock()
+            async with asyncio.timeout(BYTES_PUBLISH_S):
                 await _publish(client, published)
-                phase, phase_started = "the wait for a floor", clock()
-                sub_id = await _subscribe(client, TOPIC_BYTES, interest)
-                while (floor := await _resolved(client, sub_id, "earliest", TOPIC_BYTES)) == 0:
-                    await asyncio.sleep(0.5)
+        except (TimeoutError, httpx.TimeoutException) as late:
+            raise AssertionError(
+                f"{phase} did not finish: {clock() - phase_started:.1f}s in it, "
+                f"{clock() - started:.1f}s in all, {len(delivered)} events read"
+            ) from late
+        print(
+            f"publish {len(published)} events in {clock() - phase_started:.1f}s", flush=True
+        )
 
-                phase, phase_started = "the read", clock()
+        floor = 0
+        polls = 0
+        phase, phase_started = "the wait for a floor", clock()
+        try:
+            async with asyncio.timeout(BYTES_FLOOR_S):
+                sub_id = await _subscribe(client, TOPIC_BYTES, interest)
+                while True:
+                    floor = await _resolved(client, sub_id, "earliest", TOPIC_BYTES)
+                    polls += 1
+                    if floor:
+                        break
+                    await asyncio.sleep(0.5)
+        except (TimeoutError, httpx.TimeoutException) as late:
+            raise AssertionError(
+                f"{phase} did not finish: {clock() - phase_started:.1f}s in it, "
+                f"{clock() - started:.1f}s in all, {len(delivered)} events read"
+            ) from late
+        print(
+            f"subscribe and floor poll earliest={floor} after {polls} polls in "
+            f"{clock() - phase_started:.1f}s",
+            flush=True,
+        )
+
+        phase, phase_started = "the read", clock()
+        last_index = -1
+        sequence = floor
+        try:
+            async with asyncio.timeout(BYTES_READ_S):
                 async with _stream(api, sub_id, TOPIC_BYTES, {0: floor}) as stream:
-                    last_index = -1
-                    sequence = floor
                     while True:
                         try:
                             payload = await stream.next_event(clock() + EVENT_WAIT_S)
@@ -688,9 +748,20 @@ async def test_retention_by_bytes_keeps_a_suffix_within_the_bound(api, test_env)
                 f"{phase} did not finish: {clock() - phase_started:.1f}s in it, "
                 f"{clock() - started:.1f}s in all, {len(delivered)} events read"
             ) from late
+        print(f"read {len(delivered)} events in {clock() - phase_started:.1f}s", flush=True)
 
-        floor_sub = await _subscribe(client, TOPIC_BYTES, interest)
-        final_floor = await _resolved(client, floor_sub, "earliest", TOPIC_BYTES)
+        seek_started = clock()
+        try:
+            async with asyncio.timeout(BYTES_SEEK_S):
+                floor_sub = await _subscribe(client, TOPIC_BYTES, interest)
+                final_floor = await _resolved(client, floor_sub, "earliest", TOPIC_BYTES)
+        except (TimeoutError, httpx.TimeoutException) as stalled:
+            raise AssertionError(
+                f"the final floor seek phase stopped within {BYTES_SEEK_S}s: "
+                f"{len(delivered)} events delivered, no floor in "
+                f"{clock() - seek_started:.1f}s"
+            ) from stalled
+        print(f"final floor seek {final_floor} in {clock() - seek_started:.1f}s", flush=True)
     # A segment can expire during the read. Only events above the final floor
     # must still form an unbroken suffix.
     assert final_floor >= floor
@@ -805,3 +876,148 @@ async def test_a_batch_published_for_longer_than_its_age_bound_is_read_back_whol
     stored_at, nanos = _stream_instant(delivered[0]["sequence_time"])
     first_age = (last_batch_wall - stored_at).total_seconds() - nanos / 1e9
     assert first_age > RETENTION_DURATION_S
+
+
+def test_wait_provisioned_reports_the_last_topic_read_status_when_its_budget_runs_out(
+    monkeypatch,
+):
+    """The 503 retry on the segments read exhausts the provisioning budget."""
+    topic = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.stub_wait.v1"
+    event_type = "gts.cf.core.events.event.v1~cf.e2e.event_broker.stub_wait.v1~"
+
+    class Stub(BaseHTTPRequestHandler):
+        """The two probe rejections, then 503 on every segments read."""
+
+        posts = 0
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            Stub.posts += 1
+            first = Stub.posts == 1
+            self._reply(
+                {
+                    "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+                    "title": "Not Found",
+                    "status": 404,
+                    "detail": (
+                        f"event type '{event_type}' is not registered"
+                        if first
+                        else "the producer is not registered or its registration has expired"
+                    ),
+                    "instance": "/event-broker/v1/events",
+                    "trace_id": TRACE_ID,
+                    "context": {
+                        "resource_type": (
+                            "gts.cf.core.events.event_type.v1~"
+                            if first
+                            else "gts.cf.core.events.producer.v1~"
+                        ),
+                        "resource_name": event_type if first else PROBE_PRODUCER_ID,
+                    },
+                }
+            )
+
+        def do_GET(self):
+            self._reply({"status": 503, "title": "Service Unavailable"})
+
+        def _reply(self, body):
+            payload = json.dumps(body).encode()
+            self.send_response(body["status"])
+            self.send_header("Content-Type", "application/problem+json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(conftest, "PROVISION_TIMEOUT", 0.3)
+        with pytest.raises(AssertionError) as error:
+            wait_provisioned(f"http://127.0.0.1:{server.server_port}", {topic: event_type})
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    assert str(error.value) == (
+        f"topic {topic!r} for event type {event_type!r} did not provision within 0.3s "
+        "(last observation: topic read returned HTTP 503)"
+    )
+
+
+async def test_segments_manifest_without_a_budget_reads_once():
+    """A budgetless segments read is one request; a 503 answer is returned as is."""
+    topic = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.stub_segments.v1"
+    requests = []
+
+    def refuse(request):
+        requests.append(request)
+        if len(requests) > 1:
+            raise AssertionError("a budgetless segments read retried")
+        return httpx.Response(503, json={"status": 503})
+
+    async with httpx.AsyncClient(
+        base_url="http://segments.stub",
+        transport=httpx.MockTransport(refuse),
+    ) as client:
+        response = await segments_manifest(client, topic, 0)
+
+    assert (response.status_code, response.json()) == (503, {"status": 503})
+    assert len(requests) == 1
+
+
+async def test_segments_manifest_reports_the_last_observed_status_when_its_budget_runs_out():
+    """A persistent 503 exhausts the caller's budget and names the last status."""
+    topic = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.stub_segments.v1"
+    requests = []
+
+    def refuse(request):
+        requests.append(request)
+        return httpx.Response(503, json={"status": 503})
+
+    async with httpx.AsyncClient(
+        base_url="http://segments.stub",
+        transport=httpx.MockTransport(refuse),
+    ) as client:
+        with pytest.raises(AssertionError) as error:
+            await segments_manifest(client, topic, 0, budget=0.3)
+
+    assert len(requests) >= 2
+    assert str(error.value) == (
+        f"topic {topic!r} partition 0 did not answer the segments read within 0.3s "
+        "(last observation: topic read returned HTTP 503)"
+    )
+
+
+async def test_segments_manifest_returns_the_first_non_503_response_within_its_budget():
+    """A 503 is retried while the budget remains; the next answer is returned."""
+    topic = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.stub_segments.v1"
+    manifest = {
+        "topic": topic,
+        "partition": 0,
+        "start_sequence": 0,
+        "end_sequence": 0,
+        "start_time": None,
+        "end_time": None,
+        "segments": [],
+    }
+    requests = []
+
+    def answer(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(503, json={"status": 503})
+        return httpx.Response(200, json=manifest)
+
+    async with httpx.AsyncClient(
+        base_url="http://segments.stub",
+        transport=httpx.MockTransport(answer),
+    ) as client:
+        response = await segments_manifest(client, topic, 0, budget=1.0)
+
+    assert (response.status_code, response.json()) == (200, manifest)
+    assert len(requests) == 2

@@ -30,6 +30,7 @@ from .conftest import (
     DEFAULT_TENANT_ID,
     API_BASE,
     group_seek_positions,
+    segments_manifest,
     EVENT_TYPE_4P,
     EVENT_TYPE_STREAM,
     SUBJECT_TYPE,
@@ -396,9 +397,7 @@ async def test_seek_while_streaming_returns_409(api, test_env):
         )
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -1790,10 +1789,7 @@ async def test_seek_subscription_not_owned(api):
                 },
             }
 
-        segments = await owner.get(
-            "/topics/segments",
-            params={"topic": TOPIC_STREAM, "partition": 0},
-        )
+        segments = await segments_manifest(owner, TOPIC_STREAM, 0)
         assert segments.status_code == 200
         assert segments.headers["content-type"] == "application/json"
         manifest = segments.json()

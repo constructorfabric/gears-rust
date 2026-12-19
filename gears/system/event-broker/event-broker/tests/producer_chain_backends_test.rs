@@ -299,7 +299,9 @@ async fn copy_commits_while_original_is_held(
 }
 
 /// Deterministic form of the resubmission race: the original of a chain step
-/// is about to read the head, and its copy commits first. The original then
+/// is about to read the head, and its copy commits first. The original is held
+/// inside its transaction on `PostgreSQL` and `MySQL`, and on `SQLite` before
+/// the `BEGIN` whose immediate mode takes the write lock. The original then
 /// reads the head its copy wrote - under a row lock on `PostgreSQL` and
 /// `MySQL`, under the write lock on `SQLite` - and is a `200` duplicate, for
 /// the first step (head inserted) and for the next one (head advanced).

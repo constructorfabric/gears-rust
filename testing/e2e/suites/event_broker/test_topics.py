@@ -21,6 +21,7 @@ from .conftest import (
     TOPIC_STREAM,
     TOPIC_STRICT,
     TRACE_ID,
+    segments_manifest,
     UNKNOWN_SEGMENTS_TOPIC,
 )
 
@@ -54,9 +55,7 @@ async def test_list_topics_returns_paged_list(api):
 async def test_list_topic_segments_returns_manifest(api):
     """scenario: topics/1.02-positive-list-topic-segments.md"""
     async with api() as client:
-        resp = await client.get(
-            f"/topics/segments?topic={TOPIC_STREAM}&partition=0"
-        )
+        resp = await segments_manifest(client, TOPIC_STREAM, 0)
     assert resp.status_code == 200
     body = resp.json()
     assert body == {
@@ -75,7 +74,7 @@ async def test_segments_of_an_empty_partition_report_an_empty_manifest(api):
     """scenario: topics/1.05-positive-segments-empty-partition.md"""
     # TOPIC_STRICT only ever sees publishes the broker refuses, so it stores no events.
     async with api() as client:
-        resp = await client.get(f"/topics/segments?topic={TOPIC_STRICT}&partition=0")
+        resp = await segments_manifest(client, TOPIC_STRICT, 0)
     assert resp.status_code == 200
     body = resp.json()
     assert body == {
@@ -113,9 +112,7 @@ async def test_segments_for_unknown_topic_returns_404(_unknown_segments_api):
             },
         }
 
-        control = await owner.get(
-            "/topics/segments", params={"topic": TOPIC_STRICT, "partition": 0},
-        )
+        control = await segments_manifest(owner, TOPIC_STRICT, 0)
         assert (control.status_code, control.headers["content-type"]) == (200, "application/json")
         manifest = control.json()
         assert manifest == {
@@ -185,7 +182,7 @@ async def test_segments_report_the_stored_range(api, prefilled_topic):
     """
     first, last = prefilled_topic.events[0], prefilled_topic.events[-1]
     async with api() as client:
-        resp = await client.get(f"/topics/segments?topic={TOPIC_PREFILLED}&partition=0")
+        resp = await segments_manifest(client, TOPIC_PREFILLED, 0)
     assert resp.status_code == 200
     body = resp.json()
     assert body == {

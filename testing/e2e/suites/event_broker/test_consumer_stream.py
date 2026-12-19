@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from datetime import datetime, timezone
@@ -40,6 +41,7 @@ from .conftest import (
     EVENT_TYPE_STREAM,
     EVENT_TYPE_SUBTREE,
     group_seek_positions,
+    segments_manifest,
     SUBJECT_TYPE,
     TOPIC_LONGPOLL,
     TOPIC_STREAM,
@@ -76,13 +78,12 @@ def _check_owner_request(response: httpx.Response) -> None:
     assert "x-toolkit-internal-token" not in headers
 
 
-async def _live_manifest_bounds(client, topic, partitions):
+async def _live_manifest_bounds(client, topic, partitions, budget=None):
+    deadline = None if budget is None else time.monotonic() + budget
     bounds = {}
     for partition in partitions:
-        response = await client.get("/topics/segments", params={
-            "topic": topic,
-            "partition": partition,
-        })
+        left = None if deadline is None else max(0.0, deadline - time.monotonic())
+        response = await segments_manifest(client, topic, partition, budget=left)
         _check_owner_request(response)
         assert (response.status_code, response.headers["content-type"]) == (200, "application/json")
         manifest = response.json()
@@ -309,9 +310,7 @@ async def test_multipart_stream_delivers_event_frame(api, test_env):
         )
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -547,7 +546,9 @@ async def test_heartbeat_frame_arrives_on_idle_stream(api, test_env):
         "types": [EVENT_TYPE_LONGPOLL],
     }
     async with api() as client:
-        bounds = await _live_manifest_bounds(client, TOPIC_LONGPOLL, [0])
+        bounds = await _live_manifest_bounds(
+            client, TOPIC_LONGPOLL, [0], budget=min(5.0, deadline - clock()),
+        )
         offsets = {0: bounds[0][0]}
         group_id = await _live_group(client)
         sub_id = await _live_join(client, group_id, interest, [0])
@@ -589,9 +590,7 @@ async def test_topology_frame_on_rebalance(api, test_env):
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -893,7 +892,7 @@ async def test_terminated_subscription_returns_410(api):
     async with asyncio.timeout_at(deadline), api(TOKEN_PRINCIPAL_A) as owner:
         group_id = await _live_group(owner)
         sub_id = await _live_join(owner, group_id, interest, [0])
-        bounds = await _live_manifest_bounds(owner, TOPIC_STREAM, [0])
+        bounds = await _live_manifest_bounds(owner, TOPIC_STREAM, [0], budget=deadline - clock())
         floor, head = bounds[0]
         checkpoint = floor + 1
         # The earlier multipart case stores events in this ordinary partition.
@@ -1017,9 +1016,7 @@ async def test_second_stream_on_same_subscription_returns_409(api, test_env):
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -1158,9 +1155,7 @@ async def test_delete_while_streaming_closes_connection(api, test_env):
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition}
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200,
                 "application/json",
@@ -1354,9 +1349,7 @@ async def test_stream_terminates_with_control_on_rebalance_gain(api, test_env):
 
         heads = {}
         for partition in partitions:
-            manifest = await client.get(
-                "/topics/segments", params={"topic": topic, "partition": partition},
-            )
+            manifest = await segments_manifest(client, topic, partition)
             assert (manifest.status_code, manifest.headers["content-type"]) == (
                 200, "application/json",
             )
@@ -1530,7 +1523,9 @@ async def test_control_progress_frame_emitted_on_filtered_stream(api, test_env):
     ]
     assert len(events) == 600
     async with api() as client:
-        bounds = await _live_manifest_bounds(client, topic, [0])
+        bounds = await _live_manifest_bounds(
+            client, topic, [0], budget=min(5.0, deadline - clock()),
+        )
         assert bounds == {0: (0, 0)}
         offsets = {0: bounds[0][0]}
         broad_group = await _live_group(client)
@@ -2090,7 +2085,7 @@ async def test_subtree_delivery(api, test_env):
     event_type = EVENT_TYPE_SUBTREE
     clock = asyncio.get_running_loop().time
     async with api(TOKEN_PRINCIPAL_A) as parent, api(TOKEN_PRINCIPAL_A_IN_TB) as sibling:
-        response = await parent.get("/topics/segments", params={"topic": topic, "partition": 0})
+        response = await segments_manifest(parent, topic, 0)
         _check_owner_request(response)
         assert (response.status_code, response.headers.get("content-type")) == (
             200, "application/json",
@@ -2384,10 +2379,7 @@ async def test_stream_subscription_not_owned(api):
         assert type(owner_member_body["topology_version"]) is int
         assert type(owner_member_body["assigned"][0]["partition"]) is int
 
-        segments = await owner.get(
-            "/topics/segments",
-            params={"topic": TOPIC_STREAM, "partition": 0},
-        )
+        segments = await segments_manifest(owner, TOPIC_STREAM, 0)
         assert segments.status_code == 200
         assert segments.headers["content-type"] == "application/json"
         manifest = segments.json()

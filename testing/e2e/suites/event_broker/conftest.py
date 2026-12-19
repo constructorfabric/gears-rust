@@ -820,17 +820,66 @@ def wait_provisioned(base_url: str, event_types: dict[str, str]) -> None:
                 },
             )
             last_observation = "HTTP 404 (unknown producer)"
-            admitted = request(
-                client.get,
-                "/topics/segments",
-                params={"topic": topic, "partition": 0},
-            )
-            last_observation = f"topic read returned HTTP {admitted.status_code}"
+            while True:
+                admitted = request(
+                    client.get,
+                    "/topics/segments",
+                    params={"topic": topic, "partition": 0},
+                )
+                last_observation = f"topic read returned HTTP {admitted.status_code}"
+                if admitted.status_code != 503:
+                    break
+                time.sleep(min(0.2, remaining()))
             remaining()
             assert admitted.status_code == 200, admitted.text
             manifest = admitted.json()
             assert isinstance(manifest, dict), manifest
             assert (manifest.get("topic"), manifest.get("partition")) == (topic, 0)
+
+
+async def segments_manifest(
+    client: httpx.AsyncClient, topic: str, partition: int, *, budget: float | None = None,
+) -> httpx.Response:
+    """Read one topic partition's segments manifest.
+
+    With no budget the read is one request and its response is returned as is,
+    503 included. A budget retries a 503 answer only while the budget remains
+    and returns the first other answer, so the caller keeps its own status,
+    header and body asserts; a backend still unavailable when the budget runs
+    out fails the read.
+    """
+    if budget is None:
+        return await client.get(
+            "/topics/segments",
+            params={"topic": topic, "partition": partition},
+            timeout=REQUEST_TIMEOUT,
+        )
+    deadline = time.monotonic() + budget
+    last_observation = "no probe response"
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise AssertionError(
+                f"topic {topic!r} partition {partition} did not answer the segments read "
+                f"within {budget}s (last observation: {last_observation})"
+            ) from None
+        return min(REQUEST_TIMEOUT, left)
+
+    while True:
+        try:
+            response = await client.get(
+                "/topics/segments",
+                params={"topic": topic, "partition": partition},
+                timeout=remaining(),
+            )
+        except httpx.TimeoutException:
+            remaining()
+            raise
+        last_observation = f"topic read returned HTTP {response.status_code}"
+        if response.status_code != 503:
+            return response
+        await asyncio.sleep(min(0.2, remaining()))
 
 
 # Every suite topic, with one event type of it for the provisioning probe.

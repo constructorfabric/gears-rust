@@ -18,8 +18,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Default)]
 pub enum GearDb {
     /// A fresh temp file, opened the way the standalone configuration opens
-    /// it: WAL, `busy_timeout` 5000, a pool of four. More than one connection
-    /// is what lets two publishes race, as they do in production. The file
+    /// it: WAL, `busy_timeout` 5000, immediate transactions, a pool of four.
+    /// More than one connection is what lets two publishes race, as they do in
+    /// production. The file
     /// and its `-wal` and `-shm` companions are removed, best effort, when
     /// their owner is dropped: the harness, the [`OpenedGearDb`], or the
     /// [`MigratedGearDb`]. On Unix the files are unlinked even while a
@@ -128,6 +129,7 @@ impl GearDb {
                             "journal_mode": "WAL",
                             "busy_timeout": "5000",
                             "synchronous": "NORMAL",
+                            "transaction_mode": "immediate",
                         },
                         "pool": { "max_conns": SQLITE_POOL },
                     }),

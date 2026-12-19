@@ -7,6 +7,7 @@
 //! A host that owns directory presence supplies
 //! [`ExternallyManagedDirectoryPresence`] before initialization.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -17,6 +18,8 @@ use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
 use axum::Extension;
 use event_broker_sdk::EventBrokerApi;
 use event_broker_sdk::backend::{Provider, Role};
+use sea_orm::DbBackend;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::client_hub::ClientHub;
@@ -28,7 +31,8 @@ use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
 };
-use toolkit_db::outbox::{Outbox, Partitions};
+use toolkit_db::contention::is_retryable_contention;
+use toolkit_db::outbox::{Outbox, OutboxError, Partitions};
 use uuid::Uuid;
 
 use crate::api::rest::routes;
@@ -514,6 +518,14 @@ impl Healthcheck for NotInitialised {
     }
 }
 
+/// The ingest outbox start must not fail while another writer holds the lock,
+/// because the process stays up to serve; a retryable contention error is
+/// retried, and this bounds that at 5 attempts with 4 waits between them.
+const OUTBOX_START_ATTEMPTS: u32 = 5;
+
+/// The wait between two attempts of the ingest outbox build and start.
+const OUTBOX_START_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 impl EventBrokerModule {
     /// Background lifecycle entry point (`lifecycle(entry = "serve")`).
     ///
@@ -879,25 +891,38 @@ impl EventBrokerModule {
             partitions = partitions.get(),
             "ingest outbox identity"
         );
-        let handle = Outbox::builder(db.db())
-            .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
-            .map_err(|e| anyhow::anyhow!("ingest outbox table prefix: {e}"))?
-            .processor_tuning(crate::infra::workers::ingest_outbox::processor_tuning())
-            .queue(
-                crate::domain::outbox::INGEST_QUEUE_NAME,
-                Partitions::of(partitions.get()),
-            )
-            .leased(IngestOutboxHandler::new(
-                spec_manager,
-                backend_resolver,
-                outbox_id,
-                crate::infra::metrics::IngestMetrics::global(
-                    crate::domain::outbox::INGEST_QUEUE_NAME,
-                ),
-            ))
-            .start()
-            .await
-            .map_err(|e| anyhow::anyhow!("ingest outbox start: {e}"))?;
+        let partition_count = partitions.get();
+        let handle = Self::retry_on_contention(
+            db.db().backend(),
+            OUTBOX_START_ATTEMPTS,
+            OUTBOX_START_RETRY_DELAY,
+            || {
+                let db = db.db();
+                let spec_manager = Arc::clone(&spec_manager);
+                let backend_resolver = Arc::clone(&backend_resolver);
+                async move {
+                    Outbox::builder(db)
+                        .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)?
+                        .processor_tuning(crate::infra::workers::ingest_outbox::processor_tuning())
+                        .queue(
+                            crate::domain::outbox::INGEST_QUEUE_NAME,
+                            Partitions::of(partition_count),
+                        )
+                        .leased(IngestOutboxHandler::new(
+                            spec_manager,
+                            backend_resolver,
+                            outbox_id,
+                            crate::infra::metrics::IngestMetrics::global(
+                                crate::domain::outbox::INGEST_QUEUE_NAME,
+                            ),
+                        ))
+                        .start()
+                        .await
+                }
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("ingest outbox start: {e}"))?;
         storage.set_outbox(Arc::clone(handle.outbox()));
 
         let token = sup.cancel().clone();
@@ -913,6 +938,46 @@ impl EventBrokerModule {
 
         tracing::info!(module = Self::MODULE_NAME, "ingest outbox pipeline started");
         Ok(())
+    }
+
+    /// Runs `op` until it returns `Ok`, an error that is not database
+    /// contention, or the attempt bound is reached: at most `attempts` calls
+    /// with `delay` between them.
+    ///
+    /// `start()` returns only when the queue registration fails, the sole
+    /// fallible step before it spawns a worker, so a retry rebuilds the
+    /// pipeline and leaves nothing of the failed attempt running. This rests on
+    /// one queue per outbox: with a second queue on one outbox, a retried start
+    /// would first spawn the processors of the queue that registered.
+    async fn retry_on_contention<T, F, Fut>(
+        backend: DbBackend,
+        attempts: u32,
+        delay: Duration,
+        mut op: F,
+    ) -> Result<T, OutboxError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, OutboxError>>,
+    {
+        let mut attempt = 1;
+        loop {
+            match op().await {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if attempt < attempts
+                        && matches!(&error, OutboxError::Database(db_err) if is_retryable_contention(backend, db_err)) =>
+                {
+                    tracing::warn!(
+                        module = Self::MODULE_NAME,
+                        attempt,
+                        "ingest outbox start hit database contention; retrying"
+                    );
+                    sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Resolves the advertise address (design.md D5) and registers this
