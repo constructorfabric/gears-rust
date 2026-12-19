@@ -861,7 +861,7 @@ When a successor can no longer be unblocked — in `ALL` mode any `cancel` link 
 A link affects the task it points at, so the system **MUST** authorize that task too:
 
 - **Same tenant**: parent and children, and predecessor and successors, **MUST** have the same owner tenant.
-- **Parent**: creating a child needs the parent's lease (the caller holds it and sends its token, §5.6) or `update` on the parent. The parent **MUST** be unfinished and not `waiting`. A child created at the same moment its parent ends is either rejected or reached by the parent's cancellation (§5.9 Parent/Child) — never left orphaned.
+- **Parent**: creating a child needs the parent's lease — only the worker that holds it, sending its token (§5.6), can create a child; no permission on the parent replaces the lease. A creator that needs fan-out and join without a running parent creates the tasks first and then a join task naming them as predecessors (§5.9), with `on_predecessor_failure: ignore` where failures are acceptable; new work for a running task reaches it through an input wait, and its worker creates the children. The parent **MUST** be unfinished and not `waiting`. A child created at the same moment its parent ends is either rejected or reached by the parent's cancellation (§5.9 Parent/Child) — never left orphaned.
 - **Predecessor**: naming one (only possible in the create request) needs `read` on it.
 - **No existence oracle**: a missing, foreign, or forbidden linked task gets the same `404`, never `403`. State checks (unsatisfiable) run only after this.
 
@@ -1511,7 +1511,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] The combined payload limit (input + context + output, uncompressed JSON) applies on create, checkpoint, and completion
 - [ ] Parent/child tasks track completion and cancel children, including on forced parent cancellation
 - [ ] Blocked tasks cannot be claimed until their predecessor links are satisfied; a failed predecessor cancels successors on `cancel` links and satisfies `ignore` links; dependencies cannot be changed after creation
-- [ ] Without the parent's lease or `update`, a caller cannot add a child; without `read`, it cannot name a predecessor; both get the same `404` as a missing task
+- [ ] Without the parent's lease, a caller cannot add a child (no permission replaces it); without `read`, it cannot name a predecessor; both get the same `404` as a missing task
 - [ ] Cross-domain claims, parent/child links, and dependencies are rejected (`400`)
 - [ ] A type with a type rule is rejected (`400`, `TASK_DOMAIN_MISMATCH`) in a queue of another domain, also when the type was registered after startup; one dead-letter queue serves queues of several domains
 - [ ] Cursor paging stays stable while tasks are being added

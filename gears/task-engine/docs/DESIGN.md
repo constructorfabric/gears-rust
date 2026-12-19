@@ -720,7 +720,7 @@ Responsibilities:
 - **Queue-depth admission**: check the sampled `queue_global` and `domain_global` ceilings before the transaction, and reserve the per-tenant dimensions (`te_tenant_queue_backlog` for `queue_tenant` / `tenant_deferred`) in the same transaction as the insert; full → `resource_exhausted` `429` (`QUEUE_DEPTH_LIMIT`) (§4.6)
 - Validate payload size limits on **every payload-changing write** (create, checkpoint/context-update, complete with output, set-wait with checkpoint): aggregate `input + context + output` ≤ 64 KiB measured as **uncompressed canonical JSON** before compression; reject `413` leaving stored payload unchanged. The size check and the payload write are one **revision-guarded** update (`te_task_state.revision`, §4.6 Payload-Changing Writes); a write that loses the guard to a concurrent payload write is rejected `409` `aborted` / `CONCURRENT_MODIFICATION` and may be retried by the caller
 - **Authorize links** (PRD §5.9 Link Authorization), first, in the same transaction:
-  - **Parent**: must exist under the caller's scope, be unfinished, not `waiting`, and in the same tenant. Then either `parent_lease_token` matches the parent's lease held by the caller, or a PEP check allows `update` on it.
+  - **Parent**: must exist under the caller's scope, be unfinished, not `waiting`, and in the same tenant. Then `parent_lease_token` must match the parent's lease held by the caller (`claimed`/`running`, same subject); there is no permission-based alternative, so the create transaction never calls the PDP for the parent.
   - **Predecessors**: each readable under the caller's `read` scope and in the same tenant. Dependency changes also need `update` on the successor.
   - Any failure → the same `not_found` `404` (field violation), never `403` ([`16_defect_class_to_control_map.md` §Information disclosure](../../../docs/toolkit_unified_system/16_defect_class_to_control_map.md)).
   - **Linked rows are locked, not just read** (PRD §5.9 Concurrent end of a predecessor): the parent's and each live predecessor's `te_task_state` row is read with `lock_exclusive()` in the lock order of §3.7, so the link and the linked task's terminal transition serialize. A linked task already terminal is evaluated from `te_task_results` (§4.6 Dependencies).
@@ -980,7 +980,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change a task the caller does not hold (no lease token) | Tags, wait condition resolve (provide input), adding a child without the parent's lease |
+| `update` | Change a task the caller does not hold (no lease token) | Tags, wait condition resolve (provide input) |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
 | `claim` | Claim tasks and drive the execution path (every lease-fenced call) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
@@ -1060,7 +1060,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
-| `POST` | `/tasks` | Create task. `urgency: critical` also needs `expedite`; `parent_task_id` needs `parent_lease_token` or `update` on the parent; each predecessor needs `read` (PRD §5.9) | `create` |
+| `POST` | `/tasks` | Create task. `urgency: critical` also needs `expedite`; `parent_task_id` needs `parent_lease_token` (the parent's lease, held by the caller); each predecessor needs `read` (PRD §5.9) | `create` |
 | `GET` | `/tasks/{id}` | Get task by ID | `read` |
 | `POST` | `/tasks/claim` | Claim up to `max_tasks` tasks (default 1, at most `claim_max_batch`) from queue(s) (long-poll). Body carries `worker_id` (required, PRD §5.6 Worker identity), optional `session_id` (ADR-0017), `queues[]`, `max_tasks`, `timeout`. Response: `session_id`, `heartbeat_interval_secs`, `claims: [{task, lease}]` | `claim` |
 | `POST` | `/tasks/{id}/start` | Start claimed task | `claim` |
@@ -2340,7 +2340,7 @@ Structured JSON to stdout, ingested by centralized logging system.
 
 **Lease tokens** (PRD §5.6): random UUID v4, bound to the holder's subject, returned only to the holder, never logged or published. A leaked token is useless to anyone else.
 
-**Links between tasks** (PRD §5.9): parent needs its lease or `update`, predecessor needs `read`, same tenant, uniform `404`. Links lock the linked task, and dependencies are fixed at creation, so no change can close a cycle and no concurrent end can strand a successor or child (§4.6 Dependencies).
+**Links between tasks** (PRD §5.9): parent needs its lease (held by the caller), predecessor needs `read`, same tenant, uniform `404`. Links lock the linked task, and dependencies are fixed at creation, so no change can close a cycle and no concurrent end can strand a successor or child (§4.6 Dependencies).
 
 **Cross-tenant precedence** (PRD §5.2): priority is tenant-local; only `critical` (needs `expedite`) ranks tenants.
 
@@ -2616,9 +2616,8 @@ BEGIN
       p = TaskState::find(task.parent_task_id).secure().scope_with(scope).lock_exclusive()   # full caller scope
       require p and p.owner_tenant_id == owner_tenant_id and p.state not in (waiting) and p non-terminal
           # a parent that ended concurrently is gone from te_task_state → same 404
-      require (task.parent_lease_token and p.lease_token == task.parent_lease_token
-                 and p.assignee_subject == ctx.subject_id and p.state in (claimed, running))
-              or authorize(update, p)
+      require task.parent_lease_token and p.lease_token == task.parent_lease_token
+              and p.assignee_subject == ctx.subject_id and p.state in (claimed, running)   # lease only; else same 404
   for pred in sorted(task.predecessors):
       t = TaskState::find(pred).secure().scope_with(read_scope).lock_exclusive()
           or find_task_any(pred, read_scope)                                   # already terminal: no lock needed
