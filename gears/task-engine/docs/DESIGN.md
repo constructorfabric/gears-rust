@@ -1900,7 +1900,7 @@ Schema, indexes, claiming, dedup, leasing, and vacuum are owned by the Event Bro
 | `owner_tenant_id` | UUID | Tenant of both tasks (PRD §5.9); `Scopable` |
 | `mode_code` | TINYINT / SMALLINT | Stable dependency mode enum discriminant (`all`, `any`) |
 | `on_failure_code` | TINYINT / SMALLINT | Stable `on_predecessor_failure` discriminant (`cancel` default, `ignore`); set at creation, never changed |
-| `satisfied` | BOOLEAN | Whether this link is met (predecessor succeeded, or ended at all for `ignore`) |
+| `link_state_code` | TINYINT / SMALLINT | Stable link-state discriminant: `pending`, `satisfied` (predecessor succeeded, or ended at all for `ignore`), or `failed` (a `cancel` link whose predecessor failed). Set once: only a `pending` link changes, so a re-enqueued predecessor never revives a failed link (PRD §5.9) |
 
 **Indexes**: PK `(task_id, predecessor_id)`; `ix_te_deps_predecessor` on `(owner_tenant_id, predecessor_id)`
 
@@ -2767,7 +2767,7 @@ BEGIN
       if r.rows_affected == 0: ROLLBACK; retry from the top            # lost race to a concurrent submission
 
   INSERT te_tasks (with authority_json) + te_task_state (queued | scheduled | blocked)
-  INSERT te_resource_refs (verified = refs_verified[ref]); te_dependencies (satisfied = predecessor already completed)
+  INSERT te_resource_refs (verified = refs_verified[ref]); te_dependencies (link_state = satisfied / failed when the predecessor already ended, else pending)
   timers; outbox events (TaskCreated, TaskCancelled{superseded_by})
 COMMIT
 
@@ -2996,6 +2996,8 @@ Why no successor is left `blocked` on an ended predecessor: a live predecessor's
 ```
 on_predecessor_terminal(pred_id, outcome):            # called through cascade() below
   for each successor s of pred_id in state `blocked` (link d = te_dependencies(s, pred_id)):
+    skip unless d.link_state == pending        # first settled outcome wins: a re-enqueued predecessor's later
+                                               # outcome never changes a settled link (guarded update on pending)
     if outcome == completed or d.on_predecessor_failure == ignore:
       mark d satisfied                                 # an ignored failure satisfies the link and never cascades
       if mode met (ALL: every link satisfied; ANY: this one) → blocked → queued / scheduled
