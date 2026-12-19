@@ -298,7 +298,7 @@ A create request for a task type without a derived dedup identity (below) **MUST
 A caller key answers "is this a retry by the same caller?". Some work needs "is this the same work?", where independent producers must land on one task. A task type **MAY** declare a `dedup` policy (a GTS trait, §5.12) so the **engine** computes the identity:
 
 - `key_fields` — input fields (JSON Pointers) whose values form the identity. Each **MUST** be a required field of the input schema; at most 16 fields, each value at most 4 KiB.
-- `scope` — who may collide: `subject` (default, the creating subject), `authz_scope` (callers with an identical compiled access scope; if the scope cannot be put into a canonical form, the request **MUST** fail closed and never fall back to a weaker scope), or `tenant` (all callers of the tenant; only for types whose output does not depend on the caller, and never a default).
+- `scope` — who may collide: `subject` (default, the creating subject) or `tenant` (all callers of the tenant; only for types whose output does not depend on the caller, and never a default). A type whose result depends on what the caller may see uses `subject`, or puts the relevant role or group into `key_fields`. (There is no scope based on the caller's access scope: the only scope available at create time is the right to *create* the type in the queue, not the caller's rights on the data, so two callers who see different data could share a result.)
 - `window` — how long the identity is held: `active` (default; released when the task ends in any way, so a failed task can be resubmitted) or `active_or_succeeded` (also held after a successful completion, until retention, so a good result is reused).
 
 The identity always includes the task type (with its version), the tenant, the scope, and the key field values. It is computed from validated input, after authorization.
@@ -332,7 +332,7 @@ On creation, the new order value is compared with the latest value seen for the 
 Rules:
 
 - A supersede-enabled type **MUST NOT** accept `cancellable=false` tasks.
-- The caller **MUST** be allowed to `create` and also to `cancel` the task being replaced; otherwise the whole request is rejected (`403`) and nothing changes. Because the group shares the dedup `scope`, one subject can replace another subject's task only for types that declare `authz_scope` or `tenant`.
+- The caller **MUST** be allowed to `create` and also to `cancel` the task being replaced; otherwise the whole request is rejected (`403`) and nothing changes. Because the group shares the dedup `scope`, one subject can replace another subject's task only for types that declare `tenant`.
 - A replaced task that holds a lease follows the normal lease rules: `forced` ends the lease at once; `graceful` tells the worker through its heartbeat. In `graceful` mode the old and new task may overlap for a short time; work that needs exclusivity **MUST** use `forced`.
 - The replaced task's history records who replaced it and with which task.
 
@@ -1503,7 +1503,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] With two task domains, an event matching waits in both is applied exactly once in each, also after a crash and redelivery, and each domain's outgoing events commit with its state changes
 - [ ] Concurrency limits (queue and type, global and per tenant) are never exceeded under concurrent claims
 - [ ] Per-tenant queue depth limits are never exceeded at admission under concurrent creates, the queue-wide and domain-wide limits are exceeded by at most one sampling interval of admissions, and no tenant ever has more than `tenant_max_deferred_tasks` deferred tasks (including `waiting`); a full limit returns `429` (`QUEUE_DEPTH_LIMIT`) with `Retry-After` and shows no other tenant's usage; replays and requeues are never refused
-- [ ] A type with a derived dedup identity accepts creates with or without a key (a sent key has no effect on the identity), answers a duplicate with `409`, and gives callers with different `authz_scope` values (or different subjects under `subject` scope) independent tasks
+- [ ] A type with a derived dedup identity accepts creates with or without a key (a sent key has no effect on the identity), answers a duplicate with `409`, and gives different subjects under `subject` scope independent tasks
 - [ ] Supersession: a newer order value cancels the in-flight task (result `superseded`, `superseded_by` set, capacity freed) atomically with the new insert; an equal value is a replay; a lower value is rejected `STALE_ORDER`, even after the newer task finished; a caller without `cancel` on the old task gets `403` and nothing changes
 - [ ] Tenant A cannot see or change tenant B's tasks
 - [ ] Every permission boundary is enforced through PDP decisions
@@ -1582,7 +1582,6 @@ The engine does not process personal data of its own, but it stores caller ident
 - The Types Registry registration policy keeps instances of `gts.cf.core.tasks.queue.v1~` platform-owned (§5.12 Task Type and Queue Trust)
 - The Event Broker, when available, delivers events at least once
 - The Cluster gear, when configured, provides a distributed cache; the engine does not use Redis directly
-- ToolKit exposes the compiled access scope in a stable, serializable form so it can be hashed; until this is confirmed, the `authz_scope` dedup scope is unavailable and only `subject` and `tenant` work (§5.1 Derived Dedup Identity)
 
 ## 12. Risks
 
@@ -1617,7 +1616,6 @@ The engine does not process personal data of its own, but it stores caller ident
 - When will the Event Broker offer reads by position (post-MVP `GET /v1/events`), so a resumed worker can fetch a matched event's data with its own rights?
 - What is the maximum depth of parent/child hierarchies?
 - Should retried tasks prefer the same worker ("sticky" assignment)?
-- Does ToolKit expose a stable serialized form of the compiled access scope for the `authz_scope` dedup identity, or must the engine build it from the raw PDP constraints?
 - Will AuthN offer a way to act on behalf of a subject (token exchange)? Until then workers act as themselves, and creator rights are proven only at creation (§5.11 Worker Principals, Creator authority).
 - Will the Event Broker let a root-tenant producer publish into tenants behind a barrier by policy alone, or does its tenant check need an explicit barrier option for platform producers (§5.10 Publishing identity)?
 - May platform workers cross tenant barriers for task data on `operated_by: platform` queues, and what audit does AuthZ require?

@@ -53,7 +53,7 @@ Chosen option: "Required caller key, or a type-declared engine identity, with op
 How it works:
 
 * **Caller key (default)**: every create request carries an `Idempotency-Key`. The key is unique per tenant and creating subject. A replay returns `409` with the existing task ID; the same key with a different request returns `400`; a missing key returns `428`.
-* **Derived identity**: a task type may declare `dedup` with key fields from the input, a scope (`subject`, `authz_scope`, or `tenant`), and a window (`active` or `active_or_succeeded`). The engine computes the identity from the validated input, tenant, scope, and type. The caller key is then ignored.
+* **Derived identity**: a task type may declare `dedup` with key fields from the input, a scope (`subject` or `tenant`), and a window (`active` or `active_or_succeeded`). The engine computes the identity from the validated input, tenant, scope, and type. The caller key is then ignored.
 * **Supersession**: a type with `dedup` may add `supersede` with an integer order field. A newer order value cancels the in-flight task of the group in the same transaction; an equal value is a normal duplicate; a lower value is rejected as stale.
 * All identities are stored in one non-partitioned table whose primary key enforces uniqueness.
 
@@ -62,7 +62,7 @@ How it works:
 * Clients must always send a key for types without `dedup`. The SDK sends one automatically.
 * A replay returns `409` and the current task, not the original `201` body. This differs from Stripe and the IETF draft on purpose; the SDK hides it.
 * A caller key is held while its task is unfinished and for at least `idempotency_key_window_days` after creation (default 7, at most the task's retention). After that, a replayed key of a finished task creates a new task. Holding keys for the whole retention would keep one identity row per stored task (500 million at the capacity profile); the window keeps about 35 million.
-* `authz_scope` works only once ToolKit exposes a stable serialized form of the compiled access scope. Until then it is rejected.
+* There is no scope derived from the caller's compiled access scope: at create time it only describes the right to create the type in the queue, not the caller's rights on the data, so it could merge callers who see different data. A type whose result depends on the caller uses `subject`, or puts the role or group into `key_fields`.
 * Supersession needs the `cancel` permission on the replaced task, and supersede-enabled types cannot accept non-cancellable tasks.
 * The `dedup` and `supersede` traits must be validated against the input schema when the engine first resolves the type. An invalid policy makes the type non-creatable.
 

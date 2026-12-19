@@ -62,11 +62,10 @@
             "maxItems": 16
           },
           "scope": {
-            "description": "Whose tasks may collide: 'subject' (default; the creating subject), 'authz_scope' (callers whose PDP-compiled access scope is identical; NOT AVAILABLE YET — the engine rejects a type that declares it until ToolKit confirms a stable serialized form of AccessScope, PRD §11 Assumptions), or 'tenant' (all callers of the owning tenant — must be declared explicitly, never a default). owner_tenant_id is always part of the identity, so identities never cross tenants.",
+            "description": "Whose tasks may collide: 'subject' (default; the creating subject) or 'tenant' (all callers of the owning tenant — must be declared explicitly, never a default). A type whose result depends on the caller uses 'subject' or puts the relevant role or group into key_fields. owner_tenant_id is always part of the identity, so identities never cross tenants.",
             "type": "string",
             "enum": [
               "subject",
-              "authz_scope",
               "tenant"
             ],
             "default": "subject"
