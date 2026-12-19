@@ -59,6 +59,7 @@ jobs:
     outputs:
       rust:   ${{ steps.filter.outputs.rust }}
       fips:   ${{ steps.filter.outputs.fips }}
+      fips_consumers: ${{ steps.filter.outputs.fips_consumers }}
       magika: ${{ steps.filter.outputs.magika }}
       onnx_embedding: ${{ steps.filter.outputs.onnx_embedding }}
       graph_storage: ${{ steps.filter.outputs.graph_storage }}
@@ -119,15 +120,26 @@ jobs:
               # sidecar configuration", "Test native FIPS consumers"): without
               # them a change here plus Cargo.lock loses the macOS lane, and a
               # source-only change skips FIPS entirely. signed_url/ and
-              # content/hash.rs (with hash_mode_tests.rs) use the native crypto
-              # provider; their tests run via `--lib`.
+              # content/hash.rs and content/hash_mode.rs (with hash_tests.rs and
+              # hash_mode_tests.rs) use the native crypto provider; their tests
+              # run via `--lib`. Other file-storage sources are `fips_consumers`.
               - 'gears/file-storage/file-storage/Cargo.toml'
               - 'gears/file-storage/file-storage/src/bin/**'
               - 'gears/file-storage/file-storage/src/infra/signed_url/**'
               - 'gears/file-storage/file-storage/src/infra/content/hash.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_mode.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_tests.rs'
               - 'gears/file-storage/file-storage/src/infra/content/hash_mode_tests.rs'
               - 'gears/credstore/credstore/Cargo.toml'
               - 'gears/credstore/credstore/src/domain/secret/fence.rs'
+            # Any file-storage source: test-fips runs the crate's whole `--lib`
+            # under `toolkit/fips`, and SHA-256 / signed-URL callers sit all over
+            # the crate (domain/, infra/backend/, bin/). Matched alone, it runs
+            # only the Linux leg and only the file-storage commands: no macOS
+            # runner (scarce), no `make test-fips`. The nightly macOS FIPS run of
+            # file-storage is tracked separately.
+            fips_consumers:
+              - 'gears/file-storage/file-storage/src/**/*.rs'
             magika:
               - 'gears/file-parser/**'
             onnx_embedding:
@@ -656,6 +668,7 @@ jobs:
       !cancelled()
       && (needs.changes.result != 'success'
       || needs.changes.outputs.fips == 'true'
+      || needs.changes.outputs.fips_consumers == 'true'
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
@@ -668,14 +681,30 @@ jobs:
         # macOS runners are scarce and the lane found no macOS-only failure in
         # PRs where only `deps`/`ci` matched (gears-rust#6540). Push to main,
         # workflow_dispatch and a failed `changes` job keep all three OSes.
+        # Only `fips_consumers` matched (a PR or a push): the Linux leg alone.
         os: >-
           ${{ fromJSON(
-                (github.event_name != 'pull_request'
-                 || needs.changes.result != 'success'
-                 || needs.changes.outputs.fips == 'true')
+                (needs.changes.result != 'success'
+                 || github.event_name == 'workflow_dispatch'
+                 || needs.changes.outputs.fips == 'true'
+                 || (github.event_name != 'pull_request'
+                     && (needs.changes.outputs.deps == 'true'
+                         || needs.changes.outputs.ci == 'true')))
                 && '["ubuntu-latest","macos-latest","windows-latest"]'
-                || '["ubuntu-latest","windows-latest"]') }}
+                || (needs.changes.outputs.deps == 'true'
+                    || needs.changes.outputs.ci == 'true')
+                && '["ubuntu-latest","windows-latest"]'
+                || '["ubuntu-latest"]') }}
     env:
+      # `consumers`: only `fips_consumers` matched. Then the job runs just the
+      # file-storage commands; everything else keeps the full set.
+      FIPS_SCOPE: >-
+        ${{ (needs.changes.result != 'success'
+             || github.event_name == 'workflow_dispatch'
+             || needs.changes.outputs.fips == 'true'
+             || needs.changes.outputs.deps == 'true'
+             || needs.changes.outputs.ci == 'true')
+            && 'full' || 'consumers' }}
       RUSTFLAGS: "-C debuginfo=0"
       # macos-latest is macOS 26, which has no corecrypto FIPS certificate yet
       # and is not in SUPPORTED_OE_MACOS_MAJOR. Remove when it is (#5676).
@@ -779,7 +808,7 @@ jobs:
       # Linux: aws-lc-fips path via the existing make target
       # (cf-gears-toolkit + cf-gears-toolkit-http, bootstrap + fips).
       - name: FIPS tests (Linux / aws-lc-fips)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.FIPS_SCOPE == 'full'
         shell: bash
         run: make test-fips
 
@@ -815,7 +844,9 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p cf-gears-file-storage --features toolkit/fips --lib --bin sidecar
-          cargo test --locked -p cf-gears-credstore --features toolkit-security/fips --lib domain::secret::fence
+          if [ "$FIPS_SCOPE" = full ]; then
+            cargo test --locked -p cf-gears-credstore --features toolkit-security/fips --lib domain::secret::fence
+          fi
 
   # The gear's whole suite against a real PostgreSQL with pgvector, and its
   # own coverage floor, in one pass.
