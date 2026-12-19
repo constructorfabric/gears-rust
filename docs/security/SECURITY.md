@@ -681,6 +681,7 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 - **ISO 29148 alignment** — global guidelines reference `guidelines/SECURITY.md` for security policies and threat models
 - **Testing strategy** — 90%+ code coverage target with explicit security testing category (unit, integration, e2e, security, performance)
 - **Git/PR record** — all changes flow through PRs with review and immutable merge/audit trail
+- **Security metrics** — the metric definitions, the dated readings and the improvement record are kept in [security-metrics.md](security-metrics.md)
 
 ## 14. Repository Scaffolding — Gears CLI
 
