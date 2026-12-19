@@ -31,7 +31,7 @@
               "format": "uuid"
             },
             "resource_refs": {
-              "description": "The task's resource references (PRD cpt-cf-task-engine-fr-resource-refs), carried on task-scoped events so consumers can route per resource without a read-back.",
+              "description": "The task's resource references, carried on task-scoped events so consumers can route per resource without a read-back.",
               "type": "array",
               "items": {
                 "type": "object",
@@ -48,7 +48,7 @@
                     "maxLength": 1024
                   },
                   "verified": {
-                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource (PRD cpt-cf-task-engine-fr-resource-refs). False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
+                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource. False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
                     "type": "boolean"
                   }
                 },
@@ -70,7 +70,7 @@
               "minimum": 0
             },
             "reason": {
-              "description": "Set only when the task re-entered the queue by an explicit action: `released` (worker voluntary release, PRD §5.6) or `reenqueued` (admin re-enqueue of a dead-lettered or failed task, PRD §5.8). Absent otherwise.",
+              "description": "Set only when the task re-entered the queue by an explicit action: `released` (worker voluntary release) or `reenqueued` (admin re-enqueue of a dead-lettered or failed task). Absent otherwise.",
               "type": "string",
               "enum": [
                 "released",

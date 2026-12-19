@@ -361,20 +361,29 @@ A task that holds no lease (not `claimed` or `running`) has no worker to ask, so
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-pause`
 
-The owner of a task **MUST** be able to **pause** an unfinished task, so that no new run of it starts, without cancelling it, and later **resume** it. The owner is the subject that created the task (`created_by`, a user or an API client) or the task's owner subject (`owner_id`). An administrator of the task's tenant **MUST** be able to do the same. While a task is paused:
+The owner of a task **MUST** be able to **pause** a task that has not ended, and later **resume** it. A paused task does not start again until it is resumed. Pausing does not cancel the task. The owner is the subject that created the task (`created_by`, a user or an API client) or the owner subject of the task (`owner_id`). An administrator of the task's tenant **MUST** be able to pause and resume it too.
 
-- a `queued` task moves to `paused` and is never claimed. Any move that would make a paused task `queued` — `run_after` reached, unblock, wait resume, retry, release, or lease-expiry requeue — makes it `paused` instead;
-- a `claimed` or `running` task keeps its lease and may finish. Its worker sees `pause_requested` on the heartbeat and **MAY** release the task, with a checkpoint, to stop sooner. A pause never takes a task from its worker; cancellation does that;
-- the queue timeout does not run; lifetime, SLA, and wait timeouts do;
-- cancellation, supersession, and retention work as for any unfinished task. A task that ends loses its pause.
+While a task is paused:
 
-Resuming clears the pause. A `paused` task returns to `queued`, keeping its priority and age, and a leased task no longer reports `pause_requested`. Pause and resume take an optional `reason`. Repeating either changes nothing. Each is recorded with its actor as a `taskPaused` or `taskUnpaused` event. Both reach the task's unfinished descendants (§5.9), and a child created while its parent is paused starts paused.
+- A `queued` task moves to the `paused` state. No worker can claim it. If the engine would move a paused task to `queued` (for example when `run_after` is reached, a wait ends, a retry delay ends, or a worker releases it), the task goes to `paused` instead.
+- A `claimed` or `running` task keeps its lease and can finish. The worker sees `pause_requested` in the heartbeat response. The worker **MAY** release the task early, with a checkpoint. A pause never takes a task away from its worker; only cancellation does that.
+- The queue timeout stops. The lifetime timeout, the SLA deadline, and wait timeouts keep running.
+- The task can still be cancelled or superseded, and retention applies as usual. When the task ends, the pause ends too.
 
-**Capacity**: a paused task counts against the deferred limit (§5.2). Pausing a `queued` task **MAY** therefore be refused (`429`, `QUEUE_DEPTH_LIMIT`, `deferred`), and then nothing changes. A resume, and an engine move into `paused`, is never refused.
+Resume removes the pause. A `paused` task goes back to `queued` with the same priority and age as before. A leased task stops showing `pause_requested`.
 
-**Authorization**: pause and resume need the task action `pause` (§5.11), which grants nothing else; `cancel`, `update`, `claim`, and `admin` do not include it. The engine **MUST NOT** hard-code who an owner or administrator is. It sends `created_by` and `owner_id` to the PDP with the request and applies the returned constraints to the change, so the PDP decides. A policy for owners grants `pause` with a constraint of `created_by` or `owner_id` equal to the caller. A policy for tenant administrators grants it with no subject constraint, inside the tenant scope (§5.11 Tenant Scoping). A caller that may read the task but lacks `pause` gets `403`; a caller that may not read it gets `404`. A lease gives no right to pause.
+Pause and resume accept an optional `reason`. Calling pause on a paused task, or resume on a task that is not paused, changes nothing. The engine records each pause and resume, with the subject who did it, as a `taskPaused` or `taskUnpaused` event. Pause and resume also apply to the unfinished child tasks (§5.9). A child created while its parent is paused starts paused.
 
-- **Rationale**: Whoever submitted a long job must be able to stop it from taking new work and continue later, without losing progress or recreating it. A queue hold (§5.2) stops the whole queue for every tenant, and only the worker can set a wait (§5.4). A dedicated action lets owners hold this control without the right to cancel or administer other tasks. Keeping leases and limits as they are reuses the queue-hold rules.
+**Capacity**: a paused task counts toward the deferred limit (§5.2). So pausing a `queued` task **MAY** fail with `429` (`QUEUE_DEPTH_LIMIT`, `deferred`); then nothing changes. Resume never fails because of limits, and neither does an engine move into `paused`.
+
+**Authorization**: pause and resume need the task action `pause` (§5.11). This action allows nothing else. The actions `cancel`, `update`, `claim`, and `admin` do not include it. The engine **MUST NOT** decide by itself who is an owner or an administrator. It sends `created_by` and `owner_id` to the PDP and applies the constraints that the PDP returns. The PDP policies decide:
+
+- For owners, a policy allows `pause` only when `created_by` or `owner_id` equals the caller.
+- For tenant administrators, a policy allows `pause` for every task in the tenant (§5.11 Tenant Scoping).
+
+A caller that can read the task but does not have `pause` gets `403`. A caller that cannot read the task gets `404`. Holding a lease does not give the right to pause.
+
+- **Rationale**: A user or API client that started a long job needs to stop it from taking new work and continue it later, without losing progress and without creating it again. A queue hold (§5.2) stops a whole queue for all tenants, and only the worker can set a wait (§5.4). A separate `pause` action lets owners control their own tasks without the right to cancel or manage other tasks.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
 
 #### Tags and Classification
@@ -521,7 +530,7 @@ An administrator **MUST** be able to **hold** a queue, so no new work of that qu
 
 Holding and releasing need the queue `configure` action (§5.11), take a `reason`, apply on every engine node within a short refresh interval (a claim already in progress on another node may still complete), are shown by queue introspection (held, since when, by whom, why, until when), and are recorded as `queueHeld` and `queueReleased` events. A hold deliberately blocks the head of its queue; the "no head-of-line blocking" rule of §5.2 is about limits.
 
-- **Rationale**: During an incident or maintenance, operators need to stop work from starting without cancelling it. Queue-level pause is standard in job systems (BullMQ, Sidekiq, Hatchet). API consumers cannot park single tasks (§5.4); the hold stops a whole queue, and Task Pause (§5.1) stops one task.
+- **Rationale**: During an incident or maintenance, operators need to stop work from starting without cancelling it. Queue-level pause is standard in job systems (BullMQ, Sidekiq, Hatchet). API consumers cannot park single tasks (§5.4); a hold stops a whole queue, and Task Pause (§5.1) stops one task.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
 
 #### Queue Introspection
@@ -1568,7 +1577,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Per-tenant queue depth limits are never exceeded at admission under concurrent creates, the queue-wide and domain-wide limits are exceeded by at most one sampling interval of admissions, and no tenant ever has more than `tenant_max_deferred_tasks` deferred tasks (including `waiting`); a full limit returns `429` (`QUEUE_DEPTH_LIMIT`) with `Retry-After` and shows no other tenant's usage; replays and requeues are never refused
 - [ ] A type with a derived dedup identity accepts creates with or without a key (a sent key has no effect on the identity), answers a duplicate with `409`, and gives different subjects under `subject` scope independent tasks
 - [ ] Supersession: a newer order value cancels the in-flight task (result `superseded`, `superseded_by` set, capacity freed) atomically with the new insert; an equal value is a replay; a lower value is rejected `STALE_ORDER`, even after the newer task finished; a caller without `cancel` on the old task gets `403` and nothing changes
-- [ ] A paused task is never claimed, keeps its priority and age when resumed, and a leased task keeps its lease and reports `pause_requested`; the creator, the owner subject, and a tenant administrator can pause and resume it, and another subject of the tenant without `pause` cannot (`403`, or `404` without `read`)
+- [ ] No worker can claim a paused task. A resumed task keeps its priority and age. A leased task keeps its lease and shows `pause_requested`. The creator, the owner subject, and a tenant administrator can pause and resume a task; another subject of the tenant without `pause` gets `403` (or `404` without `read`)
 - [ ] Tenant A cannot see or change tenant B's tasks
 - [ ] Every permission boundary is enforced through PDP decisions
 - [ ] Bulk operations authorize each task and return per-task outcomes

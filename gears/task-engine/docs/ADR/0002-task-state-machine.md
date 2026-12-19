@@ -133,7 +133,7 @@ exception:    dead_lettered | failed --> queued (admin re-enqueue)
 release:      claimed | running --> queued | scheduled (worker gives the task back)
 ```
 
-Amended by [ADR-0018](0018-task-pause.md): an eleventh, non-terminal state `paused` holds a task its owner paused instead of `queued`.
+Changed by [ADR-0018](0018-task-pause.md): a new state `paused` (not terminal) holds a paused task that would otherwise be `queued`.
 
 The full diagram and the per-transition side effects are in DESIGN §3.1 Task State Machine and the State Transition Table.
 

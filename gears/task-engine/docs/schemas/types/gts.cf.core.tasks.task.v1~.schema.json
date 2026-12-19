@@ -1,12 +1,12 @@
 {
   "$id": "gts://gts.cf.core.tasks.task.v1~",
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Task type base. Abstract: concrete task types are derived at runtime by consuming gears (not shipped here) and determine the input/output payload contracts. The engine stores base task fields (state, priority, queue, owner, assignment, timestamps) in indexed relational columns and the GTS-typed extension data (input, context, output) as compressed binary blobs (ADR-0006) — new task types never require DDL changes (PRD cpt-cf-task-engine-fr-gts-task-type). A derived type MAY declare concurrency limits, a derived dedup identity with optional supersession, progress settings, and type defaults (default_queue, timeouts, retry_policy, retention_days) via traits (x-gts-traits-schema). Type defaults resolve as: task creation request, then this trait, then the queue's effective value (PRD cpt-cf-task-engine-fr-gts-task-type, Type defaults resolution). Trait keys use snake_case per platform GTS convention; the engine validates the dedup/supersede traits against the type's input schema when it first resolves the type (DESIGN cpt-cf-task-engine-design-gts-types).",
+  "description": "Task type base. Abstract: concrete task types are derived at runtime by consuming gears (not shipped here) and determine the input/output payload contracts. The engine stores base task fields (state, priority, queue, owner, assignment, timestamps) in indexed relational columns and the GTS-typed extension data (input, context, output) as compressed binary blobs — new task types never require DDL changes. A derived type MAY declare concurrency limits, a derived dedup identity with optional supersession, progress settings, and type defaults (default_queue, timeouts, retry_policy, retention_days) via traits (x-gts-traits-schema). Type defaults resolve as: task creation request, then this trait, then the queue's effective value. Trait keys use snake_case per platform GTS convention; the engine validates the dedup/supersede traits against the type's input schema when it first resolves the type.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "input": {
-      "description": "Validated task input payload. Derived task types narrow this with their own JSON Schema; the engine validates a task's input against the resolved schema at creation when one is registered (PRD cpt-cf-task-engine-fr-structured-io).",
+      "description": "Validated task input payload. Derived task types narrow this with their own JSON Schema; the engine validates a task's input against the resolved schema at creation when one is registered.",
       "type": "object",
       "additionalProperties": true
     },
@@ -37,7 +37,7 @@
     "additionalProperties": false,
     "properties": {
       "global_concurrency_limit": {
-        "description": "Maximum number of simultaneously executing (claimed + running) tasks of this type across all tenants. 0 or absent means unlimited. Overridable in config by GTS task-type pattern (PRD cpt-cf-task-engine-fr-type-concurrency, cpt-cf-task-engine-fr-concurrency-overrides).",
+        "description": "Maximum number of simultaneously executing (claimed + running) tasks of this type across all tenants. 0 or absent means unlimited. Overridable in config by GTS task-type pattern.",
         "type": "integer",
         "minimum": 0
       },
@@ -47,7 +47,7 @@
         "minimum": 0
       },
       "dedup": {
-        "description": "Derived dedup identity: makes the engine compute a task's identity from the work itself rather than from a caller-supplied Idempotency-Key (PRD cpt-cf-task-engine-fr-derived-dedup). Validated against the type's input schema on first resolution; an invalid policy makes the type non-creatable (fail closed).",
+        "description": "Derived dedup identity: makes the engine compute a task's identity from the work itself rather than from a caller-supplied Idempotency-Key. Validated against the type's input schema on first resolution; an invalid policy makes the type non-creatable (fail closed).",
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -85,7 +85,7 @@
         ]
       },
       "supersede": {
-        "description": "Optional supersession policy; only valid on a type that also declares dedup (PRD cpt-cf-task-engine-fr-task-supersede). Newer order wins, equal is a replay, older is stale. A supersede-enabled type MUST NOT accept tasks with cancellable=false.",
+        "description": "Optional supersession policy; only valid on a type that also declares dedup. Newer order wins, equal is a replay, older is stale. A supersede-enabled type MUST NOT accept tasks with cancellable=false.",
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -109,7 +109,7 @@
         ]
       },
       "authority": {
-        "description": "Creator authority (PRD cpt-cf-task-engine-fr-worker-principals, Creator authority; DESIGN cpt-cf-task-engine-design-creator-authority). Workers act as themselves, so this trait states whose rights bound what they do for a task. 'creator_verified' (default): at creation the engine asks the PDP, with the creator's own security context and the task's owner tenant, whether each check's action is allowed on each referenced resource; a denial, an unreachable PDP, or a result the engine cannot fully evaluate rejects the create. Checked resource references are stored and published as verified. 'worker': the work uses only the worker's authority; allowed only for platform-owned types (a tenant-owned type declaring it cannot be created). Absent means 'creator_verified' with no checks: nothing is verified and every resource reference is stored with verified = false.",
+        "description": "Creator authority. Workers act as themselves, so this trait states whose rights bound what they do for a task. 'creator_verified' (default): at creation the engine asks the PDP, with the creator's own security context and the task's owner tenant, whether each check's action is allowed on each referenced resource; a denial, an unreachable PDP, or a result the engine cannot fully evaluate rejects the create. Checked resource references are stored and published as verified. 'worker': the work uses only the worker's authority; allowed only for platform-owned types (a tenant-owned type declaring it cannot be created). Absent means 'creator_verified' with no checks: nothing is verified and every resource reference is stored with verified = false.",
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -157,7 +157,7 @@
         }
       },
       "license": {
-        "description": "License requirement (PRD cpt-cf-task-engine-fr-type-license; DESIGN cpt-cf-task-engine-design-type-license). The engine asks the License Resolver, before every create and re-enqueue of a task of this type, whether the resource is granted; not granted rejects the request with 403 LICENSE_FEATURE_REQUIRED, an unavailable resolver with 503. Not checked on claim, retry, resume, or completion. Absent means no license check.",
+        "description": "License requirement. The engine asks the License Resolver, before every create and re-enqueue of a task of this type, whether the resource is granted; not granted rejects the request with 403 LICENSE_FEATURE_REQUIRED, an unavailable resolver with 503. Not checked on claim, retry, resume, or completion. Absent means no license check.",
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -187,7 +187,7 @@
         ]
       },
       "progress_events": {
-        "description": "Progress event mode for tasks of this type (PRD cpt-cf-task-engine-fr-progress-events): 'none' (default), 'milestones' (event only when milestone/current_stage changed), or 'all' (event when any progress dimension changed). Overridable in config by task-type pattern; config override > queue override > this trait > queue registration > global default.",
+        "description": "Progress event mode for tasks of this type: 'none' (default), 'milestones' (event only when milestone/current_stage changed), or 'all' (event when any progress dimension changed). Overridable in config by task-type pattern; config override > queue override > this trait > queue registration > global default.",
         "type": "string",
         "enum": [
           "none",
@@ -201,7 +201,7 @@
         "minimum": 1
       },
       "default_queue": {
-        "description": "Queue for tasks of this type when the creation request names none. Absent means the 'default' queue. MUST reference a queue of kind 'dispatch' that accepts the type (accepted_types) and, if a task-domain type rule matches the type, is routed to that domain (otherwise creates without a queue are rejected TASK_DOMAIN_MISMATCH); a tenant-owned type MUST NOT name an 'operated_by: platform' queue (checked by the engine when it resolves the type, PRD cpt-cf-task-engine-fr-type-trust).",
+        "description": "Queue for tasks of this type when the creation request names none. Absent means the 'default' queue. MUST reference a queue of kind 'dispatch' that accepts the type (accepted_types) and, if a task-domain type rule matches the type, is routed to that domain (otherwise creates without a queue are rejected TASK_DOMAIN_MISMATCH); a tenant-owned type MUST NOT name an 'operated_by: platform' queue (checked by the engine when it resolves the type).",
         "type": "string",
         "x-gts-instance-ref": "gts.cf.core.tasks.queue.v1~"
       },
@@ -229,7 +229,7 @@
             "default": null
           },
           "execution_timeout_secs": {
-            "description": "Maximum running time per attempt (execution_deadline, re-armed on each start so time spent waiting is never counted). Terminal, task-attributed, never retried. Every task has an execution timeout: null/absent here falls through to the next level (task request, then type trait, then queue) and finally to the engine default default_execution_timeout_secs; it never means 'no limit'. Values above the engine trust limit (trust_limits max_execution_timeout_secs, tighter for tenant-owned types) make the type non-creatable or the queue refuse new tasks (PRD cpt-cf-task-engine-fr-timeouts, cpt-cf-task-engine-fr-type-trust).",
+            "description": "Maximum running time per attempt (execution_deadline, re-armed on each start so time spent waiting is never counted). Terminal, task-attributed, never retried. Every task has an execution timeout: null/absent here falls through to the next level (task request, then type trait, then queue) and finally to the engine default default_execution_timeout_secs; it never means 'no limit'. Values above the engine trust limit (trust_limits max_execution_timeout_secs, tighter for tenant-owned types) make the type non-creatable or the queue refuse new tasks.",
             "type": [
               "integer",
               "null"
@@ -293,7 +293,7 @@
             "minimum": 0
           },
           "jitter_factor": {
-            "description": "Fractional jitter (0.0-1.0) to de-synchronize retries. Jitter only shortens a wait: each wait is drawn from [d * (1 - jitter_factor), d], where d is the capped backoff, so it never exceeds max_interval_secs. 1.0 gives full jitter (PRD cpt-cf-task-engine-fr-retry, Backoff).",
+            "description": "Fractional jitter (0.0-1.0) to de-synchronize retries. Jitter only shortens a wait: each wait is drawn from [d * (1 - jitter_factor), d], where d is the capped backoff, so it never exceeds max_interval_secs. 1.0 gives full jitter.",
             "type": "number",
             "minimum": 0,
             "maximum": 1,
@@ -316,7 +316,7 @@
         ]
       },
       "retention_days": {
-        "description": "Retention for terminal tasks of this type, measured from the terminal time (PRD cpt-cf-task-engine-fr-retention). Precedence: tenant policy > matching config type pattern > this trait > global default.",
+        "description": "Retention for terminal tasks of this type, measured from the terminal time. Precedence: tenant policy > matching config type pattern > this trait > global default.",
         "type": "integer",
         "minimum": 1
       }

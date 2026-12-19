@@ -31,7 +31,7 @@
               "format": "uuid"
             },
             "resource_refs": {
-              "description": "The task's resource references (PRD cpt-cf-task-engine-fr-resource-refs), carried on task-scoped events so consumers can route per resource without a read-back.",
+              "description": "The task's resource references, carried on task-scoped events so consumers can route per resource without a read-back.",
               "type": "array",
               "items": {
                 "type": "object",
@@ -48,7 +48,7 @@
                     "maxLength": 1024
                   },
                   "verified": {
-                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource (PRD cpt-cf-task-engine-fr-resource-refs). False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
+                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource. False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
                     "type": "boolean"
                   }
                 },
@@ -94,7 +94,7 @@
               "default": null
             },
             "parked": {
-              "description": "`false` when the group was armed and the task keeps running (PRD §5.4 Arm before acting); `true` when the task was parked.",
+              "description": "`false` when the group was armed and the task keeps running; `true` when the task was parked.",
               "type": "boolean",
               "default": true
             }

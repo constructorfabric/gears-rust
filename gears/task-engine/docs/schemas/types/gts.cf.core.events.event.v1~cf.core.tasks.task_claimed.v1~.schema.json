@@ -31,7 +31,7 @@
               "format": "uuid"
             },
             "resource_refs": {
-              "description": "The task's resource references (PRD cpt-cf-task-engine-fr-resource-refs), carried on task-scoped events so consumers can route per resource without a read-back.",
+              "description": "The task's resource references, carried on task-scoped events so consumers can route per resource without a read-back.",
               "type": "array",
               "items": {
                 "type": "object",
@@ -48,7 +48,7 @@
                     "maxLength": 1024
                   },
                   "verified": {
-                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource (PRD cpt-cf-task-engine-fr-resource-refs). False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
+                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource. False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
                     "type": "boolean"
                   }
                 },
@@ -70,7 +70,7 @@
               "maxLength": 256
             },
             "assignee": {
-              "description": "Worker that claimed the task (`worker_id`). Worker ID sent by the worker on claim (PRD §5.6 Worker identity). Together with the subject field it forms the worker identity.",
+              "description": "Worker that claimed the task (`worker_id`). Worker ID sent by the worker on claim. Together with the subject field it forms the worker identity.",
               "type": "string",
               "pattern": "^[A-Za-z0-9._:-]{1,128}$"
             },
@@ -85,7 +85,7 @@
               "minimum": 1
             },
             "lease_until": {
-              "description": "Lease expiry at claim time: the worker session's lease_until right after the claim renewed it (ADR-0017). Later heartbeats renew the session, not this value.",
+              "description": "Lease expiry at claim time: the worker session's lease_until right after the claim renewed it. Later heartbeats renew the session, not this value.",
               "type": "string",
               "format": "date-time"
             }

@@ -1,7 +1,7 @@
 {
   "$id": "gts://gts.cf.core.events.event.v1~cf.core.tasks.worker_blacklisted.v1~",
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Task Engine lifecycle event type 'workerBlacklisted'. Published when a worker is blacklisted on a queue after crossing the consecutive-failure threshold (PRD cpt-cf-task-engine-fr-worker-blacklist). Subject is the queue the worker is blacklisted on (subject_type gts.cf.core.tasks.queue.v1~); the worker identity (`subject_id`, `worker_id`) is carried in data.worker_subject and data.worker. Derived from the Event Broker base event type; routed to the task_events topic and partitioned by subject (the queue ID) for per-queue ordering.",
+  "description": "Task Engine lifecycle event type 'workerBlacklisted'. Published when a worker is blacklisted on a queue after crossing the consecutive-failure threshold. Subject is the queue the worker is blacklisted on (subject_type gts.cf.core.tasks.queue.v1~); the worker identity (`subject_id`, `worker_id`) is carried in data.worker_subject and data.worker. Derived from the Event Broker base event type; routed to the task_events topic and partitioned by subject (the queue ID) for per-queue ordering.",
   "x-gts-traits": {
     "topic": "gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1",
     "partition_key": "/subject",
@@ -26,7 +26,7 @@
           "additionalProperties": false,
           "properties": {
             "worker": {
-              "description": "Blacklisted worker (`worker_id`). Worker ID sent by the worker on claim (PRD §5.6 Worker identity). Together with the subject field it forms the worker identity.",
+              "description": "Blacklisted worker (`worker_id`). Worker ID sent by the worker on claim. Together with the subject field it forms the worker identity.",
               "type": "string",
               "pattern": "^[A-Za-z0-9._:-]{1,128}$"
             },
