@@ -52,7 +52,7 @@ This changes ADR-0002: the state machine now has eleven states. `paused` is a ne
 ### Consequences
 
 * The claim path does not change, because it reads only `state_code = queued`.
-* `paused` counts toward the deferred limit, like `scheduled`, `blocked`, and `waiting`. Pausing a `queued` task is an admission and can fail with `429` when the limit is full. Resume, and engine moves into `paused`, never fail.
+* `paused` counts toward the deferred limit, like `scheduled`, `blocked`, and `waiting`. Pausing a `queued` task is an admission and can fail with `429` when the limit is full. Resume, and engine moves into `paused` (including each step of a pause cascade to children, which moves a `queued` child to `paused`), never fail.
 * An owner-only policy needs a PDP plugin that can check subject constraints. With the bundled plugins, which check only the tenant, every holder of `pause` can pause any task in the tenant.
 * A client that does not know `paused` shows it as `Unknown` (enum evolution, PRD §5.12).
 
