@@ -315,14 +315,16 @@ On startup, a domain or platform gear:
 2. compares canonical authored content locally;
 3. before publisher ordering, skips equal definitions and omits the POST when nothing remains;
 4. submits candidates with preconditions derived from the read, including equal definitions for platform publication once publisher ordering is enabled;
-5. polls the operation and checks each required outcome before application initialization;
+5. polls the operation and checks every item outcome, including any blocked dependents, before declaring readiness;
 6. performs a fresh read and a new reconciliation cycle after a precondition failure or a dependency-not-yet-registered failure.
 
-A lower publisher version fails the item with `superseded` and leaves the newer publication intact. A fresh read confirming that the entity remains `ACTIVE` satisfies the startup requirement with a warning. A deleted, missing or unverified entity cannot satisfy it. This distinction applies to both the registry's own seeds and application publication.
+A lower publisher version fails the item with `superseded` and leaves the newer publication intact. A fresh read confirming that the entity remains `ACTIVE` satisfies the startup requirement with a warning. A deleted, missing or unverified entity cannot satisfy it.
+
+For both inline registry seeds and application manifests, verify every `superseded` identifier without the cache before deciding whether to stop. If a superseded dependency blocked another candidate, preserve the candidate’s original `blocked_by_dependency` result. Reconcile only the blocked candidates in dependency order, using fresh preconditions and a new idempotency key per submission. Omit verified dependencies so the worker uses their committed versions. Each dependent must independently pass the same startup checks within the original deadline.
 
 Types Registry becomes ready when its own storage, workers and seeds are ready. It does not know how many registrants exist, wait for a staged set, or coordinate readiness across gears.
 
-The SDK provides this workflow as a convenience helper while retaining lower-level batch-get, submit, and get-operation methods. A helper invocation generates one key and reuses it across transport retries and polling. Crash-resumable callers may persist and supply the key.
+The SDK provides this workflow as a convenience helper while retaining lower-level batch-get, submit, and get-operation methods. The helper generates a new idempotency key for each new batch submission, reuses it for retries of that submission and polls the accepted operation by UUID. Callers that need to resume after a crash can persist their own key and use the lower-level methods.
 
 ### Control-plane records are registry entities with built-in validators
 
@@ -371,7 +373,7 @@ This decision is confirmed when:
 * concurrent first-family admission leaves exactly one owner;
 * the retention sweep removes a terminal operation exactly when no revision reaches any of its items, which is exercised on a successful deletion and a successful dry run — both of which carry `succeeded` items and no revision — as well as on an operation in which nothing succeeded;
 * before publisher ordering, a gear with current definitions performs only the batch read and reports `UpToDate`;
-* with publisher ordering, equal content is submitted for stamp confirmation. An older publisher may proceed after a fresh read confirms each superseded entity is live, with no change to the stored item outcomes;
+* with publisher ordering, equal content is submitted for stamp confirmation. Each superseded entity requires a fresh read confirming it is active. For both seeds and manifests, a dependent blocked by that entity must pass a separate reconciliation before startup. The original outcomes remain unchanged;
 * a gear with stale definitions submits a conditional batch and polls for the outcomes used by application preparation;
 * Types Registry reaches ready state before any domain gear registers definitions;
 * tenant-scoped control-plane registration is rejected and Source Claim invariants are enforced without P2 hooks;

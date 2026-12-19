@@ -643,7 +643,7 @@ There is no override of `publisher_version`. Reverting content takes a newer rel
 
 **Registry startup after publisher ordering is enabled.** The same rule covers the registry's control-plane types, ToolKit base types and configured entities. A lower version leaves the item `failed` with reason `superseded`, even for identical content. Before publishing either API, the registry re-reads each such seed from current managed storage through its local client, bypassing the cache. A confirmed `ACTIVE` entity satisfies that seed's startup requirement with a warning and a metric recording the stored and offered versions. The older replica leaves the newer content and stamp intact. Compatibility with the older reader remains a release requirement.
 
-A missing or `DELETED` seed fails startup. If verification fails transiently, retry only the read within the original seed deadline. Cancellation, expiry without confirmation, publisher mismatch and other terminal seed failures keep both APIs unpublished. This rule applies to restarts during a rollout and rollbacks between releases that implement publisher ordering.
+For blocked seeds, follow the [dependent recovery procedure](#inventory-and-startup-reconciliation) through the same local client before publishing either API. A missing or `DELETED` superseded seed fails startup. If verification fails transiently, retry only the read within the original seed deadline. Cancellation, expiry without confirmation, publisher mismatch and other permanent seed failures keep both APIs unpublished. This rule applies to restarts during a rollout and rollbacks between releases that implement publisher ordering.
 
 The stamp is declared, not attested; it coordinates cooperating publishers and grants no authority. P1 binds names through a deployment allow-list over the full validated `PlatformIdentity`; `peer_name()` loses service-account namespace. Unauthorized names are refused before acceptance; one identity may host several publishers, and SPIFFE can attest versions. Pre-stamp rows (empty version, placeholder name) remain **unclaimed** until successful publication or confirmation, without inferring ownership from GTS namespaces. Every database writer must check the stamp.
 
@@ -711,7 +711,7 @@ Grouping the whole DNF inside the tenant branch preserves the ancestor check eve
 
 The block is schematic over logical values; `database.sql` encodes the scope as a smallint and forces `owner_tenant_id` NULL for a global row. The chain comes from the Tenant Hierarchy Client of §3.2 — cached with `BarrierMode::Ignore`, its version in the freshness validator — and the predicate rides `idx_tr_entity_visibility` on `(ownership_scope, owner_tenant_id, lifecycle_status, gts_id)`, whose chunking that file already describes as one global range plus one range per ancestor. Lifecycle is not part of visibility: a deleted entity still resolves, carrying deleted state.
 
-Excluded, invisible and unissued keys all return `not_found`, preserving the four `EntityLookup` states. Even a 500-key `batchGet`, a batch resolution or a discovery page costs at most one registry evaluation (`cpt-cf-types-registry-nfr-lookup-latency`). Managed discovery filters before the page limit, keeping pages full. Federated results pass the same checks in memory before exposure and may yield short pages.
+When the registry permits `read`, excluded, invisible and unissued keys all return `not_found`, preserving the four `EntityLookup` states. Even a 500-key `batchGet`, a batch resolution or a discovery page costs at most one registry evaluation (`cpt-cf-types-registry-nfr-lookup-latency`). Managed discovery filters before the page limit, keeping pages full. Federated results pass the same checks in memory before exposure and may yield short pages.
 
 **Keyed reads.** An explicit registry `read` denial (`AccessDenial::Pdp`) or an empty compiled scope (`ScopeMatchesNothing`) stops access to tenant-owned entries. Skip the tenant query and discard any prefetched tenant data. Until the ADR-0009 exception is approved, the platform default for either denial is `403` for the whole request.
 
@@ -1786,7 +1786,7 @@ Exact reads return deleted entities as deleted/unavailable rather than conflatin
 
 `gts_id`, `gts_uuid`, `kind`, `lifecycle_status` and `ownership` are mandatory on every returned entity, outside `$select` — like the freshness validator below. A projection that names only `content` still identifies the entity, says whether it is a Type Schema or an Instance, carries its status, and says whether it is global — which lets a client cache serve global entities to every authenticated reader (*The client-side cache*) — so a caller selecting documents knows which of them apply and can tell a retired contract from an active one; absence is already `404`/`not_found`.
 
-A key excluded by visibility or the permitted scope is indistinguishable from an absent one. ADR-0009 proposes the same response for a registry `read` denial. Confirmed global-only lookups need no registry decision.
+On a permitted read, a key excluded by visibility or scope is indistinguishable from an absent one. ADR-0009 proposes the same response for a registry `read` denial. Confirmed global-only lookups need no registry decision.
 
 ##### Field selection
 
@@ -1920,7 +1920,7 @@ The final declaration API has one macro family at `toolkit_gts::{gts_type_schema
 
 Both hosts bind probes early, then serve system platform/anonymous routes before application preparation; tenant calls return `503` until AuthN and application routes are ready. System providers honor their advertisement opt-out. Configure `grpc_service_owners` to protect embedded application and remote names before registration; unconfigured names retain first-registration ownership until application installers are collected.
 
-After application migrations and registry-client wiring, manifests publish concurrently. Every required declaration must satisfy the publication checks below before any application `init`. A terminal rejection or deadline expiry stops started gears and returns an error for supervisor restart. Plugins bind admitted instances in `init`. Per-gear lifecycle hooks must not wait for remote services. Business bootstrap remains in `serve`; its availability gate is future work (#5547, #5562). Children spawn after parent startup and advertisement; parent publication cannot depend on an unstarted child registry unless a local provider or explicit external endpoint satisfies it.
+After application migrations and registry-client wiring, manifests publish concurrently. Every required declaration must satisfy the publication checks below before any application `init`. A permanent rejection or deadline expiry stops started gears and returns an error for supervisor restart. Plugins bind admitted instances in `init`. Per-gear lifecycle hooks must not wait for remote services. Business bootstrap remains in `serve`; its availability gate is future work (#5547, #5562). Children spawn after parent startup and advertisement; parent publication cannot depend on an unstarted child registry unless a local provider or explicit external endpoint satisfies it.
 
 The barrier simplifies plugin binding but lets one publisher delay all application initialization. [ADR-0005](../../../../docs/arch/toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md) records this change from background publication. Directory registration and business readiness remain independent.
 
@@ -1932,11 +1932,17 @@ The barrier simplifies plugin binding but lets one publisher delay all applicati
 
 Registry control-plane/base/configured seeds remain inline in registry `init`; P0 requires every `cfg.entities` dependency to close within that seed set. Until T42 the registry can also seed the process-wide inventory linked into its own binary. This temporary path cannot collect declarations linked only into a remote consumer. The legacy and managed catalogues do not mirror subsequent writes. Full-fleet legacy removal and the real remote AM process proof remain open in T38/T41–T43. T38 also removes the temporary `SystemCapability::legacy_finalize_after_application_init` hook and its runtime dispatcher/call sites with legacy ready mode; ordinary grouped lifecycle hooks remain.
 
-**Application publication with publisher ordering (T44/T45).** Platform reconciliation submits equal content too so the registry can confirm the publisher version (§3.2). Content equality alone cannot establish that confirmation. A superseded write must never produce a journal receipt claiming that the older release published its content.
+**Publication with publisher ordering (T44/T45).** Platform reconciliation submits equal content too so the registry can confirm the publisher version (§3.2). Content equality alone cannot establish that confirmation. A superseded write must never produce a journal receipt claiming that the older release published its content.
 
 The runtime and `publish-gts` apply the same check to each required identifier. A `succeeded` or `unchanged` item satisfies the requirement. For `failed` with reason `superseded`, the publisher performs a fresh platform read of that identifier after the outcome, bypassing the SDK cache. If the entity is `ACTIVE`, emit a warning and a metric with both versions and continue preparation. Preserve the failed operation result and the newer registry state. This check establishes liveness only. The release must still support the older reader.
 
-Retry transient verification failures within the original deadline by repeating only the read. For a superseded item, a missing or `DELETED` entity fails preparation. Publisher mismatch, other terminal rejections, cancellation and expiry also fail preparation. A superseded item never counts as a successful write and cannot excuse another failed item.
+Retry transient verification failures within the original deadline by repeating only the read. For a superseded item, a missing or `DELETED` entity fails preparation. Publisher mismatch, other permanent rejections, cancellation and expiry also fail preparation.
+
+**Blocked dependents.** The runtime, `publish-gts` and inline registry seeding inspect all item outcomes before deciding whether startup can proceed. Suppose B depends on A and A fails as `superseded`. Preserve the original operation’s per-item outcomes.
+
+1. Verify A with the fresh read above. If B is itself `superseded`, verify B independently in the same way.
+2. If B failed with `blocked_by_dependency`, wait until all its prerequisites are confirmed. Read B afresh, derive its write precondition and submit B with a new idempotency key. Omit A so the worker resolves the dependency against the committed version. Never resubmit a superseded item.
+3. Poll the new operation. B needs its own `succeeded`, `unchanged` or freshly verified `superseded` outcome. Repeat in dependency order for further blocked items within the original deadline. Until every required identifier is confirmed, keep application `init` or registry API publication on hold.
 
 Omitting a previously published schema or instance does not delete it.
 
@@ -2298,7 +2304,10 @@ sequenceDiagram
     opt platform publication with superseded items
         C->>A: Fresh batch read of superseded identifiers
         A-->>C: Current lifecycle or lookup failure
-        C->>C: Require ACTIVE for each superseded item before proceeding
+        C->>C: Require ACTIVE for each superseded item
+        opt dependents blocked by verified items
+            C->>C: Reconcile blocked dependents separately and check each outcome
+        end
     end
 ```
 
