@@ -2129,9 +2129,9 @@ gears:
         max_graph_nodes: 10000            # nodes a cycle check may visit; more → 400 DEPENDENCY_GRAPH_TOO_LARGE
 
       claim_scan_limit: 32                # page size of each fifo keyset read in the claim (§4.6, ADR-0008)
-      claim_scan_rows_max: 1024           # max index rows a fifo stream reads per claim; bounds the walk past saturated scopes (§4.6)
+      claim_scan_rows_max: 1024           # max index rows ONE CLAIM reads, shared by all its fifo streams; bounds the walk past saturated scopes (§4.6)
       claim_max_queues: 16                # max distinct queues in one claim request (more → 400 invalid_argument); bounds the k-way merge (§4.6)
-      claim_candidate_budget: 256         # max round_robin tenant probes per claim (§4.6)
+      claim_candidate_budget: 256         # max round_robin "next tenant" probes ONE CLAIM makes, shared by all its queues; a probe counts whether skipped or not (§4.6)
       claim_max_batch: 32                 # max tasks per claim (max_tasks) and per coalesced claim (§4.6)
       claim_saturation_ttl_ms: 250        # how long a node remembers a full scope; cleared early by a local slotReleased (§4.6)
       claim_max_wait_secs: 50             # cap on the long-poll timeout a claim may request (larger values are clamped); below common 60 s proxy idle timeouts
@@ -2440,11 +2440,13 @@ try_claim_once(queues, want, waiters, scope):
         keyset pages of claim_scan_limit rows on ix_te_task_state_queue_dispatch
           WHERE queue_id = q AND state_code = Queued, ORDER BY (urgency_code, priority, created_at, task_id)
           .secure().scope_with(scope)
-        rows blocked by `ex` are skipped locally; at most claim_scan_rows_max index rows per claim,
-        so a saturated tenant's backlog is never walked to the end
+        rows blocked by `ex` are skipped locally; at most claim_scan_rows_max index rows per claim IN TOTAL
+        (one counter shared by every fifo stream of this claim), so a saturated tenant's backlog is never walked to the end
     .stream(q, for each round_robin q):
         one candidate per tenant in turn; u = the most urgent class with a queued task
-        while probes < claim_candidate_budget:
+        while probes < claim_candidate_budget:                              # ONE probe counter shared by every round_robin
+                                                                            # stream of this claim; each "next tenant" read counts,
+                                                                            # skipped or not
           t = TaskState::find()                                             # "next tenant" probe — SCOPED
                 .filter(queue_id = q AND state_code = Queued AND urgency_code = u AND owner_tenant_id > cursor)
                 .order_by(owner_tenant_id).limit(1)
@@ -2506,7 +2508,7 @@ try_claim_once(queues, want, waiters, scope):
 - **Order.** Each stream yields its queue's tasks in claim order straight from an index; the min-heap merge by `(urgency_code, created_at, task_id)` serves `critical` first, then the oldest candidate. Priority never enters the merge. The order is exact among claimable rows: a candidate that another in-flight claim takes is lost by the guard and replaced by the next one; if that claim rolls back, the next claim takes it. A more urgent task committed a moment later is picked up by the next claim.
 - **Limits before writes.** Concurrency rows are reserved with a guarded `+k` before any task row is written, so the limit is checked inside one `UPDATE` under the row lock and can never be exceeded, and a full scope never causes a task-row write.
 - **Throughput.** Claims that need the same counter row serialize on it for one short transaction, and claims that race for the same head row wait for the winner's commit and move on. Batch claims (up to `max_tasks` per transaction, one `+k` per row), node-local coalescing (about one claim per waiter group per node, so load grows with nodes, not with parked workers; a watcher tick wakes one claim per group instead of a herd), hot-row shards, and "limit 0 = no row" bound that cost. Whether the ToolKit also selects candidates with `SKIP LOCKED` internally is decided by the benchmark, not by the Task Engine.
-- **Cost independent of queue depth.** A `fifo` stream reads at most `claim_scan_rows_max` index rows per claim; a `round_robin` stream makes at most `claim_candidate_budget` probes and seeks past excluded tenants. Total work per claim is bounded by these limits and `claim_max_queues`, not by queue length.
+- **Cost independent of queue depth.** `claim_scan_rows_max` and `claim_candidate_budget` are budgets **per claim**, shared by all the queues the claim visits — not per queue: the `fifo` streams of one claim read at most `claim_scan_rows_max` index rows together, and its `round_robin` streams make at most `claim_candidate_budget` "next tenant" probes together (a probe is one such read, whether its tenant is then skipped or not). Total work per claim is therefore bounded by these two limits, not by queue length and not multiplied by `claim_max_queues`. A claim that uses up a budget returns what it has. The tenant cursor of a `round_robin` queue moves past every tenant a claim probes and keeps its place for the next claim on that queue, so running out of budget pauses the walk instead of restarting it, and no tenant is skipped for good.
 - **No wasted writes on saturated scopes.** Saturated scopes are excluded up front (node saturation cache), checked again with a plain read, and finally decided by the guarded reservation before anything is written. A full tenant or type costs reads only. The saturation cache can only skip work; the guarded reservation still decides.
 - **Capacity skips stay local.** A full dimension removes exactly the tasks it governs — the whole stream for `queue_global`, one (queue, tenant) pair for `queue_tenant`, one type in every queue for `type_global`. One tenant at its cap can never block the others. `fifo` queues with per-tenant limits still pay a bounded scan per claim, which is why `round_robin` is the default for multi-tenant queues.
 - **No deadlocks.** The claim follows the global order of §3.7: counter rows (sorted, each once), then task rows in ascending `task_id`, then settlement on rows it already holds, then worker sessions. Every other transaction also takes counters before task rows, so no cycle can form (ADR-0008 *Why it cannot deadlock*).
