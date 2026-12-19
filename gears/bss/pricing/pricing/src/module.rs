@@ -212,6 +212,11 @@ impl Gear for BssPricingGear {
             .register::<dyn bss_pricing_sdk::acceptance::SellabilityV1>(Arc::new(
                 crate::api::sellability::SellabilityProvider::new(commercial.clone()),
             ));
+        // D-568, D-569: the non-binding assessment shares the commercial service's rules.
+        ctx.client_hub()
+            .register::<dyn bss_pricing_sdk::assessment::PricingAssessmentV1>(Arc::new(
+                crate::api::pricing_assessment::PricingAssessmentProvider::new(commercial.clone()),
+            ));
         ctx.client_hub()
             .register::<dyn bss_pricing_sdk::acceptance::PricingAcceptanceV1>(Arc::new(
                 crate::api::pricing_acceptance::PricingAcceptanceProvider::new(commercial),
