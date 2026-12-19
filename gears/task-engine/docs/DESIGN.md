@@ -201,7 +201,7 @@ graph TB
 
 **Secure-by-default DB access**: All database access uses `SecureConn` with `AccessScope` compiled from PDP constraints. No raw database connections in handler, service, or repository code.
 
-Tenant-owned tables (`te_tasks`, `te_task_state`, `te_task_results`, `te_task_entries`, `te_wait_conditions`, `te_events`, `te_tags`, `te_resource_refs`, `te_dependencies`, `te_timers`, `te_event_inbox`, `te_dedup`, `te_supersede_heads`, `te_dependency_locks`, and the per-tenant counter tables `te_tenant_concurrency_slots`, `te_tenant_queue_backlog`, and `te_tenant_wait_counters`) derive `Scopable` with a `tenant_col`. Every **request path** (REST or SDK call made for a subject) accesses them only under the PDP-derived tenant scope.
+Tenant-owned tables (`te_tasks`, `te_task_state`, `te_task_results`, `te_task_entries`, `te_wait_conditions`, `te_events`, `te_tags`, `te_resource_refs`, `te_dependencies`, `te_timers`, `te_event_inbox`, `te_dedup`, `te_supersede_heads`, and the per-tenant counter tables `te_tenant_concurrency_slots`, `te_tenant_queue_backlog`, and `te_tenant_wait_counters`) derive `Scopable` with a `tenant_col`. Every **request path** (REST or SDK call made for a subject) accesses them only under the PDP-derived tenant scope.
 
 **Per-tenant counters are tenant-scoped** (per [`06_authn_authz_secure_orm.md` §Unrestricted entities](../../../docs/toolkit_unified_system/06_authn_authz_secure_orm.md)). Request paths write them under `scope.tenant_only()`, after the task row was authorized with the full scope in the same transaction (the mini-chat pattern). A wrong-tenant write then fails in the ORM.
 
@@ -414,6 +414,7 @@ classDiagram
         +Uuid predecessor_id
         +Uuid owner_tenant_id (same for both ends)
         +DependencyMode mode
+        +OnPredecessorFailure on_predecessor_failure (cancel | ignore)
     }
 
     class ProgressInfo {
@@ -473,8 +474,6 @@ stateDiagram-v2
     scheduled --> queued : run_after reached
     blocked --> queued : all/any predecessors complete (or last unmet one removed)
     blocked --> scheduled : unblocked while run_after is in the future
-    queued --> blocked : unmet predecessor added
-    scheduled --> blocked : unmet predecessor added
 
     queued --> claimed : worker claims
     queued --> failed : queue timeout (no DLQ)
@@ -525,9 +524,8 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | — | `queued` | Create without `run_after` | Set queue timeout timer; set lifetime timer (and SLA timer if `sla_deadline`); emit `newTask` signal |
 | — | `blocked` | Create with unmet dependencies (takes precedence over `run_after`) | Set lifetime timer (and SLA timer if `sla_deadline`) |
 | `scheduled` | `queued` | Scheduled timer fires | Delete scheduled timer; set queue timeout; emit `newTask` signal |
-| `blocked` | `queued` / `scheduled` | Dependencies satisfied, or last unmet predecessor removed; `scheduled` if `run_after` is in the future | `queued`: set queue timeout, emit `newTask` signal; `scheduled`: set scheduled timer |
-| `queued` / `scheduled` | `blocked` | Unmet predecessor added (dependency API, PRD §5.9) | Delete queue/scheduled timer; queue-depth admission into `tenant_deferred` (may be refused `429`) |
-| `blocked` | `cancelled` | Dependencies unsatisfiable — `ALL`: any predecessor failed; `ANY`: every predecessor failed (`failed`/`cancelled`/`dead_lettered`, PRD §5.9); applied through the cascade mechanism (§4.6 Cascades: inline in the predecessor's terminal transaction up to `cascade_inline_limit`, durably continued beyond it), cascading to own successors | `finalize()`; result code = `dependency_failed` |
+| `blocked` | `queued` / `scheduled` | Dependency mode met (links satisfied, PRD §5.9); `scheduled` if `run_after` is in the future | `queued`: set queue timeout, emit `newTask` signal; `scheduled`: set scheduled timer |
+| `blocked` | `cancelled` | Dependencies unsatisfiable — `ALL`: any `cancel` link's predecessor failed; `ANY`: every link is a `cancel` link whose predecessor failed (`failed`/`cancelled`/`dead_lettered`, PRD §5.9; failures on `ignore` links satisfy the link instead); applied through the cascade mechanism (§4.6 Cascades: inline in the predecessor's terminal transaction up to `cascade_inline_limit`, durably continued beyond it), cascading to own successors | `finalize()`; result code = `dependency_failed` |
 | `queued` | `claimed` | Worker atomic claim | Delete queue timeout; set `session_id` to the worker's session and renew it, lowering the session lease to the task's lease (the task's `heartbeat_timeout` if set, else `default_lease_duration_secs`) if shorter (ADR-0017); set `assignment_deadline = now + assignment_timeout` (if configured). Session expiry, assignment and execution timeouts are enforced by the deadline scans (§3.2 TimerService) |
 | `claimed` | `running` | Worker start | Clear `assignment_deadline`; set `execution_deadline = now + effective execution_timeout` (always set — every task has one, PRD §5.3; set again on every start, so time spent `waiting` is never counted) |
 | `running` (worker, or API consumer); `claimed` / `queued` (API consumer) | `waiting` | Wait condition set (task is **parked**, PRD §5.4) | Admission into `tenant_deferred` (full → `429`, nothing changes); release slots (if leased); clear `lease_token`, `session_id`, `assignee`, `assignment_deadline`, `execution_deadline`; from `queued`: delete queue timeout and decrement the queued backlog; apply optional checkpoint; set wait condition timeout timer (if configured) |
@@ -556,7 +554,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 
 **Queue-depth accounting** (PRD §5.2): two counted sets, changed in the same transaction as the state. **Queued** (`queued`) feeds `queue_tenant` (`te_tenant_queue_backlog`); the queue-wide and domain-wide limits (`queue_global`, `domain_global`) are sampled ceilings with no counter row (§3.7 Hot-row rules). **Deferred** (`scheduled`, `blocked`, `waiting`) feeds `tenant_deferred`.
 
-- **Admission** (guarded, may get `429`): creation, bulk move, admin re-enqueue, recurring spawn (once PRD §5.22 exists), and deferral by choice — dependency add (→ `blocked`), park (→ `waiting`), release with delay (→ `scheduled`). Leaving `queued` this way also decrements queued.
+- **Admission** (guarded, may get `429`): creation, bulk move, admin re-enqueue, recurring spawn (once PRD §5.22 exists), and deferral by choice — park (→ `waiting`), release with delay (→ `scheduled`). Leaving `queued` this way also decrements queued.
 - **Re-entry** (never refused): retry and lease-expiry requeue (→ `scheduled`), release without delay (→ `queued`).
 - **Hand-over** (never refused): `scheduled`/`blocked`/`waiting` → `queued`.
 - **Exit**: claim, cancel, lifetime/queue timeout, terminal wait timeout.
@@ -727,8 +725,8 @@ Responsibilities:
   - **Parent**: must exist under the caller's scope, be unfinished, not `waiting`, and in the same tenant. Then either `parent_lease_token` matches the parent's lease held by the caller, or a PEP check allows `update` on it.
   - **Predecessors**: each readable under the caller's `read` scope and in the same tenant. Dependency changes also need `update` on the successor.
   - Any failure → the same `not_found` `404` (field violation), never `403` ([`16_defect_class_to_control_map.md` §Information disclosure](../../../docs/toolkit_unified_system/16_defect_class_to_control_map.md)).
-  - **Linked rows are locked, not just read** (PRD §5.9 Concurrent end of a predecessor): the parent's and each live predecessor's `te_task_state` row is read with `lock_exclusive()` in the lock order of §3.7, so the link and the linked task's terminal transition serialize. A linked task already terminal is evaluated from `te_task_results` (§4.6 Dependency Graph Validation).
-- Validate cross-references after that: same **task domain** (§3.8), no cycle (§4.6; dependency changes first take the tenant's graph lock), not already unsatisfiable; else `400`
+  - **Linked rows are locked, not just read** (PRD §5.9 Concurrent end of a predecessor): the parent's and each live predecessor's `te_task_state` row is read with `lock_exclusive()` in the lock order of §3.7, so the link and the linked task's terminal transition serialize. A linked task already terminal is evaluated from `te_task_results` (§4.6 Dependencies).
+- Validate cross-references after that: same **task domain** (§3.8), not already unsatisfiable (no cycle check: dependencies are fixed at creation, §4.6 Dependencies); else `400`
 - Manage state transitions per the state machine (§3.1); `attempt` is bumped only on claim (not on retry/lease requeue, and not on the claim of a task resumed from `waiting`, marked by `resume_pending`)
 - **Voluntary release** (PRD §5.6): fenced like any worker write; in one transaction move `claimed`/`running` → `queued` (or `scheduled` with `run_after = now + delay_secs`), release slots, clear lease and `assignee`, set `resume_pending = true` (the next claim does not bump `attempt`), apply the optional checkpoint, cancel an armed wait group (§3.2 WaitConditionService), and enqueue `TaskQueued { reason: released }`. It touches neither `retry_count`, `liveness_requeues`, nor the worker blacklist. Without a delay it is a re-entry; with a delay an admission into `tenant_deferred` (§3.1)
 - **Re-enqueue** (`dead_lettered` or `failed` → `queued`, PRD §5.8 Re-enqueue rules, `admin`): in one transaction move the row from `te_task_results` back to `te_task_state`; set `queue_id` to `dead_lettered_from` (DLQ case) or keep it (`failed` case); reset `retry_count` and `liveness_requeues` to 0; clear result code, output, error and warnings, keep `context`; re-arm the lifetime timer at `now + lifetime_timeout` and the SLA timer only if `sla_deadline > now`; re-take the dedup identity in `te_dedup` (held by another task → `already_exists` `409`) and check `te_supersede_heads` (newer order → `failed_precondition` / `STALE_ORDER`); run queue-depth admission (may be refused `429`); set queue timeout; enqueue `TaskQueued { reason: reenqueued }` with the acting subject; emit `newTask`
@@ -984,7 +982,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change a task the caller does not hold (no lease token) | Tags, dependency add/remove (on the successor), wait condition resolve (provide input), API-consumer wait set, adding a child without the parent's lease |
+| `update` | Change a task the caller does not hold (no lease token) | Tags, wait condition resolve (provide input), API-consumer wait set, adding a child without the parent's lease |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
 | `claim` | Claim tasks and drive the execution path (every lease-fenced call) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
@@ -1078,8 +1076,6 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
-| `POST` | `/tasks/{id}/dependencies` | Add predecessors (link, cycle, and domain checks, §4.6; deferred admission when the task becomes `blocked`) | `update` (successor) + `read` (each predecessor) |
-| `DELETE` | `/tasks/{id}/dependencies/{predecessor_id}` | Remove a predecessor | `update` (successor) |
 
 **Idempotent create**: `POST /tasks` requires the platform `Idempotency-Key` header (PRD §5.1; error mapping in §3.3 Error Response Format) — except for task types declaring a derived dedup identity (`dedup` trait), where the header is optional and ignored if present, and the engine computes the identity (PRD §5.1 Derived Dedup Identity; §4.6 Task Creation Admission). `POST /tasks` may return `429` `QUEUE_DEPTH_LIMIT` (PRD §5.2 Queue Depth Limits) or `400` `STALE_ORDER`.
 
@@ -1219,13 +1215,13 @@ Mapping of Task-Engine failure conditions to canonical categories (`gts.cf.core.
 | Creator check denied (`context.reason = "CREATOR_AUTHORITY"`), or the PDP result cannot be fully evaluated by the engine (`"CREATOR_AUTHORITY_UNVERIFIABLE"`); field violation names the check and reference index only (§3.3 Creator authority) | `permission_denied` | 403 |
 | PDP unreachable during creator checks or event-wait checks (nothing stored) | `service_unavailable` | 503 |
 | Event-wait limit full on set or arm (`context.reason = "EVENT_WAIT_LIMIT"`, dimension `tenant`, `event_type`, or `unkeyed`; no usage figures; lease kept) | `resource_exhausted` | 429 |
-| Too many predecessors, or the cycle check would walk more than `dependencies.max_graph_nodes` (`context.reason = "DEPENDENCY_GRAPH_TOO_LARGE"`) | `invalid_argument` | 400 |
+| Too many predecessors (`context.reason = "DEPENDENCY_GRAPH_TOO_LARGE"`) | `invalid_argument` | 400 |
 | Worker call after `claim` was revoked (task released) | `permission_denied` | 403 |
 | GTS registry unreachable and the type is not cached | `service_unavailable` | 503 |
 | Event condition type unresolvable or its topic not waitable (`UNKNOWN_EVENT_TYPE` / `EVENT_TOPIC_NOT_WAITABLE`) | `invalid_argument` | 400 |
 | Event condition without `event_subject_type` whose event type does not list exactly one allowed subject type (`EVENT_SUBJECT_TYPE_REQUIRED`), or with a subject type the event type does not allow (`EVENT_SUBJECT_TYPE_NOT_ALLOWED`); event-condition timeout above `event_waits.max_wait_secs` (field violation names the setting) | `invalid_argument` | 400 |
 | Caller may not `consume` the topic, event type, or subject type of an event condition (`context.reason = "EVENT_CONSUME_DENIED"`), or the PDP result cannot be fully enforced by the engine (`"EVENT_CONSUME_UNVERIFIABLE"`); field violation names the condition index and the check only (§3.2 Event wait authorization) | `permission_denied` | 403 |
-| Cross-domain claim / parent-child / dependency; dependency cycle | `invalid_argument` | 400 |
+| Cross-domain claim / parent-child / dependency | `invalid_argument` | 400 |
 | Type placed in a queue outside its domain type rule, on create, move, or re-enqueue (`context.reason = "TASK_DOMAIN_MISMATCH"`, §3.8) | `invalid_argument` | 400 |
 | Search with an unsupported `$orderby` key, an unknown `view`, a `$select` field outside the view, or a `created_at` range over `search_max_window_days`; a `$` option the ToolKit extractor does not accept (`UNSUPPORTED_QUERY_PARAM`) (§3.3 Search Parameters) | `invalid_argument` | 400 |
 | Claim assigned nothing and ≥ 1 eligible task was skipped because a concurrency dimension was at capacity (`context.reason = "CONCURRENCY_LIMIT"`, `Retry-After`) | `resource_exhausted` | 429 |
@@ -1601,7 +1597,6 @@ Concurrency enforcement **MUST** reserve slots atomically before moving a task t
 
 **Lock ordering (deadlock freedom)**: every guarded `UPDATE` holds its row lock until commit, so two transactions that lock the same rows in opposite orders can deadlock. All transactions — claim, complete/fail, release, cancel, timeouts, retry, wait (park and resume), create, bulk, cascades, reconciliation — **MUST** take row locks in this one global order (ADR-0008: **counters first, then task rows**):
 
-0. **`te_dependency_locks`** (the tenant's dependency-graph lock), only in dependency-add transactions, and always first (§4.6 Dependency Graph Validation).
 1. **`te_concurrency_slots`**, by `(dimension_code, scope_id, shard)`.
 2. **`te_tenant_concurrency_slots`**, by `(owner_tenant_id, dimension_code, scope_id, shard)`.
 3. **`te_tenant_queue_backlog`**, by `(owner_tenant_id, dimension_code, queue_id, shard)`.
@@ -1697,17 +1692,6 @@ Pending event-condition counters per tenant (PRD §5.4 Bounded per tenant), with
 | `updated_at` | TIMESTAMP | |
 
 **Indexes**: PK `(owner_tenant_id, dimension_code, scope_id)`. Rows are created on first use (`INSERT … ON CONFLICT DO NOTHING`, then the guarded increment).
-
-#### `te_dependency_locks`
-
-One row per tenant that has ever changed a dependency, used only to **serialize dependency additions within a tenant** (write-skew guard, §4.6 Dependency Graph Validation). Dependencies never cross tenants (PRD §5.9), so a cycle can only form inside one tenant's graph. Tenant-scoped (`Scopable`, `tenant_col = owner_tenant_id`).
-
-| Column | Type | Notes |
-|---|---|---|
-| `owner_tenant_id` | UUID (PK) | Tenant |
-| `version` | BIGINT | Bumped by every dependency-add transaction; the bump is the lock |
-
-Only `POST /tasks/{id}/dependencies` takes it (`INSERT … ON CONFLICT DO NOTHING`, then `UPDATE … SET version = version + 1`), always first in the Lock ordering. Task creation with predecessors and dependency removal never take it: a new task has no successors and a removal cannot close a cycle.
 
 #### `te_dedup`
 
@@ -1866,7 +1850,8 @@ Schema, indexes, claiming, dedup, leasing, and vacuum are owned by the Event Bro
 | `predecessor_id` | UUID | The predecessor (may already be terminal) |
 | `owner_tenant_id` | UUID | Tenant of both tasks (PRD §5.9); `Scopable` |
 | `mode_code` | TINYINT / SMALLINT | Stable dependency mode enum discriminant (`all`, `any`) |
-| `satisfied` | BOOLEAN | Whether this dep is met |
+| `on_failure_code` | TINYINT / SMALLINT | Stable `on_predecessor_failure` discriminant (`cancel` default, `ignore`); set at creation, never changed |
+| `satisfied` | BOOLEAN | Whether this link is met (predecessor succeeded, or ended at all for `ignore`) |
 
 **Indexes**: PK `(task_id, predecessor_id)`; `ix_te_deps_predecessor` on `(owner_tenant_id, predecessor_id)`
 
@@ -2006,7 +1991,7 @@ Multiple instances share the database and coordinate **without any DB-specific S
 **Single-domain operation boundary** (independent databases cannot be joined or transactionally spanned):
 
 - **Claim**: all queues in one claim request must resolve to one domain (rejected `invalid_argument` `400` otherwise) — the atomic guarded-update claim and its exact ordering run within one DB. A worker consuming from queues in different domains issues one claim per domain.
-- **Parent/child** and **predecessor/successor dependencies**: both endpoints must reside in the same domain (rejected `invalid_argument` `400` at creation otherwise). Child-completion tracking, cancellation propagation, cycle validation, and `ALL`/`ANY` unblocking therefore never cross a database boundary.
+- **Parent/child** and **predecessor/successor dependencies**: both endpoints must reside in the same domain (rejected `invalid_argument` `400` at creation otherwise). Child-completion tracking, cancellation propagation, and `ALL`/`ANY` unblocking therefore never cross a database boundary.
 - **Cross-domain fan-out** applies only to non-atomic **read** paths (list/search not narrowed to one domain §4.6, DLQ inspection §3.3), never to claim/dependency/parent-child.
 - **Events**: outbound events commit in the task's domain; an inbound event is applied once per domain via its inbox (§3.2 Event Consumer).
 
@@ -2129,9 +2114,8 @@ gears:
         max_ast_depth: 32
         max_eval_cost: 10000              # per (event, condition) evaluation; exceeded → no match + eval failure
 
-      dependencies:                       # PRD §5.9 Changes and cycles
-        max_predecessors_per_task: 64
-        max_graph_nodes: 10000            # nodes a cycle check may visit; more → 400 DEPENDENCY_GRAPH_TOO_LARGE
+      dependencies:                       # PRD §5.9 (fixed at creation; no cycle check needed)
+        max_predecessors_per_task: 64     # more → 400 DEPENDENCY_GRAPH_TOO_LARGE
 
       claim_scan_limit: 32                # page size of each fifo keyset read in the claim (§4.6, ADR-0008)
       claim_scan_rows_max: 1024           # max index rows ONE CLAIM reads, shared by all its fifo streams; bounds the walk past saturated scopes (§4.6)
@@ -2311,7 +2295,6 @@ All instruments are OpenTelemetry metrics exported through the platform meter pr
 | `te_event_wait_limit_rejections_total` | Counter | `dimension` | Set/arm refused with `EVENT_WAIT_LIMIT` (`tenant`, `event_type`, `unkeyed`; no tenant label) |
 | `te_event_wait_eval_cost` | Histogram | — | Total CEL evaluation cost per consumed event (§3.2 Event Consumer) |
 | `te_event_wait_eval_budget_exceeded_total` | Counter | `outcome` | Evaluations that ran out of budget (`outcome` = `no_match` / `condition_resolved`) |
-| `te_dependency_lock_wait_seconds` | Histogram | — | Time dependency additions waited for the tenant's graph lock (§4.6 Dependency Graph Validation) |
 | `te_orphan_rows_total` | Counter | `table` | Rows whose task no longer exists (no DB foreign keys, §3.7) |
 | `te_txn_deadlock_retries_total` | Counter | `op` | Transactions rolled back and retried after a database-reported deadlock (§3.7 Lock ordering) |
 | `te_progress_flush_duration` | Histogram | — | Progress cache flush time |
@@ -2359,7 +2342,7 @@ Structured JSON to stdout, ingested by centralized logging system.
 
 **Lease tokens** (PRD §5.6): random UUID v4, bound to the holder's subject, returned only to the holder, never logged or published. A leaked token is useless to anyone else.
 
-**Links between tasks** (PRD §5.9): parent needs its lease or `update`, predecessor needs `read`, same tenant, uniform `404`. Links lock the linked task, and dependency additions serialize per tenant, so concurrent changes can neither close a cycle nor strand a successor or child (§4.6 Dependency Graph Validation).
+**Links between tasks** (PRD §5.9): parent needs its lease or `update`, predecessor needs `read`, same tenant, uniform `404`. Links lock the linked task, and dependencies are fixed at creation, so no change can close a cycle and no concurrent end can strand a successor or child (§4.6 Dependencies).
 
 **Cross-tenant precedence** (PRD §5.2): priority is tenant-local; only `critical` (needs `expedite`) ranks tenants.
 
@@ -2379,7 +2362,7 @@ Structured JSON to stdout, ingested by centralized logging system.
 
 **Idempotency window**: the `te_dedup` row for `(owner_tenant_id, created_by, idempotency_key)` is held while the task is unfinished and until `created_at + idempotency_key_window_days` (default 7, capped at the task's effective retention, §4.1). This is the platform's "important operations" tier (24 h – 7 d, `guidelines/DNA/REST/BATCH.md`), held at least for the life of the task. After the window, a replayed key of a finished task creates a new task; callers that retry later must look for the task first. Holding keys for the whole retention would make `te_dedup` grow with every stored task (§3.7 `te_dedup` Size). Derived identities keep their own `window` policy (PRD §5.1).
 
-**Queue-depth admission security**: Per-tenant counters are keyed and scoped by the task's `owner_tenant_id`, so tenants cannot use each other's capacity. Parking, delayed release, and dependency add are admissions, so parking cannot grow a backlog without bound. The `429` response names only the full dimension and never returns other tenants' or global usage (side-channel). Checks run authorization → validation → dedup/replay → depth, so an unauthorized caller cannot probe capacity and a replay never consumes it. Limit changes (config override, runtime update) require the queue `configure` action and emit `configUpdated`; queue GTS registrations that raise `queue_max_queue_depth` are bounded by the engine-wide `global_max_queue_depth`, which only config can change. Capacity is shared among a tenant's subjects (no per-subject sub-limit); a hostile subject can exhaust its tenant's allowance but never another tenant's — isolate subjects with separate queues/PDP queue constraints where needed.
+**Queue-depth admission security**: Per-tenant counters are keyed and scoped by the task's `owner_tenant_id`, so tenants cannot use each other's capacity. Parking and delayed release are admissions, so parking cannot grow a backlog without bound. The `429` response names only the full dimension and never returns other tenants' or global usage (side-channel). Checks run authorization → validation → dedup/replay → depth, so an unauthorized caller cannot probe capacity and a replay never consumes it. Limit changes (config override, runtime update) require the queue `configure` action and emit `configUpdated`; queue GTS registrations that raise `queue_max_queue_depth` are bounded by the engine-wide `global_max_queue_depth`, which only config can change. Capacity is shared among a tenant's subjects (no per-subject sub-limit); a hostile subject can exhaust its tenant's allowance but never another tenant's — isolate subjects with separate queues/PDP queue constraints where needed.
 
 **Derived dedup / supersession security**: (1) The identity follows the caller's *effective access*: if a policy change alters the compiled scope, the identity and supersede group change too, so duplicates can briefly coexist across the change (a missed dedup, never a disclosure — differing scopes never merge). The `authz_scope` canonical form is engine-defined (JCS over the normalized compiled constraints) and depends on `AccessScope` exposing a stable serialization (PRD §11 Assumptions); until confirmed, only `subject`/`tenant` are accepted and a type declaring `authz_scope` is non-creatable. The identity hash folds in the type's GTS id (contract version), `owner_tenant_id` (the *target* tenant, not necessarily the caller's), and the scope component — `created_by` (`subject`, default), a digest of the PDP-compiled `AccessScope` canonicalized (sorted, normalized; `authz_scope`), or nothing (`tenant`, only when the registrant opts in). The identity is not a credential. (2) The engine is not in the type-registration path (consuming gears register in the GTS registry directly), so it validates `dedup`/`supersede` traits against the type's input schema (required pointers, integer `order_field`, field-count/size caps) the first time it resolves the type, caches the verdict keyed by (Registry Reference, revision), and treats an invalid trait as a non-creatable type (fail closed, `invalid_argument` on create); who may register types is governed by the GTS registry authorization. (3) Identity is computed only from schema-validated input after `PolicyEnforcer` allowed `create`; a hit returns the existing task only if `SecureConn` can read it, else `403` without an identifier. This cannot occur under `subject`/`authz_scope` (scope is in the hash); under the opt-in `tenant` scope the residual disclosure (an identical task exists in the target tenant) is accepted. (4) Supersession additionally requires PDP `cancel` on the superseded task with the caller's scope, evaluated inside the create transaction so a denial leaves no change. (5) Fencing interplay: supersession is an ordinary guarded cancel transition (`WHERE state_code IN non-terminal`): `forced` clears the lease token so the holder's next write is `LEASE_LOST`; `graceful` sets `cancel_requested` and the holder's writes stay fenced by its still-valid token until it acknowledges. The `lease_epoch` is not bumped (no new lease is granted). A race with the holder's completion resolves by the guarded update — whichever transition commits first wins; if the holder wins there is simply nothing to supersede. (6) The cancellation is attributed in `te_events` to the creating subject with `superseded_by`.
 
@@ -2643,7 +2626,8 @@ BEGIN
           or find_task_any(pred, read_scope)                                   # already terminal: no lock needed
       require t and t.owner_tenant_id == owner_tenant_id
   validate cross-refs: same task domain; not already unsatisfiable (terminal predecessors evaluated now)   # 400
-      # no cycle check needed: the new task has no successors yet (§4.6 Dependency Graph Validation)
+      # no cycle check: the new task has no successors and dependencies never change (§4.6 Dependencies)
+      # links whose predecessor already ended: completed → satisfied; failed → satisfied if `ignore`, else counts as failed
   if old planned:
       cancel(old, mode, superseded_by = new_id)  # guarded on its planned state; result stamped `superseded` at the
                                                  # terminal transition; propagates to children (cascade)
@@ -2878,54 +2862,23 @@ compute_backoff(policy, n):            # n = number of this retry or requeue in 
 
 Callers pass the count **after** this failure: a reported retry uses `n = retry_count + 1`, a liveness requeue uses `n = liveness_requeues + 1`. So the first retry waits `base`, never `base / 2` or `0`. Because jitter only shortens the delay, every wait is at most `max_interval`; the queue-depth bound "re-entry delay capped by `max_interval`" (§3.1) holds.
 
-#### Dependency Graph Validation
+#### Dependencies (fixed at creation)
 
-Two checks that each look correct can still create a cycle together (write skew): with edges added concurrently, `A→B`, `B→C`, `C→D`, and `D→A` can each pass a cycle check that does not see the others. Locking the two endpoints of each new edge is not enough for cycles longer than three. Dependencies never cross tenants (PRD §5.9), so the engine **serializes dependency additions per tenant** with one lock row and checks cycles only on additions — creation with predecessors cannot close a cycle (the new task has no successors), and a removal cannot create one.
+Dependencies are set only in the create request and never change (PRD §5.9 Fixed at creation): there is no dependency endpoint, no `queued`/`scheduled → blocked` transition, and no cycle check. A task being created has no successors, so it cannot close a cycle; since no later call adds an edge, the graph stays acyclic without the per-tenant graph lock and bounded graph walk that later additions would need (two concurrent additions that each look correct can close a cycle together — write skew). The only bound is `dependencies.max_predecessors_per_task` (400 `DEPENDENCY_GRAPH_TOO_LARGE`).
 
-```
-add_dependencies(ctx, successor_id, predecessors[], mode):        # POST /tasks/{id}/dependencies
-  require len(existing + predecessors) ≤ dependencies.max_predecessors_per_task   # else 400 DEPENDENCY_GRAPH_TOO_LARGE
-  read_scope, update_scope = PolicyEnforcer (read on predecessors, update on the successor)   # before BEGIN: no PDP call in a txn
-  BEGIN
-    # 0. Tenant graph lock FIRST (§3.7 Lock ordering step 0): one dependency addition per tenant at a time
-    INSERT te_dependency_locks(owner_tenant_id) ON CONFLICT DO NOTHING
-    UPDATE te_dependency_locks SET version = version + 1 WHERE owner_tenant_id = ?        # holds the lock until COMMIT
-    # 0b. Plan with plain reads (successor state, which predecessors are still live), then counters BEFORE task
-    #     rows (§3.7): if the successor will become `blocked`, admit it to tenant_deferred (may be 429) and, when
-    #     it is `queued`, release its queued backlog. If the locked rows below differ from the plan (a predecessor
-    #     ended meanwhile), the difference is settled on these already-held rows; if the successor's state differs,
-    #     ROLLBACK and retry.
-    # 1. Link authorization and locks (PRD §5.9; uniform 404): predecessors in ascending task_id, then the successor
-    for p in sorted(predecessors):
-      live[p] = TaskState::find(p).secure().scope_with(read_scope).lock_exclusive()
-      term[p] = live[p] ? none : find_task_any(p, read_scope)      # ended already (or concurrently, before our lock)
-      require live[p] or term[p]; same tenant; same domain                          # else 404 / 400
-    s = TaskState::find(successor_id).secure().scope_with(update_scope).lock_exclusive()
-    require s in (queued, scheduled, blocked)                                       # else 400 STATE
-    # 2. Cycle check over committed edges — complete, because no other addition in this tenant can run now
-    #    Adding s→p closes a cycle iff s is reachable from p along predecessor edges (te_dependencies is live-only:
-    #    a terminal task has no predecessor rows and can never be s, so the walk stops there).
-    for p in predecessors:
-      visited = DFS(p, next = λn: te_dependencies.predecessor_id WHERE task_id = n, limit = dependencies.max_graph_nodes)
-      if s ∈ visited: ROLLBACK; return 400 invalid_argument CYCLE_DETECTED
-      if |visited| hit the limit: ROLLBACK; return 400 invalid_argument DEPENDENCY_GRAPH_TOO_LARGE
-    # 3. Outcomes of predecessors that already ended are applied now, never left for a cascade that has already run
-    satisfied[p] = term[p] and term[p].state == completed
-    if unsatisfiable(mode, term):       # ALL: any ended without success; ANY: every predecessor ended without success
-      ROLLBACK; return 400 failed_precondition
-    INSERT te_dependencies(successor_id, p, mode, satisfied[p]) for p
-    if any unmet: s → blocked (guarded on its planned state; delete queue/scheduled timer; counters already applied in 0b)
-  COMMIT
-```
+Each `te_dependencies` row carries the link's `on_predecessor_failure` (`cancel` | `ignore`). A link is **satisfied** when its predecessor succeeds, or — for `ignore` — when it reaches any terminal state. At creation (§4.6 Task Creation Admission, step 4) the engine locks each live predecessor, evaluates links whose predecessor already ended, rejects an unsatisfiable set (`400`), and places the task in `blocked` only if the mode is not yet met.
 
-Why no successor is left `blocked` on an ended predecessor: a live predecessor's row is locked before the dependency row is inserted. If the predecessor's `finalize()` runs first, its `te_task_state` row is gone when our lock returns, so step 1 finds it in `te_task_results` and step 3 applies its outcome. If our transaction runs first, the predecessor's `finalize()` waits on the row lock and then reads successors with a locking read (§4.6 Cascades), which sees our committed rows. Task creation with predecessors and child creation follow the same lock-then-insert rule (§4.6 Task Creation Admission, step 4). The graph lock serializes only dependency additions inside one tenant, an infrequent administrative call; `te_dependency_lock_wait_seconds` tracks the cost.
+Why no successor is left `blocked` on an ended predecessor: a live predecessor's row is locked before the dependency row is inserted. If the predecessor's `finalize()` runs first, its `te_task_state` row is gone when our lock returns, so the create finds it in `te_task_results` and applies its outcome. If our transaction runs first, the predecessor's `finalize()` waits on the row lock and then reads successors with a locking read (§4.6 Cascades), which sees our committed rows. Child creation follows the same lock-then-insert rule.
 
 ```
 on_predecessor_terminal(pred_id, outcome):            # called through cascade() below
-  for each successor s of pred_id in state `blocked`:
-    if outcome == completed: mark dep satisfied; if s's set satisfied → blocked → queued
-    else (failed / cancelled / dead_lettered):
-      if s.mode == ALL or every predecessor of s failed:
+  for each successor s of pred_id in state `blocked` (link d = te_dependencies(s, pred_id)):
+    if outcome == completed or d.on_predecessor_failure == ignore:
+      mark d satisfied                                 # an ignored failure satisfies the link and never cascades
+      if mode met (ALL: every link satisfied; ANY: this one) → blocked → queued / scheduled
+    else (failed / cancelled / dead_lettered on a `cancel` link):
+      mark d failed
+      if s.mode == ALL or every link of s is a failed `cancel` link:
         s: finalize(s, dependency_failed)              # finalize() starts s's own cascades through the same bounded mechanism
 ```
 
@@ -3107,8 +3060,8 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-retry` | §3.1 State Machine (retry transitions); §4.6 Backoff Computation |
 | `cpt-cf-task-engine-fr-dead-letter` | §3.1 State Machine (dead_lettered, re-enqueue); §3.2 TaskService (Re-enqueue); §3.3 Admin Endpoints |
 | `cpt-cf-task-engine-fr-parent-child` | §3.1 Domain Model (parent_task_id); §3.2 TaskService; §4.6 Task Creation Admission (parent lock), Terminal Transition, Cascades |
-| `cpt-cf-task-engine-fr-dependencies` | §3.1 TaskDependency, State Machine (block/unblock); §3.3 dependency endpoints; §3.7 `te_dependencies`, `te_dependency_locks`; §4.6 Dependency Graph Validation (per-tenant serialization, bounded walk) |
-| `cpt-cf-task-engine-fr-link-authz` | §3.2 TaskService; §3.3; §3.7 `te_dependencies`, Lock ordering (locking reads); §4.6 Task Creation Admission, Dependency Graph Validation |
+| `cpt-cf-task-engine-fr-dependencies` | §3.1 TaskDependency, State Machine (block/unblock); §3.7 `te_dependencies` (`on_failure_code`); §4.6 Dependencies (fixed at creation), Cascades |
+| `cpt-cf-task-engine-fr-link-authz` | §3.2 TaskService; §3.3; §3.7 `te_dependencies`, Lock ordering (locking reads); §4.6 Task Creation Admission, Dependencies |
 | `cpt-cf-task-engine-fr-event-history` | §3.1 TaskEvent; §3.7 `te_events` |
 | `cpt-cf-task-engine-fr-event-publishing` | §3.2 Event Producer (`event_broker_sdk::DbProducer`, one outbox per task domain, publishing identity); §3.3 Planes; §3.8 Task Domains; §4.5 Event publishing identity; ADR-0010, ADR-0016 |
 | `cpt-cf-task-engine-fr-event-publishing-config` | §4.1 Configuration (event_policies) |

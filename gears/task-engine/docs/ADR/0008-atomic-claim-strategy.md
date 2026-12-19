@@ -81,7 +81,6 @@ Nothing is claimed and at least one candidate was skipped for capacity → `429 
 
 The claim's order — counters first, then task rows — becomes the **one global lock order of the engine** (DESIGN §3.7), for every transaction, not only for claims:
 
-1. `te_dependency_locks` (dependency additions only);
 2. **counter rows**, all kinds, each kind by key: concurrency (cross-tenant, then per tenant), queued backlog (cross-tenant, then per tenant), event-wait counters — with the deltas the transaction planned from a plain read;
 3. **task rows**, ascending `task_id` (cascades and links: parent or predecessor first, then dependents ascending);
 4. settlement of deltas on counter rows the transaction **already holds**;

@@ -114,7 +114,7 @@ Teams that run background work across services and tenants keep hitting the same
 | Heartbeat | A periodic worker call that renews the lease and returns control signals such as a cancel request |
 | Worker Session | The liveness record of one worker process in one task domain. A heartbeat renews the session, and so every lease it holds (§5.6) |
 | Checkpoint | Saved intermediate state that lets a task resume after an interruption |
-| Dependency | A predecessor/successor link: a task stays blocked until its predecessors finish successfully |
+| Dependency | A predecessor/successor link, fixed at creation: a task stays blocked until its links are satisfied (predecessor succeeded, or ended at all for an `ignore` link) |
 | Retry Policy | Per task, or inherited from the task type or queue (§5.12 Type defaults resolution): two budgets — `max_retries` for reported failures and `max_liveness_requeues` for lost workers — plus backoff, jitter, and error codes that are never retried |
 | Dead Letter Queue | A parking place for tasks that ended in failure, kept for inspection and re-enqueue |
 | Task Type | A GTS type that sets input/output schemas and optional defaults, limits, and dedup behavior |
@@ -245,7 +245,7 @@ The following may be considered later and are not part of this PRD:
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-create`
 
-The system **MUST** accept a task definition with: task type (GTS identifier), optional queue (§5.12 Type defaults resolution), optional urgency (§5.2), priority, input (JSON), optional context (JSON), optional owner, optional timeouts, optional SLA deadline, optional retry policy, optional `run_after`, a cancellable flag, tags, resource references, an optional parent task, optional `wait_for_children` / `propagate_cancel` flags, and optional predecessors (§5.9).
+The system **MUST** accept a task definition with: task type (GTS identifier), optional queue (§5.12 Type defaults resolution), optional urgency (§5.2), priority, input (JSON), optional context (JSON), optional owner, optional timeouts, optional SLA deadline, optional retry policy, optional `run_after`, a cancellable flag, tags, resource references, an optional parent task, optional `wait_for_children` / `propagate_cancel` flags, and optional predecessors with a mode and a per-link `on_predecessor_failure` (§5.9).
 
 On creation the system **MUST**:
 
@@ -253,7 +253,7 @@ On creation the system **MUST**:
 - reject an unknown task type (`UNKNOWN_TASK_TYPE`) before anything is stored, and fail closed (`503`) if the GTS registry cannot be reached and the type is not known yet;
 - validate the input against the type's input schema, when one is registered;
 - authorize the parent and predecessors (§5.9 Link Authorization);
-- check that parent and predecessors are in the same task domain (§5.19) and that dependencies form no cycle (§5.9);
+- check that parent and predecessors are in the same task domain (§5.19) (a new task cannot close a dependency cycle, §5.9);
 - store the task, arm its timers, and record the `taskCreated` event as one atomic step, so a crash never leaves a task without its timers or its event;
 - place the task in `blocked` if it has unmet predecessors, else in `scheduled` if `run_after` is in the future, else in `queued`. A blocked task with a future `run_after` goes to `scheduled` when it is unblocked.
 
@@ -834,15 +834,24 @@ A task **MAY** create child tasks while it runs. The system **MUST** track each 
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-dependencies`
 
-A task **MAY** name predecessors that must **succeed** — end as `completed` (result `success` or `warning`) — before it can be claimed. Modes: `ALL` (every predecessor must succeed) and `ANY` (the first success unblocks). A predecessor and its successor **MUST** be in the same task domain.
+A task **MAY** name predecessors that must be **satisfied** before it can be claimed. Modes: `ALL` (every predecessor link must be satisfied) and `ANY` (the first satisfied link unblocks). A predecessor and its successor **MUST** be in the same task domain.
 
-**Predecessor failure**: a predecessor that ends `failed`, `cancelled`, or `dead_lettered` counts as failed (a later re-enqueue does not revive its successors). When a successor can no longer be unblocked — any failure in `ALL` mode, all failed in `ANY` mode — it **MUST** be cancelled with `dependency_failed`, and this cascades to its own successors. Every affected successor **MUST** be cancelled exactly once, even for large fan-outs and across crashes. A creation or change that would be unsatisfiable at once (for example `ALL` on an already failed task) is rejected (`400`).
+**Fixed at creation**: predecessors, the mode, and each link's failure rule are set in the create request and **MUST NOT** change afterwards. There is no API to add or remove a dependency later. A task created wrongly is cancelled and created again.
 
-**Changes and cycles**: dependencies **MAY** be added or removed while the task is unfinished and not yet running. Adding an unmet predecessor moves a `queued` or `scheduled` task to `blocked` (counted against `tenant_max_deferred_tasks`); removing the last one unblocks it. Every change **MUST** be checked for cycles; a change that would create one is rejected (`400`, `CYCLE_DETECTED`). The check **MUST** also hold when several changes run at the same time: concurrent additions that would together form a cycle **MUST NOT** all succeed. The number of predecessors per task (default 64) and the size of the graph a cycle check may walk (default 10,000 tasks) are bounded; a change over either bound is rejected (`400`, `DEPENDENCY_GRAPH_TOO_LARGE`).
+**Predecessor failure**: a predecessor that ends `failed`, `cancelled`, or `dead_lettered` counts as failed (a later re-enqueue does not revive or re-block its successors). Each link carries `on_predecessor_failure`:
 
-**Concurrent end of a predecessor**: a dependency added, or a task created with predecessors, at the same moment a predecessor ends **MUST** see that outcome — it is satisfied, cancelled with the successor rules above, or rejected as unsatisfiable. A successor **MUST NEVER** stay `blocked` on a predecessor that has already ended.
+- `cancel` (default): the link is satisfied only when its predecessor **succeeds** — ends `completed` (result `success` or `warning`).
+- `ignore`: the link is satisfied when its predecessor ends in **any** terminal state, so the successor still runs after a failed predecessor. Naming a predecessor that has already failed is accepted and the link is satisfied at once.
 
-- **Rationale**: Dependencies give multi-step pipelines without an external orchestrator. Checking cycles on every change, not only at creation, keeps the graph valid; two checks that each look correct can still create a cycle together, so the guarantee must cover concurrency.
+When a successor can no longer be unblocked — in `ALL` mode any `cancel` link whose predecessor failed; in `ANY` mode every link a `cancel` link whose predecessor failed — it **MUST** be cancelled with `dependency_failed`, and this cascades to its own successors. A failure on an `ignore` link never cancels or cascades. Every affected successor **MUST** be cancelled exactly once, even for large fan-outs and across crashes. A creation that would be unsatisfiable at once (for example `ALL` with a `cancel` link on an already failed task) is rejected (`400`).
+
+**Running past a hung predecessor**: an operator who wants a successor to run although a predecessor hangs cancels the predecessor; the successor then runs if that link says `ignore`, and is cancelled with `dependency_failed` if it says `cancel`.
+
+**No cycles by construction**: a task being created has no successors yet, so a create request cannot close a cycle, and since dependencies never change afterwards, no cycle check, graph walk, or per-tenant serialization is needed. The number of predecessors per task is bounded (default 64); a create over the bound is rejected (`400`, `DEPENDENCY_GRAPH_TOO_LARGE`).
+
+**Concurrent end of a predecessor**: a task created with predecessors at the same moment a predecessor ends **MUST** see that outcome — the link is satisfied, the successor is cancelled with the rules above, or the create is rejected as unsatisfiable. A successor **MUST NEVER** stay `blocked` on a predecessor that has already ended.
+
+- **Rationale**: Dependencies give multi-step pipelines without an external orchestrator. Changing them after creation would race with the claim (a worker can take, even finish, the task before the change arrives), and it is the only reason a cycle check, a per-tenant graph lock, and `queued`/`scheduled → blocked` transitions would be needed. Workflow engines (Temporal, Hatchet, Airflow, Argo) also fix dependencies when the run starts; BullMQ's `ignoreDependencyOnFailure`, set at creation, is the closest match to `ignore`.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`
 
 #### Link Authorization
@@ -853,8 +862,8 @@ A link affects the task it points at, so the system **MUST** authorize that task
 
 - **Same tenant**: parent and children, and predecessor and successors, **MUST** have the same owner tenant.
 - **Parent**: creating a child needs the parent's lease (the caller holds it and sends its token, §5.6) or `update` on the parent. The parent **MUST** be unfinished and not `waiting`. A child created at the same moment its parent ends is either rejected or reached by the parent's cancellation (§5.9 Parent/Child) — never left orphaned.
-- **Predecessor**: naming one needs `read` on it. Adding or removing a dependency also needs `update` on the successor.
-- **No existence oracle**: a missing, foreign, or forbidden linked task gets the same `404`, never `403`. State checks (unsatisfiable, `CYCLE_DETECTED`) run only after this.
+- **Predecessor**: naming one (only possible in the create request) needs `read` on it.
+- **No existence oracle**: a missing, foreign, or forbidden linked task gets the same `404`, never `403`. State checks (unsatisfiable) run only after this.
 
 - **Rationale**: Otherwise any creator could block another subject's parent with children, cancel work through a cascade, or probe tasks it cannot read.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-worker`
@@ -922,7 +931,7 @@ Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permis
 - **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `delete`, `claim`, `cancel`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration, §5.2). Seeing or tuning queues never grants access to task data.
 
-**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers changes an API consumer makes to a task it does not hold: tags, dependencies, providing input, and setting a wait. Reassignment needs `admin` (§5.6 Reassignment).
+**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers changes an API consumer makes to a task it does not hold: tags, providing input, and setting a wait. Reassignment needs `admin` (§5.6 Reassignment).
 
 - **Rationale**: Policy-based, query-level enforcement follows the platform authorization architecture ([docs/arch/authorization/DESIGN.md](../../../docs/arch/authorization/DESIGN.md)). Narrow worker permissions limit the damage a compromised worker can do.
 - **Actors**: All actors
@@ -1501,7 +1510,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Input that violates the registered schema is rejected
 - [ ] The combined payload limit (input + context + output, uncompressed JSON) applies on create, checkpoint, and completion
 - [ ] Parent/child tasks track completion and cancel children, including on forced parent cancellation
-- [ ] Blocked tasks cannot be claimed until their predecessors succeed; every dependency change is checked for cycles
+- [ ] Blocked tasks cannot be claimed until their predecessor links are satisfied; a failed predecessor cancels successors on `cancel` links and satisfies `ignore` links; dependencies cannot be changed after creation
 - [ ] Without the parent's lease or `update`, a caller cannot add a child; without `read`, it cannot name a predecessor; both get the same `404` as a missing task
 - [ ] Cross-domain claims, parent/child links, and dependencies are rejected (`400`)
 - [ ] A type with a type rule is rejected (`400`, `TASK_DOMAIN_MISMATCH`) in a queue of another domain, also when the type was registered after startup; one dead-letter queue serves queues of several domains
@@ -1540,8 +1549,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] With the per-tenant event-wait limits full, arming or setting another event wait returns `429` (`EVENT_WAIT_LIMIT`) and the worker keeps its lease; one tenant at its limits does not raise event-wait resume latency for another tenant above the timer-accuracy bound
 - [ ] A match expression that exceeds its evaluation budget never matches; after the configured number of consecutive failures its condition resolves with reason `eval_budget_exceeded` and applies `on_timeout`
 - [ ] Lifecycle events of a task in a tenant behind a barrier are published under the engine's publishing subject with that tenant; with the publishing grant removed, task operations keep working, the history stays complete, and an alert fires
-- [ ] Concurrent dependency additions that would together form a cycle (including cycles longer than two tasks) never all succeed
-- [ ] A dependency added, a task created with predecessors, or a child created while the linked task ends concurrently is never left `blocked` on an ended predecessor and never orphaned under an ended parent
+- [ ] A task created with predecessors, or a child created while the linked task ends concurrently is never left `blocked` on an ended predecessor and never orphaned under an ended parent
 - [ ] Counter reconciliation that runs during concurrent claims, releases, and admissions never lets a concurrency or queue-depth limit be exceeded
 - [ ] Every terminal path (completion, failure, every cancel mode, supersession, each timeout, liveness exhaustion, wait failure, `dependency_failed`, hard-retention cancel) leaves no live-only rows, frees all counters and the dedup identity per its window, records `terminal_at`, and reaches children and successors
 
@@ -1584,7 +1592,7 @@ The engine does not process personal data of its own, but it stores caller ident
 | One tenant arms many broad event waits | Event matching, and so wake-ups, slow down for every tenant | Per-tenant, per-type, and subject-less condition limits (§5.4 Event Wait Condition) |
 | A worker acts with more rights than the task's creator | Disclosure or change of a resource the creator cannot reach, inside the tenant | Creator checks at creation, `verified` references, `worker` mode only for platform-owned types (§5.11 Creator authority) |
 | The publishing subject lacks a grant, or a barrier blocks it | Lifecycle events missing for some tenants | Dedicated publishing subject with documented grants; history unaffected; alert on refused publishes (§5.10) |
-| Concurrent links race with each other or with a task ending | Dependency cycles, successors blocked for ever, orphaned children | Serialized dependency changes per tenant; links lock the linked task (DESIGN §4.6) |
+| Links race with a task ending | Successors blocked for ever, orphaned children | Dependencies are fixed at creation (no cycles possible); links lock the linked task (DESIGN §4.6) |
 | Dead-letter queues grow unnoticed | Unbounded storage | DLQ size metrics and alerts; retention applies to dead-lettered tasks |
 | A tenant marks all its work most important | Other tenants starve | Priority is tenant-local; `critical` needs `expedite` (§5.2) |
 | A lease token leaks | Another principal changes the task | Random token bound to the holder (§5.6) |
