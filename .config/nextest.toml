@@ -68,6 +68,47 @@ max-threads = 1
 filter = 'package(cf-gears-settings-service) & (test(/start_up_removes_the_stale_markers_of_the_scan_lock/) | test(/init_removes_the_stale_lock_markers_of_the_scan_lock/))'
 test-group = 'settings-lock-markers'
 
+# trybuild: every trybuild test of one crate builds the same generated project,
+# target/tests/trybuild/<crate>/, whose Cargo.toml lists only that test's cases.
+# nextest runs each test in its own process, and trybuild guards the directory
+# across processes only with a best-effort lockfile that another process takes
+# over once its mtime is 1.5s old. On a loaded machine the holder's refresh
+# thread falls behind, the second test rewrites Cargo.toml with its own cases,
+# and the first builds none of its compile-fail cases: trybuild then reports
+# "Expected test case to fail to compile, but it succeeded" for each of them.
+# One trybuild test per crate at a time. Only the crates with more than one
+# trybuild test need a group; different crates use different directories.
+[test-groups.trybuild-event-broker-sdk]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = '''package(cf-gears-event-broker-sdk) & (
+  test(/(^|::)incomplete_event_traits_builders_do_not_compile$/)
+  | test(/(^|::)typestate_builder_compile_failures_are_checked$/)
+  | test(/(^|::)sequence_arithmetic_does_not_compile$/)
+)'''
+test-group = 'trybuild-event-broker-sdk'
+
+[test-groups.trybuild-toolkit]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = '''package(cf-gears-toolkit) & (
+  (binary(domain_model_tests) & test(/(^|::)domain_model_compile_fail_tests$/))
+  | (binary(typed_builder_compilefail) & test(/(^|::)compile_fail_tests$/))
+)'''
+test-group = 'trybuild-toolkit'
+
+[test-groups.trybuild-toolkit-odata-macros]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = '''package(cf-gears-toolkit-odata-macros) & (
+  (binary(compile_tests) & test(/(^|::)compile_tests$/))
+  | (binary(ui) & test(/(^|::)ui$/))
+)'''
+test-group = 'trybuild-toolkit-odata-macros'
+
 # CI profile: every run writes target/nextest/ci/junit.xml, which the CI jobs
 # upload and .github/workflows/test-report.yml publishes as GitHub Check Runs.
 # The default profile's overrides above still apply under this profile.
