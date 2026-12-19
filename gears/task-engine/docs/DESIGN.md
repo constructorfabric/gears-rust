@@ -104,7 +104,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 - `cpt-cf-task-engine-adr-concurrency-enforcement` — Database-level atomic counters, in a cross-tenant table and a tenant-scoped table (optionally hot-row sharded, ADR-0008); no Cluster dependency (PRD §1.4). See [ADR/0005-concurrency-enforcement.md](ADR/0005-concurrency-enforcement.md).
 - `cpt-cf-task-engine-adr-blob-compression` — Transparent JSON blob compression for storage efficiency using zstd behind a magic prefix and codec byte. See [ADR/0006-blob-compression.md](ADR/0006-blob-compression.md).
 - `cpt-cf-task-engine-adr-event-wait-matching` — CEL-based match expression evaluation for event wait conditions with creation-time checks, a cost budget enforced inside the evaluator, per-tenant condition limits, and a defined outcome for budget failures. See [ADR/0007-event-wait-matching.md](ADR/0007-event-wait-matching.md).
-- `cpt-cf-task-engine-adr-atomic-claim-strategy` — **Proposed** (until the ToolKit secure claim primitive exists and the benchmark passes) — claims run through `toolkit_db::secure::claim`: plain scoped candidate streams with a k-way merge, guarded slot reservation **before** any task write, guarded state transition, settle; batch claims and node-local coalescing in the gear; counters before task rows as the engine-wide lock order; no `SKIP LOCKED` and no dialect SQL in the Task Engine. See [ADR/0008-atomic-claim-strategy.md](ADR/0008-atomic-claim-strategy.md).
+- `cpt-cf-task-engine-adr-atomic-claim-strategy` — **Proposed** (until the ToolKit secure claim primitive exists and the benchmark passes) — claims run through `toolkit_db::secure::claim`: plain scoped candidate streams (critical first across queues, then rotation between queues), guarded slot reservation **before** any task write, guarded state transition, settle; batch claims and node-local coalescing in the gear; counters before task rows as the engine-wide lock order; no `SKIP LOCKED` and no dialect SQL in the Task Engine. See [ADR/0008-atomic-claim-strategy.md](ADR/0008-atomic-claim-strategy.md).
 - `cpt-cf-task-engine-adr-retention-partitioning` — Unpartitioned live tables; history (including tags and resource references) in a fixed ring of `N` list partitions keyed by a time-bucket `ring_slot`; no DB foreign keys; retention from terminal time; rescue-then-truncate of the oldest slot, no runtime partition DDL; SQLite `DELETE` fallback. See [ADR/0009-retention-partitioning.md](ADR/0009-retention-partitioning.md).
 - `cpt-cf-task-engine-adr-task-domains` — Route each queue to one configured database with a config-order first-match rule; a task lives in its queue's domain; optional type rules are checked at create time; dead-letter queues are not routed; atomic operations (claim, dependencies, parent/child) stay inside one domain. See [ADR/0010-task-domains.md](ADR/0010-task-domains.md).
 - `cpt-cf-task-engine-adr-lease-fencing` — Every worker write carries a random per-lease token bound to the holder's subject; reassignment hands over no token; a lease epoch lets workers fence external systems. See [ADR/0011-lease-fencing.md](ADR/0011-lease-fencing.md).
@@ -749,7 +749,7 @@ Key methods:
 Dispatch engine. Owns priority-ordered task dispatch, atomic claiming, concurrency enforcement, and long-poll support.
 
 Responsibilities:
-- Atomic claim (ADR-0008, through `toolkit_db::secure::claim`): each queue yields its next candidates in PRD §5.2 order with a plain scoped read, and candidates are merged across queues by `(urgency, created_at, task_id)`; queue listing order has no effect (k-way merge, §4.6 Task Assignment). Concurrency slots are reserved with guarded `+k` updates before any task write; then guarded `queued → claimed` updates assign up to `max_tasks` tasks, each with its own lease, unused reservations are settled, and all of it commits in one transaction in the lock order of §3.7 Lock ordering. Two workers cannot claim the same task. Waiters on one node with the same subject, compiled scope, and queue set share one database claim (node-local coalescing). All queues in one claim request **MUST** resolve to a single task domain (§3.8); a multi-domain claim is rejected `invalid_argument` `400` — exact claim ordering is preserved within one database. `attempt` is incremented here (the single authoritative increment point). The same guarded update sets a random UUID v4 `lease_token` (not v7: its timestamp part is predictable), `assignee_subject = ctx.subject_id`, and `lease_epoch + 1` (SDK `Lease`, §3.2 SDK Security Model).
+- Atomic claim (ADR-0008, through `toolkit_db::secure::claim`): each queue yields its next candidates in PRD §5.2 order with a plain scoped read, and across queues the claim takes `critical` candidates first (oldest first), then rotates between its queues, starting at the queue after the one its previous claim started at; queue listing order has no effect (§4.6 Task Assignment). Concurrency slots are reserved with guarded `+k` updates before any task write; then guarded `queued → claimed` updates assign up to `max_tasks` tasks, each with its own lease, unused reservations are settled, and all of it commits in one transaction in the lock order of §3.7 Lock ordering. Two workers cannot claim the same task. Waiters on one node with the same subject, compiled scope, and queue set share one database claim (node-local coalescing). All queues in one claim request **MUST** resolve to a single task domain (§3.8); a multi-domain claim is rejected `invalid_argument` `400` — there is no order between domains. `attempt` is incremented here (the single authoritative increment point). The same guarded update sets a random UUID v4 `lease_token` (not v7: its timestamp part is predictable), `assignee_subject = ctx.subject_id`, and `lease_epoch + 1` (SDK `Lease`, §3.2 SDK Security Model).
 - Resolve and maintain effective queue-depth limits (config override → queue GTS `queue_max_queue_depth` → config default `queue_max_queue_depth`; `tenant_max_queue_depth`, `tenant_max_deferred_tasks` and `global_max_queue_depth` from config) into the sampled ceilings (queue-wide and domain-wide) and `te_tenant_queue_backlog.limit_value` (per tenant), and keep the per-tenant counters consistent on every pending-set transition (§3.1 Queue-depth accounting); bulk move re-admits against the destination queue per task
 - Enforce multi-dimensional concurrency limits: per-queue global, per-queue per-tenant, per-type global, per-type per-tenant — a candidate is assigned only if **every** dimension has capacity. A dimension at capacity blocks only the tasks it governs: the candidate is skipped, the saturated scope is excluded from the rest of the scan, and the claim proceeds to other tenants'/types' tasks (§4.6 Task Assignment). The claim returns `429 CONCURRENCY_LIMIT` only when nothing could be assigned and at least one eligible task was skipped for capacity
 - Support long-poll claiming: if no tasks available and timeout specified (clamped to `claim_max_wait_secs`, default 50 s), park (no DB connection, no admission permit) and retry on a `newTask` or `slotReleased` signal **or** on the node's queue-watcher tick, so wake-up works across nodes (§3.2 Signal System)
@@ -1296,7 +1296,7 @@ sequenceDiagram
 
     W->>TE: POST /tasks/claim {worker_id, session_id?, queues, max_tasks, timeout}
     Note over TE: Long-poll: wait on signal if empty; one DB claim per waiter group per node
-    TE->>DB: toolkit_db::secure::claim — BEGIN (READ COMMITTED); per queue: plain scoped read of the next candidates; k-way merge by (urgency, created_at, task_id) (§4.6)
+    TE->>DB: toolkit_db::secure::claim — BEGIN (READ COMMITTED); per queue: plain scoped read of the next candidates; critical first across queues, then rotation between queues (§4.6)
     TE->>DB: Reserve: UPDATE counters SET used=used+k WHERE used+k<=limit (sorted keys); backlog −k
     TE->>DB: Win (ascending task_id): UPDATE te_task_state SET state=claimed,assignee_subject=ctx.subject,assignee,session_id,lease_token=random_v4,lease_epoch+1 WHERE task_id=? AND state=queued
     TE->>DB: Settle unused reservations; DELETE queue_timeout; producer_outbox.enqueue(TaskClaimed); renew te_worker_sessions; COMMIT
@@ -2150,7 +2150,7 @@ gears:
 
       claim_scan_limit: 32                # page size of each fifo keyset read in the claim (§4.6, ADR-0008)
       claim_scan_rows_max: 1024           # max index rows ONE CLAIM reads, shared by all its fifo streams; bounds the walk past saturated scopes (§4.6)
-      claim_max_queues: 16                # max distinct queues in one claim request (more → 400 invalid_argument); bounds the k-way merge (§4.6)
+      claim_max_queues: 16                # max distinct queues in one claim request (more → 400 invalid_argument); bounds the critical probes and the rotation (§4.6)
       claim_candidate_budget: 256         # max round_robin "next tenant" probes ONE CLAIM makes, shared by all its queues; a probe counts whether skipped or not (§4.6)
       claim_max_batch: 32                 # max tasks per claim (max_tasks) and per coalesced claim (§4.6)
       claim_saturation_ttl_ms: 250        # how long a node remembers a full scope; cleared early by a local slotReleased (§4.6)
@@ -2486,14 +2486,22 @@ try_claim_once(queues, want, waiters, scope):
                         AND type_id NOT IN ex.types ∪ ex.type_tenants(t))
                 .order_by(priority, created_at, task_id).limit(1)
                 .secure().scope_with(scope)
-    .merge_by((urgency_code, created_at, task_id))                          # k-way merge across queues
+    .across_queues(                                                         # replaces the k-way merge by (urgency, created_at, task_id)
+        # a) critical first: one index read per named queue for queued `critical` tasks
+        #    (ix_te_task_state_queue_dispatch, urgency_code = critical), taken oldest first across queues
+        critical = merge_by((created_at, task_id), [s.critical_head() for s in streams])
+        # b) rotation for normal work: start at the queue after the one the previous claim of this waiter
+        #    group started at (node-memory cursor per waiter group, like the tenant cursor); take tasks in that
+        #    queue's own order; move to the next queue only while `want` is not met
+        normal = concat(rotate(streams, start = rr_cursor[group].next()))
+      )
     .want(want)
 
     # 2. Plan (no locks): plain read of every counter row of the candidates' scopes (all shards). For each
     #    sharded scope choose one shard at random among the shards with room. A scope with no room at all →
     #    drop its candidates, ex += scope, saturation_cache.put(scope, claim_saturation_ttl_ms),
     #    skipped_for_capacity = true, metric te_claim_capacity_skipped_total{queue, dimension}.
-    #    picks = the first `want` candidates in merge order that fit the plan; give each pick to the next
+    #    picks = the first `want` candidates in that order (critical, then rotation) that fit the plan; give each pick to the next
     #    waiter that is not blacklisted on its queue (waiters in arrival order).
     .counters(|c| [queue_global(c.queue, shard), type_global(c.type, shard),
                    queue_tenant(c.queue, c.tenant, shard), type_tenant(c.type, c.tenant, shard)]   # limit 0 → no row, skipped
@@ -2505,7 +2513,7 @@ try_claim_once(queues, want, waiters, scope):
     #      backlog:     UPDATE … SET used = used − k WHERE <key>                     # `queued` exit, §3.1
     #    Row locks are held to COMMIT. No task row has been written yet.
 
-    # 4. Win: picks in ascending task_id (the SET was chosen in merge order; only the write order is by id)
+    # 4. Win: picks in ascending task_id (the SET was chosen in claim order; only the write order is by id)
     .transition(|c| TaskState::update_many()
         .col_expr(state_code, Claimed).col_expr(assignee_subject, c.waiter.subject).col_expr(assignee, c.waiter.worker_id)
         .col_expr(session_id, c.waiter.session_id).col_expr(claimed_at, now)
@@ -2532,7 +2540,8 @@ try_claim_once(queues, want, waiters, scope):
 
 **Why this algorithm** (PRD §5.2 Priority-Ordered Dispatch, §5.6 Order across queues):
 
-- **Order.** Each stream yields its queue's tasks in claim order straight from an index; the min-heap merge by `(urgency_code, created_at, task_id)` serves `critical` first, then the oldest candidate. Priority never enters the merge. The order is exact among claimable rows: a candidate that another in-flight claim takes is lost by the guard and replaced by the next one; if that claim rolls back, the next claim takes it. A more urgent task committed a moment later is picked up by the next claim.
+- **Order.** Each stream yields its queue's tasks in claim order straight from an index, so order **inside a queue** is unchanged (urgency, tenant fairness, tenant-local priority, age, task ID; PRD §5.2). **Across queues** a claim first takes queued `critical` tasks from any of its queues (one indexed read per queue), oldest first, then rotates between its queues: it starts at the queue after the one its waiter group's previous claim started at and moves on only while the batch is not full. The rotation cursor is soft node state per waiter group, like the tenant cursor, so rotation is approximate across nodes and restarts. Priority never crosses queues. A candidate that another in-flight claim takes is lost by the guard and replaced by the next one; if that claim rolls back, the next claim takes it.
+- **Why rotation, not a merge by age.** A merge by `(urgency, created_at, task_id)` made every claim start at the queue with the oldest task: claimers with overlapping queue sets collided on the same head rows, one claim held the counter locks of every queue its picks came from, and a queue with an old backlog took every claim until it was empty. Rotation spreads claims over the queues; oldest-first across queues was never a correctness guarantee (claim order is not run order, and workers with different queue sets never shared one order). A local PostgreSQL run (batch 10, 100 workers, 4–16 queues) measured rotation 1.4–2.9× faster than the merge.
 - **Limits before writes.** Concurrency rows are reserved with a guarded `+k` before any task row is written, so the limit is checked inside one `UPDATE` under the row lock and can never be exceeded, and a full scope never causes a task-row write.
 - **Throughput.** Claims that need the same counter row serialize on it for one short transaction, and claims that race for the same head row wait for the winner's commit and move on. Batch claims (up to `max_tasks` per transaction, one `+k` per row), node-local coalescing (about one claim per waiter group per node, so load grows with nodes, not with parked workers; a watcher tick wakes one claim per group instead of a herd), hot-row shards, and "limit 0 = no row" bound that cost. Whether the ToolKit also selects candidates with `SKIP LOCKED` internally is decided by the benchmark, not by the Task Engine.
 - **Cost independent of queue depth.** `claim_scan_rows_max` and `claim_candidate_budget` are budgets **per claim**, shared by all the queues the claim visits — not per queue: the `fifo` streams of one claim read at most `claim_scan_rows_max` index rows together, and its `round_robin` streams make at most `claim_candidate_budget` "next tenant" probes together (a probe is one such read, whether its tenant is then skipped or not). Total work per claim is therefore bounded by these two limits, not by queue length and not multiplied by `claim_max_queues`. A claim that uses up a budget returns what it has. The tenant cursor of a `round_robin` queue moves past every tenant a claim probes and keeps its place for the next claim on that queue, so running out of budget pauses the walk instead of restarting it, and no tenant is skipped for good.
@@ -2553,7 +2562,8 @@ try_claim_once(queues, want, waiters, scope):
 | Guarded task `UPDATE` first, counters afterwards (earlier ADR-0008) | A full counter is found only after the task row was written, so every capacity skip is a rolled-back write on the hottest table |
 | Gear-level `SKIP LOCKED` streams through a new `SecureSelect::lock_exclusive_skip_locked()` (earlier DESIGN) | Puts backend locking behavior into the gear and locks task rows before counters; the same speed-up stays available as an internal ToolKit strategy |
 | Candidate spreading: start at a random row of the head page | Order is relaxed by up to `k − 1` tasks; opt-in ToolKit strategy only with PRD sign-off |
-| ToolKit secure claim, counter-first guarded updates + k-way merge + batch claim + coalescing (chosen) | Exact order among claimable rows, limits checked before any task write, deadlock-free by construction, portable, no dialect SQL in the gear, reusable by other gears |
+| k-way merge across queues by `(urgency, created_at, task_id)` (earlier DESIGN) | Every claim starts at the queue with the oldest task: overlapping claimers collide, one backlog takes every claim, counter locks widen to every queue of the claim |
+| ToolKit secure claim, counter-first guarded updates + critical-first rotation across queues + batch claim + coalescing (chosen) | Exact order inside each queue, limits checked before any task write, deadlock-free by construction, portable, no dialect SQL in the gear, reusable by other gears |
 
 #### Task Creation Admission (Dedup, Supersession, Queue Depth)
 
@@ -3164,7 +3174,7 @@ Consistent with PRD §4.2:
 - [ADR/0005-concurrency-enforcement.md](ADR/0005-concurrency-enforcement.md) — `cpt-cf-task-engine-adr-concurrency-enforcement`. Multi-dimensional concurrency enforcement strategy.
 - [ADR/0006-blob-compression.md](ADR/0006-blob-compression.md) — `cpt-cf-task-engine-adr-blob-compression`. Transparent JSON blob compression with magic-header marker.
 - [ADR/0007-event-wait-matching.md](ADR/0007-event-wait-matching.md) — `cpt-cf-task-engine-adr-event-wait-matching`. CEL-based match expression evaluation under a cost budget, with per-tenant condition limits.
-- [ADR/0008-atomic-claim-strategy.md](ADR/0008-atomic-claim-strategy.md) — `cpt-cf-task-engine-adr-atomic-claim-strategy` (proposed). ToolKit secure claim primitive with counter-first guarded updates, k-way merge, batch claims, and node-local coalescing; counters before task rows as the engine-wide lock order.
+- [ADR/0008-atomic-claim-strategy.md](ADR/0008-atomic-claim-strategy.md) — `cpt-cf-task-engine-adr-atomic-claim-strategy` (proposed). ToolKit secure claim primitive with counter-first guarded updates, critical-first rotation across queues, batch claims, and node-local coalescing; counters before task rows as the engine-wide lock order.
 - [ADR/0009-retention-partitioning.md](ADR/0009-retention-partitioning.md) — `cpt-cf-task-engine-adr-retention-partitioning`. Live/history split with terminal-time retention; history in a fixed ring of `N` list partitions, recycled by rescue-then-truncate.
 - [ADR/0010-task-domains.md](ADR/0010-task-domains.md) — `cpt-cf-task-engine-adr-task-domains`. Task domains with first-match routing and a single-domain rule for atomic operations.
 - [ADR/0011-lease-fencing.md](ADR/0011-lease-fencing.md) — `cpt-cf-task-engine-adr-lease-fencing`. Per-lease token for engine writes and a monotonic lease epoch for external fencing.

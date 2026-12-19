@@ -33,7 +33,7 @@ description: "Claim tasks through a ToolKit secure claim primitive that runs a c
 
 ## Context and Problem Statement
 
-Many workers on many nodes claim tasks from shared queues at the same time. Two workers must never claim the same task, the best eligible task across all requested queues (PRD §5.2 order) must win, and slot reservation must be atomic with the claim (ADR-0005). The engine runs on PostgreSQL, MariaDB/MySQL, and SQLite through the ToolKit secure ORM, and the gear contains no dialect-specific SQL.
+Many workers on many nodes claim tasks from shared queues at the same time. Two workers must never claim the same task, each queue must serve its tasks in PRD §5.2 order, `critical` tasks must go first across the requested queues, and slot reservation must be atomic with the claim (ADR-0005). The engine runs on PostgreSQL, MariaDB/MySQL, and SQLite through the ToolKit secure ORM, and the gear contains no dialect-specific SQL.
 
 The same problem exists elsewhere on the platform. The `toolkit-db` outbox claims partitions and messages with its own internal, backend-specific statements (`outbox/dialect.rs`), and the Durable Execution gear claims activity instances with CAS, fences, and leases and enforces stage concurrency the same way. Claiming is therefore a platform primitive, not Task-Engine logic.
 
@@ -43,7 +43,7 @@ Where does the claim algorithm live, and which protocol does it run so that it i
 
 * No double claim, on any backend.
 * A concurrency limit is a hard upper bound, never exceeded across nodes.
-* Exact claim order among claimable rows (PRD §5.2): per queue urgency, then tenant fairness, then the tenant's `(priority, created_at, task_id)`; across queues `(urgency, created_at, task_id)`.
+* Exact claim order among claimable rows (PRD §5.2): per queue urgency, then tenant fairness, then the tenant's `(priority, created_at, task_id)`; across queues `critical` first, then rotation between queues (no age order across queues; PRD §5.6 Order across queues).
 * No `SKIP LOCKED` and no dialect SQL in the Task Engine; only the secure ORM surface.
 * Deadlock-free by construction, not by retry.
 * No task-row write for a candidate whose limits are full.
@@ -68,10 +68,10 @@ Every step is a plain scoped read or a guarded conditional `UPDATE` whose `WHERE
 
 One transaction per claim (or per coalesced claim of a waiter group), at `READ COMMITTED`: the PostgreSQL default; set explicitly through `TxConfig` on MySQL/MariaDB, whose default `REPEATABLE READ` would make a loser wait instead of moving on; SQLite has one writer.
 
-1. **Pick candidates (no locks).** Each requested queue yields its next candidates in claim order from its dispatch index with a plain, scoped keyset read: a head page for `fifo` queues, one best task per tenant in turn for `round_robin` queues. Every read, including the round-robin "next tenant" probe, carries the caller's compiled `AccessScope`. A k-way merge orders the candidates across queues by `(urgency, created_at, task_id)`. Work is bounded by `claim_scan_rows_max` and `claim_candidate_budget`, which are budgets per claim shared by all its queues (not per queue), and by `claim_max_queues`.
-2. **Plan capacity (no locks).** A plain read of the counter rows the candidates need (all shards of a sharded scope). Scopes with no room are excluded before any write (node saturation cache plus this read); for each remaining concurrency counter row the claim computes `k` = the slots it wants there, at most `max_tasks`. The picks are the first candidates in merge order that fit the plan.
+1. **Pick candidates (no locks).** Each requested queue yields its next candidates in claim order from its dispatch index with a plain, scoped keyset read: a head page for `fifo` queues, one best task per tenant in turn for `round_robin` queues. Every read, including the round-robin "next tenant" probe, carries the caller's compiled `AccessScope`. Across queues, the claim takes queued `critical` candidates first (one indexed read per queue, oldest first), then rotates between its queues starting at the queue after the one its waiter group's previous claim started at, moving on only while the batch is not full. (This replaced an earlier k-way merge by `(urgency, created_at, task_id)`, which made every claim start at the queue with the oldest task.) Work is bounded by `claim_scan_rows_max` and `claim_candidate_budget`, which are budgets per claim shared by all its queues (not per queue), and by `claim_max_queues`.
+2. **Plan capacity (no locks).** A plain read of the counter rows the candidates need (all shards of a sharded scope). Scopes with no room are excluded before any write (node saturation cache plus this read); for each remaining concurrency counter row the claim computes `k` = the slots it wants there, at most `max_tasks`. The picks are the first candidates in claim order that fit the plan.
 3. **Reserve slots.** For each counter row, in the canonical key order (concurrency rows, then the queued-backlog rows of the picks): concurrency rows take `UPDATE counter SET used = used + k WHERE <key> AND used + k <= limit_value`; backlog rows take their planned `−k`. One row → applied, and the row lock is held to commit. Zero rows on a concurrency row → re-read it, lower `k` to what is free, or drop the scope (`skipped_for_capacity`). The limit is checked inside the `UPDATE`, under the row lock, so it can never be exceeded.
-4. **Win the race.** For the picks in **ascending `task_id`** (which tasks are picked is decided by merge order; only the write order is by id): `UPDATE task SET state = claimed, assignee…, lease_token = <random v4>, lease_epoch = lease_epoch + 1, attempt… WHERE task_id = ? AND state = queued` (scoped). One row → won. Zero rows → another claim (or a cancel, move, timeout) won; the claim takes the next candidate of the same scope if its `task_id` is greater than every row it already wrote, otherwise it leaves the slot for a fresh transaction. The loser never sees an error.
+4. **Win the race.** For the picks in **ascending `task_id`** (which tasks are picked is decided by claim order; only the write order is by id): `UPDATE task SET state = claimed, assignee…, lease_token = <random v4>, lease_epoch = lease_epoch + 1, attempt… WHERE task_id = ? AND state = queued` (scoped). One row → won. Zero rows → another claim (or a cancel, move, timeout) won; the claim takes the next candidate of the same scope if its `task_id` is greater than every row it already wrote, otherwise it leaves the slot for a fresh transaction. The loser never sees an error.
 5. **Settle.** On the counter rows it already holds — never a new one — the claim returns unused reservations (`used = used − (k − won)`) and corrects the backlog delta to the tasks it actually won. Then it deletes the won tasks' queue-timeout timers, enqueues `TaskClaimed`, and renews the worker sessions last (ADR-0017).
 6. **Commit.** Reservation, state changes, backlog, timers, outbox, and sessions commit together or not at all. A database-reported contention error (`toolkit_db::contention::is_retryable_contention`) retries the whole transaction a bounded number of times; for a claim it counts as a lost race.
 
@@ -111,7 +111,7 @@ Estimate to be confirmed by the benchmark: a claim transaction of 2–5 ms on Po
 `toolkit_db::secure::claim` (TODO(toolkit), critical path; also intended for Durable Execution) owns:
 
 * the transaction and its isolation level per backend;
-* scoped candidate streams (keyset pages and per-key probes) and the k-way merge, with the caller's `AccessScope` on every statement — there is no unscoped claim path;
+* scoped candidate streams (keyset pages and per-key probes) and the cross-queue order (critical first, then rotation), with the caller's `AccessScope` on every statement — there is no unscoped claim path;
 * guarded counter reservation (`+k`, shard choice, re-plan on refusal), the guarded state transition, settlement of unused reservations, and the canonical lock order;
 * contention retry, and metrics (`claims`, `lost_races`, `capacity_skips`, `contention_retries`).
 
@@ -122,7 +122,7 @@ The gear supplies: the candidate streams (entity, index order, filters), the cou
 * The Task Engine contains no `SKIP LOCKED`, no `FOR UPDATE` on claims, and no dialect SQL; only the secure claim API.
 * The claim protocol and its correctness proof are reviewed once, in `toolkit-db`, and reused by other gears.
 * No double claim and no exceeded limit on any backend; no task-row write for a scope that is full.
-* Claim order is exact among claimable rows across queues and independent of the order the worker lists them.
+* Claim order is exact among claimable rows inside each queue; across queues `critical` tasks go first and normal work rotates between queues, independent of the order the worker lists them. There is no age order across queues.
 * MySQL/MariaDB claim transactions run at `READ COMMITTED`.
 * The engine-wide lock order changes from "task rows, then counters" to "counters, then task rows" (plan → counters → transition → settle) for every transaction; DESIGN §3.7 and the terminal transition (`finalize()`) follow it.
 * Per-row serialization is the price of the hard limit; batches, coalescing, and shards bound it, and the benchmark decides whether the ToolKit enables `SKIP LOCKED` internally.
@@ -135,7 +135,7 @@ Tests MUST check, on PostgreSQL, MySQL/MariaDB, and SQLite, that:
 
 * concurrent claims never assign one task twice;
 * no concurrency dimension ever exceeds its limit under concurrent claims, releases, and reconciliation;
-* the claimed task is the first eligible task in the PRD §5.2 order across all requested queues, regardless of queue order;
+* each queue serves its tasks in PRD §5.2 order, a queued `critical` task in any requested queue is claimed before `normal` work, and successive claims rotate their starting queue, regardless of queue order;
 * a full scope causes no task-row write, and the claim moves on to other tenants and types;
 * reservation, state changes, backlog, timers, outbox, and sessions commit or roll back together;
 * concurrent claims and completions on the same queue never deadlock (no `40P01` / `1213` under the stress test).
@@ -191,8 +191,8 @@ Benchmark (exit criterion for `accepted`): PostgreSQL and MySQL 8 × {1, 10, 100
 
 ```text
 BEGIN (READ COMMITTED)
-1. candidates : per queue, plain scoped keyset read in claim order; k-way merge by (urgency, created_at, task_id)
-2. plan       : plain read of the candidates' counter rows; drop full scopes; picks in merge order
+1. candidates : per queue, plain scoped keyset read in claim order; critical first across queues, then rotation
+2. plan       : plain read of the candidates' counter rows; drop full scopes; picks in claim order
 3. reserve    : UPDATE counter SET used = used + k WHERE key AND used + k <= limit   (sorted keys; lock held)
                 backlog rows of the picks: used -= k                                   (sorted keys; lock held)
 4. win        : picks in ascending task_id:
@@ -211,7 +211,7 @@ See DESIGN §3.7 Lock ordering and §4.6 Task Assignment.
 
 This decision supports these requirements and design elements:
 
-* `cpt-cf-task-engine-fr-assignment` — atomic claim with exact cross-queue order and batch claims.
+* `cpt-cf-task-engine-fr-assignment` — atomic claim with exact per-queue order, critical-first rotation across queues, and batch claims.
 * `cpt-cf-task-engine-fr-priority-dispatch` — claim order: urgency, tenant fairness, tenant-local priority.
 * `cpt-cf-task-engine-fr-tenant-fairness` — scoped round-robin candidate streams.
 * `cpt-cf-task-engine-fr-lease-fencing` — lease token and epoch set in the guarded transition.
