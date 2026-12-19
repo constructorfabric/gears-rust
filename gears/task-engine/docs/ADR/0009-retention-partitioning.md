@@ -31,7 +31,7 @@ description: "Keep non-terminal tasks in a small unpartitioned live table, store
 
 ## Context and Problem Statement
 
-At the target capacity (500 million stored tasks, 100-day default retention) the engine must remove large volumes of old data every day. Removing them row by row causes heavy write load, index churn, and table bloat. Retention policies also vary: a global default, per task type, and per tenant (for example legal hold), and tenant policies take precedence.
+At the target capacity (900 million stored tasks, 180-day default retention) the engine must remove large volumes of old data every day. Removing them row by row causes heavy write load, index churn, and table bloat. Retention policies also vary: a global default, per task type, and per tenant (for example legal hold), and tenant policies take precedence.
 
 Three constraints shape the design. First, the hot dispatch set (claim heads, deadline scans) must not pay for partitioning: PostgreSQL has no global indexes, so a partitioned hot table turns every claim into a fan-out over all partitions. Second, tasks can stay non-terminal for a long time (waits, delayed work, no lifetime limit), so storage that is old enough to remove may still hold data of live tasks. Third, the gear has no dialect SQL and ToolKit has no partition-management API: creating and dropping partitions at runtime would be dialect-specific DDL on the hot maintenance path, and the number of partitions would grow with configuration.
 
@@ -39,7 +39,7 @@ The Event Broker solves the same "bounded history" problem for its event log wit
 
 ## Decision Drivers
 
-* Remove old data cheaply at 500 million tasks.
+* Remove old data cheaply at 900 million tasks.
 * Keep claims and deadline scans on a small table with global indexes.
 * Never remove data of a non-terminal task, or data a longer policy still requires.
 * Measure retention from the terminal time, so late completions keep their full retention.
@@ -73,7 +73,7 @@ Chosen option: **Option 5 — Live/history split with a fixed partition ring, re
 
 ### The ring
 
-* **Geometry, fixed at installation.** `bucket_days` `W` (default 7) and `ring_slots` `N = ⌈H / W⌉ + 2`, where `H` = `drop_horizon_days` (default = global retention, 100). Defaults: `N = 17`, so every history table has exactly 17 partitions (102 in total).
+* **Geometry, fixed at installation.** `bucket_days` `W` (default 7) and `ring_slots` `N = ⌈H / W⌉ + 2`, where `H` = `drop_horizon_days` (default = global retention, 180). Defaults: `N = 28`, so every history table has exactly 28 partitions (168 in total).
 * **Slot of a row.** `bucket = ⌊days_since_epoch(task_created_at) / W⌋` and `ring_slot = bucket mod N`, computed once in Rust from the task's UUID v7 ID and stored as `ring_slot SMALLINT NOT NULL` on every history row (engine-scoped events without a task use their own event ID). It never changes.
 * **Physical layout.** PostgreSQL and MySQL: `PARTITION BY LIST (ring_slot)` with one partition per slot, created once by the initial migration; the primary keys include `ring_slot`. SQLite: the same tables unpartitioned, with `ring_slot` indexed.
 * **Pruning.** A lookup by task ID filters `ring_slot = slot_of(id)`; a search with a `created_at` window filters `ring_slot IN (slots covering the window)`. No query fans out to more than `N` partitions.
@@ -129,7 +129,7 @@ The Event Broker storage backend's approach: delete the oldest rows in bounded p
 
 * Good, because it is simple, portable, and needs no partitioning.
 * Good, because the paced-worker, bounded-pass, report-per-tick model is proven on the platform.
-* Bad, because at 500 million tasks it deletes tens of millions of rows a day, with write amplification, index churn, and bloat.
+* Bad, because at 900 million tasks it deletes tens of millions of rows a day, with write amplification, index churn, and bloat.
 
 **Rejected as the main mechanism; kept for SQLite, for policies shorter than the drop horizon, and for `_retained` rows.**
 
@@ -178,7 +178,7 @@ live      : te_task_state (non-terminal, unpartitioned)
 live-only : te_wait_conditions, te_dependencies, te_timers (unpartitioned, deleted at the terminal transition)
 history   : te_tasks, te_task_results, te_events, te_task_entries, te_tags, te_resource_refs
             (LIST-partitioned by ring_slot; exactly N partitions; SQLite unpartitioned)
-ring      : bucket = floor(days(task_created_at) / W); ring_slot = bucket mod N; N = ceil(H / W) + 2 (W = 7, H = 100 -> N = 17)
+ring      : bucket = floor(days(task_created_at) / W); ring_slot = bucket mod N; N = ceil(H / W) + 2 (W = 7, H = 180 -> N = 28)
 recycle   : during bucket c, slot (c + 1) mod N: mark recycling -> hard limit -> rescue -> TRUNCATE -> free
 identity  : te_dedup, te_supersede_heads (unpartitioned, bounded batch deletes)
 retained  : te_*_retained (unpartitioned, rescued rows and new rows of retained tasks)
@@ -199,4 +199,4 @@ This decision supports these requirements and design elements:
 * `cpt-cf-task-engine-fr-idempotent-create` — uniqueness kept in the non-partitioned `te_dedup`.
 * `cpt-cf-task-engine-fr-derived-dedup` — dedup identities removed with their tasks.
 * `cpt-cf-task-engine-nfr-latency` — hot path on a small unpartitioned table.
-* `cpt-cf-task-engine-nfr-capacity` — cheap removal at 500 million stored tasks with a fixed partition count.
+* `cpt-cf-task-engine-nfr-capacity` — cheap removal at 900 million stored tasks with a fixed partition count.

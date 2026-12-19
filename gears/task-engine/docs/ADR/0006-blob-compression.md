@@ -28,7 +28,7 @@ description: "Store task payloads as opaque binary blobs, zstd-compressed above 
 
 ## Context and Problem Statement
 
-Task input, context, output, errors, warnings, entry payloads, event payloads, and resolved wait payloads are JSON documents of up to 64 KB each. At the target capacity (500 million stored tasks) they dominate storage. The engine never queries inside these payloads; it only stores and returns them.
+Task input, context, output, errors, warnings, entry payloads, event payloads, and resolved wait payloads are JSON documents of up to 64 KB each. At the target capacity (900 million stored tasks) they dominate storage. The engine never queries inside these payloads; it only stores and returns them.
 
 We must decide how to store payloads so that storage stays small, behavior is identical on PostgreSQL, MariaDB/MySQL, and SQLite, and reads stay fast.
 
@@ -150,6 +150,6 @@ This decision supports these requirements and design elements:
 
 * `cpt-cf-task-engine-nfr-compression` — transparent compression of JSON blob columns.
 * `cpt-cf-task-engine-nfr-payload-size` — limits apply to the uncompressed size.
-* `cpt-cf-task-engine-nfr-capacity` — smaller payload storage at 500 million tasks.
+* `cpt-cf-task-engine-nfr-capacity` — smaller payload storage at 900 million tasks.
 * `cpt-cf-task-engine-fr-structured-io` — input and output stored as opaque compressed blobs.
 * `cpt-cf-task-engine-fr-task-entries` — entry payloads use the same format.

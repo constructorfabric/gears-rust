@@ -43,7 +43,7 @@ We must decide where task execution lives. There are four choices:
 * Keep task admission, claim, leases, and the event outbox in one atomic transaction.
 * Keep the default deployment small. Do not require an extra server to run tasks.
 * Support PostgreSQL, MariaDB/MySQL, and SQLite through the ToolKit database layer.
-* Support the target size: up to 500 million stored tasks and 100,000 active tasks.
+* Support the target size: up to 900 million stored tasks and 100,000 active tasks.
 * Keep the design as simple as possible for now.
 
 ## Considered Options
@@ -128,7 +128,7 @@ Operational-store tests MUST check:
 * deduplication and supersession correctness;
 * task recovery after a restart.
 
-Capacity tests MUST check the design against the PRD target size (500 million stored tasks, 100,000 active tasks), including sharded counters and background loops.
+Capacity tests MUST check the design against the PRD target size (900 million stored tasks, 100,000 active tasks), including sharded counters and background loops.
 
 ## Pros and Cons of the Options
 
@@ -218,7 +218,7 @@ The Task Engine scales inside its own model:
 - task domains to route task types to separate databases
 ```
 
-For the target size (up to 500 million stored tasks), sharding and task domains give the needed scale while keeping the design simple and keeping one source of truth.
+For the target size (up to 900 million stored tasks), sharding and task domains give the needed scale while keeping the design simple and keeping one source of truth.
 
 ## Traceability
 

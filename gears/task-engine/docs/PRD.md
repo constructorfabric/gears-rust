@@ -1255,7 +1255,7 @@ Retention is set at three levels, highest first:
 
 1. **Per tenant** — for compliance needs. It wins over type rules, because legal obligations belong to the tenant.
 2. **Per task type** — by GTS pattern in config (most specific pattern wins), or by the type's `retention_days` trait (§5.12); a config pattern wins over the trait.
-3. **Global default** — **100 days**.
+3. **Global default** — **180 days**, set in the config (`retention.global_retention_days`).
 
 Before cleanup, tasks still unfinished after the **hard retention limit** **MUST** be force-cancelled. Cleanup runs separately in each task domain.
 
@@ -1299,7 +1299,7 @@ The system **MUST** provide paged search over tasks with:
 
 **Bounds**: search **MUST** stay bounded, whatever the number of stored tasks:
 
-- **Time window**: a search that can return finished tasks covers at most `search_max_window_days` of creation time (default 31). Without a creation-time filter the last `search_default_window_days` (default 7) are searched. A wider range is rejected (`400`). A search for unfinished tasks only has no window.
+- **Time window**: a search that can return finished tasks covers at most `search_max_window_days` of creation time (default 90). Without a creation-time filter the last `search_default_window_days` (default 7) are searched. Both values are set in the config. A wider range is rejected (`400`). A search for unfinished tasks only has no window.
 - **Page size**: at most 100 items per page, 20 at `full`.
 - **Count**: exact up to `search_max_count` (default 10,000). A larger result returns the cap and is marked as capped.
 
@@ -1408,7 +1408,7 @@ A claim **MUST** complete within 50 ms (p50) and 200 ms (p99) under normal load,
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-nfr-throughput`
 
-One task domain (one PostgreSQL database) **MUST** handle **peaks** of at least 1,000 task creations and 500 claims per second. The **average** create rate over the retention period is bounded by the capacity profile (§6.1 Capacity: 500 million stored tasks over 100 days, about 5 million a day or 58 per second); a deployment whose average is higher needs more task domains or a larger profile, sized again. All engine nodes share the domain's database, so more nodes add availability and request capacity, not database write capacity; more write capacity comes from more task domains (§5.19).
+One task domain (one PostgreSQL database) **MUST** handle **peaks** of at least 1,000 task creations and 500 claims per second. The **average** create rate over the retention period is bounded by the capacity profile (§6.1 Capacity: 900 million stored tasks over 180 days, about 5 million a day or 58 per second); a deployment whose average is higher needs more task domains or a larger profile, sized again. All engine nodes share the domain's database, so more nodes add availability and request capacity, not database write capacity; more write capacity comes from more task domains (§5.19).
 
 - **Threshold**: The peak rate held for at least one hour with ≤ 5% errors and no growth of claim p99 over the hour, with one domain database and both one and three engine nodes; the three-node run **MUST NOT** be slower than the one-node run. The claim figure **MUST** also hold with ≥ 100 workers claiming from the **same** queue.
 
@@ -1458,7 +1458,7 @@ Stored payloads (input, context, output, entry payloads, event payloads) larger 
 
 Search **MUST** stay fast at every detail level, including the cost of decompressing payloads at `long` and `full`.
 
-- **Threshold**: Over 5 minutes at the capacity profile (500 million tasks, 100,000 active) on PostgreSQL, page size 50 (20 at `full`), within the search bounds (§5.17: supported sort keys, default time window, count cap), for a tenant with up to 1 million tasks in the window: `tiny`, `short`, and count p95 ≤ 100 ms; `long` p95 ≤ 300 ms; `full` p95 ≤ 500 ms.
+- **Threshold**: Over 5 minutes at the capacity profile (900 million tasks, 100,000 active) on PostgreSQL, page size 50 (20 at `full`), within the search bounds (§5.17: supported sort keys, default time window, count cap), for a tenant with up to 1 million tasks in the window: `tiny`, `short`, and count p95 ≤ 100 ms; `long` p95 ≤ 300 ms; `full` p95 ≤ 500 ms.
 
 #### Capacity Planning
 
@@ -1467,14 +1467,14 @@ Search **MUST** stay fast at every detail level, including the cost of decompres
 The system **MUST** meet all latency and throughput targets with this reference profile:
 
 - up to **100,000 tenants**;
-- up to **500 million stored tasks** (before retention);
-- **100-day** default retention, so an average of about **5 million creates a day** (≈ 58 per second); peaks up to the throughput target (1,000 per second, §6.1 Throughput) for hours, not for the whole retention period;
+- up to **900 million stored tasks** (before retention);
+- **180-day** default retention, so an average of about **5 million creates a day** (≈ 58 per second); peaks up to the throughput target (1,000 per second, §6.1 Throughput) for hours, not for the whole retention period;
 - up to **100,000 active tasks**;
 - up to **5,000 parallel client connections**.
 
 Index design, connection pooling, and retention cleanup **MUST** be validated against this profile.
 
-- **Threshold**: Create, claim, heartbeat, complete, and search meet their targets with 500 million tasks, 100,000 active tasks, and 5,000 connections on PostgreSQL.
+- **Threshold**: Create, claim, heartbeat, complete, and search meet their targets with 900 million tasks, 100,000 active tasks, and 5,000 connections on PostgreSQL.
 
 #### Graceful Shutdown
 

@@ -608,7 +608,7 @@ Reference schemas for every entity below live under [`schemas/`](./schemas/) (`t
 | `gts.cf.core.tasks.queue.v1~` | Base type | Queue. `kind` is `dispatch` (default) or `dead_letter`. A `dead_letter` queue (well-known instance `dead_letter`) only holds parked `dead_lettered` tasks: it is never claimable and declares no dispatch settings; the `dead_lettered` state says the task ended and can be re-enqueued, the queue says where it is parked (DLQ listing, metrics, PDP queue constraints). Dispatch queues (well-known instances `default`, `system`; `system` is `operated_by: platform`) declare who runs them (`operated_by`), optional `accepted_types`, concurrency, queue depth limit (`queue_max_queue_depth`), timeouts, retry, DLQ, worker blacklist (`blacklist_failure_threshold`, `blacklist_duration_minutes`), and optional default progress settings (`progress_events`, `progress_flush_interval_secs`). |
 | `gts.cf.core.tasks.entry.v1~` | Base type | Task entry type base, with pre-defined derived kinds `entry_work`/`entry_observation`/`entry_issue`/`entry_note`/`entry_measurement`. |
 | `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` | Derived types (×24) | Lifecycle event types — derived from the Event Broker base event type `gts.cf.core.events.event.v1~`; each narrows `data` to its payload contract and fixes the `topic`, `partition_key`, and `allowed_subject_types` traits. See §3.2 Event Producer. |
-| `gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1` | Instance | Outbound lifecycle-events topic (instance of the Event Broker topic type). Retention `P30D` is the broker **replay horizon**, deliberately shorter than task retention (100 days): a consumer that falls further behind loses broker events but can recover the authoritative history from `GET /tasks/{id}/events` (`te_events`, kept for the task's full retention). |
+| `gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1` | Instance | Outbound lifecycle-events topic (instance of the Event Broker topic type). Retention `P30D` is the broker **replay horizon**, deliberately shorter than task retention (180 days): a consumer that falls further behind loses broker events but can recover the authoritative history from `GET /tasks/{id}/events` (`te_events`, kept for the task's full retention). |
 | `gts.cf.core.events.consumer_group.v1~cf.core.tasks.task_engine.v1` | Instance | Named inbound consumer group for event wait conditions. |
 | `gts.cf.toolkit.authz.permission.v1~cf.task_engine._.<name>.v1` | Instances (×11) | Permission instances: task permissions (`task_create/read/update/resolve/delete/claim/cancel/expedite`, `tasks_admin`; resource type `gts.cf.core.tasks.task.v1~`) and queue permissions (`queue_read`, `queue_configure`; resource type `gts.cf.core.tasks.queue.v1~`) per [PERMISSION_GTS_TYPE.md](../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md); fields `id`/`resource_type`/`action`/`display_name`. |
 
@@ -866,7 +866,7 @@ On the PostgreSQL/MySQL production profile, retention is realized primarily by *
 
 **Retention clock**: a task's data expires at `terminal_at + effective_retention` (tenant policy → most-specific config type pattern → type `retention_days` trait → global default, PRD §5.14). Non-terminal tasks never expire by retention; they are bounded only by their lifetime timeout and by `hard_retention_days`.
 
-**Ring geometry** (fixed at installation, §4.1 `retention.ring`): `bucket_days` `W` (default 7) and `ring_slots` `N = ⌈drop_horizon_days / W⌉ + 2` (default 17). Every history row stores `ring_slot = ⌊days_since_epoch(task_created_at) / W⌋ mod N`. The drop horizon (`drop_horizon_days`, default = `global_retention_days`) is deliberately the **common** retention, not the longest one, so one long policy can never block recycling for the whole domain. Changing `W` or `N` is a schema migration that builds a new ring.
+**Ring geometry** (fixed at installation, §4.1 `retention.ring`): `bucket_days` `W` (default 7) and `ring_slots` `N = ⌈drop_horizon_days / W⌉ + 2` (default 28). Every history row stores `ring_slot = ⌊days_since_epoch(task_created_at) / W⌋ mod N`. The drop horizon (`drop_horizon_days`, default = `global_retention_days`) is deliberately the **common** retention, not the longest one, so one long policy can never block recycling for the whole domain. Changing `W` or `N` is a schema migration that builds a new ring.
 
 Maintenance sequence (per domain), during bucket `c`, for slot `s = (c + 1) mod N` holding bucket `B = c + 1 − N` (its newest rows are at least `(N − 2) × W ≥ drop_horizon_days` old):
 1. **Mark**: in one short transaction, read the `te_ring_state` row of slot `s` with `lock_exclusive()` and set it to `recycling` for bucket `B`. This is a fence, not a timer: every write for a task of an old bucket locks the same row first (§3.7 *Ring fence*). So the mark waits for writers that already hold the row, and every writer after it sees `recycling` and writes to the `_retained` tables. When the mark commits, nothing can write into `s` any more, and step 2 starts at once.
@@ -1804,7 +1804,7 @@ Occupied creation identities: derived dedup identities (PRD §5.1 Derived Dedup 
 
 A manual retry sets `expires_at` back to `NULL` if the row still exists. The RetentionService deletes rows with `expires_at < now` (§3.2 step 4).
 
-**Size**: the table holds the live tasks plus the caller keys of the last key window and the opted-in `active_or_succeeded` successes — not every stored task. At the capacity profile (500 million tasks over 100 days, about 5 million creates a day) a 7-day window keeps about 35 million rows, instead of 500 million if keys were held for the whole retention.
+**Size**: the table holds the live tasks plus the caller keys of the last key window and the opted-in `active_or_succeeded` successes — not every stored task. At the capacity profile (900 million tasks over 180 days, about 5 million creates a day) a 7-day window keeps about 35 million rows, instead of 900 million if keys were held for the whole retention.
 
 #### `te_supersede_heads`
 
@@ -2136,12 +2136,12 @@ Concurrency limits (§5.2) and rate limits (§5.21) push back on the *claim/exec
 
 **ID**: `cpt-cf-task-engine-design-write-budget`
 
-Write rates at the §6.1 profile, so index design and hardware sizing account for them explicitly. **Rates** are given at the **peak** create rate (1,000 creates/s, 100K running tasks, default settings), which sizes I/O, WAL, and vacuum; **storage** is sized from the **average** rate the capacity profile implies (500M tasks over 100 days ≈ 5M creates a day ≈ 58/s), which sizes tables and the ring. Running at the peak for the whole retention period would store ≈ 8.6 × 10⁹ tasks — 17× the profile — and needs more task domains:
+Write rates at the §6.1 profile, so index design and hardware sizing account for them explicitly. **Rates** are given at the **peak** create rate (1,000 creates/s, 100K running tasks, default settings), which sizes I/O, WAL, and vacuum; **storage** is sized from the **average** rate the capacity profile implies (900M tasks over 180 days ≈ 5M creates a day ≈ 58/s), which sizes tables and the ring. Running at the peak for the whole retention period would store ≈ 1.6 × 10¹⁰ tasks — 17× the profile — and needs more task domains:
 
 | Source | Rate | Mitigation |
 |---|---|---|
 | Heartbeats (`te_worker_sessions`, ADR-0017) | ≈ worker processes × domains ÷ 10 s. Example: 100K running tasks over 2,000 processes → ≈ 200 row updates/s (was ≈ 10K/s with per-task leases). Worst case, one task per process: 10K/s on a small table | No `te_task_state` write per heartbeat; the SDK claims with `max_tasks` so processes run many tasks; longer leases reduce the rate linearly |
-| Local audit log (`te_events`) | ≈ 8 rows per task lifecycle → ≈ 8K rows/s; ≈ 4 × 10⁹ rows over the 100-day horizon at 500M tasks | Always written (PRD §5.10); compressed payloads; slot truncation is the only bulk removal (ADR-0009). Capacity planning **MUST** include this table |
+| Local audit log (`te_events`) | ≈ 8 rows per task lifecycle → ≈ 8K rows/s; ≈ 7.2 × 10⁹ rows over the 180-day horizon at 900M tasks | Always written (PRD §5.10); compressed payloads; slot truncation is the only bulk removal (ADR-0009). Capacity planning **MUST** include this table |
 | External events (outbox) | `lifecycle` preset ≈ 4–5 per task → ≈ 5K rows/s; `all` ≈ 8K rows/s | Default event policy is `lifecycle`, not `all`; high-volume system types narrow further via `event_policies.per_type` |
 | Counter rows | 1 update per applicable non-zero dimension per create/claim/release | Hot-row rules (§3.7): unlimited dimensions untouched, `domain_global` sampled, wide scopes sharded |
 | **Total per task** | A short lifecycle (create → claim → start → complete) is about 25–40 row writes (inserts, updates, deletes) across task, state, result, dedup, counter, timer, history, and outbox tables, so 1,000 creates/s ≈ 25–40K row writes/s on the domain database. Estimate; the throughput benchmark measures the real figure | All nodes share the domain database, so this rate does not drop when nodes are added; more write capacity comes from more task domains (§3.8, PRD §6.1 Throughput). `te_events` and the outbox both store each published event on purpose: the history is kept for the task's retention, the outbox row only until delivery |
@@ -2259,7 +2259,7 @@ gears:
       events_page_max: 200                # max page size of GET /tasks/{id}/events (default page 50)
       entries_page_max: 200               # max page size of GET /tasks/{id}/entries
       search_default_window_days: 7       # created_at window added when a search that can return terminal tasks names none (§3.3)
-      search_max_window_days: 31          # widest created_at range such a search may ask for; wider → 400
+      search_max_window_days: 90          # widest created_at range such a search may ask for; wider → 400
       search_max_count: 10000             # GET /tasks/count is exact up to this; above it the count is returned capped
       search_max_top: 100                 # page size cap
       search_max_top_full: 20             # page size cap at `full`
@@ -2273,11 +2273,11 @@ gears:
       blacklist_duration_minutes: 60
 
       retention:
-        global_retention_days: 100        # measured from terminal_at (ADR-0009)
-        drop_horizon_days: 100            # minimum age (by task creation) before history can be recycled; default = global_retention_days
+        global_retention_days: 180        # measured from terminal_at (ADR-0009)
+        drop_horizon_days: 180            # minimum age (by task creation) before history can be recycled; default = global_retention_days
         ring:                             # fixed partition ring (ADR-0009); fixed at installation, changing it is a schema migration
           bucket_days: 7                  # width of one slot's time bucket
-          ring_slots: 17                  # = ceil(drop_horizon_days / bucket_days) + 2; partitions per history table
+          ring_slots: 28                  # = ceil(drop_horizon_days / bucket_days) + 2; partitions per history table
         cleanup_time: "02:00"
         cleanup_batch_size: 1000
         hard_retention_days: 365
@@ -2314,7 +2314,7 @@ gears:
         tenant_owned:                     # tenant-owned task types
           max_retries: 20
           max_liveness_requeues: 20
-          max_retention_days: 100
+          max_retention_days: 180         # not below retention.global_retention_days, so the default fits
           max_verification_age_secs: 604800   # 7 days
           allow_progress_events_all: false
           max_execution_timeout_secs: 3600    # tenant-owned types: tighter cap on the effective execution timeout
