@@ -46,8 +46,9 @@ ids carry a per-person prefix, `u` and the subject id as 32 hex digits, so two p
 
 One node is one value of its kind. Its `payload` holds one property, named like the kind, whose value is the object of the
 node's fields, and `origin`, graph storage's provenance attribute. It also holds `learned`, the tool and the message of
-each write that touched it, `owner`, the key of the node that owns it, for an entry kind, and `record`, the connector and
-the record's identity and version, exactly when the node came from a record. A link is an edge whose payload holds its
+each write that touched it and the `record` of each record that wrote it or bore it out, `owner`, the key of the node
+that owns it, for an entry kind, and `record`, the connector and the record's identity and version, when its last write
+came from a record that is not forgotten. A link is an edge whose payload holds its
 `fields`, `origin` and `record`. The payloads are closed: an unknown property is refused.
 
 The kinds are built in Rust and registered with graph storage per person: `Schema::graph_types(&SchemaPrefix)`. The root

@@ -10,10 +10,12 @@
   - [1.4 References](#14-references)
 - [2. Actor Flows (CDSL)](#2-actor-flows-cdsl)
   - [Send One Record](#send-one-record)
+  - [Forget Sent Records](#forget-sent-records)
 - [3. Processes / Business Logic (CDSL)](#3-processes--business-logic-cdsl)
   - [Check a Record Against Its Type](#check-a-record-against-its-type)
   - [Hand a Received Record to Processing](#hand-a-received-record-to-processing)
   - [Write a Drop Event](#write-a-drop-event)
+  - [Decide What a Forget Removes](#decide-what-a-forget-removes)
 - [4. States (CDSL)](#4-states-cdsl)
 - [5. Definitions of Done](#5-definitions-of-done)
   - [Record Types](#record-types)
@@ -23,6 +25,7 @@
   - [Hand-off](#hand-off)
   - [Drop Event](#drop-event)
   - [Intake Route](#intake-route)
+  - [Record Forget](#record-forget)
   - [Client in ClientHub](#client-in-clienthub)
 - [6. Acceptance Criteria](#6-acceptance-criteria)
 - [7. Non-Functional Considerations](#7-non-functional-considerations)
@@ -66,7 +69,7 @@ The PRD requires Construct to take records one at a time, check each against its
 - The Planner's entry point and background processing, which the Planner and the Profile Reader's wiring deliver; this feature's stub, which drops every record with a drop event, stands in where processing is not configured.
 - Connectors on or off in the settings service. This feature reads the switch through a small interface whose first version takes the deployment config (every connector on unless configured off); declaring and reading it in the settings service waits until it is decided whether the settings service runs in Construct's host.
 - Writing drop events to the Audit gear, which does not exist yet; they go to the structured log.
-- Erasure and retention of record identities.
+- Erasure and retention of record identities, which their features own. A connector's forget removes the identities of the records it forgets (`cpt-cf-construct-flow-record-intake-forget`).
 - How the personalization check, the identity insert and the later write stay in step when personalization is turned off between them; Admission's own check covers the write, and the DESIGN leaves the rest to later features.
 - Moving the connector side (the chat connector still sends a list to `/results/records`) to this wire format.
 - Binding a record to a connector contract. Intake takes no contract reference and checks none: the AuthZ resolver binds the connector to the tenant, and the subject's settings stand for consent. Two consequences stay open: a connector authorized for a tenant can send records about any subject in it, and once an erasure has finished and removed the record identities, a replay of the subject's records is taken again. Per-subject binding could come later as a policy on the subject, and the replay is the Erasure feature's.
@@ -128,6 +131,29 @@ The PRD requires Construct to take records one at a time, check each against its
 12. [x] - `p1` - API: write the outcome as `{"outcome": "received" | "repeat"}` with its status; map an error inside a span that names the tenant and the connector, so its one log line names them too - `inst-submit-answer`
 13. [x] - `p1` - In process, `ConstructClientV1::submit_record` runs the same service and returns `RecordOutcome`; a refusal is an invalid-argument error whose reason is one of the codes in `construct_sdk::reason` - `inst-submit-client`
 
+### Forget Sent Records
+
+- [x] `p1` - **ID**: `cpt-cf-construct-flow-record-intake-forget`
+
+**Actor**: `cpt-cf-construct-actor-connector`
+
+**Success Scenarios**:
+- The connector forgets 1 to 100 records it sent, each named by its subject, provenance and version: `200` with `{removed, kept, under_review}`. The facts are written without the records, and the records' identities go, so the same record sent again is processed again.
+- A repeat of the same call changes nothing more and answers `200`.
+
+**Error Scenarios**:
+- No records, more than 100, or a provenance or version longer than the record base type takes: `422`, before any read.
+- The platform does not authorize the connector for the named tenant: `403`. Nothing is read or written.
+- A profile cannot be read or written because a store is unavailable, the writer fails, its write may have landed, or a link the records made could not be deleted: `503`, and the identities of that subject and of every subject after it stay, so a repeat finishes the work. A stored fact the reader cannot read: `500`; the identities stay too.
+
+**Steps**:
+1. [x] - `p1` - Connector sends `POST /construct/v1/records/forget?tenant=<tenant id>` with `{records: [{subject_id, provenance, version}]}`. The route is authenticated - `inst-forget-send`
+2. [x] - `p1` - Check the count and the lengths; ask the AuthZ resolver for `gts.cf.connectors.core.record.v1~` / `forget`, with the named tenant as the context tenant (root only) and as the owner-tenant property. The connector is the subject id of the caller, so a connector forgets only its own records - `inst-forget-authorize`
+3. [x] - `p1` - Group the records by subject. Take one deadline, the profile write budget, for the whole call - `inst-forget-group`
+4. [x] - `p1` - **FOR EACH** subject: read its facts and the facts under review, run `cpt-cf-construct-algo-record-intake-forget-decide`, and write one plan that removes the facts that go and names the records and the facts that stay without them. A conflict reads and decides again. A writer that fails is never taken as done, as the facts cannot show the links it had to delete: **RETURN** unavailable (`503`) that says the write may have landed - `inst-forget-write`
+5. [x] - `p1` - The writer writes the facts that stay without the records and without their places, old places that name no record included, and deletes the links whose record is forgotten. **IF** a link delete fails, the write **RETURNS** unavailable - `inst-forget-links`
+6. [x] - `p1` - **FOR EACH** subject, once its write is done: log the audit event `records_forgotten` without content: the tenant, the subject, the connector and the counts. DB: delete from `construct__record_ids`, under the scope of step 2, the identities of its records that were sent for that subject; an identity sent for another subject stays. **RETURN** the counts of all subjects (`200`) - `inst-forget-identities`
+
 ## 3. Processes / Business Logic (CDSL)
 
 ### Check a Record Against Its Type
@@ -171,9 +197,24 @@ The PRD requires Construct to take records one at a time, check each against its
 **Steps**:
 1. [x] - `p1` - Write the event to the structured log at warn level under the target `construct::audit`, until the Audit gear ships. The subject is a plain id, only when the record names one; no record content is written. The Planner, the Sensitive-Data Checks, Admission and the Profile Writer emit it - `inst-drop-event-log`
 
+### Decide What a Forget Removes
+
+- [x] `p1` - **ID**: `cpt-cf-construct-algo-record-intake-forget-decide`
+
+**Input**: One subject's facts, the forgotten records, and the facts under review.
+
+**Output**: The facts to remove, each with the facts it owns, and the facts that stay without the records.
+
+**Steps**:
+1. [x] - `p1` - A fact names a record when one of its places names it, its last write was the record, or a place from before places named records names the record's connector and the first 500 characters of its provenance. Such a place holds no version, so it matches every version of the record, and every provenance that starts with the same 500 characters - `inst-decide-names`
+2. [x] - `p1` - A fact that names a forgotten record goes **IF** one of them wrote its value, or every record it came from is forgotten and no person wrote it; and it is not under review. A person's mark does not keep a value a forgotten record wrote - `inst-decide-goes`
+3. [x] - `p1` - A fact that an earlier forget left without sources, because a fact it owns stayed, goes **IF** this forget takes a fact it owns. A forget of an unrelated record leaves it, so does a forget by another connector - `inst-decide-sourceless`
+4. [x] - `p1` - A fact goes only when every fact it owns goes too; otherwise it stays without the records. A fact under review stays without them. A review that keeps it writes nothing, so a later forget decides it by steps 2 and 3 like any other fact: a forget of the records it still names, or of a fact it owns once it has no sources left, can take it - `inst-decide-owned`
+5. [x] - `p1` - A record bears a fact out only when the planner names the fact again, so most facts list only the record that wrote them; a forget errs toward removal. A record that only names held facts again and loses a write conflict is written again on a new read, without the model, for the facts that still hold the value it named and are not under review, through the erasure check and Admission again - `inst-decide-bear-out`
+
 ## 4. States (CDSL)
 
-None. A record identity is inserted once and never changes; erasure and retention remove it later.
+None. A record identity is inserted once and never changes; a connector's forget, erasure and retention remove it later.
 
 ## 5. Definitions of Done
 
@@ -267,6 +308,22 @@ The system **MUST** register `POST /construct/v1/records` with OperationBuilder,
 
 **Verified by**: `a_received_record_gets_202`, `a_repeat_gets_200`, `a_refused_record_gets_422_naming_type_place_and_rule`, `a_record_with_an_id_gets_422`, `a_connector_without_permission_gets_403`, `a_request_without_a_tenant_gets_a_problem_and_takes_nothing`, `a_body_that_is_not_json_gets_a_problem`, `until_the_planner_exists_a_record_gets_202_and_a_resend_200` (routes), `refused_on_the_route_is_422_naming_the_type_the_place_and_the_rule`, `refused_for_an_in_process_caller_carries_no_http_status`, `a_refusal_of_the_whole_record_names_the_record_as_the_place`, `other_errors_map_the_same_on_the_route_and_in_process` (error mapping), `each_outcome_has_its_wire_name` (DTO).
 
+### Record Forget
+
+- [x] `p1` - **ID**: `cpt-cf-construct-dod-record-intake-forget`
+
+The system **MUST** register `POST /construct/v1/records/forget` with OperationBuilder, authenticated, with the `tenant` query parameter, answering `200` with the counts, and RFC 9457 problems for every error. The service **MUST** decide each subject's facts by `cpt-cf-construct-algo-record-intake-forget-decide`, write them in one plan per subject, remove a subject's record identities, only those sent for that subject, after that subject's write is done, and log one audit event without content per subject. A failed write, one that may have landed, and a link that could not be deleted **MUST** keep the identities of that subject and of every later one and answer `503`. The audit event **MUST** be logged once the subject's write is done, before its identities are removed.
+
+**Implements**:
+- `cpt-cf-construct-flow-record-intake-forget`
+- `cpt-cf-construct-algo-record-intake-forget-decide`
+
+**Touches**:
+- API: `POST /construct/v1/records/forget`
+- DB Table: `construct__record_ids` (`cpt-cf-construct-dbtable-record-ids`)
+
+**Verified by**: `a_fact_goes_only_when_every_record_it_came_from_is_forgotten_and_no_person_wrote_it`, `a_fact_whose_value_a_forgotten_record_wrote_goes_though_another_record_or_a_person_bore_it_out`, `a_fact_goes_with_what_it_owns_only_when_all_of_it_goes`, `an_owner_kept_for_a_fact_it_owns_goes_when_a_later_forget_takes_that_fact`, `a_place_from_before_places_named_records_counts_as_where_its_record_taught_the_fact`, `a_connector_forgets_its_record_in_one_write_and_its_identity_goes`, `a_forget_asks_the_policy_service_to_forget_records_of_the_named_tenant`, `a_forget_whose_identities_cannot_go_still_logs_what_it_wrote`, `a_forget_the_platform_refuses_or_of_no_or_too_many_or_too_long_records_changes_nothing`, `a_record_at_the_longest_provenance_and_version_is_forgotten`, `a_fact_under_review_stays_without_the_record_and_is_counted`, `a_failed_write_is_never_taken_as_written_and_a_repeat_finishes_the_forget`, `a_forget_that_cannot_read_the_reviews_writes_nothing_and_keeps_the_identities` (service), `a_forgotten_record_leaves_the_nodes_that_stay_and_takes_its_links`, `a_forget_whose_link_stays_is_not_taken_as_written_and_a_repeat_takes_the_link` (graph writer), `a_forget_removes_the_named_identities_of_the_subject_and_no_other` (identities). No test: a record still in the queue when the call answers, which can store its facts afterwards.
+
 ### Client in ClientHub
 
 - [x] `p1` - **ID**: `cpt-cf-construct-dod-record-intake-client`
@@ -293,7 +350,7 @@ The system **MUST** register `POST /construct/v1/records` with OperationBuilder,
 - **Security**: The connector is taken only from the platform. The tenant comes only from the `tenant` query parameter, never from the record, and the platform must authorize the connector for it before anything is read; every read and the insert run under that one decision's scope. A refusal never repeats a value from the record.
 - **Data integrity**: The insert is the repeat check, so two copies sent at once cannot both be received. Record content is never written to a store.
 - **Reliability**: An unavailable, slow or throttling types registry is a `503`, never a guess. Both the types registry and the settings service are resolved from ClientHub on each request, so their start order does not matter. The identity is kept only once processing took the record, so a refused hand-off or a cancelled request leaves nothing behind. While the stub is wired in, every received record is taken and dropped: its identity is kept and the record is not processed. A record lost when an instance stops after it was taken leaves its identity behind; a resend is a repeat, as the DESIGN states.
-- **Observability**: The intake span carries the tenant and the connector, and every error is logged once, inside it, where it is mapped. A refusal is logged at info level with its reason code, type and place. A drop is a warn-level event under `construct::audit`, with no record content.
+- **Observability**: The intake span carries the tenant and the connector, and every error is logged once, inside it, where it is mapped. A refusal is logged at info level with its reason code, type and place. A drop is a warn-level event under `construct::audit`, with no record content. A connector's forget writes one `records_forgotten` event under `construct::audit` per subject whose write is done, with the counts and no provenance.
 - **Performance**: A type's schema is compiled once and kept while the registry serves the same resolved schema. The type chain is revalidated with the registry on every push (a conditional read through the SDK cache), so a parent's revised trait cannot pair with a child read later.
 - **Known risk, outside this feature**: the types registry lets any authenticated caller register a type, with no permission check, so a type that derives from the record base can be added by anyone who can log in. Allow-listing types in Construct would contradict `cpt-cf-construct-fr-record-intake` (a new type needs no Construct change); the authorization belongs in the types registry.
 - **Rollback**: The migration's `down` drops `construct__record_ids` and does not bring back the placeholder table.

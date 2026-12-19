@@ -23,10 +23,15 @@ use crate::domain::admission::{
     SensitiveDataEvent,
 };
 use crate::domain::error::DomainError;
-use crate::domain::plan::{Change, NodeKey, Origin, Plan, PlanValue, Property, Step};
+use crate::domain::plan::{Change, Forgetting, NodeKey, Origin, Plan, PlanValue, Property, Step};
+use crate::domain::profile_read::SourceRecord;
+use crate::domain::profile_writes::ProfileWrites;
+use crate::domain::record_forget::{
+    Forgotten, ForgottenRecord, RecordForgetService, RecordIdRemoval,
+};
 use crate::domain::record_intake::{
     DropEvent, Envelope, IntakeEvents, IntakePorts, ReceivedRecord, RecordHandOff,
-    RecordIntakeService, RecordTypes,
+    RecordIntakeService, RecordKey, RecordTypes,
 };
 use crate::domain::sensitive_data::{Found, SensitiveDataCheck, SensitiveDataKind, Verdict};
 use crate::domain::subject_settings::{
@@ -722,6 +727,8 @@ pub fn connector_plan(steps: Vec<Step>) -> Plan {
             type_id: construct_sdk::gts::CHAT_MESSAGE_TYPE.to_owned(),
             observed_at: time::OffsetDateTime::UNIX_EPOCH,
         },
+        restated: Vec::new(),
+        forgetting: Forgetting::default(),
         profile_version: Some(3),
         steps,
         candidates: None,
@@ -1314,6 +1321,7 @@ pub fn stored_fact(
         value,
         owner: None,
         learned: Vec::new(),
+        sources: crate::domain::profile_read::Sources::default(),
         origin: crate::domain::profile_read::OriginKind::Connector,
         stored_at: time::OffsetDateTime::from_unix_timestamp(stored_at).unwrap(),
         produced_at: None,
@@ -1453,7 +1461,8 @@ impl MemoryWriter {
             crate::domain::plan::Origin::Connector { .. } => Some(OriginKind::Connector),
             crate::domain::plan::Origin::Reviewer { .. } => Some(OriginKind::Reviewer),
             crate::domain::plan::Origin::Subject { .. }
-            | crate::domain::plan::Origin::Retention => None,
+            | crate::domain::plan::Origin::Retention
+            | crate::domain::plan::Origin::Forget { .. } => None,
         };
         let removed: Vec<&NodeKey> = plan
             .steps
@@ -1490,6 +1499,7 @@ impl MemoryWriter {
                         value: property.value.clone(),
                         owner: None,
                         learned: Vec::new(),
+                        sources: crate::domain::profile_read::Sources::default(),
                         origin: origin?,
                         stored_at: time::OffsetDateTime::now_utc(),
                         produced_at: None,
@@ -1509,6 +1519,7 @@ impl MemoryWriter {
                         value: property.value.clone(),
                         owner: None,
                         learned: Vec::new(),
+                        sources: crate::domain::profile_read::Sources::default(),
                         origin: origin?,
                         stored_at: time::OffsetDateTime::now_utc(),
                         produced_at: None,
@@ -1535,6 +1546,26 @@ impl MemoryWriter {
         facts.retain(|fact| !removed.contains(&&fact.node_key) && !taken.contains(&fact.node_key));
         if store {
             facts.extend(replaced);
+            for fact in facts
+                .iter_mut()
+                .filter(|fact| plan.forgetting.nodes.contains(&fact.node_key))
+            {
+                let records = &plan.forgetting.records;
+                fact.sources
+                    .records
+                    .retain(|record| !records.contains(record));
+                fact.sources
+                    .older
+                    .retain(|place| !records.iter().any(|record| place.is_of(record)));
+                if fact
+                    .sources
+                    .value_from
+                    .as_ref()
+                    .is_some_and(|record| records.contains(record))
+                {
+                    fact.sources.value_from = None;
+                }
+            }
         }
     }
 
@@ -2926,5 +2957,172 @@ pub fn add_fresh_kind() -> crate::domain::profile_schema::SchemaChange {
                 property(format!("s{unique}")),
             ],
         },
+    }
+}
+
+/// The identities of received records removed, per subject; every removal fails as unavailable while the flag is
+/// set.
+#[derive(Default)]
+pub struct MemoryRecordIds(
+    pub std::sync::Mutex<Vec<(crate::domain::subject_settings::SubjectKey, Vec<RecordKey>)>>,
+    pub std::sync::atomic::AtomicBool,
+);
+
+#[async_trait]
+impl RecordIdRemoval for MemoryRecordIds {
+    async fn remove_ids(
+        &self,
+        _scope: &AccessScope,
+        key: crate::domain::subject_settings::SubjectKey,
+        keys: &[RecordKey],
+    ) -> Result<u64, DomainError> {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DomainError::Unavailable("the database is down".to_owned()));
+        }
+        self.0.lock().unwrap().push((key, keys.to_vec()));
+        Ok(keys.len() as u64)
+    }
+}
+
+/// A connector of a tenant whose one subject holds a project fact only from the connector's `msg-1` and one from its
+/// `msg-1` and `msg-2`, each at version `v1`.
+pub struct ForgettingConnector {
+    pub tenant: Uuid,
+    pub subject: Uuid,
+    pub connector: Uuid,
+    pub only: crate::domain::profile_read::StoredFact,
+    pub also_other: crate::domain::profile_read::StoredFact,
+    pub profile: Arc<MemoryProfile>,
+    pub writer: Arc<MemoryWriter>,
+    pub reviews: Arc<MemoryReviews>,
+    pub ids: Arc<MemoryRecordIds>,
+    pub events: Arc<RecordingDeletionEvents>,
+}
+
+impl ForgettingConnector {
+    pub fn new() -> Self {
+        let connector = Uuid::new_v4();
+        let from = |provenances: &[&str]| {
+            let mut fact = stored_fact(
+                crate::domain::profile::Category::PROJECT,
+                "project",
+                serde_json::json!({ "name": "Atlas" }),
+                1,
+            );
+            fact.sources.records = provenances
+                .iter()
+                .map(|provenance| SourceRecord {
+                    connector: connector.to_string(),
+                    provenance: (*provenance).to_owned(),
+                    version: "v1".to_owned(),
+                })
+                .collect();
+            fact
+        };
+        let (only, also_other) = (from(&["msg-1"]), from(&["msg-1", "msg-2"]));
+        let profile = MemoryProfile::with(vec![only.clone(), also_other.clone()]);
+        let writer = MemoryWriter::new(Arc::clone(&profile), 0);
+        Self {
+            tenant: Uuid::new_v4(),
+            subject: Uuid::new_v4(),
+            connector,
+            only,
+            also_other,
+            profile,
+            writer,
+            reviews: Arc::default(),
+            ids: Arc::default(),
+            events: Arc::default(),
+        }
+    }
+
+    /// The subject of the connector's records.
+    pub fn key(&self) -> crate::domain::subject_settings::SubjectKey {
+        crate::domain::subject_settings::SubjectKey {
+            tenant_id: self.tenant,
+            subject_id: self.subject,
+        }
+    }
+
+    pub fn service(&self, resolver: Arc<dyn AuthZResolverApi>) -> RecordForgetService {
+        self.service_over(resolver, Arc::clone(&self.writer) as _)
+    }
+
+    /// The forget over `plan_writer` in place of the connector's own writer.
+    pub fn service_over(
+        &self,
+        resolver: Arc<dyn AuthZResolverApi>,
+        plan_writer: Arc<dyn crate::domain::planner::processing::PlanWriter>,
+    ) -> RecordForgetService {
+        let writes = ProfileWrites::new(
+            Arc::clone(&self.profile) as _,
+            plan_writer,
+            Arc::new(crate::infra::processing_contexts::ServiceIdentity::new(
+                Uuid::new_v4(),
+            )),
+            2,
+        );
+        RecordForgetService::new(
+            Arc::new(writes),
+            Arc::clone(&self.reviews) as _,
+            Arc::clone(&self.ids) as _,
+            Arc::clone(&self.events) as _,
+            PolicyEnforcer::new(resolver),
+        )
+    }
+
+    pub async fn forget(
+        &self,
+        resolver: Arc<dyn AuthZResolverApi>,
+        records: &[ForgottenRecord],
+    ) -> Result<Forgotten, DomainError> {
+        self.service(resolver)
+            .forget(
+                &context_of(self.connector, self.tenant),
+                self.tenant,
+                records,
+            )
+            .await
+    }
+
+    pub fn msg_1(&self) -> ForgottenRecord {
+        ForgottenRecord {
+            subject_id: self.subject,
+            provenance: "msg-1".to_owned(),
+            version: "v1".to_owned(),
+        }
+    }
+}
+
+/// A writer that fails every write, after it may have landed.
+pub struct FailingWriter;
+
+#[async_trait]
+impl crate::domain::planner::processing::PlanWriter for FailingWriter {
+    async fn write_by(
+        &self,
+        _: &SecurityContext,
+        _: &Plan,
+        _: tokio::time::Instant,
+    ) -> Result<crate::domain::planner::processing::Written, DomainError> {
+        Err(DomainError::Unavailable("graph storage is down".to_owned()))
+    }
+}
+
+/// A writer that stores each plan through `inner`, then fails, as a write whose answer was lost.
+pub struct LandsThenFails {
+    pub inner: Arc<MemoryWriter>,
+}
+
+#[async_trait]
+impl crate::domain::planner::processing::PlanWriter for LandsThenFails {
+    async fn write_by(
+        &self,
+        ctx: &SecurityContext,
+        plan: &Plan,
+        _: tokio::time::Instant,
+    ) -> Result<crate::domain::planner::processing::Written, DomainError> {
+        self.inner.write(ctx, plan).await?;
+        Err(DomainError::Unavailable("the answer was lost".to_owned()))
     }
 }

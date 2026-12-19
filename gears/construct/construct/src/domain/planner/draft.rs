@@ -94,6 +94,9 @@ pub struct PlanDraft<'a> {
     only_adds: bool,
     pub(super) version: Option<u64>,
     pub(super) steps: Vec<DraftStep>,
+    /// The stored nodes a refused call named again, in the order first named: the plan adds its record to their
+    /// sources.
+    pub(super) restated: Vec<NodeKey>,
 }
 
 impl<'a> PlanDraft<'a> {
@@ -112,6 +115,7 @@ impl<'a> PlanDraft<'a> {
             only_adds: false,
             version: profile.version,
             steps: Vec::new(),
+            restated: Vec::new(),
         }
     }
 
@@ -209,7 +213,8 @@ impl<'a> PlanDraft<'a> {
     ///
     /// # Errors
     ///
-    /// [`ToolRefusal`] when the call breaks a rule; the draft does not change.
+    /// [`ToolRefusal`] when the call breaks a rule; the draft takes no step. A call refused because a stored node
+    /// already holds what it states names that node again, and the draft remembers it in `restated`.
     ///
     /// @cpt-dod:cpt-cf-construct-dod-planner-tools:p1
     pub fn apply(&mut self, call: &ToolCall) -> Result<String, ToolRefusal> {
@@ -243,6 +248,7 @@ impl<'a> PlanDraft<'a> {
         let category = spec.category;
         let owner = self.owner_for(category, owner)?;
         if let Some(number) = self.held_number(category, &value, owner.as_ref(), None) {
+            self.restate(number);
             return Err(ToolRefusal::AlreadyExists { kind, number });
         }
         if let Some(number) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -431,10 +437,12 @@ impl<'a> PlanDraft<'a> {
                 reason,
             })?;
         if fact.value == value {
+            self.restate(number);
             return Err(ToolRefusal::AlreadyHeld { number });
         }
         let owner = fact.owner.clone().map(NodeRef::Stored);
         if let Some(held) = self.held_number(category, &value, owner.as_ref(), Some(number)) {
+            self.restate(held);
             return Err(ToolRefusal::AlreadyHeld { number: held });
         }
         if let Some(held) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -528,6 +536,14 @@ impl<'a> PlanDraft<'a> {
             return Err(ToolRefusal::NumberUsed(number));
         }
         Ok(index)
+    }
+
+    /// Remembers that a call named the stored node on line `number` again.
+    fn restate(&mut self, number: usize) {
+        let key = &self.nodes[number - 1].node_key;
+        if !self.restated.contains(key) {
+            self.restated.push(key.clone());
+        }
     }
 
     fn untouched(&self) -> impl Iterator<Item = (usize, &Fact)> {
