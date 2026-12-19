@@ -65,7 +65,7 @@
               "minimum": 0
             },
             "reason": {
-              "description": "Set only when the task re-entered the queue by an explicit action: `released` (worker voluntary release) or `reenqueued` (admin re-enqueue of a dead-lettered or failed task). Absent otherwise.",
+              "description": "Set only when the task re-entered the queue by an explicit action: `released` (worker voluntary release) or `reenqueued` (manual retry of a dead-lettered or failed task by its creator or a tenant administrator). Absent otherwise.",
               "type": "string",
               "enum": [
                 "released",
@@ -74,6 +74,11 @@
             },
             "actor": {
               "description": "Subject that performed the release or re-enqueue. Present when `reason` is set.",
+              "type": "string",
+              "maxLength": 256
+            },
+            "retry_reason": {
+              "description": "Optional text the caller gave with a manual retry. Present only when `reason` is `reenqueued` and a text was given.",
               "type": "string",
               "maxLength": 256
             }

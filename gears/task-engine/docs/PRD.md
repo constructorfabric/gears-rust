@@ -116,7 +116,8 @@ Teams that run background work across services and tenants keep hitting the same
 | Checkpoint | Saved intermediate state that lets a task resume after an interruption |
 | Dependency | A predecessor/successor link, fixed at creation: a task stays blocked until its links are satisfied (predecessor succeeded, or ended at all for an `ignore` link) |
 | Retry Policy | Per task, or inherited from the task type or queue (§5.12 Type defaults resolution): two budgets — `max_retries` for reported failures and `max_liveness_requeues` for lost workers — plus backoff, jitter, and error codes that are never retried |
-| Dead Letter Queue | A parking place for tasks that ended in failure, kept for inspection and re-enqueue |
+| Dead Letter Queue | A parking place for tasks that ended in failure, kept for inspection and retry |
+| Manual Retry (re-enqueue) | Running a `failed` or `dead_lettered` task again, by its creator or a tenant administrator (§5.8) |
 | Task Type | A GTS type that sets input/output schemas and optional defaults, limits, and dedup behavior |
 | Concurrency Limit | A cap on how many tasks may run (`claimed` or `running`) at once, per queue or task type, globally or per tenant |
 | Queue Depth | The number of `queued` tasks waiting for a worker. `scheduled`, `blocked`, and `waiting` tasks are **deferred** and are counted separately |
@@ -133,7 +134,7 @@ Teams that run background work across services and tenants keep hitting the same
 
 **ID**: `cpt-cf-task-engine-actor-platform-admin`
 
-- **Role**: Operates the Task Engine: configures queues and limits, sets retention, watches health, inspects and re-enqueues dead-lettered tasks.
+- **Role**: Operates the Task Engine: configures queues and limits, sets retention, watches health, inspects and retries dead-lettered tasks.
 - **Needs**: Admin APIs for queues, runtime configuration, DLQ handling, and monitoring.
 
 #### API Consumer (Developer)
@@ -847,27 +848,47 @@ A liveness failure **MUST NOT** use `max_retries`, and a reported failure **MUST
 - **Rationale**: Retries with backoff are the standard answer to transient failures. Separate budgets keep worker loss and task failure from consuming each other's allowance.
 - **Actors**: `cpt-cf-task-engine-actor-worker`
 
-#### Dead Letter Queue
+#### Manual Retry
 
-- [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-dead-letter`
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-retry`
 
-A task that ends in failure on a queue with a dead-letter queue **MUST** be moved there instead of being discarded. The engine records the queue it came from. A dead-letter queue is a queue registered with `kind = dead_letter` (§5.12): it only holds `dead_lettered` tasks, it is never dispatched (a claim naming it is rejected, `400`), and it has no dispatch settings. The task state (`dead_lettered`) says the task ended and can be re-enqueued; the queue says where it is parked, which drives DLQ listing, metrics, and PDP queue constraints. A dead-letter queue is not bound to a task domain: a dead-lettered task stays in the database of the queue it came from (§5.19), so one dead-letter queue can serve queues in several domains. Dead-lettered tasks **MUST** be searchable, inspectable, and re-enqueueable; re-enqueue needs the `admin` action.
+The creator of a task (`created_by`, a user or an API client) **MUST** be able to **retry** the task after it failed, without creating it again. An administrator of the task's tenant **MUST** be able to retry it too. A manual retry is also called a **re-enqueue**.
 
-**Re-enqueue rules**: an administrator **MAY** re-enqueue a `dead_lettered` task (to the queue it came from) or a `failed` task (to its current queue), so failed work can be retried even without a dead-letter queue. `completed` and `cancelled` tasks cannot be re-enqueued. A re-enqueue **MUST**, as one atomic step:
+- A `failed` task goes back to its current queue. A `dead_lettered` task goes back to the queue it came from (§5.8 Dead Letter Queue).
+- Only `failed` and `dead_lettered` tasks can be retried. A `completed` or `cancelled` task, and a task that has not ended, cannot be retried: the call changes nothing and returns `400` (`failed_precondition`). A client that is not sure whether its retry went through reads the task first.
+
+**Retry rules**: a retry **MUST**, as one atomic step:
 
 - reset both retry budgets (`attempt` keeps counting);
 - clear the previous result and keep the context, so the next run can resume from its checkpoint;
 - restart the lifetime timeout from now, and keep the SLA deadline only if it is still in the future;
 - for a type with a derived dedup identity, take the identity again, or fail with `409` naming the task that now holds it;
 - for a type with supersession, fail with `400` (`STALE_ORDER`) if the group has a newer order value;
+- for a type with a license requirement, check it again (§5.12 Task Type License Requirement);
 - pass queue depth admission (may be refused with `429`);
-- move the task to `queued` and publish `taskQueued` with reason `reenqueued` and the actor.
+- move the task to `queued` and publish `taskQueued` with reason `reenqueued`, the actor, and the optional `reason` given in the call.
 
-Successors already cancelled with `dependency_failed` are not revived (§5.9).
+The retried task starts without a pause (§5.1 Task Pause). Successors already cancelled with `dependency_failed` are not revived (§5.9).
+
+**Authorization**: a retry needs the task action `retry` (§5.11). This action allows nothing else. The actions `cancel`, `update`, `pause`, `claim`, and `admin` do not include it. A retry starts work again, so the caller **MUST** also be allowed to `create` the task's type in the target queue: a subject that lost the right to create a type cannot start its tasks again by retrying them. The engine **MUST NOT** decide by itself who is the creator or an administrator. It sends `created_by` to the PDP and applies the constraints that the PDP returns. The PDP policies decide:
+
+- For creators, a policy allows `retry` only when `created_by` equals the caller.
+- For tenant administrators, a policy allows `retry` for every task in the tenant (§5.11 Tenant Scoping).
+
+A caller that can read the task but does not have `retry` (or `create`) gets `403`. A caller that cannot read the task gets `404`. Retrying many tasks in one request is a bulk operation (§5.18).
+
+- **Rationale**: A user or API client whose task failed for a passing reason (an outage, a quota, a bug fixed since) needs to run it again. Creating a new task loses the history, the checkpoint, and the links of the old one. A separate `retry` action lets creators retry their own failed tasks without any administrator right. The `create` check, the limits, the license check, and the dedup rules keep a retry from doing anything a new create could not do.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
+
+#### Dead Letter Queue
+
+- [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-dead-letter`
+
+A task that ends in failure on a queue with a dead-letter queue **MUST** be moved there instead of being discarded. The engine records the queue it came from. A dead-letter queue is a queue registered with `kind = dead_letter` (§5.12): it only holds `dead_lettered` tasks, it is never dispatched (a claim naming it is rejected, `400`), and it has no dispatch settings. The task state (`dead_lettered`) says the task ended and can be re-enqueued; the queue says where it is parked, which drives DLQ listing, metrics, and PDP queue constraints. A dead-letter queue is not bound to a task domain: a dead-lettered task stays in the database of the queue it came from (§5.19), so one dead-letter queue can serve queues in several domains. Dead-lettered tasks **MUST** be searchable, inspectable, and retryable. A retry follows §5.8 Manual Retry and returns the task to the queue it came from. A `failed` task can be retried in the same way, so failed work can be retried even without a dead-letter queue.
 
 **Inspection across domains**: listing dead-lettered tasks **MUST** cover all task domains (§5.19), unless it is filtered by a source queue, so operators never miss parked failures.
 
-- **Rationale**: Failed work must never vanish silently. A clean re-enqueue gives the task a full fresh start without reusing stale state.
+- **Rationale**: Failed work must never vanish silently. A clean retry gives the task a full fresh start without reusing stale state.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
 
 ### 5.9 Dependencies / Parent-Child Execution
@@ -982,7 +1003,7 @@ Every access **MUST** be authorized by the platform policy decision point (AuthZ
 
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 
-- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
+- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `retry`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `retry` allows only retrying a failed task (§5.8 Manual Retry). `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
 **Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
@@ -1163,7 +1184,7 @@ Task states, result codes, and urgency **MUST** be closed engine enums, not GTS 
 - **Result codes**: `success`, `warning`, `error`, `cancelled`, `timed_out`, `forcibly_cancelled`, `superseded`, `dependency_failed`.
 - **Urgency**: `critical`, `normal` (default) (§5.2).
 
-A terminal task **MUST NOT** change state again, except by re-enqueue (`dead_lettered` or `failed` → `queued`, §5.8 Re-enqueue rules).
+A terminal task **MUST NOT** change state again, except by a manual retry (`dead_lettered` or `failed` → `queued`, §5.8 Manual Retry).
 
 **State and result code pairing**: a terminal task has exactly one result code, from the set allowed for its state. Unfinished tasks have none.
 
@@ -1203,13 +1224,13 @@ The system **MUST** define a GTS base type for task entry types (`gts.cf.core.ta
 
 The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 
-- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
+- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, retry (§5.8 Manual Retry), reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
 - queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
 - dependencies: set only at creation, no endpoint to change them (§5.9);
 - search with filters, sorting, detail levels, and cursor paging, plus a capped count query (§5.17);
-- bulk operations (§5.18), DLQ inspection and re-enqueue (§5.8);
+- manual retry (§5.8), bulk operations (§5.18), and DLQ inspection (§5.8);
 - task event history, paged with a cursor, a page-size limit, and filters — the complete history of a task;
 - no health or metrics endpoints of its own: health and readiness go through the platform health endpoints, metrics through platform telemetry (§5.15).
 
@@ -1293,15 +1314,16 @@ The system **MUST** provide paged search over tasks with:
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-bulk-ops`
 
-The system **MUST** support bulk cancel, bulk reprioritize, bulk retry (re-enqueue of `dead_lettered` or `failed` tasks, §5.8), and bulk move between queues, each on an explicit list of task IDs:
+The system **MUST** support bulk cancel, bulk reprioritize, bulk retry (manual retry of `dead_lettered` or `failed` tasks, §5.8 Manual Retry), and bulk move between queues, each on an explicit list of task IDs:
 
 - **Per-task authorization**: each task is authorized on its own. The response lists an outcome per task — `succeeded`, `unauthorized`, `not_found`, or `invalid_state` — so allowed tasks proceed even if others are refused.
 - **Size limit**: at most a configurable number of IDs per request (default 1,000); a larger request is rejected as a whole (`400`, `BATCH_TOO_LARGE`). Each task is applied independently, so one request never locks the whole batch.
 - **Move**: only `queued`, `scheduled`, or `blocked` tasks can be moved; a task with an active lease returns `invalid_state`. A moved task takes the destination queue's settings at once. Source and destination **MUST** be in the same task domain.
 - **Reprioritize**: changes priority and/or urgency; raising to `critical` also needs `expedite` (else `unauthorized`).
+- **Retry**: each task needs `retry` and `create`, as for a single retry (§5.8 Manual Retry); a task that is not `failed` or `dead_lettered` returns `invalid_state`.
 
 - **Rationale**: Operators fix many tasks at once. Per-task outcomes keep authorization strict; moving only unleased tasks keeps limits and leases consistent.
-- **Actors**: `cpt-cf-task-engine-actor-platform-admin`
+- **Actors**: `cpt-cf-task-engine-actor-platform-admin`, `cpt-cf-task-engine-actor-api-consumer`
 
 ### 5.19 Task Domain Routing
 
@@ -1626,7 +1648,8 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] On several instances, a task created on one instance is claimed by a worker waiting on another within the poll interval
 - [ ] Retries use the right backoff; `attempt` grows only on claims
 - [ ] The first retry waits `base`; no wait ever exceeds the maximum interval, also with jitter and with a very large retry count
-- [ ] Tasks that run out of retries are dead-lettered and can be re-enqueued
+- [ ] Tasks that run out of retries are dead-lettered and can be retried
+- [ ] The creator and a tenant administrator can retry a `failed` or `dead_lettered` task; another subject of the tenant without `retry` gets `403` (or `404` without `read`); a caller that lost `create` on the type cannot retry; a retry of a task in any other state changes nothing (`400`)
 - [ ] All four wait kinds suspend and resume tasks; a waiting task holds no slot, lease, or assignee, resumes through `queued` and a new claim, and that claim does not start a new attempt
 - [ ] Ten `fault=task` failures in a row do not blacklist a worker; ten lease expiries or `fault=worker` failures do
 - [ ] Event waits apply their match expressions

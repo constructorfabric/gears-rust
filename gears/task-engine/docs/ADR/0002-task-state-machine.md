@@ -71,7 +71,7 @@ We confirm this decision through design review of the transition table and throu
 Tests MUST check that:
 
 * every transition in the table succeeds from its source state and is rejected from any other state;
-* terminal states accept no transition except admin re-enqueue of `dead_lettered` or `failed`;
+* terminal states accept no transition except a manual retry of `dead_lettered` or `failed`;
 * a voluntary release changes neither retry budget nor the worker blacklist;
 * two concurrent transitions on one task produce exactly one winner;
 * each transition performs its side effects (slots, counters, timers, events) atomically.
@@ -129,7 +129,7 @@ Delay and dependency blocking become a `ready_at` value and a blocked flag inste
 ```text
 non-terminal: scheduled, blocked, queued, paused, claimed, running, waiting
 terminal:     completed, failed, cancelled, dead_lettered
-exception:    dead_lettered | failed --> queued (admin re-enqueue)
+exception:    dead_lettered | failed --> queued (manual retry, re-enqueue)
 release:      claimed | running --> queued | scheduled (worker gives the task back)
 ```
 
@@ -148,7 +148,7 @@ This decision supports these requirements and design elements:
 * `cpt-cf-task-engine-fr-task-create` — initial state is `queued`, `scheduled`, or `blocked`.
 * `cpt-cf-task-engine-fr-task-cancel` — cancellation is a terminal lifecycle state.
 * `cpt-cf-task-engine-fr-retry` — retryable failures go to `scheduled`, never `failed`.
-* `cpt-cf-task-engine-fr-dead-letter` — `dead_lettered` and `failed` are terminal with admin re-enqueue.
+* `cpt-cf-task-engine-fr-dead-letter` — `dead_lettered` and `failed` are terminal, with manual retry (`cpt-cf-task-engine-fr-task-retry`).
 * `cpt-cf-task-engine-fr-release` — voluntary release returns a leased task to the queue.
 * `cpt-cf-task-engine-fr-wait-conditions` — `waiting` is a non-terminal state.
 * `cpt-cf-task-engine-fr-dependencies` — `blocked` holds tasks with unmet predecessors.

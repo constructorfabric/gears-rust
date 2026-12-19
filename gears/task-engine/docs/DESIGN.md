@@ -509,14 +509,14 @@ stateDiagram-v2
     blocked --> cancelled : dependencies unsatisfiable (dependency_failed)
 
     completed --> [*]
-    failed --> queued : admin re-enqueue
+    failed --> queued : manual retry
     failed --> [*]
     cancelled --> [*]
-    dead_lettered --> queued : admin re-enqueue
+    dead_lettered --> queued : manual retry
     dead_lettered --> [*]
 ```
 
-**Terminal states**: `completed`, `failed`, `cancelled`, `dead_lettered`. Tasks in terminal states do not transition to any other state except `dead_lettered` → `queued` and `failed` → `queued` via explicit administrative re-enqueue (PRD §5.8 Re-enqueue rules). Cancellation is a first-class terminal lifecycle state; `cancelled` and `forcibly_cancelled` result codes record the cancellation outcome or mode. Each terminal state allows only certain result codes (`completed`: `success`/`warning`; `failed` and `dead_lettered`: `error`/`timed_out`; `cancelled`: `cancelled`/`forcibly_cancelled`/`superseded`/`dependency_failed`) — see the pairing table in PRD §5.12.
+**Terminal states**: `completed`, `failed`, `cancelled`, `dead_lettered`. Tasks in terminal states do not transition to any other state except `dead_lettered` → `queued` and `failed` → `queued` via an explicit manual retry, also called re-enqueue (PRD §5.8 Manual Retry). Cancellation is a first-class terminal lifecycle state; `cancelled` and `forcibly_cancelled` result codes record the cancellation outcome or mode. Each terminal state allows only certain result codes (`completed`: `success`/`warning`; `failed` and `dead_lettered`: `error`/`timed_out`; `cancelled`: `cancelled`/`forcibly_cancelled`/`superseded`/`dependency_failed`) — see the pairing table in PRD §5.12.
 
 **State Transition Table**:
 
@@ -545,7 +545,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | `running` | `dead_lettered`/`failed` | **Execution timeout** (`execution_deadline` passed; PRD §5.3 — terminal, task-attributed, never retried) | `finalize()` with terminal routing; result code = `timed_out`; `taskTimedOut`; **not** counted toward the worker blacklist |
 | Any non-terminal | `dead_lettered`/`failed` | **Lifetime timeout** (terminal; overrides retry/lease handling) | `finalize()` with terminal routing; result code = `timed_out`; `taskTimedOut` |
 | `waiting` | `dead_lettered`/`failed` | Wait group resolved with `fail` (member timeout, or `eval_budget_exceeded`, PRD §5.4) | `finalize()` with terminal routing; result code = `timed_out`; `waitTimedOut` |
-| `dead_lettered` / `failed` | `queued` | Admin re-enqueue (PRD §5.8 Re-enqueue rules) | Move the row from `te_task_results` back to `te_task_state`; DLQ case: set `queue_id = dead_lettered_from` and clear it; reset `retry_count` and `liveness_requeues`; clear the previous result, keep `context`; re-take the dedup identity / check supersession; queue-depth admission; set queue timeout; re-arm lifetime timer from now, SLA timer only if still in the future; emit `newTask` signal |
+| `dead_lettered` / `failed` | `queued` | **Manual retry** (re-enqueue) by the creator or a tenant administrator (PRD §5.8 Manual Retry) | Move the row from `te_task_results` back to `te_task_state`; DLQ case: set `queue_id = dead_lettered_from` and clear it; reset `retry_count` and `liveness_requeues`; clear the previous result, keep `context`; re-take the dedup identity / check supersession; queue-depth admission; set queue timeout; re-arm lifetime timer from now, SLA timer only if still in the future; emit `newTask` signal |
 | `claimed` / `running` | `queued` / `scheduled` | **Voluntary release** by the lease holder (PRD §5.6); `scheduled` when `delay_secs` is given | Release slots; clear lease, `assignee`, and deadlines; set `resume_pending = true`; cancel an armed wait group; apply optional checkpoint; `queued`: set queue timeout, emit `newTask`; `scheduled`: set scheduled timer. To `queued`: re-entry, never refused; to `scheduled`: admission into `tenant_deferred` (full → `429`). No change to retry budgets or the blacklist |
 | `claimed` / `running` | (unchanged) | **Reassignment** (admin) to (`subject_id`, `worker_id`) | Set the new assignee, clear `lease_token` and `session_id`, `lease_epoch + 1`, `handoff_until = now + lease` (accept window); enqueue `TaskReassigned`. The old holder gets `LEASE_LOST` |
 | `claimed` / `running` | (unchanged) | **Accept** by the new assignee | Guarded update `WHERE lease_token IS NULL AND assignee_subject = ctx.subject_id AND assignee = :worker_id`: new random `lease_token`, `session_id` = the acceptor's session (renewed), clear `handoff_until`, return the `Lease`; no match → `404`. An expired accept window is requeued by the deadline scan, with no blacklist strike |
@@ -560,7 +560,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 
 **Queue-depth accounting** (PRD §5.2): two counted sets, changed in the same transaction as the state. **Queued** (`queued`) feeds `queue_tenant` (`te_tenant_queue_backlog`); the queue-wide and domain-wide limits (`queue_global`, `domain_global`) are sampled ceilings with no counter row (§3.7 Hot-row rules). **Deferred** (`scheduled`, `blocked`, `waiting`, `paused`) feeds `tenant_deferred`.
 
-- **Admission** (guarded, may get `429`): creation, bulk move, admin re-enqueue, recurring spawn (once PRD §5.22 exists), and deferral by choice — park (→ `waiting`), release with delay (→ `scheduled`), pause (→ `paused`). Leaving `queued` this way also decrements queued.
+- **Admission** (guarded, may get `429`): creation, bulk move, manual retry, recurring spawn (once PRD §5.22 exists), and deferral by choice — park (→ `waiting`), release with delay (→ `scheduled`), pause (→ `paused`). Leaving `queued` this way also decrements queued.
 - **Re-entry** (never refused): retry and lease-expiry requeue (→ `scheduled`), release without delay (→ `queued`).
 - **Hand-over** (never refused): `scheduled`/`blocked`/`waiting` → `queued` (→ `paused` while paused), resume (`paused` → `queued`).
 - **Exit**: claim, cancel, lifetime/queue timeout, terminal wait timeout.
@@ -590,7 +590,7 @@ Running tasks are in neither set. Re-entry happens at most once per claim with a
 | `claimed` → `running` | Kept | Kept |
 | `running` → `waiting` (task parked; the next claim issues a new token and `+1` epoch) | Cleared (`NULL`) | Kept |
 | → `queued` / `scheduled` (lease expiry, retry, voluntary release) | Cleared (`NULL`) | Kept |
-| Admin re-enqueue (`dead_lettered` / `failed` → `queued`) | Cleared (`NULL`) | Kept |
+| Manual retry (`dead_lettered` / `failed` → `queued`) | Cleared (`NULL`) | Kept |
 | Worker complete/fail → terminal | Kept (enables idempotent completion replay) | Kept |
 | Forced cancel, supersession (`forced` mode), lifetime timeout, other non-worker terminal transitions | Cleared | Kept |
 
@@ -657,7 +657,7 @@ gears/task-engine/
         │   │   ├── deps.rs       # Dependency management
         │   │   ├── search.rs     # Search and filtering
         │   │   ├── bulk.rs       # Bulk operations
-        │   │   └── admin.rs      # DLQ inspection, re-enqueue (task `admin`); runtime config (queue `configure`)
+        │   │   └── admin.rs      # DLQ inspection (task `admin`); runtime config (queue `configure`)
         │   ├── routes.rs         # OperationBuilder route registration
         │   ├── dto.rs            # REST DTOs (serde + utoipa)
         │   ├── error.rs          # Error response mapping
@@ -748,7 +748,7 @@ Responsibilities:
 - Validate cross-references after that: same **task domain** (§3.8), not already unsatisfiable (no cycle check: dependencies are fixed at creation, §4.6 Dependencies); else `400`
 - Manage state transitions per the state machine (§3.1); `attempt` is bumped only on claim (not on retry/lease requeue, and not on the claim of a task resumed from `waiting`, marked by `resume_pending`)
 - **Voluntary release** (PRD §5.6): fenced like any worker write; in one transaction move `claimed`/`running` → `queued` (or `scheduled` with `run_after = now + delay_secs`), release slots, clear lease and `assignee`, set `resume_pending = true` (the next claim does not bump `attempt`), apply the optional checkpoint, cancel an armed wait group (§3.2 WaitConditionService), and enqueue `TaskQueued { reason: released }`. It touches neither `retry_count`, `liveness_requeues`, nor the worker blacklist. Without a delay it is a re-entry; with a delay an admission into `tenant_deferred` (§3.1)
-- **Re-enqueue** (`dead_lettered` or `failed` → `queued`, PRD §5.8 Re-enqueue rules, `admin`): after the type's license requirement is checked again, before the transaction (§3.3 Task type license requirement; `creator` uses the stored `created_by_type` / `created_by`), in one transaction move the row from `te_task_results` back to `te_task_state`; set `queue_id` to `dead_lettered_from` (DLQ case) or keep it (`failed` case); reset `retry_count` and `liveness_requeues` to 0; clear result code, output, error and warnings, keep `context`; re-arm the lifetime timer at `now + lifetime_timeout` and the SLA timer only if `sla_deadline > now`; re-take the dedup identity in `te_dedup` (held by another task → `already_exists` `409`) and check `te_supersede_heads` (newer order → `failed_precondition` / `STALE_ORDER`); run queue-depth admission (may be refused `429`); set queue timeout; enqueue `TaskQueued { reason: reenqueued }` with the acting subject; emit `newTask`
+- **Manual retry** (re-enqueue; `dead_lettered` or `failed` → `queued`, PRD §5.8 Manual Retry, `POST /tasks/{id}/retry`, actions `retry` and `create`): authorize first (§3.3 Authorization Model, *Manual retry*); after the type's license requirement is checked again, before the transaction (§3.3 Task type license requirement; `creator` uses the stored `created_by_type` / `created_by`), in one transaction move the row from `te_task_results` back to `te_task_state`; set `queue_id` to `dead_lettered_from` (DLQ case) or keep it (`failed` case); reset `retry_count` and `liveness_requeues` to 0; clear result code, output, error and warnings, keep `context`; re-arm the lifetime timer at `now + lifetime_timeout` and the SLA timer only if `sla_deadline > now`; re-take the dedup identity in `te_dedup` (held by another task → `already_exists` `409`) and check `te_supersede_heads` (newer order → `failed_precondition` / `STALE_ORDER`); run queue-depth admission (may be refused `429`); set queue timeout; enqueue `TaskQueued { reason: reenqueued }` with the acting subject and the optional `reason` (event field `retry_reason`); emit `newTask`. The move is a guarded update `WHERE state_code IN (failed, dead_lettered)` under the caller's `AccessScope`, so a concurrent retry or a task in another state changes nothing (`failed_precondition` `400`)
 - **Fence every worker-side write** (start, progress accept, checkpoint, complete/fail, release, set/arm/park wait, worker entries): one guarded `update_many … WHERE task_id = ? AND lease_token = ? AND assignee_subject = ctx.subject_id AND state_code IN (claimed, running)`; `rows_affected == 0` → `409` `aborted` / `LEASE_LOST` (§3.3 Error Response Format). The state write and its `te_events`/outbox rows share the transaction, so a rejected write leaves no trace
 - **Terminal transitions** go through `finalize()` only (§4.6 Terminal Transition), from every service and background loop; no other code path deletes a `te_task_state` row or writes `te_task_results`
 - Handle task completion with structured results (result code, output, error, warnings); terminal routing for failure/timeout is DLQ-if-configured-else-`failed`; a `wait_for_children` parent's successful completion is rejected `CHILDREN_PENDING` while a child is non-terminal. **Idempotent completion replay**: if the fenced update matches nothing but the task is terminal with the same `lease_token` and `assignee_subject` and a canonical-JSON-equal result, return `200` with the stored outcome and the platform `Idempotency-Replayed: true` header (no write); a different result → `failed_precondition` `400`
@@ -1011,7 +1011,8 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 | `cancel` | Cancel tasks (single and bulk) | `/tasks/{id}/cancel`, `/tasks/bulk/cancel` |
 | `pause` | Pause and resume a task; allows nothing else. Policies give it to the task's creator or owner subject (constraint on `created_by` / `owner_id`) and to tenant administrators (§3.1 Task pause) | `/tasks/{id}/pause`, `/tasks/{id}/resume` |
 | `lookup` | Task lookup for resource gears: owner tenant, type, creator, owner subject, state, lease holder, lease epoch, resource references; no payload; allows nothing else (§3.3 Task lookup for resource gears) | `GET /tasks/{id}/lookup` |
-| `admin` | Administrative operations on tasks | DLQ inspection and re-enqueue, reassignment, bulk reprioritize/retry/move |
+| `retry` | Retry a `failed` or `dead_lettered` task (manual retry, re-enqueue); allows nothing else. Policies give it to the task's creator (constraint on `created_by`) and to tenant administrators. A retry also needs `create` on the task's type and target queue (§3.3 Authorization Model, *Manual retry*) | `/tasks/{id}/retry`, `/tasks/bulk/retry` |
+| `admin` | Administrative operations on tasks | DLQ inspection, reassignment, bulk reprioritize/move |
 | `read` (queue resource) | Read queues | `GET /queues`, `GET /queues/{id}` |
 | `configure` (queue resource) | Change queue runtime configuration | `POST /admin/config`, `GET /admin/config/{version}` |
 
@@ -1028,7 +1029,7 @@ See [ADR-0016](ADR/0016-authorization-model.md) and PRD §5.11.
 | Operation | `resource.type` | `resource.id` | `resource.properties` |
 |---|---|---|---|
 | Create | the task's concrete type | — | `owner_tenant_id`, `type_id`, `queue_id`, `owner_id` |
-| One existing task (read, change, cancel, pause, single worker call) | the task's concrete type | task ID | the same, from the task, plus `created_by` |
+| One existing task (read, change, cancel, pause, retry, single worker call) | the task's concrete type | task ID | the same, from the task, plus `created_by` |
 | Search, list, claim, bulk | `gts.cf.core.tasks.task.v1~` | — | — |
 | One queue (read, configure) | `gts.cf.core.tasks.queue.v1~` | queue ID | `owner_tenant_id` = root tenant (queues are platform-owned) |
 
@@ -1047,6 +1048,8 @@ See [ADR-0016](ADR/0016-authorization-model.md) and PRD §5.11.
 **Worker calls**: every other worker call (start, progress, checkpoint, complete, fail, release, waits, worker entries) is authorized once per request, and the constraints are added to the fenced `UPDATE`. On an explicit denial the engine releases the task on the system path, like a voluntary release (no budget, attempt, or blacklist change), and returns `403`. An unreachable PDP returns `503` and changes nothing.
 
 **Revocation through constraints**: the PDP may allow the call while its constraints no longer cover the task (for example the worker's queue or type grant was narrowed). The fenced `UPDATE` then matches 0 rows. Before answering `LEASE_LOST`, a single-task worker call re-reads the task by ID without scope (§2.1 `allow_all()` list, item 3): if token, holder, and state still match the caller's lease, the task was excluded by scope, not lost, so the engine releases it exactly as for a denial and returns `403`; otherwise it returns `LEASE_LOST` as before. This costs one extra read, only on the failure path, and keeps a revoked task from staying `running` until its execution timeout.
+
+**Manual retry** (PRD §5.8 Manual Retry): two PDP calls, made concurrently. (1) `retry` on the finished task, prefetched from `te_task_results` with `created_by` in `resource.properties`; the returned constraints go into the guarded move, so a creator policy (`created_by eq <caller>`) and a tenant administrator policy (tenant constraint only) both work, and the `404` / `403` rule applies as above. (2) `create` with the task's type and the **target** queue (`dead_lettered_from` for a dead-lettered task, else its current queue), as for a new create; a denial is `403`. A creator who has lost `create` on the type therefore cannot retry. `admin` does not include `retry`. As for `pause`, an owner-only policy needs a PDP plugin that can check subject constraints; with the bundled tenant-only plugins every holder of `retry` can retry any task in the tenant. Bulk retry makes the same two checks per task.
 
 **Acting for a task**: the claim response carries `owner_tenant_id`, `created_by`, and `owner_id`, all set by the engine. The SDK helper for downstream calls sets `tenant_context = { root_id: owner_tenant_id, mode: root_only }`. The engine never stores or forwards the creator's bearer token.
 
@@ -1107,7 +1110,7 @@ Worker ──call + X-Task-Context: <task_id>;epoch=<n>──► Resource gear
 
 **Task type license requirement** (PRD §5.12 Task Type License Requirement). A type's `license` trait `{ resource_type, resource_id?, subject: tenant | creator }` names a Resource licensing contract (derived from `gts.cf.core.lic.res.v1~`) and, optionally, an instance id — for a feature, its well-known name. The registering gear (or the platform vendor) registers that contract with the License Resolver; the engine registers no licensing contract of its own.
 
-- **When**: on create (including worker-created children and superseding creates) and on admin re-enqueue (single and bulk retry), **before** the transaction opens, after `authorize(create)` / `authorize(admin)` and type resolution. Never on claim, start, heartbeat, retry, resume, release, completion, bulk move, or reprioritize.
+- **When**: on create (including worker-created children and superseding creates) and on manual retry (single and bulk), **before** the transaction opens, after `authorize(create)` (and, for a retry, `authorize(retry)`) and type resolution. Never on claim, start, heartbeat, retry, resume, release, completion, bulk move, or reprioritize.
 - **Request** (`license-resolver-sdk`, `PlatformLicenseResolverApi::is_licensed`): `PlatformIsLicensedRequest { tenant_id: owner_tenant_id, subject, resource: Resource { gts_type: trait.resource_type, id: trait.resource_id, metadata: {} }, context: LicenseCheckContext::default() }`. `subject` is `SubjectInput::License(Subject { gts_type: gts.cf.core.lic.subj.v1~cf.core.lic.tenant.v1~, id: owner_tenant_id })` for `tenant`, and `SubjectInput::Principal(PrincipalSubject { principal_type, id })` for `creator` — the caller's `subject_type` / `subject_id` on create, the stored `created_by_type` / `created_by` on re-enqueue (the resolver maps the principal type to a Subject contract; a creator with no principal type is not granted). Everything comes from the trait and the task's own server-set fields, never from the request body. The caller-scoped `LicenseResolverApi` is not used: its answer is only a hint, about the caller's own tenant, and the owner tenant may differ.
 - **Plane**: the call uses the engine's own `PlatformSecurityContext`, the one exception to "platform plane only at startup" (§3.3 Planes). It never reaches `PolicyEnforcer`, carries only the fields above, and its answer only allows or refuses the create or re-enqueue.
 - **Outcome**: `granted: true` → continue; `granted: false` → `permission_denied` `403`, `context.reason = "LICENSE_FEATURE_REQUIRED"`, field violation naming `license.resource_type` and `license.resource_id` (part of the public type definition, never another tenant's data), nothing stored. Any resolver error, timeout, or unreachable resolver → `service_unavailable` `503`, nothing stored (fail closed). The check runs concurrently with the creator checks (§3.3 Creator authority); any refusal rejects the request.
@@ -1143,6 +1146,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/cancel` | Cancel task | `cancel` |
 | `POST` | `/tasks/{id}/pause` | Pause the task and its unfinished child tasks (body: optional `reason`). Pausing a paused task changes nothing (§3.1 Task pause) | `pause` |
 | `POST` | `/tasks/{id}/resume` | Resume a paused task and its child tasks. Resuming a task that is not paused changes nothing | `pause` |
+| `POST` | `/tasks/{id}/retry` | **Manual retry** (re-enqueue) of a `failed` or `dead_lettered` task (body: optional `reason`; PRD §5.8 Manual Retry): retry budgets reset, previous result cleared, lifetime restarted, dedup identity re-taken (`409` if held by another task). A task in any other state: `400`, nothing changes | `retry` + `create` |
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
@@ -1186,7 +1190,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 |---|---|---|---|
 | `POST` | `/tasks/bulk/cancel` | Batch cancel | `cancel` |
 | `POST` | `/tasks/bulk/reprioritize` | Batch change of `priority` and/or `urgency`; raising to `critical` also needs `expedite` per task (else `unauthorized`) | `admin` |
-| `POST` | `/tasks/bulk/retry` | Batch re-enqueue of `dead_lettered` or `failed` tasks (PRD §5.8 Re-enqueue rules) | `admin` |
+| `POST` | `/tasks/bulk/retry` | Batch manual retry of `dead_lettered` or `failed` tasks (PRD §5.8 Manual Retry); a task in another state → `invalid_state` | `retry` + `create` per task |
 | `POST` | `/tasks/bulk/move` | Batch move between queues | `admin` |
 
 **Bulk authorization & response shape** (PRD §5.18): bulk operations evaluate authorization **per task** via `PolicyEnforcer`/`AccessScope` (fail-closed per task, not whole-batch) and return a **partial-success** body — a per-task result list `[{ task_id, outcome }]` where `outcome ∈ {succeeded, unauthorized, not_found, invalid_state}`. HTTP status is `207`-style multi-status semantics carried in the body (overall `200` with per-item outcomes). Authorized tasks proceed even when other items in the batch are unauthorized.
@@ -1198,7 +1202,6 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
 | `GET` | `/admin/dlq` | List dead-letter queue tasks | `admin` |
-| `POST` | `/admin/tasks/{id}/reenqueue` | Re-enqueue a `dead_lettered` or `failed` task (PRD §5.8 Re-enqueue rules): retry budgets reset, previous result cleared, lifetime restarted, dedup identity re-taken (`409` if held by another task) | `admin` |
 | `POST` | `/admin/config` | Save a new runtime configuration version into `te_runtime_config` in the default domain database, and publish `configUpdated` in the same transaction — one event per queue whose effective settings change (a task-type-pattern override or global default fans out to every affected queue), all carrying the saved `config_version`. Returns `202 Accepted` with the version number. Because each task domain has its own database, the limits cannot update everywhere in one transaction. Instead, each domain's background maintenance job reads new versions and updates its local counter limits and sampled ceilings, records the applied version locally, and retries if a step fails | `configure` on queues (`queue_configure`) |
 | `GET` | `/admin/config/{version}` | Check if a config version has been applied across all domains, showing which domains are updated and which are still pending | `configure` on queues (`queue_configure`) |
 
@@ -1514,7 +1517,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `te_ring_state` | One row per slot: `ring_slot`, `bucket`, `status` (`active` / `recycling` / `free`), `changed_at` | **No** | The ring fence: writers of old buckets and the recycling step lock the same row, so no write lands in a slot being recycled (§3.7 *Ring fence*) |
 | `te_dedup`, `te_supersede_heads` | Creation identities | **No** | Primary key must be globally unique; narrow rows deleted in batches |
 
-- **Terminal transition** (worker complete/fail, cancel, timeout, dead-letter): in one transaction, move the row from `te_task_state` to `te_task_results` (copying the predecessor list into `predecessors`) and delete the task's live-only rows. A `cascade` timer created in that transaction stays until its cascade ends (§4.6 Cascades). Admin re-enqueue moves the state row back but does not restore dependencies. Idempotent completion replay (§3.2 TaskService) reads `te_task_results`.
+- **Terminal transition** (worker complete/fail, cancel, timeout, dead-letter): in one transaction, move the row from `te_task_state` to `te_task_results` (copying the predecessor list into `predecessors`) and delete the task's live-only rows. A `cascade` timer created in that transaction stays until its cascade ends (§4.6 Cascades). A manual retry moves the state row back but does not restore dependencies. Idempotent completion replay (§3.2 TaskService) reads `te_task_results`.
 - **Partition key = `ring_slot SMALLINT NOT NULL`** = `⌊days_since_epoch(task_created_at) / bucket_days⌋ mod ring_slots`, computed once in Rust from the task's UUID v7 id, for every ring table above (PostgreSQL / MySQL `PARTITION BY LIST (ring_slot)`, exactly `ring_slots` partitions created by the migrations through a ToolKit helper, [#5481](https://github.com/constructorfabric/gears-rust/issues/5481)). All rows of one task land in one slot, a lookup by `task_id` filters `ring_slot = slot_of(id)`, and a `created_at` window filters `ring_slot IN (slots covering it)`. Engine-scoped events with no task (`configUpdated`, `workerBlacklisted`) use their own event id timestamp.
 - **Ring fence and retained tasks**: let `c` be the current bucket. A transaction that writes a history row (event, entry, tag change, terminal result) for a task of bucket `b ≤ c + 2 − N` first reads the `te_ring_state` row of the task's slot with `lock_exclusive()`. This covers the bucket being recycled now, every older bucket, and one more bucket as a margin for clock differences between nodes. If the row is `active` for bucket `b`, the row goes to the ring. Otherwise the task is **retained**: its reads and all its new rows use the `te_*_retained` tables, never the ring. Writes for newer tasks, which are almost all writes, skip the check. Only tasks older than about `(N − 3) × W` days take this lock, so it costs nothing on the hot path. Because the mark step (§3.2 RetentionService) locks the same row, no write can land in a slot after it is marked `recycling`, whatever a node's cache or clock says. ToolKit work: [#5481](https://github.com/constructorfabric/gears-rust/issues/5481).
 - **No database foreign keys between task tables** (ADR-0009): PostgreSQL needs the partition key in a foreign key to a partitioned table, MySQL does not support them at all, and rescue moves rows to `_retained` tables. Rows that refer to a task are written and removed in that task's transactions; reconciliation reports orphans (`te_orphan_rows_total`).
@@ -1592,7 +1595,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `execution_deadline` | TIMESTAMP (nullable) | Absolute deadline for the current claimed run; set at every `start` from the task's effective execution timeout (never `NULL` while `running`), cleared on leaving `running`; never extended by heartbeat. With worker-session leases (ADR-0017) this is what bounds a hung handler in a live worker process |
 | `superseded_by` | UUID (nullable) | Set in the supersession transaction (PRD §5.1 Task Supersession); when set, the terminal `cancelled` transition stamps `result_code = superseded` regardless of the result a `graceful`-mode worker reports, and the `taskCancelled` event carries `superseded_by` |
 | `run_after` | TIMESTAMP (nullable) | Set only in `scheduled`; cleared when the task leaves `scheduled`. Invariant: a task enters `queued` only when `run_after` is `NULL` or has passed (§3.1 transition table), so dispatch never filters on it |
-| `dead_lettered_from` | UUID (nullable) | Set on every transition to `dead_lettered`, which also sets `queue_id` to the queue's DLQ; admin re-enqueue moves the task back to this queue |
+| `dead_lettered_from` | UUID (nullable) | Set on every transition to `dead_lettered`, which also sets `queue_id` to the queue's DLQ; a manual retry moves the task back to this queue |
 | `progress_json` | JSON (nullable) | |
 | `queue_slot_shard` | SMALLINT (nullable) | Shard of the `queue_global` concurrency row this task reserved at claim; `NULL` when not leased or the dimension is unlimited. Release decrements exactly this shard, and reconciliation counts per shard from it (§3.7 Counter reconciliation) |
 | `type_slot_shard` | SMALLINT (nullable) | Same, for the `type_global` concurrency row |
@@ -1799,7 +1802,7 @@ Occupied creation identities: derived dedup identities (PRD §5.1 Derived Dedup 
 | `active_or_succeeded` | `completed` with `success` / `warning`: `expires_at = terminal_at + effective retention`; otherwise delete the row |
 | `caller_key` | `expires_at = created_at + idempotency_key_window_days`; delete the row at once if that time has passed |
 
-An admin re-enqueue sets `expires_at` back to `NULL` if the row still exists. The RetentionService deletes rows with `expires_at < now` (§3.2 step 4).
+A manual retry sets `expires_at` back to `NULL` if the row still exists. The RetentionService deletes rows with `expires_at < now` (§3.2 step 4).
 
 **Size**: the table holds the live tasks plus the caller keys of the last key window and the opted-in `active_or_succeeded` successes — not every stored task. At the capacity profile (500 million tasks over 100 days, about 5 million creates a day) a 7-day window keeps about 35 million rows, instead of 500 million if keys were held for the whole retention.
 
@@ -3232,7 +3235,8 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-progress` | §3.2 Progress Cache; §3.3 Progress endpoint |
 | `cpt-cf-task-engine-fr-progress-events` | §3.1 GTS Base Types (progress traits); §3.2 Progress Cache (settings resolution, flush-time emission); §3.2 Event Producer (`TaskProgressed`); §4.1 `progress_policies` |
 | `cpt-cf-task-engine-fr-retry` | §3.1 State Machine (retry transitions); §4.6 Backoff Computation |
-| `cpt-cf-task-engine-fr-dead-letter` | §3.1 State Machine (dead_lettered, re-enqueue); §3.2 TaskService (Re-enqueue); §3.3 Admin Endpoints |
+| `cpt-cf-task-engine-fr-task-retry` | §3.1 State Machine (manual retry rows); §3.2 TaskService (Manual retry); §3.3 Authorization Model (`retry`, *Manual retry*), task and bulk endpoints |
+| `cpt-cf-task-engine-fr-dead-letter` | §3.1 State Machine (dead_lettered, manual retry); §3.2 TaskService (Manual retry); §3.3 Admin Endpoints |
 | `cpt-cf-task-engine-fr-parent-child` | §3.1 Domain Model (parent_task_id); §3.2 TaskService; §4.6 Task Creation Admission (parent lock), Terminal Transition, Cascades |
 | `cpt-cf-task-engine-fr-dependencies` | §3.1 TaskDependency, State Machine (block/unblock); §3.7 `te_dependencies` (`on_failure_code`); §4.6 Dependencies (fixed at creation), Cascades |
 | `cpt-cf-task-engine-fr-link-authz` | §3.2 TaskService; §3.3; §3.7 `te_dependencies`, Lock ordering (locking reads); §4.6 Task Creation Admission, Dependencies |
