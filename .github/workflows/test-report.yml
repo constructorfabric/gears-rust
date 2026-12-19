@@ -124,6 +124,12 @@ jobs:
               "Test Suite (windows-latest) / nextest") expected=rust-tests-Windows ;;
               "Test Suite (macos-latest) / nextest")   expected=rust-tests-macOS ;;
               "Integration tests")                     expected=rust-tests-integration ;;
+              # Integration split into matrix groups: job `Integration tests (group N)`
+              # uploads `rust-tests-integration-N`. Both forms are accepted, so the
+              # split can land in ci.yml after this file is on the default branch.
+              "Integration tests (group "[0-9]*")")
+                group=${job#"Integration tests (group "}
+                expected=rust-tests-integration-${group%")"} ;;
               e2e)                                     expected=e2e-tests-local ;;
               "e2e-event-broker-process")           expected=e2e-tests-event-broker-process ;;
               e2e-docker)                              expected=e2e-tests-docker ;;
