@@ -481,8 +481,6 @@ stateDiagram-v2
     claimed --> running : worker starts
 
     running --> waiting : wait condition set
-    claimed --> waiting : wait set by API consumer (revokes lease)
-    queued --> waiting : wait set by API consumer
     running --> completed : worker completes (success)
     running --> cancelled : worker completes (cancelled)
     running --> failed : worker completes (terminal failure, no DLQ)
@@ -528,7 +526,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | `blocked` | `cancelled` | Dependencies unsatisfiable — `ALL`: any `cancel` link's predecessor failed; `ANY`: every link is a `cancel` link whose predecessor failed (`failed`/`cancelled`/`dead_lettered`, PRD §5.9; failures on `ignore` links satisfy the link instead); applied through the cascade mechanism (§4.6 Cascades: inline in the predecessor's terminal transaction up to `cascade_inline_limit`, durably continued beyond it), cascading to own successors | `finalize()`; result code = `dependency_failed` |
 | `queued` | `claimed` | Worker atomic claim | Delete queue timeout; set `session_id` to the worker's session and renew it, lowering the session lease to the task's lease (the task's `heartbeat_timeout` if set, else `default_lease_duration_secs`) if shorter (ADR-0017); set `assignment_deadline = now + assignment_timeout` (if configured). Session expiry, assignment and execution timeouts are enforced by the deadline scans (§3.2 TimerService) |
 | `claimed` | `running` | Worker start | Clear `assignment_deadline`; set `execution_deadline = now + effective execution_timeout` (always set — every task has one, PRD §5.3; set again on every start, so time spent `waiting` is never counted) |
-| `running` (worker, or API consumer); `claimed` / `queued` (API consumer) | `waiting` | Wait condition set (task is **parked**, PRD §5.4) | Admission into `tenant_deferred` (full → `429`, nothing changes); release slots (if leased); clear `lease_token`, `session_id`, `assignee`, `assignment_deadline`, `execution_deadline`; from `queued`: delete queue timeout and decrement the queued backlog; apply optional checkpoint; set wait condition timeout timer (if configured) |
+| `running` (worker, with its lease) | `waiting` | Wait condition set (task is **parked**, PRD §5.4) | Admission into `tenant_deferred` (full → `429`, nothing changes); release slots; clear `lease_token`, `session_id`, `assignee`, `assignment_deadline`, `execution_deadline`; apply optional checkpoint; set wait condition timeout timer (if configured) |
 | `waiting` | `queued` | Condition satisfied, or wait timeout configured to resume | Delete wait timeout; set `resume_pending = true`; set queue timeout; emit `newTask` signal (hand-over, never refused) |
 | `running` | `completed` | Worker completes successfully | `finalize()`; result code = `success` / `warning` |
 | `running` | `cancelled` | Worker completes after graceful cancellation | `finalize()`; result code = `cancelled` (`superseded` when `superseded_by` is set) |
@@ -809,7 +807,7 @@ A heartbeat renews the session row only (`UPDATE te_worker_sessions SET lease_un
 Durable suspension manager. Owns wait condition lifecycle and resolution. See [ADR/0004-wait-condition-model.md](ADR/0004-wait-condition-model.md).
 
 Responsibilities:
-- Set wait conditions on running tasks, or — API consumer only — on `queued`/`claimed` tasks (transitions task to `waiting` and **parks** it: releases slots, clears lease and assignee, applies an optional checkpoint in the same transaction — PRD §5.4). Parking is an admission into `tenant_deferred` (§3.1): if full, `429` and nothing changes. Arming does not count
+- Set wait conditions on running tasks, only by the lease holder — there is no API-consumer path, a consumer cannot park a task (transitions task to `waiting` and **parks** it: releases slots, clears lease and assignee, applies an optional checkpoint in the same transaction — PRD §5.4). Parking is an admission into `tenant_deferred` (§3.1): if full, `429` and nothing changes. Arming does not count
 - **Event-wait admission** (PRD §5.4 Bounded per tenant): setting or arming a group with event conditions reserves, in the same transaction, one place per event condition in `te_tenant_wait_counters` (§3.7) on each applicable dimension — `tenant_event_waits`, `tenant_event_waits_per_type`, and, for a condition without `event_subject_id`, `tenant_unkeyed_event_waits_per_type`. Any full dimension → `resource_exhausted` `429` (`context.reason = "EVENT_WAIT_LIMIT"`, dimension only), nothing stored, lease kept. A condition frees its places when it leaves `pending` (satisfied, timed out, cancelled) and in `finalize()`
 - Resume by transitioning `waiting` → `queued` with `resume_pending = true`; resolved wait data (event header, input, child counts, timeout indication) is stored on the wait condition and returned with the next claim
 - Manage four built-in wait condition kinds:
@@ -982,7 +980,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change a task the caller does not hold (no lease token) | Tags, wait condition resolve (provide input), API-consumer wait set, adding a child without the parent's lease |
+| `update` | Change a task the caller does not hold (no lease token) | Tags, wait condition resolve (provide input), adding a child without the parent's lease |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
 | `claim` | Claim tasks and drive the execution path (every lease-fenced call) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
@@ -1093,7 +1091,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
-| `POST` | `/tasks/{id}/wait-conditions` | Set wait conditions — one request carries the whole group (`conditions[]` + `mode` `all`/`any`, optional checkpoint) and parks the task. With `park = false` (worker only) the group is **armed**: it starts matching while the task keeps running (PRD §5.4 Arm before acting) | `claim` (worker, with `lease_token`) or `update` (API consumer, no token; revokes any lease) |
+| `POST` | `/tasks/{id}/wait-conditions` | Set wait conditions — one request carries the whole group (`conditions[]` + `mode` `all`/`any`, optional checkpoint) and parks the task. With `park = false` (worker only) the group is **armed**: it starts matching while the task keeps running (PRD §5.4 Arm before acting) | `claim` (worker, with `lease_token`; there is no API-consumer path) |
 | `POST` | `/tasks/{id}/wait-conditions/park` | Park the armed group (body: `lease_token`, optional `checkpoint`). Already satisfied → `200` with resolved data, task stays `running`; otherwise the task is parked | `claim` |
 | `GET` | `/tasks/{id}/wait-conditions` | List wait conditions | `read` |
 | `POST` | `/wait-conditions/{id}/resolve` | Resolve wait condition (input) | `update` |
