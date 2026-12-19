@@ -986,7 +986,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 | `update` | Change a task the caller does not hold (no lease token) | Tags, dependency add/remove (on the successor), wait condition resolve (provide input), API-consumer wait set, adding a child without the parent's lease |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
-| `claim` | Claim tasks and drive the execution path (every lease-fenced call) | Worker claim, accept of a reassignment, start, heartbeat (single and batch), progress, checkpoint, complete, release, worker wait set and park, worker entry creation |
+| `claim` | Claim tasks and drive the execution path (every lease-fenced call) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
 | `cancel` | Cancel tasks (single and bulk) | `/tasks/{id}/cancel`, `/tasks/bulk/cancel` |
 | `admin` | Administrative operations on tasks | DLQ inspection and re-enqueue, reassignment, bulk reprioritize/retry/move |
 | `read` (queue resource) | Read queues | `GET /queues`, `GET /queues/{id}` |
@@ -1006,7 +1006,7 @@ See [ADR-0016](ADR/0016-authorization-model.md) and PRD §5.11.
 |---|---|---|---|
 | Create | the task's concrete type | — | `owner_tenant_id`, `type_id`, `queue_id`, `owner_id` |
 | One existing task (read, change, cancel, single worker call) | the task's concrete type | task ID | the same, from the task |
-| Search, list, claim, batch heartbeat, bulk | `gts.cf.core.tasks.task.v1~` | — | — |
+| Search, list, claim, bulk | `gts.cf.core.tasks.task.v1~` | — | — |
 | One queue (read, configure) | `gts.cf.core.tasks.queue.v1~` | queue ID | `owner_tenant_id` = root tenant (queues are platform-owned) |
 
 - `supported_properties` for tasks: `owner_tenant_id`, `id`, `owner_id`, `type_id`, `queue_id`, `assignee_subject`, `created_by`. `type_id` and `queue_id` are `pep_prop` columns on `te_task_state` and `te_task_results`.
@@ -1019,7 +1019,9 @@ See [ADR-0016](ADR/0016-authorization-model.md) and PRD §5.11.
 
 **Barriers**: requests send `barrier_mode: respect` (`authz_resolver_sdk::BarrierMode::Respect`, the platform default). A claim whose queues are all `operated_by: platform` sends `barrier_mode: ignore` (`BarrierMode::Ignore`); the PDP decides whether the caller may use it. The platform enum has exactly these two values (`Respect`, `Ignore`), shared with `tenant_resolver_sdk::BarrierMode`.
 
-**Worker calls**: each request is authorized once (a batch heartbeat once for all its leases), and the constraints are added to the fenced `UPDATE`. On an explicit denial the engine releases the task on the system path, like a voluntary release (no budget, attempt, or blacklist change), and returns `403`. An unreachable PDP returns `503` and changes nothing.
+**Heartbeats skip the PDP**: a heartbeat renews the caller's worker session and reports the state of the listed leases; it writes no task data. It is authenticated (local token validation), guarded on `worker_subject = ctx.subject_id` for the session, and each listed lease is checked for token, holder, and state (ADR-0017). It never calls the PDP, so a PDP outage does not expire sessions or requeue running tasks platform-wide; a revoked worker is stopped at its next PDP-checked worker call instead (below).
+
+**Worker calls**: every other worker call (start, progress, checkpoint, complete, fail, release, waits, worker entries) is authorized once per request, and the constraints are added to the fenced `UPDATE`. On an explicit denial the engine releases the task on the system path, like a voluntary release (no budget, attempt, or blacklist change), and returns `403`. An unreachable PDP returns `503` and changes nothing.
 
 **Acting for a task**: the claim response carries `owner_tenant_id`, `created_by`, and `owner_id`, all set by the engine. The SDK helper for downstream calls sets `tenant_context = { root_id: owner_tenant_id, mode: root_only }`. The engine never stores or forwards the creator's bearer token.
 
@@ -1063,8 +1065,8 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `GET` | `/tasks/{id}` | Get task by ID | `read` |
 | `POST` | `/tasks/claim` | Claim up to `max_tasks` tasks (default 1, at most `claim_max_batch`) from queue(s) (long-poll). Body carries `worker_id` (required, PRD §5.6 Worker identity), optional `session_id` (ADR-0017), `queues[]`, `max_tasks`, `timeout`. Response: `session_id`, `heartbeat_interval_secs`, `claims: [{task, lease}]` | `claim` |
 | `POST` | `/tasks/{id}/start` | Start claimed task | `claim` |
-| `POST` | `/tasks/{id}/heartbeat` | Heartbeat: renews the task's worker session (and so every lease of that session); returns the control response for this task | `claim` |
-| `POST` | `/tasks/heartbeat` | **Batch heartbeat**: body `{session_id, leases: [{task_id, lease_token}]}` (up to `heartbeat_batch_max`, default 500). One write renews the session; one read checks the leases; per-task result (`ok` + control response, or `LEASE_LOST`) | `claim` |
+| `POST` | `/tasks/{id}/heartbeat` | Heartbeat: renews the task's worker session (and so every lease of that session); returns the control response for this task | authenticated, no PDP call (session subject guard) |
+| `POST` | `/tasks/heartbeat` | **Batch heartbeat**: body `{session_id, leases: [{task_id, lease_token}]}` (up to `heartbeat_batch_max`, default 500). One write renews the session; one read checks the leases; per-task result (`ok` + control response, or `LEASE_LOST`) | authenticated, no PDP call (session subject guard) |
 | `POST` | `/tasks/{id}/progress` | Update progress | `claim` |
 | `POST` | `/tasks/{id}/checkpoint` | Save checkpoint | `claim` |
 | `POST` | `/tasks/{id}/complete` | Complete with result | `claim` |
