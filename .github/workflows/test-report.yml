@@ -129,7 +129,9 @@ jobs:
               # split can land in ci.yml after this file is on the default branch.
               "Integration tests (group "[0-9]*")")
                 group=${job#"Integration tests (group "}
-                expected=rust-tests-integration-${group%")"} ;;
+                group=${group%")"}
+                [[ "$group" =~ ^[0-9]+$ ]] || continue
+                expected=rust-tests-integration-$group ;;
               e2e)                                     expected=e2e-tests-local ;;
               "e2e-event-broker-process")           expected=e2e-tests-event-broker-process ;;
               e2e-docker)                              expected=e2e-tests-docker ;;
