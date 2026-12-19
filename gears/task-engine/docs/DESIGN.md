@@ -2133,6 +2133,7 @@ gears:
       claim_poll_interval_ms: 1000        # cross-node long-poll wake-up: per-node queue-watcher probe interval, jittered ±20% (§3.2 Signal System)
       counter_shards: 8                   # max shards for any concurrency or backlog row, global or per tenant; effective = min(8, limit/32) (§3.7 Hot-row rules)
       slot_reconcile_interval_secs: 300   # recompute the counter tables' used values from task rows (§3.7)
+      create_plan_retries: 3              # create restarts from the top (pre-plan, PDP checks, transaction) when the plan changed; then 409 aborted (§4.6 Task Creation Admission)
 
       max_payload_size_bytes: 65536       # 64 KiB per task/entry (uncompressed canonical JSON, aggregate input+context+output)
       max_request_body_bytes: 1048576     # 1 MiB HTTP body (streaming-counted for chunked/HTTP2 bodies)
@@ -2370,7 +2371,7 @@ Structured JSON to stdout, ingested by centralized logging system.
 
 **Queue-depth admission security**: Per-tenant counters are keyed and scoped by the task's `owner_tenant_id`, so tenants cannot use each other's capacity. Parking and delayed release are admissions, so parking cannot grow a backlog without bound. The `429` response names only the full dimension and never returns other tenants' or global usage (side-channel). Checks run authorization → validation → dedup/replay → depth, so an unauthorized caller cannot probe capacity and a replay never consumes it. Limit changes (config override, runtime update) require the queue `configure` action and emit `configUpdated`; queue GTS registrations that raise `queue_max_queue_depth` are bounded by the engine-wide `global_max_queue_depth`, which only config can change. Capacity is shared among a tenant's subjects (no per-subject sub-limit); a hostile subject can exhaust its tenant's allowance but never another tenant's — isolate subjects with separate queues/PDP queue constraints where needed.
 
-**Derived dedup / supersession security**: (1) The identity hash folds in the type's GTS id (contract version), `owner_tenant_id` (the *target* tenant, not necessarily the caller's), and the scope component — `created_by` (`subject`, default) or nothing (`tenant`, only when the registrant opts in). There is no scope derived from the caller's `AccessScope`: at create time it describes the right to create the type in the queue, not the caller's rights on the data, so it cannot separate callers who see different data; a type whose result depends on the caller uses `subject` or puts the role or group into `key_fields`. The identity is not a credential. (2) The engine is not in the type-registration path (consuming gears register in the GTS registry directly), so it validates `dedup`/`supersede` traits against the type's input schema (required pointers, integer `order_field`, field-count/size caps) the first time it resolves the type, caches the verdict keyed by (Registry Reference, revision), and treats an invalid trait as a non-creatable type (fail closed, `invalid_argument` on create); who may register types is governed by the GTS registry authorization. (3) Identity is computed only from schema-validated input after `PolicyEnforcer` allowed `create`; a hit returns the existing task only if `SecureConn` can read it, else `403` without an identifier. This cannot occur under `subject` (the subject is in the hash); under the opt-in `tenant` scope the residual disclosure (an identical task exists in the target tenant) is accepted. (4) Supersession additionally requires PDP `cancel` on the superseded task with the caller's scope, evaluated inside the create transaction so a denial leaves no change. (5) Fencing interplay: supersession is an ordinary guarded cancel transition (`WHERE state_code IN non-terminal`): `forced` clears the lease token so the holder's next write is `LEASE_LOST`; `graceful` sets `cancel_requested` and the holder's writes stay fenced by its still-valid token until it acknowledges. The `lease_epoch` is not bumped (no new lease is granted). A race with the holder's completion resolves by the guarded update — whichever transition commits first wins; if the holder wins there is simply nothing to supersede. (6) The cancellation is attributed in `te_events` to the creating subject with `superseded_by`.
+**Derived dedup / supersession security**: (1) The identity hash folds in the type's GTS id (contract version), `owner_tenant_id` (the *target* tenant, not necessarily the caller's), and the scope component — `created_by` (`subject`, default) or nothing (`tenant`, only when the registrant opts in). There is no scope derived from the caller's `AccessScope`: at create time it describes the right to create the type in the queue, not the caller's rights on the data, so it cannot separate callers who see different data; a type whose result depends on the caller uses `subject` or puts the role or group into `key_fields`. The identity is not a credential. (2) The engine is not in the type-registration path (consuming gears register in the GTS registry directly), so it validates `dedup`/`supersede` traits against the type's input schema (required pointers, integer `order_field`, field-count/size caps) the first time it resolves the type, caches the verdict keyed by (Registry Reference, revision), and treats an invalid trait as a non-creatable type (fail closed, `invalid_argument` on create); who may register types is governed by the GTS registry authorization. (3) Identity is computed only from schema-validated input after `PolicyEnforcer` allowed `create`; a hit returns the existing task only if `SecureConn` can read it, else `403` without an identifier. This cannot occur under `subject` (the subject is in the hash); under the opt-in `tenant` scope the residual disclosure (an identical task exists in the target tenant) is accepted. (4) Supersession additionally requires PDP `cancel` on the superseded task with the caller's scope. It is evaluated **before** the create transaction (step 0b), never inside it, so no row lock is held across a remote call; inside the transaction the engine only checks that the head still names the task it authorized, and otherwise retries from the top a bounded number of times (`create_plan_retries`). A denial leaves no change. (5) Fencing interplay: supersession is an ordinary guarded cancel transition (`WHERE state_code IN non-terminal`): `forced` clears the lease token so the holder's next write is `LEASE_LOST`; `graceful` sets `cancel_requested` and the holder's writes stay fenced by its still-valid token until it acknowledges. The `lease_epoch` is not bumped (no new lease is granted). A race with the holder's completion resolves by the guarded update — whichever transition commits first wins; if the holder wins there is simply nothing to supersede. (6) The cancellation is attributed in `te_events` to the creating subject with `superseded_by`.
 
 **Event wait authorization (confused-deputy guard)**: the consumer reads waitable topics with platform rights, across tenants and barriers. These controls keep a wait from giving the caller more than its own broker subscription would (§3.2 *Event wait authorization*):
 - events match only waits of their own tenant;
@@ -2571,6 +2572,18 @@ else:
   request_hash = sha256(jcs({type: request.type, queue: request.queue or null,
                              input: request.input, context: request.context or null}))
 
+# 0b. Supersession pre-plan — BEFORE the transaction: no PDP call inside a txn (§3.3; §3.2 TaskService)
+attempt_no = 0
+:top
+cancel_ok = none
+if type.supersede:
+  head = SupersedeHead::find(owner_tenant_id, group_key).secure()        # plain read
+  if head and O > head.latest_order:
+      old = find_task_any(head.latest_task_id, scope)                     # plain read
+      if old and old is non-terminal:
+          authorize(cancel, old) with the caller's AccessScope            # denied → 403, nothing stored
+          cancel_ok = (old.id)                                            # the only task this request may cancel
+
 BEGIN
   # Lock order (§3.7, ADR-0008): plan → identity → counters → task rows → settle. No counter row is locked
   # after a task row.
@@ -2594,8 +2607,10 @@ BEGIN
   #    a) Supersession (only when type.supersede): head = SupersedeHead::find(owner_tenant_id, group_key).secure()
   #       if head and O < head.latest_order: ROLLBACK; return 400 failed_precondition STALE_ORDER
   #       if head and O > head.latest_order: old = TaskState::find(head.latest_task_id) (plain);
-  #          if old is non-terminal: authorize(cancel, old) with the caller's AccessScope (else ROLLBACK, 403)
-  #          and plan its cancel (mode = type.supersede.mode, superseded_by = new_id) and its counter deltas.
+  #          if old is non-terminal: require old.id == cancel_ok (authorized in step 0b) — otherwise the head
+  #          moved since the pre-plan: ROLLBACK and go to :top (attempt_no += 1; after create_plan_retries,
+  #          default 3, return 409 aborted CONCURRENT_MODIFICATION, nothing stored). No PDP call here.
+  #          Plan its cancel (mode = type.supersede.mode, superseded_by = new_id) and its counter deltas.
   #       (O == head.latest_order: ordinary dedup, already handled in step 1)
   #    b) Links (PRD §5.9): the parent and each predecessor are read with the caller's scope (parent: full
   #       scope; predecessors: read_scope); a missing, foreign, or forbidden one → the same 404, never 403.
