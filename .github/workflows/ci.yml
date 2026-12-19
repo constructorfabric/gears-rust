@@ -147,6 +147,7 @@ jobs:
             ci:
               - '.github/workflows/**'
               - '.github/actions/**'
+              - '.github/actionlint.yaml'
 
   # ── Jobs ──────────────────────────────────────────────────────────────
 
@@ -304,6 +305,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          ver=1.7.12
+          tarball="actionlint_${ver}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" "https://github.com/rhysd/actionlint/releases/download/v${ver}/${tarball}"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/actionlint" actionlint
+          echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
+
+      - name: Lint GitHub Actions workflows
+        run: make check-workflows
 
       - name: Validate gear naming conventions
         run: python3 tools/scripts/validate_gear_names.py
@@ -482,7 +497,7 @@ jobs:
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-sdk-db
 
       - name: Test quota-enforcement storage plugin (pg integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=quota-enforcement-pg
 
       - name: Test k8s-cluster-plugin (k3s L2+L3 integration)
