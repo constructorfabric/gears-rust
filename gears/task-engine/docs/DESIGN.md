@@ -3016,8 +3016,8 @@ finalize(t, result_code, route = none, guard = default_guard(t), extra = []) -> 
      conditions; for an inline cascade (step 8) also the first cascade_inline_limit dependents and theirs.
   1. Counters, from the recorded shards (§3.7), in the canonical counter order, each row once with the
      summed delta: release concurrency slots if t held a lease (the four recorded *_slot_shard columns);
-     release queue-depth capacity of the set t leaves (queued: queue_tenant; scheduled / blocked / waiting:
-     tenant_deferred; both via the recorded backlog_shard); release te_tenant_wait_counters places of
+     release queue-depth capacity of the set t leaves (queued: queue_tenant; scheduled / blocked / waiting /
+     paused: tenant_deferred; both via the recorded backlog_shard); release te_tenant_wait_counters places of
      t's pending event conditions; the same for the planned inline dependents.
   2. Guarded update of t's te_task_state row on its expected (planned) state (and the lease fence for worker
      calls); rows_affected == 0 → return lost_race: the caller rolls back the transaction, so the counter
