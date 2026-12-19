@@ -89,6 +89,7 @@ jobs:
               - '.cargo/**'
               - 'tools/scripts/check_crypto_facade.py'
               - 'tools/scripts/tests/test_crypto_facade.py'
+              - 'tools/scripts/tests/test_ci_filters.py'
               # Input to `make check-release-config` in the repo-checks job: a config-only
               # edit must still get the release configuration validated.
               - 'release-plz.toml'
@@ -117,9 +118,14 @@ jobs:
               # Native FIPS consumers the job builds and tests ("Check FIPS
               # sidecar configuration", "Test native FIPS consumers"): without
               # them a change here plus Cargo.lock loses the macOS lane, and a
-              # source-only change skips FIPS entirely.
+              # source-only change skips FIPS entirely. signed_url/ and
+              # content/hash.rs (with hash_mode_tests.rs) use the native crypto
+              # provider; their tests run via `--lib`.
               - 'gears/file-storage/file-storage/Cargo.toml'
               - 'gears/file-storage/file-storage/src/bin/**'
+              - 'gears/file-storage/file-storage/src/infra/signed_url/**'
+              - 'gears/file-storage/file-storage/src/infra/content/hash.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_mode_tests.rs'
               - 'gears/credstore/credstore/Cargo.toml'
               - 'gears/credstore/credstore/src/domain/secret/fence.rs'
             magika:
