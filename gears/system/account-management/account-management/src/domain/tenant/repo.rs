@@ -370,6 +370,37 @@ pub trait TenantRepo: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<TenantModel, DomainError>;
 
+    /// Replace the name of a soft-deleted tenant with
+    /// [`erased_tenant_name`](crate::domain::tenant::model::erased_tenant_name)
+    /// — AM's own part of an erasure under account deletion. Nothing
+    /// else on the row changes: status, `deleted_at` and the retention
+    /// bookkeeping stay as they are, so the hard-delete sweep still
+    /// removes the row when its window ends.
+    ///
+    /// In the same transaction the implementation MUST also replace the
+    /// copy of the name stamped on the tenant's conversion requests
+    /// (`conversion_requests.child_tenant_name` where `tenant_id` is
+    /// this tenant): the parent-side conversion reads fall back to it
+    /// once the tenant is deleted. The in-memory fake keeps no
+    /// conversion rows, so this part is covered by the storage tests.
+    ///
+    /// Idempotent: a row whose name is already the erased name is
+    /// returned as is, without an UPDATE, so `updated_at` is unchanged.
+    ///
+    /// The implementation MUST reject, re-checked on every SERIALIZABLE
+    /// retry so the erasure never lands on a tenant that is not deleted:
+    ///
+    /// * **Current row not in `Deleted`** — erasure applies only to a
+    ///   tenant under deletion. Returns [`DomainError::Conflict`].
+    /// * **Row missing or outside `scope`** — returns
+    ///   [`DomainError::NotFound`].
+    async fn erase_tenant_name(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<TenantModel, DomainError>;
+
     /// Return the closure-input ancestor chain for a new child whose
     /// parent is `parent_id`: `[parent_id, grandparent, ..., root]` in
     /// nearest-first order. The chain **includes `parent_id` itself**
@@ -557,11 +588,20 @@ pub trait TenantRepo: Send + Sync {
     /// closes the duplicate-cascade-hooks / duplicate-`IdP`-deprovision
     /// race that opens whenever the hooks + `IdP` step exceeds the
     /// claim TTL.
+    ///
+    /// `erasure_seen` is `true` when this run of the pipeline found the
+    /// tenant erased and delivered `TenantErased` (or has no hooks to
+    /// deliver it to). When it is `false` and the row now carries its
+    /// erased name, an erasure committed after the pipeline's check: the
+    /// implementation MUST return [`HardDeleteOutcome::CascadeRetryable`]
+    /// without writing, so the next tick delivers `TenantErased` before
+    /// the tenant goes.
     async fn hard_delete_one(
         &self,
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError>;
 
     /// Stamp `terminal_failure_at = now` on a `Provisioning` row that

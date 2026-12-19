@@ -48,6 +48,9 @@
 //!   the provisioning-reaper batch on rows stuck in retry.
 //! * [`for_retention_sweep`] — `deprovision_tenant` from the
 //!   hard-delete retention sweep on rows past their retention window.
+//! * [`for_erasure_redelivery`] — the `TenantErased` the hard-delete
+//!   retention sweep delivers again to the principal-lifecycle hooks for
+//!   an erased tenant.
 //!
 //! `delete_user`'s RG membership cleanup used to mint a `for_user_cleanup`
 //! system actor here; VHP-190 moved it to run under the caller's context
@@ -132,6 +135,27 @@ pub(crate) fn for_retention_sweep(tenant_id: Uuid) -> SecurityContext {
     build_inner(Some(tenant_id))
 }
 
+/// Hard-delete retention sweep — the `TenantErased` it delivers again to
+/// the principal-lifecycle hooks before an erased tenant goes. `tenant_id`
+/// is the tenant being deleted; it rides the audit log line only.
+///
+/// Platform-scoped, NOT scoped to `tenant_id`: the tenant is a `Deleted`
+/// row mid-purge, and the `AuthZ` resolver's system-actor grant would root
+/// a tenant-subtree scope at it, which resolves to no tenant at all (deleted
+/// roots are clamped out of scope materialization). Hooks treat the context
+/// as audit identity only and never authorize against it (see
+/// [`account_management_sdk::principal_lifecycle`]).
+#[must_use]
+pub(crate) fn for_erasure_redelivery(tenant_id: Uuid) -> SecurityContext {
+    tracing::info!(
+        target: "am.system_actor",
+        site = "erasure_redelivery",
+        tenant_id = %tenant_id,
+        "am system actor constructed",
+    );
+    build_inner(None)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -171,5 +195,16 @@ mod tests {
                 "{label}: subject_tenant_id MUST carry the supplied tenant"
             );
         }
+    }
+
+    // The tenant is a `Deleted` row mid-purge: a subtree grant rooted at
+    // it materializes to no tenant, so the context MUST be platform-scoped
+    // (nil tenant → Global grant at the resolver).
+    #[test]
+    fn erasure_redelivery_is_platform_scoped() {
+        let ctx = for_erasure_redelivery(Uuid::from_u128(0xDEAD_BEEF_FACE_CAFE));
+        assert_eq!(ctx.subject_id(), AM_SYSTEM_ACTOR_UUID);
+        assert_eq!(ctx.subject_type(), Some(AM_SYSTEM_SUBJECT_TYPE));
+        assert_eq!(ctx.subject_tenant_id(), Uuid::nil());
     }
 }

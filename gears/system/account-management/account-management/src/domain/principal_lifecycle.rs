@@ -3,10 +3,12 @@
 //! The contract hooks implement lives in the SDK
 //! ([`account_management_sdk::principal_lifecycle`]); this module is AM's
 //! side of it: the [`PrincipalLifecycleNotifier`] port the domain calls, and
-//! the mapping of hook failures onto AM's own error shapes. A tenant's hard
-//! delete reaches other gears through the tenant-lifecycle hooks instead
-//! ([`crate::infra::tenant_lifecycle`]). The production notifier, which discovers hooks
-//! through the types registry and `ClientHub`, is
+//! the mapping of hook failures onto AM's own error shapes, on the request
+//! path and in the hard-delete pipeline (which delivers `TenantErased` again
+//! for an erased tenant). A tenant's hard delete itself reaches other gears
+//! through the tenant-lifecycle hooks instead
+//! ([`crate::infra::tenant_lifecycle`]). The production notifier, which
+//! discovers hooks through the types registry and `ClientHub`, is
 //! [`crate::infra::principal_lifecycle::HookDispatcher`].
 
 use account_management_sdk::{PrincipalLifecycleEvent, PrincipalLifecycleHookError};
@@ -14,6 +16,7 @@ use async_trait::async_trait;
 use toolkit_security::SecurityContext;
 
 use crate::domain::error::DomainError;
+use crate::domain::tenant::hooks::HookError;
 
 /// Delivers one event to every registered principal-lifecycle hook.
 #[async_trait]
@@ -52,6 +55,21 @@ pub(crate) fn into_domain_error(
             "principal-lifecycle hook unavailable on {}: {other}",
             event.kind()
         )),
+    }
+}
+
+/// Map a delivery failure inside the hard-delete pipeline (the
+/// `TenantErased` it delivers again for an erased tenant) onto the
+/// cascade-hook outcome: terminal parks the tenant, anything else defers it
+/// to the next retention tick.
+pub(crate) fn into_hook_error(err: PrincipalLifecycleHookError) -> HookError {
+    match err {
+        PrincipalLifecycleHookError::Terminal { detail } => HookError::Terminal {
+            detail: format!("principal-lifecycle hook: {detail}"),
+        },
+        other => HookError::Retryable {
+            detail: format!("principal-lifecycle hook: {other}"),
+        },
     }
 }
 

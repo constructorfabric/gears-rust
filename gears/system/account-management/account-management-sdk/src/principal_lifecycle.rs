@@ -3,14 +3,18 @@
 //! Other gears keep state keyed by principals that Account Management owns —
 //! access grants naming a user, and so on. When AM deletes such a principal,
 //! that state must go too, or it lingers as orphans pointing at an identity
-//! that no longer exists. AM has no dependency on those gears, so it cannot
-//! clean up after them; instead it tells them.
+//! that no longer exists. When AM erases a deleted tenant's name, copies of
+//! that name kept elsewhere must go too. AM has no dependency on those gears,
+//! so it cannot clean up after them; instead it tells them.
 //!
 //! Tenants have their own contract: a gear that keeps state on a tenant's
 //! behalf implements [`crate::tenant_lifecycle`], which also lets it hold
-//! back a tenant's deletion while the tenant still owns something.
+//! back a tenant's deletion while the tenant still owns something. A name
+//! erasure is not a deletion, though: it is a caller's request, answered
+//! only once every hook has taken it, so it is delivered here as
+//! [`PrincipalLifecycleEvent::TenantErased`].
 //!
-//! A gear that wants to hear about deletions implements
+//! A gear that wants to hear about these events implements
 //! [`PrincipalLifecycleHookV1`], publishes a
 //! [`PrincipalLifecycleHookSpecV1`](crate::gts::PrincipalLifecycleHookSpecV1)
 //! plugin instance to the types registry, and registers the implementation
@@ -48,7 +52,9 @@
 //!   class surfaces.
 //! * **At least once.** A failed operation is retried by the client, and
 //!   every hook sees the event again, including hooks that succeeded the
-//!   first time. Hooks MUST be idempotent.
+//!   first time. The hard delete of an erased tenant also delivers
+//!   `TenantErased` once more, and on a failure delivers it again on its
+//!   next attempt. Hooks MUST be idempotent.
 //! * **Cancellable.** AM awaits the hook under a time budget and drops it
 //!   when the budget runs out, when the caller of the operation goes away,
 //!   or when AM shuts down; the hook then stops at whatever await point it
@@ -61,18 +67,42 @@
 //!   that still exists. AM delivers it only for a user it confirmed, before
 //!   deleting, to belong to `tenant_id`; a delete request naming a user of
 //!   another tenant delivers nothing.
+//! * **After the fact, for a tenant erasure.** `TenantErased` is delivered
+//!   after AM replaced the tenant's name with its id, so a hook that reads
+//!   the tenant back never gets the erased name. AM reports the erasure as
+//!   done only once every hook has succeeded; until then the client retries
+//!   it, and each retry delivers the event again.
+//! * **Erasure is not deletion.** The hard delete of a tenant that was never
+//!   erased never delivers `TenantErased`, and an erasure never runs the
+//!   tenant-lifecycle cleanup
+//!   ([`crate::TenantLifecycleHookV1::cleanup_tenant`]). A gear that keeps a
+//!   deleted tenant's name — for reports on the periods the tenant existed
+//!   in, say — keeps it until it hears `TenantErased`. The hard delete of an
+//!   erased tenant delivers `TenantErased` once more, before it runs that
+//!   cleanup, and does not proceed until every hook has taken it, so a
+//!   delivery that failed at erasure time and was never retried still
+//!   reaches every hook.
+//! * **An erasure can arrive during a hard delete.** An erasure that
+//!   commits after the hard delete checked the tenant's name reaches the
+//!   hooks while the hard delete goes on, possibly after the cleanup removed
+//!   a gear's state for the tenant. AM then keeps the tenant, and its next
+//!   attempt delivers `TenantErased` and runs the cleanup again, in that
+//!   order, before the tenant goes. A hook MUST therefore handle
+//!   `TenantErased` for a tenant whose state is already gone.
 //! * **Already authorized.** AM has authorized the operation before it
 //!   delivers the event. The `SecurityContext` passed along identifies the
-//!   actor for audit only — the end user for a user delete — and a hook MUST
-//!   NOT gate its cleanup on
-//!   that actor's own permissions, which typically cannot see every scope
-//!   the cleanup has to reach.
+//!   actor for audit only — the end user for a user delete or a tenant
+//!   erasure, AM's system actor when a hard delete delivers `TenantErased`
+//!   again — and a hook MUST NOT gate its cleanup on that actor's own
+//!   permissions, which typically cannot see every scope the cleanup has to
+//!   reach.
 
 use async_trait::async_trait;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-/// A deletion other gears must react to. `#[non_exhaustive]`: AM may deliver
+/// A deletion, or a tenant name erasure, other gears must react to.
+/// `#[non_exhaustive]`: AM may deliver
 /// new kinds of events; a hook MUST treat an event it does not recognise as
 /// handled and return `Ok(())`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +116,23 @@ pub enum PrincipalLifecycleEvent {
     /// `UserDeprovisioned` for each of them; gears hear about it through
     /// [`crate::TenantLifecycleHookV1::cleanup_tenant`] instead.
     UserDeprovisioned { tenant_id: Uuid, user_id: Uuid },
+    /// The name of a soft-deleted tenant was erased under its account's
+    /// deletion: AM replaced it with the tenant's id. A gear that keeps a
+    /// copy of the tenant's name MUST remove it and show the id instead.
+    ///
+    /// Delivered by an explicit erasure, and once more by the hard delete
+    /// of an erased tenant; never for a tenant whose name was not erased.
+    /// The tenant-lifecycle cleanup at a hard delete is not an erasure: a
+    /// gear may keep the name of a tenant it cleaned up until it hears this
+    /// event. AM tells an erased name by its value, the tenant's own id,
+    /// which create and rename refuse. A tenant that took its own id as a
+    /// name before that was refused counts as erased, so its hard delete
+    /// delivers this event as well; a copy of such a name already holds the
+    /// id, so the event changes nothing in it.
+    /// The tenant stays soft-deleted, and its retention window is unchanged;
+    /// at the end of it the hard delete waits until every hook has taken this
+    /// event once more.
+    TenantErased { tenant_id: Uuid },
 }
 
 impl PrincipalLifecycleEvent {
@@ -95,6 +142,7 @@ impl PrincipalLifecycleEvent {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::UserDeprovisioned { .. } => "user_deprovisioned",
+            Self::TenantErased { .. } => "tenant_erased",
         }
     }
 }
@@ -104,11 +152,14 @@ impl PrincipalLifecycleEvent {
 #[non_exhaustive]
 pub enum PrincipalLifecycleHookError {
     /// Transient — a dependency was unavailable. The operation fails as
-    /// retryable (HTTP 503) and the event is delivered again on retry.
+    /// retryable (HTTP 503; when a hard delete delivers `TenantErased`
+    /// again, the tenant waits for the next retention tick) and the event is
+    /// delivered again on retry.
     #[error("retryable: {detail}")]
     Retryable { detail: String },
     /// Permanent — retrying will not help without operator action. The
-    /// operation fails as an internal error (HTTP 500).
+    /// operation fails as an internal error (HTTP 500; when a hard delete
+    /// delivers `TenantErased` again, the tenant is parked for an operator).
     #[error("terminal: {detail}")]
     Terminal { detail: String },
 }
