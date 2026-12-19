@@ -168,6 +168,7 @@ fn actual_approval_errors_keep_custom_codes_fields_and_details() {
         code: "USAGE_NEEDS_METER",
         field: "unit".into(),
         detail: "a meter is required".into(),
+        explains: false,
     }));
     assert_eq!(invalid.status_code(), 400);
     assert_eq!(code_of(&invalid), Some("USAGE_NEEDS_METER"));

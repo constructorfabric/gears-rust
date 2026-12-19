@@ -162,6 +162,7 @@ fn a_subject_entry_not_found_is_a_missing_entry() {
             code: "ENTRY_NOT_FOUND",
             field: "price".into(),
             detail: "entry 1".into(),
+            explains: false,
         },
     ));
     assert_eq!(entry.status, Some(404));
@@ -172,6 +173,7 @@ fn a_subject_entry_not_found_is_a_missing_entry() {
             code: "PRICE_NOT_FOUND",
             field: "price".into(),
             detail: "price 1".into(),
+            explains: false,
         },
     ));
     assert_eq!(price.status, Some(404));

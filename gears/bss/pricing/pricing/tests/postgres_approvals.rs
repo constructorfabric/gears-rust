@@ -282,6 +282,7 @@ async fn postgres_the_approved_start_index_refuses_an_apply_onto_a_taken_start()
         tenant_id: t.tenant,
     };
     let tx_scope = scope.clone();
+    let window = price_repo::Window::of(&draft);
     let result = price_repo::transaction(&t.db.db(), move |tx| {
         let (store, unit, scope) = (store.clone(), unit.clone(), tx_scope.clone());
         Box::pin(async move {
@@ -299,9 +300,8 @@ async fn postgres_the_approved_start_index_refuses_an_apply_onto_a_taken_start()
                 unit.id,
                 price_repo::Approval {
                     effective_from: day("2031-01-01"),
-                    effective_to: None,
                     temporary_until: None,
-                    keep_for_bound: false,
+                    window,
                 },
                 time::OffsetDateTime::now_utc(),
             )

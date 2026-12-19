@@ -2,6 +2,7 @@
 use super::driver_failure;
 use crate::infra::storage::{RepoError, entity::acceptance as e};
 use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, IntoActiveModel, sea_query::OnConflict};
+use std::collections::BTreeSet;
 use toolkit_db::secure::{AccessScope, DBRunner, ScopeError, SecureEntityExt, SecureInsertExt};
 use uuid::Uuid;
 /// Insert one immutable row in the caller's transaction.
@@ -68,41 +69,55 @@ pub async fn find_business(
         .await
         .map_err(|e| driver_failure("acceptance business lookup".into(), e))
 }
-/// Whether a consumer holds a binding on `price`: an acceptance of the catalog tenant whose
+/// How many ids one statement of [`bound_prices`] asks for: far below what either engine takes.
+const BOUND_IDS: usize = 200;
+/// Which of `prices` a consumer holds a binding on: an acceptance of the catalog tenant whose
 /// receipt's bindings name it (D-520). These receipts are every binding pricing stores. A hold
 /// freezes its acceptance's bindings and needs that acceptance; a consumer's pins are its own and
 /// pricing stores none.
 ///
 /// The receipt is text, so the database narrows the tenant's acceptances to the receipts that
-/// mention the id. Each one is then decoded, and only its bindings count: the same id elsewhere
-/// in a receipt is not a binding. An id is hexadecimal and hyphens, so it holds no `LIKE`
-/// wildcard.
+/// mention one of the ids: one statement for each batch of `BOUND_IDS` ids. Each receipt found is then
+/// decoded, and only its bindings count: the same id elsewhere in a receipt is not a binding.
+/// An id is hexadecimal and hyphens, so it holds no `LIKE` wildcard. No id, no statement.
 /// # Errors
 /// Database failure, or a stored receipt that does not decode.
-pub async fn binds_price(
+pub async fn bound_prices(
     runner: &impl DBRunner,
     scope: &AccessScope,
     tenant: Uuid,
-    price: Uuid,
-) -> Result<bool, RepoError> {
-    let mentions = e::Entity::find()
-        .secure()
-        .scope_with(scope)
-        .filter(
-            Condition::all()
-                .add(e::Column::TenantId.eq(tenant))
-                .add(e::Column::ReceiptJson.contains(price.to_string())),
-        )
-        .all(runner)
-        .await
-        .map_err(|e| driver_failure("acceptance binding lookup".into(), e))?;
-    for row in mentions {
-        let receipt = crate::infra::commercial_terms::wire::decode_acceptance(&row.receipt_json)?;
-        if receipt.bindings.iter().any(|b| b.price.price_id == price) {
-            return Ok(true);
+    prices: &BTreeSet<Uuid>,
+) -> Result<BTreeSet<Uuid>, RepoError> {
+    let mut bound = BTreeSet::new();
+    let ids: Vec<Uuid> = prices.iter().copied().collect();
+    for some in ids.chunks(BOUND_IDS) {
+        let mentions = some.iter().fold(Condition::any(), |any, id| {
+            any.add(e::Column::ReceiptJson.contains(id.to_string()))
+        });
+        let rows = e::Entity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(
+                Condition::all()
+                    .add(e::Column::TenantId.eq(tenant))
+                    .add(mentions),
+            )
+            .all(runner)
+            .await
+            .map_err(|e| driver_failure("acceptance binding lookup".into(), e))?;
+        for row in rows {
+            let receipt =
+                crate::infra::commercial_terms::wire::decode_acceptance(&row.receipt_json)?;
+            bound.extend(
+                receipt
+                    .bindings
+                    .iter()
+                    .map(|b| b.price.price_id)
+                    .filter(|id| prices.contains(id)),
+            );
         }
     }
-    Ok(false)
+    Ok(bound)
 }
 /// Build indexed fields from the typed receipt without rehashing issued content.
 /// # Errors

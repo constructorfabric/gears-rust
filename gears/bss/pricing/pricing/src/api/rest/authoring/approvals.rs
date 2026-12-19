@@ -470,7 +470,9 @@ async fn plan_revision_published(
 /// `PricesPublished` for an applied `prices` unit: every price whose window or state the apply
 /// changed, as the apply left it (D-520, D-521). These are the unit's prices with the window their
 /// chain was approved with, each price before them whose end the chain re-closed or re-opened,
-/// and each price the unit cancelled (`cancelled`) or ended (its new end). A `cancel` or `end` row
+/// and each price the unit cancelled (`cancelled`) or ended (its new end), each return that went
+/// with the unit's prices (`cancelled`), each return the unit made and each price whose cut
+/// explicit end came back (D-566). A `cancel` or `end` row
 /// is a record of the change, not a price, so the event never lists it.
 async fn prices_published(
     tx: &DbTx<'_>,
@@ -831,13 +833,68 @@ pub async fn submit_revision(
     .map_err(Into::into)
 }
 
+/// What each listed draft of one entry removes besides the price a cancel names, were all of them
+/// published on `today` (D-566): read as the reviewer and the apply read it
+/// ([`crate::infra::prices::preview`]). `rows` are the entry's rows and `prices` its prices. An entry
+/// without drafts costs nothing, and a draft on the start of a return that has started, which every
+/// submit refuses, removes nothing.
+fn removed_by_drafts(
+    rows: &[entity::price::Model],
+    prices: &[Price],
+    today: time::Date,
+) -> Result<BTreeMap<Uuid, Vec<Uuid>>, RepoError> {
+    let listed: BTreeSet<Uuid> = rows
+        .iter()
+        .filter(|m| m.state == PriceState::Draft.as_str() && m.pending_unit_id.is_none())
+        .map(|m| m.id)
+        .collect();
+    let mut displaces: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    if listed.is_empty() {
+        return Ok(displaces);
+    }
+    let approved: Vec<Price> = prices
+        .iter()
+        .filter(|p| p.state == PriceState::Approved)
+        .cloned()
+        .collect();
+    let proposed: Vec<Price> = prices
+        .iter()
+        .filter(|p| listed.contains(&p.id))
+        .filter(|p| price::started_return(p, &approved, today).is_none())
+        .cloned()
+        .collect();
+    let changes: Vec<crate::infra::prices::Change> = rows
+        .iter()
+        .filter(|m| listed.contains(&m.id))
+        .filter_map(|m| crate::infra::prices::Change::of(m).transpose())
+        .collect::<Result<_, _>>()?;
+    let settled = crate::infra::prices::preview(
+        price::EntryPrices {
+            approved: &approved,
+            proposed: &proposed,
+        },
+        &changes,
+        rows,
+        today,
+        |_: &Price, _: &Price| true,
+    );
+    let named: BTreeMap<Uuid, Uuid> = changes.iter().map(|c| (c.id(), c.target())).collect();
+    for (gone, by) in &settled.gone {
+        if named.get(by) != Some(&gone.id) {
+            displaces.entry(*by).or_default().push(gone.id);
+        }
+    }
+    Ok(displaces)
+}
 /// Every draft price of a book with its entry, chain and predecessor, in proposal order. Each
-/// price is read as every read of a stored price reads it, against the book's `currency`.
+/// price is read as every read of a stored price reads it, against the book's `currency`, and what
+/// each removes as the submit would judge it on `today`.
 async fn proposals(
     tx: &impl DBRunner,
     tenant: Uuid,
     book: Uuid,
     currency: &str,
+    today: time::Date,
 ) -> Result<Vec<PricingProposedPrice>, DoorError> {
     let children = AccessScope::for_tenant(tenant);
     let entries = price_book_entry_repo::for_book(tx, &children, tenant, book).await?;
@@ -855,17 +912,23 @@ async fn proposals(
     // The chains are prices only; a draft `cancel` or `end` is listed beside them (D-520, D-521).
     let mut prices = Vec::new();
     let mut changes = Vec::new();
+    let mut displaces: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
     for p in &entries {
         let model = price_book_entry_repo::model_of(p)?;
-        for m in grouped.remove(&p.id).unwrap_or_default() {
-            let decoded = price_repo::in_book(&m, model, currency)?;
-            if price_repo::is_price(&m) {
-                prices.push(decoded.clone());
+        let rows = grouped.remove(&p.id).unwrap_or_default();
+        let first = prices.len();
+        let mut decoded = Vec::with_capacity(rows.len());
+        for m in &rows {
+            let price = price_repo::in_book(m, model, currency)?;
+            if price_repo::is_price(m) {
+                prices.push(price.clone());
             } else {
-                changes.push(decoded.clone());
+                changes.push(price.clone());
             }
-            stored.insert(m.id, (m, decoded));
+            decoded.push(price);
         }
+        displaces.extend(removed_by_drafts(&rows, &prices[first..], today)?);
+        stored.extend(rows.into_iter().zip(decoded).map(|(m, p)| (m.id, (m, p))));
     }
     let policies =
         crate::infra::storage::repo::usage_policy_repo::for_entries(tx, tenant, &entries).await?;
@@ -904,13 +967,15 @@ async fn proposals(
             chain: r.dim_value.clone().unwrap_or_else(|| "default".into()),
             before,
             pair_partner_id: r.paired_price_id,
+            displaces_price_ids: displaces.get(&r.id).cloned().unwrap_or_default(),
             selected: true,
         });
     }
     Ok(out)
 }
 
-/// `GET /price-books/{id}/publish-changes`: the body, whose actors the door names (D-519).
+/// `GET /price-books/{id}/publish-changes`: the body as of `today`, whose actors the door names
+/// (D-519).
 /// # Errors
 /// Returns a missing book or storage failure.
 pub async fn publish_list(
@@ -918,13 +983,14 @@ pub async fn publish_list(
     scope: &AccessScope,
     tenant: Uuid,
     book: Uuid,
+    today: time::Date,
 ) -> Result<PricingPublishChanges, DoorError> {
     let model = book_repo::find(tx, scope, tenant, book)
         .await?
         .ok_or_else(support::missing)?;
-    let prices = proposals(tx, tenant, book, &model.currency).await?;
+    let prices = proposals(tx, tenant, book, &model.currency, today).await?;
     let entries: BTreeSet<Uuid> = prices.iter().map(|r| r.entry.id).collect();
-    let plans = crate::infra::prices::plans_reading(tx, tenant, &entries, plans::today()).await?;
+    let plans = crate::infra::prices::plans_reading(tx, tenant, &entries, today).await?;
     let impact = crate::infra::prices::impact_of(prices.len(), entries.len(), &plans);
     Ok(PricingPublishChanges {
         book: PriceBookDto::from(model),

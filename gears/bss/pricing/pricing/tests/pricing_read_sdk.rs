@@ -238,20 +238,17 @@ async fn closed_money_stays_readable_and_nonapproved_prices_are_indistinguishabl
         &conn,
         &scope,
         tenant,
-        row.id,
-        row.version,
-        Some(seam_support::date("2026-10-01")),
-        true,
+        (row.id, row.version),
+        price_repo::Window {
+            effective_to: Some(seam_support::date("2026-10-01")),
+            closed_explicitly: true,
+            keep_for_bound: true,
+            ..price_repo::Window::of(&row)
+        },
         time::OffsetDateTime::now_utc(),
     )
     .await
     .unwrap();
-    update_by_id(
-        &f.fixture,
-        "UPDATE pricing_price SET closed_explicitly = TRUE WHERE id = ?",
-        original.price_id,
-    )
-    .await;
     seam_support::put(
         &f.fixture,
         original.price_book_entry_id,

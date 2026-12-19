@@ -43,6 +43,7 @@ pub mod money;
 pub mod plan;
 pub mod price;
 pub mod price_book_entry;
+pub mod price_settle;
 pub mod reference_op;
 pub mod resolve;
 pub mod tenant_settings;

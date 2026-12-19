@@ -9,6 +9,7 @@ use super::{
 };
 use bss_money::CurrencySpec;
 use rust_decimal::Decimal;
+use std::collections::BTreeMap;
 use time::Date;
 use uuid::Uuid;
 
@@ -84,6 +85,8 @@ pub fn validate(
             // A cancelled price has left the chain (D-520).
             && other.state == PriceState::Approved
             && other.effective_from == price.effective_from
+            // An ordinary price takes a return's place until the return starts (D-566).
+            && !(takes_place_of(price, other) && other.effective_from > today)
     }) {
         errors.push(RuleError::new("WINDOW_OVERLAP"));
     }
@@ -213,13 +216,10 @@ pub fn normalize_windows(prices: &mut [Price]) {
 /// # Errors
 /// `END_DATE_INVALID` when `target` is not an approved price of `chain`, when `end` is not
 /// after the start, or when `end` is after the current end.
-pub fn end_price(chain: &[Price], target: Uuid, end: Date) -> Result<Price, RuleError> {
-    let Some(price) = chain.iter().find(|row| row.id == target) else {
-        return Err(RuleError::new("END_DATE_INVALID"));
-    };
-    if price.state != PriceState::Approved || end <= price.effective_from {
-        return Err(RuleError::new("END_DATE_INVALID"));
-    }
+/// The current end of `price` on `chain` (D-521): its explicit end, cut by the next start of its chain,
+/// or that next start when it has no explicit end; `None` when nothing ends it.
+#[must_use]
+pub fn current_end(chain: &[Price], price: &Price) -> Option<Date> {
     let next_start = chain
         .iter()
         .filter(|row| {
@@ -231,15 +231,23 @@ pub fn end_price(chain: &[Price], target: Uuid, end: Date) -> Result<Price, Rule
         })
         .map(|row| row.effective_from)
         .min();
-    let current = if price.closed_explicitly {
+    if price.closed_explicitly {
         match (price.effective_to, next_start) {
             (Some(explicit), Some(next)) => Some(explicit.min(next)),
             (explicit, next) => explicit.or(next),
         }
     } else {
         next_start
+    }
+}
+pub fn end_price(chain: &[Price], target: Uuid, end: Date) -> Result<Price, RuleError> {
+    let Some(price) = chain.iter().find(|row| row.id == target) else {
+        return Err(RuleError::new("END_DATE_INVALID"));
     };
-    if current.is_some_and(|until| end > until) {
+    if price.state != PriceState::Approved || end <= price.effective_from {
+        return Err(RuleError::new("END_DATE_INVALID"));
+    }
+    if current_end(chain, price).is_some_and(|until| end > until) {
         return Err(RuleError::new("END_DATE_INVALID"));
     }
     let mut closed = price.clone();
@@ -367,6 +375,24 @@ pub fn validate_temporary(start: Date, until: &str) -> Result<Date, RuleError> {
         Ok(end)
     }
 }
+/// The return of temporary price `promo` on `until`, which brings `back` back: the money of `back`,
+/// on the chain of `promo` and for its subscriptions. Its end is open and its number is the one of
+/// `promo`: the caller gives both. The model is the entry's (D-427), the one `promo` carries.
+#[must_use]
+pub fn return_to(back: &Price, promo: &Price, until: Date, id: Uuid) -> Price {
+    Price {
+        id,
+        price: back.price.clone(),
+        min_fee: back.min_fee,
+        effective_from: until,
+        effective_to: None,
+        temporary_until: None,
+        paired_price_id: Some(promo.id),
+        return_of_price_id: Some(back.id),
+        closed_explicitly: false,
+        ..promo.clone()
+    }
+}
 /// Build a pair on an owned chain, or a single explicitly closed price on an empty chain, or
 /// the promo alone when the chain's next price starts exactly on the end.
 /// # Errors
@@ -400,27 +426,20 @@ pub fn temporary(
         return Ok(vec![promo]);
     }
     if let Some(back) = back {
-        let mut returned = promo.clone();
-        returned.id = return_id;
+        let mut returned = return_to(back, &promo, until, return_id);
         returned.version_no = promo
             .version_no
             .checked_add(1)
             .ok_or_else(|| RuleError::new("VERSION_EXHAUSTED"))?;
-        returned.effective_from = until;
         // Back to a price that itself ends (a temporary price — a pair nested in an outer pair —
         // or a closed value price): only until that price's own end, as an explicit end the
         // stored chain carries, after which the chain's next price (the outer return), else the
-        // default, is in force again (D-425, phase 4 second review M1).
+        // default, is in force again (D-425, phase 4 second review M1). The apply reads that end
+        // again from the records (D-566).
         returned.effective_to = back
             .temporary_until
             .or(back.effective_to.filter(|_| back.closed_explicitly));
-        returned.temporary_until = None;
         returned.closed_explicitly = returned.effective_to.is_some();
-        // The money only: the model is the entry's (D-427), the one the promo already carries.
-        returned.price.clone_from(&back.price);
-        returned.min_fee = back.min_fee;
-        returned.return_of_price_id = Some(back.id);
-        returned.paired_price_id = Some(promo.id);
         promo.paired_price_id = Some(returned.id);
         promo.closed_explicitly = false;
         promo.effective_to = Some(until);
@@ -430,6 +449,140 @@ pub fn temporary(
         promo.closed_explicitly = true;
         Ok(vec![promo])
     }
+}
+/// Whether the price is ordinary (D-566): neither temporary nor a pair's return.
+#[must_use]
+pub fn is_ordinary(price: &Price) -> bool {
+    price.temporary_until.is_none() && price.return_of_price_id.is_none()
+}
+/// Whether `price` takes the place of `other` (D-566): an ordinary price on the start of a pair's
+/// return of the same chain. The return only brings an earlier price back, so the price that the
+/// operator schedules for that day stands instead and ends the temporary price itself.
+///
+/// A `new` price does not take the place of an `all` return: a pinned renewal walks onto the
+/// return and stops before a `new` price (D-420), so without the return it stops on the ended
+/// temporary price and binds the `new` price as a signup does. A `new` return is no renewal's
+/// binding (the walk stops before it too), so a `new` price may take its place.
+#[must_use]
+pub fn takes_place_of(price: &Price, other: &Price) -> bool {
+    stands_on_return(price, other)
+        && (price.eligibility == Eligibility::All || other.eligibility == Eligibility::New)
+}
+/// Whether `price` is an ordinary price on the start of a pair's return of its chain.
+fn stands_on_return(price: &Price, other: &Price) -> bool {
+    other.return_of_price_id.is_some() && is_ordinary(price) && shares_start(price, other)
+}
+/// What the author of a `new` price on the start of an `all` return reads with `WINDOW_OVERLAP`
+/// (D-566): why the return stays and what to do instead. The same words at the door and at submit.
+pub const NEW_ON_A_RETURN: &str = "a temporary price ends on that day and its return starts there: \
+     the return keeps the earlier price for existing subscriptions, so a price for new sales only \
+     (eligibility new) cannot replace it; use eligibility all, or start the price one day later";
+/// The words every refusal that names a return carries (D-566).
+pub const RETURN_OF: &str = " is the return of temporary price ";
+/// Why an ordinary price on the start of an approved return of `others` is `WINDOW_OVERLAP` (D-566),
+/// in the words of the draft door, the submit and the apply: it is for new sales only, or the return
+/// has started. `None` for every other overlap.
+#[must_use]
+pub fn overlap_reason(price: &Price, others: &[Price], today: Date) -> Option<String> {
+    if new_on_a_return(price, others, today) {
+        return Some(NEW_ON_A_RETURN.to_owned());
+    }
+    let started = started_return(price, others, today)?;
+    let temporary = started
+        .paired_price_id
+        .map_or_else(|| "a temporary price".to_owned(), |t| t.to_string());
+    Some(format!(
+        "price {}{RETURN_OF}{temporary} on {} and has started, so no price takes its place: start \
+         the price on a later day",
+        started.id, started.effective_from
+    ))
+}
+/// Whether the two starts of `price` and one of `others` clash only because `price` is `new` and
+/// the return is `all` (D-566): with eligibility `all` it would take the place of that return,
+/// which has not started.
+#[must_use]
+pub fn new_on_a_return(price: &Price, others: &[Price], today: Date) -> bool {
+    price.eligibility == Eligibility::New
+        && others.iter().any(|other| {
+            stands_on_return(price, other)
+                && other.eligibility == Eligibility::All
+                && other.effective_from > today
+        })
+}
+/// The approved return of `others` that `price`, an ordinary price on its start, cannot take the
+/// place of because it has started (D-566): the two starts stay `WINDOW_OVERLAP`, and the refusal
+/// names this return.
+#[must_use]
+pub fn started_return<'a>(price: &Price, others: &'a [Price], today: Date) -> Option<&'a Price> {
+    others.iter().find(|other| {
+        other.state == PriceState::Approved
+            && stands_on_return(price, other)
+            && other.effective_from <= today
+    })
+}
+/// Whether two prices of one chain start on the same day.
+fn shares_start(price: &Price, other: &Price) -> bool {
+    price.id != other.id
+        && price.price_book_entry_id == other.price_book_entry_id
+        && price.dim_value == other.dim_value
+        && price.effective_from == other.effective_from
+}
+/// The return among `others` whose place `price` takes (D-566), an approved one first.
+#[must_use]
+pub fn displaced_return<'a>(price: &Price, others: &'a [Price]) -> Option<&'a Price> {
+    others
+        .iter()
+        .filter(|other| takes_place_of(price, other))
+        .min_by_key(|other| (other.state != PriceState::Approved, other.version_no))
+}
+/// An entry's prices around one unit: the approved ones outside it, and the unit's own.
+#[toolkit_macros::domain_model]
+#[derive(Debug, Clone, Copy)]
+pub struct EntryPrices<'a> {
+    pub approved: &'a [Price],
+    pub proposed: &'a [Price],
+}
+/// The returns a unit's prices take the place of (D-566), each with the price that takes it: an
+/// approved return, else a return of the unit. Whether an approved one has started is
+/// not asked here: [`validate`] refuses that start (`WINDOW_OVERLAP`), so the content a reviewer
+/// approved does not change on the day the return starts.
+#[must_use]
+pub fn displacements(prices: EntryPrices<'_>) -> Vec<(Price, Uuid)> {
+    let EntryPrices { approved, proposed } = prices;
+    proposed
+        .iter()
+        .filter_map(|r| {
+            displaced_return(r, approved)
+                .or_else(|| displaced_return(r, proposed))
+                .map(|gone| (gone.clone(), r.id))
+        })
+        .collect()
+}
+/// The first price of one unit that shares its start with an earlier one of the unit, and that
+/// one, when neither takes the other's place (D-566): two prices of a chain never start on one day.
+#[must_use]
+pub fn same_start(unit: &[Price]) -> Option<(&Price, &Price)> {
+    unit.iter().enumerate().find_map(|(at, price)| {
+        unit[..at]
+            .iter()
+            .find(|other| {
+                shares_start(price, other)
+                    && !takes_place_of(price, other)
+                    && !takes_place_of(other, price)
+            })
+            .map(|other| (price, other))
+    })
+}
+/// Whether an ordinary price on `price`'s start would start inside a temporary window of `chain`
+/// (D-406): then no price can take the place of the return `price`.
+#[must_use]
+pub fn start_held_by_window(price: &Price, chain: &[Price]) -> bool {
+    let mut probe = price.clone();
+    probe.id = Uuid::nil();
+    probe.temporary_until = None;
+    probe.return_of_price_id = None;
+    probe.paired_price_id = None;
+    temporary_holding(&probe, chain).is_some()
 }
 /// Whether a temporary price still matches its chain as it will stand once the unit applies
 /// (D-391). `prices` are the approved prices outside the unit; `unit` is every price of the unit,
@@ -441,9 +594,17 @@ pub fn temporary(
 /// return naming the same restored price with the same money (two pairs on one chain, both
 /// drafted against the same approved price). A temporary price without a return is right only
 /// while nothing of its own chain is in force on its end, or while the next price starts exactly
-/// there and so ends it.
+/// there and so ends it. An ordinary price on that end ends a pair's temporary price too: it took
+/// the return's place (D-566), so neither `prices` nor `unit` holds a return it displaces. `lines`
+/// names the price each stored return brings back: a return that names one that is gone still
+/// restores the price behind it.
 #[must_use]
-pub fn temporary_is_current(prices: &[Price], temporary: &Price, unit: &[Price]) -> bool {
+pub fn temporary_is_current(
+    prices: &[Price],
+    temporary: &Price,
+    unit: &[Price],
+    lines: &BTreeMap<Uuid, Uuid>,
+) -> bool {
     let Some(until) = temporary.temporary_until else {
         return true;
     };
@@ -468,6 +629,9 @@ pub fn temporary_is_current(prices: &[Price], temporary: &Price, unit: &[Price])
         until,
         temporary.dim_value.as_deref(),
     );
+    if back.is_some_and(|b| b.effective_from == until && is_ordinary(b)) {
+        return true;
+    }
     match temporary.paired_price_id {
         Some(partner) => {
             let returned = unit.iter().find(|r| r.id == partner);
@@ -477,7 +641,7 @@ pub fn temporary_is_current(prices: &[Price], temporary: &Price, unit: &[Price])
                         b.return_of_price_id.is_some()
                             && b.return_of_price_id == r.return_of_price_id
                     } else {
-                        r.return_of_price_id == Some(b.id)
+                        line(lines, r.return_of_price_id).any(|id| id == b.id)
                     };
                     // Money and min fee; the model is the entry's (D-427), never a price's.
                     restores && r.price == b.price && r.min_fee == b.min_fee
@@ -490,6 +654,17 @@ pub fn temporary_is_current(prices: &[Price], temporary: &Price, unit: &[Price])
             None => temporary.closed_explicitly,
         },
     }
+}
+/// The prices whose money a return sells (D-566): `first`, the price it brings back, then, while that
+/// one is a return too, the price it brings back, as `lines` names them for stored returns.
+pub fn line(lines: &BTreeMap<Uuid, Uuid>, first: Option<Uuid>) -> impl Iterator<Item = Uuid> + '_ {
+    std::iter::successors(first, |id| lines.get(id).copied()).take(lines.len() + 1)
+}
+/// The price whose money `id` sells: the last of its [`line`], or `id` itself for a price that is no
+/// return.
+#[must_use]
+pub fn origin(lines: &BTreeMap<Uuid, Uuid>, id: Uuid) -> Uuid {
+    line(lines, Some(id)).last().unwrap_or(id)
 }
 /// The other prices of `price`'s chain (same entry, same dimension value), itself excluded.
 fn chain_of<'a>(price: &'a Price, others: &'a [Price]) -> impl Iterator<Item = &'a Price> + 'a {

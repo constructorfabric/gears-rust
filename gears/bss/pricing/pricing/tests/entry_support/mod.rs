@@ -230,6 +230,14 @@ impl Fixture {
         let (db, _, tenant, dsn) = storage_support::test_db().await;
         Self::on(db, tenant, dsn, registry).await
     }
+    /// [`Fixture::new`] whose doors read `clock`.
+    pub async fn at(
+        registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
+        clock: Arc<dyn bss_pricing::infra::reference_work::Clock>,
+    ) -> Self {
+        let (db, _, tenant, dsn) = storage_support::test_db().await;
+        Self::build(db, tenant, dsn, registry, None, None, Some(clock)).await
+    }
     /// The fixture over a database the caller opened (a recorded one, [`recorded_db`]).
     pub async fn on(
         db: toolkit_db::DBProvider<toolkit_db::DbError>,

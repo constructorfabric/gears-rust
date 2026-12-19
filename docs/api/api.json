@@ -15240,7 +15240,8 @@
             "type": "string"
           },
           "snapshot": {
-            "description": "The content the review reads, as stored at submit. Each price of a prices snapshot, in\n`before` and `after`, carries its `currency` and `currency_scale` (D-539), so a review\nrenders its money from the unit alone; `book { id, code, name, currency }` is put beside\neach book id at read (D-516)."
+            "$ref": "#/components/schemas/PricingUnitSnapshotDto",
+            "description": "The content the review reads, as stored at submit. Each price of a prices snapshot, in\n`before` and `after`, carries its `currency` and `currency_scale` (D-539), so a review\nrenders its money from the unit alone; `book { id, code, name, currency }` is put beside\neach book id at read (D-516). What the apply does beyond the items (`displaces_price_ids`,\n`restores` and `ends_restored`, D-566) is typed; the other keys are served as stored."
           },
           "state": {
             "$ref": "#/components/schemas/PricingUnitState"
@@ -15840,6 +15841,7 @@
         "description": "`GET /prices/{id}`: one approved price as stored, served forever whatever its window (D-422),\nwith its entry's SKU, charge kind and period and its book's currency, or a cancelled one\n(D-520). Stored facts only: no value computed from today, and no authoring internals.",
         "properties": {
           "approved_at": {
+            "description": "When it was approved; null as `approved_by_unit_id` is.",
             "format": "date-time",
             "type": [
               "string",
@@ -15847,7 +15849,7 @@
             ]
           },
           "approved_by_unit_id": {
-            "description": "The approval unit that applied the price.",
+            "description": "The approval unit that applied the price; null for a pair's return that its own unit\nremoved, which was never approved (D-566).",
             "format": "uuid",
             "type": [
               "string",
@@ -15910,7 +15912,7 @@
             "description": "Its entry's model (D-427)."
           },
           "paired_price_id": {
-            "description": "A temporary price's return partner, or the price a return partner restores.",
+            "description": "The pair as it stands now: of a temporary price its return, of a return its temporary price.\nUnlike the money, it may change after the approval (D-566): a later unit may take the return\naway, build another one, or keep a return for another temporary price that ends on that day.",
             "format": "uuid",
             "type": [
               "string",
@@ -15939,6 +15941,7 @@
             "type": "string"
           },
           "return_of_price_id": {
+            "description": "The price whose money a return brings back; null for any other price.",
             "format": "uuid",
             "type": [
               "string",
@@ -17493,7 +17496,7 @@
             ]
           },
           "cancelled_by_unit_id": {
-            "description": "The unit that cancelled this price, when `state` is `cancelled` (D-520).",
+            "description": "The unit that cancelled this price, when `state` is `cancelled` (D-520): by a `cancel` of\nit, or, for a return, with a price that took its place or a price it went with (D-566).",
             "format": "uuid",
             "type": [
               "string",
@@ -17760,6 +17763,14 @@
           "chain": {
             "type": "string"
           },
+          "displaces_price_ids": {
+            "description": "The returns that this draft removes when it is applied with every listed draft (D-566), by\nstart and number; each becomes `cancelled`. For a price: the return whose place it takes\non its start, and each return that brings that return back. For a cancel: each return that\ngoes with the price it names (the return of a temporary price, a return that brings the\nprice back). Empty for every other draft.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "entry": {
             "$ref": "#/components/schemas/PricingPriceBookEntryDto"
           },
@@ -17781,6 +17792,7 @@
           "price",
           "entry",
           "chain",
+          "displaces_price_ids",
           "selected"
         ],
         "type": "object"
@@ -18317,6 +18329,81 @@
         ],
         "type": "string"
       },
+      "PricingRestoredEndDto": {
+        "description": "A price that sells until its recorded end again (D-566), because the start that had cut it goes.",
+        "properties": {
+          "effective_to": {
+            "type": "string"
+          },
+          "price_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "price_id",
+          "effective_to"
+        ],
+        "type": "object"
+      },
+      "PricingRestoredReturnDto": {
+        "description": "What a temporary price gets on its end when a unit settles that day (D-566): the return to a price,\nwith its money, or nothing, and then every field but the first two is null.",
+        "properties": {
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "currency_scale": {
+            "description": "The scale that the return is stored with, a JSON integer.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_from": {
+            "description": "The temporary price's end, where the return starts.",
+            "type": "string"
+          },
+          "effective_to": {
+            "description": "The return's own end; null when it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min_fee": {
+            "description": "Exact decimal text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "price": {
+            "description": "Its money, amounts as exact decimal text."
+          },
+          "price_id": {
+            "description": "The price that the return brings back. The return itself has no id before the apply.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "temporary_price_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "temporary_price_id",
+          "effective_from"
+        ],
+        "type": "object"
+      },
       "PricingRevisionChecksBatchDto": {
         "description": "`GET /plan-revisions/checks` (D-482): the checks of the revisions the caller may read, and\nthe ids the tenant does not hold or the plan-read scope does not admit.",
         "properties": {
@@ -18479,6 +18566,80 @@
           "applied",
           "unit",
           "prices"
+        ],
+        "type": "object"
+      },
+      "PricingUnitSnapshotContentDto": {
+        "description": "The approved content of one item: beside the keys of its price or its change, what the apply does\nbecause of it (D-566). Each of these keys is absent when there is nothing to say.",
+        "properties": {
+          "displaces_price_ids": {
+            "description": "The returns that the item removes, besides the price that a cancel names, by start and number.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "ends_restored": {
+            "description": "The prices that sell until their recorded end again because of the item.",
+            "items": {
+              "$ref": "#/components/schemas/PricingRestoredEndDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "restores": {
+            "description": "What each temporary price whose day the item settles gets.",
+            "items": {
+              "$ref": "#/components/schemas/PricingRestoredReturnDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PricingUnitSnapshotDto": {
+        "description": "The snapshot of an approval unit, as far as this contract types it: the content of each price that\ntells what the apply does beyond the unit's items (D-566). Every other key is stored content that the\nreview shows as it is: of a prices unit its book, common date, added partners, impact and\ndescriptors, and of a plan revision's unit that revision.",
+        "properties": {
+          "prices": {
+            "description": "The items of a prices unit; absent for a plan revision's.",
+            "items": {
+              "$ref": "#/components/schemas/PricingUnitSnapshotItemDto"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PricingUnitSnapshotItemDto": {
+        "description": "One item of a prices unit's snapshot.",
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/PricingUnitSnapshotContentDto"
+          },
+          "before": {
+            "description": "The price in force the day before the item's price starts, or the price that a cancel or an end\nnames; null when there is none."
+          },
+          "price_id": {
+            "description": "The item's row: a price of the unit, or its cancel or end of a price.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "price_id",
+          "after"
         ],
         "type": "object"
       },
@@ -45271,7 +45432,7 @@
     },
     "/bss-pricing/v1/approval-units/{id}/approve": {
       "post": {
-        "description": "Records an approving vote on the generation the reviewer saw; the vote that reaches the quorum applies the unit (a plan revision whose sale date is after today is scheduled for that date, D-449). The vote's note is at most 2000 characters. Refusals: 400 GENERATION_MISMATCH, UNIT_STALE or NOTE_TOO_LONG; 403 SOD_VIOLATION for the submitter or the author; 409 DUPLICATE_VOTE, UNIT_ALREADY_DECIDED or APPLY_REFUSED, and PRICE_ALREADY_STARTED when a price the unit cancels started after its submit (D-520), CURRENCY_SCALE_CHANGED when a draft of the unit is stored at another scale than the currency table gives today (the submitter withdraws the unit, edits the draft and submits it again; a cancel or end row keeps its price's scale and is never refused for it), or BOOK_CURRENCY_INVALID when the table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products cannot answer a read the applying vote's rules make: a plan revision's checks, or a usage chain's dated metering (D-402).",
+        "description": "Records an approving vote on the generation the reviewer saw; the vote that reaches the quorum applies the unit (a plan revision whose sale date is after today is scheduled for that date, D-449). The vote's note is at most 2000 characters. Refusals: 400 GENERATION_MISMATCH, UNIT_STALE or NOTE_TOO_LONG; 403 SOD_VIOLATION for the submitter or the author; 409 DUPLICATE_VOTE, UNIT_ALREADY_DECIDED or APPLY_REFUSED (its detail led by the cause, for example PAIR_RETURN_STOPPED, D-566), and PRICE_ALREADY_STARTED when a price the unit cancels started after its submit (D-520), CURRENCY_SCALE_CHANGED when a draft of the unit is stored at another scale than the currency table gives today (the submitter withdraws the unit, edits the draft and submits it again; a cancel or end row keeps its price's scale and is never refused for it), or BOOK_CURRENCY_INVALID when the table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products cannot answer a read the applying vote's rules make: a plan revision's checks, or a usage chain's dated metering (D-402).",
         "operationId": "bss_pricing.approve_unit",
         "parameters": [
           {
@@ -49604,7 +49765,7 @@
         ]
       },
       "post": {
-        "description": "Adds a draft price to an entry's chain, and a temporary price's return partner with it; the Idempotency-Key replays the answer. The money is in the entry's model and the price carries no model of its own (D-427). The note is at most 2000 characters (D-457). Every decimal is a JSON string of plain decimal text, stored in its canonical form (30.00 is stored as 30; D-527, D-528). Refusals: 400 for a rule the price breaks (for example PRICE_MISSING for money of another model's shape, AMOUNT_INVALID for a decimal sent as a JSON number, text that is not plain decimal text, a negative value or a zero package size, the message naming the field, AMOUNT_OUT_OF_RANGE for a decimal over its limit (a rate takes 12 fractional places, a threshold or a package size 28, and any decimal 28 digits), MIN_FEE_INVALID, WINDOW_START_IN_PAST, DIM_VALUE_UNKNOWN or PRICE_INSIDE_TEMPORARY), or NOTE_TOO_LONG; 409 ENTRY_REFERENCE_LOST, or BOOK_CURRENCY_INVALID when the currency table no longer lists the book's currency. A new price, and a temporary price's return, store the book's currency at the scale the currency table gives it today (currency, currency_scale; D-531).",
+        "description": "Adds a draft price to an entry's chain, and a temporary price's return partner with it; the Idempotency-Key replays the answer. The money is in the entry's model and the price carries no model of its own (D-427). The note is at most 2000 characters (D-457). Every decimal is a JSON string of plain decimal text, stored in its canonical form (30.00 is stored as 30; D-527, D-528). Refusals: 400 for a rule the price breaks (for example PRICE_MISSING for money of another model's shape, AMOUNT_INVALID for a decimal sent as a JSON number, text that is not plain decimal text, a negative value or a zero package size, the message naming the field, AMOUNT_OUT_OF_RANGE for a decimal over its limit (a rate takes 12 fractional places, a threshold or a package size 28, and any decimal 28 digits), MIN_FEE_INVALID, WINDOW_START_IN_PAST, DIM_VALUE_UNKNOWN, PRICE_INSIDE_TEMPORARY, or WINDOW_OVERLAP when another approved price of the chain starts on the same day), or NOTE_TOO_LONG; 409 ENTRY_REFERENCE_LOST, or BOOK_CURRENCY_INVALID when the currency table no longer lists the book's currency. A price that is not temporary may start on the day a temporary price ends and take the place of the return there (D-566); 400 WINDOW_OVERLAP, 409 PRICE_CHANGE_PENDING or PRICE_BOUND when that return keeps its place. A new price, and a temporary price's return, store the book's currency at the scale the currency table gives it today (currency, currency_scale; D-531).",
         "operationId": "bss_pricing.create_price",
         "parameters": [
           {
@@ -51125,7 +51286,7 @@
     },
     "/bss-pricing/v1/price-books/{id}/publish-changes": {
       "get": {
-        "description": "Lists the book's draft prices as they would be published, each with its entry, chain, approved predecessor and pair partner, and the live impact on entries and plans. Refusals: 404 for a book the tenant does not hold.",
+        "description": "Lists the book's draft prices as they would be published, each with its entry, chain, approved predecessor, pair partner and the returns it removes when every listed draft is published (displaces_price_ids, D-566), and the live impact on entries and plans. Refusals: 404 for a book the tenant does not hold.",
         "operationId": "bss_pricing.list_publish_changes",
         "parameters": [
           {
@@ -51241,7 +51402,7 @@
         ]
       },
       "post": {
-        "description": "Submits the book's draft prices, all of them or the listed price_ids, optionally on a common effective date, as one prices approval unit; at quorum 0 it applies at once. An optional note for the approver is stored on the unit as submit_note (D-464). Refusals: 400 NOTE_TOO_LONG for a note over 2000 characters, judged before anything is read; 400 NO_DRAFT_PRICES, PRICE_NOT_IN_BOOK or PAIR_SPLIT, or END_DATE_INVALID for an end (D-521); 409 PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a cancel or an end (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING when another pending change or the same unit names its price, PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, D-521), or a price of a released entry (BOOK_ARCHIVED while its book is archived, else ENTRY_REFERENCE_RELEASED, D-522), or CURRENCY_SCALE_CHANGED for a draft stored at another scale than the currency table gives today (edit the draft and submit it again), or BOOK_CURRENCY_INVALID when the table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products cannot answer a usage chain's dated metering read (D-402).",
+        "description": "Submits the book's draft prices, all of them or the listed price_ids, optionally on a common effective date, as one prices approval unit; at quorum 0 it applies at once. An optional note for the approver is stored on the unit as submit_note (D-464). What the unit removes or builds beyond its items is approved content of the snapshot (displaces_price_ids, restores, ends_restored, D-566). Refusals: 400 NOTE_TOO_LONG for a note over 2000 characters, judged before anything is read; 400 NO_DRAFT_PRICES, PRICE_NOT_IN_BOOK, PAIR_SPLIT or WINDOW_OVERLAP, END_DATE_INVALID for an end (D-521), or TEMPORARY_PRICE_FIXED or PAIR_RETURN_STOPPED (D-566); 409 PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a cancel or an end (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING when another pending change or the same unit names its price, PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, D-521, D-566), or a price of a released entry (BOOK_ARCHIVED while its book is archived, else ENTRY_REFERENCE_RELEASED, D-522), or CURRENCY_SCALE_CHANGED for a draft stored at another scale than the currency table gives today (edit the draft and submit it again), or BOOK_CURRENCY_INVALID when the table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products cannot answer a usage chain's dated metering read (D-402).",
         "operationId": "bss_pricing.publish_changes",
         "parameters": [
           {
@@ -51632,7 +51793,7 @@
         ]
       },
       "get": {
-        "description": "Returns an approved price of the tenant, or a cancelled one (D-520), with its original money whatever its window, with its entry's SKU, charge kind, period, book and currency: stored facts only. A cancelled price carries status `cancelled`; an approved one carries no status, since its display status depends on the day (D-422). A draft, pending, rejected, unknown or foreign price is one and the same 404; an id that is not an id is 400 ID_INVALID.",
+        "description": "Returns an approved price of the tenant, or a cancelled one (D-520), with its original money whatever its window, with its entry's SKU, charge kind, period, book and currency: stored facts only. A cancelled price carries status `cancelled`; an approved one carries no status, since its display status depends on the day (D-422). A pair's return that its own unit removed was never approved: it reads cancelled, with the money it was written with and null approved_by_unit_id and approved_at (D-566). A draft, pending, rejected, unknown or foreign price is one and the same 404; an id that is not an id is 400 ID_INVALID.",
         "operationId": "bss_pricing.get_price",
         "parameters": [
           {
@@ -51748,7 +51909,7 @@
         ]
       },
       "patch": {
-        "description": "Changes an unlocked draft price of its author at the version the author read (If-Match). The temporary half of a draft takes effective_from and temporary_until: its pair is built again over the new dates in the same transaction (D-443) - its return re-derived in place, deleted when the chain's next price starts on the new end or nothing of the chain is in force there, or created when a price is to be returned to - and both halves are judged as the create judges them; the answer is the edited price, its paired_price_id naming its partner now, or null. A return's own dates, a temporary price's chain (dim_value), an end on any other price and a null end are 400 TEMPORARY_PRICE_FIXED. Every PATCH, whatever it changes, stores the currency scale the currency table gives the book's currency today, and the fee is judged on that scale: a draft refused with CURRENCY_SCALE_CHANGED is edited (a note is enough) and submitted again. Of a temporary pair whose dates stay, only the edited half takes the new scale. Refusals: 400 for a rule the change breaks (for example AMOUNT_INVALID or AMOUNT_OUT_OF_RANGE as on the create, MIN_FEE_INVALID, WINDOW_END_INVALID, WINDOW_START_IN_PAST or TEMPORARY_SPANS_A_CHANGE), or NOTE_TOO_LONG on a note over 2000 characters (D-457); 403 NOT_DRAFT_AUTHOR; 409 PRICE_NOT_DRAFT (the price or its partner, or a cancel or end row, which is deleted instead, D-520), STALE_REVISION, or BOOK_CURRENCY_INVALID when the currency table no longer lists the book's currency.",
+        "description": "Changes an unlocked draft price of its author at the version the author read (If-Match). The temporary half of a draft takes effective_from and temporary_until: its pair is built again over the new dates in the same transaction (D-443) - its return re-derived in place, deleted when the chain's next price starts on the new end or nothing of the chain is in force there, or created when a price is to be returned to - and both halves are judged as the create judges them; the answer is the edited price, its paired_price_id naming its partner now, or null. A return's own dates, a temporary price's chain (dim_value), an end on any other price and a null end are 400 TEMPORARY_PRICE_FIXED. Every PATCH, whatever it changes, stores the currency scale the currency table gives the book's currency today, and the fee is judged on that scale: a draft refused with CURRENCY_SCALE_CHANGED is edited (a note is enough) and submitted again. Of a temporary pair whose dates stay, only the edited half takes the new scale. Refusals: 400 for a rule the change breaks (for example AMOUNT_INVALID or AMOUNT_OUT_OF_RANGE as on the create, MIN_FEE_INVALID, WINDOW_END_INVALID, WINDOW_START_IN_PAST, WINDOW_OVERLAP as on the create or TEMPORARY_SPANS_A_CHANGE), or NOTE_TOO_LONG on a note over 2000 characters (D-457); 403 NOT_DRAFT_AUTHOR; 409 PRICE_NOT_DRAFT (the price or its partner, or a cancel or end row, which is deleted instead, D-520), STALE_REVISION, PRICE_CHANGE_PENDING or PRICE_BOUND as on the create (D-566), or BOOK_CURRENCY_INVALID when the currency table no longer lists the book's currency.",
         "operationId": "bss_pricing.patch_price",
         "parameters": [
           {
@@ -51894,7 +52055,7 @@
     },
     "/bss-pricing/v1/prices/{id}/cancel": {
       "post": {
-        "description": "Opens a draft cancel of an approved price that has not started (D-520): a price row with change_kind cancel and target_price_id, which carries the price's money unchanged and is never a price in force. Submit it as any draft price, with POST /prices/{id}/submit on the row or the book's publish-changes; the guards run here, at submit and again at apply. On approval the price becomes cancelled and the price before it re-opens onto the next start that remains. Refusals: 400 BODY_UNEXPECTED for a body other than {}; 409 PRICE_NOT_SCHEDULED (not approved, or started), PRICE_CHANGE_PENDING (another pending change names it), PRICE_BOUND (a consumer's binding names it: an acceptance whose bindings name the price; keep_for_bound alone never refuses) or ENTRY_REFERENCE_LOST; the vote that applies the unit answers 409 PRICE_ALREADY_STARTED when the price started after the submit. The Idempotency-Key replays the answer.",
+        "description": "Opens a draft cancel of an approved price that has not started (D-520): a price row with change_kind cancel and target_price_id, which carries the price's money unchanged and is never a price in force. Submit it as any draft price, with POST /prices/{id}/submit on the row or the book's publish-changes; the guards run here, at submit and again at apply. On approval the price becomes cancelled, the returns that go with it go too, and each price of its chain takes its window from the operators' records (D-566). Refusals: 400 BODY_UNEXPECTED for a body other than {}; 400 TEMPORARY_PRICE_FIXED for the return of a temporary price that stands (D-566); 409 PRICE_NOT_SCHEDULED (not approved, or started), PRICE_CHANGE_PENDING (another pending change names it or a return that goes with it), PRICE_BOUND (a consumer's binding names it or a return that goes with it: an acceptance whose bindings name the price; keep_for_bound alone never refuses) or ENTRY_REFERENCE_LOST; the vote that applies the unit answers 409 PRICE_ALREADY_STARTED when the price started after the submit. Its unit may also be refused 400 PAIR_RETURN_STOPPED at submit, and 409 APPLY_REFUSED led by that code at apply (D-566). The Idempotency-Key replays the answer.",
         "operationId": "bss_pricing.cancel_price",
         "parameters": [
           {
@@ -52029,7 +52190,7 @@
     },
     "/bss-pricing/v1/prices/{id}/end": {
       "post": {
-        "description": "Opens a draft end of an approved price, live or scheduled, that has not ended (D-521): a price row with change_kind end, target_price_id and the new end, which carries the price's money unchanged and is never a price in force. effective_to is after today, after the price's start, and no later than its current end (the next start, or its own explicit end). Submit it as any draft price; the guards run here, at submit and again at apply. On approval the price is closed explicitly at that end, and a successor that starts inside it still ends it at its start (D-390). Refusals: 400 END_DATE_INVALID; 409 PRICE_CHANGE_PENDING (another pending change names it), PRICE_ALREADY_ENDED (not approved, or ended) or ENTRY_REFERENCE_LOST. The Idempotency-Key replays the answer.",
+        "description": "Opens a draft end of an approved price, live or scheduled, that has not ended (D-521): a price row with change_kind end, target_price_id and the new end, which carries the price's money unchanged and is never a price in force. effective_to is after today, after the price's start, and no later than its current end (the next start once the cancels of its unit are made, or its own explicit end; D-566). Submit it as any draft price; the guards run here, at submit and again at apply. On approval the price is closed explicitly at that end, and a successor that starts inside it still ends it at its start (D-390). Refusals: 400 END_DATE_INVALID; 409 PRICE_CHANGE_PENDING (another pending change names it), PRICE_ALREADY_ENDED (not approved, or ended) or ENTRY_REFERENCE_LOST. The Idempotency-Key replays the answer.",
         "operationId": "bss_pricing.end_price",
         "parameters": [
           {
@@ -52175,7 +52336,7 @@
     },
     "/bss-pricing/v1/prices/{id}/submit": {
       "post": {
-        "description": "Puts one draft price into a prices approval unit; at quorum 0 the unit applies at once. A half of a temporary pair is not submitted alone: it is 400 PAIR_SPLIT, and the pair goes through POST /price-books/{id}/publish-changes, which completes it (D-405). It takes no body and no note: a note for the approver travels with publish-changes (D-464). Refusals: 400 BODY_UNEXPECTED for a body with any key; 400 PAIR_SPLIT, or a rule the price breaks at submit (for example WINDOW_START_IN_PAST, PAIR_RETURN_STALE or CHAIN_MODEL_CHANGED, or END_DATE_INVALID for an end, D-521); 409 PRICE_NOT_DRAFT, PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a cancel or an end (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING, PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, D-521), or a price of a released entry (BOOK_ARCHIVED while its book is archived, else ENTRY_REFERENCE_RELEASED, D-522), or CURRENCY_SCALE_CHANGED for a draft stored at another scale than the currency table gives today (edit the draft and submit it again), or BOOK_CURRENCY_INVALID when the table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products cannot answer a usage chain's dated metering read (D-402).",
+        "description": "Puts one draft price into a prices approval unit; at quorum 0 the unit applies at once. A half of a temporary pair is not submitted alone: it is 400 PAIR_SPLIT, and the pair goes through POST /price-books/{id}/publish-changes, which completes it (D-405). It takes no body and no note: a note for the approver travels with publish-changes (D-464). Refusals: 400 BODY_UNEXPECTED for a body with any key; 400 PAIR_SPLIT, or a rule the price breaks at submit (for example WINDOW_START_IN_PAST, WINDOW_OVERLAP, PAIR_RETURN_STALE or CHAIN_MODEL_CHANGED, END_DATE_INVALID for an end, D-521, or TEMPORARY_PRICE_FIXED or PAIR_RETURN_STOPPED, D-566); 409 PRICE_NOT_DRAFT, PRICE_LOCKED_PENDING or UNIT_CONTENDED, or a guard of a cancel or an end (PRICE_NOT_SCHEDULED, PRICE_CHANGE_PENDING, PRICE_BOUND, PRICE_ALREADY_ENDED, D-520, D-521, D-566), or a price of a released entry (BOOK_ARCHIVED while its book is archived, else ENTRY_REFERENCE_RELEASED, D-522), or CURRENCY_SCALE_CHANGED for a draft stored at another scale than the currency table gives today (edit the draft and submit it again), or BOOK_CURRENCY_INVALID when the table no longer lists the book's currency; 503 REGISTRY_UNAVAILABLE when Products cannot answer a usage chain's dated metering read (D-402).",
         "operationId": "bss_pricing.submit_price",
         "parameters": [
           {
