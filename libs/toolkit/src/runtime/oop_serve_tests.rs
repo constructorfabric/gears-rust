@@ -918,8 +918,9 @@ async fn trace_context_middleware_installs_request_id_carrier() {
     );
 }
 
-/// With no inbound `x-request-id` the carrier stays empty — a gear reached
-/// without the gateway mints nothing.
+/// With no inbound `x-request-id` the middleware alone leaves the carrier
+/// empty; the composed gear router mints one in an outer layer (see the
+/// `observability` tests).
 #[tokio::test]
 async fn trace_context_middleware_without_header_leaves_carrier_empty() {
     use std::sync::Mutex;
@@ -2649,3 +2650,6 @@ mod request_limits {
         }
     }
 }
+
+#[path = "oop_serve_observability_tests.rs"]
+mod observability;

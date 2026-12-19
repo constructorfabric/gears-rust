@@ -28,6 +28,15 @@ maintaining their own.
   `layer_route_auth` installs all four layers in the required order — prefer it over wiring
   them by hand
 - Renders rejections as canonical RFC 9457 `application/problem+json`
+- **Ingress observability**, installed by the `api-gateway` gear and the OoP server
+  alike through `ObservabilityLayers`:
+  - `request_id` — replaces an inbound `x-request-id` that is not 1 to 128 bytes of
+    `[A-Za-z0-9._:-]` (or is repeated), mints one when the request has none, echoes it on the
+    response, stores it as `XRequestId` and scopes it for outbound `toolkit-http` calls
+  - `access_log` — one `access_log` record per request, emitted once the body is sent
+  - `http_metrics` (feature `otel`) — `http.server.request.duration` and
+    `http.server.active_requests` with `http.request.method`, `http.route` and
+    `http.response.status_code`; the instrumentation scope is the serving gear's name
 
 ## What it does NOT do
 
@@ -53,6 +62,19 @@ let router = layer_route_auth(
     bearer,
     internal,
 );
+```
+
+The observability layers wrap the host's own layers and its request-span layer:
+
+```rust
+use std::sync::Arc;
+use toolkit_http_middleware::{HttpMetrics, ObservabilityLayers};
+
+let layers = ObservabilityLayers::new()
+    .with_metrics(Arc::new(HttpMetrics::new("my-gear", ""))); // `otel` feature
+let router = layers.layer_in_span(router); // push request id -> access log -> metrics
+let router = router.layer(request_span_layer); // the `http_request` span
+let router = ObservabilityLayers::layer_edge(router); // set + propagate `x-request-id`
 ```
 
 ## License

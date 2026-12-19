@@ -21,10 +21,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl, RouteAuth};
 use toolkit::lifecycle::ReadySignal;
-use tower_http::{
-    catch_panic::CatchPanicLayer,
-    request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
-};
+use tower_http::catch_panic::CatchPanicLayer;
 use tracing::debug;
 
 use authn_resolver_sdk::AuthNResolverApi;
@@ -36,7 +33,7 @@ use crate::middleware::auth;
 use toolkit_contract::runtime::platform_credential::{
     OutboundCredentialError, build_internal_token_provider, internal_auth_interceptor,
 };
-use toolkit_http_middleware::internal_auth_middleware;
+use toolkit_http_middleware::{ObservabilityLayers, internal_auth_middleware};
 use toolkit_security::constants::{DEFAULT_SUBJECT_ID, DEFAULT_TENANT_ID};
 use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityContext};
 use toolkit_transport_grpc::InternalAuthInterceptor;
@@ -456,6 +453,7 @@ impl ApiGateway {
 
         // Layers run in reverse registration order (outermost first):
         // SetRequestId -> PropagateRequestId -> Trace -> push_req_id_to_extensions
+        // -> AccessLog -> HttpMetrics -> ClientIp -> CanonicalError -> CatchPanic
         // -> Timeout -> CORS -> BodyLimit -> MIME validation -> PreAuthThrottling -> ErrorMapping
         // -> Auth -> PlatformGate -> ScopeEnforcement -> PostAuthThrottling -> License -> Router
 
@@ -653,29 +651,24 @@ impl ApiGateway {
         // before this middleware tries to rewrite them.
         router = router.layer(from_fn(toolkit::api::canonical_error_middleware));
 
-        // 4) HTTP metrics (layer — captures all middleware responses including auth/rate-limit/timeout)
-        let http_metrics = Arc::new(middleware::http_metrics::HttpMetrics::new(
-            Self::MODULE_NAME,
-            &config.metrics.prefix,
-        ));
-        router = router.layer(from_fn_with_state(
-            http_metrics,
-            middleware::http_metrics::http_metrics_middleware,
-        ));
-
-        // 3.5) Structured access log (runs after push_req_id populates XRequestId extension)
-        router = router.layer(from_fn(middleware::access_log::access_log_middleware));
-
-        // 3.1) Client address for handlers (`toolkit::http::ClientIp`),
-        // resolved as for IP-keyed throttling.
+        // 4.2) Client address for handlers (`toolkit::http::ClientIp`),
+        // resolved as for IP-keyed throttling. It only sets a request
+        // extension and never answers itself, so it sits inside the shared
+        // observability layers without changing what they record.
         router = router.layer(from_fn_with_state(
             config.trusted_proxy_hops,
             middleware::client_ip::client_ip_middleware,
         ));
 
-        // 3) Record request_id into span + extensions and scope it for outbound
-        // propagation (requires span to exist first => must be inner to Trace)
-        router = router.layer(from_fn(middleware::request_id::push_req_id_to_extensions));
+        // 4) - 3) Shared ingress observability (`toolkit-http-middleware`, the
+        // same stack the OoP server installs). Outermost first:
+        // push_req_id_to_extensions (stores the id and scopes the outbound
+        // carrier; the Trace span records it from the header) -> access log -> HTTP metrics
+        // (captures all middleware responses including auth/rate-limit/timeout).
+        let observability = ObservabilityLayers::new().with_metrics(Arc::new(
+            middleware::http_metrics::HttpMetrics::new(Self::MODULE_NAME, &config.metrics.prefix),
+        ));
+        router = observability.layer_in_span(router);
 
         // 2) Trace (outer to push_req_id_to_extensions)
         router = router.layer({
@@ -734,14 +727,9 @@ impl ApiGateway {
                 )
         });
 
-        // 1) Request ID handling (outermost)
-        let x_request_id = crate::middleware::request_id::header();
-        // If missing, generate x-request-id first; then propagate it to the response.
-        router = router.layer(PropagateRequestIdLayer::new(x_request_id.clone()));
-        router = router.layer(SetRequestIdLayer::new(
-            x_request_id,
-            crate::middleware::request_id::MakeReqId,
-        ));
+        // 1) Request ID handling (outermost): if missing, generate x-request-id
+        // first; then propagate it to the response.
+        router = ObservabilityLayers::layer_edge(router);
 
         Ok((router, throttle_key_pruner))
     }
