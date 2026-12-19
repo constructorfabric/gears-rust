@@ -248,7 +248,7 @@ The following may be considered later and are not part of this PRD:
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-create`
 
-The system **MUST** accept a task definition with: task type (GTS identifier), optional queue (§5.12 Type defaults resolution), optional urgency (§5.2), priority, input (JSON), optional context (JSON), optional owner, optional timeouts, optional SLA deadline, optional retry policy, optional `run_after`, a cancellable flag, tags, optional notes (§5.1 Task Notes), resource references, an optional parent task, optional `wait_for_children` / `propagate_cancel` flags, an optional child limit `max_active_children` (§5.9 Child Concurrency Limit), and optional predecessors with a mode and a per-link `on_predecessor_failure` (§5.9).
+The system **MUST** accept a task definition with: task type (GTS identifier), optional queue (§5.12 Type defaults resolution), optional urgency (§5.2), priority, input (JSON), optional context (JSON), optional owner, optional timeouts, optional SLA deadline, optional retry policy, optional `run_after`, a cancellable flag, tags, an optional name (§5.1 Task Name), optional notes (§5.1 Task Notes), resource references, an optional parent task, optional `wait_for_children` / `propagate_cancel` flags, an optional child limit `max_active_children` (§5.9 Child Concurrency Limit), and optional predecessors with a mode and a per-link `on_predecessor_failure` (§5.9).
 
 On creation the system **MUST**:
 
@@ -386,6 +386,21 @@ Pause and resume accept an optional `reason`. Calling pause on a paused task, or
 A caller that can read the task but does not have `pause` gets `403`. A caller that cannot read the task gets `404`. Holding a lease does not give the right to pause.
 
 - **Rationale**: A user or API client that started a long job needs to stop it from taking new work and continue it later, without losing progress and without creating it again. A queue hold (§5.2) stops a whole queue for all tenants, and only the worker can set a wait (§5.4). A separate `pause` action lets owners control their own tasks without the right to cancel or manage other tasks.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
+
+#### Task Name
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-name`
+
+A task **MUST** carry an optional **name**: a short, human-readable title such as "Label 200 PRs with Sonnet". The name is for people; the engine never uses it for scheduling, deduplication, or authorization.
+
+- **Set**: the create request **MAY** set the name. It is at most a configured number of characters (default 256); a longer name is rejected (`400`). An empty name means no name.
+- **Rename**: the creator of the task (`created_by`) and an administrator of the task's tenant **MAY** rename it at any time until retention removes the task, also after the task has ended. Renaming needs the task action `update` (§5.11). The engine sends `created_by` to the PDP and applies the constraints it returns, so policies give `update` to creators (constraint on `created_by`) and to tenant administrators. A worker cannot rename a task through its lease.
+- **Who and when**: the engine stores who set the current name and when. Each rename is recorded in the task history with the subject, the old name, and the new name. Renames are not published to the Event Broker.
+- **Read**: the name is returned when the task is read and in search at the `short` level and above (§5.17). The name is not a search filter in the first release (§4.2), and it is not compared when a create request is replayed (§5.1 Idempotent Task Creation).
+- **Safety**: the name is untrusted text. Clients **MUST** show it as plain text.
+
+- **Rationale**: Lists of jobs need a readable title, and users fix titles after the fact. Keeping it out of the input means a rename never changes the task's payload or its dedup identity.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
 
 #### Task Notes
@@ -1040,7 +1055,7 @@ Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permis
 - **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `retry`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `retry` allows only retrying a failed task (§5.8 Manual Retry). `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
-**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes, notes edits (§5.1 Task Notes), and child limit changes (§5.9 Child Concurrency Limit) that an API consumer makes to a task it does not hold; a worker edits the notes of its own task with its lease and `claim`; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
+**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only renames (§5.1 Task Name), tag changes, notes edits (§5.1 Task Notes), and child limit changes (§5.9 Child Concurrency Limit) that an API consumer makes to a task it does not hold; a worker edits the notes of its own task with its lease and `claim`; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
 
 - **Rationale**: Policy-based, query-level enforcement follows the platform authorization architecture ([docs/arch/authorization/DESIGN.md](../../../docs/arch/authorization/DESIGN.md)). Narrow worker permissions limit the damage a compromised worker can do.
 - **Actors**: All actors
@@ -1258,7 +1273,7 @@ The system **MUST** define a GTS base type for task entry types (`gts.cf.core.ta
 
 The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 
-- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, retry (§5.8 Manual Retry), notes edit (§5.1 Task Notes), reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
+- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, retry (§5.8 Manual Retry), rename (§5.1 Task Name), notes edit (§5.1 Task Notes), reassign, accept a reassignment, and the task lookup for resource gears (§5.11);
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
 - queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
@@ -1326,7 +1341,7 @@ The system **MUST** provide a `task-engine-sdk` crate with: a client trait for a
 
 The system **MUST** provide paged search over tasks with:
 
-- **detail levels**: `tiny` (ID, state, type), `short` (adds priority, queue, assignee, times), `long` (adds input, output, context, progress, tags, notes with their owner), `full` (adds a **bounded** event history, waits, entries, dependencies);
+- **detail levels**: `tiny` (ID, state, type), `short` (adds name, priority, queue, assignee, times), `long` (adds input, output, context, progress, tags, notes with their owner), `full` (adds a **bounded** event history, waits, entries, dependencies);
 - filters on standard fields: state, assignee, queue, type, tags, resource references, age, urgency, priority, dependencies;
 - sorting by creation time (default, newest first) or, for finished tasks only, by finish time, always with the task ID as tie-breaker so paging is stable. Other sort keys are rejected (`400`), because only these orders are served by an index at the capacity profile;
 - cursor-based paging that follows the platform query conventions (ToolKit OData: `$filter`, `$orderby`, `$select`, `$top`, opaque cursor; no offset paging and no totals on a page), and a separate count-only query.
@@ -1683,6 +1698,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Retries use the right backoff; `attempt` grows only on claims
 - [ ] The first retry waits `base`; no wait ever exceeds the maximum interval, also with jitter and with a very large retry count
 - [ ] Tasks that run out of retries are dead-lettered and can be retried
+- [ ] The creator and a tenant administrator can rename a task, also after it ended; another subject without `update` gets `403` (or `404` without `read`); a worker cannot rename through its lease; the history records the old and new name
 - [ ] The creator, the lease holder, and a tenant administrator can edit a task's notes, and the notes owner and time show who wrote the current text; another subject without `update` gets `403` (or `404` without `read`); a worker whose lease ended cannot edit; an edit with an old version gets `409`; the history records each edit without the text
 - [ ] The creator and a tenant administrator can retry a `failed` or `dead_lettered` task; another subject of the tenant without `retry` gets `403` (or `404` without `read`); a caller that lost `create` on the type cannot retry; a retry of a task in any other state changes nothing (`400`)
 - [ ] All four wait kinds suspend and resume tasks; a waiting task holds no slot, lease, or assignee, resumes through `queued` and a new claim, and that claim does not start a new attempt

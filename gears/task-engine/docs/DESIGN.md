@@ -295,6 +295,7 @@ classDiagram
         +Option~JsonValue~ context
         +Option~TaskResult~ result
         +Option~String~ idempotency_key
+        +Option~String~ name
         +bool cancellable
         +bool cancel_requested
         +Option~DateTime~ paused_at
@@ -604,6 +605,10 @@ Running tasks are in neither set. Re-entry happens at most once per claim with a
 - **Change** (`PUT /tasks/{id}/child-limit`, PRD §5.9): body `max_active_children` (1 to `max_active_children_cap`) and, for the worker path, `lease_token`. The API path needs `update`; the PDP gets `created_by` and the constraints go into the guarded update, as for `pause` (§3.1 Task pause). The worker path is fenced like every worker write and needs `claim`. One transaction locks the counter row, then the parent row (counters first, §3.7), sets `limit_value` and `max_active_children`, and writes a `childLimitChanged` history row with the actor and the old and new values (history only, not published to the Event Broker). A raise inserts a `child_admit` timer. A lower value takes nothing away: the guard admits no child until `used` is below it. A parent without a counter row (created without a limit) answers `400`. A parent that has ended answers `400`.
 - **Row lifetime**: the row stays while any child of the parent is live, also after the parent ends (`propagate_cancel = false`). Counter reconciliation (§3.7) recounts `used` from the active `parent_limited` children and deletes the row of an ended parent with no live children.
 
+**ID**: `cpt-cf-task-engine-design-task-name`
+
+**Task name** (PRD §5.1 Task Name). The name lives in `te_tasks` (`name`, `name_set_by`, `name_set_at`, §3.7), which is written at creation and changed only by a rename. A rename (`PUT /tasks/{id}/name`, action `update`) prefetches the task (live or terminal), calls the PDP with `created_by` in `resource.properties`, and puts the returned constraints into the guarded update of the `te_tasks` row, as for `pause` (§3.1 Task pause): a creator policy returns `created_by eq <caller>`, a tenant administrator policy only the tenant constraint. The same transaction writes a `taskRenamed` history row (`te_events`: actor, old name, new name; history only, not published). A task of an old bucket takes the ring fence first, like a tag change (§3.7 *Ring fence*); a retained task updates `te_tasks_retained`. A name over `name_max_chars` → `400` before the transaction. Renaming to the current name changes nothing and writes no history row. Worker calls never change the name.
+
 **ID**: `cpt-cf-task-engine-design-task-notes`
 
 **Task notes** (PRD §5.1 Task Notes). Notes live in `te_task_notes` (§3.7), not in the task rows, so an edit never touches `te_task_state` and works the same before and after the task ends. An edit is one upsert in one transaction, with a `taskNotesUpdated` history row (`te_events`: actor and new version, no text; history only, not published to the Event Broker).
@@ -799,6 +804,7 @@ Key methods:
 - `complete_task(ctx, id, result) → Result<Task>`
 - `cancel_task(ctx, id, mode) → Result<Task>`
 - `update_tags(ctx, id, set, remove) → Result<Task>`
+- `rename(ctx, id, name) → Result<Task>` (§3.1 Task name)
 - `update_notes(ctx, id, text, expected_version, lease_token) → Result<TaskNotes>` (§3.1 Task notes)
 - `checkpoint(ctx, id, data) → Result<Task>`
 - `start_task(ctx, id) → Result<Task>`
@@ -1041,7 +1047,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change the tags, the notes, or the child limit of a task the caller does not hold (no lease token). Policies that should let only the creator do it use a constraint on `created_by`; tenant administrators get it without one | `PATCH /tasks/{id}/tags`, `PUT /tasks/{id}/notes`, `PUT /tasks/{id}/child-limit` |
+| `update` | Rename a task, or change the tags, the notes, or the child limit of a task the caller does not hold (no lease token). Policies that should let only the creator do it use a constraint on `created_by`; tenant administrators get it without one | `PUT /tasks/{id}/name`, `PATCH /tasks/{id}/tags`, `PUT /tasks/{id}/notes`, `PUT /tasks/{id}/child-limit` |
 | `resolve` | Answer an input wait of a task the caller does not hold | `POST /wait-conditions/{id}/resolve` only; grants no other change |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
@@ -1189,6 +1195,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
+| `PUT` | `/tasks/{id}/name` | Rename the task (PRD §5.1 Task Name; §3.1 Task name). Body: `name` (empty clears it). Also allowed after the task has ended. A lease token gives no right here | `update` |
 | `PUT` | `/tasks/{id}/notes` | Replace the task's notes (PRD §5.1 Task Notes; §3.1 Task notes). Body: `text` (empty clears), optional `expected_version`, and `lease_token` when the lease holder calls. Returns text, owner, time, and version. Also allowed after the task has ended | `update`, or `claim` with the task's lease |
 
 **Idempotent create**: `POST /tasks` requires the platform `Idempotency-Key` header (PRD §5.1; error mapping in §3.3 Error Response Format) — except for task types declaring a derived dedup identity (`dedup` trait), where the header is optional and ignored if present, and the engine computes the identity (PRD §5.1 Derived Dedup Identity; §4.6 Task Creation Admission). `POST /tasks` may return `429` `QUEUE_DEPTH_LIMIT` (PRD §5.2 Queue Depth Limits) or `400` `STALE_ORDER`.
@@ -1281,7 +1288,7 @@ With several filters in one query, the database picks the most selective of thes
 | `view` | Item fields |
 |---|---|
 | `tiny` | `id`, `state`, `type` |
-| `short` | + `urgency`, `priority`, `queue`, `assignee`, `created_at`, `updated_at` |
+| `short` | + `name`, `urgency`, `priority`, `queue`, `assignee`, `created_at`, `updated_at` |
 | `long` | + `input`, `output`, `context`, `progress`, `tags`, `notes` (text, owner, time, version) |
 | `full` | + embedded event history (**capped**, see below), the current wait group (≤ `waits.max_conditions_per_group`), the most recent entries (≤ `search_full_entries_cap`), predecessors (≤ `max_predecessors_per_task`). Children and successors are never embedded: search with `parent_task_id` / `predecessor_id` |
 
@@ -1578,6 +1585,9 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `owner_id` | UUID (nullable) | Subject scoping for "my tasks" views |
 | `created_by` | UUID | Creating subject (`SecurityContext.subject_id`), server-set |
 | `created_by_type` | VARCHAR(256) (nullable) | Creating subject's principal type (`SecurityContext.subject_type`), server-set; used by the `creator` license check on re-enqueue (§3.3 Task type license requirement) |
+| `name` | VARCHAR(1024) (nullable) | Display name (PRD §5.1 Task Name), at most `name_max_chars` characters; the only column of this table a client can change after creation (§3.1 Task name) |
+| `name_set_by` | UUID (nullable) | Subject that set the current name, server-set |
+| `name_set_at` | TIMESTAMP (nullable) | When the current name was set |
 | `idempotency_key` | VARCHAR(256) (nullable) | Caller key, kept for reference; `NULL` for derived-dedup types. Uniqueness within `(owner_tenant_id, created_by)` is enforced in the non-partitioned `te_dedup` table, not here |
 | `cancellable` | BOOLEAN | Default true |
 | `parent_task_id` | UUID (nullable) | Parent task reference; same tenant (link authorization) |
@@ -2341,6 +2351,7 @@ gears:
       runtime_config_poll_secs: 5         # reload interval for te_runtime_config and te_worker_blacklist (§3.3 Admin, §4.2)
       cancel_grace_period_secs: 60        # graceful cancel / graceful supersession escalates to forced after this
       cascade_inline_limit: 100           # dependents transitioned inside the source transaction; the rest continue via durable cascade timers (§4.6 Cascades)
+      name_max_chars: 256                 # longest task name (§3.1 Task name)
       notes_max_chars: 4096               # longest task notes text (§3.1 Task notes)
       max_active_children_cap: 10000      # highest child limit a create request, type trait, or change may set (§3.1 Child limit)
 
@@ -3329,6 +3340,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-progress` | §3.2 Progress Cache; §3.3 Progress endpoint |
 | `cpt-cf-task-engine-fr-progress-events` | §3.1 GTS Base Types (progress traits); §3.2 Progress Cache (settings resolution, flush-time emission); §3.2 Event Producer (`TaskProgressed`); §4.1 `progress_policies` |
 | `cpt-cf-task-engine-fr-retry` | §3.1 State Machine (retry transitions); §4.6 Backoff Computation |
+| `cpt-cf-task-engine-fr-task-name` | §3.1 Task name (`cpt-cf-task-engine-design-task-name`); §3.2 TaskService (`rename`); §3.3 Authorization Model (`update`), task endpoints, search views; §3.7 `te_tasks` (`name`) |
 | `cpt-cf-task-engine-fr-task-notes` | §3.1 Task notes (`cpt-cf-task-engine-design-task-notes`); §3.2 TaskService (`update_notes`); §3.3 Authorization Model (`update`), task endpoints, search views; §3.7 `te_task_notes` |
 | `cpt-cf-task-engine-fr-child-concurrency` | §3.1 State Machine (held child rows), Child limit (`cpt-cf-task-engine-design-child-limit`); §3.3 Authorization Model (`update`), task endpoints; §3.7 `te_task_state` (`max_active_children`, `parent_limited`, `held_reason`), `te_tenant_concurrency_slots` (`parent_children`); §4.6 Cascades (*Child admit*); ADR-0019 |
 | `cpt-cf-task-engine-fr-task-retry` | §3.1 State Machine (manual retry rows); §3.2 TaskService (Manual retry); §3.3 Authorization Model (`retry`, *Manual retry*), task and bulk endpoints |
