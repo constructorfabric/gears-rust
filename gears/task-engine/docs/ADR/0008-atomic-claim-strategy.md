@@ -62,7 +62,7 @@ Where does the claim algorithm live, and which protocol does it run so that it i
 
 Chosen option: **Option 5 — ToolKit secure claim primitive, counter-first guarded updates.**
 
-Every step is a plain scoped read or a guarded conditional `UPDATE` whose `WHERE` clause is the guard, re-checked by the database on the latest committed row. No step of the contract uses `SELECT ... FOR UPDATE` or `SKIP LOCKED`; the ToolKit may use `SKIP LOCKED` internally in step 4 only (see *Throughput*). The protocol lives in `toolkit-db` (`toolkit_db::secure::claim`, TODO(toolkit)); the Task Engine supplies only its candidate streams, counter keys, and the state transition.
+Every step is a plain scoped read or a guarded conditional `UPDATE` whose `WHERE` clause is the guard, re-checked by the database on the latest committed row. No step of the contract uses `SELECT ... FOR UPDATE` or `SKIP LOCKED`; the ToolKit may use `SKIP LOCKED` internally in step 4 only (see *Throughput*). The protocol lives in `toolkit-db` (`toolkit_db::secure::claim`, pending ToolKit work); the Task Engine supplies only its candidate streams, counter keys, and the state transition.
 
 ### The claim protocol
 
