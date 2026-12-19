@@ -113,7 +113,7 @@ GTS_VALIDATOR_MIN_VERSION ?= 0.16.1
 
 # -------- Set up --------
 
-.PHONY: setup py-env shellcheck install-hooks uninstall-hooks
+.PHONY: setup py-env shellcheck install-hooks uninstall-hooks doctor
 
 py-env: $(PY_ENV_STAMP)
 	$(call print_target_banner)
@@ -130,12 +130,17 @@ $(PY_ENV_STAMP): $(PY_REQUIREMENTS)
 ## Lint the git hook scripts with the pinned shellcheck (installed by setup)
 shellcheck: py-env
 	$(call print_target_banner)
-	@$(SHELLCHECK) -s sh -x .githooks/install.sh .githooks/lib.sh .githooks/pre-commit .githooks/pre-push .githooks/tests/run.sh
+	@$(SHELLCHECK) -s sh -x .githooks/install.sh .githooks/lib.sh .githooks/doctor.sh .githooks/pre-commit .githooks/pre-push .githooks/tests/run.sh
 
 ## Install git hooks (pre-commit, pre-push) as symlinks into the git hooks dir
 install-hooks:
 	$(call print_target_banner)
 	@sh .githooks/install.sh
+
+## Check what the git hooks need on this machine (prints install commands for missing tools)
+doctor:
+	$(call print_target_banner)
+	@sh .githooks/doctor.sh
 
 ## Remove the git hooks installed by install-hooks (only symlinks into .githooks)
 uninstall-hooks:

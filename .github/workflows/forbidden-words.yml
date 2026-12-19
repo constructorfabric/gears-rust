@@ -60,3 +60,11 @@ jobs:
           .github/scripts/check-forbidden-words.sh \
             "${{ steps.shas.outputs.base }}" \
             "${{ steps.shas.outputs.head }}"
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Forbidden words
+          hook: pre-commit
+          reproduce: .github/scripts/check-forbidden-words.sh origin/main HEAD

@@ -40,7 +40,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CI_PREINSTALLED_TOOLS: nextest
   # The one cargo-gears pin for CI; gears.mk reads it from the environment too.
-  CARGO_GEARS_VERSION: 0.0.8
+  CARGO_GEARS_VERSION: 0.0.10
   # Pinned nightly toolchain used by the coverage job. Independent of the pin in
   # shear-nightly.yml — they happen to match today but need not.
   RUSTUP_TOOLCHAIN_NIGHTLY: nightly-2026-08-21
@@ -288,6 +288,14 @@ jobs:
       # their code (E0308, DE0904, clippy::...) when the command fails.
       - name: cargo clippy
         run: tools/scripts/with_rust_annotations.sh make clippy
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Clippy
+          hook: pre-push
+          reproduce: make clippy
 
   # Python checks of repo files. They need no Rust toolchain, so they run in
   # their own short job.
@@ -1623,17 +1631,13 @@ jobs:
         with:
           version: ${{ env.CARGO_GEARS_VERSION }}
 
-      # rust-lang/rust-clippy renamed `master` to `main`, but dylint (up to 6.2.0) clones it and
-      # checks out `master`, so building the dylint driver fails. Serve that clone from a local
-      # mirror whose default branch `master` is `main`. Remove once dylint checks out `main`.
-      - name: Work around dylint's hard-coded rust-clippy `master`
-        shell: bash
-        run: |
-          mirror="$RUNNER_TEMP/rust-clippy.git"
-          git clone --bare --quiet https://github.com/rust-lang/rust-clippy "$mirror"
-          git -C "$mirror" branch -f master main
-          git -C "$mirror" symbolic-ref HEAD refs/heads/master
-          git config --global url."file://$mirror".insteadOf https://github.com/rust-lang/rust-clippy
-
       - name: Run architecture lints
         run: tools/scripts/with_rust_annotations.sh make dylint
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Architecture lints (dylint)
+          hook: pre-push
+          reproduce: make dylint
