@@ -1572,7 +1572,13 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] A type with a lease below the minimum cannot be created, and a queue with one refuses new tasks; the error names the setting
 - [ ] A task whose request, type, and queue set no execution timeout gets the engine default; an execution timeout above the trust limit is rejected on the request, makes a type non-creatable, and makes a queue refuse new tasks; a task whose handler hangs in a heartbeating worker process ends `timed_out` at its execution deadline
 - [ ] A platform worker gets no task of a tenant behind a barrier from a queue without `operated_by: platform`
-- [ ] After `claim` is revoked, the worker's next call returns `403` and the task is back in the queue with no budget, attempt, or blacklist change
+- [ ] After `claim` is revoked — by a denial, or by constraints that no longer cover the task — the worker's next PDP-checked call returns `403` and the task is back in the queue with no budget, attempt, or blacklist change
+- [ ] With the PDP unreachable for longer than one lease duration, heartbeats keep sessions alive and no running task is requeued; PDP-checked calls fail with `503` and change nothing
+- [ ] A running task past its execution deadline whose session also expired ends `timed_out`, whichever expiry scan reaches it first
+- [ ] Under admission overload caused by claims and creates, heartbeats and completions are not shed
+- [ ] A held queue accepts creates, serves no claims, lets claimed and running tasks finish, does not end tasks by queue timeout, and serves claims again after release or at its `until` time
+- [ ] Providing the same input twice from the same subject returns success once stored and changes nothing; a different value or another subject gets `409`; `update` alone cannot provide input
+- [ ] No read response embeds a list longer than its configured cap; a task's complete event history is readable page by page
 - [ ] Re-enqueuing a `dead_lettered` or `failed` task resets both retry budgets, clears the old result, restarts the lifetime timeout, and returns `409` if another task now holds its dedup identity
 - [ ] For a `creator_verified` type, a creator who may not perform a checked action on a referenced resource gets `403` and no task is stored, even when the type's workers may perform it; a PDP decision the engine cannot fully evaluate is also refused; references not covered by a check are stored and published with `verified = false`
 - [ ] A tenant-owned type declaring `authority.mode = worker` cannot be created
