@@ -115,6 +115,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 - `cpt-cf-task-engine-adr-authorization-model` — The PDP sees each task's type and queue; all task work runs on the tenant plane; platform workers are root-tenant service subjects that cross barriers only on `operated_by: platform` queues; workers act as themselves, and creator checks at creation prove the creator's own rights on referenced resources; events are published by a dedicated, narrowly granted publishing subject. See [ADR/0016-authorization-model.md](ADR/0016-authorization-model.md).
 - `cpt-cf-task-engine-adr-worker-session-leases` — **Proposed** — One heartbeat row per worker process and domain (a worker session) keeps all its task leases alive; per-task lease tokens still fence every write. See [ADR/0017-worker-session-leases.md](ADR/0017-worker-session-leases.md).
 - `cpt-cf-task-engine-adr-task-pause` — **Proposed** — The owner of a task, or a tenant administrator, can pause and resume it with the `pause` action (PDP constraints on `created_by` / `owner_id`). A paused task that would be `queued` is in the `paused` state. See [ADR/0018-task-pause.md](ADR/0018-task-pause.md).
+- `cpt-cf-task-engine-adr-child-concurrency-limit` — **Proposed** — A parent can limit how many of its children are `queued`, `claimed`, or `running` at once; extra children wait as `blocked` (`held_reason = parent_limit`) and a timer lets them in as active children leave, so the claim path does not change. See [ADR/0019-child-concurrency-limit.md](ADR/0019-child-concurrency-limit.md).
 
 > Event delivery is **not** an ADR: reusing the platform Event Broker SDK is a mandated platform standard (all gears publish through `event-broker-sdk`), not a Task-Engine decision. The managed-outbox producer surface, dedup mode, and partitioning are documented as design detail in §3.2 Event Producer.
 
@@ -506,6 +507,7 @@ stateDiagram-v2
     queued --> paused : owner pauses
     paused --> queued : owner resumes
     paused --> cancelled : cancel (any mode)
+    blocked --> queued : parent's child limit has room (held child let in)
     blocked --> cancelled : dependencies unsatisfiable (dependency_failed)
 
     completed --> [*]
@@ -528,6 +530,8 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | — | `queued` | Create without `run_after` | Set queue timeout timer; set lifetime timer (and SLA timer if `sla_deadline`); emit `newTask` signal |
 | — | `blocked` | Create with unmet dependencies (takes precedence over `run_after`) | Set lifetime timer (and SLA timer if `sla_deadline`) |
 | `scheduled` | `queued` | Scheduled timer fires | Delete scheduled timer; set queue timeout; emit `newTask` signal |
+| `blocked` (held, `held_reason = parent_limit`) | `queued` | **Child admit**: the parent's child limit has room again (PRD §5.9 Child Concurrency Limit; §3.1 Child limit) | Guarded `+1` on the parent's `parent_children` row, clear `held_reason`; hand-over, never refused: set queue timeout, emit `newTask` signal |
+| any move that targets `queued` (create, scheduled timer, unblock, wait resume, resume, manual retry) for a child of a limited parent | `blocked` instead | The parent's `parent_children` row is full (§3.1 Child limit) | Set `held_reason = parent_limit`; no queue timeout, no `newTask`; counted in `tenant_deferred`, never refused |
 | `blocked` | `queued` / `scheduled` | Dependency mode met (links satisfied, PRD §5.9); `scheduled` if `run_after` is in the future | `queued`: set queue timeout, emit `newTask` signal; `scheduled`: set scheduled timer |
 | `blocked` | `cancelled` | Dependencies unsatisfiable — `ALL`: any `cancel` link's predecessor failed; `ANY`: every link is a `cancel` link whose predecessor failed (`failed`/`cancelled`/`dead_lettered`, PRD §5.9; failures on `ignore` links satisfy the link instead); applied through the cascade mechanism (§4.6 Cascades: inline in the predecessor's terminal transaction up to `cascade_inline_limit`, durably continued beyond it), cascading to own successors | `finalize()`; result code = `dependency_failed` |
 | `queued` | `claimed` | Worker atomic claim | Delete queue timeout; set `session_id` to the worker's session and renew it, lowering the session lease to the task's lease (the task's `heartbeat_timeout` if set, else `default_lease_duration_secs`) if shorter (ADR-0017); set `assignment_deadline = now + assignment_timeout` (always; engine default when none is configured). Session expiry, assignment and execution timeouts are enforced by the deadline scans (§3.2 TimerService) |
@@ -562,7 +566,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 
 - **Admission** (guarded, may get `429`): creation, bulk move, manual retry, recurring spawn (once PRD §5.22 exists), and deferral by choice — park (→ `waiting`), release with delay (→ `scheduled`), pause (→ `paused`). Leaving `queued` this way also decrements queued.
 - **Re-entry** (never refused): retry and lease-expiry requeue (→ `scheduled`), release without delay (→ `queued`).
-- **Hand-over** (never refused): `scheduled`/`blocked`/`waiting` → `queued` (→ `paused` while paused), resume (`paused` → `queued`).
+- **Hand-over** (never refused): `scheduled`/`blocked`/`waiting` → `queued` (→ `paused` while paused; → `blocked` while the parent's child limit is full, §3.1 Child limit), resume (`paused` → `queued`).
 - **Exit**: claim, cancel, lifetime/queue timeout, terminal wait timeout.
 
 **ID**: `cpt-cf-task-engine-design-task-pause`
@@ -579,6 +583,16 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 - **Authorization**: `pause` works like `cancel` for one task (§3.3 Authorization Model). The engine reads the task, calls the PDP with `created_by` and `owner_id` in `resource.properties`, and adds the returned constraints to the guarded update. It answers `404` or `403` by the no-existence-oracle rule. An owner policy returns `created_by eq <caller>` or `owner_id eq <caller>`. A tenant administrator policy returns only the tenant constraint. An owner-only policy needs a PDP plugin that can check subject constraints. The bundled static and TR plugins check only the tenant ([authorization DESIGN](../../../docs/arch/authorization/DESIGN.md)), so with them every holder of `pause` can pause any task in the tenant.
 
 Running tasks are in neither set. Re-entry happens at most once per claim with a delay capped by `max_interval`, so only engine moves can pass the deferred limit, and only briefly, except for moves into `paused` (§3.1 Task pause, *Deferred overshoot*).
+
+**ID**: `cpt-cf-task-engine-design-child-limit`
+
+**Child limit** (PRD §5.9 Child Concurrency Limit, ADR-0019). A parent with a child limit has a counter row in `te_tenant_concurrency_slots`: dimension `parent_children`, `scope_id` = the parent's task ID, shard 0 only (never sharded), `limit_value` = the current `max_active_children`, `used` = its **active** children (`queued`, `claimed`, or `running`). Claims do not read this row and do not change it: a claim moves a task from `queued` to `claimed`, and both are active.
+
+- **Create**: the effective limit is the request's `max_active_children`, else the type trait, else none; it must be between 1 and `max_active_children_cap`, else `400`. A parent with a limit inserts its counter row in its create transaction and stores the value in `te_task_state.max_active_children`. A child created under a parent that has a limit gets `parent_limited = true`. Only such children ever touch the row, so children of other parents pay nothing.
+- **Gate into `queued`**: every transition of a `parent_limited` child whose target is `queued` (create, scheduled timer, unblock, wait resume, resume from pause, manual retry) includes the counter row in its plan and reserves a place with the guarded `UPDATE … SET used = used + 1 WHERE … AND used + 1 <= limit_value`. On 0 rows the child goes to `blocked` with `held_reason = parent_limit` instead: no queue timeout, no `newTask`, counted in `tenant_deferred`, never refused. The pause check comes first: a paused child goes to `paused` and takes no place. A release without delay keeps the child active, so it changes nothing.
+- **Leaving the active set**: every transition of a `parent_limited` child from an active state to any other state (claim excepted: park, pause of a `queued` child, retry or lease-expiry requeue to `scheduled`, release with delay, every terminal transition) applies `used = used − 1` on the row. If a held sibling may exist (plain read on `ix_te_task_state_parent_held`), the same transaction inserts a `child_admit` timer for the parent, without locking the parent row (§4.6 Cascades, *Child admit*).
+- **Change** (`PUT /tasks/{id}/child-limit`, PRD §5.9): body `max_active_children` (1 to `max_active_children_cap`) and, for the worker path, `lease_token`. The API path needs `update`; the PDP gets `created_by` and the constraints go into the guarded update, as for `pause` (§3.1 Task pause). The worker path is fenced like every worker write and needs `claim`. One transaction locks the counter row, then the parent row (counters first, §3.7), sets `limit_value` and `max_active_children`, and writes a `childLimitChanged` history row with the actor and the old and new values (history only, not published to the Event Broker). A raise inserts a `child_admit` timer. A lower value takes nothing away: the guard admits no child until `used` is below it. A parent without a counter row (created without a limit) answers `400`. A parent that has ended answers `400`.
+- **Row lifetime**: the row stays while any child of the parent is live, also after the parent ends (`propagate_cancel = false`). Counter reconciliation (§3.7) recounts `used` from the active `parent_limited` children and deletes the row of an ended parent with no live children.
 
 **Lease token / epoch handling** (PRD §5.6 Lease Fencing), applied in the same guarded update as the transition:
 
@@ -604,7 +618,7 @@ Reference schemas for every entity below live under [`schemas/`](./schemas/) (`t
 
 | GTS entity | Kind | Usage |
 |---|---|---|
-| `gts.cf.core.tasks.task.v1~` | Base type | Task type base. Concrete task types are **derived at runtime by consuming gears** (not shipped here); determines input/output schemas; may declare concurrency limits, a derived dedup identity (`dedup`) with optional supersession (`supersede`), progress settings (`progress_events`: `none`/`milestones`/`all`, `progress_flush_interval_secs`), and type defaults (`default_queue`, `timeouts`, `retry_policy`, `retention_days`) via traits. |
+| `gts.cf.core.tasks.task.v1~` | Base type | Task type base. Concrete task types are **derived at runtime by consuming gears** (not shipped here); determines input/output schemas; may declare concurrency limits, a default child limit (`max_active_children`, §3.1 Child limit), a derived dedup identity (`dedup`) with optional supersession (`supersede`), progress settings (`progress_events`: `none`/`milestones`/`all`, `progress_flush_interval_secs`), and type defaults (`default_queue`, `timeouts`, `retry_policy`, `retention_days`) via traits. |
 | `gts.cf.core.tasks.queue.v1~` | Base type | Queue. `kind` is `dispatch` (default) or `dead_letter`. A `dead_letter` queue (well-known instance `dead_letter`) only holds parked `dead_lettered` tasks: it is never claimable and declares no dispatch settings; the `dead_lettered` state says the task ended and can be re-enqueued, the queue says where it is parked (DLQ listing, metrics, PDP queue constraints). Dispatch queues (well-known instances `default`, `system`; `system` is `operated_by: platform`) declare who runs them (`operated_by`), optional `accepted_types`, concurrency, queue depth limit (`queue_max_queue_depth`), timeouts, retry, DLQ, worker blacklist (`blacklist_failure_threshold`, `blacklist_duration_minutes`), and optional default progress settings (`progress_events`, `progress_flush_interval_secs`). |
 | `gts.cf.core.tasks.entry.v1~` | Base type | Task entry type base, with pre-defined derived kinds `entry_work`/`entry_observation`/`entry_issue`/`entry_note`/`entry_measurement`. |
 | `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` | Derived types (×24) | Lifecycle event types — derived from the Event Broker base event type `gts.cf.core.events.event.v1~`; each narrows `data` to its payload contract and fixes the `topic`, `partition_key`, and `allowed_subject_types` traits. See §3.2 Event Producer. |
@@ -1003,7 +1017,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change the tags of a task the caller does not hold (no lease token) | `PATCH /tasks/{id}/tags` only |
+| `update` | Change the tags or the child limit of a task the caller does not hold (no lease token). Policies that should let only the creator do it use a constraint on `created_by`; tenant administrators get it without one | `PATCH /tasks/{id}/tags`, `PUT /tasks/{id}/child-limit` |
 | `resolve` | Answer an input wait of a task the caller does not hold | `POST /wait-conditions/{id}/resolve` only; grants no other change |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
@@ -1147,6 +1161,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/pause` | Pause the task and its unfinished child tasks (body: optional `reason`). Pausing a paused task changes nothing (§3.1 Task pause) | `pause` |
 | `POST` | `/tasks/{id}/resume` | Resume a paused task and its child tasks. Resuming a task that is not paused changes nothing | `pause` |
 | `POST` | `/tasks/{id}/retry` | **Manual retry** (re-enqueue) of a `failed` or `dead_lettered` task (body: optional `reason`; PRD §5.8 Manual Retry): retry budgets reset, previous result cleared, lifetime restarted, dedup identity re-taken (`409` if held by another task). A task in any other state: `400`, nothing changes | `retry` + `create` |
+| `PUT` | `/tasks/{id}/child-limit` | Change the parent's child limit `max_active_children` (PRD §5.9 Child Concurrency Limit; §3.1 Child limit). Body: `max_active_children`, and `lease_token` when the lease holder calls. A raise lets held children in; a lower value takes nothing away | `update`, or `claim` with the parent's lease |
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
@@ -1585,6 +1600,9 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `assignee_subject` | UUID (nullable) | Principal of the lease holder (or the reassignment target); part of every fenced write |
 | `assignee` | VARCHAR(128) (nullable) | `worker_id` of the current worker; (`assignee_subject`, `assignee`) is the worker identity (PRD §5.6) |
 | `parent_task_id` | UUID (nullable) | Denormalized from `te_tasks`; lets the children wait check "any non-terminal child?" on this small, unpartitioned table |
+| `max_active_children` | INT (nullable) | The parent's current child limit (§3.1 Child limit); `NULL` when it has none. Copied to `te_task_results` at the terminal transition |
+| `parent_limited` | BOOLEAN | Default false; set at creation when the parent has a child limit. Only these children use the parent's `parent_children` row |
+| `held_reason` | TINYINT / SMALLINT (nullable) | `parent_limit` while the task is `blocked` only because its parent is at its child limit; `NULL` otherwise |
 | `claimed_at` | TIMESTAMP (nullable) | |
 | `session_id` | UUID (nullable) | Worker session whose heartbeat keeps this task's lease alive (ADR-0017, `te_worker_sessions`); set at claim and accept; `NULL` when not leased and during a hand-off. Written only at claim, accept, and on leaving `claimed`/`running` — never by a heartbeat |
 | `handoff_until` | TIMESTAMP (nullable) | Accept window after a reassignment; `NULL` otherwise |
@@ -1616,6 +1634,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 - `ix_te_task_state_run_after` — `(run_after)` WHERE `state_code = scheduled` — scheduled enqueue scan
 - `ix_te_task_state_assignee` — `(assignee_subject, assignee)` — worker-based queries
 - `ix_te_task_state_parent` — `(parent_task_id)` WHERE `parent_task_id IS NOT NULL` — children wait check (§3.2 WaitConditionService)
+- `ix_te_task_state_parent_held` — `(parent_task_id, priority, created_at, task_id)` WHERE `held_reason IS NOT NULL` — next held children of a parent, in admit order (§3.1 Child limit)
 
 The deadline scans filter on `bg_slot` inside the index (it is the last key column), so each shard reads only due rows and never fetches other shards' rows from the table. Partial indexes (`WHERE …`) need a MySQL form (§3.7 Partial indexes on MySQL/MariaDB).
 
@@ -1665,8 +1684,8 @@ Cross-tenant counters live in an unscoped table, per-tenant counters in a tenant
 | Column | Type | Notes |
 |---|---|---|
 | `owner_tenant_id` | UUID NOT NULL | The task's owner tenant |
-| `dimension_code` | TINYINT / SMALLINT | `queue_tenant` or `type_tenant` |
-| `scope_id` | UUID NOT NULL | Queue ID or task type ID |
+| `dimension_code` | TINYINT / SMALLINT | `queue_tenant`, `type_tenant`, or `parent_children` |
+| `scope_id` | UUID NOT NULL | Queue ID, task type ID, or (for `parent_children`) the parent's task ID |
 | `shard` | SMALLINT NOT NULL | Hot-row shard index (default 0; Hot-row rules below) |
 | `limit_value` | INT | Effective limit after config/GTS resolution (per-shard when sharded) |
 | `used` | INT | This tenant's `claimed` + `running` tasks |
@@ -1880,7 +1899,7 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | `id` | UUID (PK) | |
 | `task_id` | UUID | Owning task |
 | `owner_tenant_id` | UUID | Inherited from task (Scopable); request-path timer writes are tenant-scoped, leader loop uses a system `allow_all()` scope |
-| `timer_type_code` | TINYINT / SMALLINT | Stable `TimerType` enum discriminant (queue, assignment, execution, heartbeat, lifetime, sla, scheduled, wait, cancel_grace, cascade, children_check). `assignment`/`execution`/`heartbeat` are reserved discriminants only: those timeouts are enforced via the `te_task_state` deadline columns and `te_worker_sessions`, never as `te_timers` rows |
+| `timer_type_code` | TINYINT / SMALLINT | Stable `TimerType` enum discriminant (queue, assignment, execution, heartbeat, lifetime, sla, scheduled, wait, cancel_grace, cascade, children_check, child_admit). `assignment`/`execution`/`heartbeat` are reserved discriminants only: those timeouts are enforced via the `te_task_state` deadline columns and `te_worker_sessions`, never as `te_timers` rows |
 | `bg_slot` | SMALLINT NOT NULL | Copied from the task's `te_task_state.bg_slot`, so a task's timers and its state belong to the same background shard (§3.8) |
 | `fires_at` | TIMESTAMP | |
 | `expected_state_code` | TINYINT / SMALLINT (nullable) | Expected `TaskState` enum discriminant used for stale detection of **state-specific** timers (`queue`, `scheduled`, `wait`, `cancel_grace`); `NULL` for `lifetime` and `sla`, which survive requeues and are stale only once the task is terminal |
@@ -2268,6 +2287,7 @@ gears:
       runtime_config_poll_secs: 5         # reload interval for te_runtime_config and te_worker_blacklist (§3.3 Admin, §4.2)
       cancel_grace_period_secs: 60        # graceful cancel / graceful supersession escalates to forced after this
       cascade_inline_limit: 100           # dependents transitioned inside the source transaction; the rest continue via durable cascade timers (§4.6 Cascades)
+      max_active_children_cap: 10000      # highest child limit a create request, type trait, or change may set (§3.1 Child limit)
 
       blacklist_failure_threshold: 10     # defaults; per queue via the queue GTS registration
       blacklist_duration_minutes: 60
@@ -3149,6 +3169,25 @@ children_check timer fires (timer wheel):
 - A child that finishes while its parent is in the middle of parking can be missed by both checks. The maintenance loop therefore re-checks every parked, pending children condition every `children_check_sweep_secs` (default 1 s, within the timer-accuracy NFR).
 - An armed children condition (task still `running`, PRD §5.4) is not evaluated until it is parked, because a running parent may still create children.
 
+**Child admit (child → parent, §3.1 Child limit)**: like the children wait check, it runs in its own transaction, so a child's transaction never locks its parent row.
+
+```
+child_admit timer fires for parent P (timer wheel):
+  BEGIN
+    lock P's parent_children counter row                                   # counters first (§3.7)
+    room = limit_value − used; if room <= 0: DELETE the timer; COMMIT
+    held = next min(room, cascade_inline_limit) rows of ix_te_task_state_parent_held for P   # plain read, admit order
+    UPDATE counter SET used = used + len(held)                             # room was checked under the row lock
+    for each held child, in ascending task_id:                             # lock order for task rows (§3.7)
+      guarded update state = blocked AND held_reason = parent_limit → queued, held_reason = NULL;
+      backlog hand-over tenant_deferred → queue_tenant; set queue timeout; enqueue newTask
+    settle: used −= children whose guard matched 0 rows (cancelled or changed meanwhile)
+    re-arm the timer if room and held children remain, else DELETE it
+  COMMIT
+```
+
+- A child that leaves the active set while no timer is pending inserts one; a lost insert is covered by the maintenance loop, which every `children_check_sweep_secs` re-checks parents whose `parent_children` row has room and that have held children.
+
 #### Blob Compression
 
 See [ADR/0006-blob-compression.md](ADR/0006-blob-compression.md).
@@ -3235,6 +3274,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-progress` | §3.2 Progress Cache; §3.3 Progress endpoint |
 | `cpt-cf-task-engine-fr-progress-events` | §3.1 GTS Base Types (progress traits); §3.2 Progress Cache (settings resolution, flush-time emission); §3.2 Event Producer (`TaskProgressed`); §4.1 `progress_policies` |
 | `cpt-cf-task-engine-fr-retry` | §3.1 State Machine (retry transitions); §4.6 Backoff Computation |
+| `cpt-cf-task-engine-fr-child-concurrency` | §3.1 State Machine (held child rows), Child limit (`cpt-cf-task-engine-design-child-limit`); §3.3 Authorization Model (`update`), task endpoints; §3.7 `te_task_state` (`max_active_children`, `parent_limited`, `held_reason`), `te_tenant_concurrency_slots` (`parent_children`); §4.6 Cascades (*Child admit*); ADR-0019 |
 | `cpt-cf-task-engine-fr-task-retry` | §3.1 State Machine (manual retry rows); §3.2 TaskService (Manual retry); §3.3 Authorization Model (`retry`, *Manual retry*), task and bulk endpoints |
 | `cpt-cf-task-engine-fr-dead-letter` | §3.1 State Machine (dead_lettered, manual retry); §3.2 TaskService (Manual retry); §3.3 Admin Endpoints |
 | `cpt-cf-task-engine-fr-parent-child` | §3.1 Domain Model (parent_task_id); §3.2 TaskService; §4.6 Task Creation Admission (parent lock), Terminal Transition, Cascades |

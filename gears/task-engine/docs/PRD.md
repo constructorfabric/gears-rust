@@ -121,6 +121,7 @@ Teams that run background work across services and tenants keep hitting the same
 | Task Type | A GTS type that sets input/output schemas and optional defaults, limits, and dedup behavior |
 | Concurrency Limit | A cap on how many tasks may run (`claimed` or `running`) at once, per queue or task type, globally or per tenant |
 | Queue Depth | The number of `queued` tasks waiting for a worker. `scheduled`, `blocked`, and `waiting` tasks are **deferred** and are counted separately |
+| Child Limit | The most children of one parent task that may be `queued`, `claimed`, or `running` at once (`max_active_children`); extra children wait as `blocked` (§5.9) |
 | Dedup Identity | A task identity the engine computes from input fields declared by the task type, used instead of a caller key (§5.1 Derived Dedup Identity) |
 | Supersession | Cancelling an in-flight task because a newer submission of the same work (higher order value) was accepted (§5.1 Task Supersession) |
 | Task Domain | A configured database that holds the tasks of matching queues. Each task belongs to exactly one domain, the domain of its queue (§5.19) |
@@ -247,7 +248,7 @@ The following may be considered later and are not part of this PRD:
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-create`
 
-The system **MUST** accept a task definition with: task type (GTS identifier), optional queue (§5.12 Type defaults resolution), optional urgency (§5.2), priority, input (JSON), optional context (JSON), optional owner, optional timeouts, optional SLA deadline, optional retry policy, optional `run_after`, a cancellable flag, tags, resource references, an optional parent task, optional `wait_for_children` / `propagate_cancel` flags, and optional predecessors with a mode and a per-link `on_predecessor_failure` (§5.9).
+The system **MUST** accept a task definition with: task type (GTS identifier), optional queue (§5.12 Type defaults resolution), optional urgency (§5.2), priority, input (JSON), optional context (JSON), optional owner, optional timeouts, optional SLA deadline, optional retry policy, optional `run_after`, a cancellable flag, tags, resource references, an optional parent task, optional `wait_for_children` / `propagate_cancel` flags, an optional child limit `max_active_children` (§5.9 Child Concurrency Limit), and optional predecessors with a mode and a per-link `on_predecessor_failure` (§5.9).
 
 On creation the system **MUST**:
 
@@ -904,6 +905,22 @@ A task **MAY** create child tasks while it runs. The system **MUST** track each 
 - **Rationale**: Large work can be split into independent sub-tasks; guaranteed cancellation leaves no orphans.
 - **Actors**: `cpt-cf-task-engine-actor-worker`
 
+#### Child Concurrency Limit
+
+- [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-child-concurrency`
+
+A parent task **MAY** limit how many of its children are active at once. This is the limit on parallel batches per job: the job is the parent task, and each batch is a child task. A child is **active** while it is `queued`, `claimed`, or `running`.
+
+- **Setting the limit**: the create request of the parent **MAY** set `max_active_children` (at least 1, at most a configured maximum). If the request does not set it, the task type's `max_active_children` trait (§5.12) applies. Without either, the parent has no child limit. A child limit can only be added when the parent is created.
+- **Changing the limit**: while the parent has not ended, its creator (`created_by`), the worker that holds the parent's lease, or an administrator of the tenant **MAY** change the value. The creator and the administrator need the task action `update` (§5.11). The engine sends `created_by` to the PDP and applies the constraints it returns, so policies give `update` to creators (constraint on `created_by`) and to tenant administrators. The worker sends its lease token and needs only `claim`. Each change is recorded in the parent's history, with the subject who made it, the old value, and the new value.
+- **Holding back extra children**: when the parent already has as many active children as its limit, a child that would become `queued` (on creation, when its delay ends, when it is unblocked, when its wait ends, when it is resumed, or when it is retried) goes to `blocked` instead, with the reason `parent_limit`. When an active child leaves the active set (it ends, parks, is paused, or goes to `scheduled` for a retry or a delayed release), the engine moves the next held child to `queued`, in priority, then age order. A held child stays visible in search as `blocked` with its reason.
+- **Never refused**: holding back a child is not an admission failure. Creating a child never fails because the parent is at its limit, and no task is taken from its worker. Held children count toward the deferred limit (§5.2) like other `blocked` tasks, but engine moves into `blocked` are never refused.
+- **Lowering and raising**: lowering the limit below the current number of active children takes nothing away; children that are already active keep running, and no held child becomes active until the count is below the new limit. Raising the limit lets held children become active at once, up to the new limit.
+- **Other limits still apply**: an active child still needs room in the queue and type concurrency limits (§5.2) to be claimed. The child limit only adds a cap per parent.
+
+- **Rationale**: A job split into many batches must not take every worker slot of its queue, for example when each batch calls a paid or rate-limited service. A queue or type limit is shared by all jobs; this limit belongs to one job. Holding extra children back before they are queued keeps the claim path as it is: a claim never scans past children it may not take.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-platform-admin`
+
 #### Predecessor/Successor Dependencies
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-dependencies`
@@ -1006,7 +1023,7 @@ Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permis
 - **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `retry`, `lookup`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). `retry` allows only retrying a failed task (§5.8 Manual Retry). `lookup` allows only the task lookup for resource gears (§5.11 Task Lookup for Resource Gears). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
-**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
+**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes and child limit changes (§5.9 Child Concurrency Limit) that an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
 
 - **Rationale**: Policy-based, query-level enforcement follows the platform authorization architecture ([docs/arch/authorization/DESIGN.md](../../../docs/arch/authorization/DESIGN.md)). Narrow worker permissions limit the damage a compromised worker can do.
 - **Actors**: All actors
@@ -1118,7 +1135,7 @@ The system **MUST** define a GTS base type for task types:
 gts.cf.core.tasks.task.v1~
 ```
 
-Other gears register derived task types with input and output JSON Schemas ([ADR-0015](ADR/0015-gts-hybrid-model.md)). A task type **MAY** declare, as GTS traits: concurrency limits, `dedup` and `supersede` policies (§5.1), progress settings (§5.7), the `authority` mode and creator checks (§5.11 Creator authority), a `license` requirement (§5.12 Task Type License Requirement), and **type defaults** — `default_queue`, `timeouts`, `retry_policy`, and `retention_days`. A new task type **MUST NOT** need a database migration or an engine release.
+Other gears register derived task types with input and output JSON Schemas ([ADR-0015](ADR/0015-gts-hybrid-model.md)). A task type **MAY** declare, as GTS traits: concurrency limits, a default child limit `max_active_children` (§5.9 Child Concurrency Limit), `dedup` and `supersede` policies (§5.1), progress settings (§5.7), the `authority` mode and creator checks (§5.11 Creator authority), a `license` requirement (§5.12 Task Type License Requirement), and **type defaults** — `default_queue`, `timeouts`, `retry_policy`, and `retention_days`. A new task type **MUST NOT** need a database migration or an engine release.
 
 **Type defaults resolution**: for each setting the engine uses the first value found: (1) the create request, (2) the task type trait, (3) the queue's effective value (config override, then queue registration). The queue itself comes from the request, then the type's `default_queue`, then the `default` queue. Each timeout resolves on its own, so a request may set one timeout and inherit the rest; a retry policy is taken whole from the first level that has one. `retention_days` follows §5.14.
 
@@ -1697,6 +1714,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] A release returns the task to `queued` (or `scheduled` after a delay) at once, frees its slots, and changes neither retry budget, `attempt`, nor the worker's blacklist count
 - [ ] An event published after an arm call returns satisfies the armed condition; the following park returns the data and the task keeps running under the same lease
 - [ ] A parent parked on a children wait resumes exactly once, after its last child finishes, with the count of children per terminal state
+- [ ] A parent with `max_active_children = N` never has more than N children in `queued`, `claimed`, or `running`, also under concurrent claims, completions, and limit changes; extra children wait as `blocked` (reason `parent_limit`) and become `queued` in priority, then age order as active children leave; creating a child never fails because of the limit; lowering the limit takes no task from its worker; the creator, the lease holder, and a tenant administrator can change the limit, and another subject without `update` gets `403`
 - [ ] On a `round_robin` queue, with tenant A holding 1,000 queued tasks and tenant B holding 10, B's tasks are claimed between A's, not after all of them, even if A uses priority `0` and B `1000`
 - [ ] A `critical` task is claimed before `normal` tasks of its queue; creating one without `expedite` returns `403`
 - [ ] A subject allowed to create only type A gets `403` for type B; a worker allowed to claim only queue Q never receives a task from another queue

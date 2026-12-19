@@ -46,6 +46,11 @@
         "type": "integer",
         "minimum": 0
       },
+      "max_active_children": {
+        "description": "Default child limit for tasks of this type: the most of a task's children that may be queued, claimed, or running at once. Extra children wait as blocked and become queued as active children leave. A create request may set its own value. Absent means no child limit.",
+        "type": "integer",
+        "minimum": 1
+      },
       "dedup": {
         "description": "Derived dedup identity: makes the engine compute a task's identity from the work itself rather than from a caller-supplied Idempotency-Key. Validated against the type's input schema on first resolution; an invalid policy makes the type non-creatable (fail closed).",
         "type": "object",
