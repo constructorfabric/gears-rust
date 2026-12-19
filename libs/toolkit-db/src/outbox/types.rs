@@ -145,8 +145,93 @@ pub enum OutboxError {
     #[error("invalid outbox table prefix: {reason}")]
     InvalidTablePrefix { reason: &'static str },
 
+    #[error("invalid contention retry policy: {reason}")]
+    InvalidContentionRetry { reason: &'static str },
+
     #[error(transparent)]
     Database(#[from] sea_orm::DbErr),
+}
+
+/// Bounded, jittered rechecks when another processor holds a partition.
+///
+/// Enable with [`OutboxBuilder::contention_retry`](super::OutboxBuilder::contention_retry).
+/// Without an explicit policy, a contended processor waits for its usual idle wake.
+/// Handler failures continue to use [`WorkerTuning::retry_base`] and [`WorkerTuning::retry_max`].
+#[derive(Clone, Copy, Debug)]
+pub struct ContentionRetry {
+    initial_delay: Duration,
+    max_delay: Duration,
+    max_rechecks: u8,
+}
+
+impl ContentionRetry {
+    /// Configure the ceiling for the first delay, the overall delay cap, and
+    /// the number of consecutive rechecks before returning to idle.
+    /// Each ceiling doubles up to the cap. A timer waits between half and all
+    /// of its ceiling; a local notification can wake the processor earlier.
+    /// The next wake from idle starts a fresh series if contention persists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OutboxError::InvalidContentionRetry`] if the first delay or
+    /// recheck count is zero, or the maximum delay is below the first.
+    pub fn new(
+        initial_delay: Duration,
+        max_delay: Duration,
+        max_rechecks: u8,
+    ) -> Result<Self, OutboxError> {
+        if initial_delay.is_zero() {
+            return Err(OutboxError::InvalidContentionRetry {
+                reason: "initial_delay must be positive",
+            });
+        }
+        if max_delay < initial_delay {
+            return Err(OutboxError::InvalidContentionRetry {
+                reason: "max_delay must be at least initial_delay",
+            });
+        }
+        if max_rechecks == 0 {
+            return Err(OutboxError::InvalidContentionRetry {
+                reason: "max_rechecks must be positive",
+            });
+        }
+        Ok(Self {
+            initial_delay,
+            max_delay,
+            max_rechecks,
+        })
+    }
+
+    pub(super) fn delay_after(self, rechecks: u8) -> Option<Duration> {
+        if rechecks >= self.max_rechecks {
+            return None;
+        }
+        let mut ceiling = self.initial_delay;
+        for _ in 0..rechecks {
+            if ceiling >= self.max_delay {
+                break;
+            }
+            ceiling = ceiling.saturating_mul(2).min(self.max_delay);
+        }
+        let half = ceiling / 2;
+        Some(
+            ceiling
+                .saturating_sub(half)
+                .saturating_add(tokio_retry::strategy::jitter(half)),
+        )
+    }
+}
+
+impl Default for ContentionRetry {
+    /// Start within 50–100 ms, cap each wait at 5 s, and schedule at most
+    /// 16 rechecks before returning to idle (about 28–56 s of timer delays).
+    fn default() -> Self {
+        Self {
+            initial_delay: Duration::from_millis(100),
+            max_delay: Duration::from_secs(5),
+            max_rechecks: 16,
+        }
+    }
 }
 
 /// Configuration for the outbox subsystem.
@@ -728,6 +813,33 @@ impl Default for OutboxProfile {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contention_retry_spreads_even_capped_rechecks() {
+        let policy = ContentionRetry::default();
+        let capped = || policy.delay_after(10).expect("retry budget remains");
+        let first = capped();
+        assert!(
+            (0..32).any(|_| capped() != first),
+            "replicas would retry in lockstep"
+        );
+    }
+
+    #[test]
+    fn contention_retry_validates_its_bounds() {
+        let delay = Duration::from_millis(1);
+        for (initial, maximum, rechecks) in [
+            (Duration::ZERO, delay, 1),
+            (delay, Duration::ZERO, 1),
+            (delay, delay, 0),
+        ] {
+            assert!(matches!(
+                ContentionRetry::new(initial, maximum, rechecks),
+                Err(OutboxError::InvalidContentionRetry { .. })
+            ));
+        }
+        assert!(ContentionRetry::new(delay, delay, 1).is_ok());
+    }
 
     // -- Bug 3: validate() doesn't catch zero retry_base or zero degradation_threshold --
 
