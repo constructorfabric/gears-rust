@@ -63,7 +63,7 @@ Chosen option: **Option 5 — Live/history split with a fixed partition ring, re
 
 **Live-only side tables.** `te_wait_conditions`, `te_dependencies` (keyed by the successor), and `te_timers` are needed only while their task is non-terminal. They stay unpartitioned and their rows are deleted in the task's terminal transaction, so they are as small as the live set and never need a retention step. Their history survives elsewhere: wait and timer activity in `te_events`, and the predecessor list copied into `te_task_results.predecessors`. The one exception is a `cascade` timer created in the terminal transaction, which is engine work and is deleted when its cascade completes.
 
-**History.** `te_tasks`, `te_task_results`, `te_events`, `te_task_entries`, `te_tags`, and `te_resource_refs` are stored in the ring (below). All rows of one task share one slot, a lookup by task ID prunes to that slot, and truncating a slot removes a task's tags and resource references together with the task.
+**History.** `te_tasks`, `te_task_results`, `te_events`, `te_task_entries`, `te_tags`, `te_task_notes`, and `te_resource_refs` are stored in the ring (below). All rows of one task share one slot, a lookup by task ID prunes to that slot, and truncating a slot removes a task's tags and resource references together with the task.
 
 **Identity tables.** `te_dedup` and `te_supersede_heads` stay unpartitioned, because their primary keys are global uniqueness constraints. Their rows are narrow and deleted in bounded batches: `te_dedup` by `expires_at` (set at the holder's terminal transition; caller keys expire after a short key window, ADR-0012), `te_supersede_heads` by the creation time of their latest task.
 
@@ -73,7 +73,7 @@ Chosen option: **Option 5 — Live/history split with a fixed partition ring, re
 
 ### The ring
 
-* **Geometry, fixed at installation.** `bucket_days` `W` (default 7) and `ring_slots` `N = ⌈H / W⌉ + 2`, where `H` = `drop_horizon_days` (default = global retention, 180). Defaults: `N = 28`, so every history table has exactly 28 partitions (168 in total).
+* **Geometry, fixed at installation.** `bucket_days` `W` (default 7) and `ring_slots` `N = ⌈H / W⌉ + 2`, where `H` = `drop_horizon_days` (default = global retention, 180). Defaults: `N = 28`, so every history table has exactly 28 partitions (196 in total).
 * **Slot of a row.** `bucket = ⌊days_since_epoch(task_created_at) / W⌋` and `ring_slot = bucket mod N`, computed once in Rust from the task's UUID v7 ID and stored as `ring_slot SMALLINT NOT NULL` on every history row (engine-scoped events without a task use their own event ID). It never changes.
 * **Physical layout.** PostgreSQL and MySQL: `PARTITION BY LIST (ring_slot)` with one partition per slot, created once by the initial migration; the primary keys include `ring_slot`. SQLite: the same tables unpartitioned, with `ring_slot` indexed.
 * **Pruning.** A lookup by task ID filters `ring_slot = slot_of(id)`; a search with a `created_at` window filters `ring_slot IN (slots covering the window)`. No query fans out to more than `N` partitions.
@@ -176,7 +176,7 @@ The previous decision.
 ```text
 live      : te_task_state (non-terminal, unpartitioned)
 live-only : te_wait_conditions, te_dependencies, te_timers (unpartitioned, deleted at the terminal transition)
-history   : te_tasks, te_task_results, te_events, te_task_entries, te_tags, te_resource_refs
+history   : te_tasks, te_task_results, te_events, te_task_entries, te_tags, te_task_notes, te_resource_refs
             (LIST-partitioned by ring_slot; exactly N partitions; SQLite unpartitioned)
 ring      : bucket = floor(days(task_created_at) / W); ring_slot = bucket mod N; N = ceil(H / W) + 2 (W = 7, H = 180 -> N = 28)
 recycle   : during bucket c, slot (c + 1) mod N: mark recycling -> hard limit -> rescue -> TRUNCATE -> free

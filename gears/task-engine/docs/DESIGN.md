@@ -203,7 +203,7 @@ graph TB
 
 **Secure-by-default DB access**: All database access uses `SecureConn` with `AccessScope` compiled from PDP constraints. No raw database connections in handler, service, or repository code.
 
-Tenant-owned tables (`te_tasks`, `te_task_state`, `te_task_results`, `te_task_entries`, `te_wait_conditions`, `te_events`, `te_tags`, `te_resource_refs`, `te_dependencies`, `te_timers`, `te_event_inbox`, `te_dedup`, `te_supersede_heads`, and the per-tenant counter tables `te_tenant_concurrency_slots`, `te_tenant_queue_backlog`, and `te_tenant_wait_counters`) derive `Scopable` with a `tenant_col`. Every **request path** (REST or SDK call made for a subject) accesses them only under the PDP-derived tenant scope.
+Tenant-owned tables (`te_tasks`, `te_task_state`, `te_task_results`, `te_task_entries`, `te_wait_conditions`, `te_events`, `te_tags`, `te_task_notes`, `te_resource_refs`, `te_dependencies`, `te_timers`, `te_event_inbox`, `te_dedup`, `te_supersede_heads`, and the per-tenant counter tables `te_tenant_concurrency_slots`, `te_tenant_queue_backlog`, and `te_tenant_wait_counters`) derive `Scopable` with a `tenant_col`. Every **request path** (REST or SDK call made for a subject) accesses them only under the PDP-derived tenant scope.
 
 **Per-tenant counters are tenant-scoped** (per [`06_authn_authz_secure_orm.md` §Unrestricted entities](../../../docs/toolkit_unified_system/06_authn_authz_secure_orm.md)). Request paths write them under `scope.tenant_only()`, after the task row was authorized with the full scope in the same transaction (the mini-chat pattern). A wrong-tenant write then fails in the ORM.
 
@@ -307,6 +307,7 @@ classDiagram
         +Option~DateTime~ run_after
         +Option~DateTime~ sla_deadline
         +Vec~Tag~ tags
+        +Option~TaskNotes~ notes
         +Vec~ResourceRef~ resource_refs
         +Option~ProgressInfo~ progress
         +Option~Assignment~ assignment
@@ -435,6 +436,13 @@ classDiagram
         +String value
     }
 
+    class TaskNotes {
+        +String text
+        +Uuid notes_owner
+        +DateTime updated_at
+        +i32 version
+    }
+
     class ResourceRef {
         +Uuid resource_type_id (GTS)
         +String resource_id
@@ -452,6 +460,7 @@ classDiagram
     Task "1" --> "*" WaitCondition : may have
     Task "1" --> "*" TaskDependency : depends on
     Task "1" --> "*" Tag : tagged with
+    Task "1" --> "0..1" TaskNotes : has notes
     Task "1" --> "*" ResourceRef : operates on
     Task "1" --> "*" Timer : monitored by
     Task "1" --> "0..1" Assignment : assigned to
@@ -593,6 +602,16 @@ Running tasks are in neither set. Re-entry happens at most once per claim with a
 - **Leaving the active set**: every transition of a `parent_limited` child from an active state to any other state (claim excepted: park, pause of a `queued` child, retry or lease-expiry requeue to `scheduled`, release with delay, every terminal transition) applies `used = used − 1` on the row. If a held sibling may exist (plain read on `ix_te_task_state_parent_held`), the same transaction inserts a `child_admit` timer for the parent, without locking the parent row (§4.6 Cascades, *Child admit*).
 - **Change** (`PUT /tasks/{id}/child-limit`, PRD §5.9): body `max_active_children` (1 to `max_active_children_cap`) and, for the worker path, `lease_token`. The API path needs `update`; the PDP gets `created_by` and the constraints go into the guarded update, as for `pause` (§3.1 Task pause). The worker path is fenced like every worker write and needs `claim`. One transaction locks the counter row, then the parent row (counters first, §3.7), sets `limit_value` and `max_active_children`, and writes a `childLimitChanged` history row with the actor and the old and new values (history only, not published to the Event Broker). A raise inserts a `child_admit` timer. A lower value takes nothing away: the guard admits no child until `used` is below it. A parent without a counter row (created without a limit) answers `400`. A parent that has ended answers `400`.
 - **Row lifetime**: the row stays while any child of the parent is live, also after the parent ends (`propagate_cancel = false`). Counter reconciliation (§3.7) recounts `used` from the active `parent_limited` children and deletes the row of an ended parent with no live children.
+
+**ID**: `cpt-cf-task-engine-design-task-notes`
+
+**Task notes** (PRD §5.1 Task Notes). Notes live in `te_task_notes` (§3.7), not in the task rows, so an edit never touches `te_task_state` and works the same before and after the task ends. An edit is one upsert in one transaction, with a `taskNotesUpdated` history row (`te_events`: actor and new version, no text; history only, not published to the Event Broker).
+
+- **API path** (`PUT /tasks/{id}/notes`, action `update`): prefetch the task (live or terminal), call the PDP with `created_by` in `resource.properties`, and put the returned constraints into the scoped read that gates the write, as for `pause` (§3.1 Task pause). A creator policy returns `created_by eq <caller>`; a tenant administrator policy returns only the tenant constraint. `404` / `403` follow the no-existence-oracle rule.
+- **Worker path** (same endpoint with `lease_token`, action `claim`): the edit is fenced like every worker write, `WHERE task_id = ? AND lease_token = ? AND assignee_subject = ctx.subject_id AND state_code IN (claimed, running)` on `te_task_state`, read with `lock_exclusive()` in the same transaction; no match → `409` `LEASE_LOST`.
+- **Write**: `INSERT … ON CONFLICT (task_id, ring_slot) DO UPDATE SET text, notes_owner, notes_owner_type, updated_at = now, version = version + 1`, guarded by `version = expected_version` when the request sends one (no row changed → `409` `CONCURRENT_MODIFICATION`). A text over `notes_max_chars` → `400` before the transaction. Writes to a task of an old bucket take the ring fence first, like tag changes (§3.7 *Ring fence*).
+- **Create**: notes in the create request are written in the create transaction with `version = 1` and the creator as owner.
+- **Read**: `GET /tasks/{id}` and search at `long` / `full` join `te_task_notes` by `task_id` (and its `_retained` table for retained tasks).
 
 **Lease token / epoch handling** (PRD §5.6 Lease Fencing), applied in the same guarded update as the transition:
 
@@ -776,6 +795,7 @@ Key methods:
 - `complete_task(ctx, id, result) → Result<Task>`
 - `cancel_task(ctx, id, mode) → Result<Task>`
 - `update_tags(ctx, id, set, remove) → Result<Task>`
+- `update_notes(ctx, id, text, expected_version, lease_token) → Result<TaskNotes>` (§3.1 Task notes)
 - `checkpoint(ctx, id, data) → Result<Task>`
 - `start_task(ctx, id) → Result<Task>`
 
@@ -1017,7 +1037,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change the tags or the child limit of a task the caller does not hold (no lease token). Policies that should let only the creator do it use a constraint on `created_by`; tenant administrators get it without one | `PATCH /tasks/{id}/tags`, `PUT /tasks/{id}/child-limit` |
+| `update` | Change the tags, the notes, or the child limit of a task the caller does not hold (no lease token). Policies that should let only the creator do it use a constraint on `created_by`; tenant administrators get it without one | `PATCH /tasks/{id}/tags`, `PUT /tasks/{id}/notes`, `PUT /tasks/{id}/child-limit` |
 | `resolve` | Answer an input wait of a task the caller does not hold | `POST /wait-conditions/{id}/resolve` only; grants no other change |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
@@ -1165,6 +1185,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
+| `PUT` | `/tasks/{id}/notes` | Replace the task's notes (PRD §5.1 Task Notes; §3.1 Task notes). Body: `text` (empty clears), optional `expected_version`, and `lease_token` when the lease holder calls. Returns text, owner, time, and version. Also allowed after the task has ended | `update`, or `claim` with the task's lease |
 
 **Idempotent create**: `POST /tasks` requires the platform `Idempotency-Key` header (PRD §5.1; error mapping in §3.3 Error Response Format) — except for task types declaring a derived dedup identity (`dedup` trait), where the header is optional and ignored if present, and the engine computes the identity (PRD §5.1 Derived Dedup Identity; §4.6 Task Creation Admission). `POST /tasks` may return `429` `QUEUE_DEPTH_LIMIT` (PRD §5.2 Queue Depth Limits) or `400` `STALE_ORDER`.
 
@@ -1257,7 +1278,7 @@ With several filters in one query, the database picks the most selective of thes
 |---|---|
 | `tiny` | `id`, `state`, `type` |
 | `short` | + `urgency`, `priority`, `queue`, `assignee`, `created_at`, `updated_at` |
-| `long` | + `input`, `output`, `context`, `progress`, `tags` |
+| `long` | + `input`, `output`, `context`, `progress`, `tags`, `notes` (text, owner, time, version) |
 | `full` | + embedded event history (**capped**, see below), the current wait group (≤ `waits.max_conditions_per_group`), the most recent entries (≤ `search_full_entries_cap`), predecessors (≤ `max_predecessors_per_task`). Children and successors are never embedded: search with `parent_task_id` / `predecessor_id` |
 
 **Bounded event history at `full`** (PRD §5.17): because the event log is append-only and `full` applies to paginated *bulk* results, the embedded event history per item is capped at the most-recent `search_full_event_cap` events (default **50**), not the complete log. Callers needing the full log use the dedicated `GET /tasks/{id}/events` endpoint. This bounds a `full`-page response to `$top × (fixed base + capped lists)`.
@@ -1526,7 +1547,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `te_task_state` | **Non-terminal tasks only** (the live set, ≤ ~100K rows at the §6.1 profile) | **No** | Claim heads and deadline scans hit one small table with global indexes; no per-partition fan-out on the hot path (heartbeats write `te_worker_sessions`, ADR-0017) |
 | `te_task_results` | Final mutable state of **terminal** tasks (state, result, output, error, lease token for completion replay, `terminal_at`) | Ring (`ring_slot`) | Written once, at the terminal transition |
 | `te_tasks`, `te_events`, `te_task_entries` | Immutable task data and history | Ring (`ring_slot`) | Append-only |
-| `te_tags`, `te_resource_refs` | Search attributes, kept for the task's whole retention | Ring (`ring_slot`) | Truncated with the task's slot, not row by row |
+| `te_tags`, `te_resource_refs`, `te_task_notes` | Search attributes and notes, kept for the task's whole retention | Ring (`ring_slot`) | Truncated with the task's slot, not row by row |
 | `te_wait_conditions`, `te_dependencies`, `te_timers` | **Live-only** rows of non-terminal tasks (for dependencies: the successor) | **No** | Deleted at the terminal transition, so they stay as small as the live set; history is in `te_events` and `te_task_results.predecessors` |
 | `te_*_retained` (one per ring table, same columns) | Rows **rescued** from a slot before it is truncated, and new rows of **retained** tasks (see RetentionService) | **No** | Holds the rare rows that must outlive their slot |
 | `te_ring_state` | One row per slot: `ring_slot`, `bucket`, `status` (`active` / `recycling` / `free`), `changed_at` | **No** | The ring fence: writers of old buckets and the recycling step lock the same row, so no write lands in a slot being recycled (§3.7 *Ring fence*) |
@@ -1975,6 +1996,23 @@ Schema, indexes, claiming, dedup, leasing, and vacuum are owned by the Event Bro
 
 **Indexes**: PK `(task_id, key, ring_slot)`; `ix_te_tags_key_value` on `(owner_tenant_id, key, value, task_id)` (per partition) — tenant-scoped tag filtering; `task_id` last, so matches come out in creation order and a page needs no sort.
 
+#### `te_task_notes`
+
+**In the ring** like `te_tags`, so notes are truncated with their task's slot; rescued rows (and notes edits of retained tasks) go to `te_task_notes_retained`. One row per task, created by the first edit (or by a create request with notes).
+
+| Column | Type | Notes |
+|---|---|---|
+| `task_id` | UUID | |
+| `ring_slot` | SMALLINT NOT NULL | Partition key, from `task_id` (ADR-0009) |
+| `owner_tenant_id` | UUID | Inherited (Scopable) |
+| `text` | TEXT | At most `notes_max_chars` characters; empty when cleared |
+| `notes_owner` | UUID | Subject that wrote the current text (`SecurityContext.subject_id`), server-set |
+| `notes_owner_type` | VARCHAR(256) (nullable) | That subject's principal type, server-set |
+| `updated_at` | TIMESTAMP | When the current text was written |
+| `version` | INT | `1` on the first write, `+1` on every edit |
+
+**Indexes**: PK `(task_id, ring_slot)`. No search index: notes are not a filter (PRD §4.2).
+
 #### `te_resource_refs`
 
 Written once at creation. **Partitioned** like `te_tags`; rescued rows move to `te_resource_refs_retained`.
@@ -2287,6 +2325,7 @@ gears:
       runtime_config_poll_secs: 5         # reload interval for te_runtime_config and te_worker_blacklist (§3.3 Admin, §4.2)
       cancel_grace_period_secs: 60        # graceful cancel / graceful supersession escalates to forced after this
       cascade_inline_limit: 100           # dependents transitioned inside the source transaction; the rest continue via durable cascade timers (§4.6 Cascades)
+      notes_max_chars: 4096               # longest task notes text (§3.1 Task notes)
       max_active_children_cap: 10000      # highest child limit a create request, type trait, or change may set (§3.1 Child limit)
 
       blacklist_failure_threshold: 10     # defaults; per queue via the queue GTS registration
@@ -3274,6 +3313,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-progress` | §3.2 Progress Cache; §3.3 Progress endpoint |
 | `cpt-cf-task-engine-fr-progress-events` | §3.1 GTS Base Types (progress traits); §3.2 Progress Cache (settings resolution, flush-time emission); §3.2 Event Producer (`TaskProgressed`); §4.1 `progress_policies` |
 | `cpt-cf-task-engine-fr-retry` | §3.1 State Machine (retry transitions); §4.6 Backoff Computation |
+| `cpt-cf-task-engine-fr-task-notes` | §3.1 Task notes (`cpt-cf-task-engine-design-task-notes`); §3.2 TaskService (`update_notes`); §3.3 Authorization Model (`update`), task endpoints, search views; §3.7 `te_task_notes` |
 | `cpt-cf-task-engine-fr-child-concurrency` | §3.1 State Machine (held child rows), Child limit (`cpt-cf-task-engine-design-child-limit`); §3.3 Authorization Model (`update`), task endpoints; §3.7 `te_task_state` (`max_active_children`, `parent_limited`, `held_reason`), `te_tenant_concurrency_slots` (`parent_children`); §4.6 Cascades (*Child admit*); ADR-0019 |
 | `cpt-cf-task-engine-fr-task-retry` | §3.1 State Machine (manual retry rows); §3.2 TaskService (Manual retry); §3.3 Authorization Model (`retry`, *Manual retry*), task and bulk endpoints |
 | `cpt-cf-task-engine-fr-dead-letter` | §3.1 State Machine (dead_lettered, manual retry); §3.2 TaskService (Manual retry); §3.3 Admin Endpoints |
