@@ -553,7 +553,7 @@ The system **MUST** enforce these timeouts, and they **MUST** survive restarts:
 | Timeout | Fires when | Outcome |
 |---|---|---|
 | Queue | a task waited in `queued` too long | ends the task with `timed_out` (terminal rule below) |
-| Assignment | a claimed task was not started in time (heartbeats do not extend it) | **liveness failure**: back to the queue with backoff, using the `max_liveness_requeues` budget (§5.8); counts toward the worker blacklist (§5.6) |
+| Assignment | a claimed task was not started in time (heartbeats do not extend it). **Every claimed task has one**: if no level sets it, the engine default applies (`default_assignment_timeout_secs`), so a worker that never starts a task, including one whose permission was revoked, cannot hold it forever | **liveness failure**: back to the queue with backoff, using the `max_liveness_requeues` budget (§5.8); counts toward the worker blacklist (§5.6) |
 | Execution | one run took too long, measured from its start (time in `waiting` is not counted; heartbeats do not extend it). **Every task has one**: if neither the request, the type, nor the queue sets it, the engine default applies (`default_execution_timeout_secs`), and every declared value is capped by the trust limits (§5.12) | ends the task with `timed_out`, never retried; not counted against the worker |
 | Heartbeat | the lease expired because the worker stopped renewing it | **liveness failure**: as for assignment |
 | Lifetime | the task existed too long in total | ends the task with `timed_out`, even if retries remain |

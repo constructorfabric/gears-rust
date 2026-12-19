@@ -530,7 +530,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | `scheduled` | `queued` | Scheduled timer fires | Delete scheduled timer; set queue timeout; emit `newTask` signal |
 | `blocked` | `queued` / `scheduled` | Dependency mode met (links satisfied, PRD §5.9); `scheduled` if `run_after` is in the future | `queued`: set queue timeout, emit `newTask` signal; `scheduled`: set scheduled timer |
 | `blocked` | `cancelled` | Dependencies unsatisfiable — `ALL`: any `cancel` link's predecessor failed; `ANY`: every link is a `cancel` link whose predecessor failed (`failed`/`cancelled`/`dead_lettered`, PRD §5.9; failures on `ignore` links satisfy the link instead); applied through the cascade mechanism (§4.6 Cascades: inline in the predecessor's terminal transaction up to `cascade_inline_limit`, durably continued beyond it), cascading to own successors | `finalize()`; result code = `dependency_failed` |
-| `queued` | `claimed` | Worker atomic claim | Delete queue timeout; set `session_id` to the worker's session and renew it, lowering the session lease to the task's lease (the task's `heartbeat_timeout` if set, else `default_lease_duration_secs`) if shorter (ADR-0017); set `assignment_deadline = now + assignment_timeout` (if configured). Session expiry, assignment and execution timeouts are enforced by the deadline scans (§3.2 TimerService) |
+| `queued` | `claimed` | Worker atomic claim | Delete queue timeout; set `session_id` to the worker's session and renew it, lowering the session lease to the task's lease (the task's `heartbeat_timeout` if set, else `default_lease_duration_secs`) if shorter (ADR-0017); set `assignment_deadline = now + assignment_timeout` (always; engine default when none is configured). Session expiry, assignment and execution timeouts are enforced by the deadline scans (§3.2 TimerService) |
 | `claimed` | `running` | Worker start | Clear `assignment_deadline`; set `execution_deadline = now + effective execution_timeout` (always set — every task has one, PRD §5.3; set again on every start, so time spent `waiting` is never counted) |
 | `running` (worker, with its lease) | `waiting` | Wait condition set (task is **parked**, PRD §5.4) | Admission into `tenant_deferred` (full → `429`, nothing changes); release slots; clear `lease_token`, `session_id`, `assignee`, `assignment_deadline`, `execution_deadline`; apply optional checkpoint; set wait condition timeout timer (if configured) |
 | `waiting` | `queued` | Condition satisfied, or wait timeout configured to resume | Delete wait timeout; set `resume_pending = true`; set queue timeout; emit `newTask` signal (hand-over, never refused) |
@@ -808,7 +808,7 @@ Timer persistence: every deadline is stored in the database — as a `te_timers`
 |---|---|---|---|---|
 | Heartbeat (lease) | `te_worker_sessions.lease_until` | session open / claim / heartbeat: `now + lease_secs` (`lease_secs` = the shortest effective lease of any task the session held) | **Yes** (one write per session) | session expiry |
 | Hand-off accept window | `te_task_state.handoff_until` | reassignment: `now + lease` | No | on accept, or on leaving `claimed`/`running` |
-| Assignment | `te_task_state.assignment_deadline` | claim: `now + assignment_timeout` (if configured) | No | on `start`, or on leaving `claimed` |
+| Assignment | `te_task_state.assignment_deadline` | claim: `now + effective assignment_timeout` (always; engine default when no level sets one) | No | on `start`, or on leaving `claimed` |
 | Execution | `te_task_state.execution_deadline` | start: `now + effective execution_timeout` (always; engine default when no level sets one) | No | on leaving `running` |
 
 Two scans run per background shard (§3.8), each on its own index (§3.7):
@@ -2142,6 +2142,7 @@ gears:
       session_requeue_batch: 500          # tasks of one expired session requeued per transaction (ADR-0017)
       default_lease_duration_secs: 30     # lease when the task sets no heartbeat_timeout; a session's lease is the shortest lease of its tasks; workers heartbeat every lease/3
       default_execution_timeout_secs: 3600  # execution timeout when neither request, type, nor queue sets one; every task has one (PRD §5.3, ADR-0017)
+      default_assignment_timeout_secs: 300  # assignment timeout when no level sets one; every claimed task has one, which bounds a revoked worker that never calls start (PRD §5.3, ADR-0016)
 
       event_producer:                     # event_broker_sdk::DbProducer (feature: outbox); one per task domain
         topic: "gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1"
@@ -2562,7 +2563,7 @@ try_claim_once(queues, want, waiters, scope):
     .transition(|c| TaskState::update_many()
         .col_expr(state_code, Claimed).col_expr(assignee_subject, c.waiter.subject).col_expr(assignee, c.waiter.worker_id)
         .col_expr(session_id, c.waiter.session_id).col_expr(claimed_at, now)
-        .col_expr(assignment_deadline, now + assignment_timeout)                 # NULL when not configured
+        .col_expr(assignment_deadline, now + assignment_timeout)                 # effective value; engine default when not configured
         .col_expr(attempt, attempt + if resume_pending {0} else {1}).col_expr(resume_pending, false)
         .col_expr(lease_token, random_uuid_v4()).col_expr(lease_epoch, lease_epoch + 1)
         .col_expr(queue_slot_shard, c.queue_shard).col_expr(type_slot_shard, c.type_shard)
