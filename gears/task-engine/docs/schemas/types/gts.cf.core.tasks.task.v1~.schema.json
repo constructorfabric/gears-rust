@@ -170,7 +170,7 @@
             "description": "Optional instance id: a well-known name (for example a feature name) or a UUID. Absent asks about the resource type as a whole.",
             "type": "string",
             "minLength": 1,
-            "maxLength": 256
+            "maxLength": 255
           },
           "subject": {
             "description": "Who must hold the license: 'tenant' (default; the task's owner tenant) or 'creator' (the creating subject in the owner tenant). Gear-mediated types should use 'tenant'.",
