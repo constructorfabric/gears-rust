@@ -525,21 +525,21 @@ impl Host<'_> {
     }
 
     async fn run(self) -> Outcome {
-        // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`, which
-        // the probes that connect directly use.
-        let database_file = self.dir.path().join("boot.db");
-        let database = json!({
-            "engine": "sqlite",
-            "path": std::path::absolute(&database_file)
-                .expect("absolute SQLite test path")
-                .to_str()
-                .expect("SQLite test path is UTF-8")
-                .to_owned(),
-            "pool": { "max_conns": 4 },
-        });
         let mut registry_entry = json!({ "config": self.registry_config });
+        // Built only when the host has a database, so a boot without one never needs a UTF-8
+        // path. The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`,
+        // which the probes that connect directly use.
         if self.database {
-            registry_entry["database"] = database.clone();
+            let database_file = self.dir.path().join("boot.db");
+            registry_entry["database"] = json!({
+                "engine": "sqlite",
+                "path": std::path::absolute(&database_file)
+                    .expect("absolute SQLite test path")
+                    .to_str()
+                    .expect("SQLite test path is UTF-8")
+                    .to_owned(),
+                "pool": { "max_conns": 4 },
+            });
         }
         let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
             json!({ "gears": { REGISTRY: registry_entry.clone() } }),

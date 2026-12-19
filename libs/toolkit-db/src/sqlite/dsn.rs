@@ -34,7 +34,9 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// Returns [`std::io::ErrorKind::InvalidData`] if the path is not valid UTF-8.
+/// Returns [`std::io::ErrorKind::InvalidData`] if the path is not valid UTF-8, or if it is a
+/// Windows verbatim path that names neither a drive nor a UNC share (such as
+/// `\\?\Volume{GUID}\x.db`), which has no `sqlx` DSN form.
 pub fn sqlite_file_dsn(path: &Path) -> std::io::Result<String> {
     let s = path.to_str().ok_or_else(|| {
         std::io::Error::new(
@@ -42,37 +44,46 @@ pub fn sqlite_file_dsn(path: &Path) -> std::io::Result<String> {
             format!("SQLite path is not valid UTF-8: {}", path.display()),
         )
     })?;
-    Ok(file_dsn(s, cfg!(windows)))
+    file_dsn(s, cfg!(windows))
 }
 
-fn file_dsn(s: &str, windows: bool) -> String {
+fn file_dsn(s: &str, windows: bool) -> std::io::Result<String> {
     if !windows {
         let p = escape_path(s);
         // A relative path after `sqlite://` would read its first segment as a URL host, and
         // `sqlite:123` as a port, so it gets a `./` prefix.
-        return if p.starts_with('/') {
+        return Ok(if p.starts_with('/') {
             format!("sqlite://{p}")
         } else {
             format!("sqlite://./{p}")
-        };
+        });
     }
 
     let native = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        // Only `\\?\C:\...` maps to a drive path; `\\?\Volume{GUID}\...` and other device
+        // forms would fall through to the relative branch and open a file under the working
+        // directory instead.
+        if !has_drive_prefix(rest) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("SQLite path is a verbatim path without a drive letter: {s}"),
+            ));
+        }
         rest.to_owned()
     } else {
         s.to_owned()
     };
     let p = escape_path(&native).replace('\\', "/");
 
-    if p.starts_with("//") {
+    Ok(if p.starts_with("//") {
         format!("sqlite://{p}")
     } else if p.starts_with('/') || has_drive_prefix(&p) {
         format!("sqlite:{p}")
     } else {
         format!("sqlite:./{p}")
-    }
+    })
 }
 
 /// Whether `p` starts with a drive letter and a colon, as in `C:/x`.
@@ -397,7 +408,7 @@ mod tests {
             ("rel/a.db", false, "sqlite://./rel/a.db", "./rel/a.db"),
         ];
         for (input, windows, dsn, file) in cases {
-            let got = file_dsn(input, windows);
+            let got = file_dsn(input, windows).expect("a DSN for the path");
             assert_eq!(got, dsn, "input {input:?} windows={windows}");
             assert_eq!(split_sqlite_dsn(&got).0, file);
             if windows || !input.contains('\\') {
@@ -407,6 +418,21 @@ mod tests {
             let opts =
                 sqlx::sqlite::SqliteConnectOptions::from_str(&format!("{got}?mode=rwc")).unwrap();
             assert_eq!(opts.get_filename(), Path::new(file), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn verbatim_path_without_a_drive_is_an_error() {
+        for input in [
+            r"\\?\Volume{0a1b2c3d-0000-0000-0000-000000000000}\x.db",
+            r"\\?\GLOBALROOT\x.db",
+        ] {
+            let err = file_dsn(input, true).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidData,
+                "input {input:?}"
+            );
         }
     }
 
@@ -452,7 +478,7 @@ mod tests {
             ),
         ];
         for (input, windows, dsn, file) in cases {
-            let got = file_dsn(input, windows);
+            let got = file_dsn(input, windows).expect("a DSN for the path");
             assert_eq!(got, dsn, "input {input:?} windows={windows}");
             let full = format!("{got}?mode=rwc");
             assert!(url::Url::parse(&full).is_ok(), "{full}");
