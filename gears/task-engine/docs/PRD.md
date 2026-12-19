@@ -194,6 +194,7 @@ Teams that run background work across services and tenants keep hitting the same
 - Timeouts: queue, assignment, execution, heartbeat, lifetime, and SLA deadlines
 - Durable waits, parent/child tasks, and dependencies
 - Cancellation (requested, graceful, forced)
+- Pause and resume of one task by its owner or a tenant administrator
 - Duplicate-safe creation (caller key or type-declared identity) and supersession
 - Queue depth limits at admission
 - Delayed start (`run_after`)
@@ -356,6 +357,26 @@ A task that holds no lease (not `claimed` or `running`) has no worker to ask, so
 - **Rationale**: Operators need both cooperative shutdown and a guaranteed emergency stop. Letting only `forced` override the flag protects tasks from routine cancellation.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
 
+#### Task Pause
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-pause`
+
+The owner of a task **MUST** be able to **pause** an unfinished task, so that no new run of it starts, without cancelling it, and later **resume** it. The owner is the subject that created the task (`created_by`, a user or an API client) or the task's owner subject (`owner_id`). An administrator of the task's tenant **MUST** be able to do the same. While a task is paused:
+
+- a `queued` task moves to `paused` and is never claimed. Any move that would make a paused task `queued` — `run_after` reached, unblock, wait resume, retry, release, or lease-expiry requeue — makes it `paused` instead;
+- a `claimed` or `running` task keeps its lease and may finish. Its worker sees `pause_requested` on the heartbeat and **MAY** release the task, with a checkpoint, to stop sooner. A pause never takes a task from its worker; cancellation does that;
+- the queue timeout does not run; lifetime, SLA, and wait timeouts do;
+- cancellation, supersession, and retention work as for any unfinished task. A task that ends loses its pause.
+
+Resuming clears the pause. A `paused` task returns to `queued`, keeping its priority and age, and a leased task no longer reports `pause_requested`. Pause and resume take an optional `reason`. Repeating either changes nothing. Each is recorded with its actor as a `taskPaused` or `taskUnpaused` event. Both reach the task's unfinished descendants (§5.9), and a child created while its parent is paused starts paused.
+
+**Capacity**: a paused task counts against the deferred limit (§5.2). Pausing a `queued` task **MAY** therefore be refused (`429`, `QUEUE_DEPTH_LIMIT`, `deferred`), and then nothing changes. A resume, and an engine move into `paused`, is never refused.
+
+**Authorization**: pause and resume need the task action `pause` (§5.11), which grants nothing else; `cancel`, `update`, `claim`, and `admin` do not include it. The engine **MUST NOT** hard-code who an owner or administrator is. It sends `created_by` and `owner_id` to the PDP with the request and applies the returned constraints to the change, so the PDP decides. A policy for owners grants `pause` with a constraint of `created_by` or `owner_id` equal to the caller. A policy for tenant administrators grants it with no subject constraint, inside the tenant scope (§5.11 Tenant Scoping). A caller that may read the task but lacks `pause` gets `403`; a caller that may not read it gets `404`. A lease gives no right to pause.
+
+- **Rationale**: Whoever submitted a long job must be able to stop it from taking new work and continue later, without losing progress or recreating it. A queue hold (§5.2) stops the whole queue for every tenant, and only the worker can set a wait (§5.4). A dedicated action lets owners hold this control without the right to cancel or administer other tasks. Keeping leases and limits as they are reuses the queue-hold rules.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
+
 #### Tags and Classification
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-tags`
@@ -442,14 +463,14 @@ Concurrency limits bound running tasks; nothing else bounds waiting ones. A clie
 | `queue_max_queue_depth` | `queued` tasks in one queue, all tenants | queue registration, config override | 1,000,000 |
 | `tenant_max_queue_depth` | `queued` tasks in one queue, one tenant | config, per queue pattern | 100,000 |
 | `global_max_queue_depth` | `queued` tasks in all queues of a task domain | config | 5,000,000 |
-| `tenant_max_deferred_tasks` | `scheduled`, `blocked`, and `waiting` tasks of one tenant in a task domain | config | 100,000 |
+| `tenant_max_deferred_tasks` | `scheduled`, `blocked`, `waiting`, and `paused` tasks of one tenant in a task domain | config | 100,000 |
 
 `0` means unlimited. For a queue, a config override wins over the queue registration, which wins over the config default. `queue_max_queue_depth` and `global_max_queue_depth` cover all tenants, so an exact count would make every create and claim of a queue wait on one shared counter. They **MAY** therefore be checked against a periodically sampled count and passed by at most the admissions of one sampling interval. The per-tenant limits (`tenant_max_queue_depth`, `tenant_max_deferred_tasks`) **MUST** never be passed at admission.
 
 Rules:
 
 - **Admission** — creation (including child tasks), bulk move into a queue, and re-enqueue (§5.8) **MUST** be refused when a limit is full, with `429` (`QUEUE_DEPTH_LIMIT`) and `Retry-After`.
-- **Deferring by choice is an admission** — parking in `waiting` (§5.4), release with a delay (§5.6), and adding an unmet predecessor (§5.9) **MUST** pass the deferred limit. If it is full: `429` (`QUEUE_DEPTH_LIMIT`, `deferred`), nothing changes, and a worker keeps its lease. Otherwise a caller could park tasks to free queue space, create more, and later flood the queue.
+- **Deferring by choice is an admission** — parking in `waiting` (§5.4), release with a delay (§5.6), pausing a `queued` task (§5.1), and adding an unmet predecessor (§5.9) **MUST** pass the deferred limit. If it is full: `429` (`QUEUE_DEPTH_LIMIT`, `deferred`), nothing changes, and a worker keeps its lease. Otherwise a caller could park tasks to free queue space, create more, and later flood the queue.
 - **Never strand admitted work** — engine-driven moves (retry, lease-expiry requeue, release without delay, wait resume, unblock, `run_after` reached) **MUST NOT** be refused. A limit can be passed for a short time, by at most the work claimed within one maximum retry backoff.
 - **Order** — authorization, validation, and duplicate checks run first, so a replay (`409`) never uses capacity and is never refused as full. Supersession (§5.1) frees the replaced task's capacity before the new task is admitted.
 - **Security** — counts are per tenant, so one tenant cannot use another's capacity. A `429` names only the full limit (`queue`, `tenant`, `domain_global`, `deferred`) and never shows usage figures. Changing limits at runtime needs the queue `configure` action (§5.11) and emits `configUpdated`.
@@ -500,7 +521,7 @@ An administrator **MUST** be able to **hold** a queue, so no new work of that qu
 
 Holding and releasing need the queue `configure` action (§5.11), take a `reason`, apply on every engine node within a short refresh interval (a claim already in progress on another node may still complete), are shown by queue introspection (held, since when, by whom, why, until when), and are recorded as `queueHeld` and `queueReleased` events. A hold deliberately blocks the head of its queue; the "no head-of-line blocking" rule of §5.2 is about limits.
 
-- **Rationale**: During an incident or maintenance, operators need to stop work from starting without cancelling it. Queue-level pause is standard in job systems (BullMQ, Sidekiq, Hatchet). API consumers cannot park single tasks (§5.4), so the hold is the way to stop work without cancelling it.
+- **Rationale**: During an incident or maintenance, operators need to stop work from starting without cancelling it. Queue-level pause is standard in job systems (BullMQ, Sidekiq, Hatchet). API consumers cannot park single tasks (§5.4); the hold stops a whole queue, and Task Pause (§5.1) stops one task.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
 
 #### Queue Introspection
@@ -562,7 +583,7 @@ The system **SHOULD** raise the priority of tasks that have waited in a queue lo
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-wait-conditions`
 
-A task **MUST** be able to wait durably for a condition. Wait conditions are fixed engine concepts, not GTS types, with four kinds: timer, event, input, and children ([ADR-0004](ADR/0004-wait-condition-model.md)). Only the worker that holds the task's lease sets the conditions (an API consumer cannot park a task: that would race with the claim and revoke a lease mid-run; an operator who must stop work from starting holds the queue instead, §5.2 Queue Hold); the task moves to `waiting` and goes back to `queued` when they are satisfied.
+A task **MUST** be able to wait durably for a condition. Wait conditions are fixed engine concepts, not GTS types, with four kinds: timer, event, input, and children ([ADR-0004](ADR/0004-wait-condition-model.md)). Only the worker that holds the task's lease sets the conditions (an API consumer cannot park a task: that would race with the claim and revoke a lease mid-run; an operator who must stop work from starting holds the queue instead, §5.2 Queue Hold, and an owner pauses the task, §5.1 Task Pause); the task moves to `waiting` and goes back to `queued` when they are satisfied.
 
 **Waiting parks the task**: while `waiting`, a task holds no worker, lease, or concurrency slot, however long it waits. Setting a wait ends the worker's lease (a later call with the old token fails `LEASE_LOST`), and resuming needs a new claim with a new lease. The set-wait call **MAY** include a checkpoint, so the worker that resumes the task can continue from it; the resumed worker also receives the wait result (event header, provided input, child counts, or a timeout note). A `waiting` task counts against the deferred limit (§5.2), so parking **MAY** be refused (`429`); resuming never is.
 
@@ -694,7 +715,7 @@ The assignment **MUST** record the worker identity, claim time, worker session (
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-heartbeat`
 
-A heartbeat **MUST** renew the lease and return the cancel-requested flag, the task state, and `heartbeat_interval_secs`. Workers **MUST** heartbeat at least that often. There is one heartbeat call, the **batch heartbeat**: it **MUST** renew many leases of one caller in one request, with a result per lease (renewed, or `LEASE_LOST`); a worker holding one task sends a batch of one. A heartbeat with a stale token returns `LEASE_LOST`, which tells the worker to stop.
+A heartbeat **MUST** renew the lease and return the cancel-requested and pause-requested flags, the task state, and `heartbeat_interval_secs`. Workers **MUST** heartbeat at least that often. There is one heartbeat call, the **batch heartbeat**: it **MUST** renew many leases of one caller in one request, with a result per lease (renewed, or `LEASE_LOST`); a worker holding one task sends a batch of one. A heartbeat with a stale token returns `LEASE_LOST`, which tells the worker to stop.
 
 **Worker sessions**: leases are kept alive per worker process, not per task ([ADR-0017](ADR/0017-worker-session-leases.md)). The first claim of a worker process in a task domain opens a **worker session**; every lease the process holds in that domain belongs to it. A heartbeat renews the session, and so all of its leases; the cost of a heartbeat **MUST NOT** grow with the number of tasks the process holds. As a result, a task stays leased while its worker process keeps heartbeating, even if the task's own handler is stuck; the execution timeout (§5.3), which every task has, bounds that case, and a worker that stops working on a task **MUST** release it. The platform SDK **MUST** do this for its handlers: a handler that panics, is aborted, or returns without completing, failing, releasing, or parking its task gives the lease back automatically, so a dropped task does not hold its slot until the execution timeout. The SDK **SHOULD** also let a handler opt in, per task type, to a **touch interval**: the handler signals progress (a touch or a progress update) at least that often, and a lease left untouched longer is treated as dropped — the handler is cancelled (`lease.lost`) and the task released — so a handler that is alive but stuck is detected long before the execution timeout. Types that set no touch interval rely on the execution timeout. When a session expires, all of its leases expire together and count as one outage for the blacklist (below).
 
@@ -908,7 +929,7 @@ The history **MUST** always be complete, whatever the publishing policy (below) 
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-event-publishing`
 
-The system **MUST** publish lifecycle events to the platform Event Broker. Supported event types: `taskCreated`, `taskQueued`, `taskClaimed`, `taskStarted`, `taskCompleted`, `taskFailed`, `taskCancelled`, `taskCancelRequested`, `taskCheckpointed`, `taskProgressed`, `taskWaiting`, `taskResumed`, `taskRetrying`, `taskReassigned`, `taskDeadLettered`, `taskTimedOut`, `slaBreached`, `waitConditionSet`, `waitConditionSatisfied`, `waitTimedOut`, `workerBlacklisted`, `configUpdated`, `queueHeld`, `queueReleased`. `taskTimedOut` is published when a task ends because of a timeout (§5.3); `taskProgressed` only as enabled by the progress event mode (§5.7).
+The system **MUST** publish lifecycle events to the platform Event Broker. Supported event types: `taskCreated`, `taskQueued`, `taskClaimed`, `taskStarted`, `taskCompleted`, `taskFailed`, `taskCancelled`, `taskCancelRequested`, `taskPaused`, `taskUnpaused`, `taskCheckpointed`, `taskProgressed`, `taskWaiting`, `taskResumed`, `taskRetrying`, `taskReassigned`, `taskDeadLettered`, `taskTimedOut`, `slaBreached`, `waitConditionSet`, `waitConditionSatisfied`, `waitTimedOut`, `workerBlacklisted`, `configUpdated`, `queueHeld`, `queueReleased`. `taskTimedOut` is published when a task ends because of a timeout (§5.3); `taskProgressed` only as enabled by the progress event mode (§5.7).
 
 **Delivery contract**:
 
@@ -951,7 +972,7 @@ Every access **MUST** be authorized by the platform policy decision point (AuthZ
 
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 
-- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
+- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `pause`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. `pause` allows only pausing and resuming a task (§5.1 Task Pause). A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration and queue hold, §5.2). Seeing or tuning queues never grants access to task data.
 
 **Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
@@ -1069,7 +1090,7 @@ A task type **MAY** declare, as a GTS trait, a **license requirement**: the lice
 
 Task states, result codes, and urgency **MUST** be closed engine enums, not GTS entities ([ADR-0015](ADR/0015-gts-hybrid-model.md)):
 
-- **States**: `scheduled`, `queued`, `blocked`, `claimed`, `running`, `waiting` (not terminal); `completed`, `failed`, `cancelled`, `dead_lettered` (terminal).
+- **States**: `scheduled`, `queued`, `blocked`, `paused`, `claimed`, `running`, `waiting` (not terminal); `completed`, `failed`, `cancelled`, `dead_lettered` (terminal).
 - **Result codes**: `success`, `warning`, `error`, `cancelled`, `timed_out`, `forcibly_cancelled`, `superseded`, `dependency_failed`.
 - **Urgency**: `critical`, `normal` (default) (§5.2).
 
@@ -1113,7 +1134,7 @@ The system **MUST** define a GTS base type for task entry types (`gts.cf.core.ta
 
 The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 
-- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, reassign, and accept a reassignment;
+- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, pause, resume, reassign, and accept a reassignment;
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
 - queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
@@ -1547,6 +1568,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Per-tenant queue depth limits are never exceeded at admission under concurrent creates, the queue-wide and domain-wide limits are exceeded by at most one sampling interval of admissions, and no tenant ever has more than `tenant_max_deferred_tasks` deferred tasks (including `waiting`); a full limit returns `429` (`QUEUE_DEPTH_LIMIT`) with `Retry-After` and shows no other tenant's usage; replays and requeues are never refused
 - [ ] A type with a derived dedup identity accepts creates with or without a key (a sent key has no effect on the identity), answers a duplicate with `409`, and gives different subjects under `subject` scope independent tasks
 - [ ] Supersession: a newer order value cancels the in-flight task (result `superseded`, `superseded_by` set, capacity freed) atomically with the new insert; an equal value is a replay; a lower value is rejected `STALE_ORDER`, even after the newer task finished; a caller without `cancel` on the old task gets `403` and nothing changes
+- [ ] A paused task is never claimed, keeps its priority and age when resumed, and a leased task keeps its lease and reports `pause_requested`; the creator, the owner subject, and a tenant administrator can pause and resume it, and another subject of the tenant without `pause` cannot (`403`, or `404` without `read`)
 - [ ] Tenant A cannot see or change tenant B's tasks
 - [ ] Every permission boundary is enforced through PDP decisions
 - [ ] Bulk operations authorize each task and return per-task outcomes

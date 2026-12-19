@@ -1,0 +1,6 @@
+{
+  "id": "gts.cf.toolkit.authz.permission.v1~cf.task_engine._.task_pause.v1",
+  "resource_type": "gts.cf.core.tasks.task.v1~",
+  "action": "pause",
+  "display_name": "Pause and resume a task (nothing else); policies limit it to the task's creator or owner subject, or grant it to tenant administrators"
+}

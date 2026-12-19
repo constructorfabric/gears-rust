@@ -127,11 +127,13 @@ Delay and dependency blocking become a `ready_at` value and a blocked flag inste
 ## More Information
 
 ```text
-non-terminal: scheduled, blocked, queued, claimed, running, waiting
+non-terminal: scheduled, blocked, queued, paused, claimed, running, waiting
 terminal:     completed, failed, cancelled, dead_lettered
 exception:    dead_lettered | failed --> queued (admin re-enqueue)
 release:      claimed | running --> queued | scheduled (worker gives the task back)
 ```
+
+Amended by [ADR-0018](0018-task-pause.md): an eleventh, non-terminal state `paused` holds a task its owner paused instead of `queued`.
 
 The full diagram and the per-transition side effects are in DESIGN §3.1 Task State Machine and the State Transition Table.
 

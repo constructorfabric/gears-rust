@@ -83,7 +83,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 
 | Driver | Source | Influence |
 |---|---|---|
-| Distributed task lifecycle | `cpt-cf-task-engine-fr-task-create` | Full state machine with 10 states and 6 timeout types |
+| Distributed task lifecycle | `cpt-cf-task-engine-fr-task-create` | Full state machine with 11 states and 6 timeout types |
 | Multi-tenant isolation | `cpt-cf-task-engine-fr-tenant-scoping` | All data tenant-scoped via SecureConn; per-tenant concurrency limits |
 | Queue-based dispatch | `cpt-cf-task-engine-fr-priority-dispatch` | Priority-ordered queues with configurable concurrency limits |
 | Durable suspension | `cpt-cf-task-engine-fr-wait-conditions` | First-class wait conditions (timer, event, input, children) with ALL/ANY semantics |
@@ -98,7 +98,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 **Architecture Decision Records**:
 
 - `cpt-cf-task-engine-adr-implementation-architecture` — Single operational core in one database; no execution or storage plugins; heavy search, analytics, and history offloaded to other gears via events. See [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-backends.md).
-- `cpt-cf-task-engine-adr-state-machine` — Task state machine design with 10 states, terminal/non-terminal classification, and valid transition matrix. See [ADR/0002-task-state-machine.md](ADR/0002-task-state-machine.md).
+- `cpt-cf-task-engine-adr-state-machine` — Task state machine design with 11 states, terminal/non-terminal classification, and valid transition matrix. See [ADR/0002-task-state-machine.md](ADR/0002-task-state-machine.md).
 - `cpt-cf-task-engine-adr-timer-architecture` — Persistent timer wheel with database-backed timers and multi-worker processing. See [ADR/0003-timer-architecture.md](ADR/0003-timer-architecture.md).
 - `cpt-cf-task-engine-adr-wait-condition-model` — Wait conditions as fixed domain model elements (not GTS-extensible), with four built-in kinds (timer, event, input, children) and an arm-then-park option. See [ADR/0004-wait-condition-model.md](ADR/0004-wait-condition-model.md).
 - `cpt-cf-task-engine-adr-concurrency-enforcement` — Database-level atomic counters, in a cross-tenant table and a tenant-scoped table (optionally hot-row sharded, ADR-0008); no Cluster dependency (PRD §1.4). See [ADR/0005-concurrency-enforcement.md](ADR/0005-concurrency-enforcement.md).
@@ -114,6 +114,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 - `cpt-cf-task-engine-adr-gts-hybrid-model` — GTS for open sets (task types, queues, entry types), closed engine enums for control values, indexed base columns plus opaque compressed payloads. See [ADR/0015-gts-hybrid-model.md](ADR/0015-gts-hybrid-model.md).
 - `cpt-cf-task-engine-adr-authorization-model` — The PDP sees each task's type and queue; all task work runs on the tenant plane; platform workers are root-tenant service subjects that cross barriers only on `operated_by: platform` queues; workers act as themselves, and creator checks at creation prove the creator's own rights on referenced resources; events are published by a dedicated, narrowly granted publishing subject. See [ADR/0016-authorization-model.md](ADR/0016-authorization-model.md).
 - `cpt-cf-task-engine-adr-worker-session-leases` — **Proposed** — One heartbeat row per worker process and domain (a worker session) keeps all its task leases alive; per-task lease tokens still fence every write. See [ADR/0017-worker-session-leases.md](ADR/0017-worker-session-leases.md).
+- `cpt-cf-task-engine-adr-task-pause` — **Proposed** — The owner of a task, or a tenant administrator, pauses and resumes it through the `pause` action (PDP constraints on `created_by` / `owner_id`); a paused task that would be `queued` is `paused`. See [ADR/0018-task-pause.md](ADR/0018-task-pause.md).
 
 > Event delivery is **not** an ADR: reusing the platform Event Broker SDK is a mandated platform standard (all gears publish through `event-broker-sdk`), not a Task-Engine decision. The managed-outbox producer surface, dedup mode, and partitioning are documented as design detail in §3.2 Event Producer.
 
@@ -294,6 +295,7 @@ classDiagram
         +Option~String~ idempotency_key
         +bool cancellable
         +bool cancel_requested
+        +Option~DateTime~ paused_at
         +Option~Uuid~ parent_task_id
         +bool wait_for_children
         +bool propagate_cancel
@@ -501,6 +503,9 @@ stateDiagram-v2
     waiting --> cancelled : cancel (any mode)
     scheduled --> cancelled : cancel (any mode)
     blocked --> cancelled : cancel (any mode)
+    queued --> paused : owner pauses
+    paused --> queued : owner resumes
+    paused --> cancelled : cancel (any mode)
     blocked --> cancelled : dependencies unsatisfiable (dependency_failed)
 
     completed --> [*]
@@ -545,18 +550,32 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | `claimed` / `running` | (unchanged) | **Reassignment** (admin) to (`subject_id`, `worker_id`) | Set the new assignee, clear `lease_token` and `session_id`, `lease_epoch + 1`, `handoff_until = now + lease` (accept window); enqueue `TaskReassigned`. The old holder gets `LEASE_LOST` |
 | `claimed` / `running` | (unchanged) | **Accept** by the new assignee | Guarded update `WHERE lease_token IS NULL AND assignee_subject = ctx.subject_id AND assignee = :worker_id`: new random `lease_token`, `session_id` = the acceptor's session (renewed), clear `handoff_until`, return the `Lease`; no match → `404`. An expired accept window is requeued by the deadline scan, with no blacklist strike |
 | Any non-terminal | `cancelled` | Forced cancel (overrides `cancellable=false`); also the hard retention limit (§3.2 RetentionService) | `finalize()`; result code = `forcibly_cancelled` |
-| `queued`/`scheduled`/`blocked`/`waiting` | `cancelled` | `requested` or `graceful` cancel — no lease, so nothing to acknowledge | `finalize()`; result code = `cancelled` |
+| `queued` | `paused` | **Pause** by the owner (PRD §5.1 Task Pause); a pause in any other non-terminal state sets only the flag (§3.1 Task pause) | Admission into `tenant_deferred` (full → `429`); queue timeout goes stale |
+| `paused` | `queued` | **Resume** by the owner | Hand-over, never refused: set queue timeout; emit `newTask` signal |
+| `queued`/`scheduled`/`blocked`/`waiting`/`paused` | `cancelled` | `requested` or `graceful` cancel — no lease, so nothing to acknowledge | `finalize()`; result code = `cancelled` |
 | `claimed`/`running` | (unchanged) | `requested` / `graceful` cancel | Set `cancel_requested` (worker learns via heartbeat); `graceful` also sets a `cancel_grace` timer at `now + cancel_grace_period_secs`, which on expiry applies the forced-cancel row |
 | Any non-terminal | `cancelled` | **Supersession** by a newer submission of the same dedup group (§4.6 Task Creation Admission); `forced` mode, or `graceful` mode on an unleased task (immediate), or `graceful` mode on a `claimed`/`running` task (sets `cancel_requested` + `superseded_by` + `cancel_grace` timer now; terminal when the holder acknowledges or the timer fires) | `finalize()`; result code = `superseded`; `taskCancelled` carries `superseded_by` |
 
 **Timer lifecycle across requeues** (PRD §5.3 *Deadlines survive requeues*): the lifetime and SLA timers are armed at creation and are removed only by a terminal transition. Retry re-enqueue, lease-expiry/assignment-timeout requeue, parking in `waiting`, and resumption never delete them; the state-specific timers (queue timeout, scheduled enqueue, wait timeout) are removed or re-armed on each transition, and the state-specific lease fields (`session_id`, `handoff_until`, `assignment_deadline`, `execution_deadline`) are cleared whenever the task leaves `claimed`/`running`.
 
-**Queue-depth accounting** (PRD §5.2): two counted sets, changed in the same transaction as the state. **Queued** (`queued`) feeds `queue_tenant` (`te_tenant_queue_backlog`); the queue-wide and domain-wide limits (`queue_global`, `domain_global`) are sampled ceilings with no counter row (§3.7 Hot-row rules). **Deferred** (`scheduled`, `blocked`, `waiting`) feeds `tenant_deferred`.
+**Queue-depth accounting** (PRD §5.2): two counted sets, changed in the same transaction as the state. **Queued** (`queued`) feeds `queue_tenant` (`te_tenant_queue_backlog`); the queue-wide and domain-wide limits (`queue_global`, `domain_global`) are sampled ceilings with no counter row (§3.7 Hot-row rules). **Deferred** (`scheduled`, `blocked`, `waiting`, `paused`) feeds `tenant_deferred`.
 
-- **Admission** (guarded, may get `429`): creation, bulk move, admin re-enqueue, recurring spawn (once PRD §5.22 exists), and deferral by choice — park (→ `waiting`), release with delay (→ `scheduled`). Leaving `queued` this way also decrements queued.
+- **Admission** (guarded, may get `429`): creation, bulk move, admin re-enqueue, recurring spawn (once PRD §5.22 exists), and deferral by choice — park (→ `waiting`), release with delay (→ `scheduled`), pause (→ `paused`). Leaving `queued` this way also decrements queued.
 - **Re-entry** (never refused): retry and lease-expiry requeue (→ `scheduled`), release without delay (→ `queued`).
-- **Hand-over** (never refused): `scheduled`/`blocked`/`waiting` → `queued`.
+- **Hand-over** (never refused): `scheduled`/`blocked`/`waiting` → `queued` (→ `paused` while paused), resume (`paused` → `queued`).
 - **Exit**: claim, cancel, lifetime/queue timeout, terminal wait timeout.
+
+**ID**: `cpt-cf-task-engine-design-task-pause`
+
+**Task pause** (PRD §5.1 Task Pause). A pause is a flag on the live row (`paused_at`, `paused_by`, `pause_reason`, §3.7). It changes no lease and no slot. `paused` is a state only for a paused task that would otherwise be `queued`. A paused `scheduled`, `blocked`, `waiting`, `claimed`, or `running` task keeps its state and carries only the flag. The dispatch indexes and the queue-watcher probe read `state_code = queued`, so claims never see a paused task and need no change.
+
+- **Pause** (`POST /tasks/{id}/pause`, action `pause`): one guarded update `WHERE paused_at IS NULL AND state_code IN (<non-terminal>)` under the caller's `AccessScope`, so the PDP's `created_by` / `owner_id` constraints are part of the write. For `queued` → `paused`, the task moves from `queue_tenant` to `tenant_deferred` as an admission (full → `429`, nothing changes), and the queue timeout goes stale (its `expected_state_code` is `queued`). In other states only the flag is set. Enqueue `TaskPaused { reason }` with the actor. If the task is already paused: `200`, no change.
+- **Resume** (`POST /tasks/{id}/resume`, action `pause`): guarded update `WHERE paused_at IS NOT NULL` that clears the flag. For `paused` → `queued` it is a hand-over (never refused): set the queue timeout and emit `newTask`. Enqueue `TaskUnpaused`. If the task is not paused: `200`, no change.
+- **Moves into `queued`**: a transition whose target is `queued` (scheduled timer, unblock, wait resume, release without delay) targets `paused` while `paused_at` is set: no queue timeout, no `newTask`, counted in `tenant_deferred`, never refused. Retry and lease-expiry requeue still go to `scheduled` and reach `paused` from there.
+- **Leased tasks**: the heartbeat control response adds `pause_requested` (`paused_at IS NOT NULL`) next to the cancel flag. It comes from the row the heartbeat already reads, so heartbeats still write nothing and skip the PDP.
+- **Descendants**: pause and resume continue to unfinished children through the cascade mechanism (§4.6 Cascades, `cascade_kind` = `pause` / `unpause`), each step a guarded flag update. As with cancel propagation, only the root call is authorized. A child created while its parent is paused copies the flag, so it starts `paused` instead of `queued`.
+- **End**: `finalize()` deletes the live row, and the flag with it. A re-enqueued task starts unpaused.
+- **Authorization**: `pause` follows the single-task pattern of `cancel` (§3.3 Authorization Model): prefetch, a PDP call with `created_by` and `owner_id` in `resource.properties`, constraints compiled into the guarded update, and `404` / `403` by the no-existence-oracle rule. An owner policy returns `created_by eq <caller>` or `owner_id eq <caller>`; a tenant-administrator policy returns only the tenant predicate. Owner-only policies need a PDP plugin that evaluates subject constraints. The bundled static and TR plugins scope by tenant only ([authorization DESIGN](../../../docs/arch/authorization/DESIGN.md)), so with them `pause` is tenant-wide for whoever holds it.
 
 Running tasks are in neither set. Re-entry happens at most once per claim with a delay capped by `max_interval`, so only engine moves can pass the deferred limit, and only briefly.
 
@@ -754,7 +773,7 @@ Responsibilities:
 - Resolve and maintain effective queue-depth limits (config override → queue GTS `queue_max_queue_depth` → config default `queue_max_queue_depth`; `tenant_max_queue_depth`, `tenant_max_deferred_tasks` and `global_max_queue_depth` from config) into the sampled ceilings (queue-wide and domain-wide) and `te_tenant_queue_backlog.limit_value` (per tenant), and keep the per-tenant counters consistent on every pending-set transition (§3.1 Queue-depth accounting); bulk move re-admits against the destination queue per task
 - Enforce multi-dimensional concurrency limits: per-queue global, per-queue per-tenant, per-type global, per-type per-tenant — a candidate is assigned only if **every** dimension has capacity. A dimension at capacity blocks only the tasks it governs: the candidate is skipped, the saturated scope is excluded from the rest of the scan, and the claim proceeds to other tenants'/types' tasks (§4.6 Task Assignment). The claim returns `429 CONCURRENCY_LIMIT` only when nothing could be assigned and at least one eligible task was skipped for capacity
 - Support long-poll claiming: if no tasks available and timeout specified (clamped to `claim_max_wait_secs`, default 50 s), park (no DB connection, no admission permit) and retry on a `newTask` or `slotReleased` signal **or** on the node's queue-watcher tick, so wake-up works across nodes (§3.2 Signal System)
-- Heartbeat processing (ADR-0017): one guarded update renews the worker session (`te_worker_sessions`, `WHERE session_id = ? AND worker_subject = ctx.subject_id AND status = active`), then one read checks each listed lease (`lease_token`, `assignee_subject`, `session_id`, state; mismatch → `LEASE_LOST` for that lease) and returns the control response (cancel flag, current state). No `te_task_state` row is written. Workers holding several leases **SHOULD** use the batch heartbeat endpoint; the SDK worker runtime does this automatically. Session expiry requeues the session's tasks via the **same retry-policy backoff** as an explicit failure (transition to `scheduled` with computed `run_after`, not immediate `queued`) — see §4.6 sessionScan
+- Heartbeat processing (ADR-0017): one guarded update renews the worker session (`te_worker_sessions`, `WHERE session_id = ? AND worker_subject = ctx.subject_id AND status = active`), then one read checks each listed lease (`lease_token`, `assignee_subject`, `session_id`, state; mismatch → `LEASE_LOST` for that lease) and returns the control response (cancel flag, pause flag, current state). No `te_task_state` row is written. Workers holding several leases **SHOULD** use the batch heartbeat endpoint; the SDK worker runtime does this automatically. Session expiry requeues the session's tasks via the **same retry-policy backoff** as an explicit failure (transition to `scheduled` with computed `run_after`, not immediate `queued`) — see §4.6 sessionScan
 - **Worker identity** (PRD §5.6): every claim carries `worker_id` (1–128 chars, `[A-Za-z0-9._:-]`; missing or malformed → `invalid_argument` `400`). The engine stores the pair (`assignee_subject` = `SecurityContext.subject_id`, `assignee` = `worker_id`) on the claimed task, and uses the same pair as the worker key in `te_worker_blacklist`, events, and logs. The pair is not a credential; worker writes are fenced by `lease_token` and `assignee_subject`
 - Worker blacklist management: track consecutive **worker-attributed** failures per (worker identity, queue) — explicit failures with `error.fault = worker`, lease expiry (missed heartbeat), and assignment timeout each count as **one** failure toward the same threshold (no single-miss blacklist); liveness failures are **coalesced per outage** — one detected within one lease duration of `te_worker_blacklist.last_liveness_failure_at` for the same (worker, queue) does not increment the counter (PRD §5.6), so a worker whose session expires with many leases records one failure per queue; `fault = task | dependency` failures and execution timeouts neither count nor reset (PRD §5.6); reset on next success; blacklist after threshold and emit `workerBlacklisted`
 - Reassignment and accept: see §3.1 State Transition Table. Reassignment never returns a lease token
@@ -872,7 +891,7 @@ On SQLite (dev/test/low-volume) partitioning is unavailable: the same tables are
 Lifecycle events are published via the **Event Broker SDK managed outbox producer** (`event_broker_sdk::DbProducer` + `ProducerOutboxQueue`, `outbox` feature) — the Task Engine does **not** hand-roll an outbox table, a relay, or a broker-delivery handler. Publishing through the Event Broker SDK is a **mandated platform standard** (all gears use it), so there is no ADR for the choice itself; the producer-surface, dedup-mode, and partitioning decisions below are the only Task-Engine-specific detail.
 
 Design:
-- Lifecycle events are `TypedEvent` structs covering the full PRD §5.10 event-type set: `TaskCreated`, `TaskQueued`, `TaskClaimed`, `TaskStarted`, `TaskCompleted`, `TaskFailed`, `TaskCancelRequested`, `TaskCancelled`, `TaskCheckpointed`, `TaskProgressed`, `TaskWaiting`, `TaskResumed`, `TaskRetrying`, `TaskReassigned`, `TaskDeadLettered`, `TaskTimedOut`, `SlaBreached`, `WaitConditionSet`, `WaitConditionSatisfied`, `WaitTimedOut`, `WorkerBlacklisted`, `ConfigUpdated`, `QueueHeld`, `QueueReleased`. Naming: the struct name is PascalCase (`TaskCreated`), the short name used in this document and in the API is camelCase (`taskCreated`), `te_events` stores its enum discriminant (`event_type_code`), and the GTS type-name segment is its snake_case form (`…cf.core.tasks.task_created.v1~`). Each event's `type` is a Task-Engine **derived event type** of the Event Broker base event type — `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` (e.g. `…cf.core.tasks.task_claimed.v1~`) — registered in `types_registry` at startup. Each type narrows `data` to its payload contract and fixes its traits: `topic` (`gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`), `partition_key` (`/subject`), and `allowed_subject_types`; see [`schemas/types/`](./schemas/types/). The Task Engine does **not** define an event/topic base type of its own — these derive from the Event Broker base types. Each emitted event also carries a **stable unique event ID** (the `te_events.id` assigned in the same transaction) and `subject = task_id` with `subject_type` = the task's GTS type (task-scoped events allow any type derived from `gts.cf.core.tasks.task.v1~`). Queue-scoped events (`ConfigUpdated` — one per affected queue per config save, see §3.3 `/admin/config` — `WorkerBlacklisted`, `QueueHeld`, and `QueueReleased`) use the queue ID as `subject` and the queue type `gts.cf.core.tasks.queue.v1~` as `subject_type`; `WorkerBlacklisted` carries the worker identity in `data.worker`. `TaskReassigned`, `WorkerBlacklisted`, and `ConfigUpdated` back the "MUST be recorded in the event history" requirements in PRD §5.6 and §5.2. `TaskProgressed` is emitted only by the Progress Cache flush (§3.2 Progress Cache). Task-scoped events also carry the task's current `queue` and, when a subject's API or worker call caused the event, that subject as `actor` (absent for engine-caused events such as timeouts and cascades), so consumers can route and audit without reading the task back. Published events never carry a task error's `message` or `context`, because they are free text that may echo payload data (PRD §6.1 Data Protection); `taskFailed` and `taskRetrying` carry only `domain`, `code`, `fault`, and `retryable`. Task-scoped event payloads carry the task's `resource_refs` (PRD §5.1 Resource References) so consumers can route per resource without a read-back. Consumers dedup on the stable event ID (at-least-once delivery); wait-condition resolution is idempotent so a duplicate event cannot satisfy a wait twice
+- Lifecycle events are `TypedEvent` structs covering the full PRD §5.10 event-type set: `TaskCreated`, `TaskQueued`, `TaskClaimed`, `TaskStarted`, `TaskCompleted`, `TaskFailed`, `TaskCancelRequested`, `TaskCancelled`, `TaskPaused`, `TaskUnpaused`, `TaskCheckpointed`, `TaskProgressed`, `TaskWaiting`, `TaskResumed`, `TaskRetrying`, `TaskReassigned`, `TaskDeadLettered`, `TaskTimedOut`, `SlaBreached`, `WaitConditionSet`, `WaitConditionSatisfied`, `WaitTimedOut`, `WorkerBlacklisted`, `ConfigUpdated`, `QueueHeld`, `QueueReleased`. Naming: the struct name is PascalCase (`TaskCreated`), the short name used in this document and in the API is camelCase (`taskCreated`), `te_events` stores its enum discriminant (`event_type_code`), and the GTS type-name segment is its snake_case form (`…cf.core.tasks.task_created.v1~`). Each event's `type` is a Task-Engine **derived event type** of the Event Broker base event type — `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` (e.g. `…cf.core.tasks.task_claimed.v1~`) — registered in `types_registry` at startup. Each type narrows `data` to its payload contract and fixes its traits: `topic` (`gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`), `partition_key` (`/subject`), and `allowed_subject_types`; see [`schemas/types/`](./schemas/types/). The Task Engine does **not** define an event/topic base type of its own — these derive from the Event Broker base types. Each emitted event also carries a **stable unique event ID** (the `te_events.id` assigned in the same transaction) and `subject = task_id` with `subject_type` = the task's GTS type (task-scoped events allow any type derived from `gts.cf.core.tasks.task.v1~`). Queue-scoped events (`ConfigUpdated` — one per affected queue per config save, see §3.3 `/admin/config` — `WorkerBlacklisted`, `QueueHeld`, and `QueueReleased`) use the queue ID as `subject` and the queue type `gts.cf.core.tasks.queue.v1~` as `subject_type`; `WorkerBlacklisted` carries the worker identity in `data.worker`. `TaskReassigned`, `WorkerBlacklisted`, and `ConfigUpdated` back the "MUST be recorded in the event history" requirements in PRD §5.6 and §5.2. `TaskProgressed` is emitted only by the Progress Cache flush (§3.2 Progress Cache). Task-scoped events also carry the task's current `queue` and, when a subject's API or worker call caused the event, that subject as `actor` (absent for engine-caused events such as timeouts and cascades), so consumers can route and audit without reading the task back. Published events never carry a task error's `message` or `context`, because they are free text that may echo payload data (PRD §6.1 Data Protection); `taskFailed` and `taskRetrying` carry only `domain`, `code`, `fault`, and `retryable`. Task-scoped event payloads carry the task's `resource_refs` (PRD §5.1 Resource References) so consumers can route per resource without a read-back. Consumers dedup on the stable event ID (at-least-once delivery); wait-condition resolution is idempotent so a duplicate event cannot satisfy a wait twice
 - **One producer and outbox per task domain** (§3.8), since an event can commit with its state change only in the task's own database. At startup, in each domain database, `event_producer.rs` runs the SDK producer-registration and toolkit-db outbox migrations, builds a `DbProducer` (`EventBrokerApi` from `ClientHub`, `DbDeduplication::managed(ProducerMode::Monotonic)`, identity `task-engine/<domain>`) and binds a `ProducerOutboxQueue` named `<outbox_queue>-<domain>`
 - Domain services **enqueue** each event in the state-change transaction on the task's domain producer: `producers[domain].enqueue(&txn, TaskClaimed { .. })`. The SDK does not call the broker while the txn is open. `ConfigUpdated` uses the `default` domain (home of `te_runtime_config`); `WorkerBlacklisted` uses the queue's domain. Per-task order holds, because a task never changes domain; queue-scoped events from different domains have no mutual order
 - The SDK owns delivery, idempotent-producer dedup, `(topic, broker_partition)` → outbox-partition mapping (per-task ordering via subject), leasing, backoff, retries, dead-lettering, and vacuum. All backend-specific claiming (`SKIP LOCKED` / single-writer) lives inside the SDK / `toolkit-db`, not the Task Engine
@@ -989,6 +1008,7 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
 | `claim` | Claim tasks and drive the execution path (every lease-fenced call except the heartbeat) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
 | `cancel` | Cancel tasks (single and bulk) | `/tasks/{id}/cancel`, `/tasks/bulk/cancel` |
+| `pause` | Pause and resume a task; grants nothing else. Policies give it to the task's creator or owner subject (constraint on `created_by` / `owner_id`) and to tenant administrators (§3.1 Task pause) | `/tasks/{id}/pause`, `/tasks/{id}/resume` |
 | `admin` | Administrative operations on tasks | DLQ inspection and re-enqueue, reassignment, bulk reprioritize/retry/move |
 | `read` (queue resource) | Read queues | `GET /queues`, `GET /queues/{id}` |
 | `configure` (queue resource) | Change queue runtime configuration | `POST /admin/config`, `GET /admin/config/{version}` |
@@ -1006,7 +1026,7 @@ See [ADR-0016](ADR/0016-authorization-model.md) and PRD §5.11.
 | Operation | `resource.type` | `resource.id` | `resource.properties` |
 |---|---|---|---|
 | Create | the task's concrete type | — | `owner_tenant_id`, `type_id`, `queue_id`, `owner_id` |
-| One existing task (read, change, cancel, single worker call) | the task's concrete type | task ID | the same, from the task |
+| One existing task (read, change, cancel, pause, single worker call) | the task's concrete type | task ID | the same, from the task, plus `created_by` |
 | Search, list, claim, bulk | `gts.cf.core.tasks.task.v1~` | — | — |
 | One queue (read, configure) | `gts.cf.core.tasks.queue.v1~` | queue ID | `owner_tenant_id` = root tenant (queues are platform-owned) |
 
@@ -1086,6 +1106,8 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/complete` | Complete with result | `claim` |
 | `POST` | `/tasks/{id}/release` | **Voluntary release** (PRD §5.6): give the task back without failing it. Body: `lease_token`, optional `delay_secs`, optional `checkpoint`. No retry-budget or blacklist effect | `claim` |
 | `POST` | `/tasks/{id}/cancel` | Cancel task | `cancel` |
+| `POST` | `/tasks/{id}/pause` | Pause the task and its unfinished descendants (body: optional `reason`); idempotent (§3.1 Task pause) | `pause` |
+| `POST` | `/tasks/{id}/resume` | Resume a paused task and its descendants; idempotent | `pause` |
 | `POST` | `/tasks/{id}/reassign` | Hand a `claimed`/`running` task to another identity (body `subject_id`, `worker_id`); fences the old holder (§3.1). Returns the task, **never** a lease token | `admin` |
 | `POST` | `/tasks/{id}/accept` | New assignee takes over a reassigned task (body `worker_id`, optional `session_id`) and gets a lease in its session; anyone else → `404` | `claim` |
 | `PATCH` | `/tasks/{id}/tags` | Add, change, or remove tags on an existing task. Takes `set` (tags to add or replace) and `remove` (tag keys to delete). Fails if the same key appears in both `set` and `remove`. Any key not listed is left unchanged. Returns the updated task | `update` |
@@ -1326,8 +1348,8 @@ sequenceDiagram
     loop Heartbeat (one session row — no task rows, no timer rows)
         W->>TE: POST /tasks/heartbeat {session_id, leases: [{task_id, lease_token}]}
         TE->>DB: UPDATE te_worker_sessions SET lease_until=NOW()+lease_secs WHERE session_id=? AND worker_subject=ctx.subject AND status=active
-        TE->>DB: SELECT lease_token, assignee_subject, session_id, state, cancel_requested FROM te_task_state WHERE task_id IN (…)
-        TE-->>W: 200 OK {per task: ok + cancel_requested | LEASE_LOST}
+        TE->>DB: SELECT lease_token, assignee_subject, session_id, state, cancel_requested, paused_at FROM te_task_state WHERE task_id IN (…)
+        TE-->>W: 200 OK {per task: ok + cancel_requested + pause_requested | LEASE_LOST}
     end
     Note over TE,DB: sessionScan finds lease_until<NOW() → session expired → its tasks requeued (liveness failure)
 
@@ -1508,8 +1530,9 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `urgency_code` | TINYINT / SMALLINT | `Urgency` discriminant (`critical` = 0, `normal` = 1, so ascending order serves `critical` first); default `normal`; **authoritative** |
 | `priority` | INT | **Authoritative** current priority (mutable via priority aging / `/tasks/bulk/reprioritize`); lower = higher priority; tenant-local (PRD §5.2) |
 | `created_at` | TIMESTAMP | Denormalized from te_tasks for covering claim dispatch order (this table is not partitioned) |
-| `state_code` | TINYINT / SMALLINT | Indexed stable `TaskState` enum discriminant; one of the 10 states |
+| `state_code` | TINYINT / SMALLINT | Indexed stable `TaskState` enum discriminant; one of the 11 states |
 | `cancel_requested` | BOOLEAN | Default false |
+| `paused_at`, `paused_by`, `pause_reason` | TIMESTAMP, UUID, VARCHAR(256) (all nullable) | Set while the task is paused (§3.1 Task pause); `paused_at IS NOT NULL` is the flag |
 | `attempt` | INT | Default 0; counts claims (incremented on claim). Not used for retry budgeting |
 | `retry_count` | INT | Default 0; explicit retryable failures consumed against `max_retries` (PRD §5.8) |
 | `liveness_requeues` | INT | Default 0; lease-expiry / assignment-timeout requeues consumed against `max_liveness_requeues` (PRD §5.8) |
@@ -1540,7 +1563,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `type_slot_shard` | SMALLINT (nullable) | Same, for the `type_global` concurrency row |
 | `tenant_queue_slot_shard` | SMALLINT (nullable) | Same, for the `queue_tenant` concurrency row |
 | `tenant_type_slot_shard` | SMALLINT (nullable) | Same, for the `type_tenant` concurrency row |
-| `backlog_shard` | SMALLINT (nullable) | Shard of the per-tenant backlog row this task occupies: `queue_tenant` while `queued`, `tenant_deferred` while `scheduled` / `blocked` / `waiting`; `NULL` otherwise. A task is in one set at a time, so one column is enough |
+| `backlog_shard` | SMALLINT (nullable) | Shard of the per-tenant backlog row this task occupies: `queue_tenant` while `queued`, `tenant_deferred` while `scheduled` / `blocked` / `waiting` / `paused`; `NULL` otherwise. A task is in one set at a time, so one column is enough |
 | `updated_at` | TIMESTAMP | |
 
 **Indexes**:
@@ -1656,7 +1679,7 @@ BEGIN
   n = count(live tasks charged to this row)           # 2. then count, in a NEW statement, from te_task_state
         # concurrency: state IN (claimed, running) AND <scope> [AND <x>_slot_shard = shard]
         # queue_tenant: state = queued AND <tenant, queue> AND backlog_shard = shard
-        # tenant_deferred: state IN (scheduled, blocked, waiting) AND <tenant> AND backlog_shard = shard
+        # tenant_deferred: state IN (scheduled, blocked, waiting, paused) AND <tenant> AND backlog_shard = shard
         # tenant_wait_counters: pending event conditions of the dimension
   if n != c.used:
     UPDATE counter SET used = n WHERE key = ?          # either direction
@@ -1826,7 +1849,7 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | `status_code` | TINYINT / SMALLINT | Stable `TimerStatus` enum discriminant (`pending`, `claimed`, `completed`) |
 | `claimed_by` | VARCHAR(128) (nullable) | Processing instance identifier |
 | `claim_until` | TIMESTAMP (nullable) | Processing lease deadline |
-| `cascade_kind` | TINYINT / SMALLINT (nullable) | `cascade` timers only: `children` or `successors` (§4.6 Cascades) |
+| `cascade_kind` | TINYINT / SMALLINT (nullable) | `cascade` timers only: `children`, `successors`, `pause`, or `unpause` (§4.6 Cascades; §3.1 Task pause) |
 | `cascade_after_task_id` | UUID (nullable) | `cascade` timers only: resume cursor (last processed dependent) |
 | `created_at` | TIMESTAMP | |
 
@@ -2696,7 +2719,7 @@ BEGIN
   #    c) Queue-depth dimensions of the new task's initial state:
   #       queued              -> [queue_tenant (te_tenant_queue_backlog)]
   #                              (queue-wide and domain-wide: sampled ceilings, checked before BEGIN)
-  #       scheduled / blocked -> [tenant_deferred (te_tenant_queue_backlog, queue_id = nil UUID)]
+  #       scheduled / blocked / paused -> [tenant_deferred (te_tenant_queue_backlog, queue_id = nil UUID)]
   #       dimensions with limit 0 have no row and are skipped (Hot-row rules, §3.7)
 
   # 3. Counters, in the canonical order of §3.7, each row once with its NET delta: the superseded task's
@@ -3031,7 +3054,7 @@ The State Transition Table (§3.1) lists only what each terminal row adds to thi
 
 **ID**: `cpt-cf-task-engine-design-cascades`
 
-Parent → children cancellation (PRD §5.9 Parent/Child) and predecessor → successor resolution (PRD §5.9 Dependencies) share one mechanism, so both have the same guarantee: **every dependent is eventually transitioned, exactly once, even across crashes** — never best-effort, and never an unbounded transaction.
+Parent → children cancellation (PRD §5.9 Parent/Child), parent → children pause and resume (§3.1 Task pause), and predecessor → successor resolution (PRD §5.9 Dependencies) share one mechanism, so both have the same guarantee: **every dependent is eventually transitioned, exactly once, even across crashes** — never best-effort, and never an unbounded transaction.
 
 ```
 cascade(source_task, kind):                            # inside the source task's terminal transaction (finalize step 8)
@@ -3126,6 +3149,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-derived-dedup` | §3.2 TaskService; §3.7 `te_dedup`; §4.1 `dedup`; §4.5 Derived dedup / supersession security; §4.6 Task Creation Admission |
 | `cpt-cf-task-engine-fr-task-supersede` | §3.1 State Machine (supersession row); §3.7 `te_supersede_heads`; §4.5; §4.6 Task Creation Admission |
 | `cpt-cf-task-engine-fr-task-cancel` | §3.1 State Machine (cancel transitions); §3.2 TaskService; §4.6 Terminal Transition (`cpt-cf-task-engine-design-terminal-transition`) |
+| `cpt-cf-task-engine-fr-task-pause` | §3.1 State Machine (pause rows), Task pause (`cpt-cf-task-engine-design-task-pause`); §3.3 Authorization Model (`pause`), task endpoints; §3.7 `te_task_state` (`paused_at`); §4.6 Cascades |
 | `cpt-cf-task-engine-fr-tags` | §3.1 Tag entity; §3.2 TaskService (`update_tags`); §3.3 tag mutation endpoint; §3.7 `te_tags` table |
 | `cpt-cf-task-engine-fr-resource-refs` | §3.1 ResourceRef entity; §3.3 Search Parameters (`resource_refs` filter); §3.7 `te_resource_refs`; §3.2 Event Producer (payload); §4.1 `max_resource_refs_per_task`; §3.3 Creator authority (`verified` flag) |
 | `cpt-cf-task-engine-fr-task-checkpoint` | §3.2 TaskService (checkpoint); §3.6 Interactions |
