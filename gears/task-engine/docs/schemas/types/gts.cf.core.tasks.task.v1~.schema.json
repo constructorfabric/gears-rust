@@ -156,6 +156,36 @@
           }
         }
       },
+      "license": {
+        "description": "License requirement (PRD cpt-cf-task-engine-fr-type-license; DESIGN cpt-cf-task-engine-design-type-license). The engine asks the License Resolver, before every create and re-enqueue of a task of this type, whether the resource is granted; not granted rejects the request with 403 LICENSE_FEATURE_REQUIRED, an unavailable resolver with 503. Not checked on claim, retry, resume, or completion. Absent means no license check.",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "resource_type": {
+            "description": "GTS type id of a Resource licensing contract derived from gts.cf.core.lic.res.v1~, registered with the License Resolver; it must admit the subject below.",
+            "type": "string",
+            "x-gts-type-ref": "gts.cf.core.lic.res.v1~"
+          },
+          "resource_id": {
+            "description": "Optional instance id: a well-known name (for example a feature name) or a UUID. Absent asks about the resource type as a whole.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "subject": {
+            "description": "Who must hold the license: 'tenant' (default; the task's owner tenant) or 'creator' (the creating subject in the owner tenant). Gear-mediated types should use 'tenant'.",
+            "type": "string",
+            "enum": [
+              "tenant",
+              "creator"
+            ],
+            "default": "tenant"
+          }
+        },
+        "required": [
+          "resource_type"
+        ]
+      },
       "progress_events": {
         "description": "Progress event mode for tasks of this type (PRD cpt-cf-task-engine-fr-progress-events): 'none' (default), 'milestones' (event only when milestone/current_stage changed), or 'all' (event when any progress dimension changed). Overridable in config by task-type pattern; config override > queue override > this trait > queue registration > global default.",
         "type": "string",

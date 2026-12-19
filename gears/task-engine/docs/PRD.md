@@ -1007,7 +1007,7 @@ The system **MUST** define a GTS base type for task types:
 gts.cf.core.tasks.task.v1~
 ```
 
-Other gears register derived task types with input and output JSON Schemas ([ADR-0015](ADR/0015-gts-hybrid-model.md)). A task type **MAY** declare, as GTS traits: concurrency limits, `dedup` and `supersede` policies (§5.1), progress settings (§5.7), the `authority` mode and creator checks (§5.11 Creator authority), and **type defaults** — `default_queue`, `timeouts`, `retry_policy`, and `retention_days`. A new task type **MUST NOT** need a database migration or an engine release.
+Other gears register derived task types with input and output JSON Schemas ([ADR-0015](ADR/0015-gts-hybrid-model.md)). A task type **MAY** declare, as GTS traits: concurrency limits, `dedup` and `supersede` policies (§5.1), progress settings (§5.7), the `authority` mode and creator checks (§5.11 Creator authority), a `license` requirement (§5.12 Task Type License Requirement), and **type defaults** — `default_queue`, `timeouts`, `retry_policy`, and `retention_days`. A new task type **MUST NOT** need a database migration or an engine release.
 
 **Type defaults resolution**: for each setting the engine uses the first value found: (1) the create request, (2) the task type trait, (3) the queue's effective value (config override, then queue registration). The queue itself comes from the request, then the type's `default_queue`, then the `default` queue. Each timeout resolves on its own, so a request may set one timeout and inherit the rest; a retry policy is taken whole from the first level that has one. `retention_days` follows §5.14.
 
@@ -1046,6 +1046,22 @@ Task types, queues, and entry types are registered by other gears and, where the
 
 - **Rationale**: Extending the engine must not let a registrant switch off its protections, or let one tenant use another tenant's private type.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`, `cpt-cf-task-engine-actor-api-consumer`
+
+#### Task Type License Requirement
+
+- [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-type-license`
+
+A task type **MAY** declare, as a GTS trait, a **license requirement**: the licensed resource that must be granted before a task of that type can be started — typically a feature that is switched on or off per tenant by its license. The engine **MUST** then check it itself, through the platform License Resolver, so the registering gear writes no licensing code and no caller can skip the check.
+
+- **What is checked**: the trait names a Resource licensing contract type (derived from `gts.cf.core.lic.res.v1~`) and, optionally, an instance id — for a feature, its well-known name. Without an instance id the check asks about the resource type as a whole. The engine builds the request only from the type's trait and the task's own data, never from the request body, and sends no other metadata.
+- **Who must hold the license**: `tenant` (default) — the task's owner tenant; or `creator` — the subject that created the task, in the owner tenant. Types created by a gear on a user's behalf (the gear's service subject is the creator) **SHOULD** use `tenant`, or the gear checks the user's license itself before it creates the task.
+- **When**: when work is asked to start — every create (including a child created by a worker, and a create that supersedes another task) and every re-enqueue of a `failed` or `dead_lettered` task (single or bulk retry). It is **not** checked on claim, start, heartbeat, retry, resume, release, or completion: a license that lapses while a task is already admitted does not strand it half-done. Moving or reprioritizing a task does not change its type and is not checked.
+- **Outcome**: not granted → `403` (`permission_denied`, reason `LICENSE_FEATURE_REQUIRED`, naming the resource contract and instance id, which are part of the public type definition), nothing stored. License Resolver unreachable or failing → `503`, nothing stored (fail closed, like an unreachable PDP, §5.11). Authorization (§5.11) runs first, so a caller without `create` never learns which license a type needs.
+- **Bad trait**: a trait whose resource type is unknown, is not derived from `gts.cf.core.lic.res.v1~`, or does not admit the chosen subject makes the type non-creatable (`400`, naming the trait), checked when the engine first resolves the type (§5.12 Task Type and Queue Trust).
+- **Audit**: the task records which license requirement was checked, for whom, and when; the check result is not cached by the engine, so a license switched off applies to the next create at once.
+
+- **Rationale**: Licensed capabilities are often run as background tasks. Checking the license at the one point where all such work enters — creation and re-enqueue — enforces it the same way for every type and every caller, instead of each gear checking it (or forgetting to) before it creates a task. It uses the platform's license contract model, so platform vendors write licensing rules against registered contracts, not against Task Engine internals.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
 
 #### Task State and Result Code Domain Enums
 
@@ -1579,6 +1595,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] A held queue accepts creates, serves no claims, lets claimed and running tasks finish, does not end tasks by queue timeout, and serves claims again after release or at its `until` time
 - [ ] Providing the same input twice from the same subject returns success once stored and changes nothing; a different value or another subject gets `409`; `update` alone cannot provide input
 - [ ] No read response embeds a list longer than its configured cap; a task's complete event history is readable page by page
+- [ ] For a type with a license requirement, a create or re-enqueue whose owner tenant (or creator, with `subject: creator`) is not granted the resource returns `403` `LICENSE_FEATURE_REQUIRED` and stores nothing; with the License Resolver unreachable it returns `503`; claims, retries, and completions of already admitted tasks are not affected; switching the license off applies to the next create
 - [ ] Re-enqueuing a `dead_lettered` or `failed` task resets both retry budgets, clears the old result, restarts the lifetime timeout, and returns `409` if another task now holds its dedup identity
 - [ ] For a `creator_verified` type, a creator who may not perform a checked action on a referenced resource gets `403` and no task is stored, even when the type's workers may perform it; a PDP decision the engine cannot fully evaluate is also refused; references not covered by a check are stored and published with `verified = false`
 - [ ] A tenant-owned type declaring `authority.mode = worker` cannot be created
@@ -1598,6 +1615,7 @@ The engine does not process personal data of its own, but it stores caller ident
 | AuthZ Resolver gear | Authorization decisions and query constraints (through `authz-resolver-sdk`) | p1 |
 | Tenant Resolver gear | Tenant hierarchy, subtree, and barrier rules | p1 |
 | Resource Group Resolver gear | Resource-group hierarchy for group-scoped policies | p2 |
+| License Resolver gear | Answers whether a task type's licensed resource is granted to the owner tenant or the creator (§5.12 Task Type License Requirement), through `PlatformLicenseResolverApi` | p2 |
 | GTS Registry | Registers and resolves task, queue, and entry types and instances; applies registration policy and per-tenant visibility (§5.12 Task Type and Queue Trust) | p1 |
 | Event Broker gear | Receives lifecycle events and delivers inbound events for event waits. The engine publishes as its publishing subject, which needs `produce` grants on its topic, event types, and subject types for every tenant that can own tasks, including tenants behind a barrier (§5.10 Publishing identity). It consumes waitable topics as a separate platform service subject with `consume` grants on them. It keeps running without the broker: events wait in the outbox, but event waits cannot resolve until it is back | p1 |
 | ToolKit DB layer | Database access, connection pools, migrations, and the event outbox | p1 |
@@ -1627,6 +1645,7 @@ The engine does not process personal data of its own, but it stores caller ident
 | One tenant arms many broad event waits | Event matching, and so wake-ups, slow down for every tenant | Per-tenant, per-type, and subject-less condition limits (§5.4 Event Wait Condition) |
 | A worker acts with more rights than the task's creator | Disclosure or change of a resource the creator cannot reach, inside the tenant | Creator checks at creation, `verified` references, `worker` mode only for platform-owned types (§5.11 Creator authority) |
 | The publishing subject lacks a grant, or a barrier blocks it | Lifecycle events missing for some tenants | Dedicated publishing subject with documented grants; history unaffected; alert on refused publishes (§5.10) |
+| License Resolver unavailable | Creates and re-enqueues of types with a license requirement fail (`503`) | Only types that declare a license trait call it; admitted work keeps running; alert on resolver errors (§5.12 Task Type License Requirement) |
 | Links race with a task ending | Successors blocked for ever, orphaned children | Dependencies are fixed at creation (no cycles possible); links lock the linked task (DESIGN §4.6) |
 | Dead-letter queues grow unnoticed | Unbounded storage | DLQ size metrics and alerts; retention applies to dead-lettered tasks |
 | A tenant marks all its work most important | Other tenants starve | Priority is tenant-local; `critical` needs `expedite` (§5.2) |
