@@ -16,7 +16,7 @@ use credstore_sdk::{
 use figment::Figment;
 use figment::providers::Serialized;
 use github_mirror::domain::ports::github::ForceMode;
-use github_mirror::domain::service::{CredentialRef, Service, SyncRequest};
+use github_mirror::domain::service::{Service, SyncRequest};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -347,10 +347,7 @@ async fn execute(
     if let Some((key, token)) = github_token {
         runtime.save_github_token(&ctx, key, token).await?;
     }
-    let credential = github_token.map(|(key, _)| CredentialRef {
-        tenant_id: ctx.subject_tenant_id(),
-        key: key.to_owned(),
-    });
+    let credential = github_token.map(|(key, _)| key.to_owned());
     match command {
         Command::Sync {
             repo,
@@ -371,7 +368,7 @@ async fn execute(
                 &commands::SyncFlags {
                     force: ForceMode::from_flags(force, force_full),
                     max_concurrent,
-                    credential: credential.as_ref(),
+                    credential: credential.as_deref(),
                     since: since.as_deref(),
                     include: include.as_deref(),
                     exclude: exclude.as_deref(),
@@ -423,7 +420,7 @@ async fn execute(
         Command::Status { repo } => commands::status(&service, &ctx, &repo, database_file).await,
         Command::ClearCache { repo } => commands::clear_cache(&service, &ctx, &repo).await,
         Command::CheckRateLimit => {
-            commands::check_rate_limit(&service, &ctx, credential.as_ref()).await
+            commands::check_rate_limit(&service, &ctx, credential.as_deref()).await
         }
     }
 }

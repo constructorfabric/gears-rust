@@ -23064,7 +23064,7 @@
             ]
           },
           "last_session_id": {
-            "description": "The run that last wrote this row.",
+            "description": "The newest sync session the queue accepted for the repository.",
             "type": [
               "string",
               "null"
@@ -59582,15 +59582,6 @@
             "description": "Credential-store key of the GitHub token to sync with; omit to keep the repository's bound credential, or to sync without a token",
             "in": "query",
             "name": "credential_key",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Tenant of `credential_key`; defaults to the caller's own, and no other is accepted",
-            "in": "query",
-            "name": "credential_tenant_id",
             "required": false,
             "schema": {
               "type": "string"

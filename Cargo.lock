@@ -3102,6 +3102,7 @@ dependencies = [
  "cf-gears-toolkit-utils",
  "chrono",
  "flate2",
+ "futures",
  "hex",
  "httpmock",
  "inventory",
@@ -3175,7 +3176,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "uuid",
 ]
 
 [[package]]

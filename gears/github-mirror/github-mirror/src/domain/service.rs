@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
-use authz_resolver_sdk::{EnforcerError, PolicyEnforcer};
 use chrono::{DateTime, Utc};
-pub use github_mirror_sdk::CredentialRef;
 use github_mirror_sdk::{
     Artifact, Branch, CheckRun, Comment, Commit, CommitComment, CommitFile, CommitStatus,
     Contributor, Deployment, Issue, IssueEvent, IssueReaction, IssueTimelineEvent, Label,
@@ -40,16 +39,15 @@ use super::repo::{
     LogicalConversation, MilestoneRecord, MilestoneRepository, PageWindow, PullRequestCommitRecord,
     PullRequestCommitRepository, PullRequestFileRecord, PullRequestFileRepository,
     PullRequestRecord, PullRequestRepository, ReleaseRecord, ReleaseRepository, RepoRecord,
-    RepoRepository, RepoRunStatus, RepoSyncStatusRecord, RepoSyncStatusRepository,
-    ReviewCommentRecord, ReviewCommentRepository, ReviewRecord, ReviewRepository,
-    ReviewThreadRecord, ReviewThreadRepository, SessionStatus, SyncSessionRecord,
+    RepoRepository, RepoRunStatus, ReviewCommentRecord, ReviewCommentRepository, ReviewRecord,
+    ReviewRepository, ReviewThreadRecord, ReviewThreadRepository, SessionStatus, SyncSessionRecord,
     SyncSessionRepository, SyncWatermarkRepository, SyncWriter, TagRecord, TagRepository,
     WorkflowJobRecord, WorkflowJobRepository, WorkflowRepository, WorkflowRunRecord,
     WorkflowRunRepository,
 };
 use super::scope::ScopeConfig;
 use super::sync::conversations::{self, group_conversations};
-use super::sync::mirror_worker::CredentialBinding;
+use super::sync::mirror_worker::JobSession;
 use super::sync::{
     ChangeGate, Family, MirrorWorker, RepoPhaseRunner, RunState, SessionTelemetry, SweepWatermark,
     TaskFailure, TaskKind, Worker,
@@ -88,8 +86,8 @@ const REPO_STATUS_ORDER: &str = "+repository";
 
 /// The current instant as RFC3339 text.
 ///
-/// Session and run-status rows still store their timestamps as text (their
-/// tables predate the typed columns), so they format here; `extracted_at` and
+/// Session rows still store their timestamps as text (their table predates
+/// the typed columns), so they format here; `extracted_at` and
 /// the contributor window are real timestamps and never pass through this.
 fn cursor_keys<'a>(
     query: &'a ODataQuery,
@@ -273,7 +271,42 @@ fn telemetry_json(telemetry: &SessionTelemetry) -> String {
 }
 
 fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// One repository's run status: `complete` when its newest accepted session
+/// completed, else `in_progress`. A complete session newer than `latest`, which
+/// finished while the two were read, is the newest accepted one.
+fn repo_sync_status_view(
+    latest: SyncSessionRecord,
+    last_complete: Option<&SyncSessionRecord>,
+    credential_key: Option<String>,
+) -> RepoSyncStatusView {
+    let latest = match last_complete {
+        Some(complete) if complete.created_at >= latest.created_at => complete.clone(),
+        _ => latest,
+    };
+    let finished = latest.status == SessionStatus::Complete;
+    let repo_id = latest
+        .repo_id
+        .or_else(|| last_complete.and_then(|session| session.repo_id));
+    let last_synced_at = if finished {
+        latest.ended_at.clone()
+    } else {
+        last_complete.and_then(|session| session.ended_at.clone())
+    };
+    RepoSyncStatusView {
+        repo_full_name: latest.repo_full_name,
+        repo_id,
+        status: if finished {
+            RepoRunStatus::Complete
+        } else {
+            RepoRunStatus::InProgress
+        },
+        last_session_id: Some(latest.id),
+        last_synced_at,
+        credential_key,
+    }
 }
 
 /// Release the per-repo sync lock, logging a failed release rather than
@@ -580,6 +613,25 @@ pub struct QueuedSync {
     pub status: SessionStatus,
 }
 
+/// One repository's run status, as `GET /sync-status` lists it, read from
+/// the repository's sync sessions.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSyncStatusView {
+    /// `owner/name`.
+    pub repo_full_name: String,
+    /// GitHub's id of the repository, once a sync has discovered it.
+    pub repo_id: Option<i64>,
+    /// `complete` when the newest accepted session completed, else `in_progress`.
+    pub status: RepoRunStatus,
+    /// The newest accepted session.
+    pub last_session_id: Option<Uuid>,
+    /// When the newest complete session ended.
+    pub last_synced_at: Option<String>,
+    /// The credential key the repository is bound to.
+    pub credential_key: Option<String>,
+}
+
 /// One unit of background work: sync `owner/name` on behalf of `ctx`, and
 /// record the outcome against the session row created at enqueue time.
 ///
@@ -587,7 +639,6 @@ pub struct QueuedSync {
 /// outlives the request that asked for it, and every write it makes is still
 /// tenant-scoped through the same policy enforcer.
 #[domain_model]
-#[derive(Debug)]
 pub struct SyncJob {
     pub session_id: Uuid,
     pub ctx: SecurityContext,
@@ -607,15 +658,28 @@ pub struct SyncJob {
     /// `max_concurrent_tasks` for it.
     pub max_concurrent_tasks: Option<NonZeroUsize>,
     pub access_scope: AccessScope,
-    /// The credential this run reads GitHub with, resolved when the sync was
+    /// The request named `credential_key` itself, so the repository binds to
+    /// it once Discovery reads the repository with it.
+    pub credential_key_is_candidate: bool,
+    /// The client this run reads GitHub with, resolved when the sync was
     /// requested.
-    pub credential: SyncCredential,
+    pub github: Option<Arc<dyn GithubPort>>,
     #[expect(
         dead_code,
         reason = "held for its drop: a job that goes away, run or not, gives its claim back"
     )]
     /// The repository's active-sync claim, released when the job is dropped.
     pub(crate) claim: Option<ClaimRelease>,
+}
+
+impl std::fmt::Debug for SyncJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncJob")
+            .field("session_id", &self.session_id)
+            .field("owner", &self.owner)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Authorization resource type `github_mirror.repo_sync_status` (the mirrored repo sync status).
@@ -696,7 +760,6 @@ pub struct Service {
     check_runs: Arc<dyn CheckRunRepository>,
     issue_timeline: Arc<dyn IssueTimelineRepository>,
     sync_sessions: Arc<dyn SyncSessionRepository>,
-    repo_sync_status: Arc<dyn RepoSyncStatusRepository>,
     sync_writer: Arc<dyn SyncWriter>,
     change_gate: Arc<ChangeGate>,
     sweep_watermark: Arc<SweepWatermark>,
@@ -735,9 +798,10 @@ pub struct SyncRequest {
     pub force: ForceMode,
     pub since: Option<DateTime<Utc>>,
     pub max_concurrent_tasks: Option<NonZeroUsize>,
-    /// The credential the sync reads GitHub with; `None` keeps the one the
-    /// repository is bound to, or reads without a token.
-    pub credential: Option<CredentialRef>,
+    /// Key of the secret in the credential store the sync reads GitHub with;
+    /// `None` keeps the one the repository is bound to, or reads without a
+    /// token.
+    pub credential: Option<String>,
 }
 
 /// One repository of one tenant: what a queued or running sync occupies.
@@ -916,7 +980,6 @@ impl Clone for Service {
             check_runs: Arc::clone(&self.check_runs),
             issue_timeline: Arc::clone(&self.issue_timeline),
             sync_sessions: Arc::clone(&self.sync_sessions),
-            repo_sync_status: Arc::clone(&self.repo_sync_status),
             sync_writer: Arc::clone(&self.sync_writer),
             change_gate: Arc::clone(&self.change_gate),
             sweep_watermark: Arc::clone(&self.sweep_watermark),
@@ -976,7 +1039,6 @@ impl Service {
         check_runs: Arc<dyn CheckRunRepository>,
         issue_timeline: Arc<dyn IssueTimelineRepository>,
         sync_sessions: Arc<dyn SyncSessionRepository>,
-        repo_sync_status: Arc<dyn RepoSyncStatusRepository>,
         active_syncs: Arc<dyn ActiveSyncRepository>,
         sync_writer: Arc<dyn SyncWriter>,
         fingerprints: Arc<dyn EntityFingerprintRepository>,
@@ -1022,7 +1084,6 @@ impl Service {
             check_runs,
             issue_timeline,
             sync_sessions,
-            repo_sync_status,
             sync_writer,
             change_gate: Arc::new(ChangeGate::new(fingerprints)),
             sweep_watermark: Arc::new(SweepWatermark::new(watermark_store)),
@@ -3816,11 +3877,11 @@ impl Service {
     pub async fn rate_limit(
         &self,
         ctx: &SecurityContext,
-        credential: Option<CredentialRef>,
+        credential: Option<String>,
     ) -> Result<Vec<RateLimitQuota>, DomainError> {
         self.sync_access_scope(ctx).await?;
-        let credential = self.named_credential(ctx, credential).await?;
-        self.github_for(Some(&credential)).rate_limit().await
+        let github = self.credential_client(ctx, credential.as_deref()).await?;
+        self.github_for(github.as_ref()).rate_limit().await
     }
 
     /// Hand the service the token the gear cancels on shutdown. Called once,
@@ -3893,45 +3954,10 @@ impl Service {
             .await?)
     }
 
-    /// Scope for this tenant's per-repository run-status rows.
     /// GitHub's id for a mirrored repository, once Discovery has stored it.
     /// A repository not yet mirrored, or a lookup the caller may not make,
-    /// simply leaves the run-status row without an id. An unknown enforcer
+    /// simply leaves the run status without an id. An unknown enforcer
     /// outcome class is an internal failure and stops the write instead.
-    async fn stored_repo_id(
-        &self,
-        ctx: &SecurityContext,
-        repo_full_name: &str,
-    ) -> Result<Option<i64>, DomainError> {
-        let scope = match self
-            .policy_enforcer
-            .access_scope_with(
-                ctx,
-                &REPO_RESOURCE,
-                actions::LIST,
-                None,
-                &AccessRequest::new()
-                    .resource_property(pep_properties::OWNER_TENANT_ID, ctx.subject_tenant_id()),
-            )
-            .await
-        {
-            Ok(scope) => scope,
-            Err(
-                EnforcerError::AccessDenied(_)
-                | EnforcerError::EvaluationFailed(_)
-                | EnforcerError::CompileFailed(_),
-            ) => return Ok(None),
-            Err(unknown) => return Err(unknown.into()),
-        };
-        Ok(self
-            .repo
-            .find_by_full_name(&scope, repo_full_name)
-            .await
-            .ok()
-            .flatten()
-            .map(|repo| repo.id))
-    }
-
     async fn repo_status_scope(
         &self,
         ctx: &SecurityContext,
@@ -3948,74 +3974,6 @@ impl Service {
                 &AccessRequest::new().resource_property(pep_properties::OWNER_TENANT_ID, tenant_id),
             )
             .await?)
-    }
-
-    /// Write the repository's run status, preserving whatever a previous run
-    /// recorded in the fields this transition does not own.
-    async fn mark_repo_complete(
-        &self,
-        ctx: &SecurityContext,
-        repo_full_name: &str,
-        session_id: Uuid,
-    ) -> Result<(), DomainError> {
-        let scope = self.repo_status_scope(ctx, actions::UPSERT).await?;
-        let repo_id = self.stored_repo_id(ctx, repo_full_name).await?;
-        let written = self
-            .repo_sync_status
-            .complete_if_last_session(&scope, repo_full_name, session_id, repo_id, &now_rfc3339())
-            .await?;
-        if !written {
-            tracing::info!(
-                repository = repo_full_name,
-                session_id = %session_id,
-                "a newer sync owns this repository's run status; leaving it as it is"
-            );
-        }
-        Ok(())
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the row's own fields, one per argument, plus the requested credential and scope"
-    )]
-    async fn mark_repo_status_in(
-        &self,
-        scope: &AccessScope,
-        ctx: &SecurityContext,
-        repo_full_name: &str,
-        session_id: Uuid,
-        status: RepoRunStatus,
-        synced_at: Option<String>,
-        credential: &SyncCredential,
-        sync_scope: ScopeConfig,
-    ) -> Result<(), DomainError> {
-        let tenant_id = ctx.subject_tenant_id();
-
-        let previous = self.repo_sync_status.find(scope, repo_full_name).await?;
-        let repo_id = match previous.as_ref().and_then(|p| p.repo_id) {
-            Some(id) => Some(id),
-            None => self.stored_repo_id(ctx, repo_full_name).await?,
-        };
-        let credential_key_pending = credential.pending_key(
-            previous
-                .as_ref()
-                .and_then(|p| p.credential_key_pending.clone()),
-        );
-        let record = RepoSyncStatusRecord {
-            repo_full_name: repo_full_name.to_owned(),
-            repo_id,
-            status,
-            last_session_id: Some(session_id),
-            last_synced_at: synced_at
-                .or_else(|| previous.as_ref().and_then(|p| p.last_synced_at.clone())),
-            credential_key: previous.and_then(|p| p.credential_key),
-            credential_key_pending,
-            scope: Some(sync_scope),
-        };
-        self.repo_sync_status
-            .upsert(scope, tenant_id, record)
-            .await?;
-        Ok(())
     }
 
     /// GitHub's ids for the repositories a cache clear covers, so the pages
@@ -4085,7 +4043,8 @@ impl Service {
         }
     }
 
-    /// The tenant's per-repository run statuses, optionally one status only.
+    /// The tenant's per-repository run statuses, optionally one status only,
+    /// read from each repository's sessions.
     ///
     /// # Errors
     /// `Forbidden`/`Database`/`Internal` as usual.
@@ -4094,20 +4053,45 @@ impl Service {
         ctx: &SecurityContext,
         query: &ODataQuery,
         status: Option<RepoRunStatus>,
-    ) -> Result<Page<RepoSyncStatusRecord>, DomainError> {
+    ) -> Result<Page<RepoSyncStatusView>, DomainError> {
         let scope = self.repo_status_scope(ctx, actions::LIST).await?;
-
         let limit = list_limit(query)?;
-        let after = cursor_keys(query, REPO_STATUS_ORDER, 1)?;
-        let rows = self
-            .repo_sync_status
-            .list(
+        let after = cursor_keys(query, REPO_STATUS_ORDER, 1)?.map(|keys| keys[0].clone());
+        let latest = self
+            .sync_sessions
+            .list_latest_accepted(
                 &scope,
-                status,
-                after.map(|keys| keys[0].as_str()),
+                after.as_deref(),
+                status.map(|status| status == RepoRunStatus::Complete),
                 limit.saturating_add(1),
             )
             .await?;
+        let names: Vec<String> = latest
+            .iter()
+            .map(|session| session.repo_full_name.clone())
+            .collect();
+        let complete: HashMap<String, SyncSessionRecord> = self
+            .sync_sessions
+            .find_latest_complete_of(&scope, &names)
+            .await?
+            .into_iter()
+            .map(|session| (session.repo_full_name.clone(), session))
+            .collect();
+        let mut bound: HashMap<String, Option<String>> = self
+            .sync_sessions
+            .find_latest_bound_of(&scope, &names)
+            .await?
+            .into_iter()
+            .map(|session| (session.repo_full_name, session.credential_key))
+            .collect();
+        let rows: Vec<RepoSyncStatusView> = latest
+            .into_iter()
+            .map(|latest| {
+                let credential_key = bound.remove(&latest.repo_full_name).flatten();
+                let last_complete = complete.get(&latest.repo_full_name);
+                repo_sync_status_view(latest, last_complete, credential_key)
+            })
+            .collect();
 
         keyset_page(rows, limit, |last| {
             encode_cursor(
@@ -4119,32 +4103,25 @@ impl Service {
     }
 
     /// The repositories a resume should re-run: one named slug, or every
-    /// repository the scope can see that is still `in_progress`.
+    /// repository the scope can see whose newest accepted session did not
+    /// complete.
     async fn repos_awaiting_resume(
         &self,
         ctx: &SecurityContext,
         only: Option<&str>,
-    ) -> Result<Vec<RepoSyncStatusRecord>, DomainError> {
+    ) -> Result<Vec<String>, DomainError> {
+        if let Some(slug) = only {
+            return Ok(vec![slug.to_owned()]);
+        }
         let scope = self.repo_status_scope(ctx, actions::LIST).await?;
-
-        let Some(slug) = only else {
-            return self
-                .repo_sync_status
-                .list(
-                    &scope,
-                    Some(RepoRunStatus::InProgress),
-                    None,
-                    u64::try_from(RESUME_LIMIT).unwrap_or(u64::MAX),
-                )
-                .await;
-        };
-
+        let limit = u64::try_from(RESUME_LIMIT).unwrap_or(u64::MAX);
         Ok(self
-            .repo_sync_status
-            .find(&scope, slug)
+            .sync_sessions
+            .list_latest_accepted(&scope, None, Some(false), limit)
             .await?
-            .filter(|r| r.status == RepoRunStatus::InProgress)
-            .map_or_else(Vec::new, |r| vec![r]))
+            .into_iter()
+            .map(|session| session.repo_full_name)
+            .collect())
     }
 
     /// Re-run every repository this tenant still has marked `in_progress`.
@@ -4155,9 +4132,11 @@ impl Service {
     /// GitHub answer `304` for a page that has not changed, and a stored
     /// fingerprint keeps an unchanged entity from being fetched again.
     ///
-    /// Resume takes no per-run scope: `ALGORITHMS.md` §8 has it resolve scope
-    /// from configuration only, so a resumed run collects whatever the gear
-    /// is configured to collect.
+    /// Each repository resumes on the terms of its newest accepted session:
+    /// its stored scope, its `since`, and its `credential_key` while that is
+    /// still a candidate. A run started with a narrow scope keeps that scope
+    /// after a configuration change. A session written before those columns
+    /// existed resumes with the current configured scope and no `since`.
     ///
     /// `only` narrows the operation to one `owner/name` slug, matching the
     /// documented CLI's `resume <ORG/REPO>`. A repository that is not
@@ -4182,30 +4161,22 @@ impl Service {
         let scopes = self.enqueue_scopes(ctx).await?;
 
         let mut outcome = ResumeOutcome::default();
-        for repo in pending {
-            let Some((owner, name)) = repo.repo_full_name.split_once('/') else {
-                tracing::warn!(
-                    repository = %repo.repo_full_name,
-                    "run-status row has no owner/name slug; skipping"
-                );
-                continue;
-            };
+        for repo_full_name in pending {
             match self
-                .enqueue_sync_scoped(
-                    ctx, &scopes, owner, name, repo.scope, force, None, None, true,
-                )
+                .resume_repository(ctx, &scopes, &repo_full_name, force)
                 .await
             {
-                Ok(queued) => outcome.session_ids.push(queued.session_id),
+                Ok(Some(queued)) => outcome.session_ids.push(queued.session_id),
+                Ok(None) => {}
                 Err(e) if only.is_some() => return Err(e),
                 Err(e) => {
                     tracing::warn!(
-                        repository = %repo.repo_full_name,
+                        repository = %repo_full_name,
                         error = %e,
                         "could not queue a resume for this repository"
                     );
                     outcome.refused.push(RefusedResume {
-                        repository: repo.repo_full_name,
+                        repository: repo_full_name,
                         error: e,
                     });
                 }
@@ -4213,6 +4184,48 @@ impl Service {
         }
 
         Ok(outcome)
+    }
+
+    /// Queue a resume of `repo_full_name` on the terms of its newest accepted
+    /// session: its scope, its `since`, and its key while that is still a
+    /// candidate. `None` when that session completed, or there is none.
+    async fn resume_repository(
+        &self,
+        ctx: &SecurityContext,
+        scopes: &EnqueueScopes,
+        repo_full_name: &str,
+        force: ForceMode,
+    ) -> Result<Option<QueuedSync>, DomainError> {
+        let Some((owner, name)) = repo_full_name.split_once('/') else {
+            tracing::warn!(
+                repository = %repo_full_name,
+                "repository has no owner/name slug; skipping"
+            );
+            return Ok(None);
+        };
+        let Some(session) = self
+            .sync_sessions
+            .find_latest_accepted(&scopes.session, repo_full_name)
+            .await?
+            .filter(|session| session.status != SessionStatus::Complete)
+        else {
+            return Ok(None);
+        };
+        let credential = session
+            .credential_key
+            .filter(|_| session.credential_key_is_candidate);
+        self.enqueue_sync_scoped(
+            ctx,
+            scopes,
+            owner,
+            name,
+            session.scope,
+            force,
+            session.since,
+            credential,
+        )
+        .await
+        .map(Some)
     }
 
     /// Record a sync request and hand it to the background worker.
@@ -4285,7 +4298,6 @@ impl Service {
             request.force,
             request.since,
             request.credential,
-            false,
         )
         .await
     }
@@ -4317,12 +4329,11 @@ impl Service {
         sync_scope: Option<ScopeConfig>,
         force: ForceMode,
         since: Option<DateTime<Utc>>,
-        credential: Option<CredentialRef>,
-        resume: bool,
+        credential: Option<String>,
     ) -> Result<QueuedSync, DomainError> {
         let (job, session) = match self
             .prepare_sync(
-                ctx, scopes, owner, name, sync_scope, force, since, credential, resume,
+                ctx, scopes, owner, name, sync_scope, force, since, credential,
             )
             .await?
         {
@@ -4429,7 +4440,6 @@ impl Service {
                 request.force,
                 request.since,
                 request.credential,
-                false,
             )
             .await?
         {
@@ -4460,8 +4470,7 @@ impl Service {
         sync_scope: Option<ScopeConfig>,
         force: ForceMode,
         since: Option<DateTime<Utc>>,
-        credential: Option<CredentialRef>,
-        resume: bool,
+        credential: Option<String>,
     ) -> Result<PreparedSync, DomainError> {
         let sync_scope = sync_scope.unwrap_or(self.config.scope);
         sync_scope.validate()?;
@@ -4470,12 +4479,14 @@ impl Service {
         let key = (tenant_id, format!("{owner}/{name}"));
         // Read before anything is claimed or written: a credential the
         // caller cannot use is refused here, with no session left behind.
-        let credential = self
-            .sync_credential(ctx, scopes, &key.1, credential, resume)
+        let credential_key_is_candidate = credential.is_some();
+        let credential_key = self.sync_credential_key(scopes, &key.1, credential).await?;
+        let github = self
+            .credential_client(ctx, credential_key.as_deref())
             .await?;
         let id = Uuid::new_v4();
         let now = now_rfc3339();
-        let session = SyncSessionRecord {
+        let mut session = SyncSessionRecord {
             id,
             repo_full_name: format!("{owner}/{name}"),
             repo_id: None,
@@ -4488,6 +4499,10 @@ impl Service {
             started_at: None,
             ended_at: None,
             updated_at: Some(now.clone()),
+            scope: Some(sync_scope),
+            since,
+            credential_key: credential_key.clone(),
+            credential_key_is_candidate,
         };
         self.release_lock_left_by_a_dead_run(scopes, tenant_id, &key.1)
             .await;
@@ -4507,7 +4522,7 @@ impl Service {
                 owner_id: self.instance_id,
                 scope: sync_scope,
                 since,
-                credential_key: credential.key().map(ToOwned::to_owned),
+                credential_key,
                 updated_at: now,
             };
             if let Some(running) = self.take_active_sync(scopes, tenant_id, &active).await? {
@@ -4520,20 +4535,19 @@ impl Service {
             let claim = ClaimRelease {
                 active_syncs: Arc::clone(&self.active_syncs),
                 scope: scopes.repo_status.clone(),
-                repo_full_name: key.1,
+                repo_full_name: key.1.clone(),
                 session_id: id,
             };
-            self.mark_repo_status_in(
-                &scopes.repo_status,
-                ctx,
-                &session.repo_full_name,
-                id,
-                RepoRunStatus::InProgress,
-                None,
-                &credential,
-                sync_scope,
-            )
-            .await?;
+            if !credential_key_is_candidate
+                && self.sync_credential_key(scopes, &key.1, None).await? != session.credential_key
+            {
+                return Err(DomainError::Conflict(format!(
+                    "the credential bound to {} changed while this request was read; try again",
+                    key.1
+                )));
+            }
+            session.created_at = now_rfc3339();
+            session.updated_at = Some(session.created_at.clone());
             self.sync_sessions
                 .upsert(scope, tenant_id, session.clone())
                 .await?;
@@ -4551,7 +4565,8 @@ impl Service {
             telemetry_file: None,
             max_concurrent_tasks: None,
             access_scope: scopes.sync.clone(),
-            credential,
+            credential_key_is_candidate,
+            github,
             claim: Some(claim),
         };
         Ok(PreparedSync::Claimed {
@@ -4682,7 +4697,8 @@ impl Service {
             .find_by_id(&job.access_scope, job.session_id)
             .await
         {
-            Ok(Some(session)) if session.status == SessionStatus::Queued => {
+            Ok(Some(mut session)) if session.status == SessionStatus::Queued => {
+                session.started_at = Some(now_rfc3339());
                 self.fail_session(&job.access_scope, tenant_id, session, error.public_text())
                     .await;
             }
@@ -4910,7 +4926,6 @@ impl Service {
             .await;
         self.telemetry_sink.flush().await;
 
-        let completed = outcome.is_ok();
         match &outcome {
             Ok(summary) => {
                 session.status = SessionStatus::Complete;
@@ -4939,19 +4954,9 @@ impl Service {
         session.telemetry_json = Some(telemetry_json(&telemetry));
         session.ended_at = Some(now_rfc3339());
         session.updated_at.clone_from(&session.ended_at);
-        let repo_full_name = session.repo_full_name.clone();
         if !self.finish_session_with_retry(&scope, &session).await? {
             report_session_closed_meanwhile(job.session_id);
-            return Ok(outcome);
         }
-
-        // A run that failed leaves the repository `in_progress` on purpose:
-        // that is the marker the resume operation looks for (PRD §5.2).
-        if completed {
-            self.mark_repo_complete(&job.ctx, &repo_full_name, job.session_id)
-                .await?;
-        }
-
         Ok(outcome)
     }
 
@@ -5035,7 +5040,9 @@ impl Service {
                 &options,
                 progress,
                 cancel,
-                Some(&job.credential),
+                Some(job.session_id),
+                job.credential_key_is_candidate,
+                job.github.as_ref(),
             )
             .await;
 
@@ -5149,38 +5156,23 @@ impl Service {
     /// has nothing left to clean it, and every later request for that
     /// repository would answer 409 with nothing running. A new request is the
     /// next moment anyone asks about that repository, so the check belongs
-    /// here: the run-status row still names the session that took the lock,
-    /// because a request writes its own session into that row only further
-    /// down.
+    /// here: the newest session the queue accepted is still the one that took
+    /// the lock, because a request writes its own session only further down.
     ///
-    /// Best effort throughout. A row that is not there, a status that is not
-    /// `in_progress`, a session that is not `in_progress` or `interrupted`
-    /// (a `queued` one never took the lock, a `failed` or `complete` one
-    /// already gave it back), or a read that fails leaves the marker alone,
-    /// and the request goes on to take the lock or to answer 409 exactly as
-    /// before.
+    /// Best effort throughout. A session that is not there, one that is not
+    /// `in_progress` or `interrupted` (a `queued` one never took the lock, a
+    /// `failed` or `complete` one already gave it back), or a read that fails
+    /// leaves the marker alone, and the request goes on to take the lock or to
+    /// answer 409 exactly as before.
     async fn release_lock_left_by_a_dead_run(
         &self,
         scopes: &EnqueueScopes,
         tenant_id: Uuid,
         repo_full_name: &str,
     ) {
-        let Ok(Some(status)) = self
-            .repo_sync_status
-            .find(&scopes.repo_status, repo_full_name)
-            .await
-        else {
-            return;
-        };
-        if status.status != RepoRunStatus::InProgress {
-            return;
-        }
-        let Some(session_id) = status.last_session_id else {
-            return;
-        };
         let Ok(Some(session)) = self
             .sync_sessions
-            .find_by_id(&scopes.session, session_id)
+            .find_latest_accepted(&scopes.session, repo_full_name)
             .await
         else {
             return;
@@ -5297,13 +5289,17 @@ impl Service {
             access_scope: self.sync_access_scope(ctx).await?,
             ..options.clone()
         };
-        self.sync_repository_scoped(ctx, owner, name, &options, progress, cancel, None)
-            .await
+        self.sync_repository_scoped(
+            ctx, owner, name, &options, progress, cancel, None, false, None,
+        )
+        .await
     }
 
-    /// `credential` is the job's: the client it reads with, and the binding
-    /// written once Discovery has read the repository with it. `None` reads
-    /// with the service's own client and leaves the binding alone.
+    /// `session_id`, `credential_key_is_candidate` and `github` are the job's:
+    /// the client it reads with, and the session Discovery stores the
+    /// repository id on and binds a candidate key to once it has read the
+    /// repository with it. `None` reads with the service's own client and
+    /// leaves the session alone.
     #[allow(
         clippy::too_many_arguments,
         reason = "the run's own inputs, as `sync_repository` takes them, plus the credential"
@@ -5316,7 +5312,9 @@ impl Service {
         options: &FetchOptions,
         progress: &SyncProgress,
         cancel: &CancellationToken,
-        credential: Option<&SyncCredential>,
+        session_id: Option<Uuid>,
+        credential_key_is_candidate: bool,
+        github: Option<&Arc<dyn GithubPort>>,
     ) -> Result<SyncSummary, DomainError> {
         // Checked here and not only in the REST handler: the tests call this
         // directly, and `owner`/`name` reach a log line below, where a newline
@@ -5364,9 +5362,12 @@ impl Service {
                 ..options.clone()
             },
         ));
-        let outcome = match self.credential_binding(ctx, credential).await {
-            Ok(binding) => {
-                self.run_phases(&run, self.github_for(credential), binding, progress, cancel)
+        let outcome = match self
+            .job_session(ctx, session_id, credential_key_is_candidate)
+            .await
+        {
+            Ok(session) => {
+                self.run_phases(&run, self.github_for(github), session, progress, cancel)
                     .await
             }
             Err(e) => Err(e),
@@ -5459,7 +5460,7 @@ impl Service {
         &self,
         run: &Arc<RunState>,
         github: Arc<dyn GithubPort>,
-        binding: Option<CredentialBinding>,
+        session: Option<JobSession>,
         progress: &SyncProgress,
         cancel: &CancellationToken,
     ) -> Result<SyncSummary, DomainError> {
@@ -5478,7 +5479,7 @@ impl Service {
                 Arc::clone(run),
                 self.config.scope,
             )
-            .with_credential_binding(binding),
+            .with_job_session(session),
         );
         let runner = RepoPhaseRunner::new(
             vec![worker],
@@ -5545,12 +5546,17 @@ impl Service {
             return Err(DomainError::internal(message));
         }
 
-        for family in Family::SWEPT {
+        for family in [Family::Issues, Family::PullRequests] {
             if let Some(end) = run.swept_end(family) {
                 self.sweep_watermark
                     .promote(&run.scope, run.tenant_id, run.repo_id()?, family, end)
                     .await?;
             }
+        }
+        if let Some(end) = run.commit_swept_end() {
+            self.sweep_watermark
+                .promote_commits(&run.scope, run.tenant_id, run.repo_id()?, end)
+                .await?;
         }
 
         let stale_rows_deleted = self
@@ -5579,7 +5585,6 @@ impl Service {
 
 #[path = "service_credential.rs"]
 mod credential;
-pub use credential::SyncCredential;
 
 #[cfg(test)]
 #[path = "service_tests.rs"]

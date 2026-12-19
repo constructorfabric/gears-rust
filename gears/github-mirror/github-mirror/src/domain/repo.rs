@@ -1643,70 +1643,6 @@ impl RepoRunStatus {
     }
 }
 
-#[domain_model]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoSyncStatusRecord {
-    pub repo_full_name: String,
-    pub repo_id: Option<i64>,
-    pub status: RepoRunStatus,
-    pub last_session_id: Option<Uuid>,
-    pub last_synced_at: Option<String>,
-    /// The credential-store key of the credential that last read the
-    /// repository; `None` when no credential read it. Its tenant is the row's.
-    pub credential_key: Option<String>,
-    /// The candidate: the credential-store key a sync named, saved when it is
-    /// accepted and cleared once Discovery binds it; a resume tests it before
-    /// `credential_key` (gears-rust#6210).
-    pub credential_key_pending: Option<String>,
-    pub scope: Option<ScopeConfig>,
-}
-
-#[async_trait]
-pub trait RepoSyncStatusRepository: Send + Sync {
-    async fn upsert(
-        &self,
-        scope: &AccessScope,
-        tenant_id: Uuid,
-        record: RepoSyncStatusRecord,
-    ) -> Result<RepoSyncStatusRecord, DomainError>;
-
-    async fn find(
-        &self,
-        scope: &AccessScope,
-        repo_full_name: &str,
-    ) -> Result<Option<RepoSyncStatusRecord>, DomainError>;
-
-    async fn complete_if_last_session(
-        &self,
-        scope: &AccessScope,
-        repo_full_name: &str,
-        session_id: Uuid,
-        repo_id: Option<i64>,
-        synced_at: &str,
-    ) -> Result<bool, DomainError>;
-
-    /// Bind the repository to the candidate `credential_key` that read it and
-    /// clear the candidate, in one update of a row whose
-    /// `credential_key_pending` is still `credential_key`. `false` when no
-    /// row changed, so nothing was bound.
-    async fn save_credential_key(
-        &self,
-        scope: &AccessScope,
-        repo_full_name: &str,
-        credential_key: &str,
-    ) -> Result<bool, DomainError>;
-
-    /// Every repository the scope can see in slug order, optionally narrowed
-    /// to one status, starting after the slug `after` when a page continues.
-    async fn list(
-        &self,
-        scope: &AccessScope,
-        status: Option<RepoRunStatus>,
-        after: Option<&str>,
-        limit: u64,
-    ) -> Result<Vec<RepoSyncStatusRecord>, DomainError>;
-}
-
 /// Durable face of one sync run. Unlike the mirrored records above, this is
 /// the gear's own vocabulary — GitHub knows nothing about sessions.
 ///
@@ -1751,6 +1687,16 @@ pub struct SyncSessionRecord {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub updated_at: Option<String>,
+    /// The scope the session ran with, so a resume runs on the same terms.
+    /// `None` for a session written before the column existed.
+    pub scope: Option<ScopeConfig>,
+    /// The request's `since`, kept for a resume.
+    pub since: Option<DateTime<Utc>>,
+    /// The credential key the session read GitHub with.
+    pub credential_key: Option<String>,
+    /// `credential_key` was named by the request and is not bound yet: it
+    /// becomes the repository's binding once Discovery succeeds with it.
+    pub credential_key_is_candidate: bool,
 }
 
 #[async_trait]
@@ -1767,6 +1713,65 @@ pub trait SyncSessionRepository: Send + Sync {
         scope: &AccessScope,
         id: Uuid,
     ) -> Result<Option<SyncSessionRecord>, DomainError>;
+
+    /// The newest session of `repo_full_name` the queue accepted: any but a
+    /// `failed` session that never started.
+    async fn find_latest_accepted(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+    ) -> Result<Option<SyncSessionRecord>, DomainError>;
+
+    /// The newest accepted session of each repository the scope can see, in
+    /// slug order after `after`, at most `limit`. `completed` keeps only the
+    /// repositories whose newest accepted session did (`Some(true)`) or did
+    /// not (`Some(false)`) complete.
+    async fn list_latest_accepted(
+        &self,
+        scope: &AccessScope,
+        after: Option<&str>,
+        completed: Option<bool>,
+        limit: u64,
+    ) -> Result<Vec<SyncSessionRecord>, DomainError>;
+
+    /// The newest complete session of each of `repo_full_names` that has one.
+    async fn find_latest_complete_of(
+        &self,
+        scope: &AccessScope,
+        repo_full_names: &[String],
+    ) -> Result<Vec<SyncSessionRecord>, DomainError>;
+
+    /// The newest session whose `credential_key` is not a candidate: its key
+    /// is the one the repository is bound to.
+    async fn find_latest_bound(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+    ) -> Result<Option<SyncSessionRecord>, DomainError>;
+
+    /// The newest bound session of each of `repo_full_names` that has one.
+    async fn find_latest_bound_of(
+        &self,
+        scope: &AccessScope,
+        repo_full_names: &[String],
+    ) -> Result<Vec<SyncSessionRecord>, DomainError>;
+
+    /// Bind the repository to the session's `credential_key`: it stops
+    /// being a candidate. `false` when no session row changed.
+    async fn bind_credential_key(
+        &self,
+        scope: &AccessScope,
+        session_id: Uuid,
+    ) -> Result<bool, DomainError>;
+
+    /// Store the repository id Discovery read on the session. `false` when no
+    /// session row changed.
+    async fn record_repo_id(
+        &self,
+        scope: &AccessScope,
+        session_id: Uuid,
+        repo_id: i64,
+    ) -> Result<bool, DomainError>;
 
     /// The heartbeat's write: `progress_percent`, `telemetry_json` and
     /// `updated_at` only, so a tick never overwrites the rest of the row with
@@ -1866,7 +1871,6 @@ pub struct SyncWatermarkRecord {
     pub repo_id: i64,
     pub family: String,
     pub last_seen_updated_at: Option<String>,
-    pub page1_etag: Option<String>,
     pub stage_etags: BTreeMap<String, String>,
     pub last_head_sha: Option<String>,
     pub sweep_in_progress: bool,

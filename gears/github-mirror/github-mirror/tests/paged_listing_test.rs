@@ -7,12 +7,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, FetchOptions, FetchedRepository, ForceMode,
-    GithubPort, IssueDetail, IssueDetailWants, IssueListing, ListCursor, ListingCompleteness,
-    MetadataListing, PullDetail, PullListing, RepoRef,
+    CommitListing, DeclaredCounts, FetchOptions, FetchedRepository, ForceMode, GithubPort,
+    IssueListing, ListingCompleteness, ListingState, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
-    IssueRecord, ListingFilter, PageWindow, RepoRecord, SyncWatermarkRepository, WorkflowJobRecord,
+    ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
+    CommitStatusRecord, ContributorRecord, DeploymentRecord, IssueReactionRecord, IssueRecord,
+    IssueTimelineEventRecord, LabelRecord, ListingFilter, MilestoneRecord, PageWindow,
+    PullRequestCommitRecord, PullRequestFileRecord, PullRequestRecord, ReleaseRecord, RepoRecord,
+    ReviewRecord, ReviewThreadRecord, SyncWatermarkRepository, TagRecord, WorkflowJobRecord,
+    WorkflowRecord, WorkflowRunRecord,
 };
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmSyncWatermarkRepository;
 use toolkit_db::{DBProvider, DbError};
@@ -24,6 +28,8 @@ const NAME: &str = "rust";
 const REPO_ID: i64 = 42;
 const PAGE_ONE_ETAG: &str = "W/\"issues-page-one\"";
 const PAGE_TWO: &str = "https://api.github.com/repositories/42/issues?page=2";
+const PAGE_THREE: &str = "https://api.github.com/repositories/42/issues?page=3";
+const PAGE_FOUR: &str = "https://api.github.com/repositories/42/issues?page=4";
 
 fn four_open_issues() -> FetchedRepository {
     let mut fixture = common::fetched_repository();
@@ -39,143 +45,376 @@ fn four_open_issues() -> FetchedRepository {
     fixture
 }
 
-/// The fixture fake, but the issues listing comes in two pages: the first
-/// half with a `next` cursor, then the second half plus a repeat of a page-one
-/// issue, as GitHub does when the list shifts under the walk.
-struct TwoPageIssues {
+type Pager = fn(Option<&str>, IssueListing) -> Result<IssueListing, DomainError>;
+
+/// The fixture fake, but the issues listing is cut into pages by `pager`.
+struct PagedIssues {
     inner: common::FakeGithub,
+    pager: Pager,
     cursors_seen: Mutex<Vec<Option<String>>>,
     refined: Mutex<Vec<i64>>,
 }
 
-#[async_trait]
-impl GithubPort for TwoPageIssues {
-    async fn fetch_repository_metadata(
-        &self,
-        owner: &str,
-        name: &str,
-        options: &FetchOptions,
-    ) -> Result<RepoRecord, DomainError> {
-        self.inner
-            .fetch_repository_metadata(owner, name, options)
-            .await
+impl PagedIssues {
+    fn new(pager: Pager) -> Self {
+        Self {
+            inner: common::FakeGithub {
+                result: Some(four_open_issues()),
+            },
+            pager,
+            cursors_seen: Mutex::new(Vec::new()),
+            refined: Mutex::new(Vec::new()),
+        }
     }
+}
 
-    async fn list_issues(
+/// Two pages: the first half with a `next` cursor, then the second half plus
+/// a repeat of a page-one issue, as GitHub does when the list shifts under the
+/// walk.
+fn two_pages(next_url: Option<&str>, mut full: IssueListing) -> Result<IssueListing, DomainError> {
+    let second = full.issues.split_off(full.issues.len().div_euclid(2));
+    let first = std::mem::take(&mut full.issues);
+    match next_url {
+        None => Ok(IssueListing {
+            issues: first,
+            comments: Vec::new(),
+            issue_events: Vec::new(),
+            contributors: Vec::new(),
+            complete: ListingCompleteness::none(),
+            stage_etag: Some(("/issues".to_owned(), PAGE_ONE_ETAG.to_owned())),
+            swept_to_end: false,
+            next_url: Some(PAGE_TWO.to_owned()),
+        }),
+        Some(PAGE_TWO) => {
+            let mut issues = second;
+            issues.push(first[0].clone());
+            Ok(IssueListing {
+                issues,
+                stage_etag: Some(("/issues".to_owned(), "W/\"not-page-one\"".to_owned())),
+                swept_to_end: true,
+                next_url: None,
+                ..full
+            })
+        }
+        Some(other) => Err(DomainError::internal(format!(
+            "the walk asked for a page nobody handed out: {other}"
+        ))),
+    }
+}
+
+fn four_pages(next_url: Option<&str>, mut full: IssueListing) -> Result<IssueListing, DomainError> {
+    let (index, page_after) = match next_url {
+        None => (0, Some(PAGE_TWO)),
+        Some(PAGE_TWO) => (1, Some(PAGE_THREE)),
+        Some(PAGE_THREE) => (2, Some(PAGE_FOUR)),
+        Some(PAGE_FOUR) => (3, None),
+        Some(other) => {
+            return Err(DomainError::internal(format!(
+                "the walk asked for a page nobody handed out: {other}"
+            )));
+        }
+    };
+    Ok(IssueListing {
+        issues: vec![full.issues.remove(index)],
+        comments: Vec::new(),
+        issue_events: Vec::new(),
+        contributors: Vec::new(),
+        stage_etag: next_url
+            .is_none()
+            .then(|| ("/issues".to_owned(), PAGE_ONE_ETAG.to_owned())),
+        swept_to_end: page_after.is_none(),
+        next_url: page_after.map(ToOwned::to_owned),
+        ..full
+    })
+}
+
+#[async_trait]
+impl GithubPort for PagedIssues {
+    async fn get_issues_page(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        state: ListingState,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        next_url: Option<&str>,
         options: &FetchOptions,
     ) -> Result<IssueListing, DomainError> {
         self.cursors_seen
             .lock()
             .unwrap()
-            .push(cursor.continue_from.map(ToOwned::to_owned));
-        let mut full = self.inner.list_issues(repo, cursor, options).await?;
-        let second = full.issues.split_off(full.issues.len().div_euclid(2));
-        let first = std::mem::take(&mut full.issues);
-        match cursor.continue_from {
-            None => Ok(IssueListing {
-                issues: first,
-                comments: Vec::new(),
-                issue_events: Vec::new(),
-                contributors: Vec::new(),
-                complete: ListingCompleteness::none(),
-                page1_etag: Some(PAGE_ONE_ETAG.to_owned()),
-                stage_etag: None,
-                unchanged: false,
-                swept_to_end: false,
-                next: Some(PAGE_TWO.to_owned()),
-            }),
-            Some(PAGE_TWO) => {
-                let mut issues = second;
-                issues.push(first[0].clone());
-                Ok(IssueListing {
-                    issues,
-                    page1_etag: Some("W/\"not-page-one\"".to_owned()),
-                    unchanged: false,
-                    swept_to_end: true,
-                    next: None,
-                    ..full
-                })
-            }
-            Some(other) => Err(DomainError::internal(format!(
-                "the walk asked for a page nobody handed out: {other}"
-            ))),
-        }
+            .push(next_url.map(ToOwned::to_owned));
+        let full = self
+            .inner
+            .get_issues_page(repo, state, since, next_url, options)
+            .await?;
+        (self.pager)(next_url, full)
     }
 
-    async fn refine_issue(
+    async fn get_issue_comments_page(
         &self,
         repo: RepoRef<'_>,
-        number: i64,
-        wants: IssueDetailWants,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
         options: &FetchOptions,
-    ) -> Result<IssueDetail, DomainError> {
-        self.refined.lock().unwrap().push(number);
-        self.inner.refine_issue(repo, number, wants, options).await
+    ) -> Result<IssueListing, DomainError> {
+        self.inner
+            .get_issue_comments_page(repo, since, page, options)
+            .await
     }
 
-    async fn list_pull_requests(
+    async fn get_issue_events_page(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        self.inner.get_issue_events_page(repo, page, options).await
+    }
+
+    async fn get_pull_requests_page(
+        &self,
+        repo: RepoRef<'_>,
+        state: ListingState,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {
-        self.inner.list_pull_requests(repo, cursor, options).await
+        self.inner
+            .get_pull_requests_page(repo, state, since, page, options)
+            .await
     }
 
-    async fn refine_pull_request(
+    async fn get_pull_request_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        self.inner
+            .get_pull_request_comments_page(repo, since, page, options)
+            .await
+    }
+
+    async fn get_commits_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        self.inner.get_commits_page(repo, page, options).await
+    }
+
+    async fn get_commit_comments_page(
+        &self,
+        repo: RepoRef<'_>,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        self.inner
+            .get_commit_comments_page(repo, page, options)
+            .await
+    }
+
+    async fn get_comparison_page(
+        &self,
+        repo: RepoRef<'_>,
+        base: &str,
+        head: &str,
+        page: u32,
+        options: &FetchOptions,
+    ) -> Result<Option<CommitListing>, DomainError> {
+        self.inner
+            .get_comparison_page(repo, base, head, page, options)
+            .await
+    }
+
+    async fn get_labels(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<LabelRecord>, DomainError> {
+        self.inner.get_labels(repo, options).await
+    }
+
+    async fn get_milestones(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<MilestoneRecord>, DomainError> {
+        self.inner.get_milestones(repo, options).await
+    }
+
+    async fn get_releases(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ReleaseRecord>, DomainError> {
+        self.inner.get_releases(repo, options).await
+    }
+
+    async fn get_branches(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<BranchRecord>, DomainError> {
+        self.inner.get_branches(repo, options).await
+    }
+
+    async fn get_tags(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<TagRecord>, DomainError> {
+        self.inner.get_tags(repo, options).await
+    }
+
+    async fn get_workflows(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRecord>, DomainError> {
+        self.inner.get_workflows(repo, options).await
+    }
+
+    async fn get_newest_workflow_runs(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRunRecord>, DomainError> {
+        self.inner.get_newest_workflow_runs(repo, options).await
+    }
+
+    async fn get_deployments(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<DeploymentRecord>, DomainError> {
+        self.inner.get_deployments(repo, options).await
+    }
+
+    async fn get_newest_artifacts(
+        &self,
+        repo: RepoRef<'_>,
+        options: &FetchOptions,
+    ) -> Result<Vec<ArtifactRecord>, DomainError> {
+        self.inner.get_newest_artifacts(repo, options).await
+    }
+
+    async fn get_issue_reactions(
         &self,
         repo: RepoRef<'_>,
         number: i64,
         options: &FetchOptions,
-    ) -> Result<PullDetail, DomainError> {
-        self.inner.refine_pull_request(repo, number, options).await
+    ) -> Result<Vec<IssueReactionRecord>, DomainError> {
+        self.refined.lock().unwrap().push(number);
+        self.inner.get_issue_reactions(repo, number, options).await
     }
 
-    async fn list_commits(
+    async fn get_issue_timeline(
         &self,
         repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        number: i64,
         options: &FetchOptions,
-    ) -> Result<CommitListing, DomainError> {
-        self.inner.list_commits(repo, cursor, options).await
+    ) -> Result<Vec<IssueTimelineEventRecord>, DomainError> {
+        self.inner.get_issue_timeline(repo, number, options).await
     }
 
-    async fn refine_commit(
+    async fn get_pull_request(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
+        self.inner.get_pull_request(repo, number, options).await
+    }
+
+    async fn get_pull_request_reviews(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError> {
+        self.inner
+            .get_pull_request_reviews(repo, number, options)
+            .await
+    }
+
+    async fn get_pull_request_files(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestFileRecord>, DomainError> {
+        self.inner
+            .get_pull_request_files(repo, number, options)
+            .await
+    }
+
+    async fn get_pull_request_commits(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<Vec<PullRequestCommitRecord>, DomainError> {
+        self.inner
+            .get_pull_request_commits(repo, number, options)
+            .await
+    }
+
+    async fn get_review_threads(
+        &self,
+        repo: RepoRef<'_>,
+        number: i64,
+        options: &FetchOptions,
+    ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError> {
+        self.inner.get_review_threads(repo, number, options).await
+    }
+
+    async fn get_commit(
         &self,
         repo: RepoRef<'_>,
         sha: &str,
-        with_ci: bool,
         options: &FetchOptions,
-    ) -> Result<CommitDetail, DomainError> {
-        self.inner.refine_commit(repo, sha, with_ci, options).await
+    ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError> {
+        self.inner.get_commit(repo, sha, options).await
     }
 
-    async fn list_metadata(
+    async fn get_commit_statuses(
         &self,
         repo: RepoRef<'_>,
+        sha: &str,
         options: &FetchOptions,
-    ) -> Result<MetadataListing, DomainError> {
-        self.inner.list_metadata(repo, options).await
+    ) -> Result<Vec<CommitStatusRecord>, DomainError> {
+        self.inner.get_commit_statuses(repo, sha, options).await
     }
 
-    async fn list_actions(
+    async fn get_commit_check_runs(
         &self,
         repo: RepoRef<'_>,
+        sha: &str,
         options: &FetchOptions,
-    ) -> Result<ActionsListing, DomainError> {
-        self.inner.list_actions(repo, options).await
+    ) -> Result<Vec<CheckRunRecord>, DomainError> {
+        self.inner.get_commit_check_runs(repo, sha, options).await
     }
 
-    async fn refine_workflow_run(
+    async fn get_workflow_run_jobs(
         &self,
         repo: RepoRef<'_>,
         run_id: i64,
         options: &FetchOptions,
     ) -> Result<Vec<WorkflowJobRecord>, DomainError> {
-        self.inner.refine_workflow_run(repo, run_id, options).await
+        self.inner
+            .get_workflow_run_jobs(repo, run_id, options)
+            .await
+    }
+
+    async fn get_repository(
+        &self,
+        owner: &str,
+        name: &str,
+        options: &FetchOptions,
+    ) -> Result<RepoRecord, DomainError> {
+        self.inner.get_repository(owner, name, options).await
     }
 
     async fn clear_cache(
@@ -227,13 +466,7 @@ async fn a_listing_walked_in_two_pages_keeps_one_state_across_them() {
     let tenant = Uuid::new_v4();
     let ctx = common::caller_in(tenant);
     let db = common::inmem_db().await;
-    let github = Arc::new(TwoPageIssues {
-        inner: common::FakeGithub {
-            result: Some(four_open_issues()),
-        },
-        cursors_seen: Mutex::new(Vec::new()),
-        refined: Mutex::new(Vec::new()),
-    });
+    let github = Arc::new(PagedIssues::new(two_pages));
     let service = common::service_with_github(
         db.clone(),
         "https://api.github.com",
@@ -290,8 +523,57 @@ async fn a_listing_walked_in_two_pages_keeps_one_state_across_them() {
         "the high-water mark takes in the newest issue of every page"
     );
     assert_eq!(
-        watermark.page1_etag.as_deref(),
+        watermark.stage_etags.get("/issues").map(String::as_str),
         Some(PAGE_ONE_ETAG),
         "the validator kept is page one's, not the last page's"
     );
+}
+
+#[tokio::test]
+async fn issue_pages_are_fetched_one_at_a_time_along_next_url() {
+    let tenant = Uuid::new_v4();
+    let ctx = common::caller_in(tenant);
+    let db = common::inmem_db().await;
+    let github = Arc::new(PagedIssues::new(four_pages));
+    let service = common::service_with_github(
+        db,
+        "https://api.github.com",
+        Arc::clone(&github) as Arc<dyn GithubPort>,
+    );
+    let mut pump = common::SyncPump::take(&service).await;
+
+    service
+        .enqueue_sync(&ctx, OWNER, NAME, None, ForceMode::None, None)
+        .await
+        .expect("the sync must queue");
+    assert_eq!(pump.drain(&service).await, 1);
+
+    assert_eq!(
+        *github.cursors_seen.lock().unwrap(),
+        [
+            None,
+            Some(PAGE_TWO.to_owned()),
+            Some(PAGE_THREE.to_owned()),
+            Some(PAGE_FOUR.to_owned()),
+        ],
+        "each page is fetched from the next_url the page before handed back"
+    );
+
+    let mut stored: Vec<i64> = service
+        .list_issues(
+            &ctx,
+            OWNER,
+            NAME,
+            PageWindow::first(50),
+            ListingFilter::default(),
+        )
+        .await
+        .expect("issues must list")
+        .0
+        .items
+        .iter()
+        .map(|issue| issue.number)
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(stored, [11, 12, 13, 14], "every page is saved");
 }

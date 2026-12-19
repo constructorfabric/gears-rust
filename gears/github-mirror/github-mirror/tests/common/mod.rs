@@ -10,17 +10,16 @@ use authz_resolver_sdk::{
 };
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, DeclaredCounts, FetchOptions, FetchedRepository,
-    GithubPort, IssueDetail, IssueDetailWants, IssueListing, ListCursor, Listing,
-    ListingCompleteness, MetadataListing, PullDetail, PullListing, RepoRef,
+    CommitListing, DeclaredCounts, FetchOptions, FetchedRepository, GithubPort, IssueListing,
+    Listing, ListingCompleteness, ListingState, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
-    BranchRecord, CheckRunRecord, CommentRecord, CommitCommentRecord, CommitFileRecord,
-    CommitRecord, CommitStatusRecord, ContributorRecord, DeploymentRecord, IssueEventRecord,
-    IssueReactionRecord, IssueRecord, IssueTimelineEventRecord, LabelRecord, MilestoneRecord,
-    PullRequestCommitRecord, PullRequestFileRecord, PullRequestRecord, ReleaseRecord, RepoRecord,
-    ReviewCommentRecord, ReviewRecord, ReviewThreadRecord, TagRecord, WorkflowJobRecord,
-    WorkflowRunRecord,
+    ArtifactRecord, BranchRecord, CheckRunRecord, CommentRecord, CommitCommentRecord,
+    CommitFileRecord, CommitRecord, CommitStatusRecord, ContributorRecord, DeploymentRecord,
+    IssueEventRecord, IssueReactionRecord, IssueRecord, IssueTimelineEventRecord, LabelRecord,
+    MilestoneRecord, PullRequestCommitRecord, PullRequestFileRecord, PullRequestRecord,
+    ReleaseRecord, RepoRecord, ReviewCommentRecord, ReviewRecord, ReviewThreadRecord, TagRecord,
+    WorkflowJobRecord, WorkflowRecord, WorkflowRunRecord,
 };
 use github_mirror::domain::service::{Service, ServiceConfig, SyncJob};
 use github_mirror::infra::storage::migrations::Migrator;
@@ -33,9 +32,9 @@ use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmIssueRepository, SeaOrmIssueTimelineRepository, SeaOrmLabelRepository,
     SeaOrmMilestoneRepository, SeaOrmPullRequestCommitRepository, SeaOrmPullRequestFileRepository,
     SeaOrmPullRequestRepository, SeaOrmReleaseRepository, SeaOrmRepoRepository,
-    SeaOrmRepoSyncStatusRepository, SeaOrmReviewCommentRepository, SeaOrmReviewRepository,
-    SeaOrmReviewThreadRepository, SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository,
-    SeaOrmSyncWriter, SeaOrmTagRepository, SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository,
+    SeaOrmReviewCommentRepository, SeaOrmReviewRepository, SeaOrmReviewThreadRepository,
+    SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository, SeaOrmSyncWriter,
+    SeaOrmTagRepository, SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository,
     SeaOrmWorkflowRunRepository,
 };
 use toolkit::api::canonical_prelude::CanonicalError;
@@ -154,185 +153,383 @@ fn only(complete: &ListingCompleteness, listings: &[Listing]) -> ListingComplete
 
 #[async_trait]
 impl GithubPort for FakeGithub {
-    async fn fetch_repository_metadata(
-        &self,
-        _owner: &str,
-        _name: &str,
-        _options: &FetchOptions,
-    ) -> Result<RepoRecord, DomainError> {
-        Ok(self.fixture()?.repository.clone())
-    }
-
-    async fn list_issues(
+    async fn get_issues_page(
         &self,
         _repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        state: ListingState,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        _next_url: Option<&str>,
         _options: &FetchOptions,
     ) -> Result<IssueListing, DomainError> {
-        let ListCursor { updated_after, .. } = cursor;
         let f = self.fixture()?;
         Ok(IssueListing {
-            complete: if updated_after.is_some() {
+            complete: if since.is_some() || state != ListingState::All {
                 ListingCompleteness::none()
             } else {
-                only(&f.complete, &[Listing::Issues, Listing::Comments])
+                only(&f.complete, &[Listing::Issues])
             },
             issues: f
                 .issues
                 .iter()
-                .filter(|i| not_before(Some(&i.updated_at), updated_after))
+                .filter(|i| state == ListingState::All || i.state == "open")
+                .filter(|i| not_before(Some(&i.updated_at), since))
                 .cloned()
                 .collect(),
-            comments: f
-                .comments
-                .iter()
-                .filter(|c| not_before(Some(&c.updated_at), updated_after))
-                .cloned()
-                .collect(),
-            issue_events: f.issue_events.clone(),
-            contributors: f.contributors.clone(),
-            page1_etag: None,
-            stage_etag: None,
-            unchanged: false,
-            swept_to_end: true,
-            next: None,
-        })
-    }
-
-    async fn refine_issue(
-        &self,
-        _repo: RepoRef<'_>,
-        number: i64,
-        wants: IssueDetailWants,
-        _options: &FetchOptions,
-    ) -> Result<IssueDetail, DomainError> {
-        let f = self.fixture()?;
-        Ok(IssueDetail {
-            issue_number: number,
-            reactions: if wants.reactions {
-                f.issue_reactions
-                    .iter()
-                    .filter(|r| r.issue_number == number)
-                    .cloned()
-                    .collect()
+            contributors: if state == ListingState::All {
+                f.contributors.clone()
             } else {
                 Vec::new()
             },
-            timeline: wants.timeline.then(|| {
-                f.issue_timeline
-                    .iter()
-                    .filter(|e| e.issue_number == number)
-                    .cloned()
-                    .collect()
-            }),
+            swept_to_end: true,
+            ..IssueListing::default()
         })
     }
 
-    async fn list_pull_requests(
+    async fn get_issue_comments_page(
         &self,
         _repo: RepoRef<'_>,
-        _cursor: ListCursor<'_>,
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        _options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        let f = self.fixture()?;
+        if page > 1 {
+            return Ok(IssueListing {
+                swept_to_end: true,
+                ..IssueListing::default()
+            });
+        }
+        Ok(IssueListing {
+            complete: if since.is_some() {
+                ListingCompleteness::none()
+            } else {
+                only(&f.complete, &[Listing::Comments])
+            },
+            comments: f
+                .comments
+                .iter()
+                .filter(|c| not_before(Some(&c.updated_at), since))
+                .cloned()
+                .collect(),
+            swept_to_end: true,
+            ..IssueListing::default()
+        })
+    }
+
+    async fn get_issue_events_page(
+        &self,
+        _repo: RepoRef<'_>,
+        page: u32,
+        _options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        let f = self.fixture()?;
+        if page > 1 {
+            return Ok(IssueListing {
+                swept_to_end: true,
+                ..IssueListing::default()
+            });
+        }
+        Ok(IssueListing {
+            issue_events: f.issue_events.clone(),
+            swept_to_end: true,
+            ..IssueListing::default()
+        })
+    }
+
+    async fn get_pull_requests_page(
+        &self,
+        _repo: RepoRef<'_>,
+        state: ListingState,
+        _since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
         _options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {
         let f = self.fixture()?;
+        if page > 1 {
+            return Ok(PullListing {
+                swept_to_end: true,
+                ..PullListing::default()
+            });
+        }
         Ok(PullListing {
-            complete: only(
-                &f.complete,
-                &[Listing::PullRequests, Listing::ReviewComments],
-            ),
-            pull_requests: f.pull_requests.clone(),
-            review_comments: f.review_comments.clone(),
-            contributors: Vec::new(),
-            page1_etag: None,
-            stage_etag: None,
-            unchanged: false,
+            complete: if state == ListingState::All {
+                only(&f.complete, &[Listing::PullRequests])
+            } else {
+                ListingCompleteness::none()
+            },
+            pull_requests: f
+                .pull_requests
+                .iter()
+                .filter(|p| state == ListingState::All || p.state == "open")
+                .cloned()
+                .collect(),
             swept_to_end: true,
-            next: None,
+            ..PullListing::default()
         })
     }
 
-    async fn refine_pull_request(
+    async fn get_pull_request_comments_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _since: Option<chrono::DateTime<chrono::Utc>>,
+        page: u32,
+        _options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        let f = self.fixture()?;
+        if page > 1 {
+            return Ok(PullListing {
+                swept_to_end: true,
+                ..PullListing::default()
+            });
+        }
+        Ok(PullListing {
+            complete: only(&f.complete, &[Listing::ReviewComments]),
+            review_comments: f.review_comments.clone(),
+            swept_to_end: true,
+            ..PullListing::default()
+        })
+    }
+
+    async fn get_commits_page(
+        &self,
+        _repo: RepoRef<'_>,
+        page: u32,
+        _options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        let f = self.fixture()?;
+        if page > 1 {
+            return Ok(CommitListing {
+                swept_to_end: true,
+                ..CommitListing::default()
+            });
+        }
+        Ok(CommitListing {
+            complete: only(&f.complete, &[Listing::Commits]),
+            commits: f.commits.clone(),
+            swept_to_end: true,
+            ..CommitListing::default()
+        })
+    }
+
+    async fn get_commit_comments_page(
+        &self,
+        _repo: RepoRef<'_>,
+        page: u32,
+        _options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        let f = self.fixture()?;
+        if page > 1 {
+            return Ok(CommitListing {
+                swept_to_end: true,
+                ..CommitListing::default()
+            });
+        }
+        Ok(CommitListing {
+            commit_comments: f.commit_comments.clone(),
+            swept_to_end: true,
+            ..CommitListing::default()
+        })
+    }
+
+    async fn get_comparison_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _base: &str,
+        _head: &str,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<Option<CommitListing>, DomainError> {
+        Ok(None)
+    }
+
+    async fn get_labels(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<LabelRecord>, DomainError> {
+        Ok(self.fixture()?.labels.clone())
+    }
+
+    async fn get_milestones(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<MilestoneRecord>, DomainError> {
+        Ok(self.fixture()?.milestones.clone())
+    }
+
+    async fn get_releases(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<ReleaseRecord>, DomainError> {
+        Ok(self.fixture()?.releases.clone())
+    }
+
+    async fn get_branches(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<BranchRecord>, DomainError> {
+        Ok(self.fixture()?.branches.clone())
+    }
+
+    async fn get_tags(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<TagRecord>, DomainError> {
+        Ok(self.fixture()?.tags.clone())
+    }
+
+    async fn get_workflows(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRecord>, DomainError> {
+        self.fixture()?;
+        Ok(Vec::new())
+    }
+
+    async fn get_newest_workflow_runs(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRunRecord>, DomainError> {
+        Ok(self.fixture()?.workflow_runs.clone())
+    }
+
+    async fn get_deployments(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<DeploymentRecord>, DomainError> {
+        Ok(self.fixture()?.deployments.clone())
+    }
+
+    async fn get_newest_artifacts(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<ArtifactRecord>, DomainError> {
+        self.fixture()?;
+        Ok(Vec::new())
+    }
+
+    async fn get_issue_reactions(
         &self,
         _repo: RepoRef<'_>,
         number: i64,
         _options: &FetchOptions,
-    ) -> Result<PullDetail, DomainError> {
-        let f = self.fixture()?;
-        let pull_request = f
+    ) -> Result<Vec<IssueReactionRecord>, DomainError> {
+        Ok(self
+            .fixture()?
+            .issue_reactions
+            .iter()
+            .filter(|r| r.issue_number == number)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_issue_timeline(
+        &self,
+        _repo: RepoRef<'_>,
+        number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<IssueTimelineEventRecord>, DomainError> {
+        Ok(self
+            .fixture()?
+            .issue_timeline
+            .iter()
+            .filter(|e| e.issue_number == number)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_pull_request(
+        &self,
+        _repo: RepoRef<'_>,
+        number: i64,
+        _options: &FetchOptions,
+    ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
+        let pull_request = self
+            .fixture()?
             .pull_requests
             .iter()
             .find(|p| p.number == number)
             .cloned()
             .ok_or(DomainError::NotFound)?;
-        Ok(PullDetail {
-            pull_request,
-            reviews: f
-                .reviews
-                .iter()
-                .filter(|r| r.pull_number == number)
-                .cloned()
-                .collect(),
-            files: f
-                .pull_request_files
-                .iter()
-                .filter(|r| r.pull_number == number)
-                .cloned()
-                .collect(),
-            commits: f
-                .pull_request_commits
-                .iter()
-                .filter(|r| r.pull_number == number)
-                .cloned()
-                .collect(),
-            review_threads: f
-                .review_threads
-                .iter()
-                .filter(|r| r.pull_number == number)
-                .cloned()
-                .collect(),
-            review_threads_complete: true,
-            declared: DeclaredCounts::default(),
-            contributors: Vec::new(),
-        })
+        Ok((pull_request, DeclaredCounts::default()))
     }
 
-    async fn list_commits(
+    async fn get_pull_request_reviews(
         &self,
         _repo: RepoRef<'_>,
-        cursor: ListCursor<'_>,
+        number: i64,
         _options: &FetchOptions,
-    ) -> Result<CommitListing, DomainError> {
-        let ListCursor { updated_after, .. } = cursor;
-        let f = self.fixture()?;
-        Ok(CommitListing {
-            complete: if updated_after.is_some() {
-                ListingCompleteness::none()
-            } else {
-                only(&f.complete, &[Listing::Commits])
-            },
-            commits: f
-                .commits
-                .iter()
-                .filter(|c| not_before(c.committed_at.as_deref(), updated_after))
-                .cloned()
-                .collect(),
-            commit_comments: f.commit_comments.clone(),
-            contributors: Vec::new(),
-            page1_etag: None,
-            head_sha: None,
-            unchanged: false,
-            swept_to_end: true,
-            next: None,
-        })
+    ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError> {
+        let reviews = self
+            .fixture()?
+            .reviews
+            .iter()
+            .filter(|r| r.pull_number == number)
+            .cloned()
+            .collect();
+        Ok((reviews, Vec::new()))
     }
 
-    async fn refine_commit(
+    async fn get_pull_request_files(
+        &self,
+        _repo: RepoRef<'_>,
+        number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<PullRequestFileRecord>, DomainError> {
+        Ok(self
+            .fixture()?
+            .pull_request_files
+            .iter()
+            .filter(|f| f.pull_number == number)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_pull_request_commits(
+        &self,
+        _repo: RepoRef<'_>,
+        number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<PullRequestCommitRecord>, DomainError> {
+        Ok(self
+            .fixture()?
+            .pull_request_commits
+            .iter()
+            .filter(|c| c.pull_number == number)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_review_threads(
+        &self,
+        _repo: RepoRef<'_>,
+        number: i64,
+        _options: &FetchOptions,
+    ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError> {
+        let threads = self
+            .fixture()?
+            .review_threads
+            .iter()
+            .filter(|t| t.pull_number == number)
+            .cloned()
+            .collect();
+        Ok((threads, true))
+    }
+
+    async fn get_commit(
         &self,
         _repo: RepoRef<'_>,
         sha: &str,
-        with_ci: bool,
         _options: &FetchOptions,
-    ) -> Result<CommitDetail, DomainError> {
+    ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError> {
         let f = self.fixture()?;
         let commit = f
             .commits
@@ -340,75 +537,46 @@ impl GithubPort for FakeGithub {
             .find(|c| c.sha == sha)
             .cloned()
             .ok_or(DomainError::NotFound)?;
-        Ok(CommitDetail {
-            commit,
-            files: f
-                .commit_files
-                .iter()
-                .filter(|r| r.commit_sha == sha)
-                .cloned()
-                .collect(),
-            statuses: if with_ci {
-                f.commit_statuses
-                    .iter()
-                    .filter(|r| r.commit_sha == sha)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            check_runs: if with_ci {
-                f.check_runs
-                    .iter()
-                    .filter(|r| r.head_sha == sha)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        })
+        let files = f
+            .commit_files
+            .iter()
+            .filter(|r| r.commit_sha == sha)
+            .cloned()
+            .collect();
+        Ok((commit, files))
     }
 
-    async fn list_metadata(
+    async fn get_commit_statuses(
         &self,
         _repo: RepoRef<'_>,
+        sha: &str,
         _options: &FetchOptions,
-    ) -> Result<MetadataListing, DomainError> {
-        let f = self.fixture()?;
-        Ok(MetadataListing {
-            complete: only(
-                &f.complete,
-                &[
-                    Listing::Labels,
-                    Listing::Milestones,
-                    Listing::Releases,
-                    Listing::Branches,
-                    Listing::Tags,
-                ],
-            ),
-            labels: f.labels.clone(),
-            milestones: f.milestones.clone(),
-            releases: f.releases.clone(),
-            branches: f.branches.clone(),
-            tags: f.tags.clone(),
-        })
+    ) -> Result<Vec<CommitStatusRecord>, DomainError> {
+        Ok(self
+            .fixture()?
+            .commit_statuses
+            .iter()
+            .filter(|r| r.commit_sha == sha)
+            .cloned()
+            .collect())
     }
 
-    async fn list_actions(
+    async fn get_commit_check_runs(
         &self,
         _repo: RepoRef<'_>,
+        sha: &str,
         _options: &FetchOptions,
-    ) -> Result<ActionsListing, DomainError> {
-        let f = self.fixture()?;
-        Ok(ActionsListing {
-            workflows: Vec::new(),
-            workflow_runs: f.workflow_runs.clone(),
-            deployments: f.deployments.clone(),
-            artifacts: Vec::new(),
-        })
+    ) -> Result<Vec<CheckRunRecord>, DomainError> {
+        Ok(self
+            .fixture()?
+            .check_runs
+            .iter()
+            .filter(|r| r.head_sha == sha)
+            .cloned()
+            .collect())
     }
 
-    async fn refine_workflow_run(
+    async fn get_workflow_run_jobs(
         &self,
         _repo: RepoRef<'_>,
         run_id: i64,
@@ -421,6 +589,15 @@ impl GithubPort for FakeGithub {
             .filter(|j| j.run_id == run_id)
             .cloned()
             .collect())
+    }
+
+    async fn get_repository(
+        &self,
+        _owner: &str,
+        _name: &str,
+        _options: &FetchOptions,
+    ) -> Result<RepoRecord, DomainError> {
+        Ok(self.fixture()?.repository.clone())
     }
 
     async fn clear_cache(
@@ -570,6 +747,26 @@ pub fn build_service(
     policy_enforcer: PolicyEnforcer,
     sync_deadline: std::time::Duration,
 ) -> Service {
+    build_service_scoped(
+        db,
+        api_base_url,
+        github,
+        policy_enforcer,
+        sync_deadline,
+        github_mirror::domain::scope::ScopeConfig::default(),
+    )
+}
+
+/// The service with `scope` as the gear's configured scope, so a sync on
+/// that scope moves the watermarks.
+pub fn build_service_scoped(
+    db: Db,
+    api_base_url: &str,
+    github: Arc<dyn GithubPort>,
+    policy_enforcer: PolicyEnforcer,
+    sync_deadline: std::time::Duration,
+    scope: github_mirror::domain::scope::ScopeConfig,
+) -> Service {
     let db = Arc::new(DBProvider::new(db));
     Service::new(
         Arc::clone(&db),
@@ -603,7 +800,6 @@ pub fn build_service(
         Arc::new(SeaOrmCheckRunRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmIssueTimelineRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmSyncSessionRepository::new(Arc::clone(&db))),
-        Arc::new(SeaOrmRepoSyncStatusRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmActiveSyncRepository::new(Arc::clone(&db))),
         Arc::new(SeaOrmSyncWriter::new(Arc::clone(&db))),
         Arc::new(SeaOrmEntityFingerprintRepository::new(Arc::clone(&db))),
@@ -612,7 +808,7 @@ pub fn build_service(
         policy_enforcer,
         ServiceConfig {
             api_base_url: api_base_url.to_owned(),
-            scope: github_mirror::domain::scope::ScopeConfig::default(),
+            scope,
             max_concurrent_syncs: std::num::NonZeroUsize::MIN,
             max_concurrent_tasks: std::num::NonZeroUsize::MIN,
             sync_deadline,

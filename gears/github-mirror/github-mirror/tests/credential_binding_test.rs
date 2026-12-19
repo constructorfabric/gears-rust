@@ -17,14 +17,13 @@ use github_mirror::domain::error::DomainError;
 use github_mirror::domain::local_client::LocalClient;
 use github_mirror::domain::ports::credentials::GithubCredentials;
 use github_mirror::domain::ports::github::{FetchedRepository, ForceMode, GithubPort};
-use github_mirror::domain::repo::{ListingFilter, PageWindow, RepoSyncStatusRepository};
+use github_mirror::domain::repo::{ListingFilter, PageWindow};
 use github_mirror::domain::service::{Service, SyncRequest};
-use github_mirror::infra::storage::sea_orm_repo::SeaOrmRepoSyncStatusRepository;
-use github_mirror_sdk::{CredentialRef, GithubMirrorClientV1, SyncOptions};
+use github_mirror_sdk::{GithubMirrorClientV1, SyncOptions};
 use toolkit::api::OpenApiRegistryImpl;
-use toolkit_db::{DBProvider, Db, DbError};
+use toolkit_db::Db;
 use toolkit_odata::ODataQuery;
-use toolkit_security::{AccessScope, SecurityContext};
+use toolkit_security::SecurityContext;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -54,11 +53,11 @@ fn github_refusing() -> Arc<dyn GithubPort> {
 }
 
 /// The credential store and its clients: one GitHub view per
-/// `(tenant, key)`, and a record of every reference asked for.
+/// `(tenant, key)`, and a record of every `(tenant, key)` asked for.
 #[derive(Default)]
 struct FakeCredentials {
     clients: HashMap<(Uuid, String), Arc<dyn GithubPort>>,
-    asked: Mutex<Vec<CredentialRef>>,
+    asked: Mutex<Vec<(Uuid, String)>>,
 }
 
 impl FakeCredentials {
@@ -67,7 +66,7 @@ impl FakeCredentials {
         self
     }
 
-    fn asked(&self) -> Vec<CredentialRef> {
+    fn asked(&self) -> Vec<(Uuid, String)> {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -76,17 +75,54 @@ impl FakeCredentials {
 impl GithubCredentials for FakeCredentials {
     async fn client_for(
         &self,
-        _ctx: &SecurityContext,
-        reference: &CredentialRef,
+        ctx: &SecurityContext,
+        key: &str,
     ) -> Result<Arc<dyn GithubPort>, DomainError> {
-        self.asked.lock().unwrap().push(reference.clone());
+        let asked = (ctx.subject_tenant_id(), key.to_owned());
+        self.asked.lock().unwrap().push(asked.clone());
         self.clients
-            .get(&(reference.tenant_id, reference.key.clone()))
+            .get(&asked)
             .cloned()
             .ok_or_else(|| DomainError::Validation {
                 field: "credential_key".to_owned(),
-                message: format!("no secret `{}`", reference.key),
+                message: format!("no secret `{key}`"),
             })
+    }
+}
+
+/// `FakeCredentials` whose next lookup of one key waits until the test lets it go.
+#[derive(Default)]
+struct HeldCredentials {
+    inner: FakeCredentials,
+    hold: Mutex<Option<String>>,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl HeldCredentials {
+    fn hold_next(&self, key: &str) {
+        *self.hold.lock().unwrap() = Some(key.to_owned());
+    }
+}
+
+#[async_trait]
+impl GithubCredentials for HeldCredentials {
+    async fn client_for(
+        &self,
+        ctx: &SecurityContext,
+        key: &str,
+    ) -> Result<Arc<dyn GithubPort>, DomainError> {
+        let held = self
+            .hold
+            .lock()
+            .unwrap()
+            .take_if(|held| *held == key)
+            .is_some();
+        if held {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.client_for(ctx, key).await
     }
 }
 
@@ -108,16 +144,9 @@ fn service_over(db: Db, credentials: Arc<FakeCredentials>) -> Arc<Service> {
     )
 }
 
-fn credential(tenant: Uuid, key: &str) -> CredentialRef {
-    CredentialRef {
-        tenant_id: tenant,
-        key: key.to_owned(),
-    }
-}
-
-fn with_credential(tenant: Uuid, key: &str) -> SyncRequest {
+fn with_credential(key: &str) -> SyncRequest {
     SyncRequest {
-        credential: Some(credential(tenant, key)),
+        credential: Some(key.to_owned()),
         ..SyncRequest::default()
     }
 }
@@ -177,14 +206,14 @@ async fn two_tenants_sync_one_repository_each_with_its_own_credential() {
     let client = LocalClient::new(Arc::clone(&service));
     let (ctx_a, ctx_b) = (common::caller_in(a), common::caller_in(b));
 
-    for (ctx, tenant) in [(&ctx_a, a), (&ctx_b, b)] {
+    for ctx in [&ctx_a, &ctx_b] {
         client
             .sync_repository_with(
                 ctx,
                 OWNER,
                 NAME,
                 SyncOptions {
-                    credential: Some(credential(tenant, "github")),
+                    credential: Some("github".to_owned()),
                 },
             )
             .await
@@ -203,7 +232,7 @@ async fn two_tenants_sync_one_repository_each_with_its_own_credential() {
     assert_eq!(bound_key(&service, &ctx_b).await.as_deref(), Some("github"));
     assert_eq!(
         credentials.asked(),
-        vec![credential(a, "github"), credential(b, "github")],
+        vec![(a, "github".to_owned()), (b, "github".to_owned())],
         "each sync reads its own tenant's credential, once"
     );
 }
@@ -217,7 +246,7 @@ async fn a_credential_that_cannot_read_the_repository_fails_the_sync_and_writes_
     let ctx = common::caller_in(refused);
 
     let err = service
-        .sync_now(&ctx, OWNER, NAME, None, with_credential(refused, "github"))
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("github"))
         .await
         .expect_err("a credential GitHub does not show the repository to must fail");
 
@@ -251,7 +280,7 @@ async fn the_sdk_reports_a_refused_credential_as_not_found() {
             OWNER,
             NAME,
             SyncOptions {
-                credential: Some(credential(refused, "github")),
+                credential: Some("github".to_owned()),
             },
         )
         .await
@@ -271,11 +300,11 @@ async fn reads_are_isolated_per_credential_binding() {
     let service = service_with(credentials).await;
     let (ctx_a, ctx_b) = (common::caller_in(a), common::caller_in(b));
     service
-        .sync_now(&ctx_a, OWNER, NAME, None, with_credential(a, "github"))
+        .sync_now(&ctx_a, OWNER, NAME, None, with_credential("github"))
         .await
         .expect("A's credential reads the repository");
     service
-        .sync_now(&ctx_b, OWNER, NAME, None, with_credential(b, "github"))
+        .sync_now(&ctx_b, OWNER, NAME, None, with_credential("github"))
         .await
         .expect_err("B's credential cannot");
 
@@ -307,7 +336,7 @@ async fn a_later_sync_naming_no_credential_keeps_the_bound_one() {
     let service = service_with(Arc::clone(&credentials)).await;
     let ctx = common::caller_in(tenant);
     service
-        .sync_now(&ctx, OWNER, NAME, None, with_credential(tenant, "github"))
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("github"))
         .await
         .unwrap();
 
@@ -329,6 +358,62 @@ async fn a_later_sync_naming_no_credential_keeps_the_bound_one() {
 }
 
 #[tokio::test]
+async fn a_sync_naming_no_credential_is_refused_if_the_binding_changes_while_it_reads_the_secret() {
+    let tenant = Uuid::new_v4();
+    let credentials = Arc::new(HeldCredentials {
+        inner: FakeCredentials::default()
+            .with(tenant, "A", github_seeing("A"))
+            .with(tenant, "B", github_seeing("B")),
+        ..HeldCredentials::default()
+    });
+    let service = Arc::new(
+        common::build_service(
+            common::inmem_db().await,
+            "https://api.github.com",
+            github_seeing("anonymous"),
+            common::enforcer(),
+            std::time::Duration::from_mins(5),
+        )
+        .with_credentials(Arc::clone(&credentials) as Arc<dyn GithubCredentials>),
+    );
+    let ctx = common::caller_in(tenant);
+    service
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("A"))
+        .await
+        .unwrap();
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("A"));
+
+    credentials.hold_next("A");
+    let unnamed = {
+        let (service, ctx) = (Arc::clone(&service), ctx.clone());
+        tokio::spawn(async move {
+            service
+                .sync_now(&ctx, OWNER, NAME, None, SyncRequest::default())
+                .await
+        })
+    };
+    credentials.reached.notified().await;
+    service
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("B"))
+        .await
+        .unwrap();
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("B"));
+    credentials.release.notify_one();
+
+    let unnamed = unnamed.await.unwrap();
+    assert!(
+        matches!(unnamed, Err(DomainError::Conflict(_))),
+        "the sync that read `A` before `B` was bound must be refused, got {:?}",
+        unnamed.as_ref().err()
+    );
+    assert_eq!(
+        bound_key(&service, &ctx).await.as_deref(),
+        Some("B"),
+        "the refused sync must not put `A` back over the newer binding"
+    );
+}
+
+#[tokio::test]
 async fn a_queued_sync_and_its_resume_use_the_credential() {
     let tenant = Uuid::new_v4();
     let credentials =
@@ -338,14 +423,14 @@ async fn a_queued_sync_and_its_resume_use_the_credential() {
     let ctx = common::caller_in(tenant);
 
     service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "github"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("github"))
         .await
         .unwrap();
     assert_eq!(pump.drain(&service).await, 1);
     assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("github"));
 
     let other = service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "other"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("other"))
         .await
         .expect_err("a credential the store does not hold is refused before queueing");
     assert!(
@@ -370,7 +455,7 @@ async fn a_sync_stopped_before_discovery_resumes_with_the_credential_it_named() 
     let ctx = common::caller_in(tenant);
 
     service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "github"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("github"))
         .await
         .unwrap();
     assert_eq!(pump.interrupt(&service).await, 1);
@@ -391,49 +476,7 @@ async fn a_sync_stopped_before_discovery_resumes_with_the_credential_it_named() 
     assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("github"));
     assert_eq!(
         credentials.asked(),
-        vec![credential(tenant, "github"), credential(tenant, "github")]
-    );
-}
-
-#[tokio::test]
-async fn a_resume_does_not_replace_a_binding_written_after_it_picked_its_credential() {
-    let tenant = Uuid::new_v4();
-    let credentials =
-        Arc::new(FakeCredentials::default().with(tenant, "github", github_seeing("A")));
-    let db = common::inmem_db().await;
-    let service = service_over(db.clone(), Arc::clone(&credentials));
-    let mut pump = common::SyncPump::take(&service).await;
-    let ctx = common::caller_in(tenant);
-
-    service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "github"))
-        .await
-        .unwrap();
-    assert_eq!(pump.interrupt(&service).await, 1);
-    service
-        .resume_incomplete_syncs(&ctx, None, ForceMode::None)
-        .await
-        .unwrap();
-
-    let statuses = SeaOrmRepoSyncStatusRepository::new(Arc::new(DBProvider::<DbError>::new(db)));
-    let scope = AccessScope::for_tenant(tenant);
-    let mut bound_meanwhile = statuses
-        .find(&scope, &format!("{OWNER}/{NAME}"))
-        .await
-        .unwrap()
-        .unwrap();
-    bound_meanwhile.credential_key = Some("newer".to_owned());
-    bound_meanwhile.credential_key_pending = None;
-    statuses
-        .upsert(&scope, tenant, bound_meanwhile)
-        .await
-        .unwrap();
-    assert_eq!(pump.drain(&service).await, 1);
-
-    assert_eq!(
-        bound_key(&service, &ctx).await.as_deref(),
-        Some("newer"),
-        "the resume must not put its older credential over the newer binding"
+        vec![(tenant, "github".to_owned()), (tenant, "github".to_owned())]
     );
 }
 
@@ -449,14 +492,14 @@ async fn a_switch_of_credential_stopped_before_discovery_resumes_with_the_new_on
     let mut pump = common::SyncPump::take(&service).await;
     let ctx = common::caller_in(tenant);
     service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "old"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("old"))
         .await
         .unwrap();
     assert_eq!(pump.drain(&service).await, 1);
     assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("old"));
 
     service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "new"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("new"))
         .await
         .unwrap();
     assert_eq!(pump.interrupt(&service).await, 1);
@@ -481,7 +524,7 @@ async fn a_sync_naming_no_credential_does_not_reuse_a_refused_one() {
     let service = service_with(Arc::clone(&credentials)).await;
     let ctx = common::caller_in(tenant);
     service
-        .sync_now(&ctx, OWNER, NAME, None, with_credential(tenant, "bad"))
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("bad"))
         .await
         .expect_err("GitHub refuses `bad`");
 
@@ -497,7 +540,7 @@ async fn a_sync_naming_no_credential_does_not_reuse_a_refused_one() {
     assert_eq!(bound_key(&service, &ctx).await, None);
     assert_eq!(
         credentials.asked(),
-        vec![credential(tenant, "bad")],
+        vec![(tenant, "bad".to_owned())],
         "the refused secret is not read again"
     );
 }
@@ -515,42 +558,21 @@ async fn a_request_with_another_credential_does_not_join_a_running_sync() {
     let ctx = common::caller_in(tenant);
 
     let queued = service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "first"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("first"))
         .await
         .unwrap();
     let joined = service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "first"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("first"))
         .await
         .unwrap();
     assert_eq!(joined.session_id, queued.session_id, "same terms join");
 
     let refused = service
-        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential(tenant, "second"))
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("second"))
         .await
         .expect_err("another credential must not be told the running sync is its own");
     assert!(matches!(refused, DomainError::Conflict(_)), "{refused:?}");
     assert_eq!(pump.drain(&service).await, 1);
-}
-
-#[tokio::test]
-async fn a_credential_of_another_tenant_is_refused_without_asking_the_store() {
-    let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
-    let credentials =
-        Arc::new(FakeCredentials::default().with(theirs, "github", github_seeing("them")));
-    let service = service_with(Arc::clone(&credentials)).await;
-    let ctx = common::caller_in(mine);
-
-    let err = service
-        .sync_now(&ctx, OWNER, NAME, None, with_credential(theirs, "github"))
-        .await
-        .expect_err("a tenant may name only its own credentials");
-
-    assert!(
-        matches!(err, DomainError::Validation { ref field, .. } if field == "credential_tenant_id"),
-        "{err:?}"
-    );
-    assert!(credentials.asked().is_empty());
-    assert_eq!(mirrored_repositories(&service, &ctx).await, 0);
 }
 
 #[tokio::test]
@@ -583,7 +605,7 @@ async fn a_named_credential_is_refused_by_a_gear_without_a_credential_store() {
     let ctx = common::caller_in(tenant);
 
     let err = service
-        .sync_now(&ctx, OWNER, NAME, None, with_credential(tenant, "github"))
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("github"))
         .await
         .expect_err("a read without a token must not stand in for a named credential");
 
@@ -615,7 +637,6 @@ async fn the_rest_sync_route_takes_a_credential_key() {
     .layer(axum::Extension(ctx.clone()));
 
     let accepted = router
-        .clone()
         .oneshot(post(&format!(
             "/github-mirror/v1/repos/{OWNER}/{NAME}/sync?credential_key=github"
         )))
@@ -623,18 +644,9 @@ async fn the_rest_sync_route_takes_a_credential_key() {
         .unwrap();
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     assert_eq!(pump.drain(&service).await, 1);
-    assert_eq!(credentials.asked(), vec![credential(tenant, "github")]);
+    assert_eq!(credentials.asked(), vec![(tenant, "github".to_owned())]);
     assert_eq!(
         description(&service, &ctx).await.as_deref(),
         Some("seen by A")
     );
-
-    let foreign = router
-        .oneshot(post(&format!(
-            "/github-mirror/v1/repos/{OWNER}/{NAME}/sync?credential_key=github&credential_tenant_id={}",
-            Uuid::new_v4()
-        )))
-        .await
-        .unwrap();
-    assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
 }

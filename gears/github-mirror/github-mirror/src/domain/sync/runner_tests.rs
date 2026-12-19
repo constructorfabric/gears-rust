@@ -496,7 +496,10 @@ async fn phases_drain_in_order_with_three_tasks_in_flight() {
 #[tokio::test(start_paused = true)]
 async fn above_the_backlog_bound_refinement_still_fills_every_lane() {
     let per_index = usize::try_from(BACKPRESSURE_HIGH).unwrap();
-    let worker = Arc::new(ScriptedWorker::new(per_index, None));
+    let worker = Arc::new(ScriptedWorker::new(
+        per_index,
+        Some(Duration::from_millis(1)),
+    ));
     let runner = runner_over(Arc::clone(&worker), 3, CancellationToken::new());
 
     let report = runner.run().await;
@@ -636,5 +639,79 @@ async fn a_task_that_panics_is_accounted_for_and_the_run_still_ends() {
             .remaining_count_for_phase(session_id, TaskPhase::Discovery),
         0,
         "the panicked task's queue entry must be failed, not left running"
+    );
+}
+
+/// Discovery seeds one Index task; the Index task seeds one Refine task and
+/// then waits, up to a minute, for that Refine task to start.
+#[derive(Default)]
+struct SeedsAndWaits {
+    refine_started: tokio::sync::Notify,
+    events: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait]
+impl Worker for SeedsAndWaits {
+    fn handles(&self, _kind: TaskKind) -> bool {
+        true
+    }
+
+    async fn execute(&self, ctx: &WorkerContext, task: &ExtractionTask) -> Result<(), DomainError> {
+        match task.kind {
+            TaskKind::Discover => {
+                ScriptedWorker::seed(ctx, task, TaskKind::Index(Family::Issues), None);
+            }
+            TaskKind::Index(_) => {
+                ScriptedWorker::seed(
+                    ctx,
+                    task,
+                    TaskKind::Refine(Entity::Issue),
+                    Some("1".to_owned()),
+                );
+                let waited =
+                    tokio::time::timeout(Duration::from_mins(1), self.refine_started.notified())
+                        .await;
+                self.events.lock().unwrap().push(if waited.is_ok() {
+                    "index ended after the refine started"
+                } else {
+                    "index gave up waiting"
+                });
+            }
+            TaskKind::Refine(_) => {
+                self.events.lock().unwrap().push("refine started");
+                self.refine_started.notify_one();
+            }
+            TaskKind::Verify(_) => {}
+        }
+        Ok(())
+    }
+}
+
+fn runner_of(worker: Arc<SeedsAndWaits>, lanes: usize) -> RepoPhaseRunner {
+    RepoPhaseRunner::new(
+        vec![worker],
+        RunIdentity {
+            session_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+        },
+        NonZeroUsize::new(lanes).unwrap(),
+        CancellationToken::new(),
+        Arc::new(AtomicU8::new(0)),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seeded_refinement_starts_while_its_index_task_still_runs() {
+    let worker = Arc::new(SeedsAndWaits::default());
+
+    let report = runner_of(Arc::clone(&worker), 2).run().await;
+
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.tasks_done, 3);
+    assert_eq!(
+        *worker.events.lock().unwrap(),
+        ["refine started", "index ended after the refine started"],
+        "the runner must claim the refinement as soon as it is seeded, not wait for \
+         the Index task that seeded it to end"
     );
 }

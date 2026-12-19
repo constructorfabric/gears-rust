@@ -52,6 +52,10 @@ fn session_record(id: Uuid, status: SessionStatus, created_at: &str) -> SyncSess
         started_at: None,
         ended_at: None,
         updated_at: None,
+        scope: None,
+        since: None,
+        credential_key: None,
+        credential_key_is_candidate: false,
     }
 }
 
@@ -188,7 +192,6 @@ async fn a_watermark_is_keyed_by_repo_and_family_and_promotes_its_candidate() {
         repo_id: 42,
         family: "issues".to_owned(),
         last_seen_updated_at: None,
-        page1_etag: None,
         stage_etags: std::collections::BTreeMap::new(),
         last_head_sha: None,
         sweep_in_progress: true,
@@ -202,7 +205,6 @@ async fn a_watermark_is_keyed_by_repo_and_family_and_promotes_its_candidate() {
         repo_id: 42,
         family: "issues".to_owned(),
         last_seen_updated_at: Some("2026-08-25T09:00:00Z".to_owned()),
-        page1_etag: Some("W/\"abc\"".to_owned()),
         stage_etags: std::collections::BTreeMap::new(),
         last_head_sha: None,
         sweep_in_progress: false,

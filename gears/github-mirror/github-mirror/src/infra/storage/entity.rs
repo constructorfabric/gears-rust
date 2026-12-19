@@ -828,55 +828,6 @@ pub mod pull_request_files {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub mod repo_sync_status {
-    use super::{DeriveEntityModel, DerivePrimaryKey, DeriveRelation, EnumIter, Scopable, Uuid};
-    use sea_orm::entity::prelude::*;
-
-    /// Per-repository run status — the durable half of resume-by-rescan
-    /// (DESIGN §2 "recoverability comes from ... per-repo run-status rows").
-    ///
-    /// Keyed by the slug rather than the GitHub id because the row is written
-    /// when a sync is requested, before anything about the repository is
-    /// known. A run that never completes leaves `in_progress` behind, which is
-    /// what the resume operation looks for.
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Scopable)]
-    #[sea_orm(table_name = "gm_repo_sync_status")]
-    #[secure(
-        tenant_col = "tenant_id",
-        resource_col = "repo_full_name",
-        no_owner,
-        no_type
-    )]
-    pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub tenant_id: Uuid,
-        /// `owner/name` slug.
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub repo_full_name: String,
-        /// GitHub repository id, filled once a run has fetched it.
-        pub repo_id: Option<i64>,
-        /// `in_progress` or `complete` (PRD §5.2).
-        pub status: String,
-        /// The run that last wrote this row.
-        pub last_session_id: Option<Uuid>,
-        /// RFC3339 time of the last run that completed.
-        pub last_synced_at: Option<String>,
-        /// Credential-store key of the credential that last read the
-        /// repository, in this row's tenant; `NULL` when no credential read it.
-        pub credential_key: Option<String>,
-        /// The candidate: credential-store key a sync named, written when it
-        /// is accepted and cleared once Discovery binds it, so a resume
-        /// finds it before Discovery has bound it (gears-rust#6210).
-        pub credential_key_pending: Option<String>,
-        pub scope_json: Option<String>,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
 pub mod sync_sessions {
     use super::{DeriveEntityModel, DerivePrimaryKey, DeriveRelation, EnumIter, Scopable, Uuid};
     use sea_orm::entity::prelude::*;
@@ -916,6 +867,10 @@ pub mod sync_sessions {
         pub ended_at: Option<String>,
         /// Re-stamped by every write, the progress heartbeat included.
         pub updated_at: Option<String>,
+        pub scope_json: Option<String>,
+        pub since: Option<String>,
+        pub credential_key: Option<String>,
+        pub credential_key_is_candidate: bool,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -977,8 +932,6 @@ pub mod sync_watermarks {
         pub family: String,
         /// RFC3339 last promoted high-water mark; absent on first run.
         pub last_seen_updated_at: Option<String>,
-        /// `ETag` of page 1 from the last successful sweep (short-circuit).
-        pub page1_etag: Option<String>,
         pub stage_etags: Option<String>,
         pub last_head_sha: Option<String>,
         /// Crash-safety flag: a sweep is currently running.

@@ -32,6 +32,7 @@ credstore = { workspace = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+futures = { workspace = true }
 tracing = { workspace = true }
 opentelemetry = { workspace = true }
 inventory = { workspace = true }

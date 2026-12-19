@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use strum::IntoEnumIterator as _;
+use tokio::sync::Notify;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -128,6 +129,7 @@ impl Inner {
 #[derive(Debug, Clone, Default)]
 pub struct TaskQueue {
     inner: Arc<Mutex<Inner>>,
+    seeded: Arc<Notify>,
 }
 
 impl TaskQueue {
@@ -170,6 +172,14 @@ impl TaskQueue {
             .or_insert(0) += 1;
         inner.dedup.insert(key, row.id);
         inner.by_id.insert(row.id, row);
+        drop(inner);
+        self.seeded.notify_one();
+    }
+
+    /// Wait until a task is queued, so a runner with nothing to claim wakes
+    /// as soon as an Indexing task seeds new work.
+    pub async fn task_seeded(&self) {
+        self.seeded.notified().await;
     }
 
     /// Claim the highest-priority pending task whose phase is one of `phases`,

@@ -8,10 +8,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, FetchOptions, ForceMode, GithubPort, IssueDetail,
-    IssueDetailWants, IssueListing, ListCursor, MetadataListing, PullDetail, PullListing, RepoRef,
+    CommitListing, DeclaredCounts, FetchOptions, ForceMode, GithubPort, IssueListing, ListingState,
+    PullListing, RepoRef,
 };
-use github_mirror::domain::repo::{RepoRecord, SessionStatus, WorkflowJobRecord};
+use github_mirror::domain::repo::{
+    ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
+    CommitStatusRecord, ContributorRecord, DeploymentRecord, IssueReactionRecord,
+    IssueTimelineEventRecord, LabelRecord, MilestoneRecord, PullRequestCommitRecord,
+    PullRequestFileRecord, PullRequestRecord, ReleaseRecord, RepoRecord, ReviewRecord,
+    ReviewThreadRecord, SessionStatus, TagRecord, WorkflowJobRecord, WorkflowRecord,
+    WorkflowRunRecord,
+};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -24,7 +31,258 @@ struct NeverAnswers;
 
 #[async_trait]
 impl GithubPort for NeverAnswers {
-    async fn fetch_repository_metadata(
+    async fn get_issues_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _state: ListingState,
+        _since: Option<chrono::DateTime<chrono::Utc>>,
+        _next_url: Option<&str>,
+        _options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        unreachable!("discovery never finishes, so no listing is ever asked for")
+    }
+
+    async fn get_issue_comments_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _since: Option<chrono::DateTime<chrono::Utc>>,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_issue_events_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<IssueListing, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_requests_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _state: ListingState,
+        _since: Option<chrono::DateTime<chrono::Utc>>,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_request_comments_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _since: Option<chrono::DateTime<chrono::Utc>>,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<PullListing, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_commits_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_commit_comments_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<CommitListing, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_comparison_page(
+        &self,
+        _repo: RepoRef<'_>,
+        _base: &str,
+        _head: &str,
+        _page: u32,
+        _options: &FetchOptions,
+    ) -> Result<Option<CommitListing>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_labels(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<LabelRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_milestones(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<MilestoneRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_releases(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<ReleaseRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_branches(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<BranchRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_tags(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<TagRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_workflows(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_newest_workflow_runs(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<WorkflowRunRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_deployments(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<DeploymentRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_newest_artifacts(
+        &self,
+        _repo: RepoRef<'_>,
+        _options: &FetchOptions,
+    ) -> Result<Vec<ArtifactRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_issue_reactions(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<IssueReactionRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_issue_timeline(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<IssueTimelineEventRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_request(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_request_reviews(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<(Vec<ReviewRecord>, Vec<ContributorRecord>), DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_request_files(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<PullRequestFileRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_request_commits(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<PullRequestCommitRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_review_threads(
+        &self,
+        _repo: RepoRef<'_>,
+        _number: i64,
+        _options: &FetchOptions,
+    ) -> Result<(Vec<ReviewThreadRecord>, bool), DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_commit(
+        &self,
+        _repo: RepoRef<'_>,
+        _sha: &str,
+        _options: &FetchOptions,
+    ) -> Result<(CommitRecord, Vec<CommitFileRecord>), DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_commit_statuses(
+        &self,
+        _repo: RepoRef<'_>,
+        _sha: &str,
+        _options: &FetchOptions,
+    ) -> Result<Vec<CommitStatusRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_commit_check_runs(
+        &self,
+        _repo: RepoRef<'_>,
+        _sha: &str,
+        _options: &FetchOptions,
+    ) -> Result<Vec<CheckRunRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_workflow_run_jobs(
+        &self,
+        _repo: RepoRef<'_>,
+        _run_id: i64,
+        _options: &FetchOptions,
+    ) -> Result<Vec<WorkflowJobRecord>, DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_repository(
         &self,
         _owner: &str,
         _name: &str,
@@ -32,87 +290,6 @@ impl GithubPort for NeverAnswers {
     ) -> Result<RepoRecord, DomainError> {
         options.cancel.cancelled().await;
         Err(DomainError::Cancelled)
-    }
-
-    async fn list_issues(
-        &self,
-        _repo: RepoRef<'_>,
-        _cursor: ListCursor<'_>,
-        _options: &FetchOptions,
-    ) -> Result<IssueListing, DomainError> {
-        unreachable!("discovery never finishes, so no listing is ever asked for")
-    }
-
-    async fn refine_issue(
-        &self,
-        _repo: RepoRef<'_>,
-        _number: i64,
-        _wants: IssueDetailWants,
-        _options: &FetchOptions,
-    ) -> Result<IssueDetail, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn list_pull_requests(
-        &self,
-        _repo: RepoRef<'_>,
-        _cursor: ListCursor<'_>,
-        _options: &FetchOptions,
-    ) -> Result<PullListing, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn refine_pull_request(
-        &self,
-        _repo: RepoRef<'_>,
-        _number: i64,
-        _options: &FetchOptions,
-    ) -> Result<PullDetail, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn list_commits(
-        &self,
-        _repo: RepoRef<'_>,
-        _cursor: ListCursor<'_>,
-        _options: &FetchOptions,
-    ) -> Result<CommitListing, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn refine_commit(
-        &self,
-        _repo: RepoRef<'_>,
-        _sha: &str,
-        _with_ci: bool,
-        _options: &FetchOptions,
-    ) -> Result<CommitDetail, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn list_metadata(
-        &self,
-        _repo: RepoRef<'_>,
-        _options: &FetchOptions,
-    ) -> Result<MetadataListing, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn list_actions(
-        &self,
-        _repo: RepoRef<'_>,
-        _options: &FetchOptions,
-    ) -> Result<ActionsListing, DomainError> {
-        unreachable!("discovery never finishes")
-    }
-
-    async fn refine_workflow_run(
-        &self,
-        _repo: RepoRef<'_>,
-        _run_id: i64,
-        _options: &FetchOptions,
-    ) -> Result<Vec<WorkflowJobRecord>, DomainError> {
-        unreachable!("discovery never finishes")
     }
 
     async fn clear_cache(
