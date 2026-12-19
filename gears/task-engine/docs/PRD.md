@@ -360,7 +360,7 @@ A task that holds no lease (not `claimed` or `running`) has no worker to ask, so
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-tags`
 
-The system **MUST** support key-value tags on tasks. Keys (up to 128 characters) and values (up to 256 characters) are free-form strings; there is no tag registry. Tags **MUST** be filterable in search and changeable after creation. Tags belong to the tenant: they are visible only within the caller's tenant scope (§5.11), and one tenant's tag keys are never visible to another. Common keys (such as `project` or `region`) are recommendations only.
+The system **MUST** support key-value tags on tasks. Keys (up to 128 characters) and values (up to 256 characters) are free-form strings; there is no tag registry. A task **MUST NOT** carry more than a configured number of tags (default 64); a create or tag change over the limit is rejected (`400`). Tags **MUST** be filterable in search and changeable after creation (they affect only search, never scheduling). Tags belong to the tenant: they are visible only within the caller's tenant scope (§5.11), and one tenant's tag keys are never visible to another. Common keys (such as `project` or `region`) are recommendations only.
 
 - **Rationale**: Tags are cheap, tenant-local labels. A global, registered key space would add a privileged step and leak key names across tenants.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`
@@ -605,7 +605,9 @@ An event condition **SHOULD** support an optional `match_expression` that is che
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-wait-input`
 
-An **input** condition has an `input_schema` (JSON Schema or GTS type reference) and an optional `prompt`. It is satisfied by an API call that provides a JSON value valid against the schema. The value is stored and given to the worker on resume. Providing input needs the `update` action on the task (§5.11).
+An **input** condition has an `input_schema` (JSON Schema or GTS type reference) and an optional `prompt`. It is satisfied by an API call that provides a JSON value valid against the schema. The value is stored and given to the worker on resume. Providing input needs the `resolve` action on the task (§5.11), which grants nothing else.
+
+**Safe to retry**: providing the same value again (canonical-JSON equal) from the same subject **MUST** return success with the stored result and change nothing, as completion replay does; a different value, or the same value from another subject, gets `409`; a condition that timed out or was cancelled gets `400` (`failed_precondition`). The condition records the subject that answered (`resolved_by`), so the history names the one who answered. A retry stays answerable for as long as the task is retained.
 
 The schema comes from the caller, so it is untrusted input. It **MUST** be checked when the wait is set, and refused (`400`) if it is too large or too deep, refers to anything outside itself other than a GTS type the caller can see (no remote `$ref`), or uses a regular expression that cannot be checked in linear time. The provided value is subject to the payload size limit (§5.1).
 
@@ -928,10 +930,10 @@ Every access **MUST** be authorized by the platform policy decision point (AuthZ
 
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 
-- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `delete`, `claim`, `cancel`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
+- **Task actions** (resource `gts.cf.core.tasks.task.v1~`): `create`, `read`, `update`, `resolve`, `delete`, `claim`, `cancel`, `admin`, `expedite`. `expedite` allows urgency `critical` (§5.2) and is meant for platform gears and operators. `resolve` allows only answering an input wait (§5.4), so a service that answers a question gets no other right on the task. A permission on the base type covers every task type; policies can narrow it to one type or a type pattern (below).
 - **Queue actions** (resource `gts.cf.core.tasks.queue.v1~`): `read` (list and inspect queues) and `configure` (runtime configuration, §5.2). Seeing or tuning queues never grants access to task data.
 
-**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers changes an API consumer makes to a task it does not hold: tags and providing input. Reassignment needs `admin` (§5.6 Reassignment).
+**Least privilege for workers**: every worker call that carries a lease token — claim, start, progress, checkpoint, complete, release, worker wait (arm and park), and worker entries — and accept **MUST** need only `claim`. A heartbeat **MUST NOT** call the PDP: it is authenticated, it is accepted only from the subject that owns the worker session, and it changes no task data, so it only extends leases that subject already holds (§5.6 Worker sessions). A worker needs `claim` (and `read` for its own reads), never `update`; to create children of its own task it needs `create` plus the parent's lease (§5.9). `update` covers only tag changes an API consumer makes to a task it does not hold; providing input needs `resolve`. Reassignment needs `admin` (§5.6 Reassignment).
 
 - **Rationale**: Policy-based, query-level enforcement follows the platform authorization architecture ([docs/arch/authorization/DESIGN.md](../../../docs/arch/authorization/DESIGN.md)). Narrow worker permissions limit the damage a compromised worker can do.
 - **Actors**: All actors

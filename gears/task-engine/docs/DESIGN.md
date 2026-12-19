@@ -370,6 +370,7 @@ classDiagram
         +Option~DateTime~ parked_at (NULL = armed)
         +DateTime created_at
         +Option~DateTime~ resolved_at
+        +Option~String~ resolved_by (input kind: the subject that answered)
     }
 
     class TimerWait {
@@ -589,7 +590,7 @@ Reference schemas for every entity below live under [`schemas/`](./schemas/) (`t
 | `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` | Derived types (×22) | Lifecycle event types — derived from the Event Broker base event type `gts.cf.core.events.event.v1~`; each narrows `data` to its payload contract and fixes the `topic`, `partition_key`, and `allowed_subject_types` traits. See §3.2 Event Producer. |
 | `gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1` | Instance | Outbound lifecycle-events topic (instance of the Event Broker topic type). Retention `P30D` is the broker **replay horizon**, deliberately shorter than task retention (100 days): a consumer that falls further behind loses broker events but can recover the authoritative history from `GET /tasks/{id}/events` (`te_events`, kept for the task's full retention). |
 | `gts.cf.core.events.consumer_group.v1~cf.core.tasks.task_engine.v1` | Instance | Named inbound consumer group for event wait conditions. |
-| `gts.cf.toolkit.authz.permission.v1~cf.task_engine._.<name>.v1` | Instances (×10) | Permission instances: task permissions (`task_create/read/update/delete/claim/cancel/expedite`, `tasks_admin`; resource type `gts.cf.core.tasks.task.v1~`) and queue permissions (`queue_read`, `queue_configure`; resource type `gts.cf.core.tasks.queue.v1~`) per [PERMISSION_GTS_TYPE.md](../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md); fields `id`/`resource_type`/`action`/`display_name`. |
+| `gts.cf.toolkit.authz.permission.v1~cf.task_engine._.<name>.v1` | Instances (×11) | Permission instances: task permissions (`task_create/read/update/resolve/delete/claim/cancel/expedite`, `tasks_admin`; resource type `gts.cf.core.tasks.task.v1~`) and queue permissions (`queue_read`, `queue_configure`; resource type `gts.cf.core.tasks.queue.v1~`) per [PERMISSION_GTS_TYPE.md](../../../docs/arch/authorization/PERMISSION_GTS_TYPE.md); fields `id`/`resource_type`/`action`/`display_name`. |
 
 **GTS entities reused / derived from other subsystems** (not owned here):
 
@@ -814,6 +815,7 @@ Responsibilities:
   - **Timer**: set `resume_at`, auto-satisfy when time reached (via TimerService)
   - **Event**: match incoming events by `event_type`, optional `subject_id`/`subject_type`, optional CEL `match_expression`
   - **Input**: accept structured JSON input validated against declared schema. The schema is untrusted, so it is checked at set time against `input_waits` (§4.1): at most `max_schema_bytes` and `max_schema_depth`; `$ref` only to the schema itself (`#/…`) or to a GTS type resolved with the caller's visibility, never to a URL or file (the workspace `jsonschema` crate is built without remote resolvers); `pattern` / `patternProperties` compiled with the linear-time `regex` engine (`jsonschema::PatternOptions::regex()`), so a pattern that needs backtracking (look-around, back-references) is refused. Any violation → `invalid_argument` `400`, naming the rule; nothing is stored. `prompt` is at most `max_prompt_bytes`. The compiled validator is cached per condition while the wait is pending
+  - **Resolve is idempotent** (PRD §5.4 Input Wait Condition, *Safe to retry*): `resolve` runs one guarded update that matches only a `pending` input condition and stores the value, `resolved_by = ctx.subject_id`, and `resolved_at`. When it matches nothing, the engine reads the condition: `satisfied` with a canonical-JSON-equal value and the same `resolved_by` → `200` with the stored result and `Idempotency-Replayed: true`, no write; `satisfied` otherwise → `409` `conflict`; `timed_out` / `cancelled` → `400` `failed_precondition`. The stored value is the dedup record, so no idempotency key is kept. `te_wait_conditions` is live-only, so once the task is terminal the row is gone; the condition's local `te_events` row (`waitConditionSatisfied`, kept for the task's retention) stores `resolved_by` and `sha256(jcs(value))`, and a late retry is answered from it the same way (equal hash and subject → `200` replay, else `409`). The published event never carries the value or its hash.
   - **Children**: satisfied when the task has no non-terminal children (`te_task_state.parent_task_id`). Checked at park time (no live child → satisfied at once) and after each child's terminal transition (§4.6 Cascades); `resolved_payload` holds the count of children per terminal state
 - Support ALL/ANY semantics for multiple wait conditions on a single task
 - **Arm, then park** (PRD §5.4 Arm before acting): `POST /tasks/{id}/wait-conditions` with `park = false` (worker, fenced by `lease_token`, task stays `running`) inserts the group with `parked_at = NULL` (**armed**). For event conditions no subscription change is needed: the consumer already covers every waitable topic (§3.2 Event Consumer), so the condition starts matching as soon as the arm commits, and the call returns then. Matches while armed set the condition `satisfied` and store `resolved_payload`, but never change task state. `POST /tasks/{id}/wait-conditions/park` (fenced, optional checkpoint): if the armed group is already complete, delete it, return the resolved data, and keep the task `running` under the same lease; otherwise set `parked_at = now`, start the wait timeouts, and park the task as for a one-step set-wait. Any transition out of `running` other than park (complete, fail, release, lease loss, cancel) sets the armed conditions to `cancelled` in the same transaction. A task has at most one wait group (armed or parked); a second set or arm is rejected `failed_precondition` `400`
@@ -980,7 +982,8 @@ Permission model (GTS Permission types, `task_engine` resource namespace). Task 
 |---|---|---|
 | `create` | Create tasks; create entries as an API consumer | Task creation, API-consumer entry creation |
 | `read` | Read tasks, entries, events | GET endpoints on tasks (task, entries, events, wait conditions, search); naming the task as a predecessor |
-| `update` | Change a task the caller does not hold (no lease token) | Tags, wait condition resolve (provide input) |
+| `update` | Change the tags of a task the caller does not hold (no lease token) | `PATCH /tasks/{id}/tags` only |
+| `resolve` | Answer an input wait of a task the caller does not hold | `POST /wait-conditions/{id}/resolve` only; grants no other change |
 | `expedite` | Urgency `critical` | Create or raise a task to `critical` (PRD §5.2) |
 | `delete` | Reserved for administrative hard-deletion. Task/entry rows are removed **only** by engine-internal retention (§3.2 RetentionService), never by a client verb, so no client endpoint currently maps to `delete`; it is retained in the action set for forward compatibility and PDP policy authoring. | — (no client endpoint) |
 | `claim` | Claim tasks and drive the execution path (every lease-fenced call) | Worker claim, accept of a reassignment, start, progress, checkpoint, complete, release, worker wait set and park, worker entry creation. Heartbeats need no action: authentication and the session's subject guard only (§3.3 Heartbeats skip the PDP) |
@@ -1094,7 +1097,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `POST` | `/tasks/{id}/wait-conditions` | Set wait conditions — one request carries the whole group (`conditions[]` + `mode` `all`/`any`, optional checkpoint) and parks the task. With `park = false` (worker only) the group is **armed**: it starts matching while the task keeps running (PRD §5.4 Arm before acting) | `claim` (worker, with `lease_token`; there is no API-consumer path) |
 | `POST` | `/tasks/{id}/wait-conditions/park` | Park the armed group (body: `lease_token`, optional `checkpoint`). Already satisfied → `200` with resolved data, task stays `running`; otherwise the task is parked | `claim` |
 | `GET` | `/tasks/{id}/wait-conditions` | List wait conditions | `read` |
-| `POST` | `/wait-conditions/{id}/resolve` | Resolve wait condition (input) | `update` |
+| `POST` | `/wait-conditions/{id}/resolve` | Resolve wait condition (input). Idempotent: the same value from the same subject again → `200` with the stored result and `Idempotency-Replayed: true`; a different value or another subject → `409`; timed out or cancelled → `400` `failed_precondition` (§3.2 WaitConditionService) | `resolve` |
 
 #### Search & Query Endpoints
 
@@ -1774,6 +1777,7 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | `owner_tenant_id` | UUID | Inherited from task (Scopable) |
 | `created_at` | TIMESTAMP | |
 | `resolved_at` | TIMESTAMP (nullable) | |
+| `resolved_by` | VARCHAR(256) (nullable) | Input kind: the subject that answered (`ctx.subject_id`); with the stored value it is the replay record of `resolve` |
 | `eval_failures` | SMALLINT | Default 0; event kind with a `match_expression`: consecutive evaluations that ran out of budget; reset by a matching evaluation; at `event_waits.max_eval_failures` the condition resolves with reason `eval_budget_exceeded` (§3.2 Event Consumer) |
 
 **Indexes**:
@@ -2100,6 +2104,9 @@ gears:
         max_eval_failures: 10                     # consecutive budget-exceeded evaluations before the condition resolves (reason eval_budget_exceeded)
         max_wait_secs: 604800                     # cap on every event condition's timeout (default applied when none is set); bounds how long set-time consume checks stay in force (§3.2 Event wait authorization)
         slow_event_cost_warn: 1000000             # WARN log (tenant, type; no payload) when one event's total evaluation cost exceeds this
+
+      tags:
+        max_per_task: 64                  # PRD §5.1 Tags; a create or PATCH /tasks/{id}/tags over it → 400 invalid_argument
 
       input_waits:                        # PRD §5.4 Input Wait Condition; the caller's input_schema is untrusted (§3.2 WaitConditionService)
         max_schema_bytes: 16384           # serialized input_schema
