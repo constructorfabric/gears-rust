@@ -215,6 +215,7 @@ Tenant-owned tables (`te_tasks`, `te_task_state`, `te_task_results`, `te_task_en
 
 1. The `unrestricted` repositories above.
 2. The **ToolKit prefetch read** of one task by ID ([`06_authn_authz_secure_orm.md` §GET prefetch pattern](../../../docs/toolkit_unified_system/06_authn_authz_secure_orm.md)): it reads only the task's tenant, type, and queue, so the engine can ask the PDP about this task. The prefetched row is never returned and never written; the response always comes from a scoped read or a scoped, guarded write (§3.3 Authorization Model).
+3. The **revocation re-read and release** of a single-task worker call (§3.3 Worker calls): only after the call's scoped, fenced `UPDATE` matched 0 rows, the engine re-reads that one task's `lease_token`, `assignee_subject`, and `state_code` by ID, and — only if all three still match the caller's lease — releases it on the system path. Nothing from the row is returned; the caller already holds a valid lease token for the task, so the answer reveals nothing new.
 
 No other request-path access to a tenant-owned table uses `allow_all()`.
 
@@ -1022,6 +1023,8 @@ See [ADR-0016](ADR/0016-authorization-model.md) and PRD §5.11.
 **Heartbeats skip the PDP**: a heartbeat renews the caller's worker session and reports the state of the listed leases; it writes no task data. It is authenticated (local token validation), guarded on `worker_subject = ctx.subject_id` for the session, and each listed lease is checked for token, holder, and state (ADR-0017). It never calls the PDP, so a PDP outage does not expire sessions or requeue running tasks platform-wide; a revoked worker is stopped at its next PDP-checked worker call instead (below).
 
 **Worker calls**: every other worker call (start, progress, checkpoint, complete, fail, release, waits, worker entries) is authorized once per request, and the constraints are added to the fenced `UPDATE`. On an explicit denial the engine releases the task on the system path, like a voluntary release (no budget, attempt, or blacklist change), and returns `403`. An unreachable PDP returns `503` and changes nothing.
+
+**Revocation through constraints**: the PDP may allow the call while its constraints no longer cover the task (for example the worker's queue or type grant was narrowed). The fenced `UPDATE` then matches 0 rows. Before answering `LEASE_LOST`, a single-task worker call re-reads the task by ID without scope (§2.1 `allow_all()` list, item 3): if token, holder, and state still match the caller's lease, the task was excluded by scope, not lost, so the engine releases it exactly as for a denial and returns `403`; otherwise it returns `LEASE_LOST` as before. This costs one extra read, only on the failure path, and keeps a revoked task from staying `running` until its execution timeout.
 
 **Acting for a task**: the claim response carries `owner_tenant_id`, `created_by`, and `owner_id`, all set by the engine. The SDK helper for downstream calls sets `tenant_context = { root_id: owner_tenant_id, mode: root_only }`. The engine never stores or forwards the creator's bearer token.
 
