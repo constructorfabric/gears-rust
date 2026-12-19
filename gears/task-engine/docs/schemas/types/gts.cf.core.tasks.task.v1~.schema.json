@@ -109,7 +109,7 @@
         ]
       },
       "authority": {
-        "description": "Creator authority. Workers act as themselves, so this trait states whose rights bound what they do for a task. 'creator_verified' (default): at creation the engine asks the PDP, with the creator's own security context and the task's owner tenant, whether each check's action is allowed on each referenced resource; a denial, an unreachable PDP, or a result the engine cannot fully evaluate rejects the create. Checked resource references are stored and published as verified. 'worker': the work uses only the worker's authority; allowed only for platform-owned types (a tenant-owned type declaring it cannot be created). Absent means 'creator_verified' with no checks: nothing is verified and every resource reference is stored with verified = false.",
+        "description": "Creator authority. Workers act as themselves, so this trait states whose rights bound what they do for a task. 'creator_verified' (default): at creation the engine asks the PDP, with the creator's own security context and the task's owner tenant, whether each check's action is allowed on each referenced resource; a denial, an unreachable PDP, or a result the engine cannot fully evaluate rejects the create. Checked resource references are stored as verified; reads, the claim response, and the task lookup report it, while events carry no verification data. 'worker': the work uses only the worker's authority; allowed only for platform-owned types (a tenant-owned type declaring it cannot be created). Absent means 'creator_verified' with no checks: nothing is verified and every resource reference is stored with verified = false.",
         "type": "object",
         "additionalProperties": false,
         "properties": {
