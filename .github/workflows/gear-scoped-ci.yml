@@ -271,10 +271,31 @@ jobs:
         if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          # cargo-gears resolves GEAR=<gear> to -p flags in gears.mk; without it
-          # GEAR_PKGS is empty and fmt/clippy silently check the whole workspace.
-          # Keep in step with CARGO_GEARS_VERSION in .gears-dna/gears.mk.
-          tool: cargo-hack, nextest, cargo-llvm-cov, cargo-gears@0.0.8
+          tool: cargo-hack, nextest, cargo-llvm-cov
+
+      # cargo-gears resolves GEAR=<gear> to -p flags in gears.mk; without it
+      # GEAR_PKGS is empty and fmt/clippy silently check the whole workspace.
+      # The version comes from CARGO_GEARS_VERSION in .gears-dna/gears.mk, so
+      # there is one place to bump it.
+      - name: Read the cargo-gears version from gears.mk
+        if: runner.environment == 'github-hosted'
+        id: cargo-gears-version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^CARGO_GEARS_VERSION[[:space:]]*?=[[:space:]]*//p' .gears-dna/gears.mk)
+          if [[ -z "$version" ]]; then
+            echo "::error file=.gears-dna/gears.mk::CARGO_GEARS_VERSION not found"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The repo's own action restores the executable ci.yml builds on main
+      # instead of compiling cargo-gears on every run.
+      - name: Install cargo-gears
+        if: runner.environment == 'github-hosted'
+        uses: ./.github/actions/cargo-gears
+        with:
+          version: ${{ steps.cargo-gears-version.outputs.version }}
 
       # This workflow never runs on a push to main, so it only reads the
       # shared build cache.
