@@ -28,6 +28,7 @@ use reqwest::StatusCode;
 use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, WWW_AUTHENTICATE};
 use sea_orm::prelude::Uuid;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -52,9 +53,10 @@ const PUBLISHED: &str = "report request published";
 const NOT_PUBLISHED_UNREACHABLE: &str =
     "report request not published: the event broker cannot be reached";
 
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const REPORT_RESOURCE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const REPORT_RESOURCE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// The example topic's partitions: the committed `event-broker.yaml` names no
 /// count, so the broker gives it its built-in 8.
@@ -189,7 +191,6 @@ fn stored_request(
             "subject_type": REPORT_SUBJECT_TYPE,
             "subject_owner": owner,
             "occurred_at": read_back("occurred_at"),
-            "trace_parent": null,
             "data": { "travel_cents": travel, "meals_cents": meals },
             "partition": read_back("partition"),
             "sequence": sequence,

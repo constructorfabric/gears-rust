@@ -54,6 +54,7 @@ use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use sea_orm::prelude::Uuid;
 use sea_orm::{ConnectOptions, Database, DbBackend, FromQueryResult, Statement};
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Changes, Contract, EventBases, FlightControl,
@@ -199,7 +200,8 @@ const FEED_CLOSED: &str = "feed closed; consumers stopped, groups deleted";
 const OUT_OF_PROCESS_START: &str = "OoP gear bootstrap starting";
 
 /// The reports topic, as the broker's event log names it.
-const REPORTS_TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
+const REPORTS_TOPIC: &str =
+    gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 
 /// The longest a feed may take to be refused while the broker refuses
 /// connections: its first broker call is a group's create, a POST the broker
@@ -232,11 +234,12 @@ const LIST_ROUTE: &str = "/reports/v1/reports";
 
 const SUBMIT_ROUTE: &str = "/reports/v1/reports";
 
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const COMPLETED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const ACTIVITY_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.activity.v1~";
-const REPORT_RESOURCE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const COMPLETED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const ACTIVITY_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.activity.v1~");
+const REPORT_RESOURCE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// Sent on every request, so the `trace_id` of an error body is this trace's.
 const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";

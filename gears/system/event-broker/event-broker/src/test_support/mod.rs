@@ -96,19 +96,6 @@ pub use single_backend::SingleBackendResolver;
 pub use spec_query_hook::{SpecQuery, SpecQueryHook};
 pub use type_registry::StaticTypesRegistry;
 
-/// The GTS **type** identifier an event names, for a test that builds an
-/// `Event` directly. A concrete event type is a derived type schema, so the
-/// identifier ends in `~` and `GtsInstanceId` would refuse it.
-///
-/// # Panics
-/// Panics if `raw` is not a well-formed GTS type identifier - a fixture
-/// mistake, not a runtime condition.
-#[must_use]
-pub fn event_type_id(raw: &str) -> gts::GtsTypeId {
-    gts::GtsTypeId::try_new(raw)
-        .unwrap_or_else(|err| panic!("'{raw}' is not a valid GTS type id: {err}"))
-}
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 

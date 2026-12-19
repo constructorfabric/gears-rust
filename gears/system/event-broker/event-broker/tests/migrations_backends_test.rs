@@ -38,6 +38,7 @@ use sea_orm_migration::MigratorTrait;
 use serde_json::json;
 use toolkit_db::migration_runner::run_migrations_for_gear;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use types_registry_sdk::PlatformTypesRegistryApi;
 use uuid::Uuid;
 
@@ -256,14 +257,14 @@ async fn the_sdk_registration_migration_applies_once_and_round_trips_its_rows_on
     the_sdk_registration_migration_applies_once_and_round_trips_its_rows(Engine::Mysql).await;
 }
 
-const TOPIC_A: &str = "gts.cf.core.events.topic.v1~x.eb.cand.a.v1";
-const TOPIC_B: &str = "gts.cf.core.events.topic.v1~x.eb.cand.b.v1";
-const TOPIC_NO_TYPES: &str = "gts.cf.core.events.topic.v1~x.eb.cand.none.v1";
-const TYPE_A1: &str = "gts.cf.core.events.event.v1~x.eb.cand.a1.v1~";
-const TYPE_A2: &str = "gts.cf.core.events.event.v1~x.eb.cand.a2.v1~";
-const TYPE_B1: &str = "gts.cf.core.events.event.v1~x.eb.cand.b1.v1~";
-const SUBJECT_S1: &str = "gts.x.eb.cand.s1.v1~";
-const SUBJECT_S2_ANY: &str = "gts.x.eb.cand.s2.v1~acme.*";
+const TOPIC_A: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.cand.a.v1");
+const TOPIC_B: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.cand.b.v1");
+const TOPIC_NO_TYPES: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.cand.none.v1");
+const TYPE_A1: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.cand.a1.v1~");
+const TYPE_A2: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.cand.a2.v1~");
+const TYPE_B1: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.cand.b1.v1~");
+const SUBJECT_S1: &str = gts_id!("gts.x.eb.cand.s1.v1~");
+const SUBJECT_S2_ANY: &str = gts_id!("gts.x.eb.cand.s2.v1~acme.*");
 
 fn candidate(id: &str, allowed_subject_types: &[&str]) -> EventTypeCandidate {
     EventTypeCandidate {
@@ -346,7 +347,7 @@ async fn the_spec_cache_returns_a_topics_event_type_ids_on_mysql() {
 /// The lookup over the cap on the engine's own DDL: the `topic` filter keeps
 /// a type of another topic out, and an id nobody registered is not returned.
 async fn the_spec_cache_returns_which_of_the_given_ids_are_registered_on_the_topic(engine: Engine) {
-    const TYPE_X: &str = "gts.cf.core.events.event.v1~x.eb.cand.x.v1~";
+    const TYPE_X: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.cand.x.v1~");
     let Some(matrix) = Matrix::start(engine, "spec-cache-registered").await else {
         return;
     };

@@ -81,22 +81,26 @@ impl TryFrom<PublishEventRequest> for PublishRequest {
     fn try_from(req: PublishEventRequest) -> Result<Self, DomainError> {
         // Envelope fields first. The validation pipeline puts schema-level
         // field checks ahead of event-type lookup, so an event whose `source`,
-        // `subject` or `trace_parent` is malformed is rejected for that reason
-        // even when its type is also unregistered - a check placed after the
-        // lookup could never report on a publish naming an unknown type.
-        event_broker_sdk::validate::source(&req.source)?;
-        event_broker_sdk::validate::subject(&req.subject)?;
-        if let Some(trace_parent) = &req.trace_parent {
-            PublishRequest::check_trace_parent(trace_parent)?;
+        // `subject`, `subject_type` or `trace_parent` is malformed is rejected
+        // for that reason even when its type is also unregistered - a check
+        // placed after the lookup could never report on a publish naming an
+        // unknown type.
+        event_broker_sdk::validate::Envelope {
+            subject_tenant: req.subject_tenant,
+            source: Some(&req.source),
+            subject: &req.subject,
+            subject_type: &req.subject_type,
+            subject_owner: req.subject_owner,
+            trace_parent: req.trace_parent.as_deref(),
         }
+        .check_values()?;
 
         // A GTS **type** identifier: an event is an instance of its derived
         // event type, so the identifier a publisher sends ends in `~`.
         let r#type = crate::domain::id_parse::parse_type_id(&req.type_id)?;
-        // subject_type is wrapped without validation here on purpose: the publish
-        // pipeline resolves the event type first, so an unknown type must 404
-        // before subject_type is checked. `IngestService` validates the format
-        // (and membership) via `subject_type_allowed` after that lookup.
+        // `check_values` has verified `subject_type`'s id syntax; the wrap
+        // cannot fail. Its membership is still checked by the publish pipeline
+        // via `subject_type_allowed`, after the event-type lookup.
         let subject_type = gts::GtsTypeId::new(&req.subject_type);
         Ok(PublishRequest {
             id: req.id,

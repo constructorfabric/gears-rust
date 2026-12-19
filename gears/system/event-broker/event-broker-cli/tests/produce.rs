@@ -15,6 +15,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use httpmock::{HttpMockRequest, HttpMockResponse, MockServer};
+use toolkit_gts::gts_id;
 
 const EVENTCTL: &str = env!("CARGO_BIN_EXE_eventctl");
 
@@ -275,9 +276,9 @@ fn produce_refuses_a_read_only_member_before_any_request() {
 }
 
 /// The event type the pipe cases' bodies carry, the one the type read lists.
-const PIPE_TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
+const PIPE_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
 /// The subject type the pipe cases' bodies carry.
-const PIPE_SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
+const PIPE_SUBJECT_TYPE: &str = gts_id!("gts.example.finance.report.subject.v1~");
 
 /// The event-types route the pipe's type read asks.
 const EVENT_TYPES_PATH: &str = "/event-broker/v1/event-types";

@@ -22,6 +22,7 @@ use std::time::Duration;
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -52,13 +53,15 @@ const READY_COMMITTED: &str = "report ready committed";
 const ALREADY_PROCESSED: &str =
     "report request was already processed; offset committed, nothing published again";
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const COMPLETED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const ACTIVITY_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.activity.v1~";
-const CONSUMER_GROUP: &str = "gts.cf.core.events.consumer_group.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const COMPLETED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const ACTIVITY_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.activity.v1~");
+const CONSUMER_GROUP: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
 
 /// The client agent of the worker's broker calls and the `source` of its
 /// results.
@@ -470,7 +473,6 @@ impl<'a> Split<'a> {
                         "subject_type": REPORT_SUBJECT_TYPE,
                         "subject_owner": tenant.owner,
                         "occurred_at": payload["occurred_at"],
-                        "trace_parent": null,
                         "data": { "report_id": report },
                         "partition": tenant.results_partition,
                         "sequence": payload["sequence"],
@@ -497,7 +499,6 @@ impl<'a> Split<'a> {
                         "subject": tenant.id,
                         "subject_type": ACTIVITY_SUBJECT_TYPE,
                         "occurred_at": payload["occurred_at"],
-                        "trace_parent": null,
                         "data": {},
                         "partition": tenant.results_partition,
                         "sequence": payload["sequence"],

@@ -25,6 +25,7 @@ use std::time::Duration;
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Changes, Contract, EventBases, FlightControl,
@@ -111,8 +112,8 @@ const REJOINED_BOUND: Duration = Duration::from_secs(50);
 /// The bound on each SSE frame.
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
 
 /// The source the worker's producer stamps on every result it publishes.
@@ -551,7 +552,6 @@ async fn a_worker_restarts_a_consumer_that_cannot_rejoin_and_is_unready_meanwhil
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(payload, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": report },
                     "partition": 5,
                     "sequence": 1,

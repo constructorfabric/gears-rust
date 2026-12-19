@@ -17,9 +17,10 @@ use crate::domain::model::Assignment;
 use crate::domain::streaming::source::PartitionKey;
 use crate::infra::loader::attach::{AttachRequest, attach_readers};
 use crate::test_support::{EventBrokerHarness, Json, StaticTypesRegistry};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~");
 
 fn registry() -> StaticTypesRegistry {
     StaticTypesRegistry::of(json!([

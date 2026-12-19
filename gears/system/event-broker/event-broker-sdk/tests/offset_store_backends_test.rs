@@ -32,6 +32,7 @@ use event_broker_sdk::{ConsumerGroupId, GtsInstanceId, Sequence};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
+use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 /// Bounds every database await; each one takes milliseconds when healthy.
@@ -41,7 +42,7 @@ const BOUND: Duration = Duration::from_secs(30);
 /// cache.
 const START_BOUND: Duration = Duration::from_secs(300);
 
-const TOPIC: &str = "gts.cf.test.events.topic.v1~cf.test.events.orders.v1";
+const TOPIC: &str = gts_id!("gts.cf.test.events.topic.v1~cf.test.events.orders.v1");
 
 const ROW_QUERY: &str = "SELECT consumer_group_id, topic, partition, \"offset\", updated_at \
                          FROM evbk_consumer_offsets";

@@ -15,13 +15,15 @@ use crate::config::{DeploymentMode, EventBrokerConfig};
 use crate::domain::backend::BackendResolver;
 use crate::domain::model::Topic;
 use crate::domain::resolution::{Declaration, resolve};
+use toolkit_gts::gts_id;
 
-const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
-const POSTGRES_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~";
-const TOPIC_TYPE: &str = "gts.cf.core.events.topic.v1~";
-const AUDIT_TOPIC: &str = "gts.cf.core.events.topic.v1~vendor.app.audit.topic.v1";
-const ORDERS_TOPIC: &str = "gts.cf.core.events.topic.v1~vendor.app.orders.topic.v1";
-const BILLING_TOPIC: &str = "gts.cf.core.events.topic.v1~vendor.app.billing.topic.v1";
+const MEMORY_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~");
+const POSTGRES_BACKEND: &str =
+    gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~");
+const TOPIC_TYPE: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const AUDIT_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~vendor.app.audit.topic.v1");
+const ORDERS_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~vendor.app.orders.topic.v1");
+const BILLING_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~vendor.app.billing.topic.v1");
 
 /// A value that stands for a credential: it must never surface.
 const SENTINEL: &str = "s3cr3t-sentinel";

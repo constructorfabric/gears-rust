@@ -29,12 +29,13 @@ mod fake_broker;
 
 use fake_broker::{Call, FakeBroker};
 
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 const REPORT: Uuid = uuid!("c0000000-0000-4000-8000-000000000001");
 const EVENT: Uuid = uuid!("e0000000-0000-4000-8000-000000000001");
 
 const TENANT_A: Uuid = uuid!("a0000000-0000-4000-8000-000000000001");
 const ALICE: Uuid = uuid!("11000000-0000-4000-8000-000000000001");
-const EMPLOYEE: &str = "gts.fabrikam.finance.reports.employee.v1~";
+const EMPLOYEE: &str = gts_id!("gts.fabrikam.finance.reports.employee.v1~");
 
 /// The groups the fake creates, in order: two for each feed a test opens.
 const GROUP_1: ConsumerGroupId = ConsumerGroupId(uuid!("6a000000-0000-4000-8000-000000000001"));
@@ -74,8 +75,9 @@ const FEED_CLOSED: &str = "feed closed; consumers stopped, groups deleted";
 const GROUP_LEFT: &str =
     "feed closed; a consumer group could not be deleted at the broker and stays without a member";
 
-const READY_TYPE: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const COMPLETED_TYPE: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~";
+const READY_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const COMPLETED_TYPE: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~");
 
 /// The most times [`logged_lines`] yields to the runtime. A feed's close is a
 /// task spawned on the test's own runtime and logs after its fake calls, none
@@ -91,14 +93,6 @@ fn alice() -> SecurityContext {
         .subject_tenant_id(TENANT_A)
         .build()
         .unwrap_or_else(|error| panic!("a context with a subject and a tenant: {error}"))
-}
-
-/// The reports topic the feed consumes.
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::new(
-        gts_id!("cf.core.events.topic.v1~"),
-        "fabrikam.finance.reports.events.v1",
-    )
 }
 
 /// The snapshot instant a feed opens from.
@@ -441,7 +435,11 @@ async fn a_feed_whose_second_group_is_refused_deletes_the_first() {
         detail: "the caller may not create a consumer group".to_owned(),
     };
     let fake = Arc::new(FakeBroker::new([Ok(GROUP_1), Err(refused)]));
-    let feeds = Feeds::new(fake.clone(), topic(), LIFETIME);
+    let feeds = Feeds::new(
+        fake.clone(),
+        GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
+        LIFETIME,
+    );
 
     let opened = feeds.open(&alice(), since(), &CursorLine::empty()).await;
 
@@ -479,7 +477,11 @@ async fn a_feed_whose_second_group_is_refused_deletes_the_first() {
 #[tokio::test]
 async fn a_feed_whose_consumer_cannot_start_deletes_both_groups() {
     let fake = Arc::new(FakeBroker::new([Ok(GROUP_1), Ok(GROUP_2)]));
-    let feeds = Feeds::new(fake.clone(), topic(), LIFETIME);
+    let feeds = Feeds::new(
+        fake.clone(),
+        GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
+        LIFETIME,
+    );
 
     let opened = feeds.open(&alice(), since(), &CursorLine::empty()).await;
 
@@ -828,7 +830,12 @@ async fn a_frame_waiting_at_the_deadline_is_not_written() {
 #[tokio::test]
 async fn an_open_past_the_capacity_is_refused_before_any_broker_call() {
     let fake = Arc::new(FakeBroker::new([Ok(GROUP_1)]));
-    let feeds = Feeds::with_capacity(fake.clone(), topic(), LIFETIME, 1);
+    let feeds = Feeds::with_capacity(
+        fake.clone(),
+        GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
+        LIFETIME,
+        1,
+    );
     let held = Arc::clone(&feeds.slots)
         .try_acquire_owned()
         .unwrap_or_else(|error| panic!("the one feed slot: {error}"));
@@ -866,7 +873,12 @@ async fn a_failed_open_frees_its_feed_slot() {
         Ok(GROUP_3),
         Ok(GROUP_4),
     ]));
-    let feeds = Feeds::with_capacity(fake.clone(), topic(), LIFETIME, 1);
+    let feeds = Feeds::with_capacity(
+        fake.clone(),
+        GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
+        LIFETIME,
+        1,
+    );
     let not_started = Err(
         "the browser feed could not be opened: internal: the event types cannot be listed"
             .to_owned(),
@@ -1319,7 +1331,12 @@ async fn a_dropped_open_frees_its_feed_slot() {
         created: Arc::clone(&created),
         hold_from: 0,
     };
-    let feeds = Feeds::with_capacity(Arc::new(held), topic(), LIFETIME, 1);
+    let feeds = Feeds::with_capacity(
+        Arc::new(held),
+        GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
+        LIFETIME,
+        1,
+    );
     let ctx = alice();
     let line = CursorLine::empty();
     let mut open = Box::pin(feeds.open(&ctx, since(), &line));
@@ -1409,7 +1426,12 @@ async fn an_open_dropped_after_its_first_group_holds_its_slot_until_its_close_de
         created: Arc::clone(&created),
         hold_from: 1,
     };
-    let feeds = Feeds::with_capacity(Arc::new(held), topic(), LIFETIME, 1);
+    let feeds = Feeds::with_capacity(
+        Arc::new(held),
+        GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id"),
+        LIFETIME,
+        1,
+    );
     let ctx = alice();
     let line = CursorLine::empty();
     let mut open = Box::pin(feeds.open(&ctx, since(), &line));

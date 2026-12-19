@@ -2,22 +2,20 @@
 
 use crate::domain::model::Sequence;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 
 use crate::domain::model::Assignment;
 
 use super::assignment::{AssignmentDelta, Generation};
 
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1")
-        .expect("static topic id is valid")
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
 
 /// `offset` and `last_examined` are set to values that differ from the defaults
 /// on purpose, so a test that passes cannot be passing because they happened to
 /// match.
 fn held(partition: i32) -> Assignment {
     Assignment {
-        topic: topic(),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static topic id is valid"),
         partition,
         offset: Sequence::assigned(500),
         last_examined: Sequence::assigned(700),

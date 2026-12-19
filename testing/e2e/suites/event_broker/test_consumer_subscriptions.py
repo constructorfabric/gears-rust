@@ -769,7 +769,11 @@ async def test_join_with_a_nil_interest_tenant_returns_400(api):
         "instance": f"{API_BASE}/subscriptions",
         "trace_id": TRACE_ID,
         "context": {
-            "format": "InvalidTenant: interest 0: the interest's tenant must not be the nil UUID",
+            "field_violations": [{
+                "field": "subject_tenant",
+                "description": "interest 0: the interest's tenant must not be the nil UUID",
+                "reason": "invalid_tenant",
+            }],
             "resource_type": "gts.cf.core.events.request.v1~",
         },
     }
@@ -1055,7 +1059,11 @@ async def test_join_only_mine_foreign_tenant(api):
             "instance": f"{API_BASE}/subscriptions",
             "trace_id": TRACE_ID,
             "context": {
-                "format": "InvalidTenant: interest 0: only_mine reads the caller's own tenant",
+                "field_violations": [{
+                    "field": "subject_tenant",
+                    "description": "interest 0: only_mine reads the caller's own tenant",
+                    "reason": "invalid_tenant",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         }

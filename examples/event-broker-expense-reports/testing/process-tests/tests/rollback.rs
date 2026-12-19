@@ -27,6 +27,7 @@ use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -61,11 +62,12 @@ const WAKE_DROPPED: &str = "Wake dropped unhandled: any committed rows wait for 
 /// `:1310-1314`); a re-JOIN reads the offsets table.
 const SEEK_FAILED: &str = "transactional seek after JOIN failed; re-joining";
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const COMPLETED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const ACTIVITY_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.activity.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const COMPLETED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const ACTIVITY_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.activity.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
@@ -186,7 +188,6 @@ async fn a_rollback_after_the_report_row_stores_nothing_and_retries_until_the_of
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&first_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": first_report },
                     "partition": 5,
                     "sequence": 1,
@@ -321,7 +322,6 @@ async fn a_rollback_after_the_report_row_stores_nothing_and_retries_until_the_of
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": second_report },
                     // Each report's completed event follows its ready event
                     // on the tenant's partition: the rolled-back attempts
@@ -363,7 +363,6 @@ async fn a_rollback_after_the_report_row_stores_nothing_and_retries_until_the_of
                         "subject": TENANT_A,
                         "subject_type": ACTIVITY_SUBJECT_TYPE,
                         "occurred_at": read_back(&completed, "occurred_at"),
-                        "trace_parent": null,
                         "data": {},
                         "partition": 5,
                         "sequence": sequence,
@@ -466,7 +465,6 @@ async fn a_failing_second_enqueue_discards_the_first_wake_and_retries_until_both
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&first_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": first_report },
                     "partition": 5,
                     "sequence": 1,
@@ -599,7 +597,6 @@ async fn a_failing_second_enqueue_discards_the_first_wake_and_retries_until_both
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": second_report },
                     // Each report's completed event follows its ready event
                     // on the tenant's partition: the ready results the
@@ -638,7 +635,6 @@ async fn a_failing_second_enqueue_discards_the_first_wake_and_retries_until_both
                         "subject": TENANT_A,
                         "subject_type": ACTIVITY_SUBJECT_TYPE,
                         "occurred_at": read_back(&completed, "occurred_at"),
-                        "trace_parent": null,
                         "data": {},
                         "partition": 5,
                         "sequence": sequence,

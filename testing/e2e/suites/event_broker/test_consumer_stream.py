@@ -486,8 +486,6 @@ async def test_multipart_stream_delivers_event_frame(api, test_env):
                 "partition": 0,
                 "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
-                "trace_parent": None,
-                "data": None,
             },
         }
         for event_id in (
@@ -515,8 +513,6 @@ async def test_multipart_stream_delivers_event_frame(api, test_env):
                     "payload": {
                         **event,
                         "occurred_at": payload["occurred_at"],
-                        "trace_parent": None,
-                        "data": None,
                         "partition": 0,
                         "sequence": payload["sequence"],
                         "sequence_time": payload["sequence_time"],
@@ -1564,8 +1560,6 @@ async def test_control_progress_frame_emitted_on_filtered_stream(api, test_env):
                     "payload": {
                         **event,
                         "occurred_at": payload["occurred_at"],
-                        "trace_parent": None,
-                        "data": None,
                         "partition": 0,
                         "sequence": payload["sequence"],
                         "sequence_time": payload["sequence_time"],
@@ -1847,8 +1841,6 @@ async def test_subject_types_selector(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -2066,8 +2058,6 @@ async def test_only_mine_delivery(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -2274,7 +2264,7 @@ async def test_subtree_delivery(api, test_env):
                             payload = frame["payload"]
                             assert isinstance(payload, dict)
                             assert set(payload) == {
-                                *event, "trace_parent", "partition", "sequence", "sequence_time",
+                                *event, "partition", "sequence", "sequence_time",
                             }
                             assert payload["type"] == event_type
                             assert payload["subject_tenant"] in visible_tenants
@@ -2295,7 +2285,6 @@ async def test_subtree_delivery(api, test_env):
                             assert {**payload, "occurred_at": observed_occurrence} == {
                                 **event,
                                 "occurred_at": _stream_instant(occurred_at),
-                                "trace_parent": None,
                                 "partition": 0,
                                 "sequence": sequence,
                                 "sequence_time": payload["sequence_time"],

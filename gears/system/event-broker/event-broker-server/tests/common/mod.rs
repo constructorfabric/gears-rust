@@ -18,13 +18,14 @@ use anyhow::{Context as _, Result, ensure};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
+use toolkit_gts::gts_id;
 
 const STARTUP: Duration = Duration::from_secs(30);
 const STARTUP_RECHECK: Duration = Duration::from_millis(40);
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 const PUBLISH_RECHECK: Duration = Duration::from_millis(20);
-const TOPIC: &str = "gts.cf.core.events.topic.v1~";
-const EVENT: &str = "gts.cf.core.events.event.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const EVENT: &str = gts_id!("gts.cf.core.events.event.v1~");
 
 /// Splits declarative fixtures into what each side of the process receives.
 ///

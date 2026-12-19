@@ -77,6 +77,20 @@ fn forbidden(code: ErrorCode, message: String) -> CanonicalError {
         .create()
 }
 
+/// The body of one of the four stamped envelope refusals: the former format
+/// text as the detail, its message as the one field violation, keyed by the
+/// reason the SDK recovers it by.
+fn stamped_validation(
+    detail: &str,
+    field: &'static str,
+    description: String,
+    reason: &'static str,
+) -> CanonicalError {
+    ResourceErrorBuilder::__invalid_argument(event_broker_sdk::error::resources::REQUEST, detail)
+        .with_field_violation(field, description, reason)
+        .create()
+}
+
 fn conflict(code: ErrorCode, message: String, resource: String) -> CanonicalError {
     let reason = code.precondition_reason();
     let builder = match code {
@@ -180,11 +194,44 @@ impl From<DomainError> for CanonicalError {
                 .create(),
 
             DomainError::Validation { code, message } => {
-                // `invalid_argument()` takes no detail argument; `.with_format`
-                // is what sets `Problem.detail`.
-                EventBrokerResourceError::invalid_argument()
-                    .with_format(format!("{code}: {message}"))
-                    .create()
+                // `invalid_argument()` takes no detail argument; the detail the
+                // constructor takes is what sets `Problem.detail`.
+                //
+                // The four envelope-value codes stamp their violation as a
+                // field violation, so the SDK recovers the typed refusal off
+                // the reason (the same identity the TextField path stamps);
+                // the former format text rides as the detail unchanged. The
+                // other validation codes keep the format-only body - they name
+                // no single field.
+                match code {
+                    ErrorCode::InvalidTenant => stamped_validation(
+                        &format!("{code}: {message}"),
+                        "subject_tenant",
+                        message,
+                        reasons::INVALID_TENANT,
+                    ),
+                    ErrorCode::InvalidSubjectOwner => stamped_validation(
+                        &format!("{code}: {message}"),
+                        "subject_owner",
+                        message,
+                        reasons::INVALID_SUBJECT_OWNER,
+                    ),
+                    ErrorCode::InvalidSubjectType => stamped_validation(
+                        &format!("{code}: {message}"),
+                        "subject_type",
+                        message,
+                        reasons::INVALID_SUBJECT_TYPE,
+                    ),
+                    ErrorCode::SubjectTypeNotAllowed => stamped_validation(
+                        &format!("{code}: {message}"),
+                        "subject_type",
+                        message,
+                        reasons::SUBJECT_TYPE_NOT_ALLOWED,
+                    ),
+                    _ => EventBrokerResourceError::invalid_argument()
+                        .with_format(format!("{code}: {message}"))
+                        .create(),
+                }
             }
 
             DomainError::TextField {

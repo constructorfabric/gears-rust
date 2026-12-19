@@ -24,6 +24,7 @@ use toolkit::directory::{
     DirectoryClient, RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo,
 };
 use toolkit::{ClientHub, Gear, GearCtx, HealthcheckStatus, RestApiCapability};
+use toolkit_gts::gts_id;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1039,8 +1040,8 @@ async fn an_unreachable_backend_does_not_stop_the_start_and_its_topics_are_unava
     use event_broker_sdk::backend::{BackendError, Partition, TopicPartition};
     use event_broker_sdk::models::PartitionRange;
 
-    const AUDIT_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.audit.topic.v1";
-    const ORDERS_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.topic.v1";
+    const AUDIT_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.audit.topic.v1");
+    const ORDERS_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.topic.v1");
     let sections = json!({
         "backends": {
             "main": { "type": "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~" },

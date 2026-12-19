@@ -75,12 +75,14 @@ pub(crate) struct PublishEventWire {
 }
 
 /// The publish body of an [`EventV1`]. It refuses what [`EventV1::check_publishable`]
-/// refuses, and a `meta.version` past the wire's `i32`.
+/// refuses, what [`EventV1::check_envelope`] refuses, and a `meta.version` past the
+/// wire's `i32`.
 impl TryFrom<&EventV1> for PublishEventWire {
     type Error = EventBrokerError;
 
     fn try_from(event: &EventV1) -> Result<Self, EventBrokerError> {
         event.check_publishable()?;
+        event.check_envelope()?;
         // `check_publishable` already refused a missing source; the type still holds an
         // `Option`.
         let Some(source) = event.source() else {
@@ -572,6 +574,7 @@ pub(crate) struct EventPayloadWire {
     pub subject_owner: Option<Uuid>,
     pub occurred_at: chrono::DateTime<chrono::Utc>,
     pub trace_parent: Option<String>,
+    #[serde(default)]
     pub data: JsonValue,
     pub partition: Option<i32>,
     pub sequence: Option<i64>,

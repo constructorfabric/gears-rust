@@ -118,7 +118,9 @@ pub(crate) struct EventPayloadDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     subject_owner: Option<Uuid>,
     occurred_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trace_parent: Option<String>,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     data: JsonValue,
     partition: Option<i32>,
     #[schema(value_type = Option<i64>)]

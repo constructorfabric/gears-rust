@@ -12,7 +12,7 @@ use event_broker_sdk::{
 use serde_json::json;
 use uuid::Uuid;
 
-use super::common::{publish_json, topic, topic_fixture};
+use super::common::{publish_json, topic_fixture};
 use super::doubles::{RecordingBatchHandler, SharedCommits};
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.autocommit.v1");
@@ -86,7 +86,7 @@ async fn async_auto_commit_uses_resolved_group_topic_partition_and_frontier_offs
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fx.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("auto-commit-metadata"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .commit_mode(ConsumerCommitMode::auto(Duration::from_millis(5)))
         .offset_manager(offset_manager)
         .batch_handler(RecordingBatchHandler {
@@ -119,7 +119,10 @@ async fn async_auto_commit_uses_resolved_group_topic_partition_and_frontier_offs
     handle.stop().await.expect("consumer stops");
 
     assert_ne!(commit.0, ConsumerGroupId::new(Uuid::nil()));
-    assert_eq!(commit.1, topic(TOPIC));
+    assert_eq!(
+        commit.1,
+        GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")
+    );
     assert_eq!(commit.2, 0);
     assert!(commit.3 >= 0);
 }

@@ -98,3 +98,4 @@ bytes = { workspace = true }
 # `consumer_group_rebalance_integration_tests.rs` recomputes the partition hash
 # (`murmur3_x86_32`) to predict which partition a subject lands on.
 toolkit-stable-hash = { workspace = true }
+toolkit-gts = { workspace = true }

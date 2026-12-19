@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use event_broker_sdk::{ConsumerBuffering, EventBrokerError, GtsIdPattern, GtsTypeId};
 use tempfile::TempDir;
+use toolkit_gts::gts_id;
 
 use super::RunOutcome;
 use super::consumer_buffering;
@@ -20,8 +21,8 @@ use crate::signals::Signal;
 const SUBJECT: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const TENANT: &str = "00000000-0000-0000-0000-000000000002";
 const BROKER: &str = "http://127.0.0.1:8080";
-const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1";
+const DEMO_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.e2e.event_broker.ownership.v1");
 
 /// The context `chosen` of a config file, resolved from the environment.
 fn resolved_with_context() -> ResolvedContext {

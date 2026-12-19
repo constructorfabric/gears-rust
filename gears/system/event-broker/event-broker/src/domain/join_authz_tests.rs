@@ -22,6 +22,7 @@ use authz_resolver_sdk::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_security::{
     AccessScope, PlatformSecurityContext, ScopeConstraint, ScopeFilter, SecurityContext,
     pep_properties,
@@ -33,17 +34,17 @@ use crate::domain::streaming::scope_memo::{MemoKey, MemoResult};
 use crate::test_support::response::TestResponse;
 use crate::test_support::{EventBrokerHarness, Json, StaticTypesRegistry};
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const CONSUMER_GROUP_RESOURCE: &str = "gts.cf.core.events.consumer_group.v1~";
-const TOPIC_A: &str = "gts.cf.core.events.topic.v1~x.eb.joinauthz.a.v1";
-const TOPIC_B: &str = "gts.cf.core.events.topic.v1~x.eb.joinauthz.b.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.joinauthz.created.v1~";
-const SHIPPED: &str = "gts.cf.core.events.event.v1~x.eb.joinauthz.shipped.v1~";
-const B_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.joinauthz.b_happened.v1~";
-const ORDER: &str = "gts.x.eb.joinauthz.order.v1~";
-const INVOICE: &str = "gts.x.eb.joinauthz.invoice.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const CONSUMER_GROUP_RESOURCE: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
+const TOPIC_A: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.joinauthz.a.v1");
+const TOPIC_B: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.joinauthz.b.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinauthz.created.v1~");
+const SHIPPED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinauthz.shipped.v1~");
+const B_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.joinauthz.b_happened.v1~");
+const ORDER: &str = gts_id!("gts.x.eb.joinauthz.order.v1~");
+const INVOICE: &str = gts_id!("gts.x.eb.joinauthz.invoice.v1~");
 /// A selector outside the event family: it cannot match any event type.
-const NOT_AN_EVENT: &str = "gts.x.eb.joinauthz.not_an_event.v1~";
+const NOT_AN_EVENT: &str = gts_id!("gts.x.eb.joinauthz.not_an_event.v1~");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const CALLER_TENANT: Uuid = Uuid::from_u128(0x123);
@@ -2560,7 +2561,7 @@ async fn an_exact_type_with_no_candidates_is_not_post_checked() {
 /// excludes.
 #[tokio::test]
 async fn an_over_cap_topic_is_not_post_checked() {
-    const BUSY_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.joinauthz.busy.v1";
+    const BUSY_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.joinauthz.busy.v1");
     let mut types = vec![json!({ "id": BUSY_TOPIC, "partitions": 1 })];
     types.extend((0..257).map(|n| {
         json!({
@@ -2799,7 +2800,7 @@ async fn an_exact_subject_type_the_scope_admits_joins() {
 /// `ORDER` selector covers, so the interest can receive events and joins.
 #[tokio::test]
 async fn a_join_whose_scope_lists_only_derived_subject_types_succeeds() {
-    const SPECIAL_ORDER: &str = "gts.x.eb.joinauthz.order.v1~x.eb.joinauthz.special.v1~";
+    const SPECIAL_ORDER: &str = gts_id!("gts.x.eb.joinauthz.order.v1~x.eb.joinauthz.special.v1~");
     let (harness, _pdp, group) = harness_with_group(|call, _| match call {
         Call::E => Answer::Scope(vec![vec![
             Predicate::In(InPredicate::new(pep_properties::OWNER_TENANT_ID, [TENANT])),

@@ -9,14 +9,15 @@ use event_broker_sdk::dlq::DeadLetterRecord;
 use event_broker_sdk::gts_id;
 use event_broker_sdk::{
     CommitOffsetInTx, ConsumerBatching, ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery,
-    EventBatch, EventBrokerError, EventV1, Fallback, HandlerOutcome, LocalDbOffsetManager,
-    OffsetStore, Position, StoredPosition, TxBatchHandler, TxCommitHandle, TxEventHandler,
+    EventBatch, EventBrokerError, EventV1, Fallback, GtsInstanceId, HandlerOutcome,
+    LocalDbOffsetManager, OffsetStore, Position, StoredPosition, TxBatchHandler, TxCommitHandle,
+    TxEventHandler,
 };
 use sea_orm::{ConnectionTrait, Database, EntityTrait, PaginatorTrait, Set, Statement};
 use toolkit_db::secure::{AccessScope, SecureInsertExt};
 use uuid::Uuid;
 
-use super::common::{publish_json, topic, topic_fixture, wait_until};
+use super::common::{publish_json, topic_fixture, wait_until};
 
 const TX_SINGLE_TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.txsingle.v1");
 const TX_SINGLE_EVENT: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.txsingle.v1~");
@@ -245,7 +246,7 @@ async fn if_i_want_transactional_single_event_handling_i_commit_the_delivered_of
         .await
         .expect("consumer group created")
         .id;
-    let topic_id = topic(TX_SINGLE_TOPIC);
+    let topic_id = GtsInstanceId::try_new(TX_SINGLE_TOPIC).expect("valid topic GTS instance id");
     let committed_offsets = Arc::new(Mutex::new(Vec::new()));
     let assertion_manager = LocalDbOffsetManager::new(db.clone(), Fallback::Earliest);
 
@@ -254,7 +255,7 @@ async fn if_i_want_transactional_single_event_handling_i_commit_the_delivered_of
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::existing(group))
-        .topics([topic(TX_SINGLE_TOPIC)])
+        .topics([GtsInstanceId::try_new(TX_SINGLE_TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest))
         .handler(TxSingleProjector {
             db: db.clone(),
@@ -303,7 +304,7 @@ async fn if_i_want_transactional_batch_handling_i_commit_the_last_handled_offset
         .await
         .expect("consumer group created")
         .id;
-    let topic_id = topic(TX_BATCH_TOPIC);
+    let topic_id = GtsInstanceId::try_new(TX_BATCH_TOPIC).expect("valid topic GTS instance id");
     let committed_offsets = Arc::new(Mutex::new(Vec::new()));
     let assertion_manager = LocalDbOffsetManager::new(db.clone(), Fallback::Earliest);
 
@@ -312,7 +313,7 @@ async fn if_i_want_transactional_batch_handling_i_commit_the_last_handled_offset
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::existing(group))
-        .topics([topic(TX_BATCH_TOPIC)])
+        .topics([GtsInstanceId::try_new(TX_BATCH_TOPIC).expect("valid topic GTS instance id")])
         .batching(ConsumerBatching {
             max_events: 8,
             max_wait: Duration::from_millis(20),
@@ -356,7 +357,9 @@ async fn if_i_want_db_transactional_progress_i_write_business_rows_and_offset_to
     let (_raw, db) = db_with_showcase_tables().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = event_broker_sdk::ConsumerGroupId::new(Uuid::from_u128(1));
-    let topic_id = topic(gts_id!("cf.core.events.topic.v1~example.showcase.db.tx.v1"));
+    let topic_id =
+        GtsInstanceId::try_new(gts_id!("cf.core.events.topic.v1~example.showcase.db.tx.v1"))
+            .expect("valid topic GTS instance id");
     let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
 
@@ -385,9 +388,10 @@ async fn if_the_business_transaction_rolls_back_the_offset_rolls_back_too() {
     let (_raw, db) = db_with_showcase_tables().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = event_broker_sdk::ConsumerGroupId::new(Uuid::from_u128(2));
-    let topic_id = topic(gts_id!(
+    let topic_id = GtsInstanceId::try_new(gts_id!(
         "cf.core.events.topic.v1~example.showcase.db.tx_rollback.v1"
-    ));
+    ))
+    .expect("valid topic GTS instance id");
     let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
 
@@ -417,9 +421,10 @@ async fn if_i_want_transactional_dlq_i_write_the_record_and_offset_in_one_transa
     let (raw, db) = db_with_showcase_tables().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = event_broker_sdk::ConsumerGroupId::new(Uuid::from_u128(3));
-    let topic_id = topic(gts_id!(
+    let topic_id = GtsInstanceId::try_new(gts_id!(
         "cf.core.events.topic.v1~example.showcase.db.dlq.v1"
-    ));
+    ))
+    .expect("valid topic GTS instance id");
     let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
     let (event, delivery) = raw_event_for_dead_letter();
@@ -458,9 +463,10 @@ async fn if_the_transactional_dlq_rolls_back_neither_parking_nor_offset_is_durab
     let (raw, db) = db_with_showcase_tables().await;
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = event_broker_sdk::ConsumerGroupId::new(Uuid::from_u128(4));
-    let topic_id = topic(gts_id!(
+    let topic_id = GtsInstanceId::try_new(gts_id!(
         "cf.core.events.topic.v1~example.showcase.db.dlq.v1"
-    ));
+    ))
+    .expect("valid topic GTS instance id");
     let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
     let (event, delivery) = raw_event_for_dead_letter();

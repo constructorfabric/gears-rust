@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{
     AccessScope, PlatformSecurityContext, ScopeConstraint, ScopeFilter, ScopeValue,
     SecurityContext, pep_properties,
@@ -54,23 +55,24 @@ use crate::domain::streaming::read::{EventBatch, EventSlice};
 use crate::domain::streaming::scope::{CompiledScope, EVENT_TYPE, TenantSetInterner};
 use crate::test_support::{SpecQuery, SpecQueryHook};
 
-pub const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.scoped.orders.v1";
-pub const FAMILY: &str = "gts.cf.core.events.event.v1~x.eb.scoped.*";
-pub const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~";
-pub const PLACED: &str = "gts.cf.core.events.event.v1~x.eb.scoped.placed.v1~";
-pub const SHIPPED: &str = "gts.cf.core.events.event.v1~x.eb.scoped.shipped.v1~";
-pub const RETURNED: &str = "gts.cf.core.events.event.v1~x.eb.scoped.returned.v1~";
-pub const ARCHIVED: &str = "gts.cf.core.events.event.v1~x.eb.scoped.archived.v1~";
-pub const ORDER: &str = "gts.x.eb.scoped.order.v1~";
-pub const INVOICE: &str = "gts.x.eb.scoped.invoice.v1~";
+pub const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.scoped.orders.v1");
+pub const FAMILY: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.*");
+pub const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.created.v1~");
+pub const PLACED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.placed.v1~");
+pub const SHIPPED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.shipped.v1~");
+pub const RETURNED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.returned.v1~");
+pub const ARCHIVED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.archived.v1~");
+pub const ORDER: &str = gts_id!("gts.x.eb.scoped.order.v1~");
+pub const INVOICE: &str = gts_id!("gts.x.eb.scoped.invoice.v1~");
 /// A base subject type.
-const CUSTOMER: &str = "gts.x.eb.scoped.customer.v1~";
+const CUSTOMER: &str = gts_id!("gts.x.eb.scoped.customer.v1~");
 /// A subject type derived from `CUSTOMER`, under the `acme` vendor.
-const LOYALTY_MEMBER: &str = "gts.x.eb.scoped.customer.v1~acme.retail.loyalty.member.v1~";
+const LOYALTY_MEMBER: &str = gts_id!("gts.x.eb.scoped.customer.v1~acme.retail.loyalty.member.v1~");
 /// A subject type derived from `CUSTOMER`, under another vendor than `acme`.
-const PARTNER_MEMBER: &str = "gts.x.eb.scoped.customer.v1~globex.retail.loyalty.member.v1~";
+const PARTNER_MEMBER: &str =
+    gts_id!("gts.x.eb.scoped.customer.v1~globex.retail.loyalty.member.v1~");
 /// A subject type outside the `CUSTOMER` subtree.
-const SUPPLIER: &str = "gts.x.eb.scoped.supplier.v1~";
+const SUPPLIER: &str = gts_id!("gts.x.eb.scoped.supplier.v1~");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const CALLER_TENANT: Uuid = Uuid::from_u128(0x123);
@@ -1884,18 +1886,21 @@ async fn an_unchanged_group_keeps_its_decisions() {
 
 /// Derived from `CREATED`.
 pub const EXPRESS: &str =
-    "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.express.v1~";
+    gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.express.v1~");
 /// Derived from `CREATED`, a sibling of `EXPRESS`.
-pub const RUSH: &str = "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.rush.v1~";
+pub const RUSH: &str =
+    gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.rush.v1~");
 /// Derived from `EXPRESS`, two levels below `CREATED`.
-const PRIORITY: &str = "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.express.v1~x.eb.scoped.priority.v1~";
+const PRIORITY: &str = gts_id!(
+    "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.express.v1~x.eb.scoped.priority.v1~"
+);
 /// Derived from `CREATED`; never a candidate here.
 const CREATED_AUDIT: &str =
-    "gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.audit.v1~";
+    gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.created.v1~x.eb.scoped.audit.v1~");
 /// A type outside `FAMILY`.
-const OUTSIDER: &str = "gts.cf.core.events.event.v1~x.eb.unscoped.created.v1~";
+const OUTSIDER: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.unscoped.created.v1~");
 /// A subject type no event here carries.
-const AUDIT_SUBJECT: &str = "gts.x.eb.scoped.audit.v1~";
+const AUDIT_SUBJECT: &str = gts_id!("gts.x.eb.scoped.audit.v1~");
 
 /// A filter over one interest in `types` on `TOPIC`, whose group holds
 /// `candidates` and a scope over `TENANT` that `filters` narrow. It asks
@@ -2042,9 +2047,9 @@ async fn the_all_types_wildcard_admits_every_event_type_of_its_topic() {
 /// minor version of it, and never against another major version.
 #[tokio::test]
 async fn a_selector_without_a_minor_version_admits_its_minor_versions() {
-    const FIRST_MINOR: &str = "gts.cf.core.events.event.v1~x.eb.scoped.minor.v1.0~";
-    const SECOND_MINOR: &str = "gts.cf.core.events.event.v1~x.eb.scoped.minor.v1.1~";
-    const NEXT_MAJOR: &str = "gts.cf.core.events.event.v1~x.eb.scoped.minor.v2~";
+    const FIRST_MINOR: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.minor.v1.0~");
+    const SECOND_MINOR: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.minor.v1.1~");
+    const NEXT_MAJOR: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.scoped.minor.v2~");
     let pdp = TypePdp::answering(|_| Answer::Allow);
     let filter = selecting(
         &pdp,

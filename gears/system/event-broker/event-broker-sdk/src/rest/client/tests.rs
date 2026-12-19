@@ -401,6 +401,525 @@ async fn a_meta_version_past_the_wire_range_is_refused_before_any_request() {
     );
 }
 
+/// The broker refuses a nil tenant with 400 `InvalidTenant`, so the client refuses the
+/// event before it sends anything, for the single and the batch call alike.
+#[tokio::test]
+async fn a_nil_tenant_event_is_refused_before_any_request() {
+    let (base_url, prefer) = publish_server(vec![StatusCode::ACCEPTED]).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+    let mut body = published_body();
+    body["subject_tenant"] = json!(uuid::Uuid::nil());
+    let event = event_from(body);
+
+    let single = broker.publish(&ctx, &event, Ack::Accepted).await;
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = single else {
+        panic!("expected an `InvalidEventField` refusal, got {single:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_tenant", "must not be the nil UUID")
+    );
+
+    let batch = broker
+        .publish_batch(&ctx, &[publishable(), event], Ack::Accepted)
+        .await;
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = batch else {
+        panic!("expected an `InvalidEventField` refusal, got {batch:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_tenant", "must not be the nil UUID")
+    );
+
+    assert_eq!(
+        seen(&prefer),
+        Vec::<Option<String>>::new(),
+        "no request was sent"
+    );
+}
+
+/// The broker refuses a non-printable `source` with 400 `ascii_only`, so the client
+/// refuses the event before it sends anything, for the single and the batch call alike.
+#[tokio::test]
+async fn a_non_printable_source_is_refused_before_any_request() {
+    let (base_url, prefer) = publish_server(vec![StatusCode::ACCEPTED]).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+    let mut body = published_body();
+    body["source"] = json!("order-service\u{7}");
+    let event = event_from(body);
+
+    let single = broker.publish(&ctx, &event, Ack::Accepted).await;
+    let Err(EventBrokerError::InvalidTextField {
+        field,
+        detail,
+        reason,
+    }) = single
+    else {
+        panic!("expected an `InvalidTextField` refusal, got {single:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str(), reason),
+        (
+            "source",
+            "must contain only printable ASCII (0x20-0x7E)",
+            "ascii_only"
+        )
+    );
+
+    let batch = broker
+        .publish_batch(&ctx, &[publishable(), event], Ack::Accepted)
+        .await;
+    let Err(EventBrokerError::InvalidTextField {
+        field,
+        detail,
+        reason,
+    }) = batch
+    else {
+        panic!("expected an `InvalidTextField` refusal, got {batch:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str(), reason),
+        (
+            "source",
+            "must contain only printable ASCII (0x20-0x7E)",
+            "ascii_only"
+        )
+    );
+
+    assert_eq!(
+        seen(&prefer),
+        Vec::<Option<String>>::new(),
+        "no request was sent"
+    );
+}
+
+/// The broker refuses a `subject` over its 1024-byte bound with 400
+/// `field_too_long`, so the client refuses the event before it sends anything.
+#[tokio::test]
+async fn an_over_length_subject_is_refused_before_any_request() {
+    let (base_url, prefer) = publish_server(vec![StatusCode::ACCEPTED]).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+    let mut body = published_body();
+    body["subject"] = json!("x".repeat(1025));
+    let event = event_from(body);
+
+    let single = broker.publish(&ctx, &event, Ack::Accepted).await;
+    let Err(EventBrokerError::InvalidTextField {
+        field,
+        detail,
+        reason,
+    }) = single
+    else {
+        panic!("expected an `InvalidTextField` refusal, got {single:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str(), reason),
+        (
+            "subject",
+            "must be 1-1024 bytes, got 1025",
+            "field_too_long"
+        )
+    );
+
+    let batch = broker
+        .publish_batch(&ctx, &[publishable(), event], Ack::Accepted)
+        .await;
+    let Err(EventBrokerError::InvalidTextField {
+        field,
+        detail,
+        reason,
+    }) = batch
+    else {
+        panic!("expected an `InvalidTextField` refusal, got {batch:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str(), reason),
+        (
+            "subject",
+            "must be 1-1024 bytes, got 1025",
+            "field_too_long"
+        )
+    );
+
+    assert_eq!(
+        seen(&prefer),
+        Vec::<Option<String>>::new(),
+        "no request was sent"
+    );
+}
+
+/// The broker refuses a `trace_parent` that is not a W3C traceparent with 400
+/// `invalid_event_field`, so the client refuses the event before it sends anything.
+#[tokio::test]
+async fn a_malformed_trace_parent_is_refused_before_any_request() {
+    let (base_url, prefer) = publish_server(vec![StatusCode::ACCEPTED]).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+    let mut body = published_body();
+    body["trace_parent"] = json!("00-abc-def-01");
+    let event = event_from(body);
+
+    let single = broker.publish(&ctx, &event, Ack::Accepted).await;
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = single else {
+        panic!("expected an `InvalidEventField` refusal, got {single:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        (
+            "trace_parent",
+            "must be a W3C traceparent: four lowercase hex groups of 2, 32, 16 and 2 digits \
+             joined by '-'"
+        )
+    );
+
+    let batch = broker
+        .publish_batch(&ctx, &[publishable(), event], Ack::Accepted)
+        .await;
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = batch else {
+        panic!("expected an `InvalidEventField` refusal, got {batch:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        (
+            "trace_parent",
+            "must be a W3C traceparent: four lowercase hex groups of 2, 32, 16 and 2 digits \
+             joined by '-'"
+        )
+    );
+
+    assert_eq!(
+        seen(&prefer),
+        Vec::<Option<String>>::new(),
+        "no request was sent"
+    );
+}
+
+/// The broker refuses a nil `subject_owner` with 400 `invalid_event_field`, so the
+/// client refuses the event before it sends anything.
+#[tokio::test]
+async fn a_nil_subject_owner_is_refused_before_any_request() {
+    let (base_url, prefer) = publish_server(vec![StatusCode::ACCEPTED]).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+    let ctx = SecurityContext::anonymous();
+    let mut body = published_body();
+    body["subject_owner"] = json!(uuid::Uuid::nil());
+    let event = event_from(body);
+
+    let single = broker.publish(&ctx, &event, Ack::Accepted).await;
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = single else {
+        panic!("expected an `InvalidEventField` refusal, got {single:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_owner", "must not be the nil UUID")
+    );
+
+    let batch = broker
+        .publish_batch(&ctx, &[publishable(), event], Ack::Accepted)
+        .await;
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = batch else {
+        panic!("expected an `InvalidEventField` refusal, got {batch:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_owner", "must not be the nil UUID")
+    );
+
+    assert_eq!(
+        seen(&prefer),
+        Vec::<Option<String>>::new(),
+        "no request was sent"
+    );
+}
+
+/// Serves the single and batch publish routes, answering each with `status` and the
+/// broker's problem `body`, and records each request's JSON body, in order.
+async fn publish_problem_server(
+    status: StatusCode,
+    body: serde_json::Value,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let single_recorder = Arc::clone(&seen);
+    let batch_recorder = Arc::clone(&seen);
+    let single_body = body.clone();
+    let base_url = serve(
+        Router::new()
+            .route(
+                "/event-broker/v1/events",
+                post(move |axum::Json(received): axum::Json<serde_json::Value>| {
+                    let recorder = Arc::clone(&single_recorder);
+                    let answered = single_body.clone();
+                    async move {
+                        recorder.lock().expect("the recorder lock").push(received);
+                        (status, axum::Json(answered))
+                    }
+                }),
+            )
+            .route(
+                "/event-broker/v1/events:batch",
+                post(move |axum::Json(received): axum::Json<serde_json::Value>| {
+                    let recorder = Arc::clone(&batch_recorder);
+                    let answered = body.clone();
+                    async move {
+                        recorder.lock().expect("the recorder lock").push(received);
+                        (status, axum::Json(answered))
+                    }
+                }),
+            ),
+    )
+    .await;
+    (base_url, seen)
+}
+
+/// A 413 the broker answers for an event that encodes past the per-event limit
+/// (`event-broker` handler tier, the single-publish `event_too_large` shape).
+fn event_too_large_body() -> serde_json::Value {
+    json!({
+        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+        "title": "Invalid Argument",
+        "status": 413,
+        "detail": "Request validation failed",
+        "instance": "/event-broker/v1/events",
+        "context": {
+            "field_violations": [{
+                "field": "events[0]",
+                "description": "61441 bytes encoded, over the limit of 61440",
+                "reason": "event_too_large",
+            }],
+            "resource_type": "gts.cf.core.events.request.v1~",
+        },
+    })
+}
+
+/// The sizes ride in the violation's description as its last two numbers, and the
+/// recovered error carries both, so a caller learns how far over the limit it sent.
+#[tokio::test]
+async fn an_event_too_large_refusal_recovers_its_sizes() {
+    let (base_url, _) =
+        publish_problem_server(StatusCode::PAYLOAD_TOO_LARGE, event_too_large_body()).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+
+    let published = broker
+        .publish(&SecurityContext::anonymous(), &publishable(), Ack::Accepted)
+        .await;
+
+    let Err(EventBrokerError::EventTooLarge { bytes, max }) = published else {
+        panic!("expected an `EventTooLarge` refusal, got {published:?}");
+    };
+    assert_eq!((bytes, max), (61_441, 61_440));
+}
+
+/// The broker's stamped subject-type refusal (handler tier, the
+/// `SubjectTypeNotAllowed` shape) recovers to the same typed error the local
+/// envelope check produces: the event type rides the violation description.
+#[tokio::test]
+async fn a_subject_type_not_allowed_refusal_from_the_broker_reads_back_as_the_local_error() {
+    let (base_url, _) = publish_problem_server(
+        StatusCode::BAD_REQUEST,
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "SubjectTypeNotAllowed: subject_type is not in event type \
+                       'gts.cf.core.events.event.v1~x.eb.sdk.placed.v1~'s allowed_subject_types",
+            "instance": "/event-broker/v1/events",
+            "context": {
+                "field_violations": [{
+                    "field": "subject_type",
+                    "description": "subject_type is not in event type \
+                                    'gts.cf.core.events.event.v1~x.eb.sdk.placed.v1~'s \
+                                    allowed_subject_types",
+                    "reason": "subject_type_not_allowed",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        }),
+    )
+    .await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+
+    let remote = broker
+        .publish(&SecurityContext::anonymous(), &publishable(), Ack::Accepted)
+        .await
+        .expect_err("the uncovered subject type is refused");
+    let local = EventBrokerError::from(
+        crate::validate::Envelope {
+            subject_tenant: uuid::Uuid::from_u128(0x01),
+            source: None,
+            subject: "order-1",
+            subject_type: "gts.x.eb.sdk.order.v1~",
+            subject_owner: None,
+            trace_parent: None,
+        }
+        .check_subject_type_allowed(
+            &gts::GtsTypeId::try_new("gts.cf.core.events.event.v1~x.eb.sdk.placed.v1~")
+                .expect("a valid event type id"),
+            &[
+                gts::GtsIdPattern::try_new(toolkit_gts::gts_id!("gts.x.eb.sdk.other.v1~"))
+                    .expect("a valid pattern"),
+            ],
+        )
+        .expect_err("the uncovered subject type is refused"),
+    );
+
+    let (remote_type, local_type) = match (remote, local) {
+        (
+            EventBrokerError::SubjectTypeNotAllowed {
+                event_type: remote_type,
+            },
+            EventBrokerError::SubjectTypeNotAllowed {
+                event_type: local_type,
+            },
+        ) => (remote_type, local_type),
+        (remote, local) => {
+            panic!("expected SubjectTypeNotAllowed both ways, got {remote:?} / {local:?}");
+        }
+    };
+    assert_eq!(
+        remote_type,
+        "gts.cf.core.events.event.v1~x.eb.sdk.placed.v1~"
+    );
+    assert_eq!(remote_type, local_type);
+}
+
+/// A 422 the broker answers when an event's data misses its type's `data_schema`
+/// (`event-broker` handler tier, the schema-validation shape on the topic resource).
+fn schema_validation_body() -> serde_json::Value {
+    json!({
+        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+        "title": "Invalid Argument",
+        "status": 422,
+        "detail": "Request validation failed",
+        "instance": "/event-broker/v1/events",
+        "context": {
+            "field_violations": [{
+                "field": "(payload)",
+                "description": "event data does not satisfy the event type's data schema",
+                "reason": "schema_validation",
+            }],
+            "resource_type": "gts.cf.core.events.topic.v1~",
+            "resource_name": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
+        },
+    })
+}
+
+/// A refusal the recovery mapping does not recover comes back whole as `Other`, and
+/// re-renders the body the broker served. The client is first proven to send the
+/// event's wire body. `instance` is the one member the round-trip leaves out: it is a
+/// transport field of the wire body, which the canonical form does not carry.
+async fn an_unrecovered_refusal_recovers_whole_as_other(
+    event: &EventV1,
+    sent_body: serde_json::Value,
+    problem_body: serde_json::Value,
+) {
+    use toolkit_canonical_errors::Problem;
+
+    let mut expected = problem_body.clone();
+    expected
+        .as_object_mut()
+        .expect("an object body")
+        .remove("instance");
+    let status = StatusCode::from_u16(
+        problem_body["status"]
+            .as_u64()
+            .expect("a status")
+            .try_into()
+            .expect("a u16 status"),
+    )
+    .expect("a valid status");
+    let (base_url, requests) = publish_problem_server(status, problem_body).await;
+    let broker = RestBroker::new(base_url).expect("build the client");
+
+    let published = broker
+        .publish(&SecurityContext::anonymous(), event, Ack::Accepted)
+        .await;
+
+    assert_eq!(
+        requests.lock().expect("the recorder lock").clone(),
+        vec![sent_body],
+        "the event's wire body is what was sent"
+    );
+    let Err(EventBrokerError::Other { canonical }) = published else {
+        panic!("expected an `Other` error, got {published:?}");
+    };
+    let round_tripped = serde_json::to_value(Problem::from(canonical)).expect("re-renders");
+    assert_eq!(round_tripped, expected);
+}
+
+#[tokio::test]
+async fn a_schema_validation_refusal_recovers_whole_as_other() {
+    // The event's wire body: `data` is null on the source body, so it is left out.
+    an_unrecovered_refusal_recovers_whole_as_other(
+        &publishable(),
+        json!({
+            "id": "0190f1a2-0000-7000-8000-000000000c01",
+            "type": "gts.cf.core.events.event.v1~x.eb.sdk.placed.v1~",
+            "subject_tenant": "0190f1a2-0000-7000-a000-000000000c01",
+            "source": "sdk-test",
+            "subject": "order-1",
+            "subject_type": "gts.x.eb.sdk.order.v1~",
+            "occurred_at": "2026-10-01T12:00:00Z",
+        }),
+        schema_validation_body(),
+    )
+    .await;
+}
+
+/// A 400 the broker answers for a `meta.version` newer than it supports
+/// (`event-broker` handler tier, the `UnknownMetaVersion` format shape). The client's
+/// own range check only refuses a `meta.version` past `i32`, so version 2 is sent and
+/// the broker's refusal is what the caller sees.
+fn unknown_meta_version_body() -> serde_json::Value {
+    json!({
+        "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+        "title": "Invalid Argument",
+        "status": 400,
+        "detail": "UnknownMetaVersion: meta.version is newer than the broker supports (1)",
+        "instance": "/event-broker/v1/events",
+        "context": {
+            "format": "UnknownMetaVersion: meta.version is newer than the broker supports (1)",
+            "resource_type": "gts.cf.core.events.request.v1~",
+        },
+    })
+}
+
+#[tokio::test]
+async fn an_unknown_meta_version_refusal_recovers_whole_as_other() {
+    let mut body = published_body();
+    body["meta"] = json!({
+        "version": 2,
+        "producer": "0190f1a2-0000-7000-b000-000000000c01",
+        "previous": 4,
+        "sequence": 5,
+    });
+    let event = event_from(body);
+
+    // The event's wire body, `meta.version` 2 inside.
+    an_unrecovered_refusal_recovers_whole_as_other(
+        &event,
+        json!({
+            "id": "0190f1a2-0000-7000-8000-000000000c01",
+            "type": "gts.cf.core.events.event.v1~x.eb.sdk.placed.v1~",
+            "subject_tenant": "0190f1a2-0000-7000-a000-000000000c01",
+            "source": "sdk-test",
+            "subject": "order-1",
+            "subject_type": "gts.x.eb.sdk.order.v1~",
+            "occurred_at": "2026-10-01T12:00:00Z",
+            "meta": {
+                "version": 2,
+                "producer": "0190f1a2-0000-7000-b000-000000000c01",
+                "previous": 4,
+                "sequence": 5,
+            },
+        }),
+        unknown_meta_version_body(),
+    )
+    .await;
+}
+
 /// The typed consumer-group query renders the documented filterable fields
 /// (`id` eq/in, `kind` eq) as one `$filter`, joined by `and`; an empty query
 /// sends none. The query strings are compared decoded: the percent-encoding

@@ -14,7 +14,7 @@ use event_broker_sdk::{
 use serde_json::json;
 use tokio::sync::Notify;
 
-use super::common::{fixture_from_catalog, publish_json, topic, topic_fixture_with_heartbeat};
+use super::common::{fixture_from_catalog, publish_json, topic_fixture_with_heartbeat};
 use super::doubles::SeekFaultBroker;
 
 const ORDERS_TOPIC: &str = gts_id!("cf.core.events.topic.v1~cf.core.orders.topic.v1");
@@ -71,7 +71,7 @@ async fn multiple_consumer_handles_run_with_independent_lifecycle() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("orders-handle"))
-        .topics([topic(ORDERS_TOPIC)])
+        .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id")])
         .profile(ConsumerProfile::low_latency())
         .parallelism(2)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
@@ -84,7 +84,7 @@ async fn multiple_consumer_handles_run_with_independent_lifecycle() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("payments-handle"))
-        .topics([topic(PAYMENTS_TOPIC)])
+        .topics([GtsInstanceId::try_new(PAYMENTS_TOPIC).expect("valid topic GTS instance id")])
         .profile(ConsumerProfile::high_throughput())
         .parallelism(1)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Latest))
@@ -130,7 +130,7 @@ async fn the_slots_of_one_auto_anonymous_consumer_share_one_group() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("shared-slots"))
-        .topics([topic(ORDERS_TOPIC)])
+        .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id")])
         .parallelism(2)
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler)
@@ -218,7 +218,7 @@ async fn a_consumer_naming_its_group_by_gts_reference_is_refused_at_start() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::gts(named_group))
-        .topics([topic(ORDERS_TOPIC)])
+        .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler)
         .start()
@@ -299,7 +299,7 @@ async fn stopping_a_consumer_does_not_wait_for_its_streams_next_frame() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("stopped-between-frames"))
-        .topics([topic(ORDERS_TOPIC)])
+        .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NotifyingHandler {
             delivered: delivered.clone(),
@@ -353,7 +353,7 @@ async fn stopping_a_consumer_does_not_wait_for_its_streams_first_frame() {
         .group(ConsumerGroupRef::auto_anonymous(
             "stopped-before-first-frame",
         ))
-        .topics([topic(ORDERS_TOPIC)])
+        .topics([GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id")])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .handler(NoopHandler)
         .start();

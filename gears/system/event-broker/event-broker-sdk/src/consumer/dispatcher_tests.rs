@@ -45,27 +45,15 @@ use tokio_util::sync::CancellationToken;
 use toolkit_security::SecurityContext;
 
 /// A GTS type id used for the `subject_type` of fabricated events (never asserted).
-const SUBJECT_TYPE: &str = "gts.x.eb.test.subject.v1~";
-
-fn gtype(id: &str) -> GtsTypeId {
-    GtsTypeId::new(id)
-}
-
-fn ginst(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("valid GTS instance id")
-}
-
-fn gpat(id: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(id).expect("valid GTS pattern")
-}
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.test.subject.v1~");
 
 /// The event types a routing double answers a listing with: every id the query
 /// names resolves to `ORDERS_TOPIC`, and an ids-free query (the declared-topics
 /// prime) is answered with `ORDER_CREATED`, that topic's type.
 fn types_on_orders(query: &EventTypeQuery) -> Vec<EventType> {
     let type_on = |id: &str| EventType {
-        id: gtype(id),
-        topic: ginst(ORDERS_TOPIC),
+        id: GtsTypeId::new(id),
+        topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
         description: None,
         allowed_subject_types: Vec::new(),
         partition_key: "/source".to_owned(),
@@ -108,15 +96,18 @@ fn position_on(partition: u32, offset: i64) -> StoredPosition {
 }
 
 fn raw_event_on(type_id: &str, partition: u32, offset: i64) -> EventV1 {
-    EventV1::builder_for(gtype(type_id), serde_json::json!({ "offset": offset }))
-        .id(Uuid::from_u128(u128::try_from(offset).unwrap()))
-        .subject_tenant(Uuid::nil())
-        .subject(format!("event-{offset}"))
-        .subject_type_of(gtype(SUBJECT_TYPE))
-        .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
-        .build()
-        .unwrap()
-        .stamp_position(position_on(partition, offset))
+    EventV1::builder_for(
+        GtsTypeId::new(type_id),
+        serde_json::json!({ "offset": offset }),
+    )
+    .id(Uuid::from_u128(u128::try_from(offset).unwrap()))
+    .subject_tenant(Uuid::from_u128(0x7e57_0001))
+    .subject(format!("event-{offset}"))
+    .subject_type_of(GtsTypeId::new(SUBJECT_TYPE))
+    .occurred_at("2026-01-02T03:04:05Z".parse().unwrap())
+    .build()
+    .unwrap()
+    .stamp_position(position_on(partition, offset))
 }
 
 fn positions_of(events: &[EventV1]) -> Vec<StoredPosition> {
@@ -132,7 +123,11 @@ fn positions_of(events: &[EventV1]) -> Vec<StoredPosition> {
 
 /// The delivery context of a batch read from `topic` partition 3, on its first call.
 fn delivery(topic: &str) -> Delivery {
-    Delivery::new(ginst(topic), 3, 1)
+    Delivery::new(
+        GtsInstanceId::try_new(topic).expect("valid GTS instance id"),
+        3,
+        1,
+    )
 }
 
 fn sequence_of(event: &EventV1) -> i64 {
@@ -291,8 +286,14 @@ fn slow_state_detects_handler_latency_strikes_and_resets_on_fast_completion() {
 async fn partition_buffer_capacity_is_isolated_per_topic_partition() {
     let buffers: TestPartitionBuffers = Arc::new(RwLock::new(HashMap::new()));
     let topic = gts_id!("cf.core.events.topic.v1~example.dispatcher.buffer.x.v1");
-    let partition_zero = TopicPartitionKey::new(ginst(topic), 0);
-    let partition_one = TopicPartitionKey::new(ginst(topic), 1);
+    let partition_zero = TopicPartitionKey::new(
+        GtsInstanceId::try_new(topic).expect("valid GTS instance id"),
+        0,
+    );
+    let partition_one = TopicPartitionKey::new(
+        GtsInstanceId::try_new(topic).expect("valid GTS instance id"),
+        1,
+    );
 
     let first_partition_zero = enqueue_partition_batch(
         &buffers,
@@ -341,8 +342,8 @@ async fn partition_buffer_capacity_is_isolated_per_topic_partition() {
 
 fn route(topic: &str, event_type: Option<&str>) -> ConsumerRoute {
     ConsumerRoute {
-        topic: ginst(topic),
-        event_type: event_type.map(gpat),
+        topic: GtsInstanceId::try_new(topic).expect("valid GTS instance id"),
+        event_type: event_type.map(|id| GtsIdPattern::try_new(id).expect("valid GTS pattern")),
         handler_kind: ConsumerRouteHandlerKind::Batch,
     }
 }
@@ -364,7 +365,11 @@ async fn single_handler_adapter_dispatches_one_event_batch() {
         .deliver(
             &batch,
             &positions_of(&events),
-            &Delivery::new(ginst(ORDERS_TOPIC), 7, 1),
+            &Delivery::new(
+                GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
+                7,
+                1,
+            ),
         )
         .await
         .unwrap()
@@ -395,7 +400,14 @@ async fn native_batch_handler_dispatches_multiple_events_from_one_partition() {
     let batch = EventBatch::new(&events);
 
     let outcome = handler
-        .handle_batch(&batch, &Delivery::new(ginst(ORDERS_TOPIC), 5, 1))
+        .handle_batch(
+            &batch,
+            &Delivery::new(
+                GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
+                5,
+                1,
+            ),
+        )
         .await
         .unwrap();
 
@@ -824,7 +836,7 @@ fn slot_settings(broker: Arc<dyn EventBrokerApi>) -> SlotSettings {
         broker,
         type_cache: Arc::new(ConsumerTypeCache::default()),
         group: ConsumerGroupId(Uuid::from_u128(0x1801)),
-        topics: vec![ginst(ORDERS_TOPIC)],
+        topics: vec![GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id")],
         subscription_interests: Vec::new(),
         subject_tenant: InterestTenant::Tenant(Uuid::from_u128(0x1926)),
         ownership_filter: OwnershipFilter::default(),
@@ -1144,7 +1156,10 @@ async fn warn_lines_of_a_run(
         unmatched_types,
     });
     let mut dispatcher = slot_dispatcher(broker.clone());
-    dispatcher.settings.topics = vec![ginst(ORDERS_TOPIC), ginst(PAYMENTS_TOPIC)];
+    dispatcher.settings.topics = vec![
+        GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
+        GtsInstanceId::try_new(PAYMENTS_TOPIC).expect("valid GTS instance id"),
+    ];
 
     let result = tokio::time::timeout(
         BOUND,
@@ -1168,13 +1183,16 @@ async fn a_join_with_unmatched_types_logs_one_warn_listing_every_entry() {
         vec![
             UnmatchedTypes {
                 interest: 0,
-                types: vec![gpat(ORDER_CREATED)],
+                types: vec![GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern")],
             },
             UnmatchedTypes {
                 interest: 1,
                 types: vec![
-                    gpat(ORDER_UPDATED),
-                    gpat("gts.cf.core.events.event.v1~example.mock.route.*"),
+                    GtsIdPattern::try_new(ORDER_UPDATED).expect("valid GTS pattern"),
+                    GtsIdPattern::try_new(gts_id!(
+                        "gts.cf.core.events.event.v1~example.mock.route.*"
+                    ))
+                    .expect("valid GTS pattern"),
                 ],
             },
         ],
@@ -1207,7 +1225,7 @@ async fn a_rejoin_logs_the_warn_again() {
     let lines = warn_lines_of_a_run(
         vec![UnmatchedTypes {
             interest: 1,
-            types: vec![gpat(ORDER_UPDATED)],
+            types: vec![GtsIdPattern::try_new(ORDER_UPDATED).expect("valid GTS pattern")],
         }],
         2,
     )
@@ -1227,7 +1245,7 @@ async fn an_entry_past_the_joined_interests_logs_an_unknown_topic() {
     let lines = warn_lines_of_a_run(
         vec![UnmatchedTypes {
             interest: 2,
-            types: vec![gpat(ORDER_UPDATED)],
+            types: vec![GtsIdPattern::try_new(ORDER_UPDATED).expect("valid GTS pattern")],
         }],
         1,
     )
@@ -1911,7 +1929,7 @@ async fn a_settled_plain_batch_reports_its_completion_then_its_progress() {
             "{:#?}",
             vec![
                 ConsumerRuntimeEvent::HandlerBatchCompleted {
-                    topic: ginst(ORDERS_TOPIC),
+                    topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                     partition: 3,
                     outcome: BatchHandlerOutcome::AdvanceThrough {
                         offset: Sequence::assigned(10),
@@ -1920,7 +1938,7 @@ async fn a_settled_plain_batch_reports_its_completion_then_its_progress() {
                 ConsumerRuntimeEvent::ProgressAdvanced {
                     subscription: joined_subscription(1),
                     progress: vec![PartitionProgress {
-                        topic: ginst(ORDERS_TOPIC),
+                        topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                         partition: 3,
                         offset: Sequence::assigned(10),
                     }],
@@ -1960,19 +1978,19 @@ async fn a_settled_transactional_batch_reports_its_completion_its_commit_then_it
             "{:#?}",
             vec![
                 ConsumerRuntimeEvent::HandlerBatchCompleted {
-                    topic: ginst(ORDERS_TOPIC),
+                    topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                     partition: 3,
                     outcome: BatchHandlerOutcome::Success,
                 },
                 ConsumerRuntimeEvent::OffsetCommitted {
-                    topic: ginst(ORDERS_TOPIC),
+                    topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                     partition: 3,
                     offset: Sequence::assigned(10),
                 },
                 ConsumerRuntimeEvent::ProgressAdvanced {
                     subscription: joined_subscription(1),
                     progress: vec![PartitionProgress {
-                        topic: ginst(ORDERS_TOPIC),
+                        topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                         partition: 3,
                         offset: Sequence::assigned(10),
                     }],
@@ -2047,7 +2065,7 @@ async fn a_transactional_slot_cancelled_before_a_handler_call_still_delivers() {
         format!(
             "{:#?}",
             vec![ConsumerRuntimeEvent::HandlerBatchStarted {
-                topic: ginst(ORDERS_TOPIC),
+                topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                 partition: 3,
                 len: 1,
             }]
@@ -2158,7 +2176,7 @@ async fn a_cancel_set_before_a_ready_frame_wins_over_it() {
             format!(
                 "{:#?}",
                 vec![ConsumerRuntimeEvent::HandlerBatchStarted {
-                    topic: ginst(ORDERS_TOPIC),
+                    topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                     partition: 3,
                     len: 1,
                 }]
@@ -2398,7 +2416,7 @@ impl BrokerStub for RecordsJoinSelectorsBroker {
     }
 }
 
-const SELECTED_SUBJECT: &str = "gts.x.eb.test.customer.v1~";
+const SELECTED_SUBJECT: &str = gts_id!("gts.x.eb.test.customer.v1~");
 const SECOND_TOPIC: &str = gts_id!("cf.core.events.topic.v1~x.eb.test.payments.v1");
 
 /// The interests of each JOIN a consumer built by `configure` makes: the slot runs
@@ -2414,7 +2432,7 @@ async fn joined_selectors(
     let builder = configure(
         super::ConsumerBuilder::new(broker.clone())
             .subject_tenant(Uuid::from_u128(0x1924))
-            .subject_types([gpat(SELECTED_SUBJECT)]),
+            .subject_types([GtsIdPattern::try_new(SELECTED_SUBJECT).expect("valid GTS pattern")]),
     )
     .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest));
     let settings = builder
@@ -2453,8 +2471,11 @@ async fn joined_selectors(
 #[tokio::test]
 async fn a_consumers_subject_types_reach_every_joined_interest() {
     assert_eq!(
-        joined_selectors(|builder| builder.topics([ginst(ORDERS_TOPIC), ginst(SECOND_TOPIC)]))
-            .await,
+        joined_selectors(|builder| builder.topics([
+            GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
+            GtsInstanceId::try_new(SECOND_TOPIC).expect("valid GTS instance id")
+        ]))
+        .await,
         vec![vec![
             (ORDERS_TOPIC.to_owned(), vec![SELECTED_SUBJECT.to_owned()]),
             (SECOND_TOPIC.to_owned(), vec![SELECTED_SUBJECT.to_owned()]),
@@ -2466,8 +2487,11 @@ async fn a_consumers_subject_types_reach_every_joined_interest() {
 async fn a_consumers_subject_types_reach_every_explicit_subscription_interest() {
     let interest = |topic: &str| {
         super::SubscriptionInterest::builder()
-            .topic(ginst(topic))
-            .types([gpat("gts.cf.core.events.event.v1~*")])
+            .topic(GtsInstanceId::try_new(topic).expect("valid GTS instance id"))
+            .types([
+                GtsIdPattern::try_new(gts_id!("gts.cf.core.events.event.v1~*"))
+                    .expect("valid GTS pattern"),
+            ])
             .build()
             .unwrap()
     };
@@ -2556,7 +2580,7 @@ fn orders_partitions(partitions: &[u32]) -> Vec<AssignedPartition> {
     partitions
         .iter()
         .map(|&partition| AssignedPartition {
-            topic: ginst(ORDERS_TOPIC),
+            topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
             partition,
         })
         .collect()
@@ -2569,7 +2593,7 @@ fn orders_topology(partitions: &[u32]) -> WireFrame {
         assigned: partitions
             .iter()
             .map(|&partition| PartitionPosition {
-                topic: ginst(ORDERS_TOPIC),
+                topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                 partition,
                 offset: Sequence::NONE,
                 last_examined: Sequence::NONE,
@@ -2586,7 +2610,7 @@ fn topology_of(partitions: &[(&str, u32)]) -> WireFrame {
         assigned: partitions
             .iter()
             .map(|&(topic, partition)| PartitionPosition {
-                topic: ginst(topic),
+                topic: GtsInstanceId::try_new(topic).expect("valid GTS instance id"),
                 partition,
                 offset: Sequence::NONE,
                 last_examined: Sequence::NONE,
@@ -2827,19 +2851,23 @@ async fn a_topology_frame_that_moves_a_partition_to_another_topic_reports_it() {
                     subscription: joined_subscription(1),
                     assigned: vec![
                         AssignedPartition {
-                            topic: ginst(ORDERS_TOPIC),
+                            topic: GtsInstanceId::try_new(ORDERS_TOPIC)
+                                .expect("valid GTS instance id"),
                             partition: 0,
                         },
                         AssignedPartition {
-                            topic: ginst(ORDERS_TOPIC),
+                            topic: GtsInstanceId::try_new(ORDERS_TOPIC)
+                                .expect("valid GTS instance id"),
                             partition: 1,
                         },
                         AssignedPartition {
-                            topic: ginst(ORDERS_TOPIC),
+                            topic: GtsInstanceId::try_new(ORDERS_TOPIC)
+                                .expect("valid GTS instance id"),
                             partition: 2,
                         },
                         AssignedPartition {
-                            topic: ginst(PAYMENTS_TOPIC),
+                            topic: GtsInstanceId::try_new(PAYMENTS_TOPIC)
+                                .expect("valid GTS instance id"),
                             partition: 3,
                         },
                     ],
@@ -2897,13 +2925,13 @@ async fn frame_positions_are_committed_under_each_positions_topic() {
         topology_version: 2,
         assigned: vec![
             PartitionPosition {
-                topic: ginst(ORDERS_TOPIC),
+                topic: GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                 partition: 0,
                 offset: Sequence::assigned(5),
                 last_examined: Sequence::assigned(5),
             },
             PartitionPosition {
-                topic: ginst(PAYMENTS_TOPIC),
+                topic: GtsInstanceId::try_new(PAYMENTS_TOPIC).expect("valid GTS instance id"),
                 partition: 0,
                 offset: Sequence::assigned(9),
                 last_examined: Sequence::assigned(9),
@@ -2931,13 +2959,13 @@ async fn frame_positions_are_committed_under_each_positions_topic() {
         vec![
             (
                 ConsumerGroupId(Uuid::from_u128(0x1801)),
-                ginst(ORDERS_TOPIC),
+                GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid GTS instance id"),
                 0,
                 Sequence::assigned(5)
             ),
             (
                 ConsumerGroupId(Uuid::from_u128(0x1801)),
-                ginst(PAYMENTS_TOPIC),
+                GtsInstanceId::try_new(PAYMENTS_TOPIC).expect("valid GTS instance id"),
                 0,
                 Sequence::assigned(9)
             ),

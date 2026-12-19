@@ -35,6 +35,7 @@ use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use reqwest::header::{CACHE_CONTROL, HeaderName, WWW_AUTHENTICATE};
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET, Policy,
@@ -45,17 +46,18 @@ use common::{
 /// fails the test instead of hanging it.
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// The example topic's partitions: the committed `event-broker.yaml` names no
 /// count, so the broker gives it its built-in 8.
 const PARTITIONS: u32 = 8;
 
 /// What the broker puts before the uuid of an anonymous consumer group's id.
-const GROUP_ID_PREFIX: &str = "gts.cf.core.events.consumer_group.v1~";
+const GROUP_ID_PREFIX: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
 
 /// Sent on every request, so the `trace_id` of an error body is this trace's.
 const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";

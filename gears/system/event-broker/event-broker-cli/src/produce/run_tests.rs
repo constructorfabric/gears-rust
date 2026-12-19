@@ -20,6 +20,7 @@ use crate::produce::event_input::{EventDefaults, ProduceScope};
 use crate::produce::type_directory::tests::{AnsweringBroker, BatchAnswer, registered_page};
 use crate::signals::{Signal, Signals};
 use crate::transport::{BrokerEndpoint, CallLog};
+use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 
 /// The bound every awaited step in these tests keeps: a loop that never ends
@@ -161,15 +162,7 @@ const UNRESOLVED_LINE: &str = concat!(
 );
 /// The type of the second line of the unresolved-row test: the type the
 /// double's registered page names (`LINE_2`'s).
-const LINE_TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
-
-/// The `GtsTypeId` the by-id double's page map is keyed on.
-fn line_type_id(text: &str) -> GtsTypeId {
-    let Ok(id) = GtsTypeId::try_new(text) else {
-        panic!("{text} is not a GTS type id");
-    };
-    id
-}
+const LINE_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
 
 #[tokio::test]
 async fn eof_flushes_the_open_batch_and_exits_0() {
@@ -614,8 +607,12 @@ async fn a_ready_line_wins_over_a_ready_deadline() {
 async fn an_unresolved_type_row_does_not_stop_the_pipe() {
     let _turn = PIPE_TESTS.lock().await;
     let broker = Arc::new(
-        AnsweringBroker::answering_by_id([(line_type_id(LINE_TYPE), registered_page())])
-            .with_batch(BatchAnswer::Outcome(IngestOutcome::Accepted)),
+        AnsweringBroker::answering_by_id([(
+            GtsTypeId::try_new(LINE_TYPE)
+                .unwrap_or_else(|_| panic!("{LINE_TYPE} is not a GTS type id")),
+            registered_page(),
+        )])
+        .with_batch(BatchAnswer::Outcome(IngestOutcome::Accepted)),
     );
     let api: Arc<dyn EventBrokerApi> = broker.clone();
     let mut out = Vec::new();

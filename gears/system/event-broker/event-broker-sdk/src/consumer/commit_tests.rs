@@ -18,12 +18,7 @@ mod tx {
     type RecordedCommits = Mutex<Vec<RecordedCommit>>;
 
     /// The topic every handle in these tests commits for.
-    fn topic() -> GtsInstanceId {
-        GtsInstanceId::try_new(gts_id!(
-            "cf.core.events.topic.v1~example.commit.handle.x.v1"
-        ))
-        .expect("valid GTS instance id")
-    }
+    const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.commit.handle.x.v1");
 
     #[derive(Default)]
     struct RecordingTxOffsetManager {
@@ -79,7 +74,7 @@ mod tx {
 
         let manager = Arc::new(RecordingTxOffsetManager::default());
         let group = ConsumerGroupId::new(Uuid::new_v4());
-        let topic = topic();
+        let topic = GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id");
         let handle = TxCommitHandle::new(TxCommitHandleParts {
             partition: 5,
             offsets: vec![Sequence::assigned(123)],
@@ -126,7 +121,7 @@ mod tx {
 
         let manager = Arc::new(RecordingTxOffsetManager::default());
         let group = ConsumerGroupId::new(Uuid::new_v4());
-        let topic = topic();
+        let topic = GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id");
         let handle = TxCommitHandle::new(TxCommitHandleParts {
             partition: 5,
             offsets: vec![
@@ -176,7 +171,7 @@ mod tx {
 
         let manager = Arc::new(RecordingTxOffsetManager::default());
         let group = ConsumerGroupId::new(Uuid::new_v4());
-        let topic = topic();
+        let topic = GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id");
         let handle = TxCommitHandle::new(TxCommitHandleParts {
             partition: 5,
             offsets: vec![
@@ -226,7 +221,7 @@ mod tx {
 
         let manager = Arc::new(RecordingTxOffsetManager::default());
         let group = ConsumerGroupId::new(Uuid::new_v4());
-        let topic = topic();
+        let topic = GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id");
         let handle = TxCommitHandle::new(TxCommitHandleParts {
             partition: 5,
             offsets: vec![

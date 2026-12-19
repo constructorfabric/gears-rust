@@ -267,17 +267,21 @@ pub struct EventV1<P = serde_json::Value> {
     /// Full GTS subject-type identifier - the type of the entity the event is about. Required and NOT derivable from `type`: event types may be generic (e.g., `rule_applied`) across multiple subject kinds, and events may have no `data` body to introspect. ASCII only.
     #[schemars(with = "String", extend("x-gts-type-ref" = gts_id!("*")))]
     subject_type: GtsTypeId,
-    /// The platform principal of the subject's tenant that owns the event, or null for a tenant-wide event. Producer-supplied and optional: an explicit null is the same as an absent member, and a nil UUID is refused with 400 InvalidSubjectOwner. An event type whose partition key is `/subject_owner` must narrow it to a required UUID string.
-    #[schemars(required, extend("type" = ["string", "null"], "format" = "uuid"))]
+    /// The platform principal of the subject's tenant that owns the event; absent for a tenant-wide event. Producer-supplied and optional: publish accepts an explicit null and the broker stores the member as absent, and read never emits one. A nil UUID is refused with 400 InvalidSubjectOwner. An event type whose partition key is `/subject_owner` must narrow it to a required UUID string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("format" = "uuid"))]
     subject_owner: Option<Uuid>,
     /// When the event occurred (producer-stamped). ISO 8601 / RFC 3339 timestamp.
     #[schemars(with = "String", extend("format" = "date-time"))]
     occurred_at: DateTime<Utc>,
-    /// W3C Trace Context parent. Carries the trace context the event was produced under; surfaced on read responses for consumer-side trace correlation. Validated against the W3C traceparent header format.
-    #[serde(default)]
-    #[schemars(regex(pattern = r"^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"))]
+    /// W3C Trace Context parent. Carries the trace context the event was produced under; surfaced on read responses for consumer-side trace correlation. Publish accepts an explicit null and the broker stores the member as absent, and read never emits one. Validated against the W3C traceparent header format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "String",
+        regex(pattern = r"^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
+    )]
     trace_parent: Option<String>,
-    /// Event payload, validated at ingest against the resolved schema of the event's type. The only field where UTF-8 (or any non-ASCII bytes) is permitted; all other event fields are ASCII per platform convention. May be absent for body-less events (e.g., notification-only events whose semantics are fully carried by `type` + `subject`).
+    /// Event payload, validated at ingest against the resolved schema of the event's type. The only field where UTF-8 (or any non-ASCII bytes) is permitted; all other event fields are ASCII per platform convention. May be absent for body-less events (e.g., notification-only events whose semantics are fully carried by `type` + `subject`). Publish may send an explicit `null`; a delivered event never emits one - a body-less event leaves the member out.
     data: Option<P>,
     /// Server-stamped partition for the event, surfaced on read. Assigned by the storage backend from the key the event type's `partition_key` trait resolves to. Producers MUST NOT supply this field on publish; doing so is rejected with 400 InvalidBody.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,7 +300,7 @@ pub struct EventV1<P = serde_json::Value> {
     )]
     sequence_time: Option<DateTime<Utc>>,
     /// Optional publish-time transport-metadata block. Carries producer-protocol fields (producer, previous, sequence) for chained / monotonic modes. Omit entirely for stateless publish. Stripped on read responses; consumers MUST NOT rely on it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("writeOnly" = true))]
     meta: Option<EventMeta>,
 }
@@ -489,38 +493,46 @@ impl<P: GtsSchema> EventV1<P> {
         }
     }
 
-    /// Checks the envelope's values that a decoded event can break (`source`, `subject`,
-    /// `subject_owner` and `trace_parent`) against the rules [`EventV1Builder::build`]
+    /// Checks the envelope's values against the rules [`EventV1Builder::build`]
     /// applies, with the same errors: a producer calls it before it sends an event, since
-    /// an event read with serde never passed through the builder. `type` and `subject_type` are not
-    /// re-checked: the builder refuses an empty one, and decoding a `GtsTypeId` refuses an
-    /// empty id, so neither is empty on a built or decoded event. Presence is not checked
-    /// either: a built or decoded `EventV1` always has a `subject_tenant`, a `subject` and a
-    /// `subject_type`.
+    /// an event read with serde never passed through the builder. The values run through
+    /// [`crate::validate::Envelope::check`] in its one order. Presence is not checked: a
+    /// built or decoded `EventV1` always has a `subject_tenant`, a `subject` and a
+    /// `subject_type`, and a decoded `GtsTypeId` is never empty or malformed, because its
+    /// `Deserialize` runs `GtsTypeId::try_new` - so on a decoded event only the values a
+    /// serde read can break are reachable.
     ///
     /// # Errors
     ///
     /// Returns the first failure, in this order:
+    /// - [`EventBrokerError::InvalidEventField`] for `subject_tenant` when it is the nil
+    ///   UUID;
     /// - [`EventBrokerError::InvalidTextField`] for `source` when it is set and breaks
     ///   [`crate::validate::source`];
     /// - [`EventBrokerError::InvalidTextField`] for `subject` when it breaks
     ///   [`crate::validate::subject`];
+    /// - [`EventBrokerError::InvalidEventField`] for `subject_type` when it is not a GTS
+    ///   type id;
     /// - [`EventBrokerError::InvalidEventField`] for `subject_owner` when it is the nil
     ///   UUID;
     /// - [`EventBrokerError::InvalidEventField`] for `trace_parent` when it is set and is
     ///   not a W3C traceparent.
     pub(crate) fn check_envelope(&self) -> Result<(), EventBrokerError> {
-        if let Some(source) = &self.source {
-            Self::check_source(source)?;
-        }
-        Self::check_subject(&self.subject)?;
-        if let Some(owner) = self.subject_owner {
-            Self::check_subject_owner(owner)?;
-        }
-        if let Some(trace_parent) = &self.trace_parent {
-            Self::check_trace_parent(trace_parent)?;
-        }
+        self.envelope().check().map_err(EventBrokerError::from)?;
         Ok(())
+    }
+
+    /// The event's envelope as a borrowed [`crate::validate::Envelope`], the shape
+    /// [`crate::validate::Envelope::check`] reads.
+    pub(crate) fn envelope(&self) -> crate::validate::Envelope<'_> {
+        crate::validate::Envelope {
+            subject_tenant: self.subject_tenant,
+            source: self.source.as_deref(),
+            subject: &self.subject,
+            subject_type: self.subject_type.as_ref(),
+            subject_owner: self.subject_owner,
+            trace_parent: self.trace_parent.as_deref(),
+        }
     }
 
     fn check_type(r#type: &GtsTypeId) -> Result<(), EventBrokerError> {
@@ -530,28 +542,9 @@ impl<P: GtsSchema> EventV1<P> {
         Ok(())
     }
 
-    fn check_source(source: &str) -> Result<(), EventBrokerError> {
-        crate::validate::source(source).map_err(|err| EventBrokerError::invalid_text_field(&err))
-    }
-
-    fn check_subject(subject: &str) -> Result<(), EventBrokerError> {
-        crate::validate::subject(subject).map_err(|err| EventBrokerError::invalid_text_field(&err))
-    }
-
     fn check_subject_type(subject_type: &GtsTypeId) -> Result<(), EventBrokerError> {
         if subject_type.is_empty() {
             return Err(Self::required("subject_type"));
-        }
-        Ok(())
-    }
-
-    /// Refuses the nil UUID as an owner: absence is how an event says it has none.
-    fn check_subject_owner(owner: Uuid) -> Result<(), EventBrokerError> {
-        if owner.is_nil() {
-            return Err(EventBrokerError::InvalidEventField {
-                field: "subject_owner",
-                detail: "must not be the nil UUID".to_owned(),
-            });
         }
         Ok(())
     }
@@ -561,6 +554,7 @@ impl<P: GtsSchema> EventV1<P> {
     /// # Errors
     ///
     /// [`EventBrokerError::InvalidEventField`] for `trace_parent`.
+    #[cfg(feature = "rest-client")]
     pub(crate) fn check_trace_parent(trace_parent: &str) -> Result<(), EventBrokerError> {
         if !crate::validate::is_trace_parent(trace_parent) {
             return Err(EventBrokerError::InvalidEventField {
@@ -730,8 +724,8 @@ impl EventV1 {
 
     /// Checks a producer's unstamped event against
     /// [`MAX_ENCODED_BYTES`](Self::MAX_ENCODED_BYTES) as it will be sent: a deduplicating
-    /// `mode` later stamps `meta`, so its largest stamp is counted in place of the
-    /// event's `null` one. The event carries no `meta` yet.
+    /// `mode` later stamps `meta` onto the event, so the member's largest form is counted
+    /// on top of an encoding that leaves the member out. The event carries no `meta` yet.
     pub(crate) fn check_size_before_stamp(
         &self,
         mode: crate::api::ProducerMode,
@@ -739,7 +733,7 @@ impl EventV1 {
         let stamp = match mode {
             crate::api::ProducerMode::Stateless => 0,
             crate::api::ProducerMode::Monotonic | crate::api::ProducerMode::Chained => {
-                Self::json_len(&EventMeta::largest_stamp())? - "null".len()
+                Self::json_len(&EventMeta::largest_stamp())? + ",\"meta\":".len()
             }
         };
         Self::check_encoded_len(self.encoded_len()? + stamp)
@@ -1007,44 +1001,49 @@ impl<P: EventPayload> EventV1Builder<P> {
     ///
     /// # Errors
     ///
-    /// Returns the first failure, in this order:
+    /// Returns the first failure, in this order - the presence checks first, then the
+    /// assembled values through [`crate::validate::Envelope::check`]:
     /// - [`EventBrokerError::InvalidEventField`] for `type` when it is empty, as for an
     ///   untyped payload passed to [`EventV1::builder`];
     /// - [`EventBrokerError::InvalidEventField`] for `subject_tenant` when it is unset;
-    /// - [`EventBrokerError::InvalidTextField`] for `source` when it is set and breaks
-    ///   [`crate::validate::source`];
-    /// - [`EventBrokerError::InvalidEventField`] for `subject` when it is unset, or
-    ///   [`EventBrokerError::InvalidTextField`] when it breaks [`crate::validate::subject`];
+    /// - [`EventBrokerError::InvalidEventField`] for `subject` when it is unset;
     /// - [`EventBrokerError::InvalidEventField`] for `subject_type` when it is unset or
     ///   empty;
+    /// - [`EventBrokerError::InvalidEventField`] for `subject_tenant` when it is the nil
+    ///   UUID;
+    /// - [`EventBrokerError::InvalidTextField`] for `source` when it is set and breaks
+    ///   [`crate::validate::source`];
+    /// - [`EventBrokerError::InvalidTextField`] for `subject` when it breaks
+    ///   [`crate::validate::subject`];
+    /// - [`EventBrokerError::InvalidEventField`] for `subject_type` when it is not a GTS
+    ///   type id;
     /// - [`EventBrokerError::InvalidEventField`] for `subject_owner` when it is the nil
     ///   UUID;
     /// - [`EventBrokerError::InvalidEventField`] for `trace_parent` when it is set and is
     ///   not a W3C traceparent.
     pub fn build(self) -> Result<EventV1<P>, EventBrokerError> {
-        // The value rules are `EventV1`'s; `check_envelope` shares those a decoded
-        // event can break.
+        // The value rules are the envelope's, shared with `EventV1::check_envelope`;
+        // only the presence checks sit here.
         EventV1::<P>::check_type(&self.r#type)?;
         let Some(subject_tenant) = self.subject_tenant else {
             return Err(EventV1::<P>::required("subject_tenant"));
         };
-        if let Some(source) = &self.source {
-            EventV1::<P>::check_source(source)?;
-        }
         let Some(subject) = self.subject else {
             return Err(EventV1::<P>::required("subject"));
         };
-        EventV1::<P>::check_subject(&subject)?;
         let Some(subject_type) = self.subject_type else {
             return Err(EventV1::<P>::required("subject_type"));
         };
         EventV1::<P>::check_subject_type(&subject_type)?;
-        if let Some(owner) = self.subject_owner {
-            EventV1::<P>::check_subject_owner(owner)?;
-        }
-        if let Some(trace_parent) = &self.trace_parent {
-            EventV1::<P>::check_trace_parent(trace_parent)?;
-        }
+        let envelope = crate::validate::Envelope {
+            subject_tenant,
+            source: self.source.as_deref(),
+            subject: &subject,
+            subject_type: subject_type.as_ref(),
+            subject_owner: self.subject_owner,
+            trace_parent: self.trace_parent.as_deref(),
+        };
+        envelope.check().map_err(EventBrokerError::from)?;
 
         Ok(EventV1 {
             id: self.id.unwrap_or_else(Uuid::now_v7),

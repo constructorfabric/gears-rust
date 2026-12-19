@@ -26,6 +26,7 @@ use event_broker_sdk::backend::{
 };
 use event_broker_sdk::models::{Event as SdkEvent, PartitionRange, TopicSegment};
 use memory_event_broker_plugin::MemoryBackend;
+use toolkit_gts::gts_id;
 
 use toolkit_gts::GtsInstanceId;
 
@@ -1343,9 +1344,9 @@ async fn sse_events_returns_406_when_accept_is_multipart_mixed() {
 /// read and rejected rather than never seen: the reader's frontier crosses it.
 #[tokio::test]
 async fn a_stream_delivers_only_events_matching_its_interests() {
-    const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
-    const WANTED: &str = "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~";
-    const UNWANTED: &str = "gts.cf.core.events.event.v1~x.eb.t1.bar.v1~";
+    const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1");
+    const WANTED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~");
+    const UNWANTED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.t1.bar.v1~");
 
     let harness = EventBrokerHarness::builder()
         .with_type_registry(StaticTypesRegistry::of(json!([

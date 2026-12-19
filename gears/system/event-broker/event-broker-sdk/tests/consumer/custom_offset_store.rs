@@ -10,7 +10,7 @@ use event_broker_sdk::{
     OffsetManagerError, OffsetStore, Position,
 };
 
-use super::common::{publish_json, topic, topic_fixture, wait_until};
+use super::common::{publish_json, topic_fixture, wait_until};
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.customoffset.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.customoffset.v1~");
@@ -86,7 +86,7 @@ async fn if_i_want_my_own_offset_store_i_implement_the_minimal_traits() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-custom-offset"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .commit_mode(ConsumerCommitMode::auto(Duration::from_millis(5)))
         .offset_manager(store)
         .handler(AckingHandler)

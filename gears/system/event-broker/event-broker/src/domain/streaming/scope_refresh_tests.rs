@@ -39,6 +39,7 @@ use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{
     AccessScope, PlatformSecurityContext, ScopeConstraint, ScopeFilter, SecurityContext,
     pep_properties,
@@ -69,11 +70,12 @@ use crate::test_support::{
     EventBrokerHarness, Json, SpecQuery, SpecQueryHook, StaticTypesRegistry,
 };
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const GROUP: &str = "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f";
-const TOPIC_A: &str = "gts.cf.core.events.topic.v1~x.eb.refresh.a.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.refresh.created.v1~";
-const ORDER: &str = "gts.x.eb.refresh.order.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const GROUP: &str =
+    gts_id!("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
+const TOPIC_A: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.refresh.a.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.refresh.created.v1~");
+const ORDER: &str = gts_id!("gts.x.eb.refresh.order.v1~");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x456);
 const CALLER_TENANT: Uuid = Uuid::from_u128(0x123);

@@ -24,6 +24,7 @@ use std::time::Duration;
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -50,10 +51,11 @@ const ACTIVITY_ROUTE: &str = "/reports/v1/tenant-activity";
 /// How many reports Alice submits while Bob watches the count.
 const COUNTED: u64 = 3;
 
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const COMPLETED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const ACTIVITY_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.activity.v1~";
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const COMPLETED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.completed.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const ACTIVITY_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.activity.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
@@ -189,7 +191,6 @@ async fn a_ready_event_carries_only_the_id_and_the_report_is_readable_at_once() 
                         "subject_type": REPORT_SUBJECT_TYPE,
                         "subject_owner": ALICE,
                         "occurred_at": read_back(&ready, "occurred_at"),
-                        "trace_parent": null,
                         "data": { "report_id": report },
                         "partition": read_back(&ready, "partition"),
                         "sequence": read_back(&ready, "sequence"),
@@ -318,7 +319,6 @@ async fn the_tenants_count_grows_by_one_per_completed_report() {
                         "subject": TENANT_A,
                         "subject_type": ACTIVITY_SUBJECT_TYPE,
                         "occurred_at": read_back(&frame, "occurred_at"),
-                        "trace_parent": null,
                         "data": {},
                         "partition": ACTIVITY_PARTITION,
                         // Read back, not a literal: a request is partitioned

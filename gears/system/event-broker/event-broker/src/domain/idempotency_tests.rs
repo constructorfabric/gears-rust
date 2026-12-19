@@ -4,23 +4,21 @@
 //! value the domain hands to infra.
 
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 use super::{ChainHead, ChainRun, ProducerChainCheck, PublishEnqueue, RunDecision, RunEvent};
 use crate::domain::ingest::ProducerMode;
 
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.runs.topic.v1");
 const P: Uuid = Uuid::from_u128(0x0190_f1a2_0000_7000_8000_0000_0000_0a01);
 const Q: Uuid = Uuid::from_u128(0x0190_f1a2_0000_7000_8000_0000_0000_0a02);
-
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.runs.topic.v1").expect("valid id")
-}
 
 fn chained(producer_id: Uuid, previous: i64, sequence: i64) -> PublishEnqueue {
     PublishEnqueue::builder(0, b"payload".to_vec(), "application/json")
         .chain(ProducerChainCheck {
             producer_id,
-            topic: topic(),
+            topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
             previous,
             sequence,
             mode: ProducerMode::Chained,
@@ -36,7 +34,7 @@ fn stateless() -> PublishEnqueue {
 fn chained_run(links: &[(i64, i64)]) -> ChainRun {
     ChainRun {
         producer_id: P,
-        topic: topic(),
+        topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
         mode: ProducerMode::Chained,
         events: links
             .iter()
@@ -55,7 +53,7 @@ fn chained_run(links: &[(i64, i64)]) -> ChainRun {
 fn monotonic_run(sequences: &[i64]) -> ChainRun {
     ChainRun {
         producer_id: P,
-        topic: topic(),
+        topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
         mode: ProducerMode::Monotonic,
         events: sequences
             .iter()
@@ -86,7 +84,7 @@ fn a_batch_splits_into_one_run_per_producer_in_request_order_keeping_batch_index
         vec![
             ChainRun {
                 producer_id: Q,
-                topic: topic(),
+                topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
                 mode: ProducerMode::Chained,
                 events: vec![
                     RunEvent {
@@ -103,7 +101,7 @@ fn a_batch_splits_into_one_run_per_producer_in_request_order_keeping_batch_index
             },
             ChainRun {
                 producer_id: P,
-                topic: topic(),
+                topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
                 mode: ProducerMode::Chained,
                 events: vec![
                     RunEvent {

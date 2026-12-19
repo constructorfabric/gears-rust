@@ -110,7 +110,7 @@ Multiple consumer instances share a group by JOINing with the same `consumer_gro
 - [negative-1.5 — Read-only partition rejected](producer/single/1.05-negative-readonly-partition-rejected.md) — producer-supplied `partition` on publish → `400 Bad Request`; the backend assigns the backend partition itself.
 - [negative-1.6 - Malformed `Prefer: wait`](producer/single/1.06-negative-prefer-wait-malformed.md) - a non-numeric `Prefer: wait` value → `400 Bad Request`; parsed before the write path, so nothing is enqueued. A numeric over-cap value is **not** malformed - it clamps to the cap (see [single/1.02](producer/single/1.02-positive-publish-sync-wait-persisted.md)).
 - [negative-1.7 - Malformed trace_parent](producer/single/1.07-negative-invalid-trace-parent.md) - a `trace_parent` that is not a W3C traceparent → `400 Invalid Argument`; nothing is admitted.
-- [negative-1.8 - Event too large](producer/single/1.08-negative-event-too-large.md) - encoding over 60 KiB → `413 Content Too Large` (`event_too_large`); nothing is admitted.
+- [negative-1.8 - Event too large](producer/single/1.08-negative-event-too-large.md) - encoding over 60 KiB, after the envelope field checks (`source`, `subject`, `subject_type`, `trace_parent`, `type`) → `413 Content Too Large` (`event_too_large`); nothing is admitted.
 - [negative-1.9 - Partition key too long](producer/single/1.09-negative-partition-key-too-long.md) - resolved partition key over 1024 bytes → `400 Invalid Argument` (`partition_key_too_long`); nothing is admitted.
 - [negative-1.13 - Nil event tenant](producer/single/1.13-negative-publish-nil-tenant.md) - an event whose `subject_tenant` is the nil UUID → `400 Invalid Argument` (`InvalidTenant`) before any authorization call; nothing is admitted.
 
@@ -207,7 +207,7 @@ Multiple consumer instances share a group by JOINing with the same `consumer_gro
 - [positive-1.23 - Two levels below the selector](consumer/stream/1.23-positive-selector-covers-two-levels-below.md) - a bare type id covers derived types at any depth.
 - [positive-1.24 - Derived type selector](consumer/stream/1.24-positive-derived-type-selector.md) - a derived type id covers its own subtree, not its base or a sibling.
 - [positive-1.25 - Prefix wildcard selector](consumer/stream/1.25-positive-prefix-wildcard-selector.md) - a namespace with a trailing `*` delivers the types under it, not an outsider on the same topic.
-- [positive-1.26 - Selector without a minor version](consumer/stream/1.26-positive-selector-covers-minor-versions.md) - `v1` covers `v1.0` and `v1.1`, not `v2`; the selector itself need not be registered.
+- [positive-1.26 - Selector without a minor version](consumer/stream/1.26-positive-selector-covers-minor-versions.md) - `v1` covers `v1.0` and `v1.1`, not `v2`; the selector itself need not be registered. No e2e test yet: the registry refuses an event type's second minor version without the compatibility waiver.
 - [positive-1.27 - Selector matching no type](consumer/stream/1.27-positive-selector-matching-no-type.md) - JOIN `201` lists the entry in `unmatched_types`; the stream delivers the interest nothing.
 - [positive-1.28 - Overlapping selectors](consumer/stream/1.28-positive-overlapping-selectors-deliver-once.md) - an event two entries of one interest match is delivered as one frame.
 - [negative-1.29 - Derived type the scope leaves out](consumer/stream/1.29-negative-derived-type-denied-by-scope.md) - a base selector is not delivered a derived type the consume scope does not list; the JOIN is not refused (only an action-aware policy shows it).
@@ -275,7 +275,7 @@ Multiple consumer instances share a group by JOINing with the same `consumer_gro
 - [negative-1.5 — Read-only partition rejected](producer/single/1.05-negative-readonly-partition-rejected.md) — producer-supplied `partition` on publish → `400 Bad Request`; `partition` is consumer-facing/read-side only.
 - [negative-1.6 - Malformed `Prefer: wait`](producer/single/1.06-negative-prefer-wait-malformed.md) - a non-numeric `Prefer: wait` value → `400 Bad Request`; parsed before the write path, so nothing is enqueued.
 - [negative-1.7 - Malformed trace_parent](producer/single/1.07-negative-invalid-trace-parent.md) - a `trace_parent` that is not a W3C traceparent → `400 Invalid Argument`; nothing is admitted.
-- [negative-1.8 - Event too large](producer/single/1.08-negative-event-too-large.md) - encoding over 60 KiB → `413 Content Too Large` (`event_too_large`); nothing is admitted.
+- [negative-1.8 - Event too large](producer/single/1.08-negative-event-too-large.md) - encoding over 60 KiB, after the envelope field checks (`source`, `subject`, `subject_type`, `trace_parent`, `type`) → `413 Content Too Large` (`event_too_large`); nothing is admitted.
 - [negative-1.9 - Partition key too long](producer/single/1.09-negative-partition-key-too-long.md) - resolved partition key over 1024 bytes → `400 Invalid Argument` (`partition_key_too_long`); nothing is admitted.
 - [negative-1.13 - Nil event tenant](producer/single/1.13-negative-publish-nil-tenant.md) - an event whose `subject_tenant` is the nil UUID → `400 Invalid Argument` (`InvalidTenant`) before any authorization call; nothing is admitted.
 - [negative-1.2 — Mixed-topic batch](producer/batch/1.02-negative-mixed-topic-batch.md) — batch events span different topics → `400 Invalid Argument`.

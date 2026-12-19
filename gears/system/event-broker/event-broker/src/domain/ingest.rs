@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use authz_resolver_sdk::{
     AccessRequest, BarrierMode, EnforcerError, PolicyEnforcer, ResourceType, TenantMode,
 };
-use gts::{GtsId, GtsTypeId};
+use gts::GtsTypeId;
 use toolkit::domain_model;
 use toolkit_gts::GtsInstanceId;
 use toolkit_security::{SecurityContext, pep_properties};
@@ -269,11 +269,14 @@ struct EncodedEvent<'a> {
     source: &'a str,
     subject: &'a str,
     subject_type: &'a GtsTypeId,
+    #[serde(skip_serializing_if = "Option::is_none")]
     subject_owner: Option<Uuid>,
     occurred_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trace_parent: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     meta: Option<EncodedMeta>,
 }
 
@@ -1625,33 +1628,19 @@ fn first_repeated_event_id(requests: &[PublishRequest]) -> Option<usize> {
 /// entry (e.g. data written before that validation shipped) is skipped
 /// rather than aborting the whole check.
 fn subject_type_allowed(event_type: &EventType, subject_type: &str) -> Result<(), DomainError> {
-    let candidate = GtsId::try_new(subject_type).map_err(|_| DomainError::Validation {
-        code: ErrorCode::InvalidSubjectType,
-        message: "subject_type must be a valid GTS id".to_owned(),
-    })?;
-    if !candidate.is_type() {
-        return Err(DomainError::Validation {
-            code: ErrorCode::InvalidSubjectType,
-            message: "subject_type must be a GTS type id (trailing '~') - subject_type names a \
-                 kind of entity, not one instance of it"
-                .to_owned(),
-        });
-    }
-    let allowed = event_type
-        .allowed_subject_types
-        .iter()
-        .any(|pattern| candidate.matches_pattern(pattern));
-    if allowed {
-        Ok(())
-    } else {
-        Err(DomainError::Validation {
-            code: ErrorCode::SubjectTypeNotAllowed,
-            message: format!(
-                "subject_type is not in event type '{}''s allowed_subject_types",
-                event_type.id
-            ),
-        })
-    }
+    // Only the `subject_type` member is read here; the other members carry
+    // neutral values the membership predicate never touches.
+    let envelope = event_broker_sdk::validate::Envelope {
+        subject_tenant: Uuid::nil(),
+        source: None,
+        subject: "",
+        subject_type,
+        subject_owner: None,
+        trace_parent: None,
+    };
+    envelope
+        .check_subject_type_allowed(&event_type.id, &event_type.allowed_subject_types)
+        .map_err(DomainError::from)
 }
 
 #[cfg(test)]

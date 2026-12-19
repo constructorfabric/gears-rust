@@ -10,32 +10,22 @@ use uuid::Uuid;
 use crate::domain::model::{BarrierMode, Event, FilterSpec, Interest, OwnershipFilter};
 
 use super::filter::{EventFilter, InterestFilter};
+use toolkit_gts::gts_id;
 
-fn gts(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("static gts id is valid")
-}
-
-fn pattern(id: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(id).expect("static gts pattern is valid")
-}
-
-fn topic() -> GtsInstanceId {
-    gts("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1")
-}
-
-fn other_topic() -> GtsInstanceId {
-    gts("gts.cf.core.events.topic.v1~x.eb.other.acme.v1")
-}
-
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.orders.created.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.other.acme.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.orders.created.v1~");
 
 fn interest(tenant: Uuid, patterns: &[&str]) -> Interest {
     Interest {
-        topic: topic(),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         ownership: OwnershipFilter::EntireTenant,
         barrier_mode: BarrierMode::Respect,
-        types: patterns.iter().map(|p| pattern(p)).collect(),
+        types: patterns
+            .iter()
+            .map(|p| GtsIdPattern::try_new(p).expect("static gts pattern is valid"))
+            .collect(),
         subject_types: Vec::new(),
         filter: None,
     }
@@ -44,7 +34,7 @@ fn interest(tenant: Uuid, patterns: &[&str]) -> Interest {
 fn event(tenant: Uuid, on_topic: GtsInstanceId, event_type: &str) -> Event {
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(event_type),
+        r#type: gts::GtsTypeId::try_new(event_type).expect("valid GTS type id"),
         topic: on_topic,
         subject_tenant: tenant,
         source: "filter-test".to_owned(),
@@ -67,7 +57,11 @@ fn an_exact_type_on_the_right_topic_and_tenant_matches() {
     let tenant = Uuid::new_v4();
     let filter = InterestFilter::compile(&[interest(tenant, &[CREATED])]);
 
-    assert!(filter.matches(&event(tenant, topic(), CREATED)));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 #[test]
@@ -75,7 +69,11 @@ fn an_event_on_another_topic_is_rejected() {
     let tenant = Uuid::new_v4();
     let filter = InterestFilter::compile(&[interest(tenant, &[CREATED])]);
 
-    assert!(!filter.matches(&event(tenant, other_topic(), CREATED)));
+    assert!(!filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(OTHER_TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 #[test]
@@ -85,7 +83,11 @@ fn an_event_of_another_tenant_is_rejected() {
 
     // Segments are shared between subscriptions of different tenants, so this is
     // the predicate that keeps one tenant's events out of another's stream.
-    assert!(!filter.matches(&event(Uuid::new_v4(), topic(), CREATED)));
+    assert!(!filter.matches(&event(
+        Uuid::new_v4(),
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 #[test]
@@ -95,7 +97,7 @@ fn an_unmatched_type_is_rejected() {
 
     assert!(!filter.matches(&event(
         tenant,
-        topic(),
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         "gts.cf.core.events.event.v1~x.eb.orders.cancelled.v1~"
     )));
 }
@@ -108,10 +110,14 @@ fn the_all_types_wildcard_matches_every_event_type() {
     // `…event.v1~*` is the canonical "all event types" pattern that the SDK's
     // `.topics(..)` convenience emits; every concrete event type matches it via
     // the gts matcher's trailing-`*` rule.
-    assert!(filter.matches(&event(tenant, topic(), CREATED)));
     assert!(filter.matches(&event(
         tenant,
-        topic(),
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         "gts.cf.core.events.event.v1~x.eb.orders.cancelled.v1~"
     )));
 }
@@ -124,10 +130,14 @@ fn a_bare_type_id_covers_its_derived_subtree() {
     let filter = InterestFilter::compile(&[interest(tenant, &[CREATED])]);
 
     let derived = "gts.cf.core.events.event.v1~x.eb.orders.created.v1~acme.audit.log.entry.v1~";
-    assert!(filter.matches(&event(tenant, topic(), derived)));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        derived
+    )));
     assert!(!filter.matches(&event(
         tenant,
-        topic(),
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         "gts.cf.core.events.event.v1~x.eb.orders.cancelled.v1~"
     )));
 }
@@ -143,7 +153,11 @@ fn any_one_of_several_patterns_suffices() {
         ],
     )]);
 
-    assert!(filter.matches(&event(tenant, topic(), CREATED)));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 #[test]
@@ -154,7 +168,11 @@ fn an_interest_with_no_patterns_matches_nothing() {
     // Not "matches everything". An interest that names no types has declared no
     // interest, and defaulting to everything would deliver a tenant's whole
     // topic to a subscription that asked for none of it.
-    assert!(!filter.matches(&event(tenant, topic(), CREATED)));
+    assert!(!filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 #[test]
@@ -162,7 +180,11 @@ fn no_interests_at_all_matches_nothing() {
     let filter = InterestFilter::compile(&[]);
 
     assert_eq!(filter.interest_count(), 0);
-    assert!(!filter.matches(&event(Uuid::new_v4(), topic(), CREATED)));
+    assert!(!filter.matches(&event(
+        Uuid::new_v4(),
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 // Pattern-grammar rejection (a partial wildcard like `orders*`, or more than
@@ -176,12 +198,20 @@ fn no_interests_at_all_matches_nothing() {
 fn interests_on_several_topics_are_kept_apart() {
     let tenant = Uuid::new_v4();
     let mut second = interest(tenant, &[CREATED]);
-    second.topic = other_topic();
+    second.topic = GtsInstanceId::try_new(OTHER_TOPIC).expect("static gts id is valid");
     let filter = InterestFilter::compile(&[interest(tenant, &[CREATED]), second]);
 
     assert_eq!(filter.interest_count(), 2);
-    assert!(filter.matches(&event(tenant, topic(), CREATED)));
-    assert!(filter.matches(&event(tenant, other_topic(), CREATED)));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(OTHER_TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 #[test]
@@ -189,7 +219,8 @@ fn a_filter_spec_compiles_and_does_not_yet_decide() {
     let tenant = Uuid::new_v4();
     let mut carrying = interest(tenant, &[CREATED]);
     carrying.filter = Some(FilterSpec {
-        engine: gts("gts.cf.core.events.filter.v1~cf.core.expression.cel.v1"),
+        engine: GtsInstanceId::try_new("gts.cf.core.events.filter.v1~cf.core.expression.cel.v1")
+            .expect("static gts id is valid"),
         expression: "event.data.total_cents > 100000".to_owned(),
     });
     let filter = InterestFilter::compile(&[carrying]);
@@ -198,18 +229,25 @@ fn a_filter_spec_compiles_and_does_not_yet_decide() {
     // Until an engine exists a `FilterSpec` neither admits nor rejects, so an
     // event matching topic, type and tenant is delivered. Rejecting the spec at
     // compile would fail a JOIN that the scenarios require to succeed.
-    assert!(filter.matches(&event(tenant, topic(), CREATED)));
+    assert!(filter.matches(&event(
+        tenant,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED
+    )));
 }
 
 // -- The subject-type selector --
 
 const SELECTOR_TENANT: Uuid = Uuid::from_u128(0x1901);
-const CUSTOMER: &str = "gts.x.eb.orders.customer.v1~";
-const SUPPLIER: &str = "gts.x.eb.orders.supplier.v1~";
+const CUSTOMER: &str = gts_id!("gts.x.eb.orders.customer.v1~");
+const SUPPLIER: &str = gts_id!("gts.x.eb.orders.supplier.v1~");
 
 /// `interest` with `subject_patterns` as its subject-type selector.
 fn selecting(mut interest: Interest, subject_patterns: &[&str]) -> Interest {
-    interest.subject_types = subject_patterns.iter().map(|p| pattern(p)).collect();
+    interest.subject_types = subject_patterns
+        .iter()
+        .map(|p| GtsIdPattern::try_new(p).expect("static gts pattern is valid"))
+        .collect();
     interest
 }
 
@@ -226,7 +264,11 @@ fn an_interest_with_a_subject_type_selector_matches_only_that_subject_type() {
         &[CUSTOMER],
     )]);
 
-    let created = event(SELECTOR_TENANT, topic(), CREATED);
+    let created = event(
+        SELECTOR_TENANT,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED,
+    );
     assert!(filter.matches(&about(created.clone(), GtsTypeId::new(CUSTOMER))));
     assert!(!filter.matches(&about(created, GtsTypeId::new(SUPPLIER))));
 }
@@ -235,14 +277,22 @@ fn an_interest_with_a_subject_type_selector_matches_only_that_subject_type() {
 fn an_interest_without_a_subject_type_selector_matches_every_subject_type() {
     let filter = InterestFilter::compile(&[interest(SELECTOR_TENANT, &[CREATED])]);
 
-    let created = event(SELECTOR_TENANT, topic(), CREATED);
+    let created = event(
+        SELECTOR_TENANT,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED,
+    );
     assert!(filter.matches(&about(created.clone(), GtsTypeId::new(CUSTOMER))));
     assert!(filter.matches(&about(created, GtsTypeId::new(SUPPLIER))));
 }
 
 #[test]
 fn a_subject_type_pattern_matches_its_derived_types() {
-    let created = event(SELECTOR_TENANT, topic(), CREATED);
+    let created = event(
+        SELECTOR_TENANT,
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        CREATED,
+    );
     let derived = GtsTypeId::new("gts.x.eb.orders.customer.v1~acme.retail.loyalty.member.v1~");
 
     // A bare type id covers its derived subtree, as for `types`.
@@ -269,7 +319,11 @@ fn a_subject_type_that_does_not_parse_matches_no_selector() {
     )]);
 
     assert!(!filter.matches(&about(
-        event(SELECTOR_TENANT, topic(), CREATED),
+        event(
+            SELECTOR_TENANT,
+            GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+            CREATED
+        ),
         GtsTypeId::new("not-gts"),
     )));
 }
@@ -284,7 +338,7 @@ fn the_subject_type_selector_narrows_but_the_type_still_decides() {
     assert!(!filter.matches(&about(
         event(
             SELECTOR_TENANT,
-            topic(),
+            GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             "gts.cf.core.events.event.v1~x.eb.orders.cancelled.v1~"
         ),
         GtsTypeId::new(CUSTOMER),

@@ -23,6 +23,7 @@ use gts::GtsIdPattern;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use toolkit_security::{SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -39,15 +40,15 @@ use crate::domain::streaming::session::FrameStream;
 use crate::test_support::authz_doubles::AllowAllAuthZ;
 use crate::test_support::{DenyingAuthZ, EventBrokerHarness, Json, StaticTypesRegistry};
 
-const REQUEST_RESOURCE: &str = "gts.cf.core.events.request.v1~";
-const CONSUMER_GROUP_RESOURCE: &str = "gts.cf.core.events.consumer_group.v1~";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.groupcheck.orders.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.groupcheck.placed.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.groupcheck.order.v1~";
+const REQUEST_RESOURCE: &str = gts_id!("gts.cf.core.events.request.v1~");
+const CONSUMER_GROUP_RESOURCE: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.groupcheck.orders.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.groupcheck.placed.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.groupcheck.order.v1~");
 const NAMED_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3704";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3704");
 const ANONYMOUS_GROUP: &str =
-    "gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3708";
+    gts_id!("gts.cf.core.events.consumer_group.v1~0190f1c2-7a3b-7c4d-8e5f-6a7b8c9d3708");
 
 const SUBJECT: Uuid = Uuid::from_u128(0x3701);
 const TENANT: Uuid = Uuid::from_u128(0x3702);

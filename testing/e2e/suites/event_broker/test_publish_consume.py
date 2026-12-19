@@ -265,8 +265,6 @@ async def test_publish_then_consume_happy_path(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],
@@ -453,8 +451,6 @@ async def test_wildcard_interest_delivers_every_event_type(api, test_env):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
-                "data": event.get("data"),
                 "partition": 0,
                 "sequence": payload["sequence"],
                 "sequence_time": payload["sequence_time"],

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_gts::gts_id;
 
 use uuid::Uuid;
 
@@ -17,13 +18,6 @@ fn topic(suffix: &str, partitions: i32) -> TopicInterest {
             .unwrap(),
         partitions,
     }
-}
-
-fn group_id(suffix: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(&format!(
-        "gts.cf.core.events.consumer_group.v1~x.eb.cg.{suffix}.v1"
-    ))
-    .unwrap()
 }
 
 // --- range_split ---
@@ -92,7 +86,10 @@ fn coordinator() -> Arc<ConsumerGroupCoordinator> {
 #[test]
 fn first_join_version_one_all_partitions() {
     let coordinator = coordinator();
-    let group = group_id("g1");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g1.v1"
+    ))
+    .unwrap();
     let sub_id = Uuid::new_v4();
 
     let (assigned, version, _) = coordinator.join_member(
@@ -112,7 +109,10 @@ fn first_join_version_one_all_partitions() {
 #[test]
 fn second_join_splits_and_increments_version() {
     let coordinator = coordinator();
-    let group = group_id("g2");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g2.v1"
+    ))
+    .unwrap();
 
     let (_, v1, _) = coordinator.join_member(
         &group,
@@ -135,7 +135,10 @@ fn second_join_splits_and_increments_version() {
 #[test]
 fn third_join_four_partitions_all_members_covered() {
     let coordinator = coordinator();
-    let group = group_id("g3");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g3.v1"
+    ))
+    .unwrap();
 
     for _ in 0..2 {
         coordinator.join_member(
@@ -163,7 +166,10 @@ fn third_join_four_partitions_all_members_covered() {
 #[test]
 fn a_join_rewrites_every_siblings_stored_subscription() {
     let coordinator = coordinator();
-    let group = group_id("gsib");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gsib.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 4)], Duration::from_secs(30));
     coordinator.join_member(
@@ -183,7 +189,10 @@ fn a_join_rewrites_every_siblings_stored_subscription() {
 #[test]
 fn get_list_and_has_members_reflect_membership() {
     let coordinator = coordinator();
-    let group = group_id("glookup");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.glookup.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     let sub_b = Uuid::new_v4();
     assert!(!coordinator.has_members(&group));
@@ -206,7 +215,10 @@ fn get_list_and_has_members_reflect_membership() {
 #[tokio::test]
 async fn leave_sends_terminal_to_survivor() {
     let coordinator = coordinator();
-    let group = group_id("g4");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g4.v1"
+    ))
+    .unwrap();
 
     let sub_a = Uuid::new_v4();
     let sub_b = Uuid::new_v4();
@@ -253,7 +265,10 @@ async fn leave_sends_terminal_to_survivor() {
 #[tokio::test]
 async fn leave_of_a_streaming_member_publishes_lose_all_to_its_own_stream() {
     let coordinator = coordinator();
-    let group = group_id("gleave");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gleave.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 4)], Duration::from_secs(30));
     let (mut generations, _membership) =
@@ -274,7 +289,10 @@ async fn leave_of_a_streaming_member_publishes_lose_all_to_its_own_stream() {
 #[test]
 fn leave_last_member_removes_group() {
     let coordinator = coordinator();
-    let group = group_id("g5");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g5.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], Duration::from_secs(30));
 
@@ -300,7 +318,10 @@ fn leave_last_member_removes_group() {
 #[test]
 fn leave_of_an_unknown_member_is_none() {
     let coordinator = coordinator();
-    let group = group_id("gunknown");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gunknown.v1"
+    ))
+    .unwrap();
     coordinator.join_member(
         &group,
         Uuid::new_v4(),
@@ -315,7 +336,10 @@ fn leave_of_an_unknown_member_is_none() {
 #[test]
 fn disconnected_member_evicted_on_next_join() {
     let coordinator = coordinator();
-    let group = group_id("g6");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g6.v1"
+    ))
+    .unwrap();
 
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 4)], Duration::from_secs(30));
@@ -345,7 +369,10 @@ fn disconnected_member_evicted_on_next_join() {
 #[test]
 fn a_joined_member_is_not_evicted_by_a_later_join() {
     let coordinator = coordinator();
-    let group = group_id("gjoined");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gjoined.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 4)], Duration::from_secs(30));
 
@@ -364,7 +391,10 @@ fn a_joined_member_is_not_evicted_by_a_later_join() {
 #[test]
 fn opening_a_stream_moves_to_streaming_and_closing_it_to_disconnected() {
     let coordinator = coordinator();
-    let group = group_id("gtrans");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gtrans.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], Duration::from_secs(30));
     assert_eq!(coordinator.state_of(sub_a), Some(MemberState::Joined));
@@ -387,7 +417,10 @@ fn opening_a_stream_moves_to_streaming_and_closing_it_to_disconnected() {
 #[test]
 fn subscribing_an_unknown_member_is_none() {
     let coordinator = coordinator();
-    let group = group_id("gnone");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gnone.v1"
+    ))
+    .unwrap();
     assert!(ConsumerGroupCoordinator::subscribe(&coordinator, &group, Uuid::new_v4()).is_none());
 }
 
@@ -400,7 +433,10 @@ fn subscribing_an_unknown_member_is_none() {
 #[test]
 fn a_joined_member_with_a_short_session_timeout_survives_until_the_join_timeout() {
     let coordinator = coordinator();
-    let group = group_id("gshort");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gshort.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     let joined_at = Instant::now();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], Duration::from_secs(1));
@@ -423,7 +459,10 @@ fn a_joined_member_with_a_short_session_timeout_survives_until_the_join_timeout(
 #[test]
 fn a_joined_member_that_never_streams_is_reaped_at_the_join_timeout() {
     let coordinator = coordinator();
-    let group = group_id("gjt");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gjt.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], Duration::from_secs(30));
     let joined_at = Instant::now();
@@ -443,7 +482,10 @@ fn a_joined_member_that_never_streams_is_reaped_at_the_join_timeout() {
 #[test]
 fn a_streaming_member_is_never_swept() {
     let coordinator = coordinator();
-    let group = group_id("gstream");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gstream.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     let joined_at = Instant::now();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], Duration::from_secs(1));
@@ -464,7 +506,10 @@ fn a_streaming_member_is_never_swept() {
 #[test]
 fn a_disconnected_member_is_reaped_after_its_session_timeout_and_the_survivor_gains() {
     let coordinator = coordinator();
-    let group = group_id("g8");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g8.v1"
+    ))
+    .unwrap();
     let session_timeout = Duration::from_millis(100);
 
     let sub_a = Uuid::new_v4();
@@ -525,7 +570,10 @@ fn a_disconnected_member_is_reaped_after_its_session_timeout_and_the_survivor_ga
 #[test]
 fn a_reconnect_within_session_timeout_keeps_the_member() {
     let coordinator = coordinator();
-    let group = group_id("g7");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.g7.v1"
+    ))
+    .unwrap();
     let session_timeout = Duration::from_millis(50);
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], session_timeout);
@@ -558,7 +606,10 @@ fn a_reconnect_within_session_timeout_keeps_the_member() {
 #[test]
 fn a_disconnected_members_timeout_runs_from_the_disconnect_not_the_join() {
     let coordinator = coordinator();
-    let group = group_id("gsince");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gsince.v1"
+    ))
+    .unwrap();
     let session_timeout = Duration::from_secs(5);
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 2)], session_timeout);
@@ -595,7 +646,10 @@ fn a_disconnected_members_timeout_runs_from_the_disconnect_not_the_join() {
 #[test]
 fn an_assignment_published_with_no_stream_open_is_not_lost() {
     let coordinator = coordinator();
-    let group = group_id("gnostream");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gnostream.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::new_v4();
     coordinator.join_member(&group, sub_a, &[topic("topic", 4)], Duration::from_secs(30));
 
@@ -620,7 +674,10 @@ fn an_assignment_published_with_no_stream_open_is_not_lost() {
 #[test]
 fn rapid_membership_changes_coalesce_to_the_latest() {
     let coordinator = coordinator();
-    let group = group_id("gcoalesce");
+    let group = GtsInstanceId::try_new(gts_id!(
+        "gts.cf.core.events.consumer_group.v1~x.eb.cg.gcoalesce.v1"
+    ))
+    .unwrap();
     let sub_a = Uuid::from_u128(1);
     let interest = topic("topic", 8);
     let interests = std::slice::from_ref(&interest);

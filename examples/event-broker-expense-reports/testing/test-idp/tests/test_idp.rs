@@ -25,6 +25,7 @@ use toolkit_auth::{
     ClientCredentials, HttpOperation, OAuthClientConfig, SecretString, TokenEndpoint, TokenError,
     TokenProvider,
 };
+use toolkit_gts::gts_id;
 use toolkit_http::{HttpClientBuilder, HttpClientConfig};
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
@@ -38,8 +39,8 @@ const BOUND: Duration = Duration::from_secs(10);
 const STALL_WINDOW: Duration = Duration::from_secs(2);
 
 const REALM: &str = "expense-reports";
-const EMPLOYEE: &str = "gts.fabrikam.finance.reports.employee.v1~";
-const WORKER: &str = "gts.fabrikam.finance.reports.worker.v1~";
+const EMPLOYEE: &str = gts_id!("gts.fabrikam.finance.reports.employee.v1~");
+const WORKER: &str = gts_id!("gts.fabrikam.finance.reports.worker.v1~");
 
 async fn within<F: Future>(step: F) -> F::Output {
     match tokio::time::timeout(BOUND, step).await {

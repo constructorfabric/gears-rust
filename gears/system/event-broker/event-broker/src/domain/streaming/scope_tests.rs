@@ -20,6 +20,7 @@ use super::{
     EVENT_SUBJECT_TYPE, EVENT_TYPE, EventPredicate, ScopeField, ScopeNotEnforceable,
     SubjectTypesOf, TenantCheck, TenantSetInterner, TypePlan,
 };
+use toolkit_gts::gts_id;
 
 const T1: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
 const T2: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0002);
@@ -28,36 +29,30 @@ const T4: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0004);
 const U1: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0011);
 const U2: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0012);
 
-const A: &str = "gts.cf.core.events.event.v1~x.eb.orders.created.v1~";
-const B: &str = "gts.cf.core.events.event.v1~x.eb.orders.shipped.v1~";
-const S: &str = "gts.x.eb.orders.subject.v1~";
-const S2: &str = "gts.x.eb.invoices.subject.v1~";
+const A: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.orders.created.v1~");
+const B: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.orders.shipped.v1~");
+const S: &str = gts_id!("gts.x.eb.orders.subject.v1~");
+const S2: &str = gts_id!("gts.x.eb.invoices.subject.v1~");
 /// A subject type derived from `S`.
-const S_DERIVED: &str = "gts.x.eb.orders.subject.v1~x.eb.orders.special.v1~";
+const S_DERIVED: &str = gts_id!("gts.x.eb.orders.subject.v1~x.eb.orders.special.v1~");
 /// A minor version of `S`.
-const S_MINOR: &str = "gts.x.eb.orders.subject.v1.2~";
+const S_MINOR: &str = gts_id!("gts.x.eb.orders.subject.v1.2~");
 /// Another subject type derived from `S`, beside `S_DERIVED`.
-const S_RUSH: &str = "gts.x.eb.orders.subject.v1~x.eb.orders.rush.v1~";
+const S_RUSH: &str = gts_id!("gts.x.eb.orders.subject.v1~x.eb.orders.rush.v1~");
 /// A pattern every subject type here matches.
-const ANY_X: &str = "gts.x.*";
+const ANY_X: &str = gts_id!("gts.x.*");
 
 const TENANT: &str = pep_properties::OWNER_TENANT_ID;
 
-fn type_id(raw: &str) -> GtsTypeId {
-    crate::test_support::event_type_id(raw)
-}
-
 fn types(raw: &[&str]) -> HashSet<GtsTypeId> {
-    raw.iter().map(|r| type_id(r)).collect()
+    raw.iter()
+        .map(|r| gts::GtsTypeId::try_new(r).expect("valid GTS type id"))
+        .collect()
 }
 
 /// The parsed types a constraint admits by subject type, in the order given.
 fn parsed(raw: &[&str]) -> Box<[GtsId]> {
     raw.iter().map(|r| GtsId::try_new(r).unwrap()).collect()
-}
-
-fn pattern(raw: &str) -> GtsIdPattern {
-    GtsIdPattern::try_new(raw).unwrap()
 }
 
 fn tenants(ids: &[Uuid]) -> Arc<HashSet<Uuid>> {
@@ -79,12 +74,12 @@ fn compile(scope: &AccessScope, mode: &TenantMode) -> Result<CompiledScope, Scop
 fn event(tenant: Uuid, event_type: &str, subject_type: &str) -> Event {
     Event {
         id: Uuid::nil(),
-        r#type: type_id(event_type),
+        r#type: gts::GtsTypeId::try_new(event_type).expect("valid GTS type id"),
         topic: GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1").unwrap(),
         subject_tenant: tenant,
         source: "scope-test".to_owned(),
         subject: "order".to_owned(),
-        subject_type: type_id(subject_type),
+        subject_type: gts::GtsTypeId::try_new(subject_type).expect("valid GTS type id"),
         subject_owner: None,
         occurred_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
         trace_parent: None,
@@ -347,9 +342,9 @@ fn an_owner_filter_restricts_no_event_type() {
     )
     .unwrap();
 
-    assert!(compiled.admits_event_type(&type_id(A)));
+    assert!(compiled.admits_event_type(&gts::GtsTypeId::try_new(A).expect("valid GTS type id")));
     assert_eq!(
-        compiled.plan_for(&type_id(A)),
+        compiled.plan_for(&gts::GtsTypeId::try_new(A).expect("valid GTS type id")),
         TypePlan::Admit(Arc::from([CompiledConstraint {
             tenant: TenantCheck::Any,
             rest: Box::new([EventPredicate::OwnerIn(HashSet::from([U1]))]),
@@ -694,7 +689,9 @@ fn admits_event_type_asks_whether_some_kept_constraint_names_the_type() {
     for (label, scope, event_type, expected) in rows {
         let compiled = compile(scope, &TenantMode::RootOnly).unwrap();
         assert_eq!(
-            compiled.admits_event_type(&type_id(event_type)),
+            compiled.admits_event_type(
+                &gts::GtsTypeId::try_new(event_type).expect("valid GTS type id")
+            ),
             expected,
             "{label}"
         );
@@ -746,7 +743,7 @@ fn admitted_subject_types_keeps_per_constraint_the_allowed_types_every_filter_na
     let compiled = compile(&scope, &TenantMode::RootOnly).unwrap();
 
     assert_eq!(
-        compiled.admitted_subject_types(&[&pattern(S)]),
+        compiled.admitted_subject_types(&[&GtsIdPattern::try_new(S).unwrap()]),
         AdmittedSubjectTypes {
             any_of: vec![
                 SubjectTypesOf::Any,
@@ -764,8 +761,8 @@ fn admitted_subject_types_keeps_per_constraint_the_allowed_types_every_filter_na
 /// runs.
 #[test]
 fn admitted_subject_types_are_listed_in_id_order() {
-    const S_BULK: &str = "gts.x.eb.orders.subject.v1~x.eb.orders.bulk.v1~";
-    const S_GIFT: &str = "gts.x.eb.orders.subject.v1~x.eb.orders.gift.v1~";
+    const S_BULK: &str = gts_id!("gts.x.eb.orders.subject.v1~x.eb.orders.bulk.v1~");
+    const S_GIFT: &str = gts_id!("gts.x.eb.orders.subject.v1~x.eb.orders.gift.v1~");
     let scope = scope(vec![vec![
         ScopeFilter::eq(TENANT, T1),
         ScopeFilter::r#in(
@@ -796,7 +793,7 @@ fn admitted_subject_types_are_listed_in_id_order() {
     for round in 0..3 {
         let compiled = compile(&scope, &TenantMode::RootOnly).unwrap();
         assert_eq!(
-            compiled.admitted_subject_types(&[&pattern(ANY_X)]),
+            compiled.admitted_subject_types(&[&GtsIdPattern::try_new(ANY_X).unwrap()]),
             AdmittedSubjectTypes {
                 any_of: vec![SubjectTypesOf::Only(parsed(&[
                     S_MINOR, S, S_BULK, S_GIFT, S_RUSH, S_DERIVED
@@ -988,12 +985,15 @@ fn admits_under_asks_whether_some_kept_constraint_admits_an_allowed_type_under_t
 
     for (label, scope, allowed, selector, expected) in rows {
         let compiled = compile(scope, &TenantMode::RootOnly).unwrap();
-        let allowed: Vec<GtsIdPattern> = allowed.iter().map(|raw| pattern(raw)).collect();
+        let allowed: Vec<GtsIdPattern> = allowed
+            .iter()
+            .map(|raw| GtsIdPattern::try_new(raw).unwrap())
+            .collect();
         let allowed: Vec<&GtsIdPattern> = allowed.iter().collect();
         assert_eq!(
             compiled
                 .admitted_subject_types(&allowed)
-                .admits_under(&pattern(selector)),
+                .admits_under(&GtsIdPattern::try_new(selector).unwrap()),
             expected,
             "{label}"
         );
@@ -1156,7 +1156,7 @@ fn a_plan_keeps_the_constraints_whose_type_filters_all_name_the_type() {
     let expected = compile(&scope(kept_rows), &TenantMode::Subtree).unwrap();
 
     assert_eq!(
-        compiled.plan_for(&type_id(A)),
+        compiled.plan_for(&gts::GtsTypeId::try_new(A).expect("valid GTS type id")),
         TypePlan::Admit(expected.any_of.into())
     );
 }
@@ -1179,7 +1179,10 @@ fn a_plan_with_no_constraint_naming_the_type_denies_it() {
     )
     .unwrap();
 
-    assert_eq!(compiled.plan_for(&type_id(A)), TypePlan::Deny);
+    assert_eq!(
+        compiled.plan_for(&gts::GtsTypeId::try_new(A).expect("valid GTS type id")),
+        TypePlan::Deny
+    );
 }
 
 /// The plan decides by every kept constraint: the tenant, then the subject
@@ -1197,7 +1200,7 @@ fn a_plan_admits_an_event_one_of_its_constraints_admits() {
         &TenantMode::Subtree,
     )
     .unwrap();
-    let plan = compiled.plan_for(&type_id(A));
+    let plan = compiled.plan_for(&gts::GtsTypeId::try_new(A).expect("valid GTS type id"));
 
     assert!(plan.admits(&event(T1, A, S2)));
     assert!(plan.admits(&event(T2, A, S)));

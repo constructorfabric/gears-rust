@@ -14,11 +14,12 @@ use event_broker::test_support::{DenyingAuthZ, EventBrokerHarness, Json, StaticT
 use http::HeaderValue;
 use serde_json::json;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_security::PlatformSecurityContext;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.errors.stream.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.errors.happy.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.errors.subject.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.errors.stream.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.errors.happy.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.errors.subject.v1~");
 
 fn registry() -> StaticTypesRegistry {
     StaticTypesRegistry::of(json!([

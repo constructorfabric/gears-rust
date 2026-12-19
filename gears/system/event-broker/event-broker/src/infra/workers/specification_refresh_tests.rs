@@ -15,6 +15,7 @@ use event_broker_sdk::{PartitionRange, Position, Sequence, TopicSegment};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use toolkit_gts::GtsInstanceId;
+use toolkit_gts::gts_id;
 use types_registry_sdk::PlatformTypesRegistryApi;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 
@@ -26,7 +27,7 @@ use crate::test_support::StaticTypesRegistry;
 use crate::test_support::gear_db::ScratchSqlite;
 use crate::test_support::type_registry::registry_holding;
 
-const TOPIC_ID: &str = "gts.cf.core.events.topic.v1~example.eb.refresh.topic.v1";
+const TOPIC_ID: &str = gts_id!("gts.cf.core.events.topic.v1~example.eb.refresh.topic.v1");
 
 fn topic_document() -> serde_json::Value {
     json!({ "id": TOPIC_ID, "description": "a topic registered after startup" })

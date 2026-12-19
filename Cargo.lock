@@ -2736,6 +2736,7 @@ dependencies = [
  "cf-gears-event-broker-sdk",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-gts",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
  "chrono",
@@ -2809,6 +2810,7 @@ dependencies = [
  "cf-gears-event-broker-sdk",
  "cf-gears-oidc-authn-plugin",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-gts",
  "cf-gears-toolkit-security",
  "cf-gears-toolkit-stable-hash",
  "cf-gears-toolkit-taskward",
@@ -6894,6 +6896,7 @@ version = "0.1.0"
 dependencies = [
  "cf-gears-event-broker-sdk",
  "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-gts",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
  "event-broker-expense-reports-test-idp",

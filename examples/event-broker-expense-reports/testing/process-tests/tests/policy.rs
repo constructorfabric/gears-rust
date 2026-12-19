@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
 use types_registry_sdk::{Entity, EntityKind, GtsId, LifecycleStatus, Origin, Ownership};
 
@@ -34,11 +35,13 @@ use common::{
 const POLL_BOUND: Duration = Duration::from_secs(2);
 
 /// The policy's plugin instance, as the plugin gear publishes it.
-const INSTANCE_ID: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~fabrikam.finance.expense_pdp.plugin.v1";
+const INSTANCE_ID: &str = gts_id!(
+    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~fabrikam.finance.expense_pdp.plugin.v1"
+);
 
 /// Every instance of the authz-resolver plugin type.
 const PLUGIN_INSTANCES: &str =
-    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~*";
+    gts_id!("gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~*");
 
 /// Sent on every `evaluate`, so the `trace_id` of an error body is this
 /// trace's.

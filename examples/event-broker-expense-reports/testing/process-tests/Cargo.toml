@@ -153,3 +153,5 @@ sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 tempfile = { workspace = true }
 # Spawns the processes and bounds every wait.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time"] }
+# Builds the GTS ids the tests' fixtures and assertions name.
+toolkit-gts = { workspace = true }

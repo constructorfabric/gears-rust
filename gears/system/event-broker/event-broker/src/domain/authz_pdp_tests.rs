@@ -30,10 +30,11 @@ use crate::domain::ingest::{BatchAck, PublishAck, PublishRequest};
 use crate::test_support::{
     EventBrokerHarness, Grant, NeverStoringBackend, PolicyAuthZ, StaticTypesRegistry, Tenant,
 };
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.pdp.topic.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.pdp.foo.v1~";
-const SUBJECT_TYPE: &str = "gts.x.eb.pdp.subject.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.pdp.topic.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.pdp.foo.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.pdp.subject.v1~");
 
 /// The PDP a row runs under; each assertion's message names the PDP and the row.
 #[derive(Debug, Clone, Copy)]
@@ -112,7 +113,7 @@ fn tenant_user() -> SecurityContext {
 fn request(id: u128, tenant: Uuid) -> PublishRequest {
     PublishRequest {
         id: Uuid::from_u128(id),
-        r#type: crate::test_support::event_type_id(EVENT_TYPE),
+        r#type: gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id"),
         subject_tenant: tenant,
         source: "authz-pdp-test".to_owned(),
         subject: "s1".to_owned(),
@@ -148,7 +149,6 @@ async fn policy_authz_lets_the_platform_publisher_publish_to_a_tenant_in_its_sub
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -188,7 +188,6 @@ async fn tr_authz_lets_the_platform_publisher_publish_to_a_tenant_in_its_subtree
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -228,7 +227,6 @@ async fn static_authz_lets_the_platform_publisher_publish_to_a_tenant_in_its_sub
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -318,7 +316,6 @@ async fn static_authz_has_no_tree_and_lets_a_publish_to_a_tenant_outside_the_cal
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": T234, "actor": U },
@@ -383,7 +380,6 @@ async fn tr_authz_lets_a_publish_to_a_barrier_tenant_through_without_the_barrier
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -425,7 +421,6 @@ async fn static_authz_has_no_tree_and_lets_a_publish_to_a_barrier_tenant_through
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -466,7 +461,6 @@ async fn policy_authz_lets_the_platform_publisher_publish_to_a_barrier_tenant_wi
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -506,7 +500,6 @@ async fn tr_authz_lets_the_platform_publisher_publish_to_a_barrier_tenant_with_t
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -547,7 +540,6 @@ async fn static_authz_lets_the_platform_publisher_publish_to_a_barrier_tenant_wi
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": ROOT, "actor": P },
@@ -637,7 +629,6 @@ async fn static_authz_has_no_tree_and_lets_a_publish_outside_the_callers_subtree
             "subject": "s1",
             "subject_type": SUBJECT_TYPE,
             "occurred_at": "2026-11-12T10:00:00Z",
-            "trace_parent": null,
             "data": {},
             "meta": null,
             "ingest": { "tenant": T234, "actor": U },

@@ -24,6 +24,7 @@ use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::time::Instant;
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -61,8 +62,8 @@ const READY_COMMITTED: &str = "report ready committed";
 /// The worker client of tenant A, the one Alice's requests reach.
 const WORKER_A_CLIENT: &str = "reports-worker-a";
 
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
@@ -138,7 +139,6 @@ async fn a_worker_keeps_working_after_its_first_token_expires() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&first_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": first_report },
                     // The ready type keeps the default partition key, the
                     // event's tenant: tenant A hashes to partition 5 of 8.
@@ -190,7 +190,6 @@ async fn a_worker_keeps_working_after_its_first_token_expires() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&second_ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": second_report },
                     // Each report's completed event follows its ready event
                     // on the tenant's partition.

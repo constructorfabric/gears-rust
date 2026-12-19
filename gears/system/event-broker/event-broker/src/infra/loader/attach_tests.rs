@@ -31,23 +31,20 @@ use crate::domain::streaming::source::PartitionKey;
 use crate::domain::streaming::time::NowFn;
 use crate::infra::partition_cache::cache::AbsorbedFetch;
 use crate::infra::partition_cache::segment::Segment;
+use toolkit_gts::gts_id;
 
 use super::attach::{AttachRequest, attach_readers};
 use super::topics::{TopicManager, TopicPolicy};
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.o.created.v1~";
-
-fn gts(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("static gts id is valid")
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.o.created.v1~");
 
 fn event(sequence: i64, tenant: Uuid) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(CREATED),
-        topic: gts(TOPIC),
+        r#type: gts::GtsTypeId::try_new(CREATED).expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         source: "test".to_owned(),
         subject: "test".to_owned(),
@@ -66,7 +63,10 @@ fn event(sequence: i64, tenant: Uuid) -> Event {
 
 /// What the loader does when a fetch comes back, through the same entry point.
 fn absorb(manager: &TopicManager, partition: i32, from: i64, through: i64, tenant: Uuid) {
-    let key = PartitionKey::new(gts(TOPIC), partition);
+    let key = PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        partition,
+    );
     let segment = Segment::builder()
         .from(Sequence::assigned(from))
         .through(Sequence::assigned(through))
@@ -96,13 +96,16 @@ fn membership(
     let groups = Arc::new(ConsumerGroupCoordinator::new(
         std::time::Duration::from_mins(1),
     ));
-    let group = gts("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
+    let group = GtsInstanceId::try_new(
+        "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
+    )
+    .expect("static gts id is valid");
     let sub_id = Uuid::new_v4();
     groups.join_member(
         &group,
         sub_id,
         &[TopicInterest {
-            id: gts(TOPIC),
+            id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partitions,
         }],
         Duration::from_secs(30),
@@ -126,7 +129,7 @@ fn wire(partitions: &[i32], cursors: &[Cursor], tenant: Uuid) -> Wired {
     let assigned: Vec<Assignment> = partitions
         .iter()
         .map(|partition| Assignment {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partition: *partition,
             offset: Sequence::assigned(0),
             last_examined: Sequence::assigned(0),
@@ -141,7 +144,7 @@ fn wire(partitions: &[i32], cursors: &[Cursor], tenant: Uuid) -> Wired {
     });
 
     let filter: Arc<dyn EventFilter> = Arc::new(InterestFilter::compile(&[Interest {
-        topic: gts(TOPIC),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         ownership: OwnershipFilter::EntireTenant,
         barrier_mode: BarrierMode::Respect,
@@ -226,11 +229,12 @@ async fn an_absorbed_fetch_is_delivered_by_a_session_reading_the_real_cache() {
 async fn a_persisted_cursor_is_where_delivery_begins() {
     let tenant = Uuid::new_v4();
     let cursors = vec![Cursor {
-        topic: gts(TOPIC),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         // A consumer-group instance id is a UUID, not a dotted name.
-        consumer_group: gts(
+        consumer_group: GtsInstanceId::try_new(
             "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f",
-        ),
+        )
+        .expect("static gts id is valid"),
         partition: 0,
         offset: Sequence::assigned(3),
     }];
@@ -272,7 +276,7 @@ async fn attaching_creates_the_partitions_and_holds_them_against_retirement() {
     let ready = Arc::new(Notify::new());
     let assigned: Vec<Assignment> = (0..4)
         .map(|partition| Assignment {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partition,
             offset: Sequence::assigned(0),
             last_examined: Sequence::assigned(0),

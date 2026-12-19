@@ -30,12 +30,13 @@ use crate::producer::registration::{
     self, NewRegistration, ProducerRegistration, ProducerRegistrationStore, RegistrationSlot,
 };
 use crate::producer::{OutboxRegistration, OutboxSetup};
+use toolkit_gts::gts_id;
 
 const KEY: &str = "orders";
 const QUEUE: &str = "event-broker-producer";
 const CLIENT_AGENT: &str = "order-service/1.0";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~example.sdk.db.orders.v1";
-const EVENT_TYPE_PATTERN: &str = "gts.cf.core.events.event.v1~example.sdk.db.*";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.sdk.db.orders.v1");
+const EVENT_TYPE_PATTERN: &str = gts_id!("gts.cf.core.events.event.v1~example.sdk.db.*");
 /// Bounds each await after a gate or pause is armed, so a held registration
 /// that never releases fails the test instead of hanging it.
 const BOUND: Duration = Duration::from_secs(1);

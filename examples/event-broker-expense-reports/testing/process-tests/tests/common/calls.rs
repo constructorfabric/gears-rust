@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use super::broker::RunningBroker;
 use super::secrets::{json_body, redact};
@@ -13,7 +14,7 @@ use super::sse::SseFrames;
 /// frame and each wait for an event on a stream.
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 
 /// The example topic's partitions: the committed `event-broker.yaml` names no
 /// count, so the broker gives it its built-in 8.
@@ -22,8 +23,9 @@ const PARTITIONS: u32 = 8;
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
 
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// The calls a test makes to the running broker as a user or a worker: a
 /// publish, a read of one event type from the earliest offset, a create or

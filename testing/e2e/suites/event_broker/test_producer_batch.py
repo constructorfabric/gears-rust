@@ -644,13 +644,11 @@ def _sized_event(tenant_id: str, pad: int) -> dict:
 def _encoded_len(event: dict) -> int:
     """The event's size as the broker counts it: its compact JSON in the SDK's
     ``EventV1`` form, an absent ``subject_owner``, ``trace_parent`` or ``meta``
-    written as ``null``."""
-    counted = {
-        **event,
-        "subject_owner": event.get("subject_owner"),
-        "trace_parent": event.get("trace_parent"),
-        "meta": event.get("meta"),
-    }
+    left out."""
+    counted = dict(event)
+    for member in ("subject_owner", "trace_parent", "meta"):
+        if counted.get(member) is None:
+            counted.pop(member, None)
     return len(json.dumps(counted, separators=(",", ":"), ensure_ascii=False).encode())
 
 

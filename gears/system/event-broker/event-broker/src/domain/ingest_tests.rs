@@ -17,17 +17,15 @@ use super::PublishRequest;
 use crate::domain::backend::partition_input;
 use crate::domain::error::{DomainError, ErrorCode};
 use crate::domain::outbox::{OutboxPartitions, outbox_partition_for};
+use toolkit_gts::gts_id;
 
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.part.foo.v1~";
-
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.part.topic.v1").expect("valid id")
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.part.topic.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.part.foo.v1~");
 
 fn request(tenant: Uuid, subject: &str, data: serde_json::Value) -> PublishRequest {
     PublishRequest {
         id: Uuid::new_v4(),
-        r#type: crate::test_support::event_type_id(EVENT_TYPE),
+        r#type: gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id"),
         subject_tenant: tenant,
         source: "partition-test".to_owned(),
         subject: subject.to_owned(),
@@ -57,8 +55,16 @@ fn the_tenant_pointer_co_locates_a_tenants_events() {
     assert_eq!(first_input, tenant.to_string());
     assert_eq!(first_input, second_input);
     assert_eq!(
-        outbox_partition_for(&topic(), &first_input, OutboxPartitions::DEFAULT),
-        outbox_partition_for(&topic(), &second_input, OutboxPartitions::DEFAULT),
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            &first_input,
+            OutboxPartitions::DEFAULT
+        ),
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            &second_input,
+            OutboxPartitions::DEFAULT
+        ),
         "same input, same partition"
     );
 }
@@ -70,7 +76,7 @@ fn the_default_partition_key_resolves_to_the_tenants_own_string() {
     let tenant = Uuid::from_u128(0x5b7_7e4a_0001);
     let traits = serde_json::to_value(
         EventV1Traits::builder()
-            .with_topic(topic().as_ref())
+            .with_topic(GtsInstanceId::try_new(TOPIC).expect("valid id").as_ref())
             .with_allowed_subject_types(["gts.x.eb.part.subject.v1~"])
             .build(),
     )
@@ -109,8 +115,16 @@ fn a_pointer_into_the_payload_groups_by_that_member() {
 
     assert_eq!(one_input, "shared");
     assert_eq!(
-        outbox_partition_for(&topic(), &one_input, OutboxPartitions::DEFAULT),
-        outbox_partition_for(&topic(), &another_input, OutboxPartitions::DEFAULT),
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            &one_input,
+            OutboxPartitions::DEFAULT
+        ),
+        outbox_partition_for(
+            &GtsInstanceId::try_new(TOPIC).expect("valid id"),
+            &another_input,
+            OutboxPartitions::DEFAULT
+        ),
         "two different tenants sharing the pointed-at member land together - which is what \
          proves the key is the type's choice rather than the tenant's"
     );
@@ -309,14 +323,6 @@ fn the_broker_counts_an_events_size_as_the_sdk_does() {
     }
 }
 
-/// A topic id at the GTS length limit.
-fn longest_topic() -> GtsInstanceId {
-    let prefix = "gts.cf.core.events.topic.v1~x.eb.fit.";
-    let suffix = ".v1";
-    let name = "t".repeat(1024 - prefix.len() - suffix.len());
-    GtsInstanceId::try_new(&format!("{prefix}{name}{suffix}")).expect("a valid topic id")
-}
-
 /// The ingest outbox row of an owned event at the per-event limit, with a topic at
 /// the GTS length limit and a partition key at its cap, fits the outbox's row limit:
 /// the row adds the topic twice, the key, the stored event's empty members, the
@@ -327,7 +333,9 @@ fn longest_topic() -> GtsInstanceId {
 /// leaves out the `null` owner the size counts.
 #[test]
 fn an_ingest_row_of_a_largest_event_fits_the_outbox() {
-    let topic = longest_topic();
+    let prefix = "gts.cf.core.events.topic.v1~x.eb.fit.";
+    let name = "t".repeat(1024 - prefix.len() - ".v1".len());
+    let topic = GtsInstanceId::try_new(&format!("{prefix}{name}.v1")).expect("a valid topic id");
     let key = "k".repeat(event_broker_sdk::EventV1::MAX_PARTITION_KEY_BYTES);
     let mut request = request(
         Uuid::from_u128(1),
@@ -413,4 +421,40 @@ fn an_event_one_byte_over_the_limit_is_refused() {
         panic!("an event over the limit must be refused, got {refused:?}");
     };
     assert_eq!((index, bytes, max), (4, 61_441, 61_440));
+}
+
+/// The membership refusal keeps the broker's own error: a valid GTS type id no
+/// allowed pattern covers is `SubjectTypeNotAllowed` naming the event type, and
+/// a covered one is admitted.
+#[test]
+fn the_shared_membership_predicate_keeps_the_broker_s_subject_type_not_allowed_error() {
+    let event_type = event_broker_sdk::models::EventType {
+        id: gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("valid id"),
+        description: None,
+        allowed_subject_types: vec![
+            gts::GtsIdPattern::try_new("gts.x.eb.part.other.v1~").expect("a valid pattern"),
+        ],
+        partition_key: "/subject_tenant".to_owned(),
+        data_schema: serde_json::json!({}),
+    };
+
+    let Err(DomainError::Validation { code, message }) =
+        super::subject_type_allowed(&event_type, "gts.x.eb.part.subject.v1~")
+    else {
+        panic!("expected SubjectTypeNotAllowed, got Ok");
+    };
+    assert_eq!(
+        (code, message.as_str()),
+        (
+            ErrorCode::SubjectTypeNotAllowed,
+            "subject_type is not in event type \
+             'gts.cf.core.events.event.v1~x.eb.part.foo.v1~'s allowed_subject_types"
+        )
+    );
+
+    assert!(
+        super::subject_type_allowed(&event_type, "gts.x.eb.part.other.v1~").is_ok(),
+        "a covered subject_type must be admitted"
+    );
 }

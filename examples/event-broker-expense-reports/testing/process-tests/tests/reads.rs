@@ -36,6 +36,7 @@ use reqwest::StatusCode;
 use sea_orm::prelude::{ChronoUtc, Uuid};
 use sea_orm::sea_query::prelude::chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 
 use common::{
     Binaries, BrokerCalls, BrokerTopology, Contract, EventBases, FlightControl, PLATFORM_SECRET,
@@ -50,9 +51,9 @@ const ROUTE: &str = "/reports/v1/reports";
 
 const ACTIVITY_ROUTE: &str = "/reports/v1/tenant-activity";
 
-const READY: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
-const REPORT_RESOURCE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const READY: &str = gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
+const REPORT_RESOURCE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// Sent on every request, so the `trace_id` of an error body is this trace's.
 const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -390,7 +391,6 @@ async fn another_users_report_is_answered_like_a_missing_one() {
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": read_back(&ready, "occurred_at"),
-                    "trace_parent": null,
                     "data": { "report_id": report },
                     "partition": read_back(&ready, "partition"),
                     "sequence": read_back(&ready, "sequence"),

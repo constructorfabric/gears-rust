@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::common::{
-    SHOWCASE_SUBJECT_TYPE, publish_json, topic, topic_fixture, two_topic_fixture, wait_until,
+    SHOWCASE_SUBJECT_TYPE, publish_json, topic_fixture, two_topic_fixture, wait_until,
 };
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.batch.v1");
@@ -65,7 +65,7 @@ async fn if_i_want_native_batches_they_stay_inside_one_partition() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-batch"))
-        .topics([topic(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid topic GTS instance id")])
         .batching(ConsumerBatching {
             max_events: 8,
             max_wait: Duration::from_millis(10),
@@ -148,7 +148,10 @@ async fn a_batch_handler_sees_one_delivery_per_topic_partition_batch() {
         .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
         .security_context(fixture.ctx.clone())
         .group(ConsumerGroupRef::auto_anonymous("showcase-batch-delivery"))
-        .topics([topic(ORDERS_TOPIC), topic(AUDIT_TOPIC)])
+        .topics([
+            GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id"),
+            GtsInstanceId::try_new(AUDIT_TOPIC).expect("valid topic GTS instance id"),
+        ])
         .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
         .batch_handler(DeliveryRecorder {
             placements: placements.clone(),
@@ -181,8 +184,16 @@ async fn a_batch_handler_sees_one_delivery_per_topic_partition_batch() {
     assert_eq!(
         placed,
         vec![
-            (ORDER_ID, topic(ORDERS_TOPIC), 0),
-            (AUDIT_ID, topic(AUDIT_TOPIC), 0),
+            (
+                ORDER_ID,
+                GtsInstanceId::try_new(ORDERS_TOPIC).expect("valid topic GTS instance id"),
+                0
+            ),
+            (
+                AUDIT_ID,
+                GtsInstanceId::try_new(AUDIT_TOPIC).expect("valid topic GTS instance id"),
+                0
+            ),
         ]
     );
 }

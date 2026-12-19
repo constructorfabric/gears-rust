@@ -227,14 +227,6 @@ impl ReportsGear {
         ReplicaId::try_new(id).map_err(|error| anyhow::anyhow!("{source} {error}"))
     }
 
-    /// The example's topic, which the browser feed consumes.
-    fn topic() -> GtsInstanceId {
-        GtsInstanceId::new(
-            gts_id!("cf.core.events.topic.v1~"),
-            "fabrikam.finance.reports.events.v1",
-        )
-    }
-
     fn not_initialized() -> anyhow::Error {
         anyhow::anyhow!("{} gear is not initialized", Self::MODULE_NAME)
     }
@@ -338,7 +330,10 @@ impl RestApiCapability for ReportsGear {
                     Arc::clone(reads),
                     config,
                     Arc::clone(&broker.0),
-                    Self::topic(),
+                    GtsInstanceId::new(
+                        gts_id!("cf.core.events.topic.v1~"),
+                        "fabrikam.finance.reports.events.v1",
+                    ),
                 ))
             }
             Role::Worker => Ok(router),

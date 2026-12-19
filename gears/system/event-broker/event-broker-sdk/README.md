@@ -145,7 +145,7 @@ only: existing gears keep the names they have.
 ```rust
 use std::sync::Arc;
 
-use event_broker_sdk::{Ack, DirectProducer, EventBrokerApi};
+use event_broker_sdk::{Ack, DirectProducer, EventBrokerApi, gts_id};
 
 // Obtain from ClientHub.
 let broker = hub.get::<dyn EventBrokerApi>()?;
@@ -154,8 +154,8 @@ let producer = DirectProducer::builder()
     .broker(Arc::clone(&broker))
     .security_context(ctx.clone())
     .source("order-service")
-    .topics(["gts.cf.core.events.topic.v1~acme.shop.orders.events.v1"])
-    .event_type_patterns(["gts.cf.core.events.event.v1~acme.shop.orders.*"])
+    .topics([gts_id!("gts.cf.core.events.topic.v1~acme.shop.orders.events.v1")])
+    .event_type_patterns([gts_id!("gts.cf.core.events.event.v1~acme.shop.orders.*")])
     .build()
     .await?;
 
@@ -192,7 +192,9 @@ moves the head past it; the next publish then stores it again.
 ### DB-aware managed outbox producer (`outbox` feature)
 
 ```rust
-use event_broker_sdk::{OutboxRegistration, OutboxSetup, ProducerMode, producer_registration_migrations};
+use event_broker_sdk::{
+    OutboxRegistration, OutboxSetup, ProducerMode, gts_id, producer_registration_migrations,
+};
 use toolkit_db::outbox::{Outbox, Partitions};
 
 // Run explicitly during service migration, before building the OutboxSetup.
@@ -210,8 +212,8 @@ let setup = OutboxSetup::builder()
     .source("order-service")
     .client_agent("order-service/1.0")
     .registration(OutboxRegistration::managed(ProducerMode::Chained, "orders.created"))
-    .topics(["gts.cf.core.events.topic.v1~acme.shop.orders.events.v1"])
-    .event_type_patterns(["gts.cf.core.events.event.v1~acme.shop.orders.*"])
+    .topics([gts_id!("gts.cf.core.events.topic.v1~acme.shop.orders.events.v1")])
+    .event_type_patterns([gts_id!("gts.cf.core.events.event.v1~acme.shop.orders.*")])
     .queue("event-broker-producer", Partitions::of(16))
     .build()
     .await?;
@@ -228,7 +230,7 @@ toolkit_db::outbox::in_transaction(&db, |txn| Box::pin(async move {
 })).await?;
 ```
 
-`enqueue` refuses an event that already carries a field the producer stamps (`source`, `meta`, the broker-stamped members), then checks the envelope rules and the event type's schema before it writes the outbox row. It makes no Event Broker call, so nothing remote runs inside the transaction. `build()` prepares every event type the declared patterns match unless `.lazy_schema_loading()` is set; a lazy setup refuses an unprepared type with `SchemaNotPrepared`, so call `prepare_event_type(..)` on the setup before `start`, or on the producer before opening the transaction. The producer stamps its own `source` on every event.
+`enqueue` refuses an event that already carries a field the producer stamps (`source`, `meta`, the broker-stamped members), then checks the envelope rules, the event's `subject_type` against the event type's `allowed_subject_types`, and the event type's schema before it writes the outbox row; a `subject_type` no pattern covers is refused locally, before any broker call, and an empty list refuses every subject type. It makes no Event Broker call, so nothing remote runs inside the transaction. `build()` prepares every event type the declared patterns match unless `.lazy_schema_loading()` is set; a lazy setup refuses an unprepared type with `SchemaNotPrepared`, so call `prepare_event_type(..)` on the setup before `start`, or on the producer before opening the transaction. The producer stamps its own `source` on every event.
 
 A registration key is non-blank, carries no leading or trailing whitespace, and is at most 255 bytes. An outbox queue name follows the same three rules and uses only ASCII letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit (toolkit-db's queue-name rule). A client agent is printable ASCII, 1-256 bytes.
 
@@ -296,7 +298,7 @@ consumer's anonymous group, and `Internal` for a builder made with `new_unbound(
 use event_broker_sdk::{
     ConsumerBuilder, ConsumerError, ConsumerGroupRef, ConsumerProfile, Delivery, EventHandler,
     EventV1, Fallback, GtsIdPattern, GtsInstanceId, HandlerOutcome, InMemoryOffsetManager,
-    OwnershipFilter, SubscriptionInterest,
+    OwnershipFilter, SubscriptionInterest, gts_id,
 };
 
 struct BillingProjector;
@@ -312,10 +314,10 @@ impl EventHandler<serde_json::Value> for BillingProjector {
     }
 }
 
-let orders_topic = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~acme.shop.orders.events.v1")?;
+let orders_topic = GtsInstanceId::try_new(gts_id!("gts.cf.core.events.topic.v1~acme.shop.orders.events.v1"))?;
 let orders_interest = SubscriptionInterest::builder()
     .topic(orders_topic.clone())
-    .types([GtsIdPattern::try_new("gts.cf.core.events.event.v1~acme.shop.orders.*")?])
+    .types([GtsIdPattern::try_new(gts_id!("gts.cf.core.events.event.v1~acme.shop.orders.*"))?])
     .build()?;
 
 let handle = ConsumerBuilder::new(broker.clone())
@@ -405,7 +407,7 @@ goes to the default handler. A route names its topic with a `GtsInstanceId` and 
 type with a `GtsIdPattern`.
 
 ```rust
-use event_broker_sdk::{GtsIdPattern, GtsInstanceId};
+use event_broker_sdk::{GtsIdPattern, GtsInstanceId, gts_id};
 
 let handle = ConsumerBuilder::new(broker.clone())
     .group(ConsumerGroupRef::auto_anonymous("commerce-router"))
@@ -416,7 +418,9 @@ let handle = ConsumerBuilder::new(broker.clone())
     .default_handler(DefaultProjector)
     .route()
     .topic(orders_topic.clone())
-    .event_type(GtsIdPattern::try_new("gts.cf.core.events.event.v1~acme.shop.orders.refunded.v1~")?)
+    .event_type(GtsIdPattern::try_new(gts_id!(
+        "gts.cf.core.events.event.v1~acme.shop.orders.refunded.v1~"
+    ))?)
     .handler(RefundProjector)
     .start()
     .await?;

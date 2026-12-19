@@ -27,12 +27,13 @@ use crate::api::EventBrokerApi;
 use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
 use crate::models::{EventType, EventTypeQuery, Page};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~example.cache.broker.orders.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~example.cache.broker.audit.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~example.cache.orders.created.v1~";
-const SECOND_TYPE: &str = "gts.cf.core.events.event.v1~example.cache.orders.shipped.v1~";
-const OTHER_TYPE: &str = "gts.cf.core.events.event.v1~example.cache.audit.logged.v1~";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.cache.broker.orders.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.cache.broker.audit.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.cache.orders.created.v1~");
+const SECOND_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.cache.orders.shipped.v1~");
+const OTHER_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.cache.audit.logged.v1~");
 
 fn ctx() -> SecurityContext {
     SecurityContext::builder()
@@ -42,14 +43,10 @@ fn ctx() -> SecurityContext {
         .expect("test security context")
 }
 
-fn topic_id(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("a valid topic instance id")
-}
-
 fn event_type_on(topic: &str, type_id: &str) -> EventType {
     EventType {
         id: GtsTypeId::try_new(type_id).expect("a valid event type id"),
-        topic: topic_id(topic),
+        topic: GtsInstanceId::try_new(topic).expect("a valid topic instance id"),
         description: None,
         allowed_subject_types: Vec::new(),
         partition_key: "/subject_tenant".to_owned(),
@@ -138,7 +135,11 @@ async fn priming_resolves_the_types_of_declared_topics() {
     let cache = ConsumerTypeCache::default();
 
     cache
-        .prime(&broker, &ctx(), &[topic_id(TOPIC)])
+        .prime(
+            &broker,
+            &ctx(),
+            &[GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")],
+        )
         .await
         .expect("priming succeeds");
 
@@ -160,7 +161,11 @@ async fn priming_ignores_types_of_topics_the_consumer_did_not_declare() {
     let cache = ConsumerTypeCache::default();
 
     cache
-        .prime(&broker, &ctx(), &[topic_id(TOPIC)])
+        .prime(
+            &broker,
+            &ctx(),
+            &[GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")],
+        )
         .await
         .expect("priming succeeds");
 
@@ -176,7 +181,11 @@ async fn a_consumer_declaring_a_topic_with_no_types_still_primes() {
     let broker = broker_with(&[]);
 
     ConsumerTypeCache::default()
-        .prime(&broker, &ctx(), &[topic_id(TOPIC)])
+        .prime(
+            &broker,
+            &ctx(),
+            &[GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")],
+        )
         .await
         .expect("a topic with no registered event types is a legitimate state");
 }
@@ -186,7 +195,11 @@ async fn a_type_absent_at_priming_is_resolved_on_first_sight() {
     let broker = broker_with(&[]);
     let cache = ConsumerTypeCache::default();
     cache
-        .prime(&broker, &ctx(), &[topic_id(TOPIC)])
+        .prime(
+            &broker,
+            &ctx(),
+            &[GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")],
+        )
         .await
         .expect("priming an empty broker succeeds");
 
@@ -252,14 +265,17 @@ async fn prime_lists_only_the_declared_topics() {
         .prime(
             &(Arc::clone(&broker) as Arc<dyn EventBrokerApi>),
             &ctx(),
-            &[topic_id(TOPIC)],
+            &[GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")],
         )
         .await
         .expect("priming succeeds");
 
     let queries = broker.queries();
     assert_eq!(queries.len(), 1, "priming sends one listing");
-    assert_eq!(queries[0].topics, vec![topic_id(TOPIC)]);
+    assert_eq!(
+        queries[0].topics,
+        vec![GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")]
+    );
 }
 
 /// Priming follows `next_cursor` to every page of the declared topics'
@@ -277,7 +293,7 @@ async fn prime_reads_every_page_of_the_declared_topics() {
         .prime(
             &(Arc::clone(&broker) as Arc<dyn EventBrokerApi>),
             &ctx(),
-            &[topic_id(TOPIC)],
+            &[GtsInstanceId::try_new(TOPIC).expect("a valid topic instance id")],
         )
         .await
         .expect("priming succeeds");

@@ -18,30 +18,15 @@ use event_broker_sdk::models::{
     PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use event_broker_sdk::{EventBrokerError, EventV1, GtsInstanceId, GtsTypeId};
+use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 
 use crate::produce::type_directory::{BatchKey, TypeDirectory};
 
 /// The event type id these tests resolve.
-const TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
+const TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
 /// The topic the registered type's `topic` trait names.
-const TOPIC: &str = "gts.cf.core.events.topic.v1~example.finance.reports.topic.v1";
-
-/// The GTS type id `text` names.
-fn type_id(text: &str) -> GtsTypeId {
-    let Ok(id) = GtsTypeId::try_new(text) else {
-        panic!("{text} is not a GTS type id");
-    };
-    id
-}
-
-/// The GTS instance id `text` names.
-fn topic(text: &str) -> GtsInstanceId {
-    let Ok(id) = GtsInstanceId::try_new(text) else {
-        panic!("{text} is not a GTS instance id");
-    };
-    id
-}
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~example.finance.reports.topic.v1");
 
 /// Locks a test mutex; a poisoned one is a test bug.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -54,8 +39,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The event type the double answers: its id and topic are the fixed ones.
 fn registered_type() -> EventType {
     EventType {
-        id: type_id(TYPE),
-        topic: topic(TOPIC),
+        id: GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        topic: GtsInstanceId::try_new(TOPIC)
+            .unwrap_or_else(|_| panic!("{TOPIC} is not a GTS instance id")),
         description: None,
         allowed_subject_types: Vec::new(),
         partition_key: "/id".to_owned(),
@@ -448,17 +434,40 @@ async fn a_registered_type_resolves_to_its_topic_once() {
     let mut directory = TypeDirectory::new(broker.clone());
     let ctx = SecurityContext::anonymous();
 
-    match directory.batch_key(&ctx, &type_id(TYPE)).await {
-        Ok(BatchKey::Topic(resolved)) => assert_eq!(resolved, topic(TOPIC)),
+    match directory
+        .batch_key(
+            &ctx,
+            &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        )
+        .await
+    {
+        Ok(BatchKey::Topic(resolved)) => assert_eq!(
+            resolved,
+            GtsInstanceId::try_new(TOPIC)
+                .unwrap_or_else(|_| panic!("{TOPIC} is not a GTS instance id"))
+        ),
         other => panic!("a registered type did not resolve to its topic: {other:?}"),
     }
     // One filtered request, on the type id.
     assert_eq!(broker.calls(), 1);
-    assert_eq!(broker.queried_ids(), vec![type_id(TYPE)]);
+    assert_eq!(
+        broker.queried_ids(),
+        vec![GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))]
+    );
 
     // A second call for the same type is cached: no request goes out.
-    match directory.batch_key(&ctx, &type_id(TYPE)).await {
-        Ok(BatchKey::Topic(resolved)) => assert_eq!(resolved, topic(TOPIC)),
+    match directory
+        .batch_key(
+            &ctx,
+            &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        )
+        .await
+    {
+        Ok(BatchKey::Topic(resolved)) => assert_eq!(
+            resolved,
+            GtsInstanceId::try_new(TOPIC)
+                .unwrap_or_else(|_| panic!("{TOPIC} is not a GTS instance id"))
+        ),
         other => panic!("the cached answer changed: {other:?}"),
     }
     assert_eq!(broker.calls(), 1);
@@ -471,8 +480,17 @@ async fn an_unregistered_type_resolves_to_unresolved() {
     let ctx = SecurityContext::anonymous();
 
     // No error: the broker's publish answer decides the outcome later.
-    match directory.batch_key(&ctx, &type_id(TYPE)).await {
-        Ok(BatchKey::Unresolved(unresolved)) => assert_eq!(unresolved, type_id(TYPE)),
+    match directory
+        .batch_key(
+            &ctx,
+            &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        )
+        .await
+    {
+        Ok(BatchKey::Unresolved(unresolved)) => assert_eq!(
+            unresolved,
+            GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))
+        ),
         other => panic!("an unregistered type was not left unresolved: {other:?}"),
     }
     assert_eq!(broker.calls(), 1);
@@ -486,7 +504,13 @@ async fn a_broker_error_ends_the_resolution() {
     let mut directory = TypeDirectory::new(broker.clone());
     let ctx = SecurityContext::anonymous();
 
-    let Err(error) = directory.batch_key(&ctx, &type_id(TYPE)).await else {
+    let Err(error) = directory
+        .batch_key(
+            &ctx,
+            &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        )
+        .await
+    else {
         panic!("a broker error was swallowed");
     };
     assert!(matches!(error, EventBrokerError::Transport(_)));
@@ -497,24 +521,37 @@ async fn a_broker_error_ends_the_resolution() {
 /// its page does not name, with one read per distinct type.
 #[tokio::test]
 async fn schema_of_returns_the_cached_type_or_unresolved() {
-    let other = type_id("gts.cf.core.events.event.v1~example.reports.report.closed.v1~");
+    let other = GtsTypeId::try_new("gts.cf.core.events.event.v1~example.reports.report.closed.v1~")
+        .expect(
+            "gts.cf.core.events.event.v1~example.reports.report.closed.v1~ is not a GTS type id",
+        );
     let broker = Arc::new(AnsweringBroker::answering_by_id([(
-        type_id(TYPE),
+        GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
         registered_page(),
     )]));
     let mut directory = TypeDirectory::new(broker.clone());
     let ctx = SecurityContext::anonymous();
 
     let Some(found) = directory
-        .schema_of(&ctx, &type_id(TYPE))
+        .schema_of(
+            &ctx,
+            &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        )
         .await
         .expect("the read succeeded")
     else {
         panic!("the registered type did not resolve");
     };
     // The full type the broker reports, every field.
-    assert_eq!(found.id, type_id(TYPE));
-    assert_eq!(found.topic, topic(TOPIC));
+    assert_eq!(
+        found.id,
+        GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))
+    );
+    assert_eq!(
+        found.topic,
+        GtsInstanceId::try_new(TOPIC)
+            .unwrap_or_else(|_| panic!("{TOPIC} is not a GTS instance id"))
+    );
     assert_eq!(found.description, None);
     assert!(found.allowed_subject_types.is_empty());
     assert_eq!(found.partition_key, "/id");
@@ -524,7 +561,10 @@ async fn schema_of_returns_the_cached_type_or_unresolved() {
     // A second ask for the same type is cached: no request goes out, and the
     // answer is the same type, every field.
     let Some(cached) = directory
-        .schema_of(&ctx, &type_id(TYPE))
+        .schema_of(
+            &ctx,
+            &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id")),
+        )
         .await
         .expect("the read succeeded")
     else {

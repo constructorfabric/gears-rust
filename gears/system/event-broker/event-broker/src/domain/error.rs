@@ -494,3 +494,46 @@ impl From<event_broker_sdk::validate::TextFieldError> for DomainError {
         }
     }
 }
+
+/// The shared envelope-value checks keep the broker's own errors: the text
+/// rules through the field-violation form, the `trace_parent` format as the
+/// `invalid_event_field` violation `PublishRequest::check_trace_parent`
+/// produces, and the `subject_type` refusals as `Validation` with the messages
+/// the publish pipeline has always answered - the SDK variant kind decides the
+/// arm, and each arm states the broker's message, never the SDK error's
+/// rendered form. The tenant and owner arms exist for completeness only: the
+/// publish paths run their own indexed checks
+/// (`check_tenant`/`check_subject_owner`) and never map these variants.
+impl From<event_broker_sdk::validate::EnvelopeError> for DomainError {
+    fn from(err: event_broker_sdk::validate::EnvelopeError) -> Self {
+        use event_broker_sdk::validate::EnvelopeError;
+        match err {
+            EnvelopeError::Text(text) => Self::from(text),
+            EnvelopeError::InvalidTraceParent => Self::TextField {
+                field: "trace_parent",
+                detail: event_broker_sdk::validate::TRACE_PARENT_RULE.to_owned(),
+                reason: event_broker_sdk::error::reasons::INVALID_EVENT_FIELD,
+            },
+            // The detail is the rule the id broke, so the message is the
+            // broker's whole sentence for that rule.
+            EnvelopeError::InvalidSubjectType { detail } => Self::Validation {
+                code: ErrorCode::InvalidSubjectType,
+                message: format!("subject_type {detail}"),
+            },
+            EnvelopeError::SubjectTypeNotAllowed { event_type } => Self::Validation {
+                code: ErrorCode::SubjectTypeNotAllowed,
+                message: format!(
+                    "subject_type is not in event type '{event_type}'s allowed_subject_types"
+                ),
+            },
+            EnvelopeError::InvalidTenant => Self::Validation {
+                code: ErrorCode::InvalidTenant,
+                message: "the event's tenant must not be the nil UUID".to_owned(),
+            },
+            EnvelopeError::InvalidSubjectOwner => Self::Validation {
+                code: ErrorCode::InvalidSubjectOwner,
+                message: "the event's owner must not be the nil UUID".to_owned(),
+            },
+        }
+    }
+}

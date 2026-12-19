@@ -11,6 +11,7 @@ use authz_resolver_sdk::{
 };
 use serde_json::json;
 use tokio::time::Instant;
+use toolkit_gts::gts_id;
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -26,10 +27,10 @@ const OTHER_HOME: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00
 const ROOT: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0021);
 const OTHER_ROOT: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0022);
 
-const USER: &str = "gts.x.eb.test.user.v1~";
-const SERVICE: &str = "gts.x.eb.test.service.v1~";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.v1";
-const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.invoices.v1";
+const USER: &str = gts_id!("gts.x.eb.test.user.v1~");
+const SERVICE: &str = gts_id!("gts.x.eb.test.service.v1~");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.topic.v1");
+const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.invoices.topic.v1");
 
 const PROPS: &[&str] = &["owner_tenant_id", "event_type", "event_subject_type"];
 const RESOURCE: ResourceType = ResourceType::from_static("gts.x.eb.test.consume.v1~", PROPS);

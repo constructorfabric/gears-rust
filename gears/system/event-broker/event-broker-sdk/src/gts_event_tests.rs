@@ -16,11 +16,13 @@ use crate::gts::{EventV1, EventV1Builder, StoredPosition};
 use crate::gts_tests::OrderPlacedV1;
 use crate::models;
 use crate::sequence::Sequence;
+use toolkit_gts::gts_id;
 
 const EVENT_ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0001);
 const TENANT_ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0002);
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~fabrikam.shop.orders.order_placed.v1~";
-const SUBJECT_TYPE: &str = "gts.fabrikam.shop.orders.order.v1~";
+const EVENT_TYPE: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.shop.orders.order_placed.v1~");
+const SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.shop.orders.order.v1~");
 
 const ORDER_ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0003);
 const SKU_ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0004);
@@ -62,7 +64,8 @@ struct SkuPublishedPayload {
 }
 
 impl GtsSchema for SkuPublishedPayload {
-    const TYPE_ID: &str = "gts.cf.core.events.event.v1~fabrikam.shop.catalog.sku_published.v1~";
+    const TYPE_ID: &str =
+        gts_id!("gts.cf.core.events.event.v1~fabrikam.shop.catalog.sku_published.v1~");
 
     fn gts_schema_with_refs() -> serde_json::Value {
         json!({ "type": "object" })
@@ -134,14 +137,11 @@ fn a_stored_event_round_trips_with_its_stamped_members() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": "o-1" },
             "partition": 3,
             "sequence": 42,
             "sequence_time": "2026-11-06T10:00:01Z",
-            "meta": null,
         })
     );
 }
@@ -159,11 +159,8 @@ fn an_unstamped_event_serializes_without_its_server_stamped_members() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": "o-1" },
-            "meta": null,
         })
     );
 }
@@ -226,11 +223,9 @@ fn a_typed_event_takes_its_type_from_the_payload() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
             "trace_parent": TRACE,
             "data": { "order_id": ORDER_ID, "total_cents": 4299, "currency": "EUR", "coupon_code": null },
-            "meta": null,
         })
     );
 }
@@ -336,11 +331,8 @@ fn an_untyped_payload_needs_its_type_named() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": "o-1" },
-            "meta": null,
         })
     );
 
@@ -363,10 +355,7 @@ fn an_untyped_payload_needs_its_type_named() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
-            "meta": null,
         })
     );
 }
@@ -416,6 +405,37 @@ fn a_subject_type_comes_from_a_declared_domain_type_or_an_id() {
     assert_eq!((field, detail.as_str()), ("subject_type", "required"));
 }
 
+/// The broker parses `subject_type` as a GTS type id and refuses anything else with 400
+/// `InvalidSubjectType`, so the builder refuses it too, with the same rule.
+#[test]
+fn a_subject_type_that_is_not_a_gts_type_id_is_refused_by_the_builder() {
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = published_builder()
+        .subject_type_of(GtsTypeId::new("abc"))
+        .build()
+    else {
+        panic!("a subject_type that is not a GTS type id must be refused as an invalid field");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_type", "must be a valid GTS id")
+    );
+}
+
+/// The broker refuses the nil tenant with 400 `InvalidTenant`, so the builder refuses it
+/// before the event can be built at all.
+#[test]
+fn a_nil_subject_tenant_is_refused_by_the_builder() {
+    let Err(EventBrokerError::InvalidEventField { field, detail }) =
+        published_builder().subject_tenant(Uuid::nil()).build()
+    else {
+        panic!("a nil subject_tenant must be refused as an invalid field");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_tenant", "must not be the nil UUID")
+    );
+}
+
 #[test]
 fn source_is_optional_and_checked_when_set() {
     let unsourced = OrderPlaced::builder(order_placed())
@@ -435,11 +455,8 @@ fn source_is_optional_and_checked_when_set() {
             "subject_tenant": TENANT_ID,
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": ORDER_ID, "total_cents": 4299, "currency": "EUR", "coupon_code": null },
-            "meta": null,
         })
     );
 
@@ -607,11 +624,8 @@ fn a_hand_declared_payload_keeps_its_own_field_names() {
             "source": "catalog-service",
             "subject": "sku-1",
             "subject_type": "gts.fabrikam.shop.catalog.sku.v1~",
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "skuId": SKU_ID, "version": 3 },
-            "meta": null,
         })
     );
 }
@@ -681,11 +695,8 @@ fn decode_gives_a_typed_view_and_leaves_the_raw_event() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": ORDER_ID, "total_cents": 4299, "currency": "EUR", "coupon_code": null },
-            "meta": null,
         })
     );
     assert_eq!(
@@ -770,10 +781,7 @@ fn a_body_less_event_decodes_without_data() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
-            "meta": null,
         })
     );
 }
@@ -864,11 +872,9 @@ fn a_typed_event_converts_to_its_raw_form() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
             "trace_parent": TRACE,
             "data": { "order_id": ORDER_ID, "total_cents": 4299, "currency": "EUR", "coupon_code": null },
-            "meta": null,
         })
     );
 }
@@ -1017,14 +1023,11 @@ fn stamping_a_position_sets_the_three_server_members() {
             "source": "orders-service",
             "subject": "order-1",
             "subject_type": SUBJECT_TYPE,
-            "subject_owner": null,
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": "o-1" },
             "partition": 3,
             "sequence": 42,
             "sequence_time": "2026-11-06T10:00:01Z",
-            "meta": null,
         })
     );
 }
@@ -1200,6 +1203,20 @@ fn a_body_without_source_deserializes_with_none() {
     assert_eq!(event.source(), None);
 }
 
+/// A decoded event skips the builder, so `check_envelope` is what refuses its nil tenant
+/// before a producer sends it, with the builder's error.
+#[test]
+fn a_decoded_event_with_a_nil_tenant_is_refused_before_the_producer_sends_it() {
+    let decoded = published_with("subject_tenant", json!(Uuid::nil())).check_envelope();
+    let Err(EventBrokerError::InvalidEventField { field, detail }) = decoded else {
+        panic!("a nil tenant must be refused as an invalid field, got {decoded:?}");
+    };
+    assert_eq!(
+        (field, detail.as_str()),
+        ("subject_tenant", "must not be the nil UUID")
+    );
+}
+
 /// The published body with `data.pad` sized so the event encodes to exactly `bytes`.
 fn event_of(bytes: usize) -> EventV1 {
     let mut body = published_body();
@@ -1232,12 +1249,12 @@ fn an_event_counts_its_whole_json_form_and_one_byte_over_the_limit_is_too_large(
     assert_eq!((bytes, max), (61_441, 61_440));
 }
 
-/// A deduplicating producer later stamps `meta` in place of the event's `null`, so it
-/// counts its largest stamp, 121 bytes more; a stateless one stamps none.
+/// A deduplicating producer later stamps `meta` onto the event, so it counts the
+/// member's largest form, 133 bytes more; a stateless one stamps none.
 #[test]
 fn a_deduplicating_producer_counts_the_largest_meta_it_stamps() {
-    let fits_stamped = event_of(EventV1::MAX_ENCODED_BYTES - 121);
-    let over_stamped = event_of(EventV1::MAX_ENCODED_BYTES - 120);
+    let fits_stamped = event_of(EventV1::MAX_ENCODED_BYTES - 133);
+    let over_stamped = event_of(EventV1::MAX_ENCODED_BYTES - 132);
     let at_limit = event_of(EventV1::MAX_ENCODED_BYTES);
 
     for mode in [ProducerMode::Chained, ProducerMode::Monotonic] {
@@ -1279,7 +1296,7 @@ fn a_partition_key_counts_its_escaped_form_and_one_byte_over_the_cap_is_too_long
 const OWNER_ID: Uuid = Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0006);
 
 /// An event the builder leaves without an owner is tenant-wide: the getter is `None`
-/// and the macro writes the member as `null`.
+/// and the member is left out of the JSON form.
 #[test]
 fn a_built_event_has_no_owner_unless_one_is_set() {
     let unowned = published_builder().build().unwrap();
@@ -1300,9 +1317,7 @@ fn a_built_event_has_no_owner_unless_one_is_set() {
             "subject_type": SUBJECT_TYPE,
             "subject_owner": "01930000-0000-7000-8000-000000000006",
             "occurred_at": "2026-11-06T10:00:00Z",
-            "trace_parent": null,
             "data": { "order_id": "o-1" },
-            "meta": null,
         })
     );
 }

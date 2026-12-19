@@ -24,8 +24,9 @@ use serde_json::{Value, json};
 use toolkit_gts::{InventoryInstance, InventoryTypeSchema, inventory};
 
 use crate::{ReportCompletedV1, ReportReadyV1, ReportRequestedV1};
+use toolkit_gts::gts_id;
 
-const TOPIC_ID: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
+const TOPIC_ID: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 
 /// Path of a committed document, relative to the crate root.
 fn schema_path(file: &str) -> std::path::PathBuf {

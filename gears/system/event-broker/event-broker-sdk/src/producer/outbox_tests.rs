@@ -422,9 +422,9 @@ fn a_size_refusal_read_back_from_the_broker_rejects_the_message() {
 
 /// The producer-outbox envelope of a stateless, owned event at the per-event limit,
 /// with a topic at the GTS length limit and a client agent at its cap, fits the
-/// outbox's row limit. A deduplicating producer's event is smaller: it is checked with
-/// its largest `meta`, which the envelope does not carry. So is an unowned one: the
-/// envelope leaves out the `null` owner the size counts.
+/// outbox's row limit. A deduplicating producer's event is checked with its largest
+/// `meta` stamp, which the envelope does not carry, so its envelope is smaller than
+/// its checked size.
 #[test]
 fn an_envelope_of_a_largest_event_fits_the_outbox() {
     let topic = format!(
@@ -465,7 +465,7 @@ fn an_envelope_of_a_largest_event_fits_the_outbox() {
             .expect("the envelope builds");
     let payload = serde_json::to_vec(&envelope).expect("the envelope writes");
 
-    assert_eq!(payload.len(), EventV1::MAX_ENCODED_BYTES + 1_371);
+    assert_eq!(payload.len(), EventV1::MAX_ENCODED_BYTES + 1_383);
     toolkit_db::outbox::Record::to(TEST_QUEUE, 0)
         .payload(payload, PRODUCER_OUTBOX_PAYLOAD_TYPE)
         .build()

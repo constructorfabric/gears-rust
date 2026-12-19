@@ -41,10 +41,12 @@ use super::scheduler::{DemandScheduler, SchedulerPolicy};
 use super::shard::ShardLoader;
 use super::source::{EventSource, SourceError};
 use super::topics::{TopicManager, TopicPolicy};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1";
-const CREATED: &str = "gts.cf.core.events.event.v1~x.eb.o.created.v1~";
-const GROUP: &str = "gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
+const CREATED: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.o.created.v1~");
+const GROUP: &str =
+    gts_id!("gts.cf.core.events.consumer_group.v1~02943530-10da-4624-a3ae-b998c425847f");
 
 /// The sequences retention left in place, written out rather than described as
 /// a span. A count taken from two sequence numbers is the mistake these tests
@@ -63,16 +65,12 @@ const FLOOR: Sequence = SURVIVING[0];
 /// The highest sequence stored.
 const THROUGH: Sequence = SURVIVING[SURVIVING.len() - 1];
 
-fn gts(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("static gts id is valid")
-}
-
 fn event(sequence: i64, tenant: Uuid) -> Event {
     let sequence = Sequence::assigned(sequence);
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(CREATED),
-        topic: gts(TOPIC),
+        r#type: gts::GtsTypeId::try_new(CREATED).expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         source: "test".to_owned(),
         subject: "test".to_owned(),
@@ -135,7 +133,7 @@ fn parked_reader(
     attach_readers(&AttachRequest {
         topics,
         assigned: &[Assignment {
-            topic: gts(TOPIC),
+            topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partition: 0,
             offset: Sequence::assigned(0),
             last_examined: Sequence::assigned(0),
@@ -170,7 +168,10 @@ async fn a_fetch_from_below_the_floor_accounts_for_the_removed_prefix() {
     // afterwards came from the loader's own fetch.
     scheduler.run_round().await;
 
-    let partition = topics.attach(&PartitionKey::new(gts(TOPIC), 0));
+    let partition = topics.attach(&PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        0,
+    ));
     match partition
         .cache()
         .read_from(Sequence::assigned(0), ReadLimit::unbounded())
@@ -217,7 +218,10 @@ async fn the_loader_does_not_fetch_forever_for_removed_positions() {
 
     let ready = Arc::new(Notify::new());
     let slots = parked_reader(&topics, &ready);
-    let partition = topics.attach(&PartitionKey::new(gts(TOPIC), 0));
+    let partition = topics.attach(&PartitionKey::new(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        0,
+    ));
 
     // The first round fills the partition from the floor up.
     scheduler.run_round().await;
@@ -262,7 +266,7 @@ async fn the_loader_does_not_fetch_forever_for_removed_positions() {
 
 fn interest_filter(tenant: Uuid) -> Arc<dyn EventFilter> {
     Arc::new(InterestFilter::compile(&[Interest {
-        topic: gts(TOPIC),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: tenant,
         ownership: OwnershipFilter::EntireTenant,
         barrier_mode: BarrierMode::Respect,
@@ -283,13 +287,13 @@ fn membership(
     let groups = Arc::new(ConsumerGroupCoordinator::new(
         std::time::Duration::from_mins(1),
     ));
-    let group = gts(GROUP);
+    let group = GtsInstanceId::try_new(GROUP).expect("static gts id is valid");
     let sub_id = Uuid::new_v4();
     groups.join_member(
         &group,
         sub_id,
         &[TopicInterest {
-            id: gts(TOPIC),
+            id: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
             partitions,
         }],
         Duration::from_secs(30),

@@ -24,6 +24,7 @@ use reports::{Config, ConfigFile, WorkerTenant};
 use serde_json::json;
 use tempfile::TempDir;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_security::PlatformSecurityContext;
 use uuid::{Uuid, uuid};
 
@@ -33,7 +34,7 @@ const BOUND: Duration = Duration::from_secs(10);
 
 const REALM: &str = "expense-reports";
 const AUDIENCE: &str = "expense-reports";
-const WORKER: &str = "gts.fabrikam.finance.reports.worker.v1~";
+const WORKER: &str = gts_id!("gts.fabrikam.finance.reports.worker.v1~");
 const TENANT_A: Uuid = uuid!("a0000000-0000-4000-8000-000000000001");
 const TENANT_B: Uuid = uuid!("b0000000-0000-4000-8000-000000000002");
 const CLIENT_A: &str = "reports-worker-a";

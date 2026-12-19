@@ -5,15 +5,16 @@ use std::error::Error as _;
 
 use chrono::{DateTime, TimeZone, Utc};
 use event_broker_sdk::GtsTypeId;
+use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 use super::{DEFAULT_SOURCE, EventDefaults, EventInput, ProduceScope};
 use crate::exit::{CliError, ExitCode};
 
 /// The event type id the bodies in these tests carry.
-const TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
+const TYPE: &str = gts_id!("gts.cf.core.events.event.v1~example.reports.report.requested.v1~");
 /// The subject type id the bodies in these tests carry.
-const SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
+const SUBJECT_TYPE: &str = gts_id!("gts.example.finance.report.subject.v1~");
 /// The subject the bodies in these tests carry.
 const SUBJECT: &str = "r-1";
 /// The fixed event id the full body names.
@@ -38,14 +39,6 @@ fn full_body() -> String {
 /// The body with the three required members and nothing else.
 fn minimal_body() -> String {
     format!(r#"{{"type":"{TYPE}","subject":"{SUBJECT}","subject_type":"{SUBJECT_TYPE}"}}"#)
-}
-
-/// The GTS type id `text` names.
-fn type_id(text: &str) -> GtsTypeId {
-    let Ok(id) = GtsTypeId::try_new(text) else {
-        panic!("{text} is not a GTS type id");
-    };
-    id
 }
 
 /// The UUID `text` names.
@@ -90,13 +83,20 @@ fn absent_members_are_filled_and_present_ones_kept() {
         panic!("the full body does not build");
     };
 
-    assert_eq!(event.event_type(), &type_id(TYPE));
+    assert_eq!(
+        event.event_type(),
+        &GtsTypeId::try_new(TYPE).unwrap_or_else(|_| panic!("{TYPE} is not a GTS type id"))
+    );
     assert_eq!(event.id(), uuid(ID));
     assert_eq!(event.occurred_at(), fixed_instant());
     assert_eq!(event.source(), Some(DEFAULT_SOURCE));
     assert_eq!(event.subject_tenant(), uuid(TENANT));
     assert_eq!(event.subject(), SUBJECT);
-    assert_eq!(event.subject_type(), &type_id(SUBJECT_TYPE));
+    assert_eq!(
+        event.subject_type(),
+        &GtsTypeId::try_new(SUBJECT_TYPE)
+            .unwrap_or_else(|_| panic!("{SUBJECT_TYPE} is not a GTS type id"))
+    );
     assert_eq!(event.subject_owner(), None);
     assert_eq!(event.data(), Some(&serde_json::json!({"amount": 12})));
     assert_eq!(event.trace_parent(), None);
@@ -123,7 +123,11 @@ fn a_minimal_body_builds_with_minted_id_and_instant() {
     assert_eq!(event.source(), Some(DEFAULT_SOURCE));
     assert_eq!(event.subject_tenant(), uuid(TENANT));
     assert_eq!(event.subject(), SUBJECT);
-    assert_eq!(event.subject_type(), &type_id(SUBJECT_TYPE));
+    assert_eq!(
+        event.subject_type(),
+        &GtsTypeId::try_new(SUBJECT_TYPE)
+            .unwrap_or_else(|_| panic!("{SUBJECT_TYPE} is not a GTS type id"))
+    );
     assert_eq!(event.subject_owner(), None);
     assert_eq!(event.data(), None);
 }

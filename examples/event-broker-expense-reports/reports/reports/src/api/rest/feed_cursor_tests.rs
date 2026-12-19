@@ -14,6 +14,7 @@ use super::super::feed::{CursorLine, FeedFrame};
 use super::{FeedCaller, FeedConsumer, FeedCursor, FeedStart};
 use crate::worker::logged;
 
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 const GROUP: ConsumerGroupId = ConsumerGroupId(uuid!("6a000000-0000-4000-8000-000000000001"));
 const SUBSCRIPTION: SubscriptionId = SubscriptionId(uuid!("5a000000-0000-4000-8000-000000000001"));
 
@@ -42,14 +43,6 @@ fn instant(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)
         .unwrap_or_else(|error| panic!("parse {text}: {error}"))
         .to_utc()
-}
-
-/// The reports topic the feed consumes.
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::new(
-        gts_id!("cf.core.events.topic.v1~"),
-        "fabrikam.finance.reports.events.v1",
-    )
 }
 
 /// A cursor line the page sent.
@@ -231,7 +224,7 @@ async fn a_resumed_feed_starts_the_cursors_partition_after_its_position_and_ever
 async fn a_refused_exact_resets_its_partition_to_earliest_and_announces_it_before_the_seek() {
     // Installs the capture before the first line is logged.
     logged();
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id");
     let (mailbox, mut frames) = mpsc::channel(MAILBOX);
     let cursor = FeedCursor::new(
         FeedStart::new(
@@ -290,7 +283,7 @@ async fn a_refused_exact_resets_its_partition_to_earliest_and_announces_it_befor
 async fn a_commit_confirms_an_exact_so_a_later_rejoin_resets_nothing() {
     // Installs the capture before the first line is logged.
     logged();
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id");
     let (mailbox, mut frames) = mpsc::channel(MAILBOX);
     let cursor = FeedCursor::new(
         FeedStart::new(
@@ -340,7 +333,7 @@ async fn a_commit_confirms_an_exact_so_a_later_rejoin_resets_nothing() {
 /// is asked for once more.
 #[tokio::test]
 async fn an_auto_commit_before_the_rejoin_delays_the_reset_by_one_round() {
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id");
     let (mailbox, mut frames) = mpsc::channel(MAILBOX);
     let cursor = FeedCursor::new(
         FeedStart::new(
@@ -385,7 +378,7 @@ async fn an_auto_commit_before_the_rejoin_delays_the_reset_by_one_round() {
 /// holds the load.
 #[tokio::test]
 async fn a_reset_owed_to_a_closed_feed_still_answers_earliest() {
-    let topic = topic();
+    let topic = GtsInstanceId::try_new(TOPIC).expect("a valid GTS instance id");
     let (mailbox, frames) = mpsc::channel(MAILBOX);
     drop(frames);
     let cursor = FeedCursor::new(

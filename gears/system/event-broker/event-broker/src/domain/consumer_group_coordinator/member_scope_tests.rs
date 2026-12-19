@@ -23,11 +23,11 @@ use crate::domain::consumer_group_coordinator::{
 use crate::domain::join_scope::GroupKey;
 use crate::domain::model::BarrierMode;
 use crate::domain::streaming::scope::{CompiledScope, TenantSetInterner};
-use crate::test_support::event_type_id;
+use toolkit_gts::gts_id;
 
-const GROUP: &str = "gts.cf.core.events.consumer_group.v1~x.eb.cg.scope.v1";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.t1.scope.v1";
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.orders.created.v1~";
+const GROUP: &str = gts_id!("gts.cf.core.events.consumer_group.v1~x.eb.cg.scope.v1");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.t1.scope.v1");
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.orders.created.v1~");
 
 const SUB_A: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00a1);
 const SUB_B: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00b1);
@@ -52,22 +52,14 @@ fn coordinator() -> Arc<ConsumerGroupCoordinator> {
     Arc::new(ConsumerGroupCoordinator::new(JOIN_TIMEOUT))
 }
 
-fn group(raw: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(raw).unwrap()
-}
-
-fn topic_id() -> GtsInstanceId {
-    GtsInstanceId::try_new(TOPIC).unwrap()
-}
-
 /// JOINs `sub_id` to `group_id`; returns the group's topology version after
 /// the join.
 fn join(coordinator: &ConsumerGroupCoordinator, group_id: &str, sub_id: Uuid) -> i64 {
     let (_, version, _) = coordinator.join_member(
-        &group(group_id),
+        &GtsInstanceId::try_new(group_id).unwrap(),
         sub_id,
         &[TopicInterest {
-            id: topic_id(),
+            id: GtsInstanceId::try_new(TOPIC).unwrap(),
             partitions: 4,
         }],
         SESSION_TIMEOUT,
@@ -97,13 +89,15 @@ fn scope_content(tenant: Uuid, base: Instant) -> ScopeContent {
         principal: principal(),
         groups: Arc::from([AuthorizedGroup {
             key: GroupKey {
-                topic: topic_id(),
+                topic: GtsInstanceId::try_new(TOPIC).unwrap(),
                 tenant,
                 mode: TenantMode::RootOnly,
                 barrier_mode: BarrierMode::Respect,
             },
             scope: Arc::new(compiled),
-            candidates: Arc::new(HashSet::from([event_type_id(EVENT_TYPE)])),
+            candidates: Arc::new(HashSet::from([
+                gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id")
+            ])),
             candidates_stale: false,
             expires_at: base + Duration::from_mins(1),
         }]),
@@ -628,10 +622,10 @@ async fn leaving_drops_the_scope() {
     let mut watcher = coordinator.watch_scope(SUB_A).expect("SUB_A is a member");
 
     assert_eq!(
-        coordinator.leave(&group(GROUP), SUB_A),
+        coordinator.leave(&GtsInstanceId::try_new(GROUP).unwrap(), SUB_A),
         Some(Removal {
             subscription_id: SUB_A,
-            group: group(GROUP),
+            group: GtsInstanceId::try_new(GROUP).unwrap(),
             group_emptied: true,
         })
     );
@@ -659,17 +653,20 @@ async fn a_join_that_evicts_a_disconnected_member_drops_its_scope() {
     );
     let held = coordinator.scope_of(SUB_A).expect("the store applied");
     let mut watcher = coordinator.watch_scope(SUB_A).expect("SUB_A is a member");
-    let (_generations, membership) =
-        ConsumerGroupCoordinator::subscribe(&coordinator, &group(GROUP), SUB_A)
-            .expect("SUB_A is a member");
+    let (_generations, membership) = ConsumerGroupCoordinator::subscribe(
+        &coordinator,
+        &GtsInstanceId::try_new(GROUP).unwrap(),
+        SUB_A,
+    )
+    .expect("SUB_A is a member");
     drop(membership);
     assert_eq!(coordinator.state_of(SUB_A), Some(MemberState::Disconnected));
 
     let (_, _, evicted) = coordinator.join_member(
-        &group(GROUP),
+        &GtsInstanceId::try_new(GROUP).unwrap(),
         SUB_B,
         &[TopicInterest {
-            id: topic_id(),
+            id: GtsInstanceId::try_new(TOPIC).unwrap(),
             partitions: 4,
         }],
         SESSION_TIMEOUT,
@@ -679,7 +676,7 @@ async fn a_join_that_evicts_a_disconnected_member_drops_its_scope() {
         evicted,
         vec![Removal {
             subscription_id: SUB_A,
-            group: group(GROUP),
+            group: GtsInstanceId::try_new(GROUP).unwrap(),
             group_emptied: false,
         }]
     );
@@ -717,7 +714,7 @@ async fn reaping_drops_the_scope() {
         joined.sweep(joined_by + JOIN_TIMEOUT),
         vec![Removal {
             subscription_id: SUB_A,
-            group: group(GROUP),
+            group: GtsInstanceId::try_new(GROUP).unwrap(),
             group_emptied: true,
         }]
     );
@@ -738,9 +735,12 @@ async fn reaping_drops_the_scope() {
     );
     let held_b = disconnected.scope_of(SUB_B).expect("the store applied");
     let mut watcher_b = disconnected.watch_scope(SUB_B).expect("SUB_B is a member");
-    let (_generations, membership) =
-        ConsumerGroupCoordinator::subscribe(&disconnected, &group(GROUP), SUB_B)
-            .expect("SUB_B is a member");
+    let (_generations, membership) = ConsumerGroupCoordinator::subscribe(
+        &disconnected,
+        &GtsInstanceId::try_new(GROUP).unwrap(),
+        SUB_B,
+    )
+    .expect("SUB_B is a member");
     drop(membership);
     assert_eq!(
         disconnected.state_of(SUB_B),
@@ -752,7 +752,7 @@ async fn reaping_drops_the_scope() {
         disconnected.sweep(disconnected_by + SESSION_TIMEOUT),
         vec![Removal {
             subscription_id: SUB_B,
-            group: group(GROUP),
+            group: GtsInstanceId::try_new(GROUP).unwrap(),
             group_emptied: true,
         }]
     );
@@ -786,15 +786,18 @@ fn a_write_after_removal_reports_the_member_gone() {
 
     let left = coordinator();
     join(&left, GROUP, SUB_A);
-    left.leave(&group(GROUP), SUB_A)
+    left.leave(&GtsInstanceId::try_new(GROUP).unwrap(), SUB_A)
         .expect("SUB_A was a member");
     assert_eq!(write_both(&left, SUB_A), gone, "after a leave");
 
     let evicting = coordinator();
     join(&evicting, GROUP, SUB_A);
-    let (_generations, membership) =
-        ConsumerGroupCoordinator::subscribe(&evicting, &group(GROUP), SUB_A)
-            .expect("SUB_A is a member");
+    let (_generations, membership) = ConsumerGroupCoordinator::subscribe(
+        &evicting,
+        &GtsInstanceId::try_new(GROUP).unwrap(),
+        SUB_A,
+    )
+    .expect("SUB_A is a member");
     drop(membership);
     join(&evicting, GROUP, SUB_B);
     assert_eq!(write_both(&evicting, SUB_A), gone, "after an eviction");
@@ -811,7 +814,7 @@ fn a_write_after_removal_reports_the_member_gone() {
         reaped.sweep(joined_by + JOIN_TIMEOUT),
         vec![Removal {
             subscription_id: SUB_A,
-            group: group(GROUP),
+            group: GtsInstanceId::try_new(GROUP).unwrap(),
             group_emptied: true,
         }]
     );

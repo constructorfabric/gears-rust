@@ -40,6 +40,7 @@ use crate::test_support::{
     DenyingAuthZ, EventBrokerHarness, Json, SpecQuery, SpecQueryHook, StaticTypesRegistry,
     mapping_lines,
 };
+use toolkit_gts::gts_id;
 
 // -- JOIN validation matrix --
 
@@ -311,7 +312,11 @@ async fn an_only_mine_interest_on_another_tenant_is_refused_with_invalid_tenant(
             "detail": "InvalidTenant: interest 0: only_mine reads the caller's own tenant",
             "instance": "/event-broker/v1/subscriptions",
             "context": {
-                "format": "InvalidTenant: interest 0: only_mine reads the caller's own tenant",
+                "field_violations": [{
+                    "field": "subject_tenant",
+                    "description": "interest 0: only_mine reads the caller's own tenant",
+                    "reason": "invalid_tenant",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })
@@ -1557,16 +1562,16 @@ async fn join_succeeds_when_its_group_passes_the_consume_check() {
 
 // -- Unmatched types at JOIN --
 
-const UNMATCHED_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.unmatched.orders.v1";
-const REGISTERED_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.unmatched.placed.v1~";
-const UNREGISTERED_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.unmatched.refunded.v1~";
-const BASE_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.unmatched.base.v1~";
+const UNMATCHED_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.unmatched.orders.v1");
+const REGISTERED_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.unmatched.placed.v1~");
+const UNREGISTERED_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.unmatched.refunded.v1~");
+const BASE_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.unmatched.base.v1~");
 const DERIVED_TYPE: &str =
-    "gts.cf.core.events.event.v1~x.eb.unmatched.base.v1~x.eb.unmatched.derived.v1~";
-const MATCHING_WILDCARD: &str = "gts.cf.core.events.event.v1~x.eb.unmatched.*";
-const NOTHING_WILDCARD: &str = "gts.cf.core.events.event.v1~x.eb.nothing.*";
+    gts_id!("gts.cf.core.events.event.v1~x.eb.unmatched.base.v1~x.eb.unmatched.derived.v1~");
+const MATCHING_WILDCARD: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.unmatched.*");
+const NOTHING_WILDCARD: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.nothing.*");
 /// Holds `BASE_TYPE`, which a derived type needs registered to resolve.
-const BASE_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.unmatched.base_home.v1";
+const BASE_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.unmatched.base_home.v1");
 const UNMATCHED_TENANT: Uuid = Uuid::from_u128(0x0e5a_0001);
 
 /// `UNMATCHED_TOPIC` with `REGISTERED_TYPE` and `DERIVED_TYPE`, well within
@@ -1851,7 +1856,7 @@ async fn join_reports_only_the_unmatched_entries_of_an_interest() {
 /// different topics interleave and so fall in different consume groups.
 #[tokio::test]
 async fn join_reports_unmatched_types_by_request_position_across_topics() {
-    const OTHER_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.unmatched.other.v1";
+    const OTHER_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.unmatched.other.v1");
     let harness = EventBrokerHarness::builder()
         .with_type_registry(StaticTypesRegistry::of(json!([
             { "id": UNMATCHED_TOPIC, "partitions": 1 },
@@ -4391,8 +4396,8 @@ async fn join_rejects_a_client_agent_that_breaks_the_user_agent_grammar() {
 
 // -- JOIN guards and limits (#5494) --
 
-const GUARD_TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
-const GUARD_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~";
+const GUARD_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1");
+const GUARD_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~");
 
 type RecordedPdp = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
@@ -4797,7 +4802,11 @@ async fn a_join_with_a_nil_interest_tenant_is_refused_with_invalid_tenant() {
             "detail": "InvalidTenant: interest 0: the interest's tenant must not be the nil UUID",
             "instance": "/event-broker/v1/subscriptions",
             "context": {
-                "format": "InvalidTenant: interest 0: the interest's tenant must not be the nil UUID",
+                "field_violations": [{
+                    "field": "subject_tenant",
+                    "description": "interest 0: the interest's tenant must not be the nil UUID",
+                    "reason": "invalid_tenant",
+                }],
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })
@@ -4814,7 +4823,7 @@ async fn a_join_with_a_nil_interest_tenant_is_refused_with_invalid_tenant() {
 
 // -- The subject-type selector --
 
-const SUBJECT_SELECTOR: &str = "gts.x.eb.t1.customer.v1~";
+const SUBJECT_SELECTOR: &str = gts_id!("gts.x.eb.t1.customer.v1~");
 
 fn subject_selectors(n: usize) -> Vec<String> {
     (0..n)
@@ -4908,7 +4917,7 @@ async fn join_echoes_a_subject_type_selector() {
 /// never a subject-type selector.
 #[tokio::test]
 async fn join_with_a_subject_type_no_registered_type_allows_reports_nothing() {
-    const ORDER_SUBJECT: &str = "gts.x.eb.t1.order.v1~";
+    const ORDER_SUBJECT: &str = gts_id!("gts.x.eb.t1.order.v1~");
     let harness = EventBrokerHarness::builder()
         .with_type_registry(StaticTypesRegistry::of(json!([
             { "id": GUARD_TOPIC, "partitions": 1 },

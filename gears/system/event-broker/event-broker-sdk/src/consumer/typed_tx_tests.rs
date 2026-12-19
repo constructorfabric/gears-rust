@@ -5,13 +5,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use gts::{GtsInstanceId, GtsTypeId};
+use gts::{GtsIdPattern, GtsInstanceId, GtsTypeId};
 use uuid::Uuid;
 
 use super::commit::TxCommitHandleParts;
 use super::typed_fixtures::{
-    ORDER_CREATED, ORDER_PLACED, OrderPlacedV1, TOPIC, bad_at, bad_first_batch, delivery, ginst,
-    good_at, good_batch, gpat, mixed_batch, not_yet, order, order_event,
+    ORDER_CREATED, ORDER_PLACED, OrderPlacedV1, TOPIC, bad_at, bad_first_batch, delivery, good_at,
+    good_batch, mixed_batch, not_yet, order, order_event,
 };
 use super::types::{DeliverTxBatch, TxTypedBatchHandlerAdapter, TxTypedEventHandlerAdapter};
 use super::{
@@ -28,11 +28,6 @@ use crate::warn_capture::WarnCapture;
 /// The consumer group every handle in these tests commits for.
 fn group() -> ConsumerGroupId {
     ConsumerGroupId::new(Uuid::from_u128(0x7501))
-}
-
-/// The topic every handle in these tests commits for.
-fn topic() -> GtsInstanceId {
-    ginst(TOPIC)
 }
 
 /// `[ok, ok, bad]` at sequences 41 to 43: `k = 2`, `last = 42`.
@@ -322,7 +317,7 @@ async fn deliver_through(
         offsets: positions.iter().map(|at| at.sequence).collect(),
         offset_manager: manager.clone(),
         group: group(),
-        topic: topic(),
+        topic: GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
     });
     let committed = handle.committed_offset.clone();
     let result = adapter
@@ -361,7 +356,12 @@ async fn deliver_batch(
 }
 
 fn write(offset: i64) -> RecordedCommit {
-    (group(), topic(), 7, offset)
+    (
+        group(),
+        GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
+        7,
+        offset,
+    )
 }
 
 /// The typed single-event call for [`good_at`]`(id, ..)`, with a handle over `scope`.
@@ -1257,10 +1257,10 @@ async fn tx_undecodable_prints_its_variant_name_only() {
 fn a_tx_typed_route_builder_prints_its_topic_type_and_policy() {
     let route = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-route-debug"))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(Manager::default())
         .route()
-        .topic(ginst(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
         .event::<OrderPlacedV1>(TxUndecodable::Stall);
 
     assert_eq!(
@@ -1303,19 +1303,19 @@ impl TxBatchHandler<OrderPlacedV1, Manager> for IdleTypedTxHandler {
 fn a_tx_typed_route_replaces_an_earlier_event_type_with_its_payload_type() {
     let ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-route-pattern"))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(Manager::default())
         .route()
-        .topic(ginst(TOPIC))
-        .event_type(gpat(ORDER_CREATED))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
+        .event_type(GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern"))
         .event::<OrderPlacedV1>(TxUndecodable::Stall)
         .handler(IdleTypedTxHandler);
 
     assert_eq!(
         ready.routes,
         vec![ConsumerRoute {
-            topic: ginst(TOPIC),
-            event_type: Some(gpat(ORDER_PLACED)),
+            topic: GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
+            event_type: Some(GtsIdPattern::try_new(ORDER_PLACED).expect("valid GTS pattern")),
             handler_kind: ConsumerRouteHandlerKind::Single,
         }]
     );
@@ -1328,19 +1328,19 @@ fn a_tx_typed_batch_route_registers_a_batch_route_for_its_payload_type() {
         .group(ConsumerGroupRef::auto_anonymous(
             "tx-typed-batch-route-pattern",
         ))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(Manager::default())
         .route()
-        .topic(ginst(TOPIC))
-        .event_type(gpat(ORDER_CREATED))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
+        .event_type(GtsIdPattern::try_new(ORDER_CREATED).expect("valid GTS pattern"))
         .event::<OrderPlacedV1>(TxUndecodable::Stall)
         .batch_handler(IdleTypedTxHandler);
 
     assert_eq!(
         ready.routes,
         vec![ConsumerRoute {
-            topic: ginst(TOPIC),
-            event_type: Some(gpat(ORDER_PLACED)),
+            topic: GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"),
+            event_type: Some(GtsIdPattern::try_new(ORDER_PLACED).expect("valid GTS pattern")),
             handler_kind: ConsumerRouteHandlerKind::Batch,
         }]
     );
@@ -1381,11 +1381,11 @@ impl TxBatchHandler<serde_json::Value, Manager> for ValueTxHandler {
 async fn a_tx_typed_route_whose_payload_type_id_is_not_a_gts_id_fails_start() {
     let ready = ConsumerBuilder::new_unbound()
         .group(ConsumerGroupRef::auto_anonymous("tx-typed-route-invalid"))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(Manager::default())
         .default_handler(ValueTxHandler)
         .route()
-        .topic(ginst(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
         .event::<serde_json::Value>(TxUndecodable::Stall)
         .handler(ValueTxHandler);
 
@@ -1413,11 +1413,11 @@ async fn a_tx_typed_batch_route_whose_payload_type_id_is_not_a_gts_id_fails_star
         .group(ConsumerGroupRef::auto_anonymous(
             "tx-typed-batch-route-invalid",
         ))
-        .topics([ginst(TOPIC)])
+        .topics([GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id")])
         .offset_manager(Manager::default())
         .default_handler(ValueTxHandler)
         .route()
-        .topic(ginst(TOPIC))
+        .topic(GtsInstanceId::try_new(TOPIC).expect("valid GTS instance id"))
         .event::<serde_json::Value>(TxUndecodable::Stall)
         .batch_handler(ValueTxHandler);
 

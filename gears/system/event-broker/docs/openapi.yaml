@@ -96,7 +96,9 @@ paths:
         "400":
           description: >-
             Validation error (read-only/unknown field, `meta.ingest_tenant` and
-            `meta.ingest_actor` included, which only the broker stamps; malformed `trace_parent`,
+            `meta.ingest_actor` included, which only the broker stamps; a
+            `subject_type` that is not a valid GTS type id (`InvalidSubjectType`,
+            answered before the event type is resolved), a malformed `trace_parent`,
             a `meta` block its producer's mode does not admit
             (`MetaWithoutProducerId`, `ChainModeFieldsMissing`,
             `MonotonicModeFieldsViolation`) or a `meta.version` newer than the
@@ -158,8 +160,8 @@ paths:
           description: >-
             EventTooLarge - the event's encoding is over the 60 KiB (61,440-byte)
             per-event limit, checked after the envelope field checks (`source`,
-            `subject`, `trace_parent`, `type`) and before the event type is
-            resolved. An `event_too_large` field violation on `events[0]`, whose
+            `subject`, `subject_type`, `trace_parent`, `type`) and before the
+            event type is resolved. An `event_too_large` field violation on `events[0]`, whose
             description gives the measured bytes and the limit. Nothing is written.
             Or Payload Too Large - the request body is over the request body limit
             (api-gateway `defaults.body_limit_bytes`).
@@ -287,7 +289,10 @@ paths:
             `events[<index>].partition_key`. An event whose `subject_tenant` is the nil
             UUID is an `InvalidTenant` error, and one whose `subject_owner` is the
             nil UUID an `InvalidSubjectOwner` error, each naming the event as
-            `event <index>: ...` and refused before any event is authorized. A
+            `event <index>: ...` and refused before any event is authorized. An
+            event whose `subject_type` is not a valid GTS type id is an
+            `InvalidSubjectType` error; it carries no event index - the envelope
+            checks run in the request conversion, before the batch run rules. A
             `meta.ingest_tenant` or `meta.ingest_actor` member is an unknown field
             (`InvalidBody`): only the broker stamps them. An
             event whose `meta` block breaks its producer's mode, or whose

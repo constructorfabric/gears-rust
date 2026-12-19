@@ -202,8 +202,8 @@ async def test_a_resend_at_the_chain_head_is_a_duplicate_whatever_its_id(api):
         expected.append({
             "kind": "event",
             "payload": {
-                **event, "occurred_at": payload["occurred_at"], "trace_parent": None,
-                "data": None, "partition": 0, "sequence": sequence,
+                **event, "occurred_at": payload["occurred_at"],
+                "partition": 0, "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
             },
         })
@@ -279,8 +279,8 @@ async def test_a_resend_at_the_chain_head_is_a_duplicate_whatever_its_previous(a
         expected.append({
             "kind": "event",
             "payload": {
-                **event, "occurred_at": payload["occurred_at"], "trace_parent": None,
-                "data": None, "partition": 0, "sequence": sequence,
+                **event, "occurred_at": payload["occurred_at"],
+                "partition": 0, "sequence": sequence,
                 "sequence_time": payload["sequence_time"],
             },
         })
@@ -1098,7 +1098,6 @@ async def test_meta_without_producer_rejected_400(api):
         "payload": {
             **sentinel,
             "occurred_at": payload["occurred_at"],
-            "trace_parent": None,
             "partition": 0,
             "sequence": payload["sequence"],
             "sequence_time": payload["sequence_time"],
@@ -1196,7 +1195,6 @@ async def test_meta_with_only_a_newer_version_rejected_400(api):
         "payload": {
             **sentinel,
             "occurred_at": payload["occurred_at"],
-            "trace_parent": None,
             "partition": 0,
             "sequence": payload["sequence"],
             "sequence_time": payload["sequence_time"],
@@ -1251,7 +1249,6 @@ async def test_meta_with_only_version_is_stateless(api):
             "payload": {
                 **event,
                 "occurred_at": payload["occurred_at"],
-                "trace_parent": None,
                 "partition": 0,
                 "sequence": sequence,
                 "sequence_time": payload["sequence_time"],

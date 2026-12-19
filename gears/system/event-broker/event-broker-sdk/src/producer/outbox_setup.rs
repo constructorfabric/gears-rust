@@ -688,7 +688,10 @@ impl OutboxProducer {
     /// [`EventBrokerError::EventTooLarge`] when the event, with the largest
     /// `meta` the producer's mode stamps at drain, encodes to more than
     /// [`EventV1::MAX_ENCODED_BYTES`];
-    /// [`EventBrokerError::EventDataInvalid`] when `data` breaks the type's
+    /// [`EventBrokerError::SubjectTypeNotAllowed`] for `subject_type` when no
+    /// pattern in the type's `allowed_subject_types` covers it, before the
+    /// schema check - the same envelope-before-data order the broker publishes
+    /// in; [`EventBrokerError::EventDataInvalid`] when `data` breaks the type's
     /// schema; [`EventBrokerError::TopicNotFound`] when the type's topic is
     /// not prepared; the error of resolving the partition key;
     /// [`EventBrokerError::PartitionKeyTooLong`] when the key takes more than

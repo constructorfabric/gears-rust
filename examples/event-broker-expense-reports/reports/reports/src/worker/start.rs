@@ -167,7 +167,9 @@ impl WorkerStart {
                 ProducerMode::Chained,
                 format!("reports-{}", identity.tenant_id),
             ))
-            .topics([Self::topic().to_string()])
+            .topics([gts_id!(
+                "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1"
+            )])
             .event_type_patterns(types)
             .queue(
                 format!("report-results-{}", identity.tenant_id),
@@ -212,7 +214,10 @@ impl WorkerStart {
             .group(ConsumerGroupRef::existing(group))
             .security_context(identity.context.clone())
             .client_agent(WORKER_AGENT)
-            .topics([Self::topic()])
+            .topics([GtsInstanceId::new(
+                gts_id!("cf.core.events.topic.v1~"),
+                "fabrikam.finance.reports.events.v1",
+            )])
             .event_type_patterns([requested])
             .subject_tenant(identity.tenant_id)
             .register_listener(self.readiness.listener(identity.tenant_id, group))
@@ -224,19 +229,14 @@ impl WorkerStart {
             ))
             .default_handler(skip.clone())
             .route()
-            .topic(Self::topic())
+            .topic(GtsInstanceId::new(
+                gts_id!("cf.core.events.topic.v1~"),
+                "fabrikam.finance.reports.events.v1",
+            ))
             .event::<ReportRequestedV1>(TxUndecodable::Fallback(Arc::new(skip)))
             .handler(handler)
             .start()
             .await
-    }
-
-    /// The example's topic.
-    fn topic() -> GtsInstanceId {
-        GtsInstanceId::new(
-            gts_id!("cf.core.events.topic.v1~"),
-            "fabrikam.finance.reports.events.v1",
-        )
     }
 }
 

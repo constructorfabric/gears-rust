@@ -40,6 +40,7 @@ use std::time::{Duration, SystemTime};
 
 use event_broker_expense_reports_test_idp::{Persona, TestClaims, TestIdp};
 use serde_json::{Value, json};
+use toolkit_gts::gts_id;
 use types_registry_sdk::{
     Entity, EntityKind, GtsId, LifecycleStatus, Origin, Ownership, Provenance,
 };
@@ -51,14 +52,16 @@ use common::{
 };
 
 /// The OIDC plugin's instance, as flight-control and the broker publish it.
-const OIDC_INSTANCE_ID: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.oidc_authn_resolver.plugin.v1";
+const OIDC_INSTANCE_ID: &str = gts_id!(
+    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.oidc_authn_resolver.plugin.v1"
+);
 
 /// Every instance of the authn-resolver plugin type.
 const AUTHN_PLUGIN_INSTANCES: &str =
-    "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~*";
+    gts_id!("gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~*");
 
 /// The example's topic, as the reports gear publishes it.
-const TOPIC: &str = "gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~fabrikam.finance.reports.events.v1");
 
 /// Sent on the calls a test asserts an error body of, so the `trace_id` of the
 /// body is this trace's.
@@ -70,15 +73,16 @@ const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 /// hanging it.
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
-const REQUESTED: &str = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~";
-const REPORT_SUBJECT_TYPE: &str = "gts.fabrikam.finance.reports.report.v1~";
+const REQUESTED: &str =
+    gts_id!("gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~");
+const REPORT_SUBJECT_TYPE: &str = gts_id!("gts.fabrikam.finance.reports.report.v1~");
 
 /// The example topic's partitions: the committed `event-broker.yaml` names no
 /// count, so the broker gives it its built-in 8.
 const PARTITIONS: u32 = 8;
 
 /// What the broker puts before the uuid of an anonymous consumer group's id.
-const GROUP_ID_PREFIX: &str = "gts.cf.core.events.consumer_group.v1~";
+const GROUP_ID_PREFIX: &str = gts_id!("gts.cf.core.events.consumer_group.v1~");
 
 const TENANT_A: &str = "a0000000-0000-4000-8000-000000000001";
 const ALICE: &str = "11000000-0000-4000-8000-000000000001";
@@ -86,7 +90,7 @@ const WORKER_A: &str = "22000000-0000-4000-8000-000000000001";
 
 /// The event base types the broker gear declares, and any type derived from
 /// them.
-const EVENT_BASES: &str = "gts.cf.core.events.*";
+const EVENT_BASES: &str = gts_id!("gts.cf.core.events.*");
 
 /// Each publisher's line of the broker's `publish-gts` report when
 /// flight-control refuses the platform secret, in gear order.
@@ -854,7 +858,6 @@ async fn a_users_token_publishes_through_the_oidc_plugin_and_the_example_policy(
                     "subject_type": REPORT_SUBJECT_TYPE,
                     "subject_owner": ALICE,
                     "occurred_at": "2026-11-20T10:00:00Z",
-                    "trace_parent": null,
                     "data": { "travel_cents": 12000, "meals_cents": 3500 },
                     // The type's partition key is `/id`: the event id hashes to
                     // partition 3 of 8.

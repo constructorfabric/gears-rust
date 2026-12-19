@@ -106,12 +106,9 @@
           "type": "string"
         },
         "subject_owner": {
-          "description": "The platform principal of the subject's tenant that owns the event, or null for a tenant-wide event. Producer-supplied and optional: an explicit null is the same as an absent member, and a nil UUID is refused with 400 InvalidSubjectOwner. An event type whose partition key is `/subject_owner` must narrow it to a required UUID string.",
+          "description": "The platform principal of the subject's tenant that owns the event; absent for a tenant-wide event. Producer-supplied and optional: publish accepts an explicit null and the broker stores the member as absent, and read never emits one. A nil UUID is refused with 400 InvalidSubjectOwner. An event type whose partition key is `/subject_owner` must narrow it to a required UUID string.",
           "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "subject_tenant": {
           "description": "The tenant of the subject the event is about. Producer-supplied. A nil UUID is refused with 400 InvalidTenant; the publishing principal must reach this tenant, and to reach it across a self-managed tenant must also hold produce_ignore_barrier on the event type; otherwise the publish is refused with 403 TenantIdNotAuthorized.",
@@ -124,13 +121,9 @@
           "x-gts-type-ref": "gts.*"
         },
         "trace_parent": {
-          "default": null,
-          "description": "W3C Trace Context parent. Carries the trace context the event was produced under; surfaced on read responses for consumer-side trace correlation. Validated against the W3C traceparent header format.",
+          "description": "W3C Trace Context parent. Carries the trace context the event was produced under; surfaced on read responses for consumer-side trace correlation. Publish accepts an explicit null and the broker stores the member as absent, and read never emits one. Validated against the W3C traceparent header format.",
           "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "description": "Full GTS event-type identifier. The event is an instance of that derived type. ASCII only.",

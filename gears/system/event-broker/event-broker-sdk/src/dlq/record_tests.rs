@@ -11,7 +11,7 @@ use super::DeadLetterRecord;
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.orders.x.x.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~example.orders.rejected.x.v1~");
-const SUBJECT_TYPE: &str = "gts.x.eb.test.subject.v1~";
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.test.subject.v1~");
 const EVENT_ID: Uuid = Uuid::from_u128(0x0d1e_0001);
 const GROUP_ID: Uuid = Uuid::from_u128(0x0d1e_0002);
 
@@ -29,7 +29,7 @@ fn unstamped_event() -> EventV1 {
         serde_json::json!({ "order_id": "order-1" }),
     )
     .id(EVENT_ID)
-    .subject_tenant(Uuid::nil())
+    .subject_tenant(Uuid::from_u128(0x7e57_0001))
     .subject("order-1")
     .subject_type_of(gts::GtsTypeId::new(SUBJECT_TYPE))
     .trace_parent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
@@ -125,7 +125,7 @@ fn a_dead_letter_record_takes_topic_partition_and_attempts_from_the_delivery() {
 fn a_body_less_event_dead_letters_with_a_null_payload() {
     let raw = EventV1::builder_without_data(gts::GtsTypeId::new(EVENT_TYPE))
         .id(EVENT_ID)
-        .subject_tenant(Uuid::nil())
+        .subject_tenant(Uuid::from_u128(0x7e57_0001))
         .subject("order-1")
         .subject_type_of(gts::GtsTypeId::new(SUBJECT_TYPE))
         .occurred_at(occurred_at())
@@ -168,7 +168,7 @@ fn the_builder_debug_output_leaves_the_payload_out() {
         serde_json::json!({ "order_id": "order-1", "card": planted }),
     )
     .id(EVENT_ID)
-    .subject_tenant(Uuid::nil())
+    .subject_tenant(Uuid::from_u128(0x7e57_0001))
     .subject("order-1")
     .subject_type_of(gts::GtsTypeId::new(SUBJECT_TYPE))
     .occurred_at(occurred_at())

@@ -8,15 +8,16 @@ use uuid::Uuid;
 use super::{from_sdk_event, partition_input, to_sdk_event};
 use crate::domain::ingest::PublishRequest;
 use crate::domain::model::{Event, IngestStamp};
+use toolkit_gts::gts_id;
 
-const EVENT_TYPE: &str = "gts.cf.core.events.event.v1~x.eb.conv.created.v1~";
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.conv.orders.v1";
+const EVENT_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~x.eb.conv.created.v1~");
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.conv.orders.v1");
 const OWNER: Uuid = Uuid::from_u128(0x0e);
 
 fn event(owner: Option<Uuid>, ingest: Option<IngestStamp>) -> Event {
     Event {
         id: Uuid::from_u128(1),
-        r#type: crate::test_support::event_type_id(EVENT_TYPE),
+        r#type: gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id"),
         topic: GtsInstanceId::try_new(TOPIC).expect("a valid topic id"),
         subject_tenant: Uuid::from_u128(2),
         source: "svc".to_owned(),
@@ -79,7 +80,7 @@ fn the_owner_and_the_ingest_stamp_survive_the_backend_round_trip() {
 fn a_partition_pointer_at_the_owner_reads_the_requests_owner() {
     let request = |owner: Option<Uuid>| PublishRequest {
         id: Uuid::from_u128(1),
-        r#type: crate::test_support::event_type_id(EVENT_TYPE),
+        r#type: gts::GtsTypeId::try_new(EVENT_TYPE).expect("valid GTS type id"),
         subject_tenant: Uuid::from_u128(2),
         source: "svc".to_owned(),
         subject: "order-1".to_owned(),

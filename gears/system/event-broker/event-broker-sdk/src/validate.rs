@@ -16,6 +16,13 @@
 //!
 //! `trace_parent` has a format rule rather than a text rule, so it exposes a
 //! predicate and the rule text, and each caller builds its own error.
+//!
+//! The envelope's members - the tenant, the text fields, the subject type, the
+//! owner and the trace parent - are validated together by [`Envelope`], so
+//! every publish path refuses the same values in the same order and the
+//! broker's refusals never surprise a client that validated locally.
+
+use uuid::Uuid;
 
 use crate::error::reasons;
 
@@ -323,4 +330,189 @@ pub fn is_trace_parent(value: &str) -> bool {
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
+}
+
+// -- Envelope: the whole envelope's values, checked in one order --------------
+
+use ::gts::{GtsId, GtsIdPattern, GtsTypeId};
+
+/// The rule a `subject_type` that is not a GTS id breaks: the id does not parse.
+const SUBJECT_TYPE_ID_RULE: &str = "must be a valid GTS id";
+
+/// The rule a `subject_type` that parses but carries no trailing `~` breaks: it names
+/// one instance where a kind of entity is required.
+const SUBJECT_TYPE_TYPE_RULE: &str = "must be a GTS type id (trailing '~') - subject_type names a kind of entity, \
+     not one instance of it";
+
+/// A borrowed view of an event's envelope: the members a producer sets, as the
+/// broker reads them off the wire. Built from an [`crate::gts::EventV1`], from a
+/// builder's assembled values, or from a wire body, so every publish path checks
+/// the same values with [`Envelope::check`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Envelope<'a> {
+    /// The tenant of the subject the event is about; the nil UUID is refused.
+    pub subject_tenant: Uuid,
+    /// The event's origin, when the producer sets it.
+    pub source: Option<&'a str>,
+    /// The subject entity identifier.
+    pub subject: &'a str,
+    /// The kind of entity the event is about, spelled as a GTS id.
+    pub subject_type: &'a str,
+    /// The principal that owns the event within the tenant, when there is one;
+    /// the nil UUID is refused.
+    pub subject_owner: Option<Uuid>,
+    /// The W3C Trace Context parent, when the producer runs under one.
+    pub trace_parent: Option<&'a str>,
+}
+
+impl Envelope<'_> {
+    /// Checks the four index-less value rules in one order - the `source` text,
+    /// the `subject` text, the `subject_type` id syntax, the `trace_parent`
+    /// format - and ignores the tenant and owner members: their refusals name
+    /// the event's position in its request, which the envelope does not know,
+    /// so each publish path keeps its own indexed check beside this one.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError`], for the first failure in that order.
+    pub fn check_values(&self) -> Result<(), EnvelopeError> {
+        if let Some(origin) = self.source {
+            source(origin)?;
+        }
+        subject(self.subject)?;
+        parse_subject_type(self.subject_type)?;
+        if let Some(trace_parent) = self.trace_parent
+            && !is_trace_parent(trace_parent)
+        {
+            return Err(EnvelopeError::InvalidTraceParent);
+        }
+        Ok(())
+    }
+
+    /// Checks the envelope's values in one order - the tenant, the `source` text,
+    /// the `subject` text, the `subject_type` id syntax, the owner, the
+    /// `trace_parent` format - and returns the parsed `subject_type`, so a caller
+    /// that needs the typed id does not parse it twice.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError`], for the first failure in that order.
+    pub fn check(&self) -> Result<GtsTypeId, EnvelopeError> {
+        if self.subject_tenant.is_nil() {
+            return Err(EnvelopeError::InvalidTenant);
+        }
+        if let Some(origin) = self.source {
+            source(origin)?;
+        }
+        subject(self.subject)?;
+        let parsed = parse_subject_type(self.subject_type)?;
+        if self.subject_owner.is_some_and(|owner| owner.is_nil()) {
+            return Err(EnvelopeError::InvalidSubjectOwner);
+        }
+        if let Some(trace_parent) = self.trace_parent
+            && !is_trace_parent(trace_parent)
+        {
+            return Err(EnvelopeError::InvalidTraceParent);
+        }
+        Ok(GtsTypeId::new(parsed.as_ref()))
+    }
+
+    /// Checks the `subject_type` against an event type's `allowed_subject_types`
+    /// patterns, with the broker's refusals: a value that is not a GTS id or not a
+    /// type id is [`EnvelopeError::InvalidSubjectType`], and a type id no pattern
+    /// covers is [`EnvelopeError::SubjectTypeNotAllowed`]. Call it after
+    /// [`Envelope::check`], or alone: it parses the `subject_type` itself.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeError::InvalidSubjectType`] or
+    /// [`EnvelopeError::SubjectTypeNotAllowed`], in that order.
+    pub fn check_subject_type_allowed(
+        &self,
+        event_type: &GtsTypeId,
+        allowed: &[GtsIdPattern],
+    ) -> Result<(), EnvelopeError> {
+        let candidate = parse_subject_type(self.subject_type)?;
+        if allowed
+            .iter()
+            .any(|pattern| candidate.matches_pattern(pattern))
+        {
+            Ok(())
+        } else {
+            Err(EnvelopeError::SubjectTypeNotAllowed {
+                event_type: event_type.as_ref().to_owned(),
+            })
+        }
+    }
+}
+
+/// Parses a `subject_type` the way the broker does: a GTS id first, then a type id.
+fn parse_subject_type(subject_type: &str) -> Result<GtsId, EnvelopeError> {
+    let parsed = GtsId::try_new(subject_type).map_err(|_| EnvelopeError::InvalidSubjectType {
+        detail: SUBJECT_TYPE_ID_RULE.to_owned(),
+    })?;
+    if !parsed.is_type() {
+        return Err(EnvelopeError::InvalidSubjectType {
+            detail: SUBJECT_TYPE_TYPE_RULE.to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+/// An envelope value the broker refuses, in the shape its publish paths map onto
+/// their own error forms. Carries no part of a submitted value: the text detail
+/// states the rule, and the `subject_type` failures name only the event type.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EnvelopeError {
+    /// A text field broke its encoding or length rule.
+    #[error(transparent)]
+    Text(#[from] TextFieldError),
+    /// The tenant is the nil UUID.
+    #[error("subject_tenant must not be the nil UUID")]
+    InvalidTenant,
+    /// The owner is the nil UUID.
+    #[error("subject_owner must not be the nil UUID")]
+    InvalidSubjectOwner,
+    /// The `subject_type` is not a GTS type id; the detail states which rule broke.
+    #[error("subject_type {detail}")]
+    InvalidSubjectType { detail: String },
+    /// The `subject_type` is a type id no `allowed_subject_types` pattern covers.
+    #[error("subject_type is not in event type '{event_type}'s allowed_subject_types")]
+    SubjectTypeNotAllowed { event_type: String },
+    /// The `trace_parent` is set and is not a W3C traceparent.
+    #[error("trace_parent {}", TRACE_PARENT_RULE)]
+    InvalidTraceParent,
+}
+
+impl From<EnvelopeError> for crate::error::EventBrokerError {
+    fn from(error: EnvelopeError) -> Self {
+        match error {
+            EnvelopeError::Text(text) => crate::error::EventBrokerError::invalid_text_field(&text),
+            EnvelopeError::InvalidTenant => crate::error::EventBrokerError::InvalidEventField {
+                field: "subject_tenant",
+                detail: "must not be the nil UUID".to_owned(),
+            },
+            EnvelopeError::InvalidSubjectOwner => {
+                crate::error::EventBrokerError::InvalidEventField {
+                    field: "subject_owner",
+                    detail: "must not be the nil UUID".to_owned(),
+                }
+            }
+            EnvelopeError::InvalidSubjectType { detail } => {
+                crate::error::EventBrokerError::InvalidEventField {
+                    field: "subject_type",
+                    detail,
+                }
+            }
+            EnvelopeError::SubjectTypeNotAllowed { event_type } => {
+                crate::error::EventBrokerError::SubjectTypeNotAllowed { event_type }
+            }
+            EnvelopeError::InvalidTraceParent => {
+                crate::error::EventBrokerError::InvalidEventField {
+                    field: "trace_parent",
+                    detail: TRACE_PARENT_RULE.to_owned(),
+                }
+            }
+        }
+    }
 }

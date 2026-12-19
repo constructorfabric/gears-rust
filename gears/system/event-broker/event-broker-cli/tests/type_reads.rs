@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use httpmock::MockServer;
+use toolkit_gts::gts_id;
 
 const EVENTCTL: &str = env!("CARGO_BIN_EXE_eventctl");
 
@@ -20,10 +21,10 @@ const TOPICS_PATH: &str = "/event-broker/v1/topics";
 const EVENT_TYPES_PATH: &str = "/event-broker/v1/event-types";
 const BEARER: &str = "Bearer cli-test-token";
 
-const DEMO_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.demo.topic.v1";
-const UNKNOWN_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.core.nobody.topic.v1";
-const GREETING_TYPE: &str = "gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~";
-const UNKNOWN_TYPE: &str = "gts.cf.core.events.event.v1~cf.core.nobody.pinged.v1~";
+const DEMO_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.demo.topic.v1");
+const UNKNOWN_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.core.nobody.topic.v1");
+const GREETING_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.demo.greeting.v1~");
+const UNKNOWN_TYPE: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.nobody.pinged.v1~");
 
 /// The topic row of the demo topic, as `topic list` and `topic describe`
 /// print it.

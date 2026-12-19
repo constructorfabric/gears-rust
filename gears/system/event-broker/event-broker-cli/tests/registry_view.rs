@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use httpmock::MockServer;
+use toolkit_gts::gts_id;
 
 const EVENTCTL: &str = env!("CARGO_BIN_EXE_eventctl");
 
@@ -26,9 +27,9 @@ const REGISTRY_PATH: &str = "/types-registry/v2/entities";
 const BATCH_GET_PATH: &str = "/types-registry/v2/entities:batchGet";
 const BEARER: &str = "Bearer cli-test-token";
 
-const PINGED_ID: &str = "gts.cf.core.events.event.v1~cf.core.demo.pinged.v1~";
-const SPREAD_ID: &str = "gts.cf.core.events.event.v1~cf.core.demo.spread.v1~";
-const NOBODYS_ID: &str = "gts.cf.core.events.event.v1~cf.core.nobody.pinged.v1~";
+const PINGED_ID: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.demo.pinged.v1~");
+const SPREAD_ID: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.demo.spread.v1~");
+const NOBODYS_ID: &str = gts_id!("gts.cf.core.events.event.v1~cf.core.nobody.pinged.v1~");
 const NOT_AN_ID: &str = "not-a-gts-id";
 
 /// The registered schemas as the registry serves them on the tenant plane.

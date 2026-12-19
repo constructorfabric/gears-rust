@@ -202,7 +202,6 @@ fn event_frame_json(
             "subject": subject,
             "subject_type": subject_type,
             "occurred_at": OCCURRED_AT,
-            "trace_parent": null,
             "data": { "pk": steering },
             "partition": partition,
             "sequence": sequence,

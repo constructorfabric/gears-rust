@@ -11,11 +11,13 @@ use toolkit_gts::GtsInstanceId;
 use super::{Declaration, EffectiveSettings, Source, Sourced};
 use crate::config::{DEFAULT_RETENTION_DURATION, EventBrokerConfig, TopicSettingsError, checks};
 use crate::domain::backend;
+use toolkit_gts::gts_id;
 
-const TOPIC_TYPE: &str = "gts.cf.core.events.topic.v1~";
-const USAGE_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.billing.usage.topic.v1";
-const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
-const POSTGRES_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~";
+const TOPIC_TYPE: &str = gts_id!("gts.cf.core.events.topic.v1~");
+const USAGE_TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~cf.billing.usage.topic.v1");
+const MEMORY_BACKEND: &str = gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~");
+const POSTGRES_BACKEND: &str =
+    gts_id!("gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~");
 
 /// [`super::resolve`] against the routing `cfg` itself carries, the way the
 /// specification refresh calls it.
@@ -26,10 +28,6 @@ fn resolve(
 ) -> Result<EffectiveSettings, TopicSettingsError> {
     let routing = checks::routing(cfg).expect("test configuration routes every topic");
     super::resolve(cfg, &routing, topic, declared)
-}
-
-fn topic() -> GtsInstanceId {
-    GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id")
 }
 
 fn config(topics: &serde_json::Value) -> EventBrokerConfig {
@@ -102,8 +100,12 @@ fn each_rung_of_the_retention_ladder_wins_only_over_the_ones_below_it() {
     ];
 
     for rung in rungs {
-        let settings = resolve(&config(&rung.topics), &topic(), &rung.declared)
-            .unwrap_or_else(|err| panic!("{}: {err}", rung.what));
+        let settings = resolve(
+            &config(&rung.topics),
+            &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
+            &rung.declared,
+        )
+        .unwrap_or_else(|err| panic!("{}: {err}", rung.what));
         assert_eq!(
             settings.retention().value().duration,
             rung.duration,
@@ -121,7 +123,7 @@ fn each_rung_of_the_retention_ladder_wins_only_over_the_ones_below_it() {
 fn a_setting_the_specification_cannot_express_resolves_from_configuration_alone() {
     let unstated = resolve(
         &config(&json!({ TOPIC_TYPE: { "retention": { "duration": "30d" } } })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &declaring(Duration::from_hours(72)),
     )
     .expect("resolves");
@@ -129,7 +131,7 @@ fn a_setting_the_specification_cannot_express_resolves_from_configuration_alone(
 
     let stated = resolve(
         &config(&json!({ TOPIC_TYPE: { "retention": { "size_bytes": 128_000_000 } } })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &declaring(Duration::from_hours(72)),
     )
     .expect("resolves");
@@ -147,14 +149,18 @@ fn a_setting_the_specification_cannot_express_resolves_from_configuration_alone(
 
 #[test]
 fn a_partition_count_reports_the_entry_that_supplied_it() {
-    let built_in =
-        resolve(&config(&json!({})), &topic(), &Declaration::default()).expect("resolves");
+    let built_in = resolve(
+        &config(&json!({})),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
+        &Declaration::default(),
+    )
+    .expect("resolves");
     assert_eq!(*built_in.partitions().value(), 8);
     assert_eq!(built_in.partitions().source(), Source::BuiltIn);
 
     let from_type = resolve(
         &config(&json!({ TOPIC_TYPE: { "partitions": 4 } })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &Declaration::default(),
     )
     .expect("resolves");
@@ -166,7 +172,7 @@ fn a_partition_count_reports_the_entry_that_supplied_it() {
             TOPIC_TYPE: { "partitions": 4 },
             USAGE_TOPIC: { "partitions": 32 },
         })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &Declaration::default(),
     )
     .expect("resolves");
@@ -191,7 +197,12 @@ fn a_backend_is_the_registry_name_of_the_route_that_supplied_it() {
     let other = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~cf.billing.audit.topic.v1")
         .expect("a valid GTS instance id");
 
-    let routed = resolve(&cfg, &topic(), &Declaration::default()).expect("resolves");
+    let routed = resolve(
+        &cfg,
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
+        &Declaration::default(),
+    )
+    .expect("resolves");
     assert_eq!(
         routed.backend(),
         &Sourced::configured_for_topic(backend::Name::parse("audit").expect("a valid name"))
@@ -220,7 +231,7 @@ fn a_backend_is_the_registry_name_of_the_route_that_supplied_it() {
 fn a_partition_count_below_one_is_refused() {
     let err = resolve(
         &config(&json!({ TOPIC_TYPE: { "partitions": 0 } })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &Declaration::default(),
     )
     .expect_err("zero partitions cannot describe a partitioned topic");
@@ -245,10 +256,14 @@ fn an_entry_for_one_topic_leaves_every_other_topic_of_the_type_alone() {
         .expect("a valid GTS instance id");
 
     assert_eq!(
-        *resolve(&cfg, &topic(), &Declaration::default())
-            .expect("resolves")
-            .partitions()
-            .value(),
+        *resolve(
+            &cfg,
+            &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
+            &Declaration::default()
+        )
+        .expect("resolves")
+        .partitions()
+        .value(),
         32,
     );
     assert_eq!(
@@ -291,7 +306,7 @@ fn an_explicitly_unbounded_byte_bound_releases_only_the_byte_bound() {
             TOPIC_TYPE: { "retention": { "duration": "30d", "size_bytes": 128_000_000 } },
             USAGE_TOPIC: { "retention": { "size_bytes": null } },
         })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &Declaration::default(),
     )
     .expect("resolves");
@@ -313,7 +328,7 @@ fn an_unstated_byte_bound_inherits_the_type_defaults_bound() {
             TOPIC_TYPE: { "retention": { "duration": "30d", "size_bytes": 128_000_000 } },
             USAGE_TOPIC: { "retention": { "duration": "1h" } },
         })),
-        &topic(),
+        &GtsInstanceId::try_new(USAGE_TOPIC).expect("test topic id is a valid GTS instance id"),
         &Declaration::default(),
     )
     .expect("resolves");

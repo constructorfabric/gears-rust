@@ -64,6 +64,17 @@ pub mod reasons {
     pub const INVALID_CONSUMER_OPTIONS: &str = "invalid_consumer_options";
     pub const EVENT_TYPE_NOT_DECLARED: &str = "event_type_not_declared";
     pub const INVALID_EVENT_FIELD: &str = "invalid_event_field";
+    /// An event's `subject_tenant` is the nil UUID. The broker stamps it on
+    /// the publish and the JOIN-interest tenant checks; the local envelope
+    /// check produces the same refusal.
+    pub const INVALID_TENANT: &str = "invalid_tenant";
+    /// An event's `subject_owner` is the nil UUID.
+    pub const INVALID_SUBJECT_OWNER: &str = "invalid_subject_owner";
+    /// An event's `subject_type` is not a GTS id or not a type id.
+    pub const INVALID_SUBJECT_TYPE: &str = "invalid_subject_type";
+    /// An event's `subject_type` is a type id no pattern of its event type's
+    /// `allowed_subject_types` covers.
+    pub const SUBJECT_TYPE_NOT_ALLOWED: &str = "subject_type_not_allowed";
     /// A text value carried a byte outside printable ASCII.
     pub const ASCII_ONLY: &str = "ascii_only";
     /// A text value fell outside its field's byte bounds.
@@ -356,6 +367,13 @@ pub enum EventBrokerError {
     #[error("event field invalid: {field}: {detail}")]
     InvalidEventField { field: &'static str, detail: String },
 
+    /// An event's `subject_type` is a type id no pattern of its event type's
+    /// `allowed_subject_types` covers. The refusal names the event type it
+    /// was checked against; the id is echoed as received from the caller or
+    /// the remote side, so it stays a `String`.
+    #[error("subject_type is not in event type '{event_type}'s allowed_subject_types")]
+    SubjectTypeNotAllowed { event_type: String },
+
     /// A text field broke its encoding or length rule. Carries no part of the
     /// submitted value - only the field, what the rule requires, and a
     /// machine-readable reason.
@@ -591,6 +609,7 @@ impl EventBrokerError {
             Self::TypeNotInDeclaredTopic { .. } => "TypeNotInDeclaredTopic",
             Self::SchemaNotPrepared { .. } => "SchemaNotPrepared",
             Self::InvalidEventField { .. } => "InvalidEventField",
+            Self::SubjectTypeNotAllowed { .. } => "SubjectTypeNotAllowed",
             Self::InvalidTextField { .. } => "InvalidTextField",
             Self::Decode { .. } => "Decode",
             Self::EventDataInvalid { .. } => "EventDataInvalid",
@@ -692,6 +711,21 @@ impl From<EventBrokerError> for CanonicalError {
             EventBrokerError::InvalidEventField { field, detail, .. } => {
                 EventResourceError::invalid_argument()
                     .with_field_violation(field, detail, reasons::INVALID_EVENT_FIELD)
+                    .create()
+            }
+            // The same stamp the broker answers with: one violation naming
+            // the `subject_type`, its reason keying the reverse mapping, the
+            // event type riding the description.
+            EventBrokerError::SubjectTypeNotAllowed { event_type } => {
+                RequestResourceError::invalid_argument()
+                    .with_field_violation(
+                        "subject_type",
+                        format!(
+                            "subject_type is not in event type '{event_type}'s \
+                             allowed_subject_types"
+                        ),
+                        reasons::SUBJECT_TYPE_NOT_ALLOWED,
+                    )
                     .create()
             }
             EventBrokerError::InvalidTextField {
@@ -1042,10 +1076,15 @@ impl From<toolkit_db::outbox::OutboxError> for EventBrokerError {
 /// forward mapping stamps.
 ///
 /// Variants whose payload is not fully carried on the wire (for example
-/// `InvalidEventField`/`InvalidTextField`, whose `&'static str` field name is on the
+/// `InvalidTextField`, whose `&'static str` field name is on the
 /// wire but cannot be rebuilt as a `&'static str`, or the counted `active`/`partitions`
 /// in `GroupAtCapacity`) are recovered to the right variant with the wire-available
-/// fields; fields absent from the wire take a neutral value. Anything it does not
+/// fields; fields absent from the wire take a neutral value. The four envelope
+/// refusals (`invalid_tenant`, `invalid_subject_owner`, `invalid_subject_type`,
+/// `subject_type_not_allowed`) recover to the same variants their local mappings
+/// produce: the first three as `InvalidEventField` with the reason's field, the
+/// membership refusal as [`EventBrokerError::SubjectTypeNotAllowed`] with the
+/// event type read off the violation's description. Anything it does not
 /// recover, the forms of the SDK-local `SequenceTaken` and `ProducerBusy` included,
 /// falls to [`EventBrokerError::Other`], which preserves the canonical error verbatim.
 /// Of the `ResourceExhausted` errors on the producer resource, only the
@@ -1238,6 +1277,28 @@ impl From<CanonicalError> for EventBrokerError {
                     Some(reasons::INVALID_EVENT_FIELD) => {
                         Self::InvalidEventField { field: "", detail }
                     }
+                    // The four envelope refusals: the reason keys the arm, so the
+                    // field comes back as the static name the local mapping
+                    // produces. The wire `detail` carries the broker's indexed
+                    // text, which a local refusal does not have.
+                    Some(reasons::INVALID_TENANT) => Self::InvalidEventField {
+                        field: "subject_tenant",
+                        detail,
+                    },
+                    Some(reasons::INVALID_SUBJECT_OWNER) => Self::InvalidEventField {
+                        field: "subject_owner",
+                        detail,
+                    },
+                    Some(reasons::INVALID_SUBJECT_TYPE) => Self::InvalidEventField {
+                        field: "subject_type",
+                        detail,
+                    },
+                    // The event type rides the violation's description
+                    // ("... event type '<id>'s allowed_subject_types"); a
+                    // description of another shape recovers empty.
+                    Some(reasons::SUBJECT_TYPE_NOT_ALLOWED) => Self::SubjectTypeNotAllowed {
+                        event_type: Self::event_type_from_violation_description(ctx),
+                    },
                     Some(
                         reason @ (reasons::ASCII_ONLY
                         | reasons::FIELD_TOO_LONG
@@ -1303,6 +1364,24 @@ impl EventBrokerError {
             } => field_violations.first(),
             _ => None,
         }
+    }
+
+    /// The event type a `subject_type_not_allowed` violation names: the text
+    /// between `event type '` and `'s allowed_subject_types` of the first
+    /// violation's description, or empty when the description does not carry
+    /// one in that form.
+    fn event_type_from_violation_description(
+        ctx: &toolkit_canonical_errors::context::InvalidArgument,
+    ) -> String {
+        const PREFIX: &str = "event type '";
+        const SUFFIX: &str = "'s allowed_subject_types";
+        Self::first_field_violation(ctx)
+            .and_then(|violation| {
+                let rest = violation.description.split(PREFIX).nth(1)?;
+                let (event_type, _) = rest.split_once(SUFFIX)?;
+                Some(event_type.to_owned())
+            })
+            .unwrap_or_default()
     }
 
     /// The measured size and the limit a size violation's description ends with, as
@@ -1507,6 +1586,8 @@ pub(crate) fn json_error_category(err: &serde_json::Error) -> &'static str {
 #[cfg(test)]
 mod canonical_roundtrip_tests {
     use super::*;
+    use ::gts::{GtsIdPattern, GtsTypeId};
+    use uuid::Uuid;
 
     /// Each of these carries identity the wire preserves, so
     /// `EventBrokerError -> CanonicalError -> EventBrokerError` returns the same
@@ -1891,6 +1972,211 @@ mod canonical_roundtrip_tests {
             let again = CanonicalError::from(EventBrokerError::from(canonical.clone()));
             assert_eq!(body(&again), body(&canonical));
         }
+    }
+
+    /// The wire body of one of the four stamped envelope refusals: one field
+    /// violation on the request resource, the `detail` carrying the code.
+    fn stamped_violation_body(
+        detail: &str,
+        field: &str,
+        description: &str,
+        reason: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": detail,
+            "context": {
+                "field_violations": [{
+                    "field": field,
+                    "description": description,
+                    "reason": reason,
+                }],
+                "resource_type": toolkit_gts::gts_id!("cf.core.events.request.v1~"),
+            },
+        })
+    }
+
+    /// A refusal body decoded the way the REST client decodes one.
+    fn canonical_from_wire(body: serde_json::Value) -> CanonicalError {
+        CanonicalError::try_from(
+            serde_json::from_value::<toolkit_canonical_errors::Problem>(body)
+                .expect("a problem body"),
+        )
+        .expect("a canonical error")
+    }
+
+    /// A well-formed envelope, one member of which each test overwrites.
+    fn envelope(
+        subject_tenant: Uuid,
+        subject_type: &'static str,
+    ) -> crate::validate::Envelope<'static> {
+        crate::validate::Envelope {
+            subject_tenant,
+            source: None,
+            subject: "order-1",
+            subject_type,
+            subject_owner: None,
+            trace_parent: None,
+        }
+    }
+
+    /// The membership refusal surfaces as the same typed error whether it
+    /// happens locally (the envelope check, as a producer runs it) or comes
+    /// from the broker's stamped body: the event type rides the violation
+    /// description on the wire and is carried as the field locally.
+    #[test]
+    fn a_subject_type_not_allowed_error_is_the_same_whether_it_happens_locally_or_comes_from_the_broker()
+     {
+        let event_type = GtsTypeId::try_new("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~")
+            .expect("a valid event type id");
+        let local = EventBrokerError::from(
+            envelope(Uuid::from_u128(0x01), "gts.x.eb.t1.subject.v1~")
+                .check_subject_type_allowed(
+                    &event_type,
+                    &[
+                        GtsIdPattern::try_new(toolkit_gts::gts_id!("gts.x.eb.t1.other.v1~"))
+                            .expect("a valid pattern"),
+                    ],
+                )
+                .expect_err("the uncovered subject type is refused"),
+        );
+        let remote = EventBrokerError::from(canonical_from_wire(stamped_violation_body(
+            "SubjectTypeNotAllowed: subject_type is not in event type \
+             'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s allowed_subject_types",
+            "subject_type",
+            "subject_type is not in event type \
+             'gts.cf.core.events.event.v1~x.eb.t1.foo.v1~'s allowed_subject_types",
+            reasons::SUBJECT_TYPE_NOT_ALLOWED,
+        )));
+
+        let (local_type, remote_type) = match (local, remote) {
+            (
+                EventBrokerError::SubjectTypeNotAllowed {
+                    event_type: local_type,
+                },
+                EventBrokerError::SubjectTypeNotAllowed {
+                    event_type: remote_type,
+                },
+            ) => (local_type, remote_type),
+            (local, remote) => {
+                panic!("expected SubjectTypeNotAllowed both ways, got {local:?} / {remote:?}");
+            }
+        };
+        assert_eq!(local_type, event_type.to_string());
+        assert_eq!(remote_type, event_type.to_string());
+    }
+
+    /// A nil tenant reads back as the field error the local envelope check
+    /// produces, same variant and field. The wire `detail` carries the
+    /// broker's indexed text, which the local refusal (refused before any
+    /// request, with no index) does not have.
+    #[test]
+    fn a_nil_tenant_error_reads_back_as_the_field_error_the_local_path_produces() {
+        let local = EventBrokerError::from(
+            envelope(Uuid::nil(), "gts.x.eb.t1.subject.v1~")
+                .check()
+                .expect_err("the nil tenant is refused"),
+        );
+        let remote = EventBrokerError::from(canonical_from_wire(stamped_violation_body(
+            "InvalidTenant: event 0: the event's tenant must not be the nil UUID",
+            "subject_tenant",
+            "event 0: the event's tenant must not be the nil UUID",
+            reasons::INVALID_TENANT,
+        )));
+
+        let (local_field, local_detail) = match local {
+            EventBrokerError::InvalidEventField { field, detail } => (field, detail),
+            other => panic!("expected InvalidEventField locally, got {other:?}"),
+        };
+        let (remote_field, remote_detail) = match remote {
+            EventBrokerError::InvalidEventField { field, detail } => (field, detail),
+            other => panic!("expected InvalidEventField from the wire, got {other:?}"),
+        };
+        assert_eq!(
+            (local_field, local_detail.as_str()),
+            ("subject_tenant", "must not be the nil UUID",)
+        );
+        assert_eq!(
+            (remote_field, remote_detail.as_str()),
+            (
+                "subject_tenant",
+                "InvalidTenant: event 0: the event's tenant must not be the nil UUID",
+            )
+        );
+    }
+
+    /// A nil owner reads back as the field error the local envelope check
+    /// produces, same variant and field.
+    #[test]
+    fn a_nil_owner_error_reads_back_as_the_field_error_the_local_path_produces() {
+        let mut bad = envelope(Uuid::from_u128(0x01), "gts.x.eb.t1.subject.v1~");
+        bad.subject_owner = Some(Uuid::nil());
+        let local = EventBrokerError::from(bad.check().expect_err("the nil owner is refused"));
+        let remote = EventBrokerError::from(canonical_from_wire(stamped_violation_body(
+            "InvalidSubjectOwner: event 0: the event's owner must not be the nil UUID",
+            "subject_owner",
+            "event 0: the event's owner must not be the nil UUID",
+            reasons::INVALID_SUBJECT_OWNER,
+        )));
+
+        let (local_field, local_detail) = match local {
+            EventBrokerError::InvalidEventField { field, detail } => (field, detail),
+            other => panic!("expected InvalidEventField locally, got {other:?}"),
+        };
+        let (remote_field, remote_detail) = match remote {
+            EventBrokerError::InvalidEventField { field, detail } => (field, detail),
+            other => panic!("expected InvalidEventField from the wire, got {other:?}"),
+        };
+        assert_eq!(
+            (local_field, local_detail.as_str()),
+            ("subject_owner", "must not be the nil UUID",)
+        );
+        assert_eq!(
+            (remote_field, remote_detail.as_str()),
+            (
+                "subject_owner",
+                "InvalidSubjectOwner: event 0: the event's owner must not be the nil UUID",
+            )
+        );
+    }
+
+    /// A malformed `subject_type` reads back as the field error the local
+    /// envelope check produces, same variant and field.
+    #[test]
+    fn a_malformed_subject_type_error_reads_back_as_the_field_error_the_local_path_produces() {
+        let local = EventBrokerError::from(
+            envelope(Uuid::from_u128(0x01), "not-a-gts-id")
+                .check()
+                .expect_err("the malformed subject type is refused"),
+        );
+        let remote = EventBrokerError::from(canonical_from_wire(stamped_violation_body(
+            "InvalidSubjectType: subject_type must be a valid GTS id",
+            "subject_type",
+            "subject_type must be a valid GTS id",
+            reasons::INVALID_SUBJECT_TYPE,
+        )));
+
+        let (local_field, local_detail) = match local {
+            EventBrokerError::InvalidEventField { field, detail } => (field, detail),
+            other => panic!("expected InvalidEventField locally, got {other:?}"),
+        };
+        let (remote_field, remote_detail) = match remote {
+            EventBrokerError::InvalidEventField { field, detail } => (field, detail),
+            other => panic!("expected InvalidEventField from the wire, got {other:?}"),
+        };
+        assert_eq!(
+            (local_field, local_detail.as_str()),
+            ("subject_type", "must be a valid GTS id",)
+        );
+        assert_eq!(
+            (remote_field, remote_detail.as_str()),
+            (
+                "subject_type",
+                "InvalidSubjectType: subject_type must be a valid GTS id",
+            )
+        );
     }
 
     #[test]

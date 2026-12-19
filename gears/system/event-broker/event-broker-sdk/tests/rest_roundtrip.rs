@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 const TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.showcase.rest.v1");
 const EVENT_TYPE: &str = gts_id!("cf.core.events.event.v1~example.mock.showcase.rest.v1~");
-const SUBJECT_TYPE: &str = "gts.x.eb.showcase.subject.v1~";
+const SUBJECT_TYPE: &str = gts_id!("gts.x.eb.showcase.subject.v1~");
 
 struct RecordingHandler {
     subjects: Arc<Mutex<Vec<String>>>,

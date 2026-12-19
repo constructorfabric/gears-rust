@@ -700,7 +700,7 @@ fn a_delivered_domain_event_keeps_its_source_and_position() {
 }
 
 /// An in-process delivery keeps the event's owner and never its ingest stamp: the
-/// delivered `EventV1` writes every member, and `meta` stays `null`.
+/// delivered `EventV1` writes every member the event carries, and no `meta`.
 #[test]
 fn a_delivered_domain_event_keeps_its_owner_and_drops_its_ingest_stamp() {
     let frame = delivered_frame(crate::domain::model::Event {
@@ -732,7 +732,6 @@ fn a_delivered_domain_event_keeps_its_owner_and_drops_its_ingest_stamp() {
             "partition": 2,
             "sequence": 7,
             "sequence_time": "2026-01-02T03:04:06Z",
-            "meta": null,
         })
     );
 }

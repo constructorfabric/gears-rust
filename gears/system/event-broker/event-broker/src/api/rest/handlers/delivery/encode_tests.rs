@@ -16,13 +16,10 @@ use crate::domain::model::{Event, Meta};
 use crate::domain::streaming::frames::{CloseReason, Position};
 
 use super::encode::{to_multipart_part, to_sse_event};
+use toolkit_gts::gts_id;
 
-const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.orders.acme.v1";
+const TOPIC: &str = gts_id!("gts.cf.core.events.topic.v1~x.eb.orders.acme.v1");
 const BOUNDARY: &str = "eb-frame-test";
-
-fn gts(id: &str) -> GtsInstanceId {
-    GtsInstanceId::try_new(id).expect("static gts id is valid")
-}
 
 /// A fixed instant, so the bytes are comparable rather than time-dependent.
 fn at() -> DateTime<Utc> {
@@ -32,19 +29,23 @@ fn at() -> DateTime<Utc> {
 }
 
 fn position(partition: i32) -> Position {
-    Position::builder(gts(TOPIC), partition)
-        .offset(Sequence::assigned(42))
-        .last_examined(Sequence::assigned(50))
-        .build()
+    Position::builder(
+        GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
+        partition,
+    )
+    .offset(Sequence::assigned(42))
+    .last_examined(Sequence::assigned(50))
+    .build()
 }
 
 fn event() -> Event {
     Event {
         id: Uuid::nil(),
-        r#type: crate::test_support::event_type_id(
-            "gts.cf.core.events.event.v1~x.eb.o.created.v1~",
-        ),
-        topic: gts(TOPIC),
+        r#type: gts::GtsTypeId::try_new(toolkit_gts::gts_id!(
+            "gts.cf.core.events.event.v1~x.eb.o.created.v1~"
+        ))
+        .expect("valid GTS type id"),
+        topic: GtsInstanceId::try_new(TOPIC).expect("static gts id is valid"),
         subject_tenant: Uuid::nil(),
         source: "encode-tests".to_owned(),
         subject: "order-1".to_owned(),
@@ -184,7 +185,7 @@ fn an_event_frame_body_is_the_payload_without_topic_or_meta() {
             r#""subject_tenant":"00000000-0000-0000-0000-000000000000","#,
             r#""source":"encode-tests","subject":"order-1","#,
             r#""subject_type":"gts.x.eb.encode.order.v1~","#,
-            r#""occurred_at":"2026-01-01T00:00:00Z","trace_parent":null,"#,
+            r#""occurred_at":"2026-01-01T00:00:00Z","#,
             r#""data":{"n":1},"partition":3,"sequence":42,"#,
             r#""sequence_time":"2026-01-01T00:00:00Z"}}"#
         )
