@@ -432,6 +432,7 @@ pub(crate) fn removals(
                 confidence: None,
             })
             .collect(),
+        candidates: None,
     }
 }
 

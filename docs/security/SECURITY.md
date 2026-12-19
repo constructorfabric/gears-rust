@@ -216,7 +216,7 @@ Optional M:N, tenant-scoped resource grouping that acts as a **PIP** alongside t
 
 - Groups enable attribute-based grouping of resources for authorization (e.g., project groups, organizational units).
 - The AuthZ plugin queries group membership/hierarchy when building `in_group` / `in_group_subtree` predicates.
-- `ResourceGroupReadHierarchy` supports hierarchical group traversal.
+- `PlatformResourceGroupReadApi` supports hierarchical group traversal (platform plane: unscoped, internal-credential REST routes).
 - Group constraints are always paired with tenant predicates — defense in depth prevents cross-tenant leakage through group membership alone.
 
 ### GTS-Based Attribute Access Control (ABAC)

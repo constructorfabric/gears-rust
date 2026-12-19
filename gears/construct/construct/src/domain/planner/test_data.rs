@@ -21,17 +21,35 @@ use crate::domain::model_client::{
     ModelClient, ModelError, ModelOutput, ModelRequest, ModelResponse, ToolCall, Usage,
 };
 use crate::domain::plan::{NodeKey, Origin, Plan};
-use crate::domain::profile::{Category, Fact, Link, Profile};
+use crate::domain::profile::{Category, Fact, Link, Mark, Profile};
 use crate::domain::record_intake::{IntakeEvents, ReceivedRecord};
 use crate::domain::sensitive_data::{SensitiveDataCheck, SensitiveDataChecks};
 use crate::domain::subject_settings::SubjectSettings;
 use crate::test_support::{
     FixedRules, FixedSubjectSettings, RecordingAdmissionEvents, RecordingEvents, context_of,
-    open_rules, processing_context,
+    example_records, open_rules, processing_context, received_chat_record,
 };
 
 pub(super) const TENANT: Uuid = Uuid::from_u128(0x6b1f_0c2a_93d4_4e8f_a1b2_c3d4_e5f6_0718);
 pub(super) const SUBJECT: Uuid = Uuid::from_u128(0x2c9e_7a41_5b3f_4d6e_8f90_1a2b_3c4d_5e6f);
+
+/// The screen text example, seen by the test's subject.
+pub(super) fn screen_text() -> ReceivedRecord {
+    let mut record = example_records()
+        .into_iter()
+        .find(|example| example["type"] == construct_sdk::gts::SCREEN_TEXT_TYPE)
+        .expect("a screen text example");
+    record["subject_id"] = json!(SUBJECT);
+    let mut seen = received_chat_record(TENANT, SUBJECT);
+    construct_sdk::gts::SCREEN_TEXT_TYPE.clone_into(&mut seen.envelope.type_id);
+    seen.envelope.provenance = record["provenance"]
+        .as_str()
+        .expect("a provenance")
+        .to_owned();
+    seen.envelope.version = record["version"].as_str().expect("a version").to_owned();
+    seen.record = record;
+    seen
+}
 
 pub(super) fn catalog() -> Catalog {
     Catalog::load(crate::domain::profile::profile_schema()).expect("the catalog")
@@ -92,6 +110,7 @@ pub(super) fn profile() -> Profile {
             fields: json!({ "role": "lead" }),
         }],
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
 }
 
@@ -208,7 +227,11 @@ impl ProcessingContexts for Contexts {
 pub(super) struct Profiles {
     pub(super) failing: bool,
     pub(super) hanging: bool,
+    /// The person's forget marks, on every read.
+    pub(super) marks: Vec<Mark>,
     pub(super) readers: Mutex<Vec<Uuid>>,
+    /// The candidates the profile holds.
+    pub(super) candidates: Mutex<Vec<crate::domain::profile::Candidate>>,
 }
 
 #[async_trait]
@@ -227,7 +250,11 @@ impl ProfileSource for Profiles {
         if self.failing {
             Err(DomainError::Unavailable("graph storage is down".to_owned()))
         } else {
-            Ok(profile())
+            Ok(Profile {
+                marks: self.marks.clone(),
+                candidates: self.candidates.lock().expect("lock").clone(),
+                ..profile()
+            })
         }
     }
 }
@@ -323,6 +350,8 @@ pub(super) struct Chain {
     pub(super) events: Arc<RecordingEvents>,
     pub(super) reviews: Arc<crate::test_support::MemoryReviews>,
     pub(super) generations: Arc<crate::test_support::SharedGeneration>,
+    /// How many distinct messages make a candidate a node; 1 holds nothing back.
+    pub(super) promotion: usize,
 }
 
 impl Chain {
@@ -343,6 +372,7 @@ impl Chain {
             events,
             reviews: Arc::default(),
             generations: Arc::default(),
+            promotion: 1,
         }
     }
 
@@ -365,6 +395,30 @@ impl Chain {
         self.processing()
             .manage(&ctx, &scope, &agent_message(), deadlines)
             .await
+    }
+
+    /// A manage-facts call for a message that says `message`.
+    pub(super) async fn manage_saying(
+        &self,
+        message: &str,
+        deadlines: ManageDeadlines,
+    ) -> Result<Managed, DomainError> {
+        let (ctx, scope) = processing_context(TENANT);
+        let message = AgentMessage {
+            message: message.to_owned(),
+            ..agent_message()
+        };
+        self.processing()
+            .manage(&ctx, &scope, &message, deadlines)
+            .await
+    }
+
+    /// The candidates the last write left, which the next read of the profile gives.
+    pub(super) fn keep_candidates(&self) {
+        let plans = self.writer.plans();
+        if let Some(held) = plans.last().and_then(|plan| plan.candidates.clone()) {
+            *self.profiles.candidates.lock().expect("lock") = held;
+        }
     }
 
     pub(super) fn processing(&self) -> Processing {
@@ -393,6 +447,7 @@ impl Chain {
             },
             2,
         )
+        .with_promotion(self.promotion)
     }
 
     pub(super) fn reads(&self) -> usize {

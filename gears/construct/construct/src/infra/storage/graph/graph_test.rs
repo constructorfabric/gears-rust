@@ -613,6 +613,7 @@ async fn a_subject_without_a_profile_reads_empty() {
             facts: Vec::new(),
             links: Vec::new(),
             marks: Vec::new(),
+            candidates: Vec::new(),
         }
     );
 }
@@ -775,6 +776,7 @@ async fn a_root_written_outside_construct_refuses_every_write_as_a_defect() {
     let unchanged = Root {
         removals: BTreeSet::from([FactKey("construct:elsewhere".to_owned())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
     .payload(profiles.subject, &PayloadCounter, 1)
     .unwrap();
@@ -1063,6 +1065,7 @@ async fn a_listed_key_that_is_not_a_fact_of_the_root_is_never_deleted() {
     let planted = Root {
         removals: BTreeSet::from([FactKey(their_key.clone())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
     .payload(profiles.subject, &PayloadCounter, 2)
     .unwrap();
@@ -2981,4 +2984,86 @@ async fn a_plan_that_adds_an_entity_of_a_removed_kind_conflicts_so_that_it_is_pl
         .expect("a stale plan is a conflict, not an error");
 
     assert_eq!(written, Written::Conflict);
+}
+
+#[tokio::test]
+async fn a_plan_with_only_candidates_is_written_and_read_back_without_showing_them() {
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Rust")]).await;
+    let held = crate::domain::profile::Candidate {
+        kind: "project".to_owned(),
+        key: "orion".to_owned(),
+        value: json!({ "name": "Orion" }),
+        owner: None,
+        signals: vec!["agent/one".to_owned()],
+    };
+    let mut plan = profiles.plan(Some(1), Vec::new());
+    plan.candidates = Some(vec![held.clone()]);
+
+    let written = profiles
+        .writer()
+        .write(&profiles.ctx, &plan)
+        .await
+        .expect("the write runs");
+
+    assert_eq!(written, Written::Stored);
+    let profile = profiles.read().await;
+    assert_eq!(profile.version, Some(2));
+    assert_eq!(profile.candidates, vec![held]);
+    assert_eq!(values(&profile), skill_values(&["Rust"]));
+}
+
+fn held_project(name: &str, owner: Option<&str>) -> crate::domain::profile::Candidate {
+    crate::domain::profile::Candidate {
+        kind: "project".to_owned(),
+        key: name.to_lowercase(),
+        value: skills(name),
+        owner: owner.map(|owner| FactKey(owner.to_owned())),
+        signals: vec!["agent/one".to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn a_persons_forget_drops_the_candidate_of_the_same_name_and_owner_only() {
+    let profiles = Profiles::new();
+    let first = add_skill("Rust");
+    let old = key_of(&first);
+    profiles.given(None, vec![first]).await;
+    let same = held_project("Rust", None);
+    let other_owner = held_project("Rust", Some("another-owner"));
+    let mut hold = profiles.plan(Some(1), Vec::new());
+    hold.candidates = Some(vec![same, other_owner.clone()]);
+    assert_eq!(
+        profiles.writer().write(&profiles.ctx, &hold).await.unwrap(),
+        Written::Stored
+    );
+    let mut forget = profiles.plan(Some(2), vec![remove(&old)]);
+    forget.origin = Origin::Subject {
+        subject: profiles.subject,
+    };
+
+    let written = profiles
+        .writer()
+        .write(&profiles.ctx, &forget)
+        .await
+        .unwrap();
+
+    assert_eq!(written, Written::Stored);
+    assert_eq!(profiles.read().await.candidates, vec![other_owner]);
+}
+
+#[tokio::test]
+async fn a_removal_by_another_origin_leaves_the_candidates_alone() {
+    let profiles = Profiles::new();
+    let first = add_skill("Rust");
+    let old = key_of(&first);
+    profiles.given(None, vec![first]).await;
+    let kept = held_project("Rust", None);
+    let mut hold = profiles.plan(Some(1), Vec::new());
+    hold.candidates = Some(vec![kept.clone()]);
+    profiles.writer().write(&profiles.ctx, &hold).await.unwrap();
+
+    profiles.given(Some(2), vec![remove(&old)]).await;
+
+    assert_eq!(profiles.read().await.candidates, vec![kept]);
 }

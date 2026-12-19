@@ -1,7 +1,7 @@
 # Created: 2026-08-12 by Virtuozzo International GmbH
 [package]
 name = "cf-gears-settings-service"
-version = "0.4.7"
+version = "0.4.10"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -29,6 +29,9 @@ integration = ["toolkit-db/pg"]
 # Trait boundaries of consumed SDKs are `CanonicalError` (ADR 0005).
 toolkit-canonical-errors = { workspace = true }
 settings-service-sdk = { workspace = true }
+# The broker-native `Event` the cache_invalidate broadcast is built as.
+event-broker-sdk = { workspace = true }
+chrono = { workspace = true }
 # `rest-client`: `#[toolkit::consumes]` needs the directory-resolving client to
 # exist, even though R1 binds the co-located provider (DESIGN.md §4.9).
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
@@ -72,7 +75,7 @@ tokio = { workspace = true, features = ["time", "macros", "rt"] }
 tokio-util = { workspace = true }
 # Step-up: the presented token is validated by the platform's AuthN resolver,
 # fetched from the hub at first use; the freshness claims are read from it.
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.47", path = "../../system/authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # Write-path counters.
 opentelemetry = { workspace = true }
 # Reading the session token's `sub` (unverified, for subject binding only).
@@ -80,6 +83,9 @@ base64 = { workspace = true }
 secrecy = { workspace = true }
 toolkit-security = { workspace = true }
 toolkit-macros = { workspace = true }
+# The envelope's `trace_parent` is the request's span context; the consumer
+# continues it. The `otel` feature comes through `toolkit`.
+toolkit-trace-context = { workspace = true }
 toolkit-gts = { workspace = true }
 # Direct dependency: `gts_instance!` expansions name `::gts::*` paths. The AM
 # recording double in the tests also uses it for the metadata type id.
@@ -87,11 +93,25 @@ gts = { workspace = true }
 # Actor names on the history read: AM's public user read, found in the hub when
 # it is registered (a soft dependency), and bounded concurrent lookups.
 account-management-sdk = { workspace = true }
-# The purge's Credential Store release: a bounded number of deletes at once.
+# The purge's Credential Store release: a bounded number of deletes at once;
+# the cache consumer takes the broker's delivery stream frame by frame.
 futures-util = { workspace = true }
+# Numbers are written as ECMAScript writes them (RFC 8785): the shortest
+# round-trip digits come from `ryu`.
+hex = { workspace = true }
+ryu = { workspace = true }
+# The buffer a secret's plaintext is encoded into is wiped when it drops.
+zeroize = { workspace = true }
 
 [dev-dependencies]
+# The SDK mock replaces the hand-written resolver doubles in the step-up tests.
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+# Captures the consumer's `warn` lines in the coherence tests.
+tracing-subscriber = { workspace = true }
+# A live OTel span for the trace-propagation tests (with the in-memory
+# exporter of `opentelemetry_sdk` below).
+tracing-opentelemetry = { workspace = true }
 serde_json = { workspace = true }
 # The manifest admission test boots the real types registry under the host
 # runtime, whose database manager is configured through a `Figment`.
@@ -107,6 +127,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # The SQL query recorder: the impact walk pins its round trips as a count of
 # statements, which no timing assertion could do without flaking.
 toolkit-db = { workspace = true, features = ["test-support"] }
+toolkit = { workspace = true, features = ["test-support"] }
 # Drives a request through the real router in the REST tests: the routes are
 # registered exactly as the gear registers them, and `oneshot` answers.
 tower = { workspace = true }

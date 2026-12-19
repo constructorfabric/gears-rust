@@ -235,10 +235,11 @@ TOKEN_PRINCIPAL_A = OWNER_TOKEN
 TOKEN_PRINCIPAL_B = "eb-e2e-principal-b"
 TOKEN_BARRIER = "eb-e2e-barrier"
 # The nil-subject identity: subject id is the nil UUID, tenant the shared one.
+# AuthN refuses a nil identity, so this bearer never reaches the broker.
 TOKEN_NIL_SUBJECT = "eb-e2e-nil-subject"
-# The nil-tenant identity: a fixed non-nil subject whose tenant id is the nil
-# UUID, which the shipped policies refuse.
-TOKEN_NIL_TENANT = "eb-e2e-nil-tenant"
+# Principal A's subject in tenant TD, which the tenant resolver lists as
+# deleted: the shipped policy refuses every request from it.
+TOKEN_DELETED_TENANT = "eb-e2e-deleted-tenant"
 
 
 API_GATEWAY_AUTH_DISABLED = False

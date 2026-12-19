@@ -640,7 +640,7 @@ lane_args_rg-pg = -p cf-gears-resource-group --features integration
 ## suites beside the gear's migrations run on SQLite, where a statement
 ## PostgreSQL refuses can still pass; this lane runs the chain a stand's startup
 ## runs, on the backend it runs it on.
-lane_args_settings-service-pg = -p cf-gears-settings-service --features integration --test pg_migrations_test --test pg_category_delete_test --test pg_declaration_purge_test --test pg_audit_history_test
+lane_args_settings-service-pg = -p cf-gears-settings-service --features integration --test pg_migrations_test --test pg_category_delete_test --test pg_declaration_purge_test --test pg_audit_history_test --test pg_replica_coherence_test --test pg_activation_state_test --test pg_activation_instances_test --test pg_activation_delivery_test --test pg_activation_e2e_test --test pg_activation_read_test --test pg_number_domain_test
 
 ## The credstore v2 gear's PostgreSQL migration suite (Docker required; spins up
 ## its own postgres container via testcontainers -- see
@@ -1309,7 +1309,7 @@ test-event-broker-expense-reports:
 		-p expense-pdp -p reports \
 		--bin flight-control --bin cf-gears-event-broker-server \
 		--bin expense-pdp-oop --bin reports-oop \
-		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn
+		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn,reports/oidc-authn
 	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
 		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
 		-p event-broker-expense-reports-process-tests --features process-tests

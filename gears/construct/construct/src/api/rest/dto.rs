@@ -140,7 +140,7 @@ pub struct PatchSubjectSchemaRequest {
 /// The longest `message` a manage-facts call takes, in characters.
 pub const MESSAGE_LIMIT: usize = 4_000;
 /// The longest `conversation` a manage-facts call takes, in characters. It is sent again in every round of the agent
-/// loop, so it is bounded by the token cap over ten rounds.
+/// loop, so it is bounded by the token cap over the rounds.
 pub const CONVERSATION_LIMIT: usize = 16_000;
 
 /// What the subject told an agent, for the gear to decide on and store.
@@ -189,7 +189,7 @@ pub enum ManageOutcomeDto {
 #[toolkit_macros::api_dto(response)]
 pub struct ManageFactsResponse {
     pub outcome: ManageOutcomeDto,
-    /// Why nothing was stored: `no_change`, `timeout`, `under_review`, or a drop reason such as `personalization_off`. It never names
+    /// Why nothing was stored: `no_change`, `timeout`, `under_review`, `held` (a new entity is held as a candidate until more messages say it), or a drop reason such as `personalization_off`. It never names
     /// a blocked value.
     pub reason: Option<String>,
     pub added: usize,

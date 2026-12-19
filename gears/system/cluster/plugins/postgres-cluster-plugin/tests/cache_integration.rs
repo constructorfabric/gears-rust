@@ -444,12 +444,17 @@ async fn pg_cache_008_blocked_acquire_succeeds_once_connection_frees() {
 /// `PG-CACHE-008b`: pool exhaustion that outlasts `pool_acquire_timeout_ms`
 /// surfaces as `Provider { kind: Timeout }` (the timeout-exceeded error path the
 /// happy-path scenario above does not cover). Same single-connection,
-/// checked-out setup, but a short acquire timeout the blocked op cannot beat.
+/// checked-out setup; the blocked op waits out the whole acquire timeout.
+///
+/// The timeout is 5s, not a short one: `build_and_start` opens the pool and
+/// runs its startup queries under the same `pool_acquire_timeout_ms`, and a
+/// short value made startup itself time out on slow CI runners (#6711). The
+/// test holds the only connection, so the op still cannot beat the timeout.
 #[tokio::test]
 async fn pg_cache_008b_pool_exhaustion_times_out_as_provider_timeout() {
     let (_container, config) = common::start_postgres_with(json!({
         "pool_max_size": 1,
-        "pool_acquire_timeout_ms": 250,
+        "pool_acquire_timeout_ms": 5_000,
     }))
     .await;
     let handle = PostgresClusterPlugin::builder(config)
@@ -464,7 +469,7 @@ async fn pg_cache_008b_pool_exhaustion_times_out_as_provider_timeout() {
         .await
         .expect("checking out the only pool connection succeeds");
 
-    // No connection can be obtained within 250ms → sqlx `PoolTimedOut` →
+    // No connection can be obtained within 5s → sqlx `PoolTimedOut` →
     // `Provider { Timeout }` (DESIGN.md §9).
     let result = cache
         .put(PutRequest {

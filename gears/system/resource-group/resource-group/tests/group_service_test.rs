@@ -2989,6 +2989,97 @@ async fn hierarchy_filters_by_type_in_list() {
     assert_eq!(ids(anc), vec![a.id]);
 }
 
+/// A hierarchy read either applies every predicate of its filter or refuses the
+/// filter; it never returns rows the filter excludes.
+#[tokio::test]
+async fn hierarchy_filters_are_applied_or_refused() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let group_svc = common::make_group_service(db.clone());
+    let tenant_id = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant_id);
+
+    let org = common::create_root_type(&type_svc, "forg").await;
+    let dept = common::create_child_type(&type_svc, "fdept", &[&org.code], &[]).await;
+    let team = common::create_child_type(&type_svc, "fteam", &[&dept.code], &[]).await;
+    let a = common::create_root_group(&group_svc, &ctx, &org.code, "A", tenant_id).await;
+    let b = common::create_child_group(&group_svc, &ctx, &dept.code, a.id, "B", tenant_id).await;
+    let c = common::create_child_group(&group_svc, &ctx, &team.code, b.id, "C", tenant_id).await;
+
+    // `ne` is served on both fields. Rows come ordered by depth.
+    for (filter, descendants_of_a, ancestors_of_c) in [
+        (
+            format!("type ne '{}'", dept.code),
+            vec![a.id, c.id],
+            vec![a.id, c.id],
+        ),
+        (
+            "hierarchy/depth ne 0".to_owned(),
+            vec![b.id, c.id],
+            vec![a.id, b.id],
+        ),
+        (
+            format!("hierarchy/depth ne 0 and type ne '{}'", dept.code),
+            vec![c.id],
+            vec![a.id],
+        ),
+    ] {
+        let query = filter_query(&filter);
+        let ids = |page: Page<ResourceGroupWithDepth>| -> Vec<Uuid> {
+            page.items.into_iter().map(|g| g.id).collect()
+        };
+        let desc = group_svc
+            .get_group_descendants(&ctx, a.id, &query)
+            .await
+            .unwrap_or_else(|e| panic!("descendants of `{filter}`: {e}"));
+        assert_eq!(ids(desc), descendants_of_a, "descendants of `{filter}`");
+        let anc = group_svc
+            .get_group_ancestors(&ctx, c.id, &query)
+            .await
+            .unwrap_or_else(|e| panic!("ancestors of `{filter}`: {e}"));
+        assert_eq!(ids(anc), ancestors_of_c, "ancestors of `{filter}`");
+    }
+
+    for filter in [
+        "hierarchy/depth eq 0 or hierarchy/depth eq 1".to_owned(),
+        "hierarchy/depth in (0, 1)".to_owned(),
+        "not (hierarchy/depth eq 0)".to_owned(),
+        "hierarchy/depth eq 1.5".to_owned(),
+        "hierarchy/depth le 3000000000".to_owned(),
+        format!("type eq '{}' or type eq '{}'", dept.code, team.code),
+        format!(
+            "hierarchy/depth ge 0 and (type eq '{}' or type eq '{}')",
+            dept.code, team.code
+        ),
+        format!("startswith(type, '{}')", dept.code),
+    ] {
+        let query = filter_query(&filter);
+        for (route, result) in [
+            (
+                "descendants",
+                group_svc.get_group_descendants(&ctx, a.id, &query).await,
+            ),
+            (
+                "ancestors",
+                group_svc.get_group_ancestors(&ctx, c.id, &query).await,
+            ),
+            (
+                "unscoped descendants",
+                group_svc.get_group_descendants_unscoped(a.id, &query).await,
+            ),
+            (
+                "unscoped ancestors",
+                group_svc.get_group_ancestors_unscoped(c.id, &query).await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(DomainError::Validation { .. })),
+                "{route} must refuse `{filter}`, got {result:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_groups_filters_by_a_single_type() {
     let db = common::test_db().await;

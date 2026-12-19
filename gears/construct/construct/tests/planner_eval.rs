@@ -15,7 +15,9 @@ use construct::domain::planner::catalog::Catalog;
 use construct::domain::profile::{Fact, Profile};
 use construct::domain::record_intake::{DropEvent, Envelope, IntakeEvents, ReceivedRecord};
 use construct::infra::model::chat_completions::{ChatCompletionsModel, ChatCompletionsSettings};
-use construct_sdk::gts::{CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, record_type_schema};
+use construct_sdk::gts::{
+    CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, SCREEN_TEXT_TYPE, record_type_schema,
+};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use oagw_sdk::{Body, ServiceGatewayClientV1};
 use serde::Deserialize;
@@ -32,10 +34,8 @@ const SUBJECT: Uuid = Uuid::from_u128(0x7e2b_9d4c_1a3f_4b5e_8c6d_0f1a_2b3c_4d5e)
 const UPSTREAM: &str = "eval";
 const DECISION_TARGET: f64 = 0.95;
 const MODEL_TIMEOUT: Duration = Duration::from_mins(2);
-/// The token cap of one planner run. The planner puts the budget it has left on each request as the completion token
-/// limit, so the first round carries the whole cap, and the model endpoint the eval was run against refuses a limit
-/// above 32 768: a cap of 50 000 got every call refused.
-const MAX_TOKENS: u64 = 30_000;
+/// The token cap of one planner run, the gear's default.
+const MAX_TOKENS: u64 = 50_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +66,7 @@ struct Held {
 enum CaseRecord {
     UserSays(String),
     FactCandidate(Value),
+    ScreenText(Value),
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +136,7 @@ fn received(case: &Case) -> ReceivedRecord {
             ENRICHMENT_FACT_CANDIDATE_TYPE,
             payload.clone(),
         ),
+        CaseRecord::ScreenText(payload) => ("screen", SCREEN_TEXT_TYPE, payload.clone()),
     };
     let provenance = format!("eval/{}", case.name);
     let now = OffsetDateTime::now_utc();
@@ -190,6 +192,7 @@ fn profile(case: &Case, catalog: &Catalog) -> Profile {
             .collect(),
         links: Vec::new(),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
 }
 
@@ -1069,6 +1072,7 @@ fn canned_profile(kinds: &[(&str, &str)]) -> (Profile, Vec<NodeKey>) {
             facts,
             links: Vec::new(),
             marks: Vec::new(),
+            candidates: Vec::new(),
         },
         keys,
     )
@@ -1088,6 +1092,7 @@ fn canned_plan(changes: Vec<(&str, Change)>) -> Plan {
                 confidence: None,
             })
             .collect(),
+        candidates: None,
     }
 }
 
