@@ -573,7 +573,7 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 - **Resume** (`POST /tasks/{id}/resume`, action `pause`): guarded update `WHERE paused_at IS NOT NULL` that clears the flag. For `paused` → `queued` it is a hand-over (never refused): set the queue timeout and emit `newTask`. Enqueue `TaskUnpaused`. If the task is not paused: `200`, no change.
 - **Moves into `queued`**: a transition whose target is `queued` (scheduled timer, unblock, wait resume, release without delay) targets `paused` while `paused_at` is set: no queue timeout, no `newTask`, counted in `tenant_deferred`, never refused. Retry and lease-expiry requeue still go to `scheduled` and reach `paused` from there.
 - **Leased tasks**: the heartbeat control response adds `pause_requested` (`paused_at IS NOT NULL`) next to the cancel flag. It comes from the row the heartbeat already reads, so heartbeats still write nothing and skip the PDP.
-- **Descendants**: pause and resume continue to unfinished children through the cascade mechanism (§4.6 Cascades, `cascade_kind` = `pause` / `unpause`), each step a guarded flag update. As with cancel propagation, only the root call is authorized. A child created while its parent is paused copies the flag, so it starts `paused` instead of `queued`.
+- **Descendants**: pause and resume continue to unfinished children through the cascade mechanism (§4.6 Cascades, `cascade_kind` = `pause` / `unpause`), each step a guarded flag update. As with cancel propagation, only the root call is authorized. **Order**: a later pause or resume of the same root supersedes an earlier cascade still in progress. A `pause` cascade timer records the root's `paused_at` (`cascade_generation`). Each continuation batch first locks the root row (lock order: parent before child, §3.7) and goes on only if the root still matches: for `pause`, `paused_at` equals the recorded value; for `unpause`, `paused_at IS NULL`. Otherwise it deletes its timer and writes nothing. Timers fire in no fixed order across `procTimers` workers, so without this check a stale pause batch could flag a child after a resume had cleared it. A child created while its parent is paused copies the flag, so it starts `paused` instead of `queued`.
 - **End**: `finalize()` deletes the live row, and the flag with it. A re-enqueued task starts unpaused.
 - **Authorization**: `pause` follows the single-task pattern of `cancel` (§3.3 Authorization Model): prefetch, a PDP call with `created_by` and `owner_id` in `resource.properties`, constraints compiled into the guarded update, and `404` / `403` by the no-existence-oracle rule. An owner policy returns `created_by eq <caller>` or `owner_id eq <caller>`; a tenant-administrator policy returns only the tenant predicate. Owner-only policies need a PDP plugin that evaluates subject constraints. The bundled static and TR plugins scope by tenant only ([authorization DESIGN](../../../docs/arch/authorization/DESIGN.md)), so with them `pause` is tenant-wide for whoever holds it.
 
@@ -1850,6 +1850,7 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | `claimed_by` | VARCHAR(128) (nullable) | Processing instance identifier |
 | `claim_until` | TIMESTAMP (nullable) | Processing lease deadline |
 | `cascade_kind` | TINYINT / SMALLINT (nullable) | `cascade` timers only: `children`, `successors`, `pause`, or `unpause` (§4.6 Cascades; §3.1 Task pause) |
+| `cascade_generation` | TIMESTAMP (nullable) | `pause` cascade timers only: the root's `paused_at` when the cascade started; a batch whose root no longer carries it stops (§3.1 Task pause, *Order*) |
 | `cascade_after_task_id` | UUID (nullable) | `cascade` timers only: resume cursor (last processed dependent) |
 | `created_at` | TIMESTAMP | |
 
@@ -3068,6 +3069,8 @@ cascade(source_task, kind):                            # inside the source task'
 COMMIT
 
 cascade timer fires (timer wheel, sharded like every timer, §4.6 Timer Wheel):
+  pause / unpause only: lock the root row; stop (DELETE the timer) unless the root still matches the cascade
+               (pause: paused_at = cascade_generation; unpause: paused_at IS NULL)   # §3.1 Task pause, Order
   same body as cascade(): next batch after after_task_id, guarded updates, re-arm the timer if more remain,
   else DELETE the cascade timer
 ```
