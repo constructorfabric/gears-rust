@@ -1064,10 +1064,9 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
 | `POST` | `/tasks` | Create task. `urgency: critical` also needs `expedite`; `parent_task_id` needs `parent_lease_token` (the parent's lease, held by the caller); each predecessor needs `read` (PRD §5.9) | `create` |
-| `GET` | `/tasks/{id}` | Get task by ID | `read` |
+| `GET` | `/tasks/{id}` | Get task by ID. Embedded lists are capped as at search `view=full` (§3.3 Bounded responses); complete lists come from the paged endpoints | `read` |
 | `POST` | `/tasks/claim` | Claim up to `max_tasks` tasks (default 1, at most `claim_max_batch`) from queue(s) (long-poll). Body carries `worker_id` (required, PRD §5.6 Worker identity), optional `session_id` (ADR-0017), `queues[]`, `max_tasks`, `timeout`, optional `domain` (required only when a named queue has more than one domain, PRD §5.19 *Fixed task domain, queue domain set*; otherwise derived from the queues). Response: `session_id`, `domain`, `heartbeat_interval_secs`, `claims: [{task, lease}]`; each `lease` also carries `domain` and `session_id`, and the SDK routes every worker call by the lease's domain | `claim` |
 | `POST` | `/tasks/{id}/start` | Start claimed task | `claim` |
-| `POST` | `/tasks/{id}/heartbeat` | Heartbeat: renews the task's worker session (and so every lease of that session); returns the control response for this task | authenticated, no PDP call (session subject guard) |
 | `POST` | `/tasks/heartbeat` | **Batch heartbeat**: body `{session_id, leases: [{task_id, lease_token}]}` (up to `heartbeat_batch_max`, default 500). One write renews the session; one read checks the leases; per-task result (`ok` + control response, or `LEASE_LOST`) | authenticated, no PDP call (session subject guard) |
 | `POST` | `/tasks/{id}/progress` | Update progress | `claim` |
 | `POST` | `/tasks/{id}/checkpoint` | Save checkpoint | `claim` |
@@ -1087,7 +1086,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
 | `POST` | `/tasks/{id}/entries` | Create task entry | `claim` (worker, with `lease_token`) or `create` (API consumer, no token) |
-| `GET` | `/tasks/{id}/entries` | List task entries | `read` |
+| `GET` | `/tasks/{id}/entries` | List task entries (keyset cursor paging, `limit` ≤ `entries_page_max`) | `read` |
 | `GET` | `/tasks/{id}/entries/{entry_id}` | Get entry by ID | `read` |
 
 #### Wait Condition Endpoints
@@ -1109,7 +1108,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `GET` | `/queues/{id}` | Queue detail with depth/counts and hold state | `read` on queues (`queue_read`) |
 | `POST` | `/admin/queues/{id}/hold` | Hold a queue (body: `reason`, optional `until`): claims skip it, creates continue (PRD §5.2 Queue Hold; §3.7 `te_queue_holds`). Idempotent: holding a held queue updates `reason`/`until` | `configure` on queues (`queue_configure`) |
 | `POST` | `/admin/queues/{id}/release` | Release a held queue; releasing an unheld queue is a no-op `200` | `configure` on queues (`queue_configure`) |
-| `GET` | `/tasks/{id}/events` | Task event history | `read` |
+| `GET` | `/tasks/{id}/events` | Task event history: keyset cursor paging (`limit` ≤ `events_page_max`, default 50), filters `event_type` and `time` range, ascending by event ID | `read` |
 
 #### Bulk Operation Endpoints
 
@@ -1139,7 +1138,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 
 Search uses the ToolKit **OData** surface exactly as the platform implements it, per [`07_odata_pagination_select_filter.md`](../../../docs/toolkit_unified_system/07_odata_pagination_select_filter.md): `toolkit_odata_macros::ODataFilterable` on the search entity, the handler takes the `OData` extractor and returns a `JsonPage`. The extractor accepts only `$filter`, `$orderby`, `$select`, `$top` (alias `limit`), and `$skiptoken` (alias `cursor`); every other `$` option — `$count`, `$skip`, `$expand`, `$search` — is rejected `400` (`UNSUPPORTED_QUERY_PARAM`) by the extractor, so the Task Engine never relies on them.
 
-**Filtering** (`$filter`): `ODataFilterable` fields on the search entity: `state`, `assignee`, `queue`, `type`, `urgency`, `priority`, `created_at` (age range), plus `tags` (key/value), `resource_refs` (`resource_type` + `resource_id`, backed by `te_resource_refs`), and `dependencies` (unmet / all-met) via dedicated filterable projections. Example: `$filter=state eq 'queued' and priority le 5`.
+**Filtering** (`$filter`): `ODataFilterable` fields on the search entity: `state`, `assignee`, `queue`, `type`, `urgency`, `priority`, `created_at` (age range), plus `tags` (key/value), `resource_refs` (`resource_type` + `resource_id`, backed by `te_resource_refs`), `dependencies` (unmet / all-met), `parent_task_id` (children, `ix_te_tasks_parent`), and `predecessor_id` (unfinished successors, `ix_te_deps_predecessor`) via dedicated filterable projections. Example: `$filter=state eq 'queued' and priority le 5`.
 
 **Sorting** (`$orderby`): only orders an index can serve at the capacity profile (PRD §5.17):
 
@@ -1171,9 +1170,11 @@ With several filters in one query, the database picks the most selective of thes
 | `tiny` | `id`, `state`, `type` |
 | `short` | + `urgency`, `priority`, `queue`, `assignee`, `created_at`, `updated_at` |
 | `long` | + `input`, `output`, `context`, `progress`, `tags` |
-| `full` | + embedded event history (**capped**, see below), wait conditions, entries, dependencies |
+| `full` | + embedded event history (**capped**, see below), the current wait group (≤ `waits.max_conditions_per_group`), the most recent entries (≤ `search_full_entries_cap`), predecessors (≤ `max_predecessors_per_task`). Children and successors are never embedded: search with `parent_task_id` / `predecessor_id` |
 
-**Bounded event history at `full`** (PRD §5.17): because the event log is append-only and `full` applies to paginated *bulk* results, the embedded event history per item is capped at the most-recent `search_full_event_cap` events (default **50**), not the complete log. Callers needing the full log use the dedicated `GET /tasks/{id}/events` endpoint. This bounds a `full`-page response to `$top × (fixed base + capped history)`. The `full`/`long` levels decompress blob columns (input/context/output) on read; the search-latency NFR (`cpt-cf-task-engine-nfr-search-latency`) accounts for this decompression cost.
+**Bounded event history at `full`** (PRD §5.17): because the event log is append-only and `full` applies to paginated *bulk* results, the embedded event history per item is capped at the most-recent `search_full_event_cap` events (default **50**), not the complete log. Callers needing the full log use the dedicated `GET /tasks/{id}/events` endpoint. This bounds a `full`-page response to `$top × (fixed base + capped lists)`.
+
+**Bounded responses** (PRD §5.17): no read returns a list that can grow without limit. Every embedded list has a cap (above), and every complete list has a paged endpoint: `GET /tasks/{id}/events`, `GET /tasks/{id}/entries`, `GET /tasks/{id}/wait-conditions` (one group, bounded), and search by `parent_task_id` (children, `ix_te_tasks_parent`) or `predecessor_id` (successors still unfinished, `ix_te_deps_predecessor` on the live-only `te_dependencies`; finished successors are found through their own records). `GET /tasks/{id}` applies the same caps. The `full`/`long` levels decompress blob columns (input/context/output) on read; the search-latency NFR (`cpt-cf-task-engine-nfr-search-latency`) accounts for this decompression cost.
 
 **Count** (`GET /tasks/count`): a separate endpoint, because a page carries no total (`PageInfo` is `{next_cursor, prev_cursor, limit}`). It takes the same `$filter` with the same bounds and authorization as `GET /tasks`; `$orderby`, `$select`, `$top`, `$skiptoken`, and `view` are rejected `400`. It counts at most `search_max_count` + 1 rows per table and returns `{ "count": n, "capped": bool }`; above the cap, `count = search_max_count` and `capped = true`.
 
@@ -2130,6 +2131,9 @@ gears:
       tags:
         max_per_task: 64                  # PRD §5.1 Tags; a create or PATCH /tasks/{id}/tags over it → 400 invalid_argument
 
+      waits:
+        max_conditions_per_group: 16      # PRD §5.4 Groups; more → 400 invalid_argument
+
       input_waits:                        # PRD §5.4 Input Wait Condition; the caller's input_schema is untrusted (§3.2 WaitConditionService)
         max_schema_bytes: 16384           # serialized input_schema
         max_schema_depth: 32              # nesting depth of the schema document
@@ -2162,7 +2166,10 @@ gears:
       max_request_body_bytes: 1048576     # 1 MiB HTTP body (streaming-counted for chunked/HTTP2 bodies)
       request_body_warn_bytes: 262144     # 256 KiB warning threshold
       compression_threshold_bytes: 1024   # Compress blobs > 1 KiB
-      search_full_event_cap: 50           # max events embedded per item at search view=full (§3.3)
+      search_full_event_cap: 50           # max events embedded per item at search view=full and in GET /tasks/{id} (§3.3)
+      search_full_entries_cap: 50         # max entries embedded per item at view=full and in GET /tasks/{id} (§3.3)
+      events_page_max: 200                # max page size of GET /tasks/{id}/events (default page 50)
+      entries_page_max: 200               # max page size of GET /tasks/{id}/entries
       search_default_window_days: 7       # created_at window added when a search that can return terminal tasks names none (§3.3)
       search_max_window_days: 31          # widest created_at range such a search may ask for; wider → 400
       search_max_count: 10000             # GET /tasks/count is exact up to this; above it the count is returned capped

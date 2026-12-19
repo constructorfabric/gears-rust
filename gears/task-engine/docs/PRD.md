@@ -566,7 +566,7 @@ A task **MUST** be able to wait durably for a condition. Wait conditions are fix
 
 **Waiting parks the task**: while `waiting`, a task holds no worker, lease, or concurrency slot, however long it waits. Setting a wait ends the worker's lease (a later call with the old token fails `LEASE_LOST`), and resuming needs a new claim with a new lease. The set-wait call **MAY** include a checkpoint, so the worker that resumes the task can continue from it; the resumed worker also receives the wait result (event header, provided input, child counts, or a timeout note). A `waiting` task counts against the deferred limit (§5.2), so parking **MAY** be refused (`429`); resuming never is.
 
-**Groups**: all conditions of a wait are set in one call, with mode `ALL` (every condition must be satisfied) or `ANY` (the first satisfied one resumes the task). Conditions cannot be added later.
+**Groups**: all conditions of a wait are set in one call, with mode `ALL` (every condition must be satisfied) or `ANY` (the first satisfied one resumes the task). A group has at most a configured number of conditions (default 16); more is rejected (`400`). Conditions cannot be added later.
 
 **Arm before acting (no missed events)**: a worker often starts an action and then waits for the event that reports its result. If the event comes before the wait exists, it would be lost. So a worker that holds the lease **MAY** set the group in two steps:
 
@@ -692,7 +692,7 @@ The assignment **MUST** record the worker identity, claim time, worker session (
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-heartbeat`
 
-A heartbeat **MUST** renew the lease and return the cancel-requested flag, the task state, and `heartbeat_interval_secs`. Workers **MUST** heartbeat at least that often. A **batch heartbeat** **MUST** renew many leases of one caller in one request, with a result per lease (renewed, or `LEASE_LOST`). A heartbeat with a stale token returns `LEASE_LOST`, which tells the worker to stop.
+A heartbeat **MUST** renew the lease and return the cancel-requested flag, the task state, and `heartbeat_interval_secs`. Workers **MUST** heartbeat at least that often. There is one heartbeat call, the **batch heartbeat**: it **MUST** renew many leases of one caller in one request, with a result per lease (renewed, or `LEASE_LOST`); a worker holding one task sends a batch of one. A heartbeat with a stale token returns `LEASE_LOST`, which tells the worker to stop.
 
 **Worker sessions**: leases are kept alive per worker process, not per task ([ADR-0017](ADR/0017-worker-session-leases.md)). The first claim of a worker process in a task domain opens a **worker session**; every lease the process holds in that domain belongs to it. A heartbeat renews the session, and so all of its leases; the cost of a heartbeat **MUST NOT** grow with the number of tasks the process holds. As a result, a task stays leased while its worker process keeps heartbeating, even if the task's own handler is stuck; the execution timeout (§5.3), which every task has, bounds that case, and a worker that stops working on a task **MUST** release it. The platform SDK **MUST** do this for its handlers: a handler that panics, is aborted, or returns without completing, failing, releasing, or parking its task gives the lease back automatically, so a dropped task does not hold its slot until the execution timeout. The SDK **SHOULD** also let a handler opt in, per task type, to a **touch interval**: the handler signals progress (a touch or a progress update) at least that often, and a lease left untouched longer is treated as dropped — the handler is cancelled (`lease.lost`) and the task released — so a handler that is alive but stuck is detected long before the execution timeout. Types that set no touch interval rely on the execution timeout. When a session expires, all of its leases expire together and count as one outage for the blacklist (below).
 
@@ -1095,14 +1095,14 @@ The system **MUST** define a GTS base type for task entry types (`gts.cf.core.ta
 
 The system **MUST** expose a REST API at `/api/task_engine/v1` covering:
 
-- task create, read, claim, start, heartbeat (single and batch), progress, checkpoint, release, complete, cancel, reassign, and accept a reassignment;
+- task create, read, claim, start, heartbeat (batch: one request for every lease of a session), progress, checkpoint, release, complete, cancel, reassign, and accept a reassignment;
 - task entries: create, read, list (no update or delete, §5.5);
 - wait conditions: set (arm and park), list, and provide input — approvals use an event wait on the `approval-service` gear (§4.3), not dedicated endpoints;
 - queues: list, inspect, configure, hold, and release (§5.2 Queue Hold);
 - dependencies: set only at creation, no endpoint to change them (§5.9);
 - search with filters, sorting, detail levels, and cursor paging, plus a capped count query (§5.17);
 - bulk operations (§5.18), DLQ inspection and re-enqueue (§5.8);
-- task event history, paged — the complete history of a task;
+- task event history, paged with a cursor, a page-size limit, and filters — the complete history of a task;
 - no health or metrics endpoints of its own: health and readiness go through the platform health endpoints, metrics through platform telemetry (§5.15).
 
 Errors **MUST** use RFC 9457 Problem Details with the platform's canonical error types.
@@ -1174,7 +1174,7 @@ The system **MUST** provide paged search over tasks with:
 - **Page size**: at most 100 items per page, 20 at `full`.
 - **Count**: exact up to `search_max_count` (default 10,000). A larger result returns the cap and is marked as capped.
 
-At `full` level each item embeds at most the most recent events (configurable, default 50). The complete history is read from the task's event history endpoint. Search inside payloads is out of scope (§4.2); large-scale analytics belongs to other gears fed by lifecycle events (§4.3).
+**Bounded responses**: no read **MUST** return a list that can grow without limit. At `full` level, and in a single-task read, each embedded list is capped: the most recent events (default 50), the most recent entries (default 50), the current wait group (bounded by the conditions-per-group limit, §5.4), and the predecessors (bounded, §5.9). The complete lists are read from paged endpoints: the task's event history (cursor paging, a page-size limit, filters by event type and time), its entries, and search filtered by `parent_task_id` (children) or `predecessor_id` (unfinished successors). Search inside payloads is out of scope (§4.2); large-scale analytics belongs to other gears fed by lifecycle events (§4.3).
 
 - **Rationale**: Dashboards, debugging, and bulk management need rich search. Fixed sort orders, a time window, and capped counts keep every search on an index and its cost independent of the total number of stored tasks. Capping embedded history keeps response sizes predictable.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
