@@ -34,7 +34,7 @@ How can the owner of a task, or a tenant administrator, pause one task without c
 
 * Claims and their indexes must not change, and claims must not read paused rows.
 * A pause never takes a task away from its worker. Cancellation already does that.
-* Pausing must not free queue capacity. Otherwise a tenant could fill the queue again and flood it on resume (PRD §5.2).
+* Pausing must not free backlog capacity. Otherwise a tenant could pause, fill the queue again, and flood it on resume (PRD §5.2). A pause moves the task's charge from the queued limit to the deferred limit, so the tenant's queued plus deferred total stays charged and pausing is refused when the deferred limit is full. A resume is a hand-over like `scheduled` → `queued`: it is never refused and may pass the queued limit for a short time, as other hand-overs do, by at most the deferred limit.
 * Only the owner (`created_by` or `owner_id`) or a tenant administrator may pause. The engine does not hard-code roles; the PDP decides (ADR-0016).
 
 ## Considered Options
