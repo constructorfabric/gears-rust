@@ -448,6 +448,7 @@ Allowed:
 - Doc and test updates
   Not allowed:
 - Any public API or behavior change that can break downstream compilation
+- Any database migration: if the changed code adds one, bump at least MINOR
 
 ### MINOR (x.Y.z)
 Allowed:
@@ -496,8 +497,9 @@ Not breaking (SemVer-wise), but must be documented in changelog/release notes:
 - Governed by SemVer rules above.
 
 ### REST API
-- Versioned in the URL (`/v1/...`, `/v2/...`).
-- Breaking REST changes require a new API version (for example `/v2`) and a deprecation period for old versions.
+- Versioned in the URL by major only (`/v1/...`, `/v2/...`); the maturity level (Alpha, Beta, Stable) is metadata, not part of the path ([VERSIONING §1.4](guidelines/VERSIONING.md#14-apis-versioning)).
+- Alpha has no guarantees. Beta is pre-built, opt-in by deployment config, and never changes in place. Stable never breaks in place.
+- Breaking a Stable or Beta REST contract requires a new API version (for example `/v2`); the old version is served for as long as the support table promises ([VERSIONING §1.6](guidelines/VERSIONING.md#16-crates-lifecycle)).
 
 ### gRPC / Protobuf
 - Treat `.proto` as a public contract.
@@ -514,10 +516,11 @@ Not breaking (SemVer-wise), but must be documented in changelog/release notes:
 ## Deprecation Policy
 
 When feasible, prefer deprecation over immediate removal:
-- Mark APIs as deprecated for at least one MINOR release before removal.
+- Mark APIs as deprecated in a release before the one that removes them.
 - Include migration notes (what to use instead).
+- For REST and gRPC contracts, `#[toolkit::deprecated]` (planned) will mark the OpenAPI operation `deprecated: true` and send the `Deprecation` and `Link` response headers, plus `Sunset` when a removal date is announced ([VERSIONING §1.4](guidelines/VERSIONING.md#14-apis-versioning)).
 
-Removal of deprecated APIs is breaking and requires MAJOR.
+Removal of deprecated APIs is breaking and requires MAJOR (a MINOR in `0.y.z`, the next snapshot in `0.0.z`). Grouping breaking changes into a planned major is recommended ([VERSIONING §1.3](guidelines/VERSIONING.md#13-crates-versioning), [§2.3](guidelines/VERSIONING.md#23-break-a-rust-interface)).
 
 ## Workspace Policy (Monorepo)
 
@@ -558,6 +561,13 @@ Use this table:
 | Backward compatible new API/feature | MINOR |
 | Any breaking change | MAJOR |
 | Pre-1.0: breaking change | bump 0.(x+1).0 |
+| `0.0.z`: any change | next `0.0.(z+1)` |
+| Compatible GTS schema change | PATCH in `0.y.z`, MINOR in `x.y.z` ([VERSIONING §1.5](guidelines/VERSIONING.md#15-gts-versioning)) |
+| Database migration (any) | at least MINOR, never PATCH; light or heavy: MINOR; contract: MAJOR (MINOR in `0.y.z`); next snapshot in `0.0.z` ([VERSIONING §1.7](guidelines/VERSIONING.md#17-db-migrations)) |
+| Alpha item (Rust or REST) | no guarantees, no bump required by the item itself |
+| Removing a Beta item | breaking release only ([VERSIONING §2.8](guidelines/VERSIONING.md#28-change-or-remove-a-beta-api-rust-or-rest)) |
+
+`cargo gears` (planned, [VERSIONING §4.2](guidelines/VERSIONING.md#42-cargo-gears)) will check these rules on top of release-plz and cargo-semver-checks. It may raise a bump, never lower it, and never breaks standard Cargo rules. Until then, reviewers check them. The full policy is in [guidelines/VERSIONING.md](guidelines/VERSIONING.md), and the gear maturity levels in [docs/MATURITY.md](docs/MATURITY.md).
 
 ## Required Release Notes
 
@@ -566,6 +576,7 @@ Every release must document:
 - Changed
 - Fixed
 - Breaking (if any) with migration steps
+- Schema: `none | light | heavy (how long it may take on a large data volume; manual steps or prerequisites) | contract (no rollback; upgrade from >= X.Y.Z)` for crates with migrations
 
 No "minor fixes" wording for releases that break users.
 
