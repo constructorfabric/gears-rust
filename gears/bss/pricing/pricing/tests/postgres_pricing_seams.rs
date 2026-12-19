@@ -28,6 +28,18 @@ async fn replay_and_conflicts() {
 
 #[tokio::test]
 #[ignore = "requires the PostgreSQL contract harness"]
+async fn the_trial_is_frozen_only_when_taken() {
+    let pg = pg_support::Pg::applied().await;
+    let db = toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await);
+    let dsn = plan_support::entry_support::TestDsn::of(pg.url(true));
+    seam_parity_support::the_trial_is_frozen_only_when_taken(
+        seam_parity_support::fixture(db, dsn).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL contract harness"]
 async fn authorization_denial() {
     let pg = pg_support::Pg::applied().await;
     let db = toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await);

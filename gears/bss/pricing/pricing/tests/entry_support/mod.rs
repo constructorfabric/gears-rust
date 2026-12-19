@@ -1146,6 +1146,8 @@ pub async fn plan_on(
             created_by: ctx.subject_id(),
             created_at: now,
             updated_at: now,
+            trial_unit: None,
+            trial_count: None,
         },
     )
     .await

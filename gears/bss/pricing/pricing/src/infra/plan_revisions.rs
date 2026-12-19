@@ -2,8 +2,8 @@
 //! approval with its predecessor superseded and the plan's `published_rev` advanced, in the
 //! door's serializable transaction.
 //!
-//! The fingerprinted `after` is the revision's business content only: its book, its sale date
-//! and its items (SKU and entry, D-467), in SKU order —
+//! The fingerprinted `after` is the revision's business content only: its book, its sale date,
+//! its free trial when it offers one (D-570) and its items (SKU and entry, D-467), in SKU order —
 //! never a version, a lock or an item's reference columns, which the reference machine moves
 //! while the unit is pending. The item SKUs' current descriptors are read fresh for the reviewer
 //! and kept beside `after`, never in it: a GL change must not refresh a pending unit (D-408).
@@ -16,7 +16,10 @@ use crate::{
         plans,
         support::{self, DoorError},
     },
-    domain::plan::{self, RevisionState},
+    domain::{
+        plan::{self, RevisionState},
+        trial,
+    },
     infra::{
         events::{self, PlanRevisionPublished, TxOutbox},
         reference_ticker::system_actor,
@@ -28,6 +31,7 @@ use crate::{
     },
 };
 use bss_approval::{ApprovalError, ApprovalSubject, ItemRef, Unit};
+use bss_pricing_sdk::read::TrialOffer;
 use bss_products_sdk::models::Sku;
 use serde_json::{Value, json};
 use std::{
@@ -77,6 +81,25 @@ pub fn stored_revisions(
             })
         })
         .collect()
+}
+/// The free trial a stored revision offers (D-570), `None` when it offers none. The columns' CHECK
+/// holds the pair and its bounds, so any other content is a corrupt row naming the revision.
+/// # Errors
+/// `CorruptRow`.
+pub fn stored_trial(m: &plan_revision::Model) -> Result<Option<TrialOffer>, RepoError> {
+    match (m.trial_unit.as_deref(), m.trial_count) {
+        (None, None) => Ok(None),
+        (Some(unit), Some(count)) => trial::offer(unit, i64::from(count)).map(Some).map_err(|e| {
+            RepoError::CorruptRow(format!(
+                "revision {} trial {count} {unit}: {}",
+                m.id, e.code
+            ))
+        }),
+        _ => Err(RepoError::CorruptRow(format!(
+            "revision {} has half a trial",
+            m.id
+        ))),
+    }
 }
 /// The revisions as they read on `today` (D-447), in the order of `rows`: a due scheduled
 /// revision reads published, its plan's stored-published one superseded. A read derives; it never
@@ -215,6 +238,9 @@ pub async fn catch_up(
 /// item is its SKU and its entry (D-467). A unit submitted before D-467 fingerprinted each item's
 /// treatment and quantities too, so its first vote or reject after D-467 finds its content changed
 /// and refreshes it once, at the next generation (`bss_approval`'s stale refresh).
+///
+/// The free trial is a member only when the revision offers one (D-570), so a unit submitted before
+/// D-570 keeps its fingerprint.
 #[must_use]
 pub fn content(
     revision: &plan_revision::Model,
@@ -223,7 +249,7 @@ pub fn content(
 ) -> Value {
     let mut items: Vec<&plan_item::Model> = items.iter().collect();
     items.sort_by_key(|i| i.sku_id);
-    json!({
+    let mut content = json!({
         "book_id": revision.book_id,
         "available_from": revision.available_from.map(|d| d.to_string()),
         "items": items
@@ -246,8 +272,14 @@ pub fn content(
                 item
             })
             .collect::<Vec<_>>(),
-    })
+    });
+    if let (Some(unit), Some(count)) = (&revision.trial_unit, revision.trial_count) {
+        content[TRIAL] = json!({"unit": unit, "count": count});
+    }
+    content
 }
+/// The content's and the diff's member for the free trial (D-570).
+const TRIAL: &str = "trial";
 
 /// One SKU's current descriptors, shown to the reviewer for information only (D-408).
 #[must_use]
@@ -275,8 +307,8 @@ pub fn descriptors_or_unavailable(read: Result<Vec<Sku>, CanonicalError>) -> Val
     )
 }
 
-/// What changes against the published revision: the book, the sale date, and the items added,
-/// removed or changed, by SKU.
+/// What changes against the published revision: the book, the sale date, the trial when either
+/// revision offers one (D-570), and the items added, removed or changed, by SKU.
 fn diff(before: Option<&Value>, after: &Value) -> Value {
     let by_sku = |content: Option<&Value>| -> BTreeMap<String, Value> {
         content
@@ -298,7 +330,7 @@ fn diff(before: Option<&Value>, after: &Value) -> Value {
             json!({"before": was, "after": after[name]})
         }
     };
-    json!({
+    let mut diff = json!({
         "book_id": field("book_id"),
         "available_from": field("available_from"),
         "added": new.iter().filter(|(k, _)| !old.contains_key(*k)).map(|(_, v)| v).collect::<Vec<_>>(),
@@ -307,7 +339,15 @@ fn diff(before: Option<&Value>, after: &Value) -> Value {
             .iter()
             .filter_map(|(k, v)| old.get(k).filter(|was| *was != v).map(|was| json!({"before": was, "after": v})))
             .collect::<Vec<_>>(),
-    })
+    });
+    if before
+        .into_iter()
+        .chain([after])
+        .any(|c| c.get(TRIAL).is_some())
+    {
+        diff[TRIAL] = field(TRIAL);
+    }
+    diff
 }
 
 /// What `collect` and `validate_submit` gather for the synchronous `snapshot`, and what `apply`

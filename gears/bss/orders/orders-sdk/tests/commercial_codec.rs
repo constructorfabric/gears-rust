@@ -15,9 +15,9 @@ use bss_orders_sdk::{
     models::OrderVersion,
 };
 use bss_pricing_sdk::{
-    acceptance::{AcceptanceReceipt, AcceptedPlanLabel, Term},
+    acceptance::{AcceptanceReceipt, AcceptedPlanLabel, AcceptedTrial, Term, TrialKind},
     digest,
-    read::{BindingSelection, PriceState, ResolvedBindings, ResolvedCell},
+    read::{BindingSelection, PriceState, ResolvedBindings, ResolvedCell, TrialUnit},
     terms::BillingCycle,
 };
 use proptest::prelude::*;
@@ -70,12 +70,13 @@ fn reseal(receipt: &mut AcceptanceReceipt) {
                 binding: Some(b.clone()),
             })
             .collect(),
+        trial: None,
     };
     if let Ok(selected) = digest::selected_bindings_digest(&resolved, &receipt.query.selections) {
         receipt.query.resolved_bindings_digest = selected;
     }
     receipt.request_digest = digest::request_digest(&receipt.query);
-    receipt.terms_digest = digest::terms_digest(&receipt.query, &receipt.bindings);
+    receipt.terms_digest = digest::terms_digest(&receipt.query, &receipt.bindings, receipt.trial);
 }
 fn evidence(receipt: &AcceptanceReceipt) -> SelectionEvidence<'_> {
     SelectionEvidence {
@@ -340,7 +341,10 @@ fn issuer_hashes_do_not_replace_exact_binding_comparison() {
     let mut bindings = r.bindings.clone();
     bindings[2].meter.as_mut().unwrap().version = "changed".into();
     // Current public Pricing digest excludes meter. Preserve it and compare full values anyway.
-    assert_eq!(digest::terms_digest(&r.query, &bindings), r.terms_digest);
+    assert_eq!(
+        digest::terms_digest(&r.query, &bindings, None),
+        r.terms_digest
+    );
     assert_eq!(
         pin.verify_selection(
             &r.query,
@@ -648,6 +652,7 @@ fn a_duplicate_item_under_valid_issuer_digests_is_a_mismatch() {
                 binding: Some(b.clone()),
             })
             .collect(),
+        trial: None,
     };
     // Precondition: the issuer digest accepts the duplicated item.
     assert_eq!(
@@ -792,5 +797,107 @@ fn a_malformed_plan_label_is_refused_and_never_dropped() {
         let mut changed = recorded.clone();
         changed["plan_label"] = label.clone();
         assert_eq!(decode_acceptance_receipt(&changed), Err(DATA), "{label}");
+    }
+}
+
+/// The golden receipt as a sale whose buyer took a 14-day trial.
+fn trial_receipt() -> AcceptanceReceipt {
+    let mut receipt = golden().receipt().clone();
+    receipt.query.trial = true;
+    receipt.trial = Some(AcceptedTrial {
+        kind: TrialKind::FreePeriod,
+        unit: TrialUnit::Day,
+        count: 14,
+    });
+    reseal(&mut receipt);
+    receipt
+}
+
+/// D-570: the trial and the buyer's choice of it travel in the frozen query, the recorded receipt
+/// and the pin. A sale without one has neither member, as the golden document has not.
+#[test]
+fn an_accepted_trial_travels_with_the_receipt_and_the_query() {
+    let golden = golden().receipt().clone();
+    assert_eq!((golden.query.trial, golden.trial), (false, None));
+    let plain = encode_acceptance_receipt(&golden).unwrap();
+    assert!(plain.get("trial").is_none() && plain["query"].get("trial").is_none());
+
+    let receipt = trial_receipt();
+    let recorded = encode_acceptance_receipt(&receipt).unwrap();
+    assert_eq!(
+        recorded["trial"],
+        json!({"kind": "free_period", "unit": "day", "count": "14"})
+    );
+    assert_eq!(recorded["query"]["trial"], json!(true));
+    assert_eq!(decode_acceptance_receipt(&recorded).unwrap(), receipt);
+    let query = encode_new_sale_query(&receipt.query).unwrap();
+    assert_eq!(decode_new_sale_query(&query).unwrap(), receipt.query);
+    let pin = new_pin(receipt.clone()).unwrap();
+    let document = serde_json::to_value(&pin).unwrap();
+    assert_eq!(document["receipt"], recorded);
+    assert_eq!(decode_value(&document).unwrap().receipt(), &receipt);
+
+    // The other unit is recorded as itself.
+    let mut hours = receipt.clone();
+    hours.trial = Some(AcceptedTrial {
+        kind: TrialKind::FreePeriod,
+        unit: TrialUnit::Hour,
+        count: 72,
+    });
+    reseal(&mut hours);
+    let recorded = encode_acceptance_receipt(&hours).unwrap();
+    assert_eq!(
+        recorded["trial"],
+        json!({"kind": "free_period", "unit": "hour", "count": "72"})
+    );
+    assert_eq!(decode_acceptance_receipt(&recorded).unwrap(), hours);
+
+    // The choice and the trial go together, and the terms digest covers the length.
+    let mut half = receipt.clone();
+    half.trial = None;
+    reseal(&mut half);
+    assert_eq!(new_pin(half).map(drop), Err(CodecError::Mismatch));
+    let mut unasked = receipt.clone();
+    unasked.query.trial = false;
+    reseal(&mut unasked);
+    assert_eq!(new_pin(unasked).map(drop), Err(CodecError::Mismatch));
+    // Zero is no trial, so a receipt that is consistent in itself is refused for it.
+    let mut zero = receipt.clone();
+    zero.trial.as_mut().unwrap().count = 0;
+    reseal(&mut zero);
+    assert_eq!(new_pin(zero).map(drop), Err(CodecError::Incomplete));
+    // The longest length is Pricing's rule for the author, not one for a reader.
+    let mut wider = receipt.clone();
+    wider.trial.as_mut().unwrap().count = 366;
+    reseal(&mut wider);
+    assert!(new_pin(wider).is_ok());
+    let mut longer = receipt;
+    longer.trial.as_mut().unwrap().count = 15;
+    assert_eq!(new_pin(longer).map(drop), Err(CodecError::Mismatch));
+}
+
+/// D-570: a trial in any other spelling is a malformed receipt, never a sale without one.
+#[test]
+fn a_malformed_trial_is_refused_and_never_dropped() {
+    let recorded = encode_acceptance_receipt(&trial_receipt()).unwrap();
+    for trial in [
+        json!(null),
+        json!(true),
+        json!({"kind": "free_period", "unit": "day"}),
+        json!({"kind": "free_period", "unit": "day", "count": 14}),
+        json!({"kind": "free_period", "unit": "day", "count": "014"}),
+        json!({"kind": "free_period", "unit": "day", "count": "-1"}),
+        json!({"kind": "free_period", "unit": "month", "count": "1"}),
+        json!({"kind": "discount", "unit": "day", "count": "14"}),
+        json!({"kind": "free_period", "unit": "day", "count": "14", "ends_at": "x"}),
+    ] {
+        let mut changed = recorded.clone();
+        changed["trial"] = trial.clone();
+        assert_eq!(decode_acceptance_receipt(&changed), Err(DATA), "{trial}");
+    }
+    for choice in [json!(null), json!(false), json!("true")] {
+        let mut changed = recorded["query"].clone();
+        changed["trial"] = choice.clone();
+        assert_eq!(decode_new_sale_query(&changed), Err(DATA), "{choice}");
     }
 }

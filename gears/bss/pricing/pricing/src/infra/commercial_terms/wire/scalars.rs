@@ -58,6 +58,10 @@ pub(super) mod integer {
         Ok(v)
     }
 }
+/// An [`integer`] count of which zero is none at all, so a stored zero is corrupt.
+pub(super) fn positive<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    integer::deserialize::<std::num::NonZeroU32, _>(d).map(std::num::NonZeroU32::get)
+}
 pub(super) mod digest {
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
     pub fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
@@ -109,6 +113,21 @@ pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+/// A choice written only when it is made (D-570): the member is `true`, and an unmade choice is an
+/// absent member. An explicit `false` is a second spelling of the absent one, so it is refused.
+pub(super) mod chosen {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+    pub fn serialize<S: Serializer>(v: &bool, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(*v)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        if bool::deserialize(d)? {
+            Ok(true)
+        } else {
+            Err(D::Error::custom("an unmade choice is an absent member"))
+        }
+    }
 }
 pub(super) mod uuid {
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};

@@ -87,6 +87,8 @@ pub async fn insert(
         book_id: Set(m.book_id),
         state: Set(m.state),
         available_from: Set(m.available_from),
+        trial_unit: Set(m.trial_unit),
+        trial_count: Set(m.trial_count),
         pending_unit_id: Set(m.pending_unit_id),
         approved_by_unit_id: Set(m.approved_by_unit_id),
         published_at: Set(m.published_at),
@@ -251,7 +253,7 @@ pub async fn for_plan(
         .await
         .map_err(|e| driver_failure("list plan revisions".into(), e))
 }
-/// Change a draft's content (book, availability) at the version the caller read, only while it is
+/// Change a draft's content (book, availability, trial) at the version the caller read, only while it is
 /// an unlocked draft.
 /// # Errors
 /// `BOOK_NOT_FOUND` for a book outside the tenant; `STALE_REVISION` for a lost version, a locked
@@ -267,6 +269,8 @@ pub async fn update_draft(
         .scope_with(scope)
         .col_expr(e::Column::BookId, Expr::value(m.book_id))
         .col_expr(e::Column::AvailableFrom, Expr::value(m.available_from))
+        .col_expr(e::Column::TrialUnit, Expr::value(m.trial_unit))
+        .col_expr(e::Column::TrialCount, Expr::value(m.trial_count))
         .col_expr(e::Column::UpdatedAt, Expr::value(m.updated_at))
         .col_expr(e::Column::Version, Expr::col(e::Column::Version).add(1_i64))
         .filter(unlocked_draft(m.tenant_id, m.id, m.version))

@@ -105,7 +105,7 @@ pub(super) fn routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("bss_pricing.copy_plan_revision")
         .summary("Copy the published revision")
         .description(
-            "Copies the plan's published revision (book, sale date and items) into a new draft \
+            "Copies the plan's published revision (book, sale date, trial and items) into a new draft \
              revision and attaches each copied item's SKU reference; a scheduled revision whose \
              date has come is switched first, so the copy is of the revision in effect (D-451). \
              Refusals: 404 for an unknown plan; 409 REVISION_DRAFT_EXISTS while a draft or \
@@ -133,7 +133,7 @@ pub(super) fn routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .description(
             "Creates a new plan with its own code and name whose draft revision 1 copies the \
              source's published revision (the one in effect: a scheduled revision whose date has \
-             come is switched first, D-451): its book, its items and its sale date, without \
+             come is switched first, D-451): its book, its items, its trial and its sale date, without \
              anything of its approval. An available_from in the body overrides the sale date, \
              and null clears it (D-463). The caller also needs price_book read on the source's \
              book (D-456). The code is at most 64 characters and the name 200 (D-457), and the \
@@ -161,7 +161,8 @@ pub(super) fn routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("bss_pricing.get_plan_revision")
         .summary("Read a plan revision")
         .description(
-            "Returns one plan revision with its items and its state as it reads today (D-447), \
+            "Returns one plan revision with its items, the free trial it offers (D-570) and its \
+             state as it reads today (D-447), \
              when it was submitted and approved (D-461), its vote progress while pending (D-462) \
              and, beside those, its sale_date, one entry summary per distinct entry its items \
              name and, while it is draft or pending, carried_sku_ids (D-480). Each summary's \
@@ -191,14 +192,19 @@ pub(super) fn routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("bss_pricing.patch_plan_revision")
         .summary("Change a draft revision")
         .description(
-            "Changes a draft revision's book or its sale date, by its author at the version the \
-             author read (If-Match). A new book remaps each item to the new book's entry of the \
+            "Changes a draft revision's book, its sale date or its free trial, by its author at \
+             the version the author read (If-Match). trial is the length of the free trial the \
+             revision offers, a unit and a count: 1 to 365 day or 1 to 72 hour. Omitted keeps the \
+             draft's trial and null removes it. A sale has the trial only when its buyer takes it: \
+             then everything on the plan costs zero until the trial ends (D-570). An item charged \
+             once cannot be published beside a trial: the draft takes both, and its checks show \
+             TRIAL_ONE_TIME_ITEM. A new book remaps each item to the new book's entry of the \
              same SKU, charge kind, period, model and policy digest with an equal dimension key \
              (D-502), and an item with no such entry keeps \
              its own, so its checks show ITEM_BOOK_FOREIGN; book_id omitted or null leaves the \
              book unchanged. A named book needs the caller's price_book read on it (D-456). \
              Refusals: 400 \
-             DATE_INVALID; 403 NOT_DRAFT_AUTHOR; 404; 409 REVISION_NOT_DRAFT or STALE_REVISION; \
+             DATE_INVALID, TRIAL_UNIT_INVALID or TRIAL_COUNT_INVALID; 403 NOT_DRAFT_AUTHOR; 404; 409 REVISION_NOT_DRAFT or STALE_REVISION; \
              403 PRICE_BOOK_READ_REQUIRED for a book the caller may not read; 503 when that grant \
              cannot be judged.",
         )
@@ -693,7 +699,9 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
              ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512), and an item \
              priced per_unit whose recurring or one-time SKU has no unit keeps ITEM_SKU_UNIT_MISSING \
              red (D-565). A unit that a SKU change gives from a later date turns that row green at \
-             once, while a sale dated before it is still refused. Submit, the \
+             once, while a sale dated before it is still refused. While the revision offers a free \
+             trial the list also has TRIAL_ONE_TIME_ITEM, red for each item charged once (D-570). \
+             Submit, the \
              scheduled apply and publish refuse the revision while any row is red. Refusals: 404 \
              for a revision the tenant does not hold; Products' own refusal; 503 \
              REGISTRY_UNAVAILABLE.",
