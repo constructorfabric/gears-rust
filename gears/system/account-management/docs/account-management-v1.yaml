@@ -304,10 +304,11 @@ paths:
       summary: List users provisioned in a tenant
       description: |
         Lists users provisioned in the tenant via the configured IdP plugin.
-        There is no per-user GET. A point lookup is
-        `?$filter=id eq <uuid>&limit=1`, which is an authoritative existence
-        check — the page contains at most one element and an empty page is the
-        canonical "user absent" signal (no 404). AM persists no local user
+        A point lookup is `?$filter=id eq <uuid>&limit=1`, which is an
+        authoritative existence check — the page contains at most one element
+        and an empty page is the canonical "user absent" signal (no 404).
+        `GET /tenants/{tenant_id}/users/{user_id}` runs the same lookup and
+        answers 404 instead of an empty page. AM persists no local user
         state; every read is a pass-through to the IdP.
 
         With `id eq` the caller MUST supply `limit=1` and MUST NOT supply a
@@ -359,6 +360,27 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
       - $ref: '#/components/parameters/UserId'
+    get:
+      operationId: getTenantUser
+      tags: [users]
+      summary: Get a tenant user
+      description: |
+        Reads one user of the tenant via the configured IdP plugin: the same
+        lookup as `GET /tenants/{tenant_id}/users?$filter=id eq <uuid>&limit=1`,
+        but a user the IdP does not report is 404 (`code=not_found`) instead
+        of an empty page. AM persists no local user state; the read is a
+        pass-through to the IdP. Unsupported by a legacy provider surfaces as
+        `code=idp_unsupported_operation` (501); IdP transport failure as
+        `code=idp_unavailable` (503).
+      responses:
+        '200':
+          description: Tenant user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        default:
+          $ref: '#/components/responses/Problem'
     patch:
       operationId: updateTenantUser
       tags: [users]

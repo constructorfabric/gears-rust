@@ -816,11 +816,7 @@ impl AccountManagementClient for RecordingAm {
     ) -> Result<am::Tenant, CanonicalError> {
         not_called()
     }
-    async fn delete_tenant(
-        &self,
-        _: &SecurityContext,
-        _: Uuid,
-    ) -> Result<am::Tenant, CanonicalError> {
+    async fn delete_tenant(&self, _: &SecurityContext, _: Uuid) -> Result<(), CanonicalError> {
         not_called()
     }
     async fn create_user(
@@ -878,8 +874,7 @@ impl AccountManagementClient for RecordingAm {
         &self,
         _: &SecurityContext,
         _: Uuid,
-        _: String,
-        _: Vec<String>,
+        _: am::CreateServiceAccountRequest,
     ) -> Result<am::IdpServiceAccountCredentials, CanonicalError> {
         not_called()
     }
@@ -887,7 +882,7 @@ impl AccountManagementClient for RecordingAm {
         &self,
         _: &SecurityContext,
         _: Uuid,
-    ) -> Result<Vec<am::IdpServiceAccountSummary>, CanonicalError> {
+    ) -> Result<am::ServiceAccountList, CanonicalError> {
         not_called()
     }
     async fn rotate_service_account_secret(
@@ -919,7 +914,7 @@ impl AccountManagementClient for RecordingAm {
         _: &SecurityContext,
         _: Uuid,
         _: gts::GtsTypeId,
-    ) -> Result<Option<am::MetadataEntry>, CanonicalError> {
+    ) -> Result<am::ResolvedMetadata, CanonicalError> {
         not_called()
     }
     async fn list_metadata(
@@ -934,7 +929,8 @@ impl AccountManagementClient for RecordingAm {
         &self,
         _: &SecurityContext,
         _: Uuid,
-        _: am::UpsertMetadataRequest,
+        _: gts::GtsTypeId,
+        _: serde_json::Value,
     ) -> Result<am::MetadataEntry, CanonicalError> {
         not_called()
     }

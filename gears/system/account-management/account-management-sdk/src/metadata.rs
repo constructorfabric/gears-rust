@@ -1,7 +1,7 @@
 //! Tenant Metadata SDK contract — wire-shape types only.
 //!
 //! The SDK ships the JSON-serialisable shapes that cross the
-//! [`crate::AccountManagementClient`] trait boundary; validation of
+//! [`crate::AccountManagementApi`] contract boundary; validation of
 //! the chained `type_id` string (root-segment check, schema-shape
 //! check, GTS-syntax validation) lives **inside** the AM impl crate
 //! and surfaces as [`AccountManagementError::InvalidArgument`](crate::AccountManagementError::InvalidArgument) at the boundary.
@@ -15,13 +15,19 @@
 //!   reads. `value` is the opaque GTS-validated payload, kept as
 //!   [`serde_json::Value`] so downstream consumers do not need a typed
 //!   schema dependency. `updated_at` is wire-serialised as RFC 3339.
-//! * [`UpsertMetadataRequest`] — request body for the upsert flow.
-//!   Validation (`type_id` chain shape, non-null `value`) happens
-//!   server-side; the SDK type is a plain JSON shape.
+//! * [`ResolvedMetadata`] — result of the inheritance-aware
+//!   [`crate::AccountManagementApi::resolve_metadata`] walk.
 //! * [`MetadataEntryQuery`] / [`MetadataEntryFilterField`] — `OData`
 //!   filter / orderby column declaration used by both the AM repo
 //!   layer (`paginate_odata`) and type-safe SDK consumers building
 //!   `$filter` predicates.
+//!
+//! These are also the REST wire shapes of the metadata routes, so the
+//! generated REST client reads the route bodies into them unchanged. The
+//! upsert payload is the bare JSON value (the route's body), so it has no
+//! request type of its own. The row version AM keeps for optimistic
+//! locking is not part of this contract: the REST routes carry neither the
+//! version nor an expected-version precondition.
 //!
 //! # Why `GtsTypeId` on the SDK boundary (no AM-local newtype)
 //!
@@ -74,16 +80,6 @@ pub struct MetadataEntry {
     /// Last-mutation timestamp.
     #[serde(with = "rfc3339")]
     pub updated_at: OffsetDateTime,
-    /// Monotonic version for the optimistic-lock contract. New rows
-    /// start at `1`; every successful
-    /// [`crate::AccountManagementClient::upsert_metadata`] bumps it
-    /// (`current + 1`). Callers MAY pass this value back via
-    /// [`UpsertMetadataRequest::expected_version`] to opt into
-    /// version-checked writes — a stale version surfaces as
-    /// `MetadataVersionMismatch` (HTTP 409). `None`-valued
-    /// `expected_version` retains the prior last-write-wins
-    /// semantics.
-    pub version: i64,
 }
 
 impl MetadataEntry {
@@ -91,84 +87,56 @@ impl MetadataEntry {
     /// requires consumers to use this constructor (or struct-update
     /// syntax) so future field additions stay SemVer-safe.
     #[must_use]
-    pub const fn new(
-        type_id: GtsTypeId,
-        value: Value,
-        updated_at: OffsetDateTime,
-        version: i64,
-    ) -> Self {
+    pub const fn new(type_id: GtsTypeId, value: Value, updated_at: OffsetDateTime) -> Self {
         Self {
             type_id,
             value,
             updated_at,
-            version,
         }
     }
 }
 
-/// Request shape for `PUT /tenants/{tenant_id}/metadata/{type_id}`.
+/// Effective metadata of a tenant for one schema, as resolved by
+/// [`crate::AccountManagementApi::resolve_metadata`].
 ///
-/// The SDK side does **no** validation: `type_id` chain-shape is
-/// checked by AM impl on entry, and `value` non-null + GTS-schema
-/// validation runs there too. Failures surface as
-/// [`AccountManagementError::InvalidArgument`](crate::AccountManagementError::InvalidArgument).
+/// `resolved == false` (and no `value`) is the legitimate "no value
+/// anywhere in the chain" outcome: an `OverrideOnly` schema with no direct
+/// row, a `self_managed` barrier, or a walk that reached the root without a
+/// hit. It is distinct from the `NotFound` that
+/// [`crate::AccountManagementApi::get_metadata`] raises for a missing
+/// direct row. The serialized form is the body of
+/// `GET /account-management/v1/tenants/{tenant_id}/metadata/{type_id}/resolved`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct UpsertMetadataRequest {
-    /// Chained `gts.cf.core.am.tenant_metadata.v1~vendor.app.foo.v1~`
-    /// id. Typed via [`GtsTypeId`] (platform-standard marker); the
-    /// chain-shape / namespace-root validation runs server-side and
-    /// surfaces as [`AccountManagementError::InvalidArgument`](crate::AccountManagementError::InvalidArgument) on failure. The
-    /// JSON wire shape stays a plain string.
+pub struct ResolvedMetadata {
+    /// The tenant the walk started from (echoed from the request).
+    pub tenant_id: Uuid,
+    /// The requested chained schema id (echoed from the request).
     pub type_id: GtsTypeId,
-    /// Payload to upsert. Must be non-null and conform to the
-    /// registered JSON Schema; both checks run server-side.
-    pub value: Value,
-    /// Optimistic-lock precondition. **Opt-in** — `None` retains the
-    /// last-write-wins behaviour; `Some(v)` requires the
-    /// stored row's [`MetadataEntry::version`] to equal `v`, and
-    /// surfaces [`AccountManagementError::Aborted`](crate::AccountManagementError::Aborted)
-    /// (HTTP 409, `reason = "METADATA_VERSION_MISMATCH"`) when the
-    /// stored version drifted between the caller's read and write.
-    ///
-    /// Convention for a new entry: the row doesn't exist yet, so the
-    /// "current version" is conceptually `0` — passing
-    /// `Some(0)` enforces "only create, don't update" semantics, and
-    /// `Some(v > 0)` against a missing row surfaces a mismatch
-    /// (caller expected an existing row).
+    /// Whether a value was found on the tenant or an ancestor.
+    pub resolved: bool,
+    /// The effective payload; present exactly when `resolved` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_version: Option<i64>,
+    pub value: Option<Value>,
 }
 
-impl UpsertMetadataRequest {
-    /// Build a request with the two required fields and no version
-    /// precondition (`expected_version = None`) — last-write-wins
-    /// semantics.
+impl ResolvedMetadata {
+    /// Build a resolution result; `resolved` follows from `value`.
     #[must_use]
-    pub const fn new(type_id: GtsTypeId, value: Value) -> Self {
+    pub fn new(tenant_id: Uuid, type_id: GtsTypeId, value: Option<Value>) -> Self {
         Self {
+            tenant_id,
             type_id,
+            resolved: value.is_some(),
             value,
-            expected_version: None,
         }
-    }
-
-    /// Builder: attach an optimistic-lock precondition. The write
-    /// succeeds only if the stored row's `version` equals `v`; a
-    /// drift surfaces as
-    /// [`AccountManagementError::Aborted`](crate::AccountManagementError::Aborted)
-    /// (`reason = "METADATA_VERSION_MISMATCH"`).
-    #[must_use]
-    pub const fn with_expected_version(mut self, v: i64) -> Self {
-        self.expected_version = Some(v);
-        self
     }
 }
 
 /// Drives [`ODataFilterable`] derive. Never constructed (struct +
 /// `dead_code` allow). Exposes `updated_at` + `schema_uuid`; chained
 /// `type_id` is not filterable — exact lookups go through
-/// [`crate::AccountManagementClient::get_metadata`].
+/// [`crate::AccountManagementApi::get_metadata`].
 #[derive(ODataFilterable)]
 #[allow(dead_code)]
 pub struct MetadataEntryQuery {

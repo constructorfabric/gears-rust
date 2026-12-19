@@ -787,6 +787,32 @@ mod no_seed_startup_tests {
             .init(&account_management_ctx)
             .await
             .expect("AM init without a YAML root seed");
+
+        // `init` wires the provided contract through the
+        // `#[toolkit::provides]`-generated `wire_account_management_api`
+        // (contract IR validation, wiring config, local factory): with no
+        // wiring config the hub serves the local client, under the contract
+        // and under its alias, as one entry.
+        let api = hub
+            .get::<dyn account_management_sdk::AccountManagementApi>()
+            .expect("AccountManagementApi is wired");
+        let alias = hub
+            .get::<dyn account_management_sdk::AccountManagementClient>()
+            .expect("the alias resolves the same entry");
+        assert!(Arc::ptr_eq(&api, &alias), "one registration, two names");
+        let stranger = toolkit_security::SecurityContext::builder()
+            .subject_id(uuid::Uuid::now_v7())
+            .subject_tenant_id(uuid::Uuid::now_v7())
+            .build()
+            .expect("caller");
+        let err = api
+            .get_tenant(&stranger, uuid::Uuid::now_v7())
+            .await
+            .expect_err("no such tenant");
+        assert!(
+            matches!(err, CanonicalError::NotFound { .. }),
+            "the local service answered, got {err:?}"
+        );
         let runtime_root = runtime_root.expect("admitted root type");
         assert_eq!(runtime_root.type_id.as_ref(), ROOT_TENANT_TYPE);
         assert_eq!(

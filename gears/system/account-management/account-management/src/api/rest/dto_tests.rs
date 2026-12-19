@@ -21,9 +21,7 @@ use time::macros::datetime;
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
-use account_management_sdk::{
-    IdpUser, MetadataEntry, Tenant, TenantAncestor, TenantId, TenantNode, TenantStatus,
-};
+use account_management_sdk::{IdpUser, Tenant, TenantAncestor, TenantId, TenantNode, TenantStatus};
 use gts::GtsTypeId;
 
 use toolkit_security::SecurityContext;
@@ -52,7 +50,7 @@ fn sample_updated() -> OffsetDateTime {
 
 #[test]
 fn entry_dto_round_trip_carries_path_tenant_and_sdk_projection() {
-    let entry = MetadataEntry::new(
+    let entry = crate::domain::metadata::MetadataRecord::new(
         GtsTypeId::new(sample_schema()),
         json!({"primary": "blue"}),
         sample_updated(),
@@ -75,7 +73,7 @@ fn entry_dto_round_trip_carries_path_tenant_and_sdk_projection() {
 
 #[test]
 fn entry_dto_carries_arbitrary_json_payload() {
-    let entry = MetadataEntry::new(
+    let entry = crate::domain::metadata::MetadataRecord::new(
         GtsTypeId::new(sample_schema()),
         json!([1, 2, 3]),
         sample_updated(),
@@ -132,7 +130,7 @@ fn put_dto_is_transparent_over_the_value_payload() {
 
 #[test]
 fn resolved_dto_some_carries_value_and_resolved_true() {
-    let entry = MetadataEntry::new(
+    let entry = crate::domain::metadata::MetadataRecord::new(
         GtsTypeId::new(sample_schema()),
         json!({"foo": "bar"}),
         sample_updated(),
@@ -588,11 +586,15 @@ fn tenant_create_request_required_fields_only_deserialise() {
     assert_eq!(request.name, "acme corp");
     assert!(!request.self_managed);
     assert!(request.provisioning_metadata.is_none());
-    // Child id is server-allocated (`Uuid::new_v4`); pin that it is
-    // not nil and not the parent id so a future refactor cannot
-    // accidentally echo a wire-side identifier.
-    assert!(!request.child_id.is_nil());
-    assert_ne!(request.child_id, request.parent_id);
+    // The child id is not part of the request: the handler allocates it
+    // (`CreateTenantInput::from_request`). The SDK request serializes back
+    // to exactly the wire body, so the generated REST client sends what
+    // this DTO accepts.
+    let echoed = serde_json::to_value(&request).expect("serialize");
+    assert_eq!(echoed.get("child_id"), None);
+    let reparsed: TenantCreateRequestDto =
+        serde_json::from_value(echoed).expect("the SDK request is a valid wire body");
+    assert_eq!(reparsed.parent_id, request.parent_id);
 }
 
 #[test]

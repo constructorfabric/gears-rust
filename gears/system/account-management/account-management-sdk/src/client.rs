@@ -1,22 +1,38 @@
-//! Public inter-gear client trait for the Account Management gear.
+//! Public inter-gear contract of the Account Management gear.
 //!
-//! [`AccountManagementClient`] is the single seam other gears and
-//! plugins call into to drive AM's tenant, user, service-account, and
-//! metadata surfaces. Consumers obtain it from `ClientHub`:
+//! [`AccountManagementApi`] is the single seam other gears and plugins
+//! call into to drive AM's tenant, user, service-account, and metadata
+//! surfaces. It is a `#[toolkit::contract]`: the same trait serves
+//! in-process consumption (the gear registers a local implementation in
+//! `ClientHub`) and out-of-process consumption (the REST client generated
+//! from the [`rest`](crate::rest) projection). A consumer never branches on
+//! the binding mode. Consumers obtain it from `ClientHub`:
 //!
 //! ```ignore
-//! let client = ctx.client_hub().get::<dyn AccountManagementClient>()?;
+//! let client = ctx.client_hub().get::<dyn AccountManagementApi>()?;
 //! let tenant = client.get_tenant(&sec_ctx, tenant_id).await?;
 //! ```
 //!
+//! [`AccountManagementClient`] is the former name of the trait, kept as an
+//! alias: `get::<dyn AccountManagementClient>()` resolves the same entry.
+//!
+//! # Authentication plane
+//!
+//! Every method is **tenant plane** (`cpt-cf-adr-two-plane-auth`): it runs
+//! under the caller's [`SecurityContext`] and AM's PEP authorizes that
+//! caller. Over REST the generated client forwards the context's bearer
+//! token and AM rebuilds the caller from it, so a context without a bearer
+//! (a system actor built in code) reaches AM unauthenticated and the call
+//! fails with `Unauthenticated`. AM has no platform-plane contract.
+//!
 //! # Uniform `SecurityContext` posture
 //!
-//! Every public method on this trait takes a [`SecurityContext`]; the
+//! Every public method on this contract takes a [`SecurityContext`]; the
 //! impl-side service layer compiles the caller-supplied context into
 //! an [`AccessScope`] via `PolicyEnforcer::access_scope_with` and
 //! forwards that scope through the storage seam. Callers never
 //! construct an `AccessScope` directly. This is the same posture
-//! [`resource_group_sdk::ResourceGroupClient`] uses on every method;
+//! `resource_group_sdk::ResourceGroupApi` uses on every method;
 //! both SDKs avoid leaking PDP-output shapes through their public
 //! contract.
 //!
@@ -25,12 +41,12 @@
 //! `request_conversion` / `cancel` / `reject` / `approve` /
 //! `list_inbound_for_parent` / `list_own_for_tenant` live on
 //! `ConversionService` in the impl crate but are not yet plumbed
-//! through this trait — their DTOs
+//! through this contract — their DTOs
 //! (`ConversionRequest`, `ConversionCaller`, `ConversionStatus`,
 //! `TargetMode`, `ListConversionsQuery`, …) have not been hoisted
 //! into the SDK yet, and inter-gear Rust consumers of the
 //! conversion lifecycle do not exist outside the (future) REST
-//! handler. They will join `AccountManagementClient` once the
+//! handler. They will join [`AccountManagementApi`] once the
 //! conversion DTO move lands. Until then the REST handler depends on
 //! the impl crate directly for conversion endpoints.
 //!
@@ -52,43 +68,54 @@
 //! ancestor chain honouring `self_managed` barriers and
 //! `OverrideOnly` policy (returns `None` on a legitimate miss).
 
-use async_trait::async_trait;
 use gts::GtsTypeId;
+use serde_json::Value;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use toolkit_canonical_errors::CanonicalError;
 
-use crate::idp_service_account::{IdpServiceAccountCredentials, IdpServiceAccountSummary};
+use crate::idp_service_account::{
+    CreateServiceAccountRequest, IdpServiceAccountCredentials, ServiceAccountList,
+};
 use crate::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
-use crate::metadata::{MetadataEntry, UpsertMetadataRequest};
+use crate::metadata::{MetadataEntry, ResolvedMetadata};
 use crate::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 
-/// Public inter-gear client trait for the Account Management gear.
+/// Former name of [`AccountManagementApi`], kept so existing callers compile.
 ///
-/// See the gear docstring for the uniform `SecurityContext`
-/// posture and the deferred-surface notes (conversion).
+/// `ClientHub` keys by the trait, so `get::<dyn AccountManagementClient>()`
+/// and `get::<dyn AccountManagementApi>()` resolve the same registration.
+pub use self::AccountManagementApi as AccountManagementClient;
+
+/// Contract of the Account Management gear, authorized as the caller.
+///
+/// See the module docs for the authentication plane, the uniform
+/// `SecurityContext` posture and the deferred-surface notes (conversion).
 ///
 /// # Error envelope
 ///
 /// Per [ADR 0005][adr] every fallible method returns
 /// `Result<_, CanonicalError>`. The single authoritative AIP-193 ladder
 /// (`From<DomainError> for CanonicalError`) lives in the impl crate's
-/// `infra::sdk_error_mapping`; this trait surfaces that envelope
-/// unchanged. Consumers may propagate it, or opt into the typed
+/// `infra::sdk_error_mapping`; this contract surfaces that envelope
+/// unchanged, in process and over REST alike (the REST route renders it as
+/// an RFC 9457 problem and the generated client restores the same
+/// variant). Consumers may propagate it, or opt into the typed
 /// [`AccountManagementError`](crate::AccountManagementError) projection
 /// (`From<CanonicalError>`) for flat dispatch — see its gear docs for
 /// the dispatch table and the three integration patterns.
 ///
 /// [adr]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
-#[async_trait]
-pub trait AccountManagementClient: Send + Sync + 'static {
+#[toolkit::contract(gear = "account-management", version = "v1")]
+pub trait AccountManagementApi: Send + Sync {
     // -----------------------------------------------------------------
     // Tenant CRUD — PEP-gated inside the impl by `TenantService::authorize`
     // -----------------------------------------------------------------
 
-    /// Create a child tenant under `input.parent_id`. Implements the
+    /// Create a child tenant under `input.parent_id`; AM allocates the new
+    /// tenant's id and returns it on the [`Tenant`]. Implements the
     /// three-step create-tenant saga (insert provisioning row -> `IdP`
     /// `provision_tenant` -> activation finalisation) with full
     /// compensation on each branch failure. Names are trimmed and checked via
@@ -105,6 +132,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   reports the operation as unsupported.
     /// * `ServiceUnavailable` (HTTP 503) -- `IdP` transport failure;
     ///   the saga compensates the local provisioning row.
+    #[idempotency(NonIdempotentWrite)]
     async fn create_tenant(
         &self,
         ctx: &SecurityContext,
@@ -126,10 +154,15 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `NotFound` (HTTP 404) -- tenant does not exist, is
     ///   `Provisioning`, or sits outside the caller's PDP-compiled
     ///   subtree.
-    async fn get_tenant(&self, ctx: &SecurityContext, id: Uuid) -> Result<Tenant, CanonicalError>;
+    #[idempotency(SafeRead)]
+    async fn get_tenant(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<Tenant, CanonicalError>;
 
-    /// List direct children of `parent_id`. The listing is
-    /// **direct-only** (`WHERE tenants.parent_id = :parent_id`) — full
+    /// List direct children of `tenant_id`. The listing is
+    /// **direct-only** (`WHERE tenants.parent_id = :tenant_id`) — full
     /// subtree walks go through the tenant-closure layer, not this
     /// surface. The PDP-compiled scope clamps the result to the
     /// caller's subtree; self-managed children sitting behind a
@@ -159,10 +192,11 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   [`crate::TenantInfoQuery`], or cursor token rejected by the
     ///   [`toolkit_odata::CursorV1`] validator (filter-hash mismatch,
     ///   truncated token, order-mismatch).
+    #[idempotency(SafeRead)]
     async fn list_children(
         &self,
         ctx: &SecurityContext,
-        parent_id: Uuid,
+        tenant_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<Tenant>, CanonicalError>;
 
@@ -183,14 +217,15 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   failure under [`UpdateTenantRequest::validate`] after trimming.
     /// * `FailedPrecondition` (HTTP 400) -- target tenant is in
     ///   `Deleted` status (read-only during retention).
+    #[idempotency(IdempotentWrite)]
     async fn update_tenant(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        tenant_id: Uuid,
         patch: UpdateTenantRequest,
     ) -> Result<Tenant, CanonicalError>;
 
-    /// Transition `id` from `Active` to `Suspended`. Calling on an
+    /// Transition `tenant_id` from `Active` to `Suspended`. Calling on an
     /// already-`Suspended` tenant is an idempotent no-op and returns
     /// the same tenant projection. `Deleted` tenants are rejected as
     /// `FailedPrecondition` (lifecycle is terminal during retention).
@@ -200,13 +235,14 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` / `NotFound` -- see [`Self::get_tenant`].
     /// * `FailedPrecondition` (HTTP 400) -- target tenant is in
     ///   `Deleted` status.
+    #[idempotency(IdempotentWrite)]
     async fn suspend_tenant(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        tenant_id: Uuid,
     ) -> Result<Tenant, CanonicalError>;
 
-    /// Transition `id` from `Suspended` back to `Active`. Calling on
+    /// Transition `tenant_id` from `Suspended` back to `Active`. Calling on
     /// an already-`Active` tenant is an idempotent no-op. `Deleted`
     /// tenants are rejected as `FailedPrecondition`.
     ///
@@ -215,10 +251,11 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` / `NotFound` -- see [`Self::get_tenant`].
     /// * `FailedPrecondition` (HTTP 400) -- target tenant is in
     ///   `Deleted` status.
+    #[idempotency(IdempotentWrite)]
     async fn unsuspend_tenant(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        tenant_id: Uuid,
     ) -> Result<Tenant, CanonicalError>;
 
     /// Schedule a soft-delete of `tenant_id`. The tenant transitions
@@ -228,10 +265,10 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// the `IdP`-side deprovision + hard-delete asynchronously.
     ///
     /// **Idempotent**. Calling on a tenant that is already in
-    /// `Deleted` status returns the existing tombstone (with the
-    /// original `deleted_at`) without re-dispatching the preflight
-    /// checks, the resource-group probe, or the DB write — the
-    /// retention timer is not restarted.
+    /// `Deleted` status succeeds again without re-dispatching the
+    /// preflight checks, the resource-group probe, or the DB write — the
+    /// retention timer is not restarted. Read the tombstone (with its
+    /// `deleted_at`) through [`Self::get_tenant`].
     ///
     /// Refuses the root tenant, tenants with non-deleted children,
     /// and tenants with active resource-group memberships.
@@ -241,11 +278,12 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` / `NotFound` -- see [`Self::get_tenant`].
     /// * `FailedPrecondition` (HTTP 400) -- tenant has children OR
     ///   active resource references OR is the platform root.
+    #[idempotency(IdempotentWrite)]
     async fn delete_tenant(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<Tenant, CanonicalError>;
+    ) -> Result<(), CanonicalError>;
 
     // -----------------------------------------------------------------
     // IdpUser CRUD — PEP-gated inside the impl by `UserService::authorize`
@@ -271,6 +309,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `Unimplemented` (HTTP 501) -- `IdP` plugin declined the
     ///   operation.
     /// * `ServiceUnavailable` (HTTP 503) -- mandatory tenant-type/DB resolution or `IdP` transport failure.
+    #[idempotency(NonIdempotentWrite)]
     async fn create_user(
         &self,
         ctx: &SecurityContext,
@@ -297,6 +336,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///
     /// * `PermissionDenied` / `NotFound` -- as on [`Self::create_user`].
     /// * All other categories surfaced by [`Self::list_users`].
+    #[idempotency(SafeRead)]
     async fn get_user(
         &self,
         ctx: &SecurityContext,
@@ -323,6 +363,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   contract violated, or `IdP` plugin rejected the request.
     /// * `Unimplemented` / `ServiceUnavailable` -- as on
     ///   [`Self::create_user`].
+    #[idempotency(SafeRead)]
     async fn list_users(
         &self,
         ctx: &SecurityContext,
@@ -345,6 +386,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `InvalidArgument` -- tenant inactive.
     /// * `ServiceUnavailable` / `Unimplemented` -- as on
     ///   [`Self::create_user`].
+    #[idempotency(IdempotentWrite)]
     async fn delete_user(
         &self,
         ctx: &SecurityContext,
@@ -381,6 +423,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `Unimplemented` (HTTP 501) -- `IdP` plugin does not support
     ///   user updates.
     /// * `ServiceUnavailable` (HTTP 503) -- mandatory tenant-type/DB resolution or `IdP` transport failure.
+    #[idempotency(IdempotentWrite)]
     async fn update_user(
         &self,
         ctx: &SecurityContext,
@@ -410,27 +453,29 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   calling [`Self::list_service_accounts`] rather than blindly retrying.
     /// * `Unimplemented` — the configured `IdP` does not support service accounts.
     /// * `ServiceUnavailable` — a clean provider or platform dependency failure.
+    #[idempotency(NonIdempotentWrite)]
     async fn create_service_account(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-        name: String,
-        scopes: Vec<String>,
+        request: CreateServiceAccountRequest,
     ) -> Result<IdpServiceAccountCredentials, CanonicalError>;
 
     /// List every service account owned by `tenant_id`. The entries never
     /// contain credentials; `name` is the correlation key for reconciling an
-    /// ambiguous create.
+    /// ambiguous create. Unpaginated by contract.
+    #[idempotency(SafeRead)]
     async fn list_service_accounts(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<Vec<IdpServiceAccountSummary>, CanonicalError>;
+    ) -> Result<ServiceAccountList, CanonicalError>;
 
     /// Generate and return a new secret for the tenant-owned `client_id`.
     /// The old secret is invalid after a successful return. An absent or
     /// foreign account returns `NotFound`; an uncertain mutation returns
     /// `Aborted` and must not be blindly retried.
+    #[idempotency(NonIdempotentWrite)]
     async fn rotate_service_account_secret(
         &self,
         ctx: &SecurityContext,
@@ -442,6 +487,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// success, making repeated revocation idempotent. Tenant absence still
     /// returns `NotFound`, and an uncertain provider mutation returns
     /// `Aborted` rather than simulated success.
+    #[idempotency(IdempotentWrite)]
     async fn revoke_service_account(
         &self,
         ctx: &SecurityContext,
@@ -471,6 +517,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `FailedPrecondition` (HTTP 400) — tenant is not `Active`.
     /// * `ServiceUnavailable` (HTTP 503) — types-registry transport
     ///   failure on the schema-existence gate.
+    #[idempotency(SafeRead)]
     async fn get_metadata(
         &self,
         ctx: &SecurityContext,
@@ -489,9 +536,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// 4. Walk up ancestors; `self_managed` ancestor terminates the
     ///    walk; suspended ancestors are skipped without reading.
     ///
-    /// `Ok(None)` is a legitimate "no value anywhere in the chain"
-    /// success, distinct from the `NotFound` raised by
-    /// [`Self::get_metadata`].
+    /// A [`ResolvedMetadata`] with `resolved == false` is a legitimate
+    /// "no value anywhere in the chain" success, distinct from the
+    /// `NotFound` raised by [`Self::get_metadata`].
     ///
     /// # Errors
     ///
@@ -499,12 +546,13 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   as on [`Self::get_metadata`].
     /// * `NotFound` (HTTP 404) — tenant does not exist OR schema is
     ///   not registered.
+    #[idempotency(SafeRead)]
     async fn resolve_metadata(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
         type_id: GtsTypeId,
-    ) -> Result<Option<MetadataEntry>, CanonicalError>;
+    ) -> Result<ResolvedMetadata, CanonicalError>;
 
     /// List metadata entries attached directly to `tenant_id`,
     /// filtered + paginated via the supplied [`ODataQuery`]. The
@@ -521,6 +569,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `InvalidArgument` (HTTP 400) — cursor token rejected by the
     ///   [`toolkit_odata::CursorV1`] validator (filter-hash mismatch,
     ///   truncated token, order-mismatch).
+    #[idempotency(SafeRead)]
     async fn list_metadata(
         &self,
         ctx: &SecurityContext,
@@ -528,7 +577,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         query: &ODataQuery,
     ) -> Result<Page<MetadataEntry>, CanonicalError>;
 
-    /// Upsert the metadata row at `(tenant_id, input.type_id)`.
+    /// Upsert the metadata row at `(tenant_id, type_id)` with `value`
+    /// (replace semantics; last write wins).
     /// Returns the post-write [`MetadataEntry`] — REST handlers
     /// in front of this method MAY emit HTTP 200 uniformly per
     /// RFC 7231 PUT semantics, OR distinguish 201/200 by GET-first;
@@ -545,17 +595,19 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   [`Self::get_metadata`].
     /// * `NotFound` (HTTP 404) — tenant does not exist OR schema is
     ///   not registered.
-    /// * `InvalidArgument` (HTTP 400) — `input.value` violates the
+    /// * `InvalidArgument` (HTTP 400) — `value` is `null` or violates the
     ///   registered JSON Schema.
     /// * `ServiceUnavailable` (HTTP 503) — types-registry transport
     ///   failure.
     /// * `Internal` (HTTP 500) — registered schema is not a valid
     ///   JSON Schema (catalog drift).
+    #[idempotency(IdempotentWrite)]
     async fn upsert_metadata(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-        input: UpsertMetadataRequest,
+        type_id: GtsTypeId,
+        value: Value,
     ) -> Result<MetadataEntry, CanonicalError>;
 
     /// Delete the metadata row attached **directly** to `tenant_id`
@@ -577,6 +629,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   [`Self::get_metadata`].
     /// * `NotFound` (HTTP 404) — tenant does not exist or schema is
     ///   not registered.
+    #[idempotency(IdempotentWrite)]
     async fn delete_metadata(
         &self,
         ctx: &SecurityContext,

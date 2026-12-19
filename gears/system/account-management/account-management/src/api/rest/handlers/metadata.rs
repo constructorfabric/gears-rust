@@ -12,7 +12,6 @@ use gts::GtsTypeId;
 use tracing::field::Empty;
 use uuid::Uuid;
 
-use account_management_sdk::UpsertMetadataRequest;
 use toolkit::api::canonical_prelude::*;
 use toolkit::api::odata::OData;
 use toolkit_security::SecurityContext;
@@ -21,6 +20,7 @@ use crate::api::rest::dto::{
     PutTenantMetadataDto, ResolvedTenantMetadataDto, TenantMetadataEntryDto,
 };
 use crate::api::rest::handlers::common::clamp_listing_top;
+use crate::domain::metadata::UpsertMetadataRequest;
 use crate::domain::metadata::service::MetadataService;
 
 /// `GET /account-management/v1/tenants/{tenant_id}/metadata`

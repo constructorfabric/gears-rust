@@ -517,11 +517,11 @@ graph TD
 
 ##### Why this component exists
 
-Entry point for the ToolKit lifecycle. Initializes all internal services, registers routes, runs bootstrap, and exposes `AccountManagementClient` via ClientHub.
+Entry point for the ToolKit lifecycle. Initializes all internal services, registers routes, runs bootstrap, and provides the `AccountManagementApi` contract (alias `AccountManagementClient`) via ClientHub.
 
 ##### Responsibility scope
 
-Gear lifecycle (`init()` for wiring; `lifecycle(entry = ...)` for startup bootstrap and background jobs; `CancellationToken` for graceful shutdown), REST route registration via OperationBuilder, ClientHub registration of `AccountManagementClient` implementation, database migration registration, bootstrap orchestration on first start.
+Gear lifecycle (`init()` for wiring; `lifecycle(entry = ...)` for startup bootstrap and background jobs; `CancellationToken` for graceful shutdown), REST route registration via OperationBuilder, wiring of the `AccountManagementApi` contract (local or REST client) into ClientHub, database migration registration, bootstrap orchestration on first start.
 
 ##### Responsibility boundaries
 
@@ -898,10 +898,45 @@ This interface exposes raw and resolved tenant metadata keyed by registered GTS 
 
 - [ ] `p2` - **ID**: `cpt-cf-account-management-interface-sdk-client`
 
-- **Technology**: Rust trait + ClientHub
-- **Location**: `gears/system/account-management/account-management-sdk/src/client.rs`
+- **Technology**: ToolKit contract (`#[toolkit::contract]`) with a REST projection (`#[toolkit::rest_contract]`) + ClientHub
+- **Location**: `gears/system/account-management/account-management-sdk/src/client.rs` (contract), `gears/system/account-management/account-management-sdk/src/rest.rs` (REST projection)
+- **Decisions**: `docs/arch/toolkit-oop/ADR/0002-cpt-cf-adr-rest-first-oop.md`, `docs/arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md`
 
-`AccountManagementClient` is the transport-agnostic in-process contract for gear-to-gear reads and administrative calls. It mirrors the public capability groups of the REST surface, including tenant-scoped service-account create, list, rotate-secret, and revoke, but does not supersede the OpenAPI file as the public wire contract. Consumers resolve it through the global ClientHub registration so that AM remains replaceable behind a stable capability interface; the implementation delegates service-account calls to the same `ServiceAccountService` used by REST, preserving authorization and canonical-error behavior without an HTTP loopback.
+`AccountManagementApi` (contract `account-management` v1) is the transport-agnostic contract for gear-to-gear reads and administrative calls; `AccountManagementClient` is an alias of the same trait, so both names resolve one ClientHub entry. It mirrors the public capability groups of the REST surface, including tenant-scoped service-account create, list, rotate-secret, and revoke, but does not supersede the OpenAPI file as the public wire contract. The gear provides it with `#[toolkit::provides(transports = [local, rest])]`: with no wiring configuration the ClientHub serves the in-process implementation, which delegates to the same domain services the REST handlers use, preserving authorization and canonical-error behavior without an HTTP loopback; a consumer configured for a remote AM gets the generated REST client instead.
+
+**Auth plane.** Every method is on the tenant plane: each one acts for a caller inside the tenant hierarchy, is authorized by AM's PEP against the caller, and is served by an existing public route. The REST client forwards the caller's bearer token and AM rebuilds the caller from it, so the tenant scope over REST is decided by the bearer alone. There is no platform-plane contract: AM has no unscoped read that another gear needs. `IdpPluginClient` and the tenant lifecycle hooks are plugin SPIs, not part of the contract.
+
+**Wire mapping.** The REST projection binds every method to the public route that already serves it (`#[server_manual]`), so the routes are unchanged; reads are retryable.
+
+| Method | Route |
+|---|---|
+| `create_tenant` | `POST /tenants` |
+| `get_tenant`, `update_tenant`, `delete_tenant` | `GET`, `PATCH`, `DELETE /tenants/{tenant_id}` |
+| `list_children` | `GET /tenants/{tenant_id}/children` |
+| `suspend_tenant`, `unsuspend_tenant` | `POST /tenants/{tenant_id}/suspend`, `/unsuspend` |
+| `create_user`, `list_users` | `POST`, `GET /tenants/{tenant_id}/users` |
+| `get_user`, `update_user`, `delete_user` | `GET`, `PATCH`, `DELETE /tenants/{tenant_id}/users/{user_id}` |
+| `create_service_account`, `list_service_accounts` | `POST`, `GET /tenants/{tenant_id}/service-accounts` |
+| `revoke_service_account` | `DELETE /tenants/{tenant_id}/service-accounts/{client_id}` |
+| `rotate_service_account_secret` | `POST /tenants/{tenant_id}/service-accounts/{client_id}/rotate-secret` |
+| `list_metadata` | `GET /tenants/{tenant_id}/metadata` |
+| `get_metadata`, `upsert_metadata`, `delete_metadata` | `GET`, `PUT`, `DELETE /tenants/{tenant_id}/metadata/{type_id}` |
+| `resolve_metadata` | `GET /tenants/{tenant_id}/metadata/{type_id}/resolved` |
+
+All paths are under `/account-management/v1`. `GET /tenants/{tenant_id}/users/{user_id}` was added for `get_user`; it runs the `$filter=id eq <uuid>&limit=1` lookup and answers 404 for a user the IdP does not report. To make the contract match the routes, these contract changes were made (v1 had no remote consumer):
+
+- `CreateTenantRequest` has no `child_id`: the route allocates the id and rejects unknown fields. The domain keeps the id in `CreateTenantInput`.
+- `delete_tenant` returns nothing: the route answers 204.
+- `create_service_account` takes a `CreateServiceAccountRequest` (the route body); `list_service_accounts` returns `ServiceAccountList` (the route body).
+- `MetadataEntry` has no `version` and `upsert_metadata` takes the bare value: the routes expose no version and accept no expected version. Optimistic concurrency stays in the domain (`MetadataRecord`, domain `UpsertMetadataRequest`).
+- `resolve_metadata` returns `ResolvedMetadata` (`resolved` flag plus optional value), the route body.
+
+**Listing caps.** The REST routes clamp `limit` to the deployment cap (`listing.max_top`; an absent `limit` becomes the cap) for `list_children` and `list_metadata`, and clamp the user page size to the same maximum for `list_users`. The in-process client applies the same clamps, so a listing answers the same page size whichever transport serves it.
+
+**Known gap.** A `SecurityContext` without a bearer cannot cross the process boundary: the REST client sends no credential and AM answers `Unauthenticated`. AM's internal actors and any consumer that calls AM with a system context built in code therefore work only with an in-process AM until a platform-plane credential path for them exists. In-repo callers that break once AM is wired remote and they call it with such a context:
+
+- `gears/bss/ledger/ledger/src/infra/seller_guard.rs:62` — `get_tenant` for the seller-type gate;
+- `gears/settings-service/settings-service/src/infra/actor_names.rs:85` — `list_users` for actor-name resolution.
 
 #### IdP Provider Plugin
 

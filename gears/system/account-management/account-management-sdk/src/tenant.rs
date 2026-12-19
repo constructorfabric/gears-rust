@@ -74,7 +74,16 @@ pub struct Tenant {
     /// field is best-effort. Mirrors the same `Option<String>` policy
     /// `tenant_resolver_sdk::TenantInfo` uses for cross-SDK
     /// consistency.
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Serialized as `type`; deserialization also accepts `tenant_type`,
+    /// the key the REST routes use, so the generated REST client reads
+    /// the REST tenant body into this shape without losing the type.
+    #[serde(
+        rename = "type",
+        alias = "tenant_type",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tenant_type: Option<String>,
     /// Parent tenant id. `None` for the platform root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,34 +132,34 @@ pub struct Tenant {
 /// handler, inter-gear Rust consumers) get a self-documenting
 /// contract and any generated JSON Schema annotates the field with
 /// `x-gts-type-ref: "gts.*"`. Wire shape stays a string.
+///
+/// The new tenant's id is not part of the input: AM allocates it, in
+/// process and over REST alike, so two parallel callers cannot collide on
+/// the same id. The serialized form is the body of
+/// `POST /account-management/v1/tenants`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CreateTenantRequest {
-    pub child_id: Uuid,
     pub parent_id: Uuid,
     pub name: String,
     #[serde(default)]
     pub self_managed: bool,
     pub tenant_type: GtsTypeId,
     /// Opaque provider-specific metadata forwarded to the `IdP` plugin.
+    /// Send a JSON object: the REST route refuses any other value with
+    /// `InvalidArgument`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioning_metadata: Option<Value>,
 }
 
 impl CreateTenantRequest {
-    /// Construct the input with the four required fields.
+    /// Construct the input with the three required fields.
     /// `self_managed` defaults to `false`; `provisioning_metadata`
     /// defaults to `None`. Use [`Self::with_self_managed`] and
     /// [`Self::with_provisioning_metadata`] when overriding.
     #[must_use]
-    pub fn new(
-        child_id: Uuid,
-        parent_id: Uuid,
-        name: impl Into<String>,
-        tenant_type: GtsTypeId,
-    ) -> Self {
+    pub fn new(parent_id: Uuid, name: impl Into<String>, tenant_type: GtsTypeId) -> Self {
         Self {
-            child_id,
             parent_id,
             name: name.into(),
             self_managed: false,

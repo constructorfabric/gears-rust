@@ -15,7 +15,7 @@ mod common;
 use std::sync::Arc;
 
 use account_management::AccountManagementClientImpl;
-use account_management_sdk::AccountManagementClient;
+use account_management_sdk::{AccountManagementClient, CreateServiceAccountRequest};
 use secrecy::ExposeSecret;
 use toolkit::ClientHub;
 use uuid::Uuid;
@@ -56,8 +56,7 @@ async fn client_hub_trait_object_exposes_all_service_account_operations() {
         .create_service_account(
             &ctx,
             tenant_id,
-            "ci".to_owned(),
-            vec!["platform.read".to_owned()],
+            CreateServiceAccountRequest::new("ci", vec!["platform.read".to_owned()]),
         )
         .await
         .expect("create through ClientHub");
@@ -70,7 +69,8 @@ async fn client_hub_trait_object_exposes_all_service_account_operations() {
     let listed = client
         .list_service_accounts(&ctx, tenant_id)
         .await
-        .expect("list through ClientHub");
+        .expect("list through ClientHub")
+        .service_accounts;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].client_id, client_id);
     assert_eq!(listed[0].name, "ci");
@@ -92,6 +92,7 @@ async fn client_hub_trait_object_exposes_all_service_account_operations() {
             .list_service_accounts(&ctx, tenant_id)
             .await
             .expect("list after revoke")
+            .service_accounts
             .is_empty()
     );
 }
