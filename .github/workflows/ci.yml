@@ -144,6 +144,12 @@ jobs:
               - '**/Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
+              - 'osv-scanner.toml'
+              # The three non-Rust sources the osv-scanner step of the Security
+              # job scans: a change touching only one of them must run that gate.
+              - 'testing/requirements.txt'
+              - 'testing/e2e/requirements.txt'
+              - 'examples/event-broker-expense-reports/ui/package-lock.json'
             ci:
               - '.github/workflows/**'
               - '.github/actions/**'
@@ -1371,6 +1377,23 @@ jobs:
       # Blocking gate: advisories, licenses, bans and sources.
       - name: cargo deny check
         run: make deny
+
+      # Blocking gate for the non-Rust package sources (the PyPI test toolchain and
+      # the example UI's npm lockfile): osv-scanner fails on any advisory without a
+      # disposition in osv-scanner.toml ([[IgnoredVulns]], reason + effectiveUntil).
+      # The RustSec surface is the cargo-deny step above; the decisions are recorded
+      # per docs/security/dependency-advisories.md. Self-hosted runners do not
+      # preinstall osv-scanner, so the install is not gated on the runner type.
+      - name: Install osv-scanner
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: osv-scanner@2.7.1
+
+      - name: osv-scanner (non-Rust dependency advisories)
+        run: >-
+          osv-scanner scan source --config osv-scanner.toml
+          testing/requirements.txt testing/e2e/requirements.txt
+          examples/event-broker-expense-reports/ui/package-lock.json
 
   coverage:
     name: Code Coverage (cargo-llvm-cov)

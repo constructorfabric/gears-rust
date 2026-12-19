@@ -49,6 +49,35 @@ ignore = [
   "RUSTSEC-2026-0543", # chrono unmaintained (informational, no fix). A direct dependency of 33 workspace manifests and of sqlx, sea-orm, sea-query, schemars and others, whose public APIs take and return chrono types, so it cannot be dropped by one crate at a time. Moving the workspace to `time` or `jiff` needs a tracked migration; remove once it lands.
   "RUSTSEC-2026-0555", # chrono-tz unmaintained (informational, no fix) -- follows chrono (RUSTSEC-2026-0543); used by cf-gears-toolkit-odata and transitively by cel-core and regorus. Remove with RUSTSEC-2026-0543.
   "RUSTSEC-2026-0542", # humantime unmaintained (informational, no fix) -- marked because it wraps chrono (RUSTSEC-2026-0543); used for duration parsing by toolkit, toolkit-utils, toolkit-gateway, the OIDC AuthN plugin and the event-broker bench. Remove with RUSTSEC-2026-0543 or when those crates move to another duration parser.
+
+  # --- RustSec dispositions of the dated Scorecard Vulnerabilities result (docs/security/dependency-advisories.md) ---
+  # One entry per RustSec advisory the named result reports for the two checked-in
+  # Cargo lockfiles, with the decision as the reason. cargo-deny fails on any
+  # advisory in the scanned graph without an entry here; unmaintained/unsound
+  # notices fail only for direct dependencies of workspace crates (the
+  # `unmaintained`/`unsound` = "workspace" scoping above). Every entry is
+  # re-decided at the review cadence of the method document (next review
+  # 2027-03-15); an entry whose decision no longer holds is removed here, not
+  # silently carried over.
+  "RUSTSEC-2024-0436", # paste 1.0.15 unmaintained (informational, no fixed release) -- a compile-time proc-macro, so no code from it is linked into the built artifacts; enters the graph through clickhouse (a normal dependency of the clickhouse usage-collector plugin) and tokenizers (the graph-storage onnx-embedding plugin). Re-decide at the 2027-03-15 review.
+  "RUSTSEC-2024-0449", # unsafe-libyaml 0.2.11 unmaintained (informational, no fixed release) -- enters the graph through serde_yaml 0.9.34+deprecated under figment (configuration loading). Re-decide at the 2027-03-15 review.
+  "RUSTSEC-2026-0221", # event-listener 5.4.1 unsound notice, fixed in 5.4.2 (semver-compatible) -- reached through kube -> async-broadcast and through sqlx-core; apply through the normal dependency-update flow and remove this entry when the bump merges.
+  "RUSTSEC-2026-0338", # quinn-proto 0.11.16, fixed in 0.11.18 -- the lockfile entry is kept for reqwest's HTTP/3 stack and is not reached by the workspace's feature set (`cargo tree --target all -i quinn-proto` prints nothing); remove once the lockfile moves past 0.11.18.
+  "RUSTSEC-2026-0339", # quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+  "RUSTSEC-2026-0340", # quinn-proto 0.11.16, fixed in 0.11.18 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+  "RUSTSEC-2026-0341", # quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+  "RUSTSEC-2026-0342", # quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+  "RUSTSEC-2026-0523", # quinn-proto 0.11.16, fixed in 0.11.19 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+  "RUSTSEC-2026-0524", # quinn-proto 0.11.16, fixed in 0.11.19 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+  "RUSTSEC-2026-0440", # astral-tokio-tar 0.6.2 unmaintained (informational, no fixed release) -- only dev-dependency edges reach it in the workspace (`cargo tree -e normal,build -i astral-tokio-tar` ends at cf-gears-test-containers, a `publish = false` test-support crate the workspace crates take as a dev-dependency). Re-decide at the 2027-03-15 review.
+  "RUSTSEC-2026-0442", # arrow-data 58.4.0 unsound notice, fixed in 58.4.1 -- the lockfile entry is kept for sea-orm's optional arrow feature and is not reached by the workspace's feature set; remove once the lockfile moves past 58.4.1.
+  "RUSTSEC-2026-0538", # quinn-udp 0.5.14, fixed in 0.5.16 -- same lockfile-only reachability as RUSTSEC-2026-0338; remove once the lockfile moves past 0.5.16.
+  # The four entries below cover tools/fuzz/Cargo.lock, which the workspace scan
+  # of `cargo deny check` does not read; they are reviewed on the same cadence.
+  "RUSTSEC-2026-0592", # url 2.5.8 in tools/fuzz/Cargo.lock, fixed in 2.5.9 (the workspace lockfile already pins 2.5.9) -- update the fuzz lockfile through the normal dependency-update flow and remove this entry.
+  "RUSTSEC-2026-0649", # serde_json 1.0.149 in tools/fuzz/Cargo.lock, fixed in 1.0.157 (the workspace lockfile already pins 1.0.157) -- same disposition as RUSTSEC-2026-0592.
+  "RUSTSEC-2026-0650", # serde_json 1.0.149 in tools/fuzz/Cargo.lock, fixed in 1.0.157 -- same disposition as RUSTSEC-2026-0592.
+  "RUSTSEC-2026-0659", # serde_json 1.0.149 in tools/fuzz/Cargo.lock, fixed in 1.0.156 -- same disposition as RUSTSEC-2026-0592.
 ]
 
 # Note:
