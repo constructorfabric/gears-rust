@@ -1296,9 +1296,9 @@ A claim **MUST** complete within 50 ms (p50) and 200 ms (p99) under normal load,
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-nfr-throughput`
 
-One task domain (one PostgreSQL database) **MUST** sustain at least 1,000 task creations and 500 claims per second under normal load. All engine nodes share the domain's database, so more nodes add availability and request capacity, not database write capacity; more write capacity comes from more task domains (§5.19).
+One task domain (one PostgreSQL database) **MUST** handle **peaks** of at least 1,000 task creations and 500 claims per second. The **average** create rate over the retention period is bounded by the capacity profile (§6.1 Capacity: 500 million stored tasks over 100 days, about 5 million a day or 58 per second); a deployment whose average is higher needs more task domains or a larger profile, sized again. All engine nodes share the domain's database, so more nodes add availability and request capacity, not database write capacity; more write capacity comes from more task domains (§5.19).
 
-- **Threshold**: Sustained for 60 seconds with ≤ 5% errors, with one domain database and both one and three engine nodes; the three-node run **MUST NOT** be slower than the one-node run. The claim figure **MUST** also hold with ≥ 100 workers claiming from the **same** queue.
+- **Threshold**: The peak rate held for at least one hour with ≤ 5% errors and no growth of claim p99 over the hour, with one domain database and both one and three engine nodes; the three-node run **MUST NOT** be slower than the one-node run. The claim figure **MUST** also hold with ≥ 100 workers claiming from the **same** queue.
 
 #### Cache Degradation
 
@@ -1356,7 +1356,7 @@ The system **MUST** meet all latency and throughput targets with this reference 
 
 - up to **100,000 tenants**;
 - up to **500 million stored tasks** (before retention);
-- **100-day** default retention;
+- **100-day** default retention, so an average of about **5 million creates a day** (≈ 58 per second); peaks up to the throughput target (1,000 per second, §6.1 Throughput) for hours, not for the whole retention period;
 - up to **100,000 active tasks**;
 - up to **5,000 parallel client connections**.
 

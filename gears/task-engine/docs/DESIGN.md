@@ -2070,7 +2070,7 @@ Concurrency limits (§5.2) and rate limits (§5.21) push back on the *claim/exec
 
 **ID**: `cpt-cf-task-engine-design-write-budget`
 
-Steady-state write rates at the §6.1 profile (100K running tasks, 1,000 creates/s, default settings), so index design and hardware sizing account for them explicitly:
+Write rates at the §6.1 profile, so index design and hardware sizing account for them explicitly. **Rates** are given at the **peak** create rate (1,000 creates/s, 100K running tasks, default settings), which sizes I/O, WAL, and vacuum; **storage** is sized from the **average** rate the capacity profile implies (500M tasks over 100 days ≈ 5M creates a day ≈ 58/s), which sizes tables and the ring. Running at the peak for the whole retention period would store ≈ 8.6 × 10⁹ tasks — 17× the profile — and needs more task domains:
 
 | Source | Rate | Mitigation |
 |---|---|---|
