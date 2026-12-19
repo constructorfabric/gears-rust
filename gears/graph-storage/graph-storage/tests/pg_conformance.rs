@@ -1395,7 +1395,8 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
 
     let hop = plan(format!(
         "SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
-         WHERE tenant_id IN ({t}) AND (src_node_id IN ({seed}) OR dst_node_id IN ({seed})) \
+         WHERE tenant_id IN ({t}) \
+         AND (src_node_id = ANY('{{{seed}}}'::bigint[]) OR dst_node_id = ANY('{{{seed}}}'::bigint[])) \
          AND deleted_at IS NULL LIMIT 100001"
     ))
     .await;
@@ -1406,9 +1407,11 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
         hop.join("\n")
     );
 
+    // One type binds as an equality (`infra::storage::members`): only that
+    // lets the listing index supply key order; `= ANY('{t}')` would filter.
     let listing = plan(format!(
         "SELECT node_key FROM node WHERE tenant_id IN ({t}) AND deleted_at IS NULL \
-         AND gts_node_type_id IN ({type_id}) ORDER BY node_key ASC LIMIT 51"
+         AND gts_node_type_id = {type_id} ORDER BY node_key ASC LIMIT 51"
     ))
     .await;
     let reads_the_type_by_index = listing

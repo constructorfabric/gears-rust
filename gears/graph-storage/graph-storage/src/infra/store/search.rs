@@ -22,6 +22,7 @@ use toolkit_db::secure::{DBRunner, SecureEntityExt};
 
 use crate::infra::projections::{TypeId, TypeName, type_id_columns, type_name_columns};
 use crate::infra::storage::entity::{gts_type, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::storage::migrations::FTS_CONFIG;
 use crate::infra::store::{PgGraphStore, map_db_error, map_scope_err};
 
@@ -45,7 +46,7 @@ pub async fn search(
         let rows = gts_type::Entity::find()
             .secure()
             .scope_with(ctx.scope)
-            .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
+            .filter(Condition::all().add(gts_type::Column::GtsTypeId.among(names)))
             .project_all(&conn, |query| type_id_columns(query).into_model::<TypeId>())
             .await
             .map_err(map_scope_err)?;
@@ -77,7 +78,7 @@ pub async fn search(
     let names = gts_type::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(gts_type::Column::Id.is_in(type_name_ids)))
+        .filter(Condition::all().add(gts_type::Column::Id.among(type_name_ids)))
         .project_all(&conn, |query| {
             type_name_columns(query).into_model::<TypeName>()
         })
@@ -163,7 +164,7 @@ async fn lexical_arm(
         .filter(Condition::all().add(matches));
     if let Some(ids) = type_ids {
         select =
-            select.filter(Condition::all().add(node::Column::GtsNodeTypeId.is_in(ids.to_vec())));
+            select.filter(Condition::all().add(node::Column::GtsNodeTypeId.among(ids.to_vec())));
     }
     let limit = u64::from(request.arm_limit);
     select
@@ -213,7 +214,7 @@ async fn vector_arm(
         .filter(Condition::all().add(node::Column::EmbeddingEpoch.eq(arm.epoch)));
     if let Some(ids) = type_ids {
         select =
-            select.filter(Condition::all().add(node::Column::GtsNodeTypeId.is_in(ids.to_vec())));
+            select.filter(Condition::all().add(node::Column::GtsNodeTypeId.among(ids.to_vec())));
     }
     let limit = u64::from(request.arm_limit);
     select
