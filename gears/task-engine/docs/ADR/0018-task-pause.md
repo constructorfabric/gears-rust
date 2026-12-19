@@ -1,7 +1,7 @@
 ---
 status: proposed
 date: 2026-12-19
-description: "Let the owner of a task, or a tenant administrator, pause and resume one task: a pause flag on the live row plus a paused state that replaces queued, authorized by a dedicated pause action whose owner rule is a PDP constraint on created_by / owner_id."
+description: "The owner of a task, or a tenant administrator, can pause and resume one task. A pause flag on the live row, plus a paused state used instead of queued. A separate pause action, limited to owners by PDP constraints on created_by / owner_id."
 ---
 
 # Pause and Resume One Task by Its Owner
@@ -17,7 +17,7 @@ description: "Let the owner of a task, or a tenant administrator, pause and resu
 - [Pros and Cons of the Options](#pros-and-cons-of-the-options)
   - [Pause flag with a paused state](#pause-flag-with-a-paused-state)
   - [Pause flag only](#pause-flag-only)
-  - [Cancel and recreate in the client](#cancel-and-recreate-in-the-client)
+  - [Cancel and create again in the client](#cancel-and-create-again-in-the-client)
 - [Traceability](#traceability)
 
 <!-- /toc -->
@@ -26,57 +26,63 @@ description: "Let the owner of a task, or a tenant administrator, pause and resu
 
 ## Context and Problem Statement
 
-A user or API client that submitted a long job needs to stop it from taking new work and continue it later. Job systems usually offer this as pause and resume. The engine had no such path. A queue hold (PRD §5.2) stops a whole queue for every tenant and needs the queue `configure` action. Only the worker that holds the lease can set a wait (PRD §5.4). Cancelling and creating the task again loses its history, its checkpoint, and its place in the queue.
+A user or API client that started a long job needs to stop it from taking new work, and continue it later. Most job systems call this pause and resume. The engine did not have it. A queue hold (PRD §5.2) stops a whole queue for all tenants and needs the queue `configure` action. Only the worker that holds the lease can set a wait (PRD §5.4). Cancelling the task and creating it again loses its history, its checkpoint, and its place in the queue.
 
-How do we let the task's owner, or a tenant administrator, pause one task without changing the claim path, the lease rules, or the authorization model?
+How can the owner of a task, or a tenant administrator, pause one task without changing the claim path, the lease rules, or the authorization model?
 
 ## Decision Drivers
 
-* Claims and their indexes must not change, and must not scan paused rows.
-* A pause never takes a task from its worker; cancellation already does that.
-* Pausing must not free queue capacity that a tenant could refill and later flood (PRD §5.2).
+* Claims and their indexes must not change, and claims must not read paused rows.
+* A pause never takes a task away from its worker. Cancellation already does that.
+* Pausing must not free queue capacity. Otherwise a tenant could fill the queue again and flood it on resume (PRD §5.2).
 * Only the owner (`created_by` or `owner_id`) or a tenant administrator may pause. The engine does not hard-code roles; the PDP decides (ADR-0016).
 
 ## Considered Options
 
 * Pause flag with a paused state
 * Pause flag only
-* Cancel and recreate in the client
+* Cancel and create again in the client
 
 ## Decision Outcome
 
-Chosen option: "Pause flag with a paused state". `te_task_state.paused_at` marks a paused task in any non-terminal state. A paused task that would be `queued` is `paused` instead: it leaves the dispatch indexes and counts against `tenant_deferred`. Leased tasks keep their lease and see `pause_requested` on the heartbeat. Pause and resume need the new task action `pause`. The PDP limits it to the owner with constraints on `created_by` / `owner_id`, and grants it with no subject constraint to tenant administrators.
+Chosen option: "Pause flag with a paused state". The column `te_task_state.paused_at` marks a paused task in any state that is not terminal. A paused task that would be `queued` is in the `paused` state instead. It is not in the dispatch indexes, and it counts toward `tenant_deferred`. A leased task keeps its lease and sees `pause_requested` in the heartbeat response. Pause and resume need the new task action `pause`. For owners, the PDP limits it with constraints on `created_by` / `owner_id`. For tenant administrators, it allows it with no subject constraint.
 
-This amends ADR-0002: the state machine has eleven states, with `paused` as an extra non-terminal state.
+This changes ADR-0002: the state machine now has eleven states. `paused` is a new state that is not terminal.
 
 ### Consequences
 
-* The claim path is unchanged, because it reads only `state_code = queued`.
-* `paused` joins `scheduled`, `blocked`, and `waiting` in the deferred limit. Pausing a `queued` task is an admission (`429` when full); resume and engine moves into `paused` are never refused.
-* Owner-only policies need a PDP plugin that evaluates subject constraints. With the bundled tenant-only plugins, `pause` is tenant-wide for whoever holds it.
-* Clients that do not know `paused` show it as `Unknown` (enum evolution, PRD §5.12).
+* The claim path does not change, because it reads only `state_code = queued`.
+* `paused` counts toward the deferred limit, like `scheduled`, `blocked`, and `waiting`. Pausing a `queued` task is an admission and can fail with `429` when the limit is full. Resume, and engine moves into `paused`, never fail.
+* An owner-only policy needs a PDP plugin that can check subject constraints. With the bundled plugins, which check only the tenant, every holder of `pause` can pause any task in the tenant.
+* A client that does not know `paused` shows it as `Unknown` (enum evolution, PRD §5.12).
 
 ### Confirmation
 
-Tests MUST check that a paused task is never claimed and keeps its priority and age when resumed; that a leased task keeps its lease and reports `pause_requested`; that moves into `queued` land in `paused` while paused; that pausing a `queued` task at the deferred limit is refused and changes nothing; and that the creator, the owner subject, and a tenant administrator can pause while another subject of the tenant without `pause` cannot.
+Tests MUST check that:
+
+* no worker can claim a paused task, and a resumed task keeps its priority and age;
+* a leased task keeps its lease and shows `pause_requested`;
+* while a task is paused, every move into `queued` goes to `paused`;
+* pausing a `queued` task when the deferred limit is full fails and changes nothing;
+* the creator, the owner subject, and a tenant administrator can pause, and another subject of the tenant without `pause` cannot.
 
 ## Pros and Cons of the Options
 
 ### Pause flag with a paused state
 
-* Good, because dispatch indexes and claims stay untouched.
+* Good, because dispatch indexes and claims do not change.
 * Good, because leased, waiting, and scheduled tasks need only the flag, with no extra transitions.
-* Bad, because it adds a state, an enum value, and two transition rows.
+* Bad, because it adds a state, an enum value, and two transitions.
 
 ### Pause flag only
 
 * Good, because there is no new state.
-* Bad, because paused rows stay in the `queued` dispatch range. Every claim would scan past them, a large paused job at the head of a queue would use up the claim budget, and all three backends would need the flag in the dispatch index key.
+* Bad, because paused rows stay in the `queued` part of the dispatch index. Every claim would read past them. A large paused job at the head of a queue would use up the claim budget, and all three databases would need the flag in the dispatch index key.
 
-### Cancel and recreate in the client
+### Cancel and create again in the client
 
 * Good, because the engine does not change.
-* Bad, because history, checkpoint, attempt count, and queue position are lost, and the idempotency key must change.
+* Bad, because the task loses its history, checkpoint, attempt count, and place in the queue, and the client needs a new idempotency key.
 
 ## Traceability
 

@@ -1,7 +1,7 @@
 {
   "$id": "gts://gts.cf.core.events.event.v1~cf.core.tasks.task_unpaused.v1~",
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Task Engine lifecycle event type 'taskUnpaused'. Published when a paused task is resumed (PRD cpt-cf-task-engine-fr-task-pause), also for each descendant the resume reaches. Distinct from taskResumed, which reports a resumed wait. Derived from the Event Broker base event type; routed to the task_events topic and partitioned by subject (the task ID) for per-task ordering.",
+  "description": "Task Engine lifecycle event type 'taskUnpaused'. Published when a paused task is resumed. Also published for each child task that the resume reaches. Not the same as taskResumed, which means that a wait ended. Derived from the Event Broker base event type; routed to the task_events topic and partitioned by subject (the task ID) for per-task ordering.",
   "x-gts-traits": {
     "topic": "gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1",
     "partition_key": "/subject",
@@ -31,7 +31,7 @@
               "format": "uuid"
             },
             "resource_refs": {
-              "description": "The task's resource references (PRD cpt-cf-task-engine-fr-resource-refs), carried on task-scoped events so consumers can route per resource without a read-back.",
+              "description": "The task's resource references, carried on task-scoped events so consumers can route per resource without a read-back.",
               "type": "array",
               "items": {
                 "type": "object",
@@ -48,7 +48,7 @@
                     "maxLength": 1024
                   },
                   "verified": {
-                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource (PRD cpt-cf-task-engine-fr-resource-refs). False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
+                    "description": "True only if a creator check of the task type confirmed, at creation, that the creator may act on this resource. False means the reference is the creator's unverified claim; consumers MUST NOT treat it as proof of access.",
                     "type": "boolean"
                   }
                 },
@@ -65,12 +65,12 @@
               "x-gts-instance-ref": "gts.cf.core.tasks.queue.v1~"
             },
             "reason": {
-              "description": "Optional reason given with the request.",
+              "description": "Optional reason given in the request.",
               "type": "string",
               "maxLength": 256
             },
             "actor": {
-              "description": "Subject that resumed the task (absent when the resume reached the task from its parent).",
+              "description": "Subject that resumed the task. Absent when the resume came from the parent task.",
               "type": "string",
               "maxLength": 256
             }
