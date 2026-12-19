@@ -915,7 +915,7 @@ Every protected request **MUST** be authenticated by the platform (API Gateway a
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-authz`
 
-Every access **MUST** be authorized by the platform policy decision point (AuthZ Resolver), and its constraints **MUST** limit which tasks a query can see or change. Authorization fails closed: a denial, an unreachable PDP, or missing constraints result in `403`. PDP internals are never shown to clients. **No existence oracle**: a request about one task that the caller may not read **MUST** get the same `404` as a task that does not exist; `403` is returned only when the caller may read the task but not perform the action.
+Every access **MUST** be authorized by the platform policy decision point (AuthZ Resolver), and its constraints **MUST** limit which tasks a query can see or change. Authorization fails closed: a denial or missing constraints result in `403`; an unreachable PDP results in `503` (`service_unavailable`) and changes nothing. Neither is ever served from a guessed or default decision. PDP internals are never shown to clients. **No existence oracle**: a request about one task that the caller may not read **MUST** get the same `404` as a task that does not exist; `403` is returned only when the caller may read the task but not perform the action.
 
 Permissions are GTS permission instances (base type `gts.cf.toolkit.authz.permission.v1~`) in the `task_engine` namespace:
 

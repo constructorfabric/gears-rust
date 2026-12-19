@@ -242,7 +242,7 @@ No other request-path access to a tenant-owned table uses `allow_all()`.
 
 **ID**: `cpt-cf-task-engine-principle-fail-closed`
 
-**Fail-closed authorization**: Denied decisions, unreachable PDP, and missing constraints result in 403 Forbidden, except that a single task the caller may not read answers 404, like a missing task (§3.3 *No existence oracle*). PDP internals are never exposed to clients.
+**Fail-closed authorization**: Denied decisions and missing constraints result in 403 Forbidden; an unreachable PDP results in `503 service_unavailable` and changes nothing (PRD §5.11). Both fail closed: no request proceeds on a guessed decision. A denial is 403 except that a single task the caller may not read answers 404, like a missing task (§3.3 *No existence oracle*). PDP internals are never exposed to clients.
 
 **ID**: `cpt-cf-task-engine-principle-fenced-execution`
 
