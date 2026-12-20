@@ -1,10 +1,10 @@
 ---
 status: accepted
 date: 2026-10-24
-description: "Model every task as one of 10 explicit states with a fixed transition matrix, four terminal states, and one guarded update per transition."
+description: "Model every task as one of 11 explicit states with a fixed transition matrix, four terminal states, and one guarded update per transition."
 ---
 
-# Model the Task Lifecycle as an Explicit 10-State Machine
+# Model the Task Lifecycle as an Explicit 11-State Machine
 
 <!-- toc -->
 
@@ -17,7 +17,7 @@ description: "Model every task as one of 10 explicit states with a fixed transit
 - [Pros and Cons of the Options](#pros-and-cons-of-the-options)
   - [Option 1: Free-form status string](#option-1-free-form-status-string)
   - [Option 2: Minimal state set with flags](#option-2-minimal-state-set-with-flags)
-  - [Option 3: Explicit 10-state machine with a transition matrix](#option-3-explicit-10-state-machine-with-a-transition-matrix)
+  - [Option 3: Explicit 11-state machine with a transition matrix](#option-3-explicit-11-state-machine-with-a-transition-matrix)
   - [Option 4: Lean state model with a ready-at column](#option-4-lean-state-model-with-a-ready-at-column)
 - [More Information](#more-information)
 - [Traceability](#traceability)
@@ -44,14 +44,14 @@ We must decide how task state is represented and changed, so that every actor se
 
 1. **Free-form status string** — store a status text column and let each code path decide what to write.
 2. **Minimal state set with flags** — a few coarse states (pending/active/done) plus boolean flags for waiting, blocked, scheduled, dead-lettered.
-3. **Explicit 10-state machine with a transition matrix** — ten named states, a closed transition matrix, and one guarded conditional update per transition.
+3. **Explicit 11-state machine with a transition matrix** — eleven named states, a closed transition matrix, and one guarded conditional update per transition.
 4. **Lean state model with a ready-at column** — fewer states, as in SQS-style queues: `pending` (with `ready_at`, covering delayed and blocked work), `running` (claimed or started), and the terminal states.
 
 ## Decision Outcome
 
-Chosen option: **Option 3 — Explicit 10-state machine with a transition matrix.**
+Chosen option: **Option 3 — Explicit 11-state machine with a transition matrix.**
 
-Every task is in exactly one of ten states, stored as a stable `TaskState` enum discriminant (`te_task_state.state_code`). Four states are terminal: `completed`, `failed`, `cancelled`, and `dead_lettered`. A terminal task never changes state again, with one exception: an administrator may re-enqueue a `dead_lettered` or `failed` task back to `queued` (retry budgets reset, previous result cleared). A worker may also give a `claimed` or `running` task back with a voluntary release (`→ queued`, or `→ scheduled` with a delay) without failing it.
+Every task is in exactly one of eleven states, stored as a stable `TaskState` enum discriminant (`te_task_state.state_code`). Four states are terminal: `completed`, `failed`, `cancelled`, and `dead_lettered`. A terminal task never changes state again, with one exception: a manual retry (re-enqueue) by the task's creator, its owner subject, or a tenant administrator moves a `dead_lettered` or `failed` task back to `queued` (retry budgets reset, previous result cleared). A worker may also give a `claimed` or `running` task back with a voluntary release (`→ queued`, or `→ scheduled` with a delay) without failing it.
 
 Every transition is listed in the DESIGN state transition table and is executed as one guarded conditional update that names the expected source state. The same transaction applies the transition's side effects: concurrency slot release, queue-depth counter changes, timer creation or deletion, and the lifecycle event written to the outbox. If the guard matches zero rows, another actor won the race and the caller re-reads the task.
 
@@ -100,7 +100,7 @@ Sub-states are expressed through flags on top of a coarse status.
 
 **Rejected.**
 
-### Option 3: Explicit 10-state machine with a transition matrix
+### Option 3: Explicit 11-state machine with a transition matrix
 
 States: `scheduled`, `blocked`, `queued`, `claimed`, `running`, `waiting` (non-terminal) and `completed`, `failed`, `cancelled`, `dead_lettered` (terminal). Each transition is a guarded `UPDATE ... WHERE state_code = <expected>` that also performs its side effects in the same transaction.
 
@@ -134,6 +134,8 @@ release:      claimed | running --> queued | scheduled (worker gives the task ba
 ```
 
 Changed by [ADR-0018](0018-task-pause.md): a new state `paused` (not terminal) holds a paused task that would otherwise be `queued`.
+
+Changed by [ADR-0019](0019-child-concurrency-limit.md): a child whose parent is at its child limit goes to `blocked` (`held_reason = parent_limit`) instead of `queued`. So every move that targets `queued` (creation, scheduled start, unblock, wait resume, resume from pause, manual retry) can end in `blocked`, and a held child moves `blocked → queued` when a place frees.
 
 The full diagram and the per-transition side effects are in DESIGN §3.1 Task State Machine and the State Transition Table.
 
