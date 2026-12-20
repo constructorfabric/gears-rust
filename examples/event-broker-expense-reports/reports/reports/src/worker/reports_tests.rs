@@ -65,8 +65,9 @@ fn a_report_totals_the_largest_amounts_without_overflow() {
 async fn a_report_row_is_inserted_once_and_a_second_insert_finds_it() {
     let dir = TempDir::new().expect("a temp dir");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("reports.db").to_string_lossy()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("reports.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await
@@ -161,8 +162,9 @@ const T2: &str = "2026-12-02T10:32:00Z";
 /// A `SQLite` file in `dir` the gear's migrations created.
 async fn migrated(dir: &TempDir) -> toolkit_db::Db {
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("reports.db").to_string_lossy()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("reports.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await

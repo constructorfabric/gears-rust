@@ -149,6 +149,8 @@ serde_json = { workspace = true }
 # Reads and writes the worker's SQLite file, between its runs and while it
 # runs.
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+# Builds the worker's SQLite DSN from a file path.
+toolkit-db = { workspace = true, features = ["sqlite"] }
 # Each process's home directory, removed on drop.
 tempfile = { workspace = true }
 # Spawns the processes and bounds every wait.

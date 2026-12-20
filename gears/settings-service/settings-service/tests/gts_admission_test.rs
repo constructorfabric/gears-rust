@@ -168,9 +168,20 @@ async fn under_the_real_registry<T: Send + 'static>(
 ) -> Result<T, String> {
     let dir = std::env::temp_dir().join(format!("settings-gts-admission-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let dsn = format!("sqlite://{}?mode=rwc", dir.join("registry.db").display());
-    let registry_entry =
-        json!({ "config": {}, "database": { "dsn": dsn, "pool": { "max_conns": 4 } } });
+    // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
+    let registry_db = dir.join("registry.db");
+    let registry_entry = json!({
+        "config": {},
+        "database": {
+            "engine": "sqlite",
+            "path": std::path::absolute(&registry_db)
+                .expect("absolute SQLite test path")
+                .to_str()
+                .expect("SQLite test path is UTF-8")
+                .to_owned(),
+            "pool": { "max_conns": 4 },
+        },
+    });
     let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
         json!({ "gears": { REGISTRY: registry_entry.clone() } }),
     ));
