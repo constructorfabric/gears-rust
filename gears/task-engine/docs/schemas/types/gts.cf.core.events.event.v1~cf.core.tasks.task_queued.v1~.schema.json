@@ -65,7 +65,7 @@
               "minimum": 0
             },
             "reason": {
-              "description": "Set only when the task re-entered the queue by an explicit action: `released` (worker voluntary release) or `reenqueued` (manual retry of a dead-lettered or failed task by its creator or a tenant administrator). Absent otherwise.",
+              "description": "Set only when the task re-entered the queue by an explicit action: `released` (worker voluntary release) or `reenqueued` (manual retry of a dead-lettered or failed task by its creator, its owner subject, or a tenant administrator). Absent otherwise.",
               "type": "string",
               "enum": [
                 "released",

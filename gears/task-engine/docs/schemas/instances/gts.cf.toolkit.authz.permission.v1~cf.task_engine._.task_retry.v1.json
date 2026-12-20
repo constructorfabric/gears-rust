@@ -2,5 +2,5 @@
   "id": "gts.cf.toolkit.authz.permission.v1~cf.task_engine._.task_retry.v1",
   "resource_type": "gts.cf.core.tasks.task.v1~",
   "action": "retry",
-  "display_name": "Retry a failed or dead-lettered task (nothing else). Policies give it to the task's creator and to tenant administrators. A retry also needs create on the task's type and queue"
+  "display_name": "Retry a failed or dead-lettered task (nothing else). Policies give it to the task's creator or owner subject, and to tenant administrators. A retry also needs create on the task's type and queue"
 }
