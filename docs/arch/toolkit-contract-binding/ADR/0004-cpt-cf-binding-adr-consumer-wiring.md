@@ -25,6 +25,7 @@ requires acceptance and merge of #6467 before implementation starts.
 ## Contents
 
 - [One call from client to server](#one-call-from-client-to-server)
+- [Typed field selection in Model Registry](#typed-field-selection)
 - [Developer experience and migration examples](#developer-experience-and-migration-examples)
 - [Startup, cycles and deadlines](#lazy-contract-bindings)
 - [Failure and recovery](#failure-and-recovery)
@@ -92,6 +93,41 @@ inbound protocols. Omitting `expose` preserves existing registration code.
 Several projections can share a listener. The opt-in
 [gRPC projection](0008-cpt-cf-binding-adr-grpc-projection.md) has its own
 generated client and a hand-written tonic server.
+
+#### Typed field selection
+
+**Proposed in #6467, option A.** A model picker needs only an ID and a
+display name. The consuming gear defines the result type. The SDK supplies
+`ModelFields` and an extension method for this operation. Here `Projection`
+selects data fields. The REST projection above describes the HTTP binding.
+
+```rust
+#[derive(Projection)]
+#[projection(of = ModelFields)]
+struct ModelSummary {
+    id: Uuid,
+    name: String,
+}
+
+let page = client.list_models_as::<ModelSummary>(&ctx, &query).await?;
+```
+
+| Binding | What happens for the same call |
+|---|---|
+| Local | The adapter calls the existing SDK and copies `entry.model.id` and `entry.model.name` into each summary. |
+| Out of process over REST | The client sends `GET /model-registry/v1/models?$select=id,name` for an otherwise empty query. It decodes the selected fields directly. |
+
+Both return `Page<ModelSummary>` with the original page metadata. Call
+`client.list_models(&ctx, &query)` without a selection for full
+`ModelEntryV1` rows. The derive checks field names and Rust types at compile
+time. The typed method rejects a separate selection before calling the
+provider. A missing requested field in a response fails decoding.
+
+Keep the generic method outside the base trait so existing `dyn` callers,
+implementations and mocks continue to compile. The target binding chooses
+the adapter once. The [Model Registry experiment](../DESIGN.md#model-registry-field-selection)
+tested separate adapters. Automatic selection through ClientHub remains
+part of the proposal. This decision covers Local and REST only.
 
 #### One invoice contract from SDK to provider
 

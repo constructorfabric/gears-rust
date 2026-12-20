@@ -572,16 +572,6 @@ selector in the combined declaration belongs to the emitted REST projection.
 Keep the stream's immediate or fallible open semantics on the base. This
 does not add generated streaming handlers.
 
-**Typed list queries.** The License Enforcement local client can convert
-`ListQuery` to an OData query. A plain query decoder alone misses the HTTP
-extractor's behavior. Test `$top` and `$skiptoken` as aliases for `limit`
-and `cursor`, reject duplicate spellings and `$skip`, and compare `$select`,
-filter complexity limits, sorting, cursor errors and `include_subtree` with
-and without permission. Preserve the OpenAPI filter and ordering fields.
-Verify both list operations against the previous server. Keep one query
-structure per generated route. Extra fields do not require a second extractor
-in the public method signature.
-
 **Compatibility gate.** Exercise local-only, client, server and combined
 feature builds. Compile existing implementations, mocks and third-party-style
 imports. Reject partial `#[server_manual]` in the new form and server metadata
@@ -590,6 +580,77 @@ requests, attempt counts, negative responses and the published spec. Include
 HTTP 429 and 504, timeouts and Retry-After on 503. A new resolver policy must
 not multiply client retries. Merge compatible generator work separately
 from examples and per-gear conversions.
+
+#### OData compatibility matrix
+
+**Required in the first generator PR.** For each operation record what the
+server accepts, what it executes and what it documents. These can differ.
+Derive the client encoding and generated route from the same operation
+description. Apply the same tests to a custom registrar. Keep existing
+standalone APIs and full-result calls compatible.
+
+| Area | Behavior to preserve and test |
+|---|---|
+| Query decoding | Use the shared [HTTP extractor](../../../libs/toolkit/src/api/odata.rs) for plain and composite queries. Decode SDK-specific parameters alongside OData in one public query argument. Preserve names, escaping, defaults, duplicate and unknown parameter handling, validation order and HTTP 400 problem bodies. |
+| Expressions | Round-trip `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `and`, `or`, `not`, precedence and grouping. Cover nested paths, null, UUIDs, timestamps, Unicode and escaped quotes. Retain per-field types, nullability, operator restrictions and length, depth and node limits. |
+| Functions | Preserve each field's allowlist. On Resource Group, exercise `contains`, `startswith` and `endswith` on names. Expect 400 for `contains(id,'x')`. The parser can forward `length`, `concat`, `substring` and `tolower` even though this service rejects them. Preserve Event Broker's own evaluator and Graph Storage's dynamic payload paths. |
+| Ordering and paging | Preserve `$orderby` fields, directions, tie breakers, defaults and page limits. Standard clients send `limit` and `cursor`. Preserve extractor aliases `$top` and `$skiptoken`. Omit explicit order when following a cursor. Reject conflicting spellings, raw cursor plus order, invalid cursors, zero limits and unsupported options such as `$skip` under the shared rules. Compare both cursor directions and reject changed filters where the cursor binds them. |
+| Mixed queries | Exercise both License Enforcement lists using `ListQuery`, including permitted and denied `include_subtree`. Preserve Account Management's `recursive`, Types Registry's `pattern` and `depth`, and Usage Collector metadata keys. Keep each operation's rules for which arguments bind a cursor. |
+| Response selection | Compare absent, empty, unknown and repeated selections against each existing endpoint. Preserve [selection helper](../../../libs/toolkit/src/api/select.rs) behavior where used, including case-insensitive keys, whole objects, dotted paths and arrays. Check omitted keys versus explicit null, row order, page metadata, single-object reads, ETags, conditional GET and empty 304 responses where supported. Apply access rules before selecting fields. |
+| OpenAPI | Compare names, types, descriptions, defaults, constraints, documented aliases, extra parameters, schemas and errors. Declare filter, order and select independently. Preserve `x-odata-filter` and `x-odata-orderby` with distinct field sets, as in License Enforcement, and Usage Collector's documented `$top`. Advertise only the published options. |
+
+#### Model Registry field selection
+
+[Option A at the call site](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#typed-field-selection)
+adds a typed result to an existing operation. It creates no route, operation
+ID, discovery identity or OpenAPI schema per consumer.
+
+1. **SDK author.** Define the public response mapping once. Generate a typed
+   field descriptor from selectable entries in that mapping. For example,
+   `ModelFields::name` reads `entry.model.name` locally and uses JSON key
+   `name`. The public name, wire path, Rust type and nullability must agree.
+   Explicitly map nested shapes and renamed fields before exposing them.
+2. **Consumer.** Derive `Projection` on a named result struct. The derive
+   emits the field list, typed local accessors and a partial response decoder.
+   Reject unknown names, incompatible types and empty projections at compile
+   time. Reject an additional raw `$select` on this call as invalid input
+   before dispatch. Preserve the caller's query and existing raw API behavior.
+3. **Binding.** Generate a generic extension such as `ModelListExt` over an
+   object-safe operation that accepts a validated field list. The binding
+   must retain the selected local or REST implementation through lazy handles
+   and resolving proxies. Dispatch before fetching a full page. Use the same
+   caller context, deadline, retry policy and authorization as the original
+   call. A local-only build needs no HTTP router. Keep the existing SDK
+   trait, return types and mock requirements unchanged.
+4. **Local.** Compute the same normalized filter hash as the HTTP extractor
+   before paging. Map the authorized SDK results in memory and preserve
+   `page_info`. This path makes no promise of fewer database reads.
+5. **REST.** Add the derived `$select` to a copy of the query. Keep the
+   filter, ordering and paging rules above. Decode selected keys directly
+   into the requested shape. Ignore extra fields. Fail on missing keys or
+   malformed values. Only a nullable field accepts explicit null. Never fill
+   missing full-model fields with defaults or retry with a wider selection.
+   Keep the same rules for selected single objects without a page wrapper.
+
+**Evidence and remaining work.** A local prototype called the existing
+Model Registry router from a second process using a generated HTTP client
+and a test identity. Three result types covered 15 flat fields. Two filtered
+pages matched the local SDK including cursors after aligning filter hashes.
+The OpenAPI snapshot matched byte for byte across 12 operations. The
+prototype used an explicit adapter choice, a hand-written field map and a
+client binding for one list. Generating the mapping, integrating ClientHub
+and mapping nested `info` and `approval` remain implementation work.
+
+**Release checks.** Run the same consumer against both bindings, including
+a resolving client. Capture actual queries and response keys. Test invalid
+derives, conflicting selections and malformed partial responses. Compare
+full and selected reads in Model Registry, Types Registry and CredStore
+where supported. Include Resource Group as a control that returns full
+rows even for an unknown selected field. Preserve its existing behavior.
+Run old and new clients against both server versions with real credentials
+and released binaries before switching a gear. If the mapping cannot
+preserve an operation, keep its existing client path and the whole REST
+projection's custom registrar.
 
 #### Resource Group migration and release checks
 

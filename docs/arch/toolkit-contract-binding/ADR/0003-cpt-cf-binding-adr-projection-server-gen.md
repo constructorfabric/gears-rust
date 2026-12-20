@@ -48,6 +48,26 @@ and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-p
 The extension changes REST authoring and registration. The accepted gRPC
 decision and existing standalone syntax remain in force.
 
+### OData compatibility in the proposal
+
+**Decide per operation which queries the service supports.** Preserve the
+published parameters, field restrictions, permissions and actual responses.
+The SDK describes filtering, ordering, selection and paging independently.
+The generated client encodes these options in either server mode. Generated
+handlers use the shared HTTP extractor and register the operation's OpenAPI
+metadata. The gear still owns authorization and expression evaluation.
+
+Accepting `$select` alone proves nothing about the response. Resource Group
+can return complete rows even when the caller supplies it. Model Registry
+can return partial rows. For operations that actually select fields, offer
+[consumer-defined result types](0004-cpt-cf-binding-adr-consumer-wiring.md#typed-field-selection)
+alongside the full SDK method. Reuse the public response mapping for both
+paths. Never infer selectable fields from database columns or filter metadata.
+
+The first generator PR must exercise the [OData compatibility matrix](../DESIGN.md#odata-compatibility-matrix).
+Keep the existing registrar for the whole REST projection until its HTTP
+behavior, client decoding and OpenAPI match. This adds no third server mode.
+
 ### Compatibility boundary
 
 **Preserve the client even when the provider owns HTTP.** A custom server
