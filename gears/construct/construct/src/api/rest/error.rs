@@ -80,10 +80,6 @@ pub struct SubjectSchemaError;
 /// The REST answer for a domain error on the schema routes: another person's schema is refused with 403, a change
 /// the rules refuse is an invalid argument that names the reason, and the rest as everywhere else.
 #[must_use]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "flat match on the domain enum; the tracing macros count toward the complexity"
-)]
 pub fn for_schema(e: DomainError) -> CanonicalError {
     match e {
         DomainError::Forbidden(msg) => {
@@ -130,10 +126,6 @@ pub struct SubjectSettingsError;
 ///
 /// @cpt-dod:cpt-cf-construct-dod-subject-settings-routes:p1
 #[must_use]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "flat match on the domain enum; the tracing macros count toward the complexity"
-)]
 pub fn for_settings(e: DomainError) -> CanonicalError {
     match e {
         // @cpt-begin:cpt-cf-construct-algo-subject-settings-owner-only:p1:inst-owner-refuse-return

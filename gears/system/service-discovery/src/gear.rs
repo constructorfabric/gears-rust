@@ -338,10 +338,6 @@ async fn load_backend_snapshot(
 /// When the feed fails or ends, resubscribe and reload with backoff. The
 /// backoff resets once a feed delivers a change, so a feed that fails at once
 /// keeps backing off.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "tokio::select! and tracing macros inflate the measured complexity"
-)]
 async fn backend_feed_loop(
     replica: Arc<DirectoryReplica>,
     backend: Arc<dyn DirectoryBackend>,
@@ -375,10 +371,6 @@ async fn backend_feed_loop(
 
 /// Apply one item from the change feed. Returns `false` when the feed failed
 /// or ended and the caller must resync.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "tracing macros inflate the measured complexity"
-)]
 fn apply_feed_item(
     replica: &DirectoryReplica,
     item: Option<Result<DirectoryChange, DirectoryBackendError>>,

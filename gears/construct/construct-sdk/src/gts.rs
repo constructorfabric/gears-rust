@@ -18,13 +18,8 @@
 //! `payload` and cannot tie one payload member to another, are in
 //! [`check_type_rules`], which intake runs after the schema.
 //!
-//! The payload structs define the schemas; reading records into them has a
-//! limit. `gts-macros` 0.12 (de)serializes a derived struct with its own code,
-//! which ignores `#[serde(default)]` and `skip_serializing_if`: it reads every
-//! payload member as required and writes an absent optional one as `null`,
-//! which the schema refuses. A record whose payload leaves an optional member
-//! out is valid but cannot be read into its payload struct. Intake checks the
-//! JSON against the schemas and never reads the payload structs.
+//! The payload structs define the schemas. Intake checks the JSON against the
+//! schemas and never reads the payload structs.
 //!
 //! @cpt-dod:cpt-cf-construct-dod-record-intake-types:p1
 

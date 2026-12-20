@@ -202,11 +202,10 @@ fn the_generated_schemas_match_the_committed_ones() {
     }
 }
 
-/// Pins the `gts-macros` 0.12 limit in the module doc: a payload that leaves
-/// an optional member out does not read into its struct. When this fails, the
-/// macro reads optional members, and the limit and this test can go.
+/// A payload that leaves an optional member out reads into its struct, the
+/// member as `None`.
 #[test]
-fn a_payload_without_an_optional_member_does_not_read_into_its_struct_yet() {
+fn a_payload_without_an_optional_member_reads_it_as_none() {
     let record = json!({
         "type": ENRICHMENT_FACT_CANDIDATE_TYPE,
         "provenance": "sha256:274b22ce748a45969ec5ead82845fc9324ffa01755758d9f2ab44c98f690fc15",
@@ -222,10 +221,10 @@ fn a_payload_without_an_optional_member_does_not_read_into_its_struct_yet() {
         }
     });
 
-    let read = serde_json::from_value::<RecordV1<FactCandidateV1>>(record);
+    let read = serde_json::from_value::<RecordV1<FactCandidateV1>>(record)
+        .expect("a payload without its optional members reads");
 
-    let err = read.expect_err("evidence is optional but read as required");
-    assert!(err.to_string().contains("evidence"), "{err}");
+    assert_eq!(read.payload.evidence, None);
 }
 
 /// Every field of the type's enum, read from its registered schema.
