@@ -44,7 +44,7 @@ makes an eager lookup depend on which gear happens to initialize first.
 |---|---|---|
 | Get a client in `init()` | `get()` needs a registration now | `bind()` returns a handle for a declared contract |
 | Call the client in `init()` | An eager dependency may require B first | An async call can wait for B with a deadline |
-| Provide a contract | Call `self.wire_*` explicitly | Keep `#[provides]` and the factory. The host wires eligible contracts |
+| Provide a contract | Call `self.wire_*` explicitly | Keep `#[provides]` and the factory. The host wires eligible contracts. Add `expose = [rest]` to mount HTTP routes |
 | No setup work | Implement `init()` for wiring | Use `impl Gear for MyGear {}` |
 | Move B to another process | Audit eager lookups and linking | Keep the call site. Change composition and transport configuration |
 
@@ -67,6 +67,7 @@ flowchart TD
     Client -->|HTTP GET| Route["Authenticated invoice route"]
     Route -->|Generated server| Generated["Generated handler"]
     Route -->|Custom server| Custom["Gear handler"]
+    Exposure["Provider opts in with expose = [rest]"] -.->|Host mounts routes at setup| Route
     Generated --> Service
     Custom --> Service
 ```
@@ -74,7 +75,7 @@ flowchart TD
 For REST, the client sends `GET /api-contracts/v2/invoices/{invoice_id}`.
 The server supplies the authenticated caller's security context. The client
 decodes the response into an invoice or a contract error. The provider
-chooses **one server mode per projection** when registering routes. The two
+chooses **one server mode per projection** in the SDK. The two
 handler branches show alternatives for that same request.
 
 | Role | What you write or configure | What ToolKit supplies |
@@ -82,12 +83,13 @@ handler branches show alternatives for that same request.
 | SDK author | One signature, SDK types, idempotency, HTTP verb and path | A transport-free base trait and a separate REST projection |
 | Consumer | Declare `#[consumes]`, call `bind::<dyn PaymentApiV2>()` on ClientHub and use the handle | A binding to the selected target. With `rest-client`, the SDK supplies the resolving client and HTTP client shown above |
 | Provider | Implement `PaymentApiV2`, declare `#[provides]` and supply the local factory | Automatic wiring for eligible contracts |
-| Generated REST server | Enable `rest-server` and call `register_payment_api_v2_rest_routes` with the router, OpenAPI registry and local service | Handlers and a registrar that builds the routes and OpenAPI operations |
-| Custom REST server | Choose `server = manual` and register every handler, policy and OpenAPI operation through `OperationBuilder` | The same generated REST clients and HTTP binding |
+| Generated REST server | Enable `rest-server` and set `expose = [rest]` on the provider | Generated handlers and automatic registration of routes and OpenAPI operations |
+| Custom REST server | Choose `server = manual` and supply one registrar for all handlers, policies and OpenAPI operations through `OperationBuilder` | The same generated clients and HTTP binding. With `expose = [rest]`, the host calls your registrar |
 | Host | Configure composition, transport, credentials and lifecycle | Binding plans and [publication checks](#provider-lifecycle) |
 
-`#[provides]` wires the binding. The provider mounts the routes in REST
-setup. Several projections can share a listener. The opt-in
+`transports` lists the provider's outbound client options. `expose` selects
+inbound protocols. Omitting `expose` preserves existing registration code.
+Several projections can share a listener. The opt-in
 [gRPC projection](0008-cpt-cf-binding-adr-grpc-projection.md) has its own
 generated client and a hand-written tonic server.
 
@@ -134,20 +136,20 @@ Keep the existing gear attribute and v1 declaration alongside this one.
     contract = api_contracts_sdk::PaymentApiV2,
     local = Self::build_local_v2,
     transports = [local, rest],
+    expose = [rest],
 )]
 // Other gear attributes omitted.
 pub struct ApiContracts;
 ```
 
-In the provider's REST setup, pass the local implementation to the registrar.
+The host obtains the local implementation from `build_local_v2` and calls
+the generated registrar with that service, the router and the OpenAPI
+registry. The gear needs no `impl RestApiCapability` for these routes.
+An outbound REST override can change what ClientHub returns to callers.
+Incoming requests still reach the local implementation. Preserve the
+existing SDK module paths and v1 registration during migration.
 
-```rust
-api_contracts_sdk::rest_v2::register_payment_api_v2_rest_routes(router, openapi, service_v2)
-```
-
-Preserve the SDK module path with a re-export if the declaration moves.
-Host wiring publishes the eligible binding. The registrar builds the HTTP
-routes. For a custom server, replace the example's REST options with
+For a custom server, replace the example's REST options with
 
 ```rust
 rest(base_path = "/api-contracts/v2", require_full_coverage, server = manual)
@@ -155,6 +157,10 @@ rest(base_path = "/api-contracts/v2", require_full_coverage, server = manual)
 
 Remove `#[rest(errors(...))]` from `charge`. The custom registrar owns
 the summaries and error lists for both methods through `OperationBuilder`.
+With `expose = [rest]`, supply that registrar to the host. To keep full
+control of router setup, omit `expose` and register the projection in
+`RestApiCapability` as today. Never register the same route twice.
+See the [Resource Group provider](../DESIGN.md#resource-group-provider-example).
 Keep the verbs, paths, idempotency and client retry settings in the SDK.
 The consumer keeps the [same call](#a-call-inside-init). Both choices follow
 [ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)

@@ -12,7 +12,7 @@ date: 2026-06-02
 ## Proposed extension for #6467
 
 The accepted rules below describe the separate projection API. For new REST
-contracts we propose two independent choices.
+contracts we propose the following rules.
 
 1. **Authoring.** Keep a standalone projection or write the signature once
    with optional `rest(...)` on `#[toolkit::contract]`. The macro removes REST
@@ -24,6 +24,17 @@ contracts we propose two independent choices.
    Generated is the default. With `server = manual` the gear owns all handlers
    and OpenAPI registration. Both modes retain the HTTP binding and generated
    client. A gear can expose multiple contracts with different modes.
+3. **Mounting routes.** Add `expose = [rest]` to `#[toolkit::provides]` to
+   have the host call the projection's registrar. A registrar adds routes and
+   their OpenAPI operations to the host. ToolKit generates it for a generated
+   server. For a custom server the provider supplies it for the whole
+   projection. Automatic mounting changes neither handler ownership nor the
+   generated clients. It introduces no per-method hooks.
+   Without `expose`, existing manual registration stays in effect.
+   `transports = [local, rest]` alone never publishes an endpoint.
+
+See [Resource Group with four contracts](../DESIGN.md#resource-group-provider-example)
+for a gear that combines the two modes on one listener.
 
 Keep existing per-method `#[server_manual]` users on the legacy path during
 migration. Reject mixed ownership in the new form. Unsupported generated

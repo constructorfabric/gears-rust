@@ -414,7 +414,7 @@ experiments ran separately. Their integration needs the checks below.
 | Owner | Writes | ToolKit supplies |
 |---|---|---|
 | SDK | Base method, idempotency, HTTP verb and path, SDK models, exceptions to defaults | Base trait, REST projection, binding metadata and client |
-| Provider | Domain implementation, local factory and one registrar per exposed projection | Generated registrar by default, host wiring for eligible providers |
+| Provider | Local implementation, factory and `expose = [rest]`. Supply a registrar only for custom projections | Provider wiring, automatic REST capability and registration of routes and OpenAPI |
 | Consumer | SDK dependency, `#[consumes]`, `bind()` and a typed call | Local or resolving handle with the consumer's settings |
 | Host | Composition, transport, credentials and lifecycle choices | Publication gates, discovery and bounded waits |
 
@@ -467,12 +467,34 @@ both layers enabled, including zero retries under `#[no_retry]`.
 
 #### Register several contracts and publish safely
 
-For each enabled public contract, keep its version, binding key and factory.
-Compose the selected registrars on the host router. A second contract needs
-no additional listener. Reject duplicate method/path pairs and operation IDs
-across the assembled API before exposure. Check disabled contracts and
-tenant versus platform authentication separately. The host must never
-resolve the provider's own remote proxy as its local implementation.
+Use `#[provides]` for two independent decisions. `transports` controls
+which outbound client the configuration can select. `expose = [rest]`
+asks the host to mount incoming HTTP routes. Apply it to the whole list
+or only to individual entries. Without it, preserve the current behavior,
+including any hand-written `RestApiCapability`. No listener opens just
+because a gear links the SDK or enables a client feature.
+
+1. For each exposed contract, require a concrete provider with an
+   unconditional local factory and an available server registrar. Reject
+   unsupported protocols, missing server support and conditional or manual
+   wiring with a diagnostic. Leave those providers on explicit registration.
+2. Resolve a typed registrar for the contract and projection. Generated
+   projections provide it with `rest-server`. A custom provider supplies
+   the same interface for the whole projection. Keep the registrar's module
+   path private to the implementation. The prototype looks up
+   `rest::register_<contract>_rest_routes` by convention. Production code
+   must also work with aliases, re-exports and versioned modules.
+3. Build the local service once during provider wiring. Retain it by
+   provider and contract type. Share it with the local client when selected.
+   Even if `clients.provides` selects a remote client, mount only the
+   retained local service. Looking up the outbound client could send an
+   incoming request back to the same endpoint.
+4. Compose one REST capability per gear. Run the selected registrars
+   against the same router and OpenAPI registry in deterministic order.
+   Append any explicit capability for disjoint routes and preserve its
+   health check and directory advertisement policy. Each route has one
+   owner. Reject duplicate method/path pairs and operation IDs before
+   publication, including collisions with manual routes.
 
 Prepare routes privately. Follow the [provider lifecycle](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#provider-lifecycle)
 for both server modes. A prepared router does not authorize dispatch.
@@ -482,6 +504,50 @@ only once it can serve. Verify failed setup, missing authentication and
 partial registration on a shared listener. An unrelated provider can still
 be starting. Process readiness remains a separate check.
 
+#### Resource Group provider example
+
+The gear author supplies four local factories and opts in once. This
+excerpt omits consumer declarations and the struct body.
+
+```rust
+#[toolkit::gear(
+    name = "resource-group",
+    capabilities = [db],
+    gts_publication(crates = [resource_group_sdk]),
+)]
+#[toolkit::provides(
+    contract = [
+        resource_group_sdk::ResourceGroupApi(local = Self::build_api),
+        resource_group_sdk::PlatformResourceGroupReadApi(local = Self::build_platform_reads),
+        resource_group_sdk::ResourceGroupTenantOwnershipApi(local = Self::build_tenant_ownership),
+        resource_group_sdk::ResourceGroupTenantCleanupApi(local = Self::build_tenant_cleanup),
+    ],
+    transports = [local, rest],
+    expose = [rest],
+)]
+pub struct ResourceGroup { /* service state */ }
+```
+
+The host mounts **19 operations on 15 paths**. The gear declares only
+its database capability. Its REST capability follows from `expose`.
+The SDK defines the shared request and response types. The gear keeps
+its business logic, authorization and any custom HTTP behavior.
+
+| Contract | Audience | Operations | Target registrar |
+|---|---|---:|---|
+| `ResourceGroupApi` | Tenant | 12 | Provider supplies the complete tenant registrar |
+| `PlatformResourceGroupReadApi` | Internal | 5 | Generated |
+| `ResourceGroupTenantOwnershipApi` | Internal | 1 | Generated |
+| `ResourceGroupTenantCleanupApi` | Internal | 1 | Generated |
+
+The exposure experiment used the same declaration with **16 generated
+and 3 custom handlers** behind the four registrars. The assembled router
+matched all 19 operation IDs, paths and published schemas. A test with a
+remote outbound override still reached the local handler. The [migration
+plan](#resource-group-migration-and-release-checks) keeps the 12 tenant
+handlers together because the split changed an error response. Test the
+target arrangement with automatic mounting before releasing it.
+
 #### REST compatibility checks
 
 The first generator change must cover the cases below. Test the new form
@@ -490,6 +556,7 @@ gears. A successful expansion alone cannot establish compatible HTTP behavior.
 
 | Case | What must remain observable |
 |---|---|
+| Provider exposure | With no `expose`, publish no additional routes. Exercise a list with only one exposed entry, parallel versions, a local-only client and a remote override. Verify that a missing registrar or duplicate route fails before publication. |
 | API Contracts v1 | Separate SSE and multipart clients. Preserve the request Accept header, response media type, boundary handling, stream items and errors on open, including a missing boundary after HTTP 200. Keep the gRPC projection working. |
 | API Contracts v2 | Generate both unary handlers. Preserve explicit retry for the keyed charge and the existing invoice read policy. |
 | License Enforcement | Preserve all 32 methods including the two lists. Derive the query from the SDK type and retain typed filter and order descriptions for grants and packs. |
@@ -534,7 +601,7 @@ checks within one RG migration PR.
 
 Keep the public twelve-method `ResourceGroupApi` and its custom tenant
 registrar. Generate the five platform reads and the two single-method
-ownership and cleanup projections. Switch each registrar exactly once in
+ownership and cleanup projections. Switch all four to `expose = [rest]` and remove the previous mount calls in
 the same migration PR. Keep the existing lifecycle until the host is ready.
 
 The alternative split generated 16 of 19 handlers. The remaining three
