@@ -34,8 +34,32 @@ implementations. Prefer a custom registrar in that case.
 
 See the [SDK example](0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
 and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-publication).
-Acceptance of this extension would amend the authoring and server choices
-above the existing implementation without changing the gRPC decision.
+The extension changes REST authoring and registration. The accepted gRPC
+decision and existing standalone syntax remain in force.
+
+### Compatibility boundary
+
+**Preserve the client even when the provider owns HTTP.** A custom server
+still needs the request encoding, response framing and retry policy in its
+SDK. For example, the v1 payments feed must request multipart data and
+report a failed open. Dropping its framing would silently select SSE.
+Keep the framing on the HTTP projection and the fallible open on the base.
+The combined syntax must express both without putting HTTP types on the
+base trait. Streaming handlers remain custom.
+
+**Preserve the wire contract when generating a route.** License Enforcement
+needs a typed list query with both OData and an additional subtree flag.
+Use the same filter and ordering metadata, pagination aliases, validation
+and authorization as the existing routes. Treat failure to reproduce any
+of these as a reason to keep the existing projection until it can migrate.
+
+**Migrate independently.** Add the new form alongside the old one.
+Move a working SDK in a separate change once both client and server pass
+the [compatibility checks](../DESIGN.md#rest-compatibility-checks).
+If a change cannot land compatibly, include the affected repository users
+in the same PR. Preserve public consumers outside the repository through
+compatible exports or the existing API. A repository-wide edit alone cannot
+protect external users.
 
 ## Table of Contents
 

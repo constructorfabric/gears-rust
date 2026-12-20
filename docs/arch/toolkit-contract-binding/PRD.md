@@ -207,7 +207,12 @@ A trait with `Extension` suffix MUST represent an in-process contract. It MUST N
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-base-trait-plain`
 
-Base contract traits MUST be plain Rust traits with zero transport annotations, zero macros, and zero binding-mode concerns. They define the domain contract -- what the gear needs or provides.
+The base trait exposed to consumers and plugins MUST define the domain
+contract without transport annotations or binding-mode concerns. For the
+combined declaration proposed in #6467, this requirement applies after macro
+expansion. The author may write HTTP attributes alongside a method signature.
+The macro uses those HTTP attributes to generate the REST projection and
+strips them from both emitted traits.
 
 - **Rationale**: Clean separation of domain logic from transport. Compile-time plugins implement the base trait directly. Consumers depend on `Arc<dyn Trait>`.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`, `cpt-cf-binding-actor-plugin-developer`
@@ -312,7 +317,11 @@ conformance scope with `x-toolkit-spec-scope`.
 **Proposed extension in #6467.** A gear author can declare a REST method once
 and choose generated or custom registration for each projection. In both
 modes the provider must cover the published operations in the shared spec
-and verify the actual HTTP responses against released clients. See the
+and verify the actual HTTP responses against released clients. An SDK can
+select SSE or multipart for a custom streaming server. For generated list
+routes it can preserve typed OData filters and ordering alongside additional
+query fields. Keep existing clients and separate projections usable during
+migration. See the
 [compatibility checks](DESIGN.md#contract-authoring-and-publication).
 
 - **Rationale**: OpenAPI spec is the conformance target for remote implementations and enables spec validation at registration.
@@ -414,7 +423,14 @@ Methods annotated with `#[streaming]` in a transport projection SHALL generate S
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-retryable`
 
-Methods annotated with `#[retryable]` SHALL generate retry logic with exponential backoff. On transient HTTP failures (429, 502, 503, 504), the generated client SHALL retry. Retry policy (max retries, base delay, max delay) SHALL be configured via `ClientConfig`. Methods NOT annotated with `#[retryable]` SHALL return errors immediately without retrying.
+For standalone projections, methods annotated with `#[retryable]` SHALL generate retry logic with exponential backoff. On transient HTTP failures (429, 502, 503, 504), the generated client SHALL retry. Retry policy (max retries, base delay, max delay) SHALL be configured via `ClientConfig`. Standalone methods without `#[retryable]` SHALL return errors without a client retry.
+
+**Proposed combined REST declaration in #6467.** Unary `SafeRead` methods
+are eligible by default. `#[no_retry]` disables retries. A unary
+`IdempotentWrite` requires explicit `#[retryable]` and server deduplication.
+Streams and non-idempotent writes cannot opt in. Preserve attempt counts
+when migrating. Client eligibility never grants the resolver an additional
+write retry. See [retry eligibility and endpoint replacement](DESIGN.md#retry-eligibility-and-endpoint-replacement).
 
 - **Rationale**: Retry semantics are a property of the method, not the caller. Declaring retryability at the contract level prevents inconsistent retry behavior across callers.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`

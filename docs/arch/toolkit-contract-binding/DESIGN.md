@@ -161,7 +161,7 @@ The four-type segregation encodes this asymmetry in the type system. A migration
 | `cpt-cf-binding-fr-rest-client-gen` | `#[toolkit::rest_contract]` generates a `{Trait}Client` struct implementing both the base trait (HTTP dispatch) and the transport trait (default delegation). |
 | `cpt-cf-binding-fr-openapi-gen` | Generated `register_<trait>_routes()` registers routes through `OperationBuilder` into the shared `OpenApiRegistry`, except `#[server_manual]` methods, which need explicit route and OpenAPI registration. The spec stays at `/.well-known/openapi.json`, and no per-trait spec function is emitted. |
 | `cpt-cf-binding-fr-sse-streaming` | Methods annotated with `#[streaming]` generate framing-aware client code: the framing's `Accept` header and its parser into a typed `Stream`. The framing is selected by the marker's argument — `#[streaming]` / `#[streaming(sse)]` is `text/event-stream`, `#[streaming(multipart_mixed)]` is `multipart/mixed` with one JSON item per part. A `#[streaming] async fn` additionally makes the *open* a distinct, fallible operation returning `Result<Stream, E>`. **Under `sse`, only the default (`message`) channel carries typed items**: `done` terminates the stream, `error` is decoded as a `Problem`, and every other named `event:` kind is deliberately ignored, so that a server's `ping`-style keepalive does not surface as a spurious item or a decode error. A protocol that carries its *frame kind* in the `event:` line consequently cannot be read by the generated SSE client at all — for such a protocol the generated client is **`multipart/mixed`-only**, and the frame union belongs in the method's item type (a `#[serde(tag = "…")]` enum), not in the framing. |
-| `cpt-cf-binding-fr-retryable` | Methods annotated with `#[retryable]` generate retry logic with exponential backoff. Retry policy configured via `ClientConfig`. |
+| `cpt-cf-binding-fr-retryable` | Standalone projections use explicit `#[retryable]`. The [combined proposal](#retry-eligibility-and-endpoint-replacement) derives eligibility from idempotency. Client policy comes from `ClientConfig`. |
 | `cpt-cf-binding-fr-contract-error` | `#[derive(ContractError)]` generates Problem Details conversion with an explicit per-variant `#[error_code("…")]` and `#[error_domain("…")]`. Round-trip serialization preserves the original variant **only where the contract method's declared error type is the `ContractError` enum itself** (with a `#[contract_error(fallback)]` variant, which is what generates the total `From<TransportError>`). Declaring `CanonicalError` and relying on the `Problem` round-trip does **not** work: `CanonicalError` has no field for `error_code`, `error_domain` or `context["data"]`, so the domain identity is stripped in both directions — and for the categories whose context type has required fields (`FailedPrecondition`, `ResourceExhausted`, `InvalidArgument`, `Aborted`) the *category* is lost too, a `400` arriving as `Internal` / `500`. Branch on a typed payload ⇒ declare the enum. |
 | `cpt-cf-binding-fr-problem-details` | Runtime provides the `Problem` struct (`toolkit_canonical_errors`) for the RFC 9457 wire format with `error_code` and `error_domain` extension fields. |
 | `cpt-cf-binding-fr-client-config` | Runtime provides `ClientConfig` carrying base URL, timeout, and retry policy. Generated clients accept `ClientConfig` for construction. |
@@ -482,7 +482,55 @@ only once it can serve. Verify failed setup, missing authentication and
 partial registration on a shared listener. An unrelated provider can still
 be starting. Process readiness remains a separate check.
 
+#### REST compatibility checks
+
+The first generator change must cover the cases below. Test the new form
+against the existing declarations in fixtures before migrating individual
+gears. A successful expansion alone cannot establish compatible HTTP behavior.
+
+| Case | What must remain observable |
+|---|---|
+| API Contracts v1 | Separate SSE and multipart clients. Preserve the request Accept header, response media type, boundary handling, stream items and errors on open, including a missing boundary after HTTP 200. Keep the gRPC projection working. |
+| API Contracts v2 | Generate both unary handlers. Preserve explicit retry for the keyed charge and the existing invoice read policy. |
+| License Enforcement | Preserve all 32 methods including the two lists. Derive the query from the SDK type and retain typed filter and order descriptions for grants and packs. |
+| Quota Resolver | Keep the single tenant operation custom with the existing rate-limit zone after authentication. Check the security context and gateway policy. Register the platform contract separately. |
+| AuthN, AuthZ and License Resolver | Use `#[no_retry]` when converting `authenticate`, `evaluate`, `evaluate_batch` and both `is_licensed` methods. Count calls. Preserve the AuthN client exports, error handling and TLS settings. |
+| Quota Enforcement | Mount all three projections on the same host. Verify distinct routes, operation IDs, access policies and client options. |
+
+**Streaming.** The client must be able to select multipart independently
+of server generation. Reject an unsupported framing at compile time. Never
+silently choose SSE for a declared multipart feed. A transport-specific
+selector in the combined declaration belongs to the emitted REST projection.
+Keep the stream's immediate or fallible open semantics on the base. This
+does not add generated streaming handlers.
+
+**Typed list queries.** The License Enforcement local client can convert
+`ListQuery` to an OData query. A plain query decoder alone misses the HTTP
+extractor's behavior. Test `$top` and `$skiptoken` as aliases for `limit`
+and `cursor`, reject duplicate spellings and `$skip`, and compare `$select`,
+filter complexity limits, sorting, cursor errors and `include_subtree` with
+and without permission. Preserve the OpenAPI filter and ordering fields.
+Verify both list operations against the previous server. Keep one query
+structure per generated route. Extra fields do not require a second extractor
+in the public method signature.
+
+**Compatibility gate.** Exercise local-only, client, server and combined
+feature builds. Compile existing implementations, mocks and third-party-style
+imports. Reject partial `#[server_manual]` in the new form and server metadata
+in custom mode. Keep standalone declarations working. Compare captured
+requests, attempt counts, negative responses and the published spec. Include
+HTTP 429 and 504, timeouts and Retry-After on 503. A new resolver policy must
+not multiply client retries. Merge compatible generator work separately
+from examples and per-gear conversions.
+
 #### Resource Group migration and release checks
+
+The experimental base already included two platform operations from #6284.
+For a release with 17 operations, compare against that baseline first. Allow
+only the two intended additions and their required schemas. Freeze the resulting
+19-operation reference before checking the registrar change. If the target
+already has both additions, use its 19-operation reference directly. Run both
+checks within one RG migration PR.
 
 Keep the public twelve-method `ResourceGroupApi` and its custom tenant
 registrar. Generate the five platform reads and the two single-method
@@ -510,6 +558,27 @@ contracts for APIs with independent consumers or versioning.
    with a common ToolKit build. Repeat with released binaries, production
    authentication and the startup matrix before rollout. Keep the previous
    registrar available in the prior release for rollback. Never mount both.
+
+#### Integration with startup and protected transport
+
+Enable individual publication only when the full path from factory to
+authenticated dispatch works. Before preparing a router early, check for
+providers such as AuthZ Resolver that resolve their own service with `get()`
+during REST setup. Use a private local service or retain legacy ordering.
+Check the RG and TR plugin lookups before moving their providers. A lazy
+handle cannot stand in for a required registration. Verify AM with remote
+RG first. Recheck the full AM and TR split after moving the hierarchy plugin
+and testing required and optional root configurations.
+
+Follow [the ADR-0013 rollout in #6471](https://github.com/constructorfabric/gears-rust/pull/6471)
+for both server modes. Check effective `require_tls` on custom clients and
+every replacement endpoint. Verify Directory and proxy addresses, static
+REST and gRPC addresses, FIPS clients using Kubernetes DNS, internal Flight
+Control routes and the GTS job against new connections. A listener switch
+can interrupt calls. A TLS failure never authorizes replay or downgrade.
+Test native enforcement before enabling the secure profile in a native
+deployment. Test declared mesh protection separately. Tenant and platform
+authentication still apply in either case.
 
 ### Lazy binding prototype
 
@@ -750,13 +819,18 @@ Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-decision-default-delegation`
 
+In the [combined proposal](#contract-authoring-and-publication), the macro
+writes the REST redeclaration described below. The same separation applies
+after expansion. Authors can retain separate source files for standalone
+projections.
+
 **Decision**: The contract and its protocol projection are **two distinct Rust traits** in the SDK crate. The base trait (e.g., `NotificationBackend`) carries the domain contract with zero transport annotations. The protocol projection (e.g., `NotificationBackendRest`) **extends** the base via a `: Base` supertrait bound and redeclares each method with protocol-specific annotations (`#[post]`, `#[streaming]`, `#[retryable]`). The `#[toolkit::rest_contract]` macro converts the redeclared methods into default methods that delegate to the base trait via fully-qualified call syntax: `Base::method(self, ...)`. The generated REST client provides a single HTTP dispatch implementation of the base trait; the projection trait's empty impl picks up the delegating defaults.
 
 **Why two traits, not one**:
 
 1. **The contract is the domain, the projection is the wire format**. A compile-time plugin or an in-process implementation depends only on the base trait. It does not import `reqwest`, `axum`, or any transport crate. The base trait is what consumers write against (`Arc<dyn NotificationBackend>`). Mixing HTTP path annotations and streaming markers into the domain trait would pollute the plugin author's world with transport they don't care about.
 
-2. **The projection is protocol-specific**. Multiple projections can coexist on the same base: `NotificationBackendRest` (HTTP), `NotificationBackendGrpc` (protobuf, future). Each lives in its own file, feature-gated independently. Adding a projection is non-breaking — it introduces a new trait extending the existing base, leaves the base untouched, and generates its own client struct.
+2. **The projection is protocol-specific**. Multiple projections can coexist on the same base: `NotificationBackendRest` (HTTP), `NotificationBackendGrpc` (protobuf). Standalone projections can live in separate files with independent feature gates. Adding a projection is non-breaking — it introduces a new trait extending the existing base, leaves the base untouched, and generates its own client struct.
 
 3. **Compile-time enforcement, not runtime convention**. Because the projection uses `: Base` as a supertrait, the Rust trait system enforces that implementors of the projection also implement the base. Because each method is redeclared, the compiler verifies that parameter types, return types, and error types in the projection match the base exactly. Drift between the two is impossible — the code will not compile.
 

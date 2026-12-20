@@ -17,7 +17,10 @@ in one process and across processes.
 
 **Status.** The accepted [eager API](#decision-outcome) remains available on main.
 The examples marked **After** describe the opt-in proposal under review in #6286.
-Implementation is tracked in #6285. This documentation change does not enable it.
+[REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
+are part of the same review. #6285 tracks runtime implementation. Generator
+work and gear migrations follow the delivery plan in #6226. The proposal
+requires acceptance and merge of #6467 before implementation starts.
 
 ## Contents
 
@@ -115,6 +118,16 @@ Keep the verbs, paths, idempotency and client retry settings in the SDK.
 The consumer keeps the [same call](#a-call-inside-init). Both choices follow
 [ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
 and the [same publication checks](../DESIGN.md#contract-authoring-and-publication).
+
+**What happens on the first call?** Suppose the consumer calls
+`get_invoice` from parallel `init()` while the provider is still starting.
+The handle can wait within the caller's budget. A generated handler and a
+custom handler both stay unavailable until their provider has completed
+its required startup and host checks. An unrelated gear can still keep
+`/readyz` at 503. If the connection fails after dispatch, the
+[recovery rules](#failure-and-recovery) permit at most one eligible
+replacement read. Explicit retry on the keyed `charge` allows the configured
+client policy only. The resolver never replays that write.
 
 #### Consumer change in Account Management
 
