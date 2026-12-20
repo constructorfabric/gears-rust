@@ -191,8 +191,15 @@ A slow unrelated gear need not block it. A failed hook prevents publication of t
 provider. A hook or wiring failure aborts host startup. Calls already made to
 completed peers may have had effects.
 
-Keep legacy lifecycle barriers for gears that depend on them. A gear that relies on
-all peers completing `init()` before its `post_init()` must be audited before opt-in.
+**Before opting in**, check what `post_init()` assumes. Legacy gears run it after
+the group's `init()` calls and proxy wiring. Individual publication preserves
+neither that group barrier nor an early registration of the provider's own client.
+
+For example, a provider that replaces manual registration in `init()` with automatic
+wiring cannot use `get::<dyn MyApi>()` in `post_init()` to retrieve its own client.
+Use the private service initialized in `init()` directly, or keep the legacy
+lifecycle and registration until the hook can run independently. Registering
+the client early would expose an unfinished provider.
 
 ### Conditional providers
 

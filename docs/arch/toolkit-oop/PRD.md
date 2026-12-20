@@ -694,8 +694,11 @@ Details body. The caller process MUST NOT crash.
 
 **Alternative Flows**:
 
-- **Pod crashes**: K8s restarts the pod. Its directory lease expires (`cpt-cf-fr-directory-liveness`), and the
-  built-in edge prunes its routes on the next directory poll.
+- **Pod crashes**: Kubernetes restarts the pod. During lease grace
+  (`cpt-cf-fr-directory-liveness`), the built-in edge can retain a `Quarantined` instance
+  if no instance of that gear is serving. If the entire Directory snapshot becomes empty,
+  the edge preserves routes for the first three consecutive empty polls. A replacement
+  pod may register before the edge prunes the routes.
 
 #### Inter-Gear Call Across Process Boundary
 

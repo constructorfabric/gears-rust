@@ -111,8 +111,11 @@ a handle can exist before its target. Required registrations are validated after
 registrations fail startup. A participating provider can serve authenticated calls after
 its own required hooks and wiring succeed, even while another gear is initializing and
 `/readyz` returns 503. Never expose an unfinished provider to break a mutual wait.
-Ordinary discovery keeps the startup rules above. After a disconnect, a retry requires
-a different serving endpoint.
+Ordinary discovery keeps the startup rules above. Only the additional
+[replay proposed in ADR-0004](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#failure-and-recovery)
+requires a different serving endpoint. An eligible discovered unary `SafeRead` may
+be replayed once after a confirmed socket disconnect, within the original deadline.
+Existing SDK retry policies are unchanged and cannot be combined with this replay.
 
 ### Health Endpoint Responses
 

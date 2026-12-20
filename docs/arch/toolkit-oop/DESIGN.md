@@ -1248,14 +1248,19 @@ sequenceDiagram
             end
         end
     and Background: readiness probe of remote bindings
-        loop For each discovery-bound remote dependency
-            Worker->>Dir: ResolveRestService(dep_name)
-            alt dep not yet registered
-                Dir-->>Worker: not found
-                Worker->>Worker: backoff, retry
-            else resolved
-                Dir-->>Worker: ServiceEndpoint { rest_url }
-                Worker->>Worker: mark dependency resolved
+        loop Each discovery-bound dependency
+            opt REST endpoint required
+                Worker->>Dir: ResolveRestService(gear_name)
+                Dir-->>Worker: REST endpoint or missing
+            end
+            loop Each required gRPC service
+                Worker->>Dir: ResolveGrpcService(service_name)
+                Dir-->>Worker: gRPC endpoint or missing
+            end
+            alt All required targets resolved
+                Worker->>Worker: Mark dependency resolved
+            else Targets missing
+                Worker->>Worker: Back off and retry only missing targets
             end
         end
         Note over Worker: Discovery complete → re-evaluate startup,<br/>health and drain before reporting ready
@@ -1319,10 +1324,20 @@ sequenceDiagram
         Pod->>GWP: register_routes(gear, openapi, svc_url)
         GWP->>GWP: Kong Admin API → create route/service
     and Background: readiness probe of remote bindings
-        loop For each discovery-bound remote dependency
-            Pod->>Dir: ResolveRestService(dep)
-            Dir-->>Pod: ServiceEndpoint (or retry)
-            Pod->>Pod: mark dependency resolved
+        loop Each discovery-bound dependency
+            opt REST endpoint required
+                Pod->>Dir: ResolveRestService(gear_name)
+                Dir-->>Pod: REST endpoint or missing
+            end
+            loop Each required gRPC service
+                Pod->>Dir: ResolveGrpcService(service_name)
+                Dir-->>Pod: gRPC endpoint or missing
+            end
+            alt All required targets resolved
+                Pod->>Pod: Mark dependency resolved
+            else Targets missing
+                Pod->>Pod: Back off and retry only missing targets
+            end
         end
         Note over Pod: Discovery complete → re-evaluate startup,<br/>health and drain before reporting ready
     end
