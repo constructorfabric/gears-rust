@@ -417,6 +417,10 @@ fn resident_kib(pid: u32) -> u64 {
 /// and printed. Then every feed is dropped, and within [`CLOSE_BOUND`]
 /// Alice's tenant holds no group. The relay read every request head.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads the api's resident memory from /proc/<pid>/status (Linux only)"
+)]
 async fn thirty_two_feeds_open_with_at_most_ten_broker_calls_each() {
     let binaries = Binaries::from_env();
     let idp = TestIdp::spawn("expense-reports").await;
