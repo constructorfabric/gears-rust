@@ -751,20 +751,29 @@ fn pipe_lines(n: u64) -> String {
 // signal that lands before it is not an outcome: the attempt (no exit code)
 // is discarded and the scenario starts again with a fresh spawn, at most
 // SIGNAL_ATTEMPTS times; any other wrong outcome fails at once.
+//
+// The test holds the child's stdin open until the child has exited:
+// `wait_with_output` closes a stdin it still owns, and an end of input that
+// reaches the child beside the signal can end the run as a finished pipe
+// (exit 0) before the signal arrives, which is not the scenario named here.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_ends_produce_while_stdin_waits() {
     for attempt in 1..=SIGNAL_ATTEMPTS {
-        let Ok(child) = spawned_pipe("http://127.0.0.1:1").spawn() else {
+        let Ok(mut child) = spawned_pipe("http://127.0.0.1:1").spawn() else {
             panic!("eventctl did not start");
         };
         let Some(pid) = child.id() else {
             panic!("eventctl has no pid");
         };
+        let Some(stdin) = child.stdin.take() else {
+            panic!("eventctl has no stdin pipe");
+        };
 
         tokio::time::sleep(SIGNAL_AT).await;
         kill("-INT", pid);
-        let Ok(finished) = tokio::time::timeout(PRODUCE_EXIT_BOUND, child.wait_with_output()).await
-        else {
+        let waited = tokio::time::timeout(PRODUCE_EXIT_BOUND, child.wait_with_output()).await;
+        drop(stdin);
+        let Ok(finished) = waited else {
             panic!(
                 "eventctl did not exit within {} s of the signal",
                 PRODUCE_EXIT_BOUND.as_secs()
