@@ -24,6 +24,7 @@ requires acceptance and merge of #6467 before implementation starts.
 
 ## Contents
 
+- [One call from client to server](#one-call-from-client-to-server)
 - [Developer experience and migration examples](#developer-experience-and-migration-examples)
 - [Startup, cycles and deadlines](#lazy-contract-bindings)
 - [Failure and recovery](#failure-and-recovery)
@@ -49,6 +50,46 @@ makes an eager lookup depend on which gear happens to initialize first.
 
 The following excerpts omit unrelated fields and imports. The host enables the
 [proposed lifecycle](../DESIGN.md#what-the-host-enables) for the participating gears.
+
+#### One call from client to server
+
+**Proposed in #6467.** The SDK author declares `get_invoice` once. The
+consumer calls `payments.get_invoice(caller, invoice_id).await?` through
+`PaymentApiV2` in both deployments. The diagram follows a call to a local
+implementation or to a REST provider found through Directory.
+
+```mermaid
+flowchart TD
+    Caller["Consumer calls get_invoice"] --> Handle["PaymentApiV2 handle from bind()"]
+    Handle -->|Local implementation| Service["Provider implements PaymentApiV2"]
+    Handle -->|Remote REST| Resolver["PaymentApiV2RestResolvingClient"]
+    Resolver -->|Select endpoint| Client["PaymentApiV2RestClient"]
+    Client -->|HTTP GET| Route["Authenticated invoice route"]
+    Route -->|Generated server| Generated["Generated handler"]
+    Route -->|Custom server| Custom["Gear handler"]
+    Generated --> Service
+    Custom --> Service
+```
+
+For REST, the client sends `GET /api-contracts/v2/invoices/{invoice_id}`.
+The server supplies the authenticated caller's security context. The client
+decodes the response into an invoice or a contract error. The provider
+chooses **one server mode per projection** when registering routes. The two
+handler branches show alternatives for that same request.
+
+| Role | What you write or configure | What ToolKit supplies |
+|---|---|---|
+| SDK author | One signature, SDK types, idempotency, HTTP verb and path | A transport-free base trait and a separate REST projection |
+| Consumer | Declare `#[consumes]`, call `bind::<dyn PaymentApiV2>()` on ClientHub and use the handle | A binding to the selected target. With `rest-client`, the SDK supplies the resolving client and HTTP client shown above |
+| Provider | Implement `PaymentApiV2`, declare `#[provides]` and supply the local factory | Automatic wiring for eligible contracts |
+| Generated REST server | Enable `rest-server` and call `register_payment_api_v2_rest_routes` with the router, OpenAPI registry and local service | Handlers and a registrar that builds the routes and OpenAPI operations |
+| Custom REST server | Choose `server = manual` and register every handler, policy and OpenAPI operation through `OperationBuilder` | The same generated REST clients and HTTP binding |
+| Host | Configure composition, transport, credentials and lifecycle | Binding plans and [publication checks](#provider-lifecycle) |
+
+`#[provides]` wires the binding. The provider mounts the routes in REST
+setup. Several projections can share a listener. The opt-in
+[gRPC projection](0008-cpt-cf-binding-adr-grpc-projection.md) has its own
+generated client and a hand-written tonic server.
 
 #### One invoice contract from SDK to provider
 
