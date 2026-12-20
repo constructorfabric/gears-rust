@@ -506,7 +506,7 @@ be starting. Process readiness remains a separate check.
 
 #### Resource Group provider example
 
-The gear author supplies four local factories and opts in once. This
+The gear author opts in once for the two REST contracts from [#6476](https://github.com/constructorfabric/gears-rust/pull/6476). This
 excerpt omits consumer declarations and the struct body.
 
 ```rust
@@ -519,8 +519,6 @@ excerpt omits consumer declarations and the struct body.
     contract = [
         resource_group_sdk::ResourceGroupApi(local = Self::build_api),
         resource_group_sdk::PlatformResourceGroupReadApi(local = Self::build_platform_reads),
-        resource_group_sdk::ResourceGroupTenantOwnershipApi(local = Self::build_tenant_ownership),
-        resource_group_sdk::ResourceGroupTenantCleanupApi(local = Self::build_tenant_cleanup),
     ],
     transports = [local, rest],
     expose = [rest],
@@ -528,7 +526,7 @@ excerpt omits consumer declarations and the struct body.
 pub struct ResourceGroup { /* service state */ }
 ```
 
-The host mounts **19 operations on 15 paths**. The gear declares only
+The host mounts **17 operations**. The gear declares only
 its database capability. Its REST capability follows from `expose`.
 The SDK defines the shared request and response types. The gear keeps
 its business logic, authorization and any custom HTTP behavior.
@@ -537,16 +535,19 @@ its business logic, authorization and any custom HTTP behavior.
 |---|---|---:|---|
 | `ResourceGroupApi` | Tenant | 12 | Provider supplies the complete tenant registrar |
 | `PlatformResourceGroupReadApi` | Internal | 5 | Generated |
-| `ResourceGroupTenantOwnershipApi` | Internal | 1 | Generated |
-| `ResourceGroupTenantCleanupApi` | Internal | 1 | Generated |
 
-The exposure experiment used the same declaration with **16 generated
-and 3 custom handlers** behind the four registrars. The assembled router
-matched all 19 operation IDs, paths and published schemas. A test with a
-remote outbound override still reached the local handler. The [migration
-plan](#resource-group-migration-and-release-checks) keeps the 12 tenant
-handlers together because the split changed an error response. Test the
-target arrangement with automatic mounting before releasing it.
+Tenant deletion stays outside this declaration. Keep the ownership check
+and cleanup in process until [#6534](https://github.com/constructorfabric/gears-rust/issues/6534).
+That issue proposes a synchronous internal ownership check for soft deletion
+and a tenant-erased event for hard deletion. Resource Group consumes the
+event idempotently. Never expose a cleanup endpoint. Only the ownership
+check would add an HTTP operation, bringing the total to 18.
+
+The isolated prototype registered 19 operations on 15 paths, including two
+experimental tenant lifecycle endpoints. It matched its own OpenAPI baseline
+and kept inbound requests local under an outbound override. Those results
+do not establish compatibility with the 17-operation release baseline.
+See the [migration checks](#resource-group-migration-and-release-checks).
 
 #### REST compatibility checks
 
@@ -592,19 +593,16 @@ from examples and per-gear conversions.
 
 #### Resource Group migration and release checks
 
-The experimental base already included two platform operations from #6284.
-For a release with 17 operations, compare against that baseline first. Allow
-only the two intended additions and their required schemas. Freeze the resulting
-19-operation reference before checking the registrar change. If the target
-already has both additions, use its 19-operation reference directly. Run both
-checks within one RG migration PR.
-
+Freeze the 17 operations from #6476 before switching registration.
 Keep the public twelve-method `ResourceGroupApi` and its custom tenant
-registrar. Generate the five platform reads and the two single-method
-ownership and cleanup projections. Switch all four to `expose = [rest]` and remove the previous mount calls in
-the same migration PR. Keep the existing lifecycle until the host is ready.
+registrar. Generate the five platform reads. Switch these two contracts
+to `expose = [rest]` and remove their previous mount calls in the same
+migration PR. Keep the existing lifecycle until the host is ready.
+Check the assembled router and OpenAPI for the absence of a tenant cleanup
+endpoint. If #6534 has already added the platform ownership check, include
+it in the baseline and verify its authentication and absence at the edge.
 
-The alternative split generated 16 of 19 handlers. The remaining three
+The experimental split generated 16 of 19 handlers. The remaining three
 needed a creation Location header, force-delete dispatch and byte-length
 validation. Keeping the public trait required two server views, repeated
 signatures and route option forwarding. The tenant module shrank from 503
@@ -615,7 +613,7 @@ contracts for APIs with independent consumers or versioning.
    client/server feature matrix. Check full method coverage, HTTP bindings
    and operation IDs against the composed router. Compare the full OpenAPI
    snapshot, including policy metadata.
-2. Run old client against new server and the reverse. Exercise all 19 routes,
+2. Run old client against new server and the reverse. Exercise every baseline route,
    both auth planes, OData, response headers, JSON nulls, error bodies and
    actual request counts. Keep raw and middleware tests for malformed PUT
    on update (400) and a missing name (422). The generated variant changed
@@ -633,8 +631,8 @@ authenticated dispatch works. Before preparing a router early, check for
 providers such as AuthZ Resolver that resolve their own service with `get()`
 during REST setup. Use a private local service or retain legacy ordering.
 Check the RG and TR plugin lookups before moving their providers. A lazy
-handle cannot stand in for a required registration. Verify AM with remote
-RG first. Recheck the full AM and TR split after moving the hierarchy plugin
+handle cannot stand in for a required registration. Verify remote tenant deletion only once #6534 provides the ownership
+check and cleanup event. Recheck the full AM and TR split after moving the hierarchy plugin
 and testing required and optional root configurations.
 
 Follow [the ADR-0013 rollout in #6471](https://github.com/constructorfabric/gears-rust/pull/6471)

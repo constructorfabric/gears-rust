@@ -33,7 +33,7 @@ contracts we propose the following rules.
    Without `expose`, existing manual registration stays in effect.
    `transports = [local, rest]` alone never publishes an endpoint.
 
-See [Resource Group with four contracts](../DESIGN.md#resource-group-provider-example)
+See [Resource Group provider example](../DESIGN.md#resource-group-provider-example)
 for a gear that combines the two modes on one listener.
 
 Keep existing per-method `#[server_manual]` users on the legacy path during
