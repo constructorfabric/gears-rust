@@ -309,6 +309,12 @@ Generated `register_<trait>_routes()` code SHALL register operations and schemas
 `OperationBuilder`. The shared `OpenApiRegistry` builds the document and marks its minimum
 conformance scope with `x-toolkit-spec-scope`.
 
+**Proposed extension in #6467.** A gear author can declare a REST method once
+and choose generated or custom registration for each projection. In both
+modes the provider must cover the published operations in the shared spec
+and verify the actual HTTP responses against released clients. See the
+[compatibility checks](DESIGN.md#contract-authoring-and-publication).
+
 - **Rationale**: OpenAPI spec is the conformance target for remote implementations and enables spec validation at registration.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`, `cpt-cf-binding-actor-service-directory`
 

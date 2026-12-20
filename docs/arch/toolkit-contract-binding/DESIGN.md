@@ -1,6 +1,7 @@
 # Technical Design — ToolKit Contract Binding
 
 **Changing a gear?** Start with [before and after examples](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#developer-experience-and-migration-examples).
+For SDK authoring and server choices, see [contract authoring and publication](#contract-authoring-and-publication).
 For the proposed startup sequence and failure rules, see [lazy binding](#lazy-binding-prototype).
 For a gear using `get()` on main, see [current wiring](#current-consumer-wiring).
 
@@ -402,6 +403,113 @@ Local contracts (Embedded, Extension) do not require `SecurityContext` because t
 Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. Registration-time conformance checks are deferred. A successful discovery lookup does not prove that the expected route exists.
 
 ## 3. Key Decisions
+
+### Contract authoring and publication
+
+**Proposal for #6467.** Follow [one invoice call](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
+from the SDK to the consumer. [D7](#d7-server-side-route-registration-via-operationbuilder)
+describes the existing standalone API. The new form is opt-in. The two
+experiments ran separately. Their integration needs the checks below.
+
+| Owner | Writes | ToolKit supplies |
+|---|---|---|
+| SDK | Base method, idempotency, HTTP verb and path, SDK models, exceptions to defaults | Base trait, REST projection, binding metadata and client |
+| Provider | Domain implementation, local factory and one registrar per exposed projection | Generated registrar by default, host wiring for eligible providers |
+| Consumer | SDK dependency, `#[consumes]`, `bind()` and a typed call | Local or resolving handle with the consumer's settings |
+| Host | Composition, transport, credentials and lifecycle choices | Publication gates, discovery and bounded waits |
+
+#### From one declaration to HTTP
+
+Expand the combined declaration into a transport-free base and the same
+projection machinery used by standalone clients. A local-only SDK build
+must work without router dependencies. Keep server dependencies behind
+`rest-server`. Preserve public module paths, aliases and mock implementations.
+
+- Bind path placeholders by name. Decode the declared query, body and typed
+  OData inputs. Use SDK request and response types directly where the JSON
+  representation matches. Preserve serde names, schema names and nullable
+  fields. Use an explicit adapter when the public shapes differ.
+- In generated mode use `OperationBuilder` for the handler and the shared
+  OpenAPI registry. With `openapi_docs`, the first two doc paragraphs give
+  the summary and description. Set tags, parameter descriptions and error
+  lists once per projection. For example, `errors(400, 404, 500)` sets the
+  default and `error_set(list, 400, 500)` defines a reusable replacement.
+  A method uses `#[rest(errors(list))]` or an explicit list. This documents
+  responses. Domain error mapping and middleware still determine the wire
+  response. Pin published operation IDs when names change.
+- With `server = manual` generate the client and HTTP metadata. The provider
+  registers every operation and schema itself, including error responses,
+  auth plane, limits and middleware. Reject generated OpenAPI options and
+  per-method server settings in this mode. Use it for custom dispatch, response
+  headers, streaming or unsupported extraction. No method hooks or automatic
+  fallback. Existing standalone projections retain their explicit markers.
+- gRPC stays opt-in under [ADR-0008](ADR/0008-cpt-cf-binding-adr-grpc-projection.md).
+  Keep the separate protobuf mapping, generated client and hand-written
+  tonic service. They share the base and lifecycle rules. HTTP metadata
+  cannot describe protobuf compatibility or stream framing.
+
+#### Retry eligibility and endpoint replacement
+
+| Combined REST method | Client retry eligibility | Resolver replay |
+|---|---|---|
+| Unary `SafeRead` | On by default, `#[no_retry]` disables it | At most one eligible replay |
+| Unary `IdempotentWrite` | Explicit `#[retryable]` requires server-side deduplication | Never |
+| `NonIdempotentWrite` or stream | Reject `#[retryable]` | Never |
+
+Preserve explicit retry semantics for standalone projections. Compare attempt
+counts before migrating. A retry marker permits the configured client policy.
+It never grants the resolver permission to replay a write. In a resolving
+client, use one shared attempt budget and deadline. A replacement read consumes
+the retry allowance. Disable nested retries on that path. Require a replayable
+request, a confirmed connection failure and a different serving endpoint.
+A timeout or cancellation cannot trigger failover. Test dispatch counts with
+both layers enabled, including zero retries under `#[no_retry]`.
+
+#### Register several contracts and publish safely
+
+For each enabled public contract, keep its version, binding key and factory.
+Compose the selected registrars on the host router. A second contract needs
+no additional listener. Reject duplicate method/path pairs and operation IDs
+across the assembled API before exposure. Check disabled contracts and
+tenant versus platform authentication separately. The host must never
+resolve the provider's own remote proxy as its local implementation.
+
+Prepare routes privately. Follow the [provider lifecycle](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#provider-lifecycle)
+for both server modes. A prepared router does not authorize dispatch.
+After the provider's required hooks and wiring succeed, expose only ready
+targets with their required authentication. Advertise a remote endpoint
+only once it can serve. Verify failed setup, missing authentication and
+partial registration on a shared listener. An unrelated provider can still
+be starting. Process readiness remains a separate check.
+
+#### Resource Group migration and release checks
+
+Keep the public twelve-method `ResourceGroupApi` and its custom tenant
+registrar. Generate the five platform reads and the two single-method
+ownership and cleanup projections. Switch each registrar exactly once in
+the same migration PR. Keep the existing lifecycle until the host is ready.
+
+The alternative split generated 16 of 19 handlers. The remaining three
+needed a creation Location header, force-delete dispatch and byte-length
+validation. Keeping the public trait required two server views, repeated
+signatures and route option forwarding. The tenant module shrank from 503
+to 456 lines. The views add no discovery identities. Reserve separate public
+contracts for APIs with independent consumers or versioning.
+
+1. Compile SDK consumers, existing implementations and mocks across the
+   client/server feature matrix. Check full method coverage, HTTP bindings
+   and operation IDs against the composed router. Compare the full OpenAPI
+   snapshot, including policy metadata.
+2. Run old client against new server and the reverse. Exercise all 19 routes,
+   both auth planes, OData, response headers, JSON nulls, error bodies and
+   actual request counts. Keep raw and middleware tests for malformed PUT
+   on update (400) and a missing name (422). The generated variant changed
+   plain text to Problem Details and changed the normalized problem type
+   from `about:blank` to `invalid_argument` despite identical OpenAPI.
+3. The custom tenant candidate passed 16 mixed-version scenarios locally
+   with a common ToolKit build. Repeat with released binaries, production
+   authentication and the startup matrix before rollout. Keep the previous
+   registrar available in the prior release for rollback. Never mount both.
 
 ### Lazy binding prototype
 

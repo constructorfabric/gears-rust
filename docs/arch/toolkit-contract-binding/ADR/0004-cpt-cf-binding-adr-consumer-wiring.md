@@ -47,6 +47,75 @@ makes an eager lookup depend on which gear happens to initialize first.
 The following excerpts omit unrelated fields and imports. The host enables the
 [proposed lifecycle](../DESIGN.md#what-the-host-enables) for the participating gears.
 
+#### One invoice contract from SDK to provider
+
+**Proposed in #6467.** Start in the SDK. Today `contract_v2.rs` and
+`rest_v2.rs` both declare these signatures. In the combined form, the author
+keeps one declaration per method. The error lists illustrate the syntax.
+Use the published responses when migrating an existing API.
+
+```rust
+#[toolkit::contract(
+    gear = "api-contracts", version = "v2",
+    rest(base_path = "/api-contracts/v2", require_full_coverage,
+         openapi_docs, errors(400, 404, 500))
+)]
+pub trait PaymentApiV2: Send + Sync {
+    /// Charge a payment
+    ///
+    /// Reuse the same scoped idempotency key on retry.
+    #[idempotency(IdempotentWrite)]
+    #[post("/payments/charge")]
+    #[retryable]
+    #[rest(errors(400, 409, 500))]
+    async fn charge(&self, ctx: SecurityContext, req: ChargeV2Request)
+        -> Result<ChargeV2Response, CanonicalError>;
+
+    /// Get an invoice
+    ///
+    /// Return the invoice visible to the caller.
+    #[idempotency(SafeRead)]
+    #[get("/invoices/{invoice_id}")]
+    async fn get_invoice(&self, ctx: SecurityContext, invoice_id: String)
+        -> Result<Invoice, CanonicalError>;
+}
+```
+
+The developer implements `PaymentApiV2` and retains the local factory.
+The macro emits the separate REST projection, client and route registrar.
+Keep the existing gear attribute and v1 declaration alongside this one.
+
+```rust
+#[toolkit::provides(
+    contract = api_contracts_sdk::PaymentApiV2,
+    local = Self::build_local_v2,
+    transports = [local, rest],
+)]
+// Other gear attributes omitted.
+pub struct ApiContracts;
+```
+
+In the provider's REST setup, pass the local implementation to the registrar.
+
+```rust
+api_contracts_sdk::rest_v2::register_payment_api_v2_rest_routes(router, openapi, service_v2)
+```
+
+Preserve the SDK module path with a re-export if the declaration moves.
+Host wiring publishes the eligible binding. The registrar builds the HTTP
+routes. For a custom server, replace the example's REST options with
+
+```rust
+rest(base_path = "/api-contracts/v2", require_full_coverage, server = manual)
+```
+
+Remove `#[rest(errors(...))]` from `charge`. The custom registrar owns
+the summaries and error lists for both methods through `OperationBuilder`.
+Keep the verbs, paths, idempotency and client retry settings in the SDK.
+The consumer keeps the [same call](#a-call-inside-init). Both choices follow
+[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
+and the [same publication checks](../DESIGN.md#contract-authoring-and-publication).
+
 #### Consumer change in Account Management
 
 **Before — eager lookup.** Account Management lists `authz_resolver` in `deps`. Its `init` needs the AuthZ client to be registered already.

@@ -9,6 +9,34 @@ date: 2026-06-02
 
 **ID**: `cpt-cf-binding-adr-projection-server-gen`
 
+## Proposed extension for #6467
+
+The accepted rules below describe the separate projection API. For new REST
+contracts we propose two independent choices.
+
+1. **Authoring.** Keep a standalone projection or write the signature once
+   with optional `rest(...)` on `#[toolkit::contract]`. The macro removes REST
+   attributes from the base and emits the same two layers. This revisits the
+   source syntax discussed in [ADR-0005](0005-cpt-cf-binding-adr-single-trait-unified.md).
+   Adding inline HTTP metadata edits the SDK source. Authors who need an
+   independently maintained projection can continue to use separate files.
+2. **Server ownership.** One registrar owns the entire REST projection.
+   Generated is the default. With `server = manual` the gear owns all handlers
+   and OpenAPI registration. Both modes retain the HTTP binding and generated
+   client. A gear can expose multiple contracts with different modes.
+
+Keep existing per-method `#[server_manual]` users on the legacy path during
+migration. Reject mixed ownership in the new form. Unsupported generated
+methods fail compilation. A per-operation callback API would add a second
+handler interface and still leave authors responsible for response semantics.
+Splitting a published trait just to gain generation can also break external
+implementations. Prefer a custom registrar in that case.
+
+See the [SDK example](0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
+and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-publication).
+Acceptance of this extension would amend the authoring and server choices
+above the existing implementation without changing the gRPC decision.
+
 ## Table of Contents
 
 1. [Context and Problem Statement](#context-and-problem-statement)
