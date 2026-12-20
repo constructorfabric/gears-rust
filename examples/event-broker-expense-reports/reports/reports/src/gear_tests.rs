@@ -18,7 +18,7 @@ use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_security::{BearerAuthenticator, DynBearerAuthenticator};
 use uuid::Uuid;
 
-use super::{ReportsGear, Role};
+use super::{ReplicaId, ReportsGear, Role, resolve_replica_id};
 
 const WORKLOAD: &str = "reports-test-workload";
 
@@ -113,7 +113,10 @@ async fn run_role(role: Role) -> anyhow::Result<()> {
         CancellationToken::new(),
     )
     .with_db(toolkit_db::DBProvider::new(db));
-    let gear = ReportsGear::default();
+    let gear = ReportsGear {
+        replica_id_override: Some(ReplicaId::try_new("worker-test".into())?),
+        ..Default::default()
+    };
     gear.init(&ctx).await?;
     assert!(gear.sign_in.get().is_none());
 
@@ -166,4 +169,23 @@ async fn api_installs_the_remote_authenticator_for_the_process() -> anyhow::Resu
 #[tokio::test]
 async fn worker_checks_its_first_token_with_the_remote_resolver() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), run_role(Role::Worker)).await?
+}
+
+#[test]
+fn an_overlong_host_name_is_rejected_without_being_quoted() {
+    let host_name = "h".repeat(67);
+    let error = resolve_replica_id(Err(std::env::VarError::NotPresent), || {
+        Ok(host_name.clone().into())
+    })
+    .expect_err("a 67-byte host name is not a replica id");
+    let message = error.to_string();
+    assert!(message.starts_with("the host name"), "{message}");
+    assert!(!message.contains(&host_name), "{message}");
+}
+
+#[test]
+fn the_environment_value_wins_over_the_host_name() -> anyhow::Result<()> {
+    let id = resolve_replica_id(Ok("pod-0".into()), || panic!("the host name is not read"))?;
+    assert_eq!(id, ReplicaId::try_new("pod-0".into())?);
+    Ok(())
 }
