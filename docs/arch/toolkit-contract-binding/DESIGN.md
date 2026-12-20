@@ -800,12 +800,30 @@ its dependent. Start newly eligible work without waiting for unrelated peers.
 The host owns the in-flight work and stops pending initialization on failure or
 cancellation. A failed startup discards its hub.
 
+[ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#provider-lifecycle)
+distinguishes handle acquisition, private construction and publication.
+Caller A can acquire its handle before, during or after provider B's startup.
+Only B's hooks, automatic wiring and publication have a fixed order.
+
 | Stage | What the host can expose |
 |---|---|
-| A provider is still initializing | Other completed providers may serve. Keep this provider private |
-| Its required hooks succeed | For individual publication, run `init()`, `post_init()` and `start()` in that order before generated wiring |
-| Its enabled contracts are wired | Local calls can resolve. Install authenticated REST routes and gRPC services on their shared listeners and advertise the corresponding surfaces |
+| A acquires a handle | Resolve the declared binding plan. Returning a handle neither constructs B nor makes B callable. |
+| B prepares its implementation | Run B's `init()`, `post_init()` and `start()` in order. Keep any service state created by those hooks private. Other completed providers may serve. |
+| The host publishes B | After the hooks succeed, run automatic wiring. A local factory may return prepared state or create the implementation here. Successful provider registration makes the target visible to local callers. Install and advertise each remote surface only with its required authentication in place. |
 | A later peer fails | Abort startup and withdraw serving state. Already executed calls may have changed state |
+
+**Self-calls.** If B needs its own implementation, retain it privately and
+have the local factory return that same instance. For example, a payment
+gear can call `self.service.get_invoice(caller, id).await?` using the SDK
+trait. Preserve authorization and domain checks. Never wait for B's own
+public handle during B's startup. A shared registration via
+`ClientHub::register` is immediately visible to other views. Delaying
+route installation alone cannot protect local callers.
+
+An explicit provider transport override can put a transport client in
+that shared slot. Caller identity does not override the transport choice.
+Keep internal calls and inbound handlers on the local service to avoid
+a network round trip or routing a request back into the same handler.
 
 Automatic wiring runs in HostRuntime. Calling `Gear::init()` directly does not
 run it. Evaluate conditional factories against initialized state. A registration
@@ -888,6 +906,9 @@ split hosts, then run transport failures over REST and supported gRPC paths.
 
 | Scenario | Required observation |
 |---|---|
+| B pauses in `post_init()` or `start()` | A can hold a handle. B can use prepared private state. Observe zero dispatches to B until publication. Fail either hook and verify no publication. |
+| B selects an outbound REST or gRPC override | An ordinary hub lookup honors the configured client. B's direct service call and inbound handler make zero outbound calls to B. |
+| Legacy provider registers explicitly in `init()` | Its existing lookup in `post_init()` still works. Verify consumed proxies are also installed before that hook. |
 | Cyclic handles, one-way read and C → A → B | Both start orders converge when providers succeed within budget |
 | Mutual waits or cancellation | Bounded exit without publishing an unfinished provider |
 | Delayed or failed hooks, shared listener | No call reaches an unfinished gear. A completed peer can serve with AuthN while the process is unready |

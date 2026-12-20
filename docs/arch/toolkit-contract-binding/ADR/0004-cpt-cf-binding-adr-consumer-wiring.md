@@ -348,23 +348,40 @@ It schedules independent application gears concurrently while respecting retaine
 legacy prerequisites. No application may depend on the relative order of independent
 gears across restarts.
 
-Each provider can become callable as soon as **its own** required setup, wiring and
-authentication checks succeed. For individual publication the prototype runs
-`init()`, `post_init()` and `start()` for that provider before automatic wiring.
-The local target and authenticated routes can then become available independently.
-A slow unrelated gear need not block it. A failed hook prevents publication of that
-provider. A hook or wiring failure aborts host startup. Calls already made to
-completed peers may have had effects.
+For **individual publication**, distinguish three operations. A caller can
+hold a handle while the provider is still starting.
 
-**Before opting in**, check what `post_init()` assumes. Legacy gears run it after
-the group's `init()` calls and proxy wiring. Individual publication preserves
-neither that group barrier nor an early registration of the provider's own client.
+| Operation | Who acts and when | What becomes available |
+|---|---|---|
+| Acquire a handle | Consumer A calls `bind()` for a declared dependency during `init()` | A can store the handle. An async call can wait within A's startup deadline. |
+| Prepare the implementation | Provider B can build private service state during `init()`. Its local factory can return that instance or construct one during automatic wiring after `start()`. | B can use its initialized state internally. Construction alone gives other gears no access. |
+| Publish the provider | The host runs B's automatic wiring after B completes `init()`, `post_init()` and `start()`, in that order. | Local calls can resolve once wiring succeeds. Each remote surface also needs its authentication checks before accepting calls. |
 
-For example, a provider that replaces manual registration in `init()` with automatic
-wiring cannot use `get::<dyn MyApi>()` in `post_init()` to retrieve its own client.
-Use the private service initialized in `init()` directly, or keep the legacy
-lifecycle and registration until the hook can run independently. Registering
-the client early would expose an unfinished provider.
+A failed hook prevents publication of that provider. A hook or wiring failure
+aborts host startup. Calls already made to completed peers may have had effects.
+See [publication sequencing](../DESIGN.md#publish-each-provider-independently).
+
+#### Calling a gear's own implementation
+
+When B needs its own behavior in memory, retain the private service or a
+typed reference such as `Arc<dyn PaymentApiV2>` and call it directly with
+the required caller context. Run only operations whose prerequisites are
+ready. A hook waiting for B's own publication would block the very step
+that makes B callable.
+
+An SDK trait describes the interface. A ClientHub lookup selects a configured
+client. Even in B, `get()` can return a REST or gRPC client if
+`clients.provides` selects that transport. `try_get_local()` checks the
+registration slot, not the transport. Keep the existing lookup rules.
+Incoming routes always use the local implementation.
+
+**Migration check.** Legacy `post_init()` runs after group initialization and
+consumed-client proxy wiring. A provider that explicitly registered its own
+client in `init()` could also retrieve it there. Replacing that registration
+with automatic wiring removes this early `get::<dyn MyApi>()` guarantee.
+Use private state or keep legacy registration and lifecycle until the hook
+can run independently. Moving shared registration before `post_init()`
+would let local consumers reach an unfinished provider even with HTTP closed.
 
 ### Conditional providers
 
