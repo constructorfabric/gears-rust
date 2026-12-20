@@ -9,52 +9,53 @@ date: 2026-06-02
 
 ## Decision summary
 
-**Current API (accepted).** Declare each SDK contract with `#[toolkit::consumes]`. HostRuntime installs a
-consumer-specific resolving client when the provider has no registration in the process. Use `get()`
-after registration, normally in `post_init` or later. A consumer declaration adds no startup or drain edge.
+**Can A call B from `A.init()`? Yes.** Enable parallel application initialization
+for the caller and individual publication for the provider. Then `bind()` returns
+a handle immediately. The async call can wait for B within A's deadline.
+Independent gears have no guaranteed start or completion order. This works
+in one process and across processes.
 
-**Under review in #6286.** [Lazy contract bindings](#lazy-contract-bindings) would let application gears
-obtain handles during serial `init` in either provider order. The examples distinguish the prototype
-from the API available on `main`. Implementation is tracked in #6285.
-
-| Developer task | Available on main | Proposed opt-in path |
-|---|---|---|
-| Acquire a client | `get()` requires an existing target | `bind()` accepts a planned demand during init |
-| Publish a contract | The provider calls its generated `wire_*` method or registers directly | HostRuntime wires eligible providers after successful init |
-| Use a local provider | Existing registration wins at wiring time | The plan identifies the provider before registration |
-| Start a cycle | Eager lookups can require conflicting startup order | Store handles in either order and defer calls until serving |
+**Status.** The accepted [eager API](#decision-outcome) remains available on main.
+The examples marked **After** describe the opt-in proposal under review in #6286.
+Implementation is tracked in #6285. This documentation change does not enable it.
 
 ## Contents
 
-- [Context and problem statement](#context-and-problem-statement)
 - [Developer experience and migration examples](#developer-experience-and-migration-examples)
-- [Decision outcome on main](#decision-outcome)
-- [Consumer configuration](#consumer-wiring-endpoint-override--client-tuning)
-- [Lazy contract bindings under review](#lazy-contract-bindings)
+- [Startup, cycles and deadlines](#lazy-contract-bindings)
+- [Failure and recovery](#failure-and-recovery)
 - [Compatibility and migration](#backward-compatibility-and-migration)
-- [Alternatives](#considered-options) and [confirmation](#confirmation)
+- [Existing API reference](#decision-outcome) and [client configuration](#consumer-wiring-endpoint-override--client-tuning)
+- [Alternatives](#considered-options) and [verification](#confirmation)
 
 ## Context and Problem Statement
 
-A consumer needs a typed client whether the implementation runs locally or behind a network endpoint.
-Linking the implementation through `deps` also constrains startup. A static URL couples the caller to one
-deployment. Discovery must tolerate peers that start later or move, while keeping credentials and tuning
-separate for each consumer. Startup, endpoint resolution and permission to perform an operation are
-different checks.
+A consumer should need only the SDK to call a provider in another process. A hard `deps`
+edge can also link that provider into the consumer's binary. Removing the edge alone
+makes an eager lookup depend on which gear happens to initialize first.
 
 ### Developer experience and migration examples
 
-These excerpts compare the existing API with the proposed opt-in path exercised in the prototype.
+| Task | Before · main | After · proposed |
+|---|---|---|
+| Get a client in `init()` | `get()` needs a registration now | `bind()` returns a handle for a declared contract |
+| Call the client in `init()` | An eager dependency may require B first | An async call can wait for B with a deadline |
+| Provide a contract | Call `self.wire_*` explicitly | Keep `#[provides]` and the factory. The host wires eligible contracts |
+| No setup work | Implement `init()` for wiring | Use `impl Gear for MyGear {}` |
+| Move B to another process | Audit eager lookups and linking | Keep the call site. Change composition and transport configuration |
+
+The following excerpts omit unrelated fields and imports. The host enables the
+[proposed lifecycle](../DESIGN.md#what-the-host-enables) for the participating gears.
 
 #### Consumer change in Account Management
 
-**Before.** Account Management lists `authz_resolver` in `deps`. Its `init` needs the AuthZ client to be registered already.
+**Before — eager lookup.** Account Management lists `authz_resolver` in `deps`. Its `init` needs the AuthZ client to be registered already.
 
 ```rust
 let authz = ctx.client_hub().get::<dyn AuthZResolverApi>()?;
 ```
 
-**After.** Declare the SDK contract on the gear and acquire a handle in `init`. This partial diff isolates AuthZ. The remaining legacy edges still protect other eager lookups.
+**After — lazy binding.** Declare the SDK contract on the gear and acquire a handle in `init`. This partial diff isolates AuthZ. The remaining legacy edges still protect other eager lookups.
 
 ```diff
 +#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
@@ -65,6 +66,7 @@ let authz = ctx.client_hub().get::<dyn AuthZResolverApi>()?;
 ```
 
 ```rust
+// Safe in init(), even when AuthZ Resolver has not started yet.
 let authz = ctx.client_hub().bind::<dyn AuthZResolverApi>()?;
 ```
 
@@ -94,13 +96,107 @@ impl Gear for ApiContracts {
 }
 ```
 
-**After.** Keep both declarations and their factories. HostRuntime invokes the generated wiring after the default hook succeeds.
+**After — no manual wiring.** Keep the two `#[provides]` declarations and their factories.
+HostRuntime calls the generated wiring for each enabled contract. If wiring was the only
+reason to implement `init()`, the entire lifecycle implementation becomes
 
 ```rust
-impl Gear for ApiContracts {}
+impl Gear for ApiContracts {} // Default init(). No self.wire_* calls.
 ```
 
-A gear with setup work keeps its `init`. For example, the AM prototype initializes hierarchy state there. The predicate on the gear runs afterwards, so the factory runs only when that state exists.
+Keep `init()` if the gear has setup work. See [conditional providers](#conditional-providers)
+for contracts that depend on the result.
+
+#### A call inside init
+
+In a host using the proposed lifecycle, suppose A needs one invoice to initialize. B provides `PaymentApiV2`. A declares this
+dependency above `#[toolkit::gear]`.
+
+```rust
+#[toolkit::consumes(contract = api_contracts_sdk::PaymentApiV2, from = "api-contracts")]
+#[toolkit::gear(name = "invoice-reader")]
+struct InvoiceReader;
+```
+
+Inside `InvoiceReader::init()`, assume the caller has a valid `SecurityContext` and invoice ID.
+
+```rust
+// Before: the provider must already have registered a client.
+let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
+```
+
+```rust
+// After: bind() returns immediately. No provider startup order is required.
+let payments = ctx.client_hub().bind::<dyn PaymentApiV2>()?;
+
+// Optional in init(): only this call waits. The host supplies the deadline.
+let invoice = payments.get_invoice(caller, invoice_id).await?;
+```
+
+If A only needs payments later, store the handle and skip the read. The call site is
+identical for embedded, REST and supported gRPC deployments.
+
+## Lazy contract bindings
+
+**Proposed lifecycle for application gears.** A declaration describes what a gear
+consumes. It adds no startup or shutdown edge. There is no `after` list to maintain.
+
+### A cycle across two processes
+
+An arrow means **must finish a call before initialization can complete**.
+The examples assume both peers use the proposed lifecycle.
+
+| During startup | Outcome, assuming healthy peers and sufficient time |
+|---|---|
+| A and B each store a handle | Both can finish independently |
+| `A.init() → B`, B only stores A's handle | B can finish and unblock A, whichever starts first |
+| `C.init() → A` and `A.init() → B` | B becomes callable, then A, then C |
+| `A.init() → B` and `B.init() → A` | Neither can publish. A deadline or cancellation breaks the wait. Propagating the error fails startup |
+
+During migration, also check retained `deps`. If A still declares `deps = [B]`,
+B must finish before A starts. A call from `B.init()` back to A would block
+startup even if A never calls B.
+
+A cycle of handles is valid. A cycle of required calls cannot make progress.
+At request time, avoid recursive calls too. For example, a Tenant Resolver plugin
+reading Account Management's hierarchy must reach a handler that can answer from
+local state without resolving the same tenant through the plugin again.
+
+### Acquiring a handle
+
+An undeclared, ambiguous or unsupported binding fails at acquisition. A planned
+handle can exist before its target. A first bind after the initialization window
+requires an installed target.
+
+Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind()` on the consumer's own view installs the handle.
+
+- If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. That is its impl or its `clients.provides` transport client.
+- If the provider is absent from the process, the host prepares the consumer's own proxy before parallel `init()`.
+- If the gear is present but has no matching provider declaration, do not assume an early proxy. Audit its existing wiring before making a startup call.
+
+Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
+
+### Provider lifecycle
+
+HostRuntime prepares proxies for absent application providers before parallel init.
+It schedules independent application gears concurrently while respecting retained
+legacy prerequisites. No application may depend on the relative order of independent
+gears across restarts.
+
+Each provider can become callable as soon as **its own** required setup, wiring and
+authentication checks succeed. For individual publication the prototype runs
+`init()`, `post_init()` and `start()` for that provider before automatic wiring.
+The local target and authenticated routes can then become available independently.
+A slow unrelated gear need not block it. A failed hook prevents publication of that
+provider. A hook or wiring failure aborts host startup. Calls already made to
+completed peers may have had effects.
+
+Keep legacy lifecycle barriers for gears that depend on them. A gear that relies on
+all peers completing `init()` before its `post_init()` must be audited before opt-in.
+
+### Conditional providers
+
+A gear with setup work keeps its `init()`. For example, the AM prototype initializes hierarchy state there. The predicate on the gear runs afterwards, so the factory runs only when that state exists.
 
 ```rust
 #[toolkit::provides(
@@ -113,15 +209,64 @@ A gear with setup work keeps its `init`. For example, the AM prototype initializ
 
 A disabled contract cannot satisfy a required local binding. During migration, an existing explicit registration by the same owner satisfies the wiring step. Legacy consumers can keep `get()` and their ordering requirements.
 
-#### A cycle across two processes
+### Readiness for bound clients
 
-Suppose A provides `PaymentApi` and consumes `PaymentApiV2`, while B does the reverse. Each stores the peer handle during initialization. Once serving, A can call B and B can call A on independent requests. Neither initializer waits for its peer. An unconditional A → B → A call chain would still recurse.
+A handle answers “can I refer to B?” Publication answers “can B accept this call?”
+`/readyz` answers “is this process ready for normal traffic?” These can change at
+different times. B may serve an authenticated call while an unrelated gear keeps
+`/readyz` at 503. Directory membership alone proves neither reachability nor domain
+readiness. Guard required domain state inside the operation.
 
-In the AM prototype, a plugin hosted by Tenant Resolver reads AM's hierarchy through a bound contract. The read handler must use local state without asking Tenant Resolver to resolve the same tenant. When a root is required, guard the read locally until that root is usable.
+Missing required local registrations or remote proxies fail startup at the wiring
+checkpoint. A remote endpoint may appear later. Keep the existing
+[discovery gates](#discovery-and-readiness) and never wait for both processes to
+report ready before either may publish.
+
+### Deadlines and cancellation
+
+Bound async calls in parallel `init()` inherit its remaining deadline and cancellation
+in the same task. Waiting for registration, discovery and any transport attempts share
+one budget. A nested limit can only shorten it. Explicitly propagate a budget to a
+separate task. The implicit budget covers `init()` only. It does not extend to
+`post_init()` or `start()`. Without a waiting scope a missing local target returns `BINDING_PENDING`.
+Synchronous calls and immediate stream opens cannot suspend for registration.
+
+### Failure and recovery
+
+| Observation | Action |
+|---|---|
+| Still waiting for a local target or proxy to be installed | Stop at cancellation or deadline. No provider call has started |
+| Timeout or cancellation inside a proxy or after dispatch | Treat the outcome as unknown. Do not infer that a write failed |
+| Confirmed connection loss on an eligible discovered unary `SafeRead` | Allow at most one replay to a different serving endpoint within the same budget |
+| Application error, bare 503 or gRPC `Unavailable`, TLS or authentication failure | No replay under this policy |
+| Provider restarts at the same address | A later independent call can use it. The original request gets no same-address replay |
+
+A later call reuses the binding. Consumers sharing a resolver can share discovery
+work. They keep separate clients, credentials, cancellation and deadlines. Writes
+and streams get no additional retry. See the [runtime design](../DESIGN.md#lazy-binding-prototype)
+for eligibility, selection and failure handling.
+
+### Scopes and transport
+
+Scopes are optional and installed explicitly by composition. Ordinary plans have none. Strict registrations reject duplicates. Legacy scoped registrations replace the old target and invalidate its cache.
+
+Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
+
+With the transport policy proposed in ADR-0013 (#6288), the binding must retain the remote client’s TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Scope selection and remote plugin discovery are separate proposals under #6191.
+
+## Backward compatibility and migration
+
+Keep eager `get()` and `try_get()`, explicit provider wiring, system startup and GTS admission intact.
+Retain existing hard dependencies until eager calls, plugins and shutdown constraints have been audited.
+Link intended providers explicitly in the composition root. Check the registered gear set and dependency
+tree before removing an edge. A contract declaration introduces no new drain ordering. Final removal
+of `deps` is tracked in #6384.
 
 ## Decision Outcome
 
-The following sections describe the shipped path shared by embedded and OoP hosts.
+**Reference for existing gears on main.** The accepted API uses eager lookup. Keep using
+this path until the opt-in behavior above is implemented and enabled in the host.
+The declaration and configuration syntax below is shared by both paths.
 
 ### Macro shape
 
@@ -285,78 +430,25 @@ sets `endpoint`. A pinned address has no Directory fallback or hot reload. A pro
 still takes precedence. An explicit provider transport applies process-wide. Consumer transport
 selection and SDK-specific options are separate work in #5752 and #6106.
 
-## Lazy contract bindings
-
-**Proposal only (#6286).** These rules apply to opt-in consumers in the prototype. They describe the target for #6285.
-
-A consumer declares `#[toolkit::consumes(contract = billing_sdk::BillingApi, from = "billing")]` and can acquire the handle in its application gear's `init`.
-
-```rust
-let billing = ctx.client_hub().bind::<dyn billing_sdk::BillingApi>()?;
-```
-
-Acquiring a handle does not wait for billing to start. An undeclared or ambiguous binding fails at acquisition with the consumer, contract and provider information. A provider present only as a transport endpoint does not imply a local implementation.
-
-### Acquiring a handle
-
-Application gears may bind consumed contracts lazily. `#[toolkit::consumes]` declares a contract dependency. `#[toolkit::provides]` identifies contracts served by a local application gear. Acquiring a handle and resolving its target are separate operations.
-
-Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind` on the consumer's own view installs the handle.
-
-- If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. That is its impl or its `clients.provides` transport client.
-- Otherwise the handle resolves only the consumer's own remote proxy.
-
-Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
-
-### Provider lifecycle
-
-Application initialization stays serial. A gear implements `Gear` explicitly. The default `init` succeeds without work, so a gear with no lifecycle hooks can use `impl Gear for MyGear {}`.
-
-After a provider's `init` succeeds, HostRuntime runs its eligible `#[provides]` wiring before starting the next gear, within the same startup timeout. A failed hook skips automatic wiring. A wiring failure aborts startup. Conditional providers decide from initialized state. A required local binding cannot silently switch to a remote proxy if its provider skips registration. Existing explicit wiring by the same owner satisfies the automatic step.
-
-### Readiness for bound clients
-
-A first bind during `init` adds a readiness requirement. Validate the local registration once the consumer has bound the handle and the provider has completed its wiring step. Validate a remote proxy after consumer wiring. Missing required targets fail startup at these checkpoints. A first bind outside `init` requires its target immediately.
-
-A handle can exist before its target. Invoking it in that interval returns `BINDING_PENDING` before dispatch. Waiting could block a later provider in the same startup sequence. Once a proxy exists, endpoint discovery uses normal transport errors and retry policy within the caller's deadline. A discovery miss does not become `BINDING_PENDING`. Never infer that replaying a write is safe from a timeout.
-
-A cycle of handles is valid. Do not require mutual calls during initialization or wait for joint readiness before serving routes. Keep normal route publication and discovery readiness checks. Directory registration alone cannot establish domain readiness. When a local invariant is required, check it in health reporting and guard the affected operations directly. A 503 on `/readyz` does not prevent calls.
-
-### Scopes and transport
-
-Scopes are optional and installed explicitly by composition. Ordinary plans have none. Strict registrations reject duplicates. Legacy scoped registrations replace the old target and invalidate its cache.
-
-Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
-
-With the transport policy proposed in ADR-0013 (#6288), the binding must retain the remote client’s TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Scope selection and remote plugin discovery are separate proposals under #6191.
-
-## Backward compatibility and migration
-
-Keep eager `get()` and `try_get()`, explicit provider wiring, system startup and GTS admission intact.
-Retain existing hard dependencies until eager calls, plugins and shutdown constraints have been audited.
-Link intended providers explicitly in the composition root. Check the registered gear set and dependency
-tree before removing an edge. A contract declaration introduces no new drain ordering. Final removal
-of `deps` is tracked in #6384.
-
 ## Considered Options
 
-- **Infer contracts from gear names.** A provider may expose several contracts and versions. Typed
-  declarations identify the trait and generated client at compile time.
-- **Require static endpoints.** This prevents automatic recovery when an instance moves. Keep addresses
-  as explicit overrides.
-- **Derive startup order from contracts or add `after`.** This rejects cycles of handles that require
-  no calls at startup. Existing lifecycle constraints remain explicit during migration.
-- **Wait in parallel initializers or serve early.** Mutual waits can exhaust both deadlines. In the
-  [cold-start experiment](../DESIGN.md#why-serial-initialization-is-sufficient), an early HTTP write
-  survived the peer's failed initialization despite both probes returning 503.
+- **Infer order from `#[consumes]` or add `after`.** Both force users to order
+  gears that may only store each other's handles.
+- **Run all application initializers serially.** If A runs first and waits for B,
+  the host cannot start B. Failing immediately makes a one-way call order-dependent.
+- **Expose unfinished providers.** A 503 readiness response cannot prevent a direct
+  caller from changing state. A later startup failure cannot undo that change.
+- **Wait for the entire process before publishing any provider.** A can block the
+  very barrier that would let it call an already initialized B.
 
 ## Confirmation
 
-Test local, static and discovered targets, multiple consumers and mixed transports, duplicate declarations,
-missing Directory and endpoint replacement. Verify that contract consumers work with SDK dependencies alone.
-For the proposal, exercise both serial orders, mixed eager and lazy consumers, missing and conditional
-providers, failed hooks, calls before dispatch, isolated credentials, scoped replacement and release
-of cyclic handles on shutdown.
+Test both startup orders, simultaneous starts, cyclic handles, one-way calls, a
+three-gear chain and mutual waits. Repeat in embedded and separate authenticated
+REST and gRPC hosts. Inject failure at each provider hook. Check publication,
+Directory, readiness, bounded cancellation, independent consumers, legacy wiring
+and release of cyclic handles. Verify recovery with stale leases and without
+replaying writes. See [DESIGN](../DESIGN.md#lazy-binding-prototype) for the matrix.
 
 ## More Information
 

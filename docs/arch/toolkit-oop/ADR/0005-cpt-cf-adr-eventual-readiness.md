@@ -42,6 +42,9 @@ startup and health state and tracks its own discovery requirements.
 
 ### ToolKit Runtime Responsibilities (OoP Bootstrap)
 
+The following sequence describes the default lifecycle on main. For independent
+publication of completed providers, see [proposed lazy bindings](#proposed-lazy-bindings).
+
 1. Start probes on the worker listener or its configured probe port. The listener can answer
    `/healthz` while `/readyz` returns 503. The application router is still unavailable.
 2. Run system initialization and bounded application preparation. Platform services required by
@@ -61,7 +64,7 @@ startup and health state and tracks its own discovery requirements.
 
 Declared GTS prerequisites gate application `init`. Directory registration and dependency resolution
 remain eventual. Embedded and OoP hosts serve probes and system platform/anonymous routes during
-preparation. Tenant routes return `503` until application initialization completes. Legacy-only registries
+preparation. In the default lifecycle, tenant routes return `503` until application initialization completes. Legacy-only registries
 opt out of discovery, including when they are the process root.
 
 After DB migrations and registry-client wiring, applications publish concurrently within a shared
@@ -105,9 +108,11 @@ not continuous monitoring. Use functional health checks for ongoing domain avail
 
 Under the [opt-in binding proposal](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
 a handle can exist before its target. Required registrations are validated after wiring. Missing
-registrations fail startup. Remote proxies continue to use the discovery rules above. Do not expose
-application operations during initialization to satisfy mutual calls. A 503 probe does not prevent
-a client from calling a reachable route.
+registrations fail startup. A participating provider can serve authenticated calls after
+its own required hooks and wiring succeed, even while another gear is initializing and
+`/readyz` returns 503. Never expose an unfinished provider to break a mutual wait.
+Ordinary discovery keeps the startup rules above. After a disconnect, a retry requires
+a different serving endpoint.
 
 ### Health Endpoint Responses
 

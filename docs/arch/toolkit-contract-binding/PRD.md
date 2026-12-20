@@ -494,15 +494,18 @@ wiring time. Without a Directory client, outstanding discovery targets remain un
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-proxy-wiring-phase`
 
-HostRuntime SHALL wire remaining application consumers after application `init` and before
+In the default lifecycle, HostRuntime SHALL wire remaining application consumers after application `init` and before
 `post_init`. System and registry clients needed for publication have earlier wiring phases.
 Eager providers explicitly register their clients. Legacy `deps` still links and orders gears.
 `#[toolkit::consumes]` adds no startup or drain edges.
 
 > **Proposed amendment (not on main; [ADR-0004 § Lazy contract bindings](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6286, delivery #6285).**
-> Application initialization stays serial. An application consumer MAY acquire a declared, weak, lazy handle with `ClientHub::bind()` during `init`, before its provider exists; cyclic handles are allowed. A call before the target is installed SHALL fail with `BINDING_PENDING` before dispatch and SHALL NOT wait. Eligible `#[toolkit::provides]` contracts SHALL be wired automatically after the provider's `init` succeeds; `init` becomes optional with an explicit `impl Gear`. Missing required registrations SHALL fail startup after the relevant wiring step. Binding readiness stays distinct from discovery and domain readiness; there is no early route publication and no joint readiness wait. Existing consumers SHALL work unchanged.
+> Participating application gears MAY initialize concurrently. A declared `bind()` handle
+> SHALL be available during `init()`. Async calls in that scope SHALL inherit a deadline
+> and cancellation. Publish each provider only after its own required hooks and wiring
+> succeed. Missing required registrations SHALL fail startup. Keep legacy wiring intact.
 
-- **Rationale**: Deterministic lifecycle ordering ensures compile-time plugins always take precedence.
+- **Rationale**: Independent providers can serve startup calls while legacy plugins keep their lifecycle prerequisites.
 - **Actors**: `cpt-cf-binding-actor-host-runtime`
 
 #### Binding-Mode-Agnostic Consumer Code

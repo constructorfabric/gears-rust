@@ -320,14 +320,17 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 1. Start the HTTP server immediately and serve liveness probe (`/healthz` → 200).
 2. In the background, retry registration with Flight Control (DirectoryService) using exponential backoff until
    successful. Re-register on connection loss.
-3. Wire system and GTS publication clients in their earlier phases. Wire remaining application consumers after `init` and before `post_init`. Prefer a provider registration, including any provider-side transport override. Otherwise install a per-owner resolving proxy.
+3. Wire system and GTS publication clients in their earlier phases. In the default lifecycle, wire remaining application consumers after `init` and before `post_init`. Prefer a provider registration, including any provider-side transport override. Otherwise install a per-owner resolving proxy.
 4. Return 503 from `/readyz` during startup or drain, while discovery targets remain unresolved or if a check is unhealthy. Local registrations and static endpoints need no discovery probe. Return 200 for ready and degraded states.
 5. Serve the full health report on `/health`.
 6. Gear developers MUST NOT implement discovery retry loops, health polling or registration. The runtime owns these operations.
 
 `#[toolkit::consumes]` adds no startup or drain ordering edge. Legacy `deps` still links the provider and orders startup and stop for gears that declare it. Eager providers register their implementation explicitly in `init`.
 
-**Under review (#6285, #6286).** The [binding proposal](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings) allows cyclic handles during serial initialization. Providers retain an explicit `impl Gear`. The `init` hook may use its default implementation. HostRuntime wires eligible contracts after successful initialization. Calls before a target exists return `BINDING_PENDING`. Missing required registrations fail startup after wiring. Application routes open at the usual serving boundary without waiting for joint readiness.
+**Under review (#6285, #6286).** The [binding proposal](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings) allows a gear to acquire a handle and make a bounded async call during parallel application `init()`.
+HostRuntime SHALL publish each participating provider after its own required hooks,
+automatic wiring and authentication checks succeed. Missing required registrations
+fail startup. The process MAY still return 503 on `/readyz` while a completed peer serves.
 
 - **Rationale**: A handle may be available before its provider. Application contract cycles must be able to converge without a startup ordering cycle.
 - **Actors**: `cpt-cf-actor-oop-worker`

@@ -387,8 +387,9 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
   targets. Static and local bindings add no discovery probes. Legacy `deps` links and orders gears.
   Consumer declarations add no startup or drain edges.
 - **Under review (#6285, #6286).** The [binding proposal](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
-  adds cyclic handles during serial init and automatic provider wiring after successful init.
-  Required registrations are checked after wiring. No application routes open early.
+  allows bounded calls during parallel application initialization. Each participating
+  provider can serve after its own lifecycle, wiring and authentication checks succeed.
+  The process readiness probe may still report 503. Retain legacy barriers for other gears.
 - Register the gear's REST endpoint and OpenAPI spec with DirectoryService.
 - **Build the outbound platform-plane credential** from `oop_http.internal_auth` (a shared secret, or the projected SA
   token at `present.token_path`) and attach it to all system-level outgoing calls automatically.
@@ -656,7 +657,7 @@ Pipeline:
    service. `RestApiCapability::register_rest` wires the OperationBuilder routes; `try_from_proto` (fallible variant of
    the proto bridge) is used on the server to avoid remote-DoS via malformed `via_string` fields.
 
-5. **Consumer wiring**: the provider registers its in-process implementation in `init`; for a consumer declared with
+5. **Consumer wiring on main.** The provider registers its in-process implementation in `init`; for a consumer declared with
    `#[toolkit::consumes]` the runtime wires the local implementation or a remote client (REST by default, gRPC opt-in)
    after `init`. Consumers depend only on `<gear>-sdk` and the trait — they never see transport types.
 
@@ -1910,7 +1911,7 @@ The flow for REST clients:
    over `toolkit_http::HttpClient`: each method maps to an HTTP call, forwards the bearer token via
    `attach_bearer_http`, and maps non-2xx responses to Problem Details.
 
-3. **ClientHub wiring**: the runtime wires remaining application contracts after application `init` —
+3. **ClientHub wiring on main.** The runtime wires remaining application contracts after application `init` —
     - **Provider registration**: the registered implementation or provider-selected transport client.
     - **Remote provider**: a per-owner `RestXxxClient` that resolves the base URL through DirectoryService on each call,
       or uses a static `gears.<owner>.clients.consumes.<dep>.endpoint` override.

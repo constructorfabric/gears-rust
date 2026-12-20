@@ -1,5 +1,9 @@
 # Technical Design — ToolKit Contract Binding
 
+**Changing a gear?** Start with [before and after examples](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#developer-experience-and-migration-examples).
+For the proposed startup sequence and failure rules, see [lazy binding](#lazy-binding-prototype).
+For a gear using `get()` on main, see [current wiring](#current-consumer-wiring).
+
 ## 1. Architecture Overview
 
 ### 1.1 Architectural Vision
@@ -399,6 +403,202 @@ Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. Regist
 
 ## 3. Key Decisions
 
+### Lazy binding prototype
+
+**Under review in [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
+(#6286, implementation #6285).** The following model is opt-in. The [existing path](#current-consumer-wiring)
+remains the default for unmodified deployments.
+
+#### What changes for a gear author
+
+```diff
+-// The provider must have registered before this line.
+-let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
++// In init(), acquire a handle even if the provider is still starting.
++let payments = ctx.client_hub().bind::<dyn PaymentApiV2>()?;
+ // The call stays the same in embedded and remote deployments.
+ let invoice = payments.get_invoice(caller, invoice_id).await?;
+```
+
+Keep the SDK declaration on the consumer. On the provider, keep `#[provides]`
+and the factory. Remove the manual `wire_*` call when the contract is eligible
+for automatic wiring. Keep setup work in `init()`. If no hooks remain, write
+`impl Gear for MyGear {}`. The host supplies the default no-op hook.
+
+#### What the host enables
+
+These options belong to the PoC host. Gear authors do not set them.
+
+| Host configuration | What a caller can rely on |
+|---|---|
+| Existing sequential lifecycle | Eager wiring keeps its current phases. A lazy handle alone cannot make a later provider run |
+| `with_parallel_application_init()` | The prototype prepares proxies for absent application providers and gives async calls in application `init()` a waiting budget. A remote host can still hold routes behind its process barrier |
+| `with_individual_publication(...)` | Also enables parallel init on that host. Selected providers can finish and publish independently. Enable this on the serving side for calls that must progress before its process barrier |
+
+An in-process gear without a matching `#[provides]` declaration does not qualify
+for the early remote-proxy step. Check its registration path before migrating.
+The implicit waiting budget ends when `init()` returns. It does not cover
+`post_init()` or `start()`.
+
+#### How a one-way startup call works
+
+A and B consume each other's contracts. A needs one read during startup. B only
+stores a handle to A. This example starts A first, the case that an eager lookup
+cannot handle without ordering.
+
+```text
+HostRuntime          A                             B
+prepare plans        handle available on bind      handle available on bind
+start eligible work  init()                        init()
+                     bind(B) returns               bind(A) returns
+                     read B, wait                  finish required hooks
+                                                   wire enabled contracts
+                                                   publish B
+                     read completes <------------- B can serve
+                     finish required hooks
+                     wire and publish A
+check process gates  /readyz can become 200 when all checks pass
+```
+
+If B finishes first, the read can proceed immediately. If C needs A during
+`C.init()`, the same sequence unblocks C after A. If B also requires a call to
+A before B can finish, neither can publish. The deadline bounds the wait.
+An unhandled error fails startup. A retained legacy edge delaying A until B finishes also blocks a required call from B to A. The host does not promise a tie-break order
+or attempt to infer cycles from application code.
+
+#### Plan and resolve the target
+
+1. Preserve system bootstrap and GTS admission. Before application initialization,
+   use `#[consumes]` and the concrete `#[provides]` registrations to plan each
+   eligible demand. Key it by consumer, contract `TypeId` and optional scope.
+   A declaration alone does not activate a binding.
+2. On the first `bind()` in that consumer's hub view, install a forwarding handle.
+   When the named application provider declares the contract locally, resolve its
+   own registration. That registration can be an implementation or an explicitly
+   configured provider transport. A disabled conditional local contract must not
+   silently select a remote provider.
+3. For an absent provider, prepare the consumer's resolving proxy before its
+   initializer can call it. REST resolves by gear and gRPC by versioned service.
+   A static override stays pinned. Scope selection is explicit. GTS-based plugin
+   selection and remote plugins remain separate work under #6191 and #6179.
+4. The generated handle uses weak references. Holding handles in both directions
+   does not keep either target alive. Consumer proxies retain separate transport
+   settings and credentials even when their resolver is shared.
+
+The prototype generates the forwarding adapter in `#[contract]`. It uses
+`LazyLocalDemand` for consumption and `ProviderRegistration` for publication.
+Handwritten traits and contracts without the required conversion from
+`CanonicalError` retain their existing wiring. System providers remain eager.
+
+#### Publish each provider independently
+
+Independent initializers can run concurrently. A retained `deps` edge still gates
+its dependent. Start newly eligible work without waiting for unrelated peers.
+The host owns the in-flight work and stops pending initialization on failure or
+cancellation. A failed startup discards its hub.
+
+| Stage | What the host can expose |
+|---|---|
+| A provider is still initializing | Other completed providers may serve. Keep this provider private |
+| Its required hooks succeed | For individual publication, run `init()`, `post_init()` and `start()` in that order before generated wiring |
+| Its enabled contracts are wired | Local calls can resolve. Install authenticated REST routes and gRPC services on their shared listeners and advertise the corresponding surfaces |
+| A later peer fails | Abort startup and withdraw serving state. Already executed calls may have changed state |
+
+Automatic wiring runs in HostRuntime. Calling `Gear::init()` directly does not
+run it. Evaluate conditional factories against initialized state. A registration
+from the same owner can satisfy the step. Factories needing temporary inputs can
+opt out with `auto_wire = false`. Check required targets after wiring. A missing
+required registration fails startup. A missing discovered endpoint is a separate
+readiness condition.
+
+Individual publication changes the meaning of the old process-wide `post_init`
+barrier. Only opt in providers whose hooks can finish independently. Do not mix
+early manual registrations into this guarantee. Retain the existing barriers
+for legacy gears. The PoC selects the participating surfaces explicitly and
+restricts individual OoP publication to authenticated loopback hosts. Production
+listener isolation and TLS integration still require verification.
+
+#### Readiness and Directory
+
+A shared listener may serve B while A's routes remain unavailable. Install the
+appropriate authenticator before exposing each surface. A process can return
+503 on `/readyz` during this interval. Waiting for the entire process to become
+ready would deadlock a caller that needs B to finish its own startup.
+
+- **Contract availability** concerns a particular provider. Do not advertise
+  unfinished operations to break a mutual wait.
+- **Discovery** supplies a candidate address. Ordinary lookup prefers serving
+  instances and retains the [startup fallback](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#discovery-and-readiness).
+  The host prompts lease renewal when startup completes and after a registration
+  that was still reporting `Starting`. A stale `Healthy` lease can outlive a process.
+- **Process readiness** combines lifecycle, initial discovery gates and health.
+  Local and static targets need no Directory probe. A first successful resolution
+  cannot prove continued reachability. Continue resolving calls after startup.
+- **Domain readiness** belongs to the provider. For example, an AM hierarchy read
+  must guard a required local root even if the service has a Directory entry.
+
+#### Waiting and recovery
+
+Async bound calls in parallel `init()` inherit cancellation and an absolute
+deadline in the current task. A call cap or nested deadline may shorten the
+remaining budget. Explicit scopes use `with_binding_deadline`. Spawned work
+needs its own propagation. Without a waiting scope a missing local target
+returns `BINDING_PENDING`. Synchronous methods and immediate stream opens do
+not wait for local registration.
+
+A caller still waiting for the local target or proxy installation has not dispatched.
+Once the operation enters the remote proxy, even a timeout during discovery
+may be reported conservatively as an unknown outcome. Never authorize a retry
+from that error alone.
+
+1. Reuse an address for a safe read only while its topology watch is confirmed
+   and the cache entry is fresh. Invalidate the affected REST gear or gRPC service
+   on change. Reset on a history gap. With an unavailable watch, resolve safe
+   reads on demand. A typed absence can be awaited within budget. A Directory
+   backend error ends recovery.
+2. A confirmed socket disconnect on an eligible unary `SafeRead` can trigger
+   one replacement lookup sequence. The request must be replayable by the
+   generated client. This policy is opt-in and does not stack with explicit
+   SDK retries. Application failures, status codes alone, TLS failures, writes
+   and streams do not qualify.
+3. Temporarily exclude the failing URI on that route. Ask Directory for a
+   different serving address and require acknowledgement of filtering. An old
+   server can answer ordinary discovery but cannot authorize this replay.
+   A late failure from an excluded URI must not evict the replacement.
+4. Concurrent retries share the filtered lookup within one resolver, route
+   generation and exclusion set. Each caller retains its deadline. If the task
+   doing the lookup is cancelled, another waiter can take over. Share a brief
+   negative result or backend error too, so waiters do not queue separate RPCs.
+5. Reapply the consumer's TLS and authentication policy to the new endpoint.
+   Never downgrade to plaintext. A second disconnect ends this request. A later
+   independent call can prefer another replica or use a recovered original URI.
+
+The PoC uses a 1.5 s cache TTL, up to 750 ms for rediscovery inside the call
+budget, and up to 16 failed URIs per route for 5 s. A filtered result can be
+shared for 50 ms on success or 15 ms on absence or error. These are experimental
+settings. There is no cross-process coordination of lookups.
+
+#### Verification matrix
+
+Run the following checks on generated clients. Exercise startup in embedded and
+split hosts, then run transport failures over REST and supported gRPC paths.
+
+| Scenario | Required observation |
+|---|---|
+| Cyclic handles, one-way read and C → A → B | Both start orders converge when providers succeed within budget |
+| Mutual waits or cancellation | Bounded exit without publishing an unfinished provider |
+| Delayed or failed hooks, shared listener | No call reaches an unfinished gear. A completed peer can serve with AuthN while the process is unready |
+| Mixed legacy and migrated consumers | Eager lookup, conditional wiring, settings isolation and shutdown still work |
+| Concurrent disconnects | Exercise both one shared binding and distinct consumer proxies. Count discovery RPCs separately from dispatches |
+| B1 then B2 die with valid leases | Two independent reads can recover via B2 then B3. No third dispatch for one read |
+| Restart on the same address | No automatic replay to the same URI. A new call on the same handle can succeed |
+| Directory stalls past cache expiry | The caller deadline can end lookup with zero provider dispatches |
+| Provider stalls on an open connection | One dispatch, unknown outcome, no replay. A new read works after recovery |
+
+The last two experiments pause and resume processes. They do not simulate every
+network partition. Verify credential rotation, replicated discovery, deployment
+policy and per-gear business invariants separately before production rollout.
+
 ### Current consumer wiring
 
 Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) (accepted):
@@ -407,32 +607,6 @@ Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-
 - Only discovery-bound remote dependencies add discovery gates to `/readyz`. Local and static-endpoint (`endpoint`/`grpc_endpoint`) bindings are resolved at wiring time.
 - `#[toolkit::consumes]` adds no startup or drain edges. Legacy `#[toolkit::gear(deps = [...])]` still links the provider and orders initialization.
 - An eager provider that must be visible before consumer wiring registers its implementation directly or calls its generated `wire_*` methods explicitly in `init`.
-
-### Lazy binding prototype
-
-**Proposal, not on main.** The [proposed amendment to ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings) (#6286, delivery #6285) adds opt-in binding. Application `init` stays serial. A consumer may call `ClientHub::bind()` during `init` to get a weak, lazy handle before its provider exists, and cyclic handles are allowed. A call before the target exists returns `BINDING_PENDING` before dispatch and never waits. Eligible `#[toolkit::provides]` contracts are wired automatically after the provider's `init` succeeds, which makes `init` optional with an explicit `impl Gear`. Missing required registrations fail startup after wiring. Binding readiness is distinct from discovery and domain readiness. There is no early route publication and no joint readiness wait.
-
-Before application initialization the runtime builds plans keyed by consumer, contract `TypeId` and optional scope. The first explicit `bind()` installs a forwarding client. Existing lookups keep the current wiring phase.
-
-The prototype generates the lazy path from `#[toolkit::contract]`, which emits a private adapter and a forwarding client that resolves its target through `LazyLocal` on every call. `#[toolkit::consumes]` submits a `LazyLocalDemand` that carries the contract's `LazyLocalContract`, and `#[toolkit::provides]` submits a `ProviderRegistration` for each locally served contract. `Probe` selects the `Installer` at macro expansion. An ineligible contract gets no `Installer`, so the planner never sees it.
-
-In this prototype, hand-written traits and contracts whose errors cannot be constructed from `CanonicalError` are ineligible. A weak cache avoids ownership cycles. Each consumer’s remote proxy retains its discovery, TLS and authentication settings.
-
-HostRuntime invokes the generated callback only for the matching concrete local provider. An initialized-state predicate controls conditional contracts in Account Management. Factories that need temporary inputs can opt out with `auto_wire = false` and wire explicitly. Generic and remote-only cases retain their existing paths. A direct call to `Gear::init` alone does not run the host callback. Discard the startup hub on failure.
-
-#### Why serial initialization is sufficient
-
-The cold-start experiment used two cyclic consumers with parallel initialization and a shared deadline per call. Both topologies converged with handles alone or a single caller. Mutual calls produced different results depending on publication.
-
-| Both gears call during init | Embedded | Two REST workers |
-|---|---|---|
-| Before either registers | Deadline | Deadline |
-| After local registration | Success | Deadline |
-| With experimental early serving | Success | Success while both workers returned 503 on `/readyz` |
-
-Directory showed both early workers as registered. One subsequently failed initialization. The survivor retained a write in memory. Keep the existing serving boundary. Schedule cross-process work that needs live peers when routes are available, with bounded retries where safe. Moving it to `post_init` alone cannot guarantee reachability.
-
-All six serial orders of Account Management, Tenant Resolver and Resource Group passed the embedded startup experiment. The split topology also started in both process orders. These checks cover startup. A separate experiment observed an empty hierarchy root on a ready service, so readiness for hierarchy operations needs a local root check independent of peers.
 
 ### D1: Two-Layer Trait Architecture
 
