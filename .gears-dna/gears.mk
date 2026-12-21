@@ -64,8 +64,9 @@ CLIPPY_HACK_EXCLUDE ?=
 # `fips-policy` only when this file exists.
 DENY_FIPS_CONFIG ?= deny-fips.toml
 
-# Constructor Studio CLI.
-CFS ?= cfs
+# Constructor Studio CLI. Resolved to a full path when used, because make 3.81
+# (macOS) looks up simple commands on its startup PATH, not the exported one.
+CFS ?= $(or $(shell PATH='$(PATH)' command -v cfs 2>/dev/null),cfs)
 CFS_PIPX_SPEC ?= git+https://github.com/constructorfabric/studio.git
 
 # cargo-fuzz directory (the one holding the fuzz Cargo.toml).
