@@ -30,7 +30,7 @@ PYTHON_BOOTSTRAP ?= $(shell command -v python3 2>/dev/null || command -v python 
 # Minimum tool versions — checked via `cargo gears tools check-version`.
 DENY_MIN_VERSION ?= 0.20.0
 NEXTEST_MIN_VERSION ?= 0.9.143
-CARGO_GEARS_VERSION ?= 0.0.8
+CARGO_GEARS_VERSION ?= 0.0.10
 # Tools the CI runner already installed, e.g. `nextest`. When set,
 # `install-tools` only checks that cargo-<tool> exists for each and installs nothing.
 CI_PREINSTALLED_TOOLS ?=
