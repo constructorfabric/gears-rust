@@ -248,7 +248,7 @@ impl<'a> PlanDraft<'a> {
         let category = spec.category;
         let owner = self.owner_for(category, owner)?;
         if let Some(number) = self.held_number(category, &value, owner.as_ref(), None) {
-            self.restate(number);
+            self.restate(number, &value);
             return Err(ToolRefusal::AlreadyExists { kind, number });
         }
         if let Some(number) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -437,12 +437,12 @@ impl<'a> PlanDraft<'a> {
                 reason,
             })?;
         if fact.value == value {
-            self.restate(number);
+            self.restate(number, &value);
             return Err(ToolRefusal::AlreadyHeld { number });
         }
         let owner = fact.owner.clone().map(NodeRef::Stored);
         if let Some(held) = self.held_number(category, &value, owner.as_ref(), Some(number)) {
-            self.restate(held);
+            self.restate(held, &value);
             return Err(ToolRefusal::AlreadyHeld { number: held });
         }
         if let Some(held) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -538,11 +538,12 @@ impl<'a> PlanDraft<'a> {
         Ok(index)
     }
 
-    /// Remembers that a call named the stored node on line `number` again.
-    fn restate(&mut self, number: usize) {
-        let key = &self.nodes[number - 1].node_key;
-        if !self.restated.contains(key) {
-            self.restated.push(key.clone());
+    /// Remembers that a call named the stored node on line `number` again, when the node holds everything the call
+    /// stated.
+    fn restate(&mut self, number: usize, stated: &Value) {
+        let fact = &self.nodes[number - 1];
+        if holds_all(&fact.value, stated) && !self.restated.contains(&fact.node_key) {
+            self.restated.push(fact.node_key.clone());
         }
     }
 
@@ -660,6 +661,18 @@ fn same_value(stored: &Value, new: &Value) -> bool {
         (Value::String(stored), Value::String(new)) => comparable(stored) == comparable(new),
         _ => stored == new,
     }
+}
+
+/// Whether `held` holds every field of `stated`, each the same by [`same_value`].
+fn holds_all(held: &Value, stated: &Value) -> bool {
+    stated.as_object().map_or_else(
+        || same_value(held, stated),
+        |fields| {
+            fields
+                .iter()
+                .all(|(name, value)| held.get(name).is_some_and(|held| same_value(held, value)))
+        },
+    )
 }
 
 fn comparable(text: &str) -> String {

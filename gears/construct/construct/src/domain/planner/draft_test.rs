@@ -647,3 +647,40 @@ fn a_call_refused_as_held_by_a_stored_node_names_that_node_again_in_a_connectors
     assert_eq!(by_connector.steps.len(), 1, "only Vega is a step");
     assert!(by_agent.restated.is_empty());
 }
+
+#[test]
+fn a_call_refused_on_the_name_alone_names_no_node_again() {
+    let catalog = catalog();
+    let mut held = profile();
+    held.facts.push(Fact {
+        node_key: NodeKey(format!("construct:{TENANT}:orion")),
+        category: Category::PROJECT,
+        property: "project".to_owned(),
+        value: json!({ "name": "Orion", "status": "active" }),
+        owner: None,
+    });
+    let mut draft = PlanDraft::new(&catalog, held);
+    // 3 project Atlas holds no status; 5 project Orion holds another one.
+    let calls = [
+        add("project", &json!({ "name": "Atlas", "status": "paused" })),
+        replace(3, &json!({ "name": "Orion", "status": "paused" })),
+    ];
+
+    let refusals = calls
+        .iter()
+        .map(|call| draft.apply(call).unwrap_err())
+        .collect::<Vec<_>>();
+    let plan = draft.finish(TENANT, SUBJECT, origin());
+
+    assert_eq!(
+        refusals,
+        [
+            ToolRefusal::AlreadyExists {
+                kind: "project".to_owned(),
+                number: 3
+            },
+            ToolRefusal::AlreadyHeld { number: 5 },
+        ]
+    );
+    assert!(plan.restated.is_empty(), "{:?}", plan.restated);
+}
