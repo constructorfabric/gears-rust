@@ -107,9 +107,8 @@ impl OneStepPath {
     ///
     /// # Errors
     ///
-    /// [`DomainError::InvalidValue`] for a property that is no kind of the schema, a kind owned by another node (the
-    /// planner adds those, with their owner), or a value its schema does not take. The message never repeats the
-    /// caller's property or value.
+    /// [`DomainError::InvalidValue`] for a property that is no kind of the schema, or a value its schema does not
+    /// take. The message never repeats the caller's property or value.
     pub(crate) fn check<'c>(
         catalog: &'c Catalog,
         property: &str,
@@ -121,13 +120,6 @@ impl OneStepPath {
                 field: "property",
                 rule: "the profile schema has no such kind".to_owned(),
             })?;
-        if !matches!(spec.kind().owner, Owner::Root) {
-            return Err(DomainError::InvalidValue {
-                field: "property",
-                rule: "a node of this kind is owned by another node, and only the planner adds it"
-                    .to_owned(),
-            });
-        }
         spec.check(value)
             .map_err(|rule| DomainError::InvalidValue {
                 field: "value",
@@ -145,6 +137,10 @@ impl OneStepPath {
     ///
     /// [`DomainError::InvalidValue`] for a property or value the person types
     /// do not take; otherwise as [`Self::replace`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one write: the subject, its origin, the fact and its owner"
+    )]
     pub(crate) async fn add(
         &self,
         writes: &ProfileWrites,
@@ -152,10 +148,35 @@ impl OneStepPath {
         origin: &Origin,
         property: &str,
         value: &Value,
+        owner: Option<&NodeKey>,
         deadline: Instant,
     ) -> Result<OneStepDone<Held>, WriteError> {
         let catalog = self.catalogs.of(key).await?;
         let spec = Self::check(&catalog, property, value)?;
+        let owners = match &spec.kind().owner {
+            Owner::Root => None,
+            Owner::Kinds(kinds) => Some(kinds.clone()),
+        };
+        match (&owners, owner) {
+            (None, Some(_)) => {
+                return Err(DomainError::InvalidValue {
+                    field: "owner",
+                    rule: "a node of this kind is owned by the person, not by another node"
+                        .to_owned(),
+                }
+                .into());
+            }
+            (Some(_), None) => {
+                return Err(DomainError::InvalidValue {
+                    field: "owner",
+                    rule:
+                        "a node of this kind is owned by another node, which the request must name"
+                            .to_owned(),
+                }
+                .into());
+            }
+            _ => {}
+        }
         self.write(
             writes,
             key,
@@ -163,9 +184,32 @@ impl OneStepPath {
             "add",
             deadline,
             |current, new_key| {
+                let owner_key = match (&owners, owner) {
+                    (Some(kinds), Some(owner)) => {
+                        let Some(held) = current.facts.iter().find(|fact| &fact.node_key == owner)
+                        else {
+                            return Err(DomainError::InvalidValue {
+                                field: "owner",
+                                rule: "the subject holds no such fact".to_owned(),
+                            });
+                        };
+                        if !kinds.contains(&held.category.name()) {
+                            return Err(DomainError::InvalidValue {
+                                field: "owner",
+                                rule: format!(
+                                    "a node of this kind is owned by a node of: {}",
+                                    kinds.join(", ")
+                                ),
+                            });
+                        }
+                        Some(owner.clone())
+                    }
+                    _ => None,
+                };
                 let named = value.get(spec.kind().key);
                 let held = current.facts.iter().find(|fact| {
                     fact.category == spec.category
+                        && fact.owner == owner_key
                         && (spec.kind().single
                             || named.is_some_and(|named| {
                                 fact.value
@@ -179,7 +223,7 @@ impl OneStepPath {
                         spec.category,
                         Change::AddEntity {
                             key: new_key.clone(),
-                            owner: None,
+                            owner: owner_key,
                             properties: vec![Property::new(property, value.clone())],
                         },
                     ),

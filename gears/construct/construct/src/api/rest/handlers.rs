@@ -22,8 +22,8 @@ use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{Resolution, ReviewText};
 
 use super::dto::{
-    AdminFactRequest, FlagFactRequest, ForgetRecordsRequest, ForgottenDto, ManageFactsRequest,
-    ManageFactsResponse, PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto,
+    AdminFactRequest, BodyMistake, FlagFactRequest, ForgetRecordsRequest, ForgottenDto,
+    ManageFactsRequest, ManageFactsResponse, PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto,
     PutSubjectSettingsRequest, RecordOutcomeDto, RecordQuery, RecordRequest, ResolutionRequest,
     ReviewRequestDto, ReviewRequestsPageDto, StoredFactDto, SubjectExportDto, SubjectFactDto,
     SubjectFactsPageDto, SubjectSchemaDto, SubjectSettingsDto, TenantQuery,
@@ -525,10 +525,11 @@ pub async fn admin_add_fact(
     // @cpt-end:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-parse
 ) -> ApiResult<impl IntoResponse> {
     let fact = async {
-        let (property, value) = body
+        let (property, value, owner) = body
             .into_property()
             .map_err(|mistake| bad_fact_body(&mistake))?;
-        svc.add(&ctx, subject_id, &property, &value)
+        let owner = owner.map(|raw| fact_key(subject_id, raw)).transpose()?;
+        svc.add(&ctx, subject_id, &property, &value, owner.as_ref())
             .await
             .map_err(|e| for_admin_facts(e, subject_id))
     }
@@ -550,9 +551,15 @@ pub async fn admin_edit_fact(
 ) -> ApiResult<Json<StoredFactDto>> {
     let fact = async {
         let fact_id = fact_key(subject_id, fact_id)?;
-        let (property, value) = body
+        let (property, value, owner) = body
             .into_property()
             .map_err(|mistake| bad_fact_body(&mistake))?;
+        if owner.is_some() {
+            return Err(bad_fact_body(&BodyMistake {
+                field: "owner",
+                rule: "an edit keeps the fact's owner",
+            }));
+        }
         svc.edit(&ctx, subject_id, &fact_id, &property, &value)
             .await
             .map_err(|e| for_admin_facts(e, subject_id))

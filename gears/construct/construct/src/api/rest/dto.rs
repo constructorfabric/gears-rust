@@ -775,8 +775,13 @@ pub struct AdminFactRequest {
     #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
     pub property: String,
     /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
-    /// for a `project`. A node that needs an owner is not added here.
+    /// for a `project`.
     pub value: serde_json::Value,
+    /// The id of the stored fact that owns the node, for a node another node
+    /// owns, such as a `commitment` under its `activity` or `project`. Not
+    /// for a node the person owns, and not for an edit.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// The longest property name an administrator's body takes; every name of
@@ -790,7 +795,7 @@ impl AdminFactRequest {
     ///
     /// A property name longer than 64 characters or of other characters
     /// than lower-case letters, digits and `_`, which no person type has.
-    pub fn into_property(self) -> Result<(String, serde_json::Value), BodyMistake> {
+    pub fn into_property(self) -> Result<(String, serde_json::Value, Option<String>), BodyMistake> {
         let plausible = (1..=MAX_PROPERTY_CHARS).contains(&self.property.len())
             && self
                 .property
@@ -802,7 +807,7 @@ impl AdminFactRequest {
                 rule: "no person type has this property",
             });
         }
-        Ok((self.property, self.value))
+        Ok((self.property, self.value, self.owner))
     }
 }
 
