@@ -50,7 +50,7 @@ e2e-flight-control = [
 # tenant JWTs itself and admits their two configuration sections.
 oidc-authn = ["dep:authn-resolver", "dep:oidc-authn-plugin"]
 # Kubernetes TokenReview platform-plane auth (`oop_http.internal_auth.provider: kube`).
-k8s-auth = ["toolkit/k8s-auth"]
+k8s-auth = ["toolkit/k8s-auth", "dep:k8s-openapi"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -58,6 +58,9 @@ authn-resolver = { workspace = true, optional = true }
 clap = { workspace = true }
 cluster-sdk = { workspace = true, features = ["grpc-client", "otel"] }
 event-broker = { workspace = true }
+# The Kubernetes API version (one per build) that `k8s-auth` needs. The libraries
+# leave it to the binary; never named in code.
+k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../authn-resolver/plugins/oidc-authn-plugin", optional = true }
 prost = { workspace = true, optional = true }
 rand = { workspace = true }

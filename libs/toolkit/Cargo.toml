@@ -11,6 +11,8 @@ readme = "README.md"
 keywords = ["constructorfabric", "cf-gears", "cf-gears-toolkit"]
 categories = ["development-tools"]
 metadata.docs.rs.all-features = true
+# `k8s-auth` needs a Kubernetes API version; see the `k8s-openapi` entry below.
+metadata.docs.rs.features = ["k8s-openapi/latest"]
 
 [lib]
 name = "toolkit"
@@ -37,7 +39,7 @@ db = ["dep:toolkit-db", "dep:sea-orm-migration"]
 
 # Concrete Kubernetes TokenReview platform-plane authenticator, auto-wired into
 # the OoP bootstrap when `oop_http.internal_auth` is configured (Profile 3).
-k8s-auth = ["bootstrap", "dep:toolkit-k8s-auth"]
+k8s-auth = ["bootstrap", "dep:toolkit-k8s-auth", "dep:k8s-openapi"]
 
 # Forward toolkit-contract's grpc-client feature so the `contract_support::grpc`
 # module re-export is visible to `#[grpc_contract]`-generated code in SDKs that
@@ -107,6 +109,10 @@ toolkit-http-middleware = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 # Concrete K8s TokenReview InternalAuthenticator (k8s-auth feature).
 toolkit-k8s-auth = { workspace = true, optional = true }
+# Never named in code. k8s-openapi allows one Kubernetes API version feature
+# per build and leaves it to the application, so this library enables none. The
+# entry only lets docs.rs pick one (`metadata.docs.rs.features`).
+k8s-openapi = { workspace = true, optional = true }
 
 # Core deps
 anyhow = { workspace = true }
@@ -189,3 +195,5 @@ tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 # `gts_type_schema` plugin specs in unit tests.
 schemars = { workspace = true }
+# The Kubernetes API version for this crate's tests and lints with `k8s-auth`.
+k8s-openapi = { workspace = true, features = ["latest"] }

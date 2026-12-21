@@ -186,7 +186,7 @@ components:
       buildArgs:
         - GEAR_PACKAGE=cf-gears-my-gear
         - GEAR_BIN=my-gear-oop
-        - GEAR_FEATURES=oop_module k8s-auth otel
+        - GEAR_FEATURES=oop_module k8s-auth otel k8s-openapi/latest
         - GEAR_CONFIG=config/oop-my-gear.yaml
         - GEAR_PORT=9091
 ```

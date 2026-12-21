@@ -9,6 +9,23 @@ release-plz updates this file in the Release PR.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `cf-gears-toolkit-k8s-auth` no longer enables the `latest` feature of
+  `k8s-openapi`, which allows exactly one Kubernetes API version feature per
+  build. An application that links it, directly or through the `k8s-auth`
+  feature of `cf-gears-toolkit`, `cf-gears-grpc-hub`, `cf-gears-api-gateway` or
+  `cf-gears-cluster`, now picks the version itself. toolkit-k8s-auth builds
+  with each version k8s-openapi 0.28 offers (`v1_32` to `v1_36`):
+
+  ```toml
+  k8s-openapi = { version = "0.28", features = ["latest"] } # or "v1_32", ...
+  ```
+
+  Without it the build stops in the `k8s-openapi` build script ("None of the
+  v1_* features are enabled"). The `cluster`, `hello`, `api-contracts` and
+  `api-contracts-consumer` images add `k8s-openapi/latest` to their features.
+
 ## [0.1.7](https://github.com/constructorfabric/gears-rust/compare/cf-gears-le-issue-admission-plugin-v0.1.6...cf-gears-le-issue-admission-plugin-v0.1.7) - 2026-12-09
 
 ### Other

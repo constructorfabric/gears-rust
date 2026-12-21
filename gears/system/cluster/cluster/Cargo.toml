@@ -11,6 +11,8 @@ readme = "README.md"
 keywords = ["constructorfabric", "cf-gears"]
 categories = ["development-tools"]
 metadata.docs.rs.all-features = true
+# `k8s-auth` needs a Kubernetes API version; see the `k8s-openapi` entry below.
+metadata.docs.rs.features = ["k8s-openapi/latest"]
 
 [lib]
 name = "cluster"
@@ -54,8 +56,8 @@ k8s = ["dep:cf-k8s-cluster-plugin"]
 # Must propagate to grpc-hub: the hub's TokenReview validator is gated behind its
 # own `k8s-auth` feature (mirrors flight-control's `k8s` feature), otherwise
 # `internal_auth: { provider: kube }` fails init with "requires the k8s-auth
-# feature".
-k8s-auth = ["toolkit/k8s-auth", "grpc_hub/k8s-auth"]
+# feature". It picks no `k8s-openapi` version: see that dependency below.
+k8s-auth = ["toolkit/k8s-auth", "grpc_hub/k8s-auth", "dep:k8s-openapi"]
 
 [dependencies]
 # `grpc-client` is what carries the generated `*_server` traits and the encode
@@ -131,6 +133,12 @@ cf-redis-cluster-plugin = { path = "../plugins/redis-cluster-plugin", version = 
 # succeeds); the dev-only cf-gears-cluster <-> plugin cycle stays release-plz-safe
 # via the plugin's path-only dev-dep back on cluster.
 cf-k8s-cluster-plugin = { path = "../plugins/k8s-cluster-plugin", version = "0.1.12", optional = true }
+# Never named in code. k8s-openapi allows one Kubernetes API version feature per
+# build and leaves it to the application, so this library enables none: an
+# application linking the gear with `k8s-auth` picks it. The `cluster-oop` image
+# picks it on the command line (`--features "k8s-auth k8s-openapi/latest"`,
+# deploy/components.yaml), and docs.rs through `metadata.docs.rs.features`.
+k8s-openapi = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # `fence_retention: 1h` in operator YAML (DESIGN.md). Taken
@@ -182,3 +190,5 @@ tempfile = { workspace = true }
 # run. `std::env::set_var` is `unsafe` in edition 2024 and the workspace forbids
 # `unsafe_code`, so the hermetic helper is the only available shape.
 temp-env = { workspace = true }
+# The Kubernetes API version for this crate's tests and lints with `k8s-auth`.
+k8s-openapi = { workspace = true, features = ["latest"] }

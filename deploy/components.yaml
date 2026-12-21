@@ -10,7 +10,9 @@
 #   image   (optional) Docker image recipe; omit for chart-only components.
 #     dockerfile  Dockerfile path (build context is the repo root).
 #     buildArgs   `--build-arg` values; for oop-gear.Dockerfile, the whole recipe
-#                 (package, bin, features, config).
+#                 (package, bin, features, config). A package that is also a
+#                 library leaves the Kubernetes API version of k8s-openapi to the
+#                 binary build, so `k8s-auth` comes with `k8s-openapi/latest`.
 
 components:
   flight-control:
@@ -30,7 +32,7 @@ components:
       buildArgs:
         - GEAR_PACKAGE=hello
         - GEAR_BIN=hello-oop
-        - GEAR_FEATURES=oop_module k8s-auth otel
+        - GEAR_FEATURES=oop_module k8s-auth otel k8s-openapi/latest
         - GEAR_CONFIG=config/oop-hello.yaml
         - GEAR_PORT=9091
 
@@ -42,7 +44,7 @@ components:
       buildArgs:
         - GEAR_PACKAGE=cf-api-contracts
         - GEAR_BIN=api-contracts-oop
-        - GEAR_FEATURES=oop_module k8s-auth otel
+        - GEAR_FEATURES=oop_module k8s-auth otel k8s-openapi/latest
         - GEAR_CONFIG=config/oop-api-contracts.yaml
         - GEAR_PORT=9097
 
@@ -54,7 +56,7 @@ components:
       buildArgs:
         - GEAR_PACKAGE=cf-api-contracts-consumer
         - GEAR_BIN=api-contracts-consumer-oop
-        - GEAR_FEATURES=oop_module k8s-auth otel
+        - GEAR_FEATURES=oop_module k8s-auth otel k8s-openapi/latest
         - GEAR_CONFIG=config/oop-api-contracts-consumer.yaml
         - GEAR_PORT=9098
 
@@ -78,7 +80,7 @@ components:
       buildArgs:
         - GEAR_PACKAGE=cf-gears-cluster
         - GEAR_BIN=cluster-oop
-        - GEAR_FEATURES=k8s-auth
+        - GEAR_FEATURES=k8s-auth k8s-openapi/latest
         - GEAR_CONFIG=config/oop-cluster.yaml
         - GEAR_PORT=9100
 
