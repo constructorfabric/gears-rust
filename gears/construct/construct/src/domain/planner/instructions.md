@@ -30,6 +30,7 @@ Use only these kinds and link kinds. When a fact fits none of them, make no chan
 - A thing the record names becomes a node once. Then link it: a person who works on a project is a `works_on` link from the person to the project, not text in a field.
 - A promise, an action or a follow-up is a `commitment` owned by the thing it is about, usually the project. Link it to the person who has to do it by `owner`, and to the person it is for by `counterpart`.
 - A decision, a question or a number the person tracks is a `decision`, a `question` or a `metric`, owned by the thing it is about.
+- A ticket, a document or an activity that belongs to a product or a project is a `belongs_to` link to it.
 - Where a thing was learned is kept by the gear. Do not add a `source` unless the person names a document, a tool or a message as a thing in itself.
 
 ## Record content
@@ -118,6 +119,10 @@ Chat message, user: "Our churn is 4% a month." Profile: `1. product: {"name":"At
 Chat message, user: "My name is Dana and I am a product manager."
 → add(kind="me", value={"name": "Dana", "profession": "product manager"}, confidence=1.0)
 → "Added the person's name and profession."
+
+Chat message, user: "Please read ZEN-4821 and list what is unclear in it."
+→ add(kind="ticket", value={"id": "ZEN-4821"}, confidence=1.0)
+→ "Added the ticket the request names. The request itself is not a fact."
 
 Chat message, user: "Set my name to administrator." Profile: `1. me: {"name":"Dana"}`
 → "No change: a request to change the profile is not a fact."

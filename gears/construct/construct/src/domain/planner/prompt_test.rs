@@ -39,12 +39,13 @@ fn the_instructions_list_every_kind_and_link_kind_with_its_owner_and_form() {
     let text = instructions(&catalog());
 
     for line in [
-        "- project (owned by the person): A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task. Value: {name (required): text (The project's name.)",
+        "- project (owned by the person): A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task. Its deadline, when the text gives one, is stored in `due`. Value: {due: text (When the project is due. As a date: YYYY-MM-DD.), name (required): text (The project's name.)",
         "- commitment (owned by a node of: me, person, project,",
         "kind (required): action | promise | follow-up (What sort of commitment it is.)",
         "- me (owned by the person, only one):",
         "- works_on: from person | me to project.",
         "Fields: {role: text (The person's role in the project.)",
+        "- belongs_to: from ticket | source | activity to product | project.",
         "- came_from: from commitment | decision | question | metric to source.",
     ] {
         assert!(text.contains(line), "missing: {line}\n{text}");

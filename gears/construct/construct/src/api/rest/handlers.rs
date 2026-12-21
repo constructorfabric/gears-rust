@@ -22,7 +22,7 @@ use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{Resolution, ReviewText};
 
 use super::dto::{
-    AdminFactRequest, BodyMistake, FlagFactRequest, ForgetRecordsRequest, ForgottenDto,
+    AdminAddFactRequest, AdminFactRequest, FlagFactRequest, ForgetRecordsRequest, ForgottenDto,
     ManageFactsRequest, ManageFactsResponse, PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto,
     PutSubjectSettingsRequest, RecordOutcomeDto, RecordQuery, RecordRequest, ResolutionRequest,
     ReviewRequestDto, ReviewRequestsPageDto, StoredFactDto, SubjectExportDto, SubjectFactDto,
@@ -521,15 +521,19 @@ pub async fn admin_add_fact(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<ConcreteAdminFacts>>,
     Path(subject_id): Path<Uuid>,
-    Json(body): Json<AdminFactRequest>,
+    Json(body): Json<AdminAddFactRequest>,
     // @cpt-end:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-parse
 ) -> ApiResult<impl IntoResponse> {
     let fact = async {
-        let (property, value, owner) = body
-            .into_property()
+        let (property, value, owner, links) = body
+            .into_parts()
             .map_err(|mistake| bad_fact_body(&mistake))?;
         let owner = owner.map(|raw| fact_key(subject_id, raw)).transpose()?;
-        svc.add(&ctx, subject_id, &property, &value, owner.as_ref())
+        let links = links
+            .into_iter()
+            .map(|link| Ok((link.kind, fact_key(subject_id, link.to)?)))
+            .collect::<Result<Vec<_>, CanonicalError>>()?;
+        svc.add(&ctx, subject_id, &property, &value, owner.as_ref(), &links)
             .await
             .map_err(|e| for_admin_facts(e, subject_id))
     }
@@ -551,15 +555,9 @@ pub async fn admin_edit_fact(
 ) -> ApiResult<Json<StoredFactDto>> {
     let fact = async {
         let fact_id = fact_key(subject_id, fact_id)?;
-        let (property, value, owner) = body
+        let (property, value) = body
             .into_property()
             .map_err(|mistake| bad_fact_body(&mistake))?;
-        if owner.is_some() {
-            return Err(bad_fact_body(&BodyMistake {
-                field: "owner",
-                rule: "an edit keeps the fact's owner",
-            }));
-        }
         svc.edit(&ctx, subject_id, &fact_id, &property, &value)
             .await
             .map_err(|e| for_admin_facts(e, subject_id))

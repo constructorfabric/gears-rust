@@ -561,11 +561,12 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "project",
-            "A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task.",
+            "A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task. Its deadline, when the text gives one, is stored in `due`.",
             vec![
                 name("The project's name."),
                 status("Where the project stands, in a word or two."),
                 opt("stage", text("The stage of the project.", 100)),
+                opt("due", date("When the project is due.")),
                 summary("What the project is about."),
                 space(),
             ],
@@ -695,7 +696,7 @@ fn default_entries() -> Vec<NodeKind> {
         ),
         reference(
             "ticket",
-            "A ticket in a tracker, where a commitment is followed. A ticket the person names counts, also when they only ask the assistant to read or rewrite it.",
+            "A ticket in a tracker, where a commitment is followed. In a chat message, a ticket the person names is one they work with, also when the message only asks the assistant to read or act on it: add it, and do not store the request. This does not change the rule for screen text.",
             "id",
             vec![
                 req("id", text("The ticket's id in its tracker.", 200)),
@@ -861,6 +862,13 @@ fn default_links() -> Vec<LinkKind> {
             "A commitment is tracked in a ticket.",
             &["commitment"],
             &["ticket"],
+            vec![],
+        ),
+        link(
+            "belongs_to",
+            "A ticket, a document or an activity belongs to a product or a project. A ticket with the key of a held ticket (`KEY-12`) belongs to what that ticket belongs to; add no new product or project for the key.",
+            &["ticket", "source", "activity"],
+            &["product", "project"],
             vec![],
         ),
         link(

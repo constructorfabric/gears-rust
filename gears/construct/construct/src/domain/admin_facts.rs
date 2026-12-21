@@ -57,6 +57,16 @@ pub enum AdminFactsEvent {
         fact_id: NodeKey,
         category: Category,
     },
+    /// The administrator linked a fact they added to a fact the subject
+    /// holds already; one event per link, after the fact's `Added`.
+    Linked {
+        tenant_id: Uuid,
+        subject_id: Uuid,
+        by: Uuid,
+        fact_id: NodeKey,
+        link: String,
+        to: NodeKey,
+    },
     /// The administrator edited a fact, which has a new id now.
     Edited {
         tenant_id: Uuid,
@@ -192,6 +202,7 @@ impl AdminFactsService {
         property: &str,
         value: &Value,
         owner: Option<&NodeKey>,
+        links: &[(String, NodeKey)],
     ) -> Result<NewFact, DomainError> {
         // @cpt-begin:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-authorize
         let deadline = self.ports.writes.deadline();
@@ -210,6 +221,7 @@ impl AdminFactsService {
                 property,
                 value,
                 owner,
+                links,
                 deadline,
             )
             .await
@@ -225,6 +237,16 @@ impl AdminFactsService {
                     fact_id: fact.node_key.clone(),
                     category: fact.category,
                 });
+                for (link, to) in links {
+                    self.ports.events.record(AdminFactsEvent::Linked {
+                        tenant_id: key.tenant_id,
+                        subject_id,
+                        by,
+                        fact_id: fact.node_key.clone(),
+                        link: link.clone(),
+                        to: to.clone(),
+                    });
+                }
                 Ok(fact)
             }
             OneStepDone::Skipped(Held(held)) => Err(DomainError::FactHeld(held)),

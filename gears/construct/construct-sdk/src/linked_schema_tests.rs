@@ -132,6 +132,10 @@ fn the_links_of_the_story_are_there() {
         ("decided_by", "decision", "person"),
         ("asked_by", "question", "person"),
         ("tracked_in", "commitment", "ticket"),
+        ("belongs_to", "ticket", "product"),
+        ("belongs_to", "ticket", "project"),
+        ("belongs_to", "source", "product"),
+        ("belongs_to", "activity", "product"),
         ("came_from", "commitment", "source"),
         ("came_from", "decision", "source"),
         ("learned_from", "project", "source"),
@@ -262,6 +266,18 @@ fn a_node_holds_the_object_of_its_fields_in_one_property_named_like_its_kind() {
             .map(|i| json!({ "tool": format!("t{i}") }))
             .collect::<Vec<_>>()
     )));
+}
+
+#[test]
+fn a_project_holds_the_date_it_is_due() {
+    let project = node_validator("project");
+    let mut valid = json!({
+        "project": { "name": "Atlas", "due": "2026-12-31" },
+        "origin": { "produced_by": { "subject_id": "x" }, "method": "m", "produced_at": "2026-11-26T10:00:00Z" },
+    });
+    assert!(project.is_valid(&node(&valid)));
+    valid["project"]["due"] = json!("next Friday");
+    assert!(!project.is_valid(&node(&valid)));
 }
 
 #[test]

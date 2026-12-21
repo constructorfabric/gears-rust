@@ -764,9 +764,9 @@ impl TryFrom<ResolutionRequest> for Resolution {
     }
 }
 
-/// What a tenant administrator sends to add a fact, or to edit one: one
-/// property of the person types, as a fact names it, and its value. An edit
-/// keeps the fact's own property.
+/// What a tenant administrator sends to edit a fact: one property of the
+/// person types, as a fact names it, and its new value. An edit keeps the
+/// fact's own property and takes no links.
 #[derive(Debug)]
 #[toolkit_macros::api_dto(request)]
 #[serde(deny_unknown_fields)]
@@ -777,16 +777,68 @@ pub struct AdminFactRequest {
     /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
     /// for a `project`.
     pub value: serde_json::Value,
+}
+
+/// What a tenant administrator sends to add a fact: one property of the
+/// person types, its value, and links to facts the subject holds already.
+///
+/// Links are add-only for now: they are written when the fact is first
+/// added, and an edit or a fact held already takes none.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAddFactRequest {
+    /// The fact's property: its node's kind, such as `project`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
+    pub property: String,
+    /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
+    /// for a `project`.
+    pub value: serde_json::Value,
     /// The id of the stored fact that owns the node, for a node another node
     /// owns, such as a `commitment` under its `activity` or `project`. Not
-    /// for a node the person owns, and not for an edit.
+    /// for a node the person owns.
     #[serde(default)]
     pub owner: Option<String>,
+    /// Links from the new fact to facts the subject holds already.
+    #[serde(default)]
+    pub links: Vec<AdminLinkRequest>,
+}
+
+/// A link from a fact an administrator adds to a fact the subject holds already.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct AdminLinkRequest {
+    /// The link kind, such as `belongs_to`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
+    pub kind: String,
+    /// The id of the fact the link goes to.
+    #[schema(min_length = 1, max_length = 200)]
+    pub to: String,
 }
 
 /// The longest property name an administrator's body takes; every name of
 /// the person types is far shorter.
 const MAX_PROPERTY_CHARS: usize = 64;
+
+/// # Errors
+///
+/// A property name longer than 64 characters or of other characters than
+/// lower-case letters, digits and `_`, which no person type has.
+fn plausible_property(property: &str) -> Result<(), BodyMistake> {
+    let plausible = (1..=MAX_PROPERTY_CHARS).contains(&property.len())
+        && property
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if plausible {
+        Ok(())
+    } else {
+        Err(BodyMistake {
+            field: "property",
+            rule: "no person type has this property",
+        })
+    }
+}
 
 impl AdminFactRequest {
     /// The property and its value.
@@ -795,19 +847,29 @@ impl AdminFactRequest {
     ///
     /// A property name longer than 64 characters or of other characters
     /// than lower-case letters, digits and `_`, which no person type has.
-    pub fn into_property(self) -> Result<(String, serde_json::Value, Option<String>), BodyMistake> {
-        let plausible = (1..=MAX_PROPERTY_CHARS).contains(&self.property.len())
-            && self
-                .property
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !plausible {
-            return Err(BodyMistake {
-                field: "property",
-                rule: "no person type has this property",
-            });
-        }
-        Ok((self.property, self.value, self.owner))
+    pub fn into_property(self) -> Result<(String, serde_json::Value), BodyMistake> {
+        plausible_property(&self.property)?;
+        Ok((self.property, self.value))
+    }
+}
+
+/// The property, value, owner and links of a fact an administrator adds.
+pub type AddParts = (
+    String,
+    serde_json::Value,
+    Option<String>,
+    Vec<AdminLinkRequest>,
+);
+
+impl AdminAddFactRequest {
+    /// The property, its value and the links of the added fact.
+    ///
+    /// # Errors
+    ///
+    /// As [`AdminFactRequest::into_property`].
+    pub fn into_parts(self) -> Result<AddParts, BodyMistake> {
+        plausible_property(&self.property)?;
+        Ok((self.property, self.value, self.owner, self.links))
     }
 }
 

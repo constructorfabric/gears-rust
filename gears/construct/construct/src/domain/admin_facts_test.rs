@@ -269,6 +269,7 @@ async fn a_caller_without_the_permission_or_with_a_narrower_scope_is_no_administ
                 "project",
                 &json!({ "name": "Go" }),
                 None,
+                &[],
             )
             .await;
         let edit = service
@@ -313,6 +314,7 @@ async fn each_operation_asks_for_the_permission_to_administer_facts_in_the_calle
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await
         .unwrap();
@@ -373,6 +375,151 @@ async fn a_subject_of_another_tenant_answers_as_one_without_a_profile() {
     assert_eq!(fixture.profile.live().len(), 2);
 }
 
+/// A subject of the tenant with one product.
+fn fixture_with_product() -> Fixture {
+    let (tenant, subject) = (Uuid::new_v4(), Uuid::new_v4());
+    Fixture::over(
+        tenant,
+        subject,
+        MemoryProfile::of(
+            SubjectKey {
+                tenant_id: tenant,
+                subject_id: subject,
+            },
+            vec![stored_fact(
+                Category::PRODUCT,
+                "product",
+                json!({ "name": "Atlas" }),
+                10,
+            )],
+        ),
+    )
+}
+
+#[tokio::test]
+async fn an_add_stores_a_ticket_and_its_link_to_a_product_in_one_plan() {
+    let fixture = fixture_with_product();
+    let product = fixture.fact("product");
+
+    let added = fixture
+        .service()
+        .add(
+            &fixture.admin(),
+            fixture.subject,
+            "ticket",
+            &json!({ "id": "ATL" }),
+            None,
+            &[("belongs_to".to_owned(), product.clone())],
+        )
+        .await
+        .unwrap();
+
+    let [plan] = fixture.writer.plans().try_into().unwrap();
+    let [entity, link] = plan.steps.as_slice() else {
+        panic!("{:?}", plan.steps);
+    };
+    assert!(matches!(&entity.change, Change::AddEntity { key, .. } if key == &added.node_key));
+    assert!(matches!(
+        &link.change,
+        Change::AddLink { kind, from, to, .. }
+            if kind == "belongs_to" && from == &added.node_key && to == &product
+    ));
+    assert_eq!(
+        fixture.events.taken(),
+        [
+            AdminFactsEvent::Added {
+                tenant_id: fixture.tenant,
+                subject_id: fixture.subject,
+                by: fixture.admin,
+                fact_id: added.node_key.clone(),
+                category: Category::of_stored("ticket"),
+            },
+            AdminFactsEvent::Linked {
+                tenant_id: fixture.tenant,
+                subject_id: fixture.subject,
+                by: fixture.admin,
+                fact_id: added.node_key,
+                link: "belongs_to".to_owned(),
+                to: product,
+            }
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_add_of_a_value_held_already_refuses_links() {
+    let fixture = fixture_with_product();
+    let product = fixture.fact("product");
+
+    let refused = fixture
+        .service()
+        .add(
+            &fixture.admin(),
+            fixture.subject,
+            "product",
+            &json!({ "name": "Atlas" }),
+            None,
+            &[("uses".to_owned(), product)],
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(DomainError::InvalidValue { field: "links", .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(fixture.writer.plans().is_empty());
+}
+
+#[tokio::test]
+async fn an_add_refuses_a_link_that_does_not_fit_and_stores_nothing() {
+    let fixture = fixture_with_product();
+    let product = fixture.fact("product");
+    let service = fixture.service();
+
+    for (property, value, links) in [
+        // A kind the link does not start at.
+        (
+            "project",
+            json!({ "name": "Go" }),
+            vec![("belongs_to".to_owned(), product.clone())],
+        ),
+        // A link kind the schema does not have.
+        (
+            "ticket",
+            json!({ "id": "ATL" }),
+            vec![("owns".to_owned(), product.clone())],
+        ),
+        // A target the subject does not hold.
+        (
+            "ticket",
+            json!({ "id": "ATL" }),
+            vec![("belongs_to".to_owned(), NodeKey("nowhere".to_owned()))],
+        ),
+    ] {
+        let refused = service
+            .add(
+                &fixture.admin(),
+                fixture.subject,
+                property,
+                &value,
+                None,
+                &links,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(DomainError::InvalidValue { field: "links", .. })
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(fixture.writer.plans().is_empty());
+}
+
 #[tokio::test]
 async fn an_add_stores_a_new_fact_as_the_administrator() {
     let fixture = Fixture::new();
@@ -385,6 +532,7 @@ async fn an_add_stores_a_new_fact_as_the_administrator() {
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await
         .unwrap();
@@ -434,6 +582,7 @@ async fn an_add_for_a_subject_without_a_profile_creates_it() {
             "me",
             &json!({ "name": "Engineer" }),
             None,
+            &[],
         )
         .await
         .unwrap();
@@ -457,6 +606,7 @@ async fn an_add_of_a_held_value_or_a_second_one_valued_value_names_the_held_fact
             "project",
             &json!({ "name": "Rust" }),
             None,
+            &[],
         )
         .await;
     let second = service
@@ -466,6 +616,7 @@ async fn an_add_of_a_held_value_or_a_second_one_valued_value_names_the_held_fact
             "me",
             &json!({ "name": "Manager" }),
             None,
+            &[],
         )
         .await;
 
@@ -492,6 +643,7 @@ async fn an_unknown_property_or_a_value_its_schema_does_not_take_is_invalid() {
             "shoe_size",
             &json!(42),
             None,
+            &[],
         )
         .await;
     let misfit = service
@@ -501,6 +653,7 @@ async fn an_unknown_property_or_a_value_its_schema_does_not_take_is_invalid() {
             "project",
             &json!(42),
             None,
+            &[],
         )
         .await;
 
@@ -532,6 +685,7 @@ async fn a_commitment_is_added_under_the_project_that_owns_it() {
             "commitment",
             &value,
             Some(&project),
+            &[],
         )
         .await
         .unwrap();
@@ -554,7 +708,7 @@ async fn an_owner_is_required_for_an_owned_kind_and_refused_for_the_persons_own(
     let admin = fixture.admin();
 
     let ownerless = service
-        .add(&admin, fixture.subject, "commitment", &value, None)
+        .add(&admin, fixture.subject, "commitment", &value, None, &[])
         .await;
     let held = service
         .add(
@@ -563,6 +717,7 @@ async fn an_owner_is_required_for_an_owned_kind_and_refused_for_the_persons_own(
             "commitment",
             &value,
             Some(&project),
+            &[],
         )
         .await
         .unwrap();
@@ -574,6 +729,7 @@ async fn an_owner_is_required_for_an_owned_kind_and_refused_for_the_persons_own(
             "commitment",
             &other,
             Some(&held.node_key),
+            &[],
         )
         .await;
     let gone = service
@@ -583,6 +739,7 @@ async fn an_owner_is_required_for_an_owned_kind_and_refused_for_the_persons_own(
             "commitment",
             &value,
             Some(&NodeKey("construct:t:missing".to_owned())),
+            &[],
         )
         .await;
     let owned_root = service
@@ -592,6 +749,7 @@ async fn an_owner_is_required_for_an_owned_kind_and_refused_for_the_persons_own(
             "project",
             &json!({ "name": "Go" }),
             Some(&project),
+            &[],
         )
         .await;
 
@@ -620,6 +778,7 @@ async fn an_add_or_edit_while_personalization_is_off_stores_nothing_and_says_why
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await;
     let edit = service
@@ -682,6 +841,7 @@ async fn a_blocked_value_stores_nothing() {
             "project",
             &json!({ "name": "secret" }),
             None,
+            &[],
         )
         .await;
 
@@ -705,6 +865,7 @@ async fn without_the_opt_in_an_add_or_edit_is_not_configured_and_read_and_delete
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await;
     let edit = service
@@ -1091,6 +1252,7 @@ async fn a_writer_failure_is_unavailable_and_records_nothing() {
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await;
     let edit = service
@@ -1131,6 +1293,7 @@ async fn an_add_after_a_conflict_is_built_again_on_the_new_version() {
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await
         .unwrap();
@@ -1157,6 +1320,7 @@ async fn an_add_whose_value_lands_meanwhile_is_held_on_the_new_version() {
             "project",
             &json!({ "name": "Go" }),
             None,
+            &[],
         )
         .await;
 
@@ -1546,6 +1710,7 @@ async fn a_policy_service_that_outlasts_the_budget_cuts_off_an_add_edit_or_delet
             "me",
             &json!("Lead"),
             None,
+            &[],
         )
         .await;
     assert!(
