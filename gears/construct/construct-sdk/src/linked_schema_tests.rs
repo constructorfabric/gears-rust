@@ -265,6 +265,18 @@ fn a_node_holds_the_object_of_its_fields_in_one_property_named_like_its_kind() {
 }
 
 #[test]
+fn a_project_holds_the_date_it_is_due() {
+    let project = node_validator("project");
+    let mut valid = json!({
+        "project": { "name": "Atlas", "due": "2026-12-31" },
+        "origin": { "produced_by": { "subject_id": "x" }, "method": "m", "produced_at": "2026-11-26T10:00:00Z" },
+    });
+    assert!(project.is_valid(&node(&valid)));
+    valid["project"]["due"] = json!("next Friday");
+    assert!(!project.is_valid(&node(&valid)));
+}
+
+#[test]
 fn a_node_of_an_entry_kind_names_its_owner() {
     let commitment = node_validator("commitment");
     let valid = json!({

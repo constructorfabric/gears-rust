@@ -560,11 +560,12 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "project",
-            "A project the person works on or follows.",
+            "A project the person works on or follows. Its deadline, when the text gives one, is stored in `due`.",
             vec![
                 name("The project's name."),
                 status("Where the project stands, in a word or two."),
                 opt("stage", text("The stage of the project.", 100)),
+                opt("due", date("When the project is due.")),
                 summary("What the project is about."),
                 space(),
             ],
