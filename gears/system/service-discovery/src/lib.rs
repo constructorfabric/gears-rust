@@ -16,6 +16,7 @@ pub mod api;
     feature = "storage-postgres",
     feature = "storage-redis"
 ))]
+#[path = "infra/storage/cache_directory_backend.rs"]
 /// Shared-cache-backed directory and storage plugin management.
 mod cache_directory_backend;
 #[cfg(not(any(
@@ -24,13 +25,16 @@ mod cache_directory_backend;
     feature = "storage-postgres",
     feature = "storage-redis"
 )))]
-#[path = "cache_directory_backend_stub.rs"]
+#[path = "infra/storage/cache_directory_backend_stub.rs"]
 /// Storage selection when no shared backend is compiled in.
 mod cache_directory_backend;
 mod config;
 mod directory_backend;
 mod directory_client;
 pub mod domain;
+#[cfg(test)]
+#[path = "infra/storage/lease_acceptance_model.rs"]
+mod lease_acceptance_model;
 mod local_directory_client;
 mod replica;
 mod server;

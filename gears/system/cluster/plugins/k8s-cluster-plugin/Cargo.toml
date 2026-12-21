@@ -59,6 +59,8 @@ toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
 # Per-key / per-prefix watcher fan-out registries (cache/watch.rs, lock/waiters.rs).
 dashmap = { workspace = true }
+# Bounded resourceVersion hints for value-guarded cache writes.
+lru = { workspace = true }
 # Full-jitter on the acquire-contention backoff (DESIGN §4.1).
 rand = { workspace = true }
 # SHA-256 for the injective object-name mapping (DESIGN §2.2). Already a workspace

@@ -1534,6 +1534,9 @@ jobs:
       #   7. The quota-enforcement storage plugin's PostgreSQL suites. These
       #      live behind `#![cfg(feature = "postgres")]`. Keep in sync with
       #      the `quota-enforcement-pg` lane of `make test-integration`.
+      #   8. The service-discovery shared-storage and recovery suites.
+      #   9. The service-discovery unit suite in an isolated build with no
+      #      storage features, so it covers the featureless image's startup.
       #
       # The per-binary k3s loop (one container per binary, cleaned between —
       # nextest's process-per-test would start ~70 of them) lives in the
@@ -1611,6 +1614,17 @@ jobs:
           compact_profraw
           fresh_report
           "$W" cargo llvm-cov nextest --no-report -p cf-gears-quota-enforcement-storage-plugin --features postgres
+          # Pass 8: service-discovery shared-storage and recovery suites.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --features integration \
+            -E 'test(/postgres_shared_directory$|redis_shared_directory$|redis_directory_|real_postgres_gears_recover_after_a_change_feed_disconnect$/)'
+          # Pass 9: service-discovery with the same storage features as the
+          # standard Flight Control image. Workspace feature unification can
+          # enable shared backends and compile out the featureless stub.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --no-default-features --lib
           # Merge into the single report that gets uploaded.
           compact_profraw
           cargo llvm-cov report --lcov --output-path lcov.info

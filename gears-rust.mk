@@ -632,12 +632,12 @@ lane_args_cluster-pg = -p cf-postgres-cluster-plugin --features integration --re
 lane_args_cluster-redis = -p cf-redis-cluster-plugin --features integration --retries 1
 
 ## service-discovery's shared-directory storage contract against PostgreSQL and
-## Redis, plus the real-PostgreSQL gear resubscription/readiness/janitor check
-## (Docker required; each test starts its own container via testcontainers).
+## Redis, plus Redis startup and PostgreSQL gear recovery and cleanup.
+## Integration fixtures require Docker and start separate test containers.
 ## The k3s contract needs privileged Docker and runs in
 ## `test-service-discovery-k8s` instead.
 lane_args_service-discovery-storage = -p cf-gears-service-discovery --features integration \
-	-E 'test(/postgres_shared_directory$$|redis_shared_directory$$|real_postgres_gears_recover_after_a_change_feed_disconnect$$/)'
+	-E 'test(/postgres_shared_directory$$|redis_shared_directory$$|redis_directory_|real_postgres_gears_recover_after_a_change_feed_disconnect$$/)'
 
 ## resource-group gear PostgreSQL smoke tests (Docker required; spins up
 ## its own postgres container via testcontainers -- see
@@ -852,7 +852,7 @@ K8S_PROVIDER_REGISTRY_CHECK = echo "=== cf-gears-cluster: k8s provider registrat
 
 ## Run the k8s cluster plugin's L2/L3 suites against a real k3s (Docker, privileged)
 ## Kubernetes cluster plugin: L2 (conformance) + L3 (integration) against a real
-## k3s API server (docs/TESTING.md 4, 7). Docker required, and k3s needs
+## k3s API server (docs/toolkit_unified_system/15_testing_and_ci.md). Docker required, and k3s needs
 ## **privileged** mode -- the one CI capability beyond a Docker daemon.
 ##
 ## Uses `cargo test`, not `nextest` (unlike the cluster-pg lane): k3s takes ~20s to

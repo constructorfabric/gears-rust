@@ -9,7 +9,7 @@ pub enum StoragePluginHandle {}
 
 impl StoragePluginHandle {
     /// Stops the selected storage plugin.
-    pub async fn stop(self) {
+    pub fn stop(self) -> std::future::Ready<()> {
         match self {}
     }
 }

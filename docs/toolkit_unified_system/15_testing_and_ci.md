@@ -157,9 +157,9 @@ behind the `integration` Cargo feature so that `cargo test --workspace` (without
 | `cf-gears-toolkit-db` | `mysql,integration` | MySQL (requires running instance) |
 | `users-info` | `integration` | PostgreSQL |
 | `cf-gears-event-broker` | `integration` | Gear database on SQLite, PostgreSQL and MySQL (testcontainers, or `EB_TEST_POSTGRES_URL` / `EB_TEST_MYSQL_URL`; `make test-integration LANE=eb-gear-db`) |
+| `cf-gears-service-discovery` | `integration` | Shared directory storage on PostgreSQL and Redis (testcontainers; `make test-integration LANE=service-discovery-storage`, including a two-gear PostgreSQL feed/outage recovery check) and k3s (privileged testcontainers; `make test-service-discovery-k8s`) |
 | `cf-gears-event-broker-sdk` | `db,integration` | Consumer offset store on SQLite and PostgreSQL (Docker; `make test-integration LANE=eb-sdk-db`) |
 | `cf-gears-vault-credstore-plugin-v2` | ignored tests, run with `--run-ignored ignored-only` | credstore v2 Vault plugin against a `hashicorp/vault` dev server (Docker; `make test-integration LANE=credstore-vault`) |
-| `cf-gears-service-discovery` | `integration` | Shared directory storage on PostgreSQL and Redis (testcontainers; `make test-integration LANE=service-discovery-storage`, including a two-gear PostgreSQL feed/outage recovery check) and k3s (privileged testcontainers; `make test-service-discovery-k8s`) |
 
 ### 4.2 Running
 
@@ -240,11 +240,11 @@ An unset *or empty* variable means "use the pinned constant".
 | `GEARS_TEST_MARIADB_TAG` | `MARIADB_TAG` |
 | `GEARS_TEST_CLICKHOUSE_TAG` | `CLICKHOUSE_TAG` |
 | `GEARS_TEST_REDIS_TAG` | `REDIS_TAG` |
+| `GEARS_TEST_K3S_TAG` | `K3S_TAG` (the deprecated `K8S_PLUGIN_K3S_TAG` is still honored when this is unset, with a warning) |
 | `GEARS_TEST_KAFKA_TAG` | `KAFKA_TAG` |
 | `GEARS_TEST_NETSHOOT_TAG` | `NETSHOOT_TAG` |
 | `GEARS_TEST_VAULT_TAG` | `VAULT_TAG` |
 | `GEARS_TEST_VAULT_IMAGE` | `VAULT_IMAGE` (the repository, not the tag) |
-| `GEARS_TEST_K3S_TAG` | `K3S_TAG` (the deprecated `K8S_PLUGIN_K3S_TAG` is still honored when this is unset, with a warning) |
 
 ```bash
 GEARS_TEST_PG_TAG=16-alpine cargo nextest run -p cf-gears-toolkit-db --features pg,integration

@@ -5,7 +5,10 @@ date: 2026-11-10
 
 # Directory Persistence, Replication and Instance Liveness
 
-> **Implementation:** partial — the memory-mode lease model (`InstanceState` derived from the lease and `ReportedState` in `libs/toolkit/src/runtime/gear_manager.rs`, the `lease` setting and sweeper in `gears/system/service-discovery`), `NOT_FOUND` on heartbeat for an unknown instance (`LocalDirectoryClient::heartbeat` in `gears/system/service-discovery/src/local_directory_client.rs`), `PresenceManager`, the proto changes and the edge's hash-verified OpenAPI fetch (`gears/system/api-gateway/src/proxy.rs`, `prefer_serving_per_gear`) are built. The `DirectoryBackend` contract is built too, with the in-memory `MemoryDirectoryBackend` (`gears/system/service-discovery/src/directory_backend.rs`) and the `ReplicatedDirectoryClient` read model over it (`directory_client.rs`). The configurable shared backends (`storage` setting, `gears/system/service-discovery/src/infra/storage/`), claim keys, the janitor and replicated Flight Control are not. The Context section describes the directory before this ADR.
+> **Implementation:** The lease model, presence renewal and edge selection are implemented. Service discovery supports
+> the default memory store and configurable Kubernetes, PostgreSQL and Redis stores, including the replica change
+> feed and janitor. Flight Control replica rollout and the Gearbox composition check are tracked in #5876. The
+> Context section describes the directory before this decision.
 
 **ID**: `cpt-cf-adr-directory-persistence-and-replication`
 
@@ -80,7 +83,8 @@ how reads stay as cheap as they are today, and how instance liveness and drain a
 * **Reuse existing coordination code** instead of writing a second Kubernetes, Postgres or Redis client layer.
 * **Dead instances must stop receiving traffic** within a bounded time, without relying on k8s.
 * **Graceful drain must be visible** to the edge and to consumers before the instance deregisters.
-* **Wire changes are additive.** Old workers keep working against a new directory.
+* **Mutations are bound to a registration.** Every worker presents the registration identity when renewing,
+  reporting drain or deregistering. The Directory protocol and its callers upgrade together for 1.0.
 * **Keep ownership with the gear.** Storage and replication belong to `service-discovery`; toolkit supplies the local
   read model and the existing SDK `DirectoryClient` contract.
 
@@ -127,10 +131,16 @@ gears:
   missing or invalid section for the selected backend is a startup error.
 * The plugins are libraries. `service-discovery` builds the backend itself (for example
   `K8sCachePlugin::builder(cfg).build_and_start()`); the `cluster` gear is not involved and need not be deployed.
+  The directory opens the plugin in `init` so its client is available during system startup. If the cache fails
+  the directory's consistency check, the directory stops the plugin before returning the startup error.
+  After successful `init`, ToolKit also calls the directory's `stop` if startup fails before `start`.
+  See [Toolkit shutdown ordering](../../../toolkit_unified_system/08_lifecycle_stateful_tasks.md#the-system-capability).
 * Each plugin is behind a cargo feature of `service-discovery`, so Profile 1 binaries do not link `kube`, Postgres or
   Redis clients.
-* All directory keys live under one scope prefix (`directory/`), so the directory can share a backend instance with the
-  `cluster` gear without key collisions.
+* All directory keys live under `directory/`. Replicas use the same dedicated store or access scope. Another cache
+  consumer may use the same infrastructure when its credentials cannot write directory data. The directory trusts the
+  stored records when building its routing view, so a naming prefix alone only prevents accidental key collisions.
+  See [service-discovery configuration](../../../../gears/system/service-discovery/README.md#isolate-the-directorys-store).
 * Profile 2 stays on `memory` until a SQLite `ClusterCacheBackend` plugin exists. Its registry is empty after a restart
   and refills within one heartbeat interval (see [Protocol changes](#protocol-changes)).
 * `cpt-cf-contract-k8s-discovery` is not affected: workers still find Flight Control through Kubernetes DNS. The
@@ -147,36 +157,45 @@ thousands of instances fit easily.
 With a shared backend:
 
 * **Writes** go to the backend first and are then applied to the local snapshot.
-* **Other replicas' writes** arrive through `watch_prefix("directory/")`. A watch event carries only the key, so the
-  replica reads the value with `get` when it needs it (see [Key layout](#key-layout)).
+* **Other replicas' writes** arrive through the cache's directory prefix watch. When the plugin supports
+  value-carrying events, replicas can apply a renewal for a known registration using its committed entry. For key-only
+  events, the replica reads the value when needed (see [Key layout](#key-layout)).
 * **Initial load and resync**: `scan_prefix` plus `get`. A replica runs it at start, after its watch stream breaks,
   and periodically as a safety net. Lifecycle phases must not wait on a remote service, so `service-discovery` runs
   the initial load in a background task spawned from `start`, retrying with backoff while the backend is unavailable.
   Until the first load succeeds, its readiness healthcheck keeps `/readyz` at 503, so a new replica is not routed
   traffic before it holds the registry. In-process readers may see a partial registry in that window: a provider not
   loaded yet resolves as `NotFound`, which consumers already treat as "not ready yet" (ADR-0005). Readiness is gated
-  only on that first load: if the watch later breaks and the backend stays down, the replica stays ready and serves
-  its last snapshot while it resyncs. Every replica shares the backend, so failing readiness then would take the whole
-  directory out of rotation at once.
+  only on that first load. The replica keeps applying feed changes during periodic scans and fences the results
+  against changes applied after each scan began. If the watch later breaks and the backend stays down, the replica stays ready and serves
+  its last snapshot subject to each confirmed route cutoff. Every replica shares the backend, so failing readiness
+  then would take the whole directory out of rotation at once.
 * **Snapshot miss on heartbeat**: a replica that has not observed the registration reads its authoritative
-  registration generation before attempting the atomic heartbeat. A missing backend registration returns
-  `NOT_FOUND`; a live registration is recovered from the complete record returned by the heartbeat.
-* **Reported state on heartbeat**: every successful heartbeat atomically updates the lease deadline and reported state
-  for the same registration generation. An acknowledgement guarantees both updates committed together; the replica
-  never elides the state update based on its potentially stale local snapshot. The reported state is the state in the
-  last successful atomic heartbeat; no monotonic transition ordering is imposed.
-* **Ordering**: a replica applies its own writes directly and again when the watch delivers them, so the two can
-  interleave. Every record carries a registration generation and a revision. The generation strictly increases each
-  time an instance key is registered afresh (after deregistration or a lapsed lease) and is never reused, even though
-  the `CacheEntry` version can restart once a key is deleted; the revision strictly increases with every write within
-  one generation, and revisions are only compared within a generation. `service-discovery` keeps the last applied
-  version of each instance and drops a watch, write-through or snapshot record older than it, then applies the rest to
-  `GearManager`. A removal leaves a tombstone that drops every record of the removed generation, plus this replica's
-  own write-through results issued before the removal or local expiry, so a racing heartbeat or re-registration
-  never undoes a deregistration or expiry. A tombstone is evicted once nothing has touched it for one lease cycle
-  (`ttl + grace`): any record it could still fence carries a lease that has lapsed past grace. Watch events for one
-  key apply in order. A full load replaces local records, except one the replica holds at a newer version or wrote
-  after the scan started, and removes local records missing from it.
+  registration before attempting renewal with the caller's identity. If the read model lacks the matching metadata,
+  it refreshes the claim-filtered record. A committed renewal can be acknowledged independently of that refresh.
+* **Reported state on heartbeat**: publication commits the lease deadline and reported state together for the same
+  registration. The reported state is the state in the last successful renewal. A Kubernetes prepare changes neither.
+* **Ordering**: watch, write-through and snapshot results can interleave. Every record carries a generation, a lease
+  revision and a registration revision. For one instance key, fresh registrations advance the generation in the
+  shared store. The session identity also includes a unique nonce, so a volatile store can restart its sequence
+  without reusing the authority of an earlier process. The lease revision increases with every publication within
+  one generation. Readers compare revisions only within a generation. The registration revision is assigned to the
+  lease and copied to the metadata when it is published. A split read can observe the previous metadata and the
+  current lease. Within one generation, the replica merges complete records by registration revision for metadata and
+  by lease revision for reported state and the deadline. Each advertised gRPC service
+  also carries the version of its ownership claim in the local read model. Each replica remembers the latest
+  feed observation per service, even if the registration has yet to arrive. This adds one entry per observed
+  service name, matching the retained claim keys. Claim updates do not count as an instance write when
+  reconciling snapshot removals. A newer claim observation can reveal or hide an endpoint even when a local
+  heartbeat has advanced the lease. Preserve the newer deadline and reported state. A delayed observation
+  cannot undo a later ownership change or restore a removed generation.
+  A superseded registration returns an error so the worker can retry without publishing its old metadata as the newer
+  registration. `service-discovery` keeps the last applied version of each instance and applies the merged result to
+  `GearManager`. A local deadline hides the record from every resolver, including fallback, until authoritative
+  evidence proves a timely renewal. Authoritative closure fences the whole session. Delayed watch events, snapshots
+  and local write-through results cannot restore a closed session. On a volatile store reset, readers invalidate
+  their previous store epoch before accepting a new snapshot. A full load merges snapshot records into the read
+  model and preserves records changed after the scan started.
 
 Staleness between replicas is the watch delivery delay, normally well under a second. Consumers already accept 1.5 s
 (`DirectoryEndpointResolver::TTL`, `libs/toolkit/src/discovery.rs:53`).
@@ -186,31 +205,36 @@ Staleness between replicas is the watch delivery delay, normally well under a se
 | Key | Value | Written on | TTL |
 |---|---|---|---|
 | `directory/inst/<gear>/<instance>` | endpoints, version, labels, gRPC services, `openapi_spec_hash` | register | none |
-| `directory/lease/<gear>/<instance>` | `expires_at` (epoch ms), `reported_state`, registration generation | register, every heartbeat | `ttl + grace` |
+| `directory/lease/<gear>/<instance>` | committed deadline and state, registration identity, and any pending Kubernetes renewal | register, heartbeat, closure | backend retention |
 | `directory/generation-sequence/<shard>` | monotonic registration-generation counter | each fresh registration | none |
 | `directory/claim/<service>` | stable owner or a time-stamped reservation | registration, deregistration, janitor | none |
 
 * Segments are encoded into the cache key grammar (`[a-zA-Z0-9_-]`, `cluster-sdk` `CACHE_KEY_RULE`). gRPC service names
   contain `.`, so service and instance segments are always encoded, for example as unpadded lowercase base32.
 * Generation counters are sharded by the first byte of the instance UUID. An instance always uses the same shard,
-  preserving its monotonic generations while bounding persistent generation metadata to 256 keys.
-* A heartbeat uses one atomic value-guarded mutation of the lease key. The mutation checks the registration generation
-  and writes both `expires_at` and `reported_state`; this prevents an old operation from changing a later registration
-  even if a cache entry version resets after delete/re-create. A replica with a current local record and lease version
-  performs one backend write. A replica missing the local registration first reads the authoritative instance/lease
-  pair, then performs one backend write. A reported-state change is still one write because state and deadline share
-  the lease value. Every supported cache plugin must implement value-guarded CAS atomically.
-* Cache watch events carry keys only. A replica fetches the current lease value on a lease-key `Changed` event and
-  applies its absolute `expires_at` and state, not `now + ttl`; a changed instance key triggers a fetch of its record.
-* The backend removes an expired lease key itself (read-path expiry and sweeper in each plugin). `Expired` or `Deleted`
-  on a lease key makes the instance invisible on every replica.
+  bounding persistent generation metadata to 256 keys. A fresh registration checks the shard sequence after
+  acquiring its provisional lease. If the sequence has advanced, it releases that lease and retries with a new
+  allocation so it cannot publish a generation older than a completed registration for the same key.
+* The lease value and all conditional mutations are scoped to one registration identity. Stored lease revisions
+  fence concurrent changes within that registration. A version that restarts on key recreation supplies no
+  authority over the old key. Kubernetes also binds its conditional writes to the original object identity.
+* The Directory subscribes to an opt-in cache watch that carries the committed entry for lease renewals when
+  supported by the plugin. Each lease records the revision of the last registration. While the registration
+  revision and generation match the replica's claim-filtered feed record, the replica applies the absolute deadline
+  and reported state from the event with zero cache reads. A key-only event requires a lease read. A new registration
+  revision, generation or unknown record triggers a full instance refresh. Instance changes and claim changes refresh
+  affected records. A claim event reads the current claim once. The subscriber
+  applies the result to local advertisements for that service, including those hidden by a pending claim.
+  This avoids serial reads of every instance, lease and claim when many instances share a service.
+* Physical key reclamation follows authoritative closure. Retaining a key past its deadline does not extend its
+  lease. For Kubernetes, expiry cleanup participates in the same conditional closure as other writers.
 
 ### Instance lease
 
 Each instance record carries a lease instead of `last_heartbeat: Instant`:
 
-* `lease_expires_at` — backend-authoritative absolute deadline, set to `now + ttl` by `RegisterInstance` (including
-  re-registration of an existing record) and by `Heartbeat`.
+* `lease_expires_at` — the committed absolute deadline. Initial registration assigns the deadline. Renewal computes a
+  new deadline from the accepted attempt time. Replaying a registration response does not itself renew the lease.
 * `reported_state` — what the instance says about itself: `Starting`, `Serving` or `Draining`; stored with the lease
   so heartbeat updates are atomic.
 
@@ -234,40 +258,63 @@ The state a reader sees is derived at read time, never written by a background t
 * Defaults: `ttl` 30 s, `grace` 30 s. A crashed instance stops being preferred within 30 s and disappears within
   60 s. Both are configurable.
 
-**Clocks.** Each replica evaluates expiry against its own clock, and the lease value carries the writer's clock. Clock
-skew between replicas must be well below `ttl`; Profile 3 nodes run NTP. The backend's own TTL enforcement follows the
-plugin's rules.
+### Accepting and closing a lease
 
-**Cleanup.**
+The lease becomes quarantined at `lease_expires_at` and is locally invisible at the cutoff
+`lease_expires_at + grace`, including for fallback selection. A local timeout hides the address. It carries no
+authority to close the registration in shared storage. A replica restores the same session only from authoritative
+proof of a timely renewal, with a new deadline that keeps it visible. Evidence of closure or a later registration
+fences every unpublished result and every delayed record from the closed session. After closure, the owner can
+return through a new registration.
 
-* **Both modes**: a sweeper task in `service-discovery` removes records past `ttl + grace` from the local
-  `GearManager` snapshot. With a shared backend this is only local garbage collection, for records whose removal the
-  replica missed; the backend and the janitor own the shared keys.
-* **Shared backend**: the backend expires lease keys. A janitor on every replica deletes instance keys whose lease key
-  is gone and lease keys whose instance key is gone. It CASes orphaned claims to the empty-owner tombstone rather than
-  deleting them, so the claim's cache version remains a fence against stale registrars. It runs periodically, which
-  also catches keys orphaned while every replica was down.
+* **Memory and standalone** check the registration identity and the cutoff while holding the mutation lock.
+  **Redis** checks the identity and absolute cutoff against server time in the Lua mutation.
+  **PostgreSQL** compares the identity and cutoff against current database time after acquiring the row lock.
+  In all four implementations, a mutation at or after the cutoff is rejected before changing the lease revision,
+  deadline or state. Key retention and transaction start time supply no proof of timeliness.
+* **Kubernetes prepare** conditionally records a unique attempt against the expected lease and object identity.
+  Prepare preserves the committed deadline, state and metadata. A writer obtains timely proof only when it receives
+  the acknowledgment strictly before the old cutoff minus the clock margin. Reading back a prepare after an
+  ambiguous first write cannot prove punctuality, even if the stored attempt matches.
+* **Kubernetes confirm** conditionally publishes the same attempt against its prepared object version and session.
+  The new deadline is the initial attempt time plus `ttl`. Closure and confirm contend over the same object version.
+  If closure wins, the confirmation fails. If confirm wins, the closer rereads the new committed deadline.
+  A confirm with timely proof can commit after the old cutoff if closure has not won. The new deadline still derives
+  from the attempt time. A lost confirm response is resolved only by authoritative evidence of publication or closure.
+  The protocol bounds the acknowledgment of prepare. It gives no bound on when the final PUT physically commits.
+* **Cleanup** closes a session conditionally against the authoritative lease. The janitor may reclaim metadata,
+  lease keys and unused claims after closure using identity-guarded operations. A local sweep removes expired
+  records from the replica's serving view while preserving the distinction between local hiding and durable closure.
+
+**Kubernetes clocks.** Nodes operating the directory maintain synchronized clocks. The maximum supported
+difference between any two participating clocks is 1 s, including clock uncertainty during the exchange. This is an
+operational prerequisite, including across restart. The 1 s margin is applied to the acknowledgment check
+(`ack_time + 1s < cutoff`). Equality is too late. A closer using its own clock waits until
+`close_time - 1s >= cutoff` before recording closure for that deadline. Replicas hide an unconfirmed record at
+their local cutoff while closure is pending. With a known clock step or synchronization loss, a replica cannot
+establish timely proof or decide closure from its local wall clock. It fails closed for this traffic while clock
+trust is unavailable. A restarted writer cannot publish someone else's recorded prepare. The physical duration
+of a TTL is only guaranteed within the supported clock uncertainty.
 
 ### Protocol changes
 
-Most changes to `libs/system-sdks/sdks/directory/proto/v1/directory.proto` are additive; the exception is the removal
-of `GetOpenApiSpec` and `RegisterInstanceRequest.openapi_spec` (field 6 reserved), covered under
-[OpenAPI document](#openapi-document):
+The Directory protobuf in `libs/system-sdks/sdks/directory/proto/v1/directory.proto`, the SDK, and all
+callers upgrade together before 1.0.
 
-* `HeartbeatRequest` gains `optional ReportedState reported_state`. A heartbeat without it counts as `Serving`, which
-  keeps today's `Registered → Healthy` behaviour for old workers.
-* `RegisterInstanceRequest` gains `optional ReportedState reported_state` (default `Starting`) and
-  `optional string openapi_spec_hash` (see [OpenAPI document](#openapi-document)).
-* `RegisterInstance` returns `RegisterInstanceResponse { uint64 lease_ttl_ms }` instead of `google.protobuf.Empty`.
-  An empty message and a message with an unknown field decode the same way, so old clients are unaffected.
-* New workers heartbeat every `lease_ttl_ms / 3`. `heartbeat_interval_secs` (default 5 s,
-  `libs/toolkit/src/bootstrap/oop.rs:153`) applies only against a directory that returns no TTL. With the default
-  30 s TTL that is one heartbeat, and one backend write, every 10 s per instance.
-* `Heartbeat` for an unknown `(gear_name, instance_id)` returns `NOT_FOUND`. The gRPC client and
-  `LocalDirectoryClient` surface it as `DirectoryNotFound`. `presence_loop` already re-registers on any heartbeat
-  error (`oop_registration.rs:235-248`), so recovery after a directory restart or an eviction takes one heartbeat
-  instead of up to 30 s.
-* No drain RPC is added. Drain travels as `reported_state`.
+* Initial register supplies a unique client attempt identity so the result can be recovered after a lost response.
+  A successful register returns the lease TTL and registration identity, including its ordered generation and
+  session nonce. A repeat of the same request returns its existing result. A metadata update supplies the current
+  identity and can merge the partial REST and gRPC registrations for one process instance. A stale registration
+  request cannot take over an active successor.
+* Heartbeat and deregistration require the current identity. Drain is reported through heartbeat with the same
+  identity. A missing identity is invalid and a different current identity is an ownership conflict. Neither changes
+  the record. A closed or absent registration is reported separately from an ownership conflict and an unknown
+  mutation outcome.
+* Workers heartbeat every `lease_ttl_ms / 3`. With the default TTL, each instance renews its lease every 10 s.
+  Presence recovers confirmed absence with a new registration. A conflict with an active successor stops ownership
+  recovery. An ambiguous request outcome is resolved or retried with the same identity.
+* Register carries reported state and the OpenAPI hash. Heartbeat carries reported state, defaulting to `Serving`
+  when no state is specified. The OpenAPI document and the retired OpenAPI fields are described below.
 
 ### Every record has a renewer
 
@@ -277,15 +324,15 @@ record the process registered, whoever wrote it:
 * the OoP `presence_loop`;
 * grpc-hub's gRPC registrar (`gears/system/grpc-hub/src/gear.rs`);
 * `RestAdvertiser` (`libs/toolkit/src/runtime/rest_advertiser.rs`);
-* event-broker's role registration (`gears/system/event-broker/event-broker/src/module.rs`), which today runs its own
-  15 s heartbeat (`DIRECTORY_HEARTBEAT_INTERVAL`, line 75) with no re-registration and would flap against a short TTL.
+* event-broker's embedded role registration (`gears/system/event-broker/event-broker/src/module.rs`), which uses
+  the shared `PresenceManager` when available and otherwise runs its own `PresenceManager` for the role.
 
 Several registrars may write to the same record (grpc-hub and `RestAdvertiser` share the process instance id); the
 record still has one lease and one renewer, which keeps DESIGN's "one writer per instance record" rule. The reported
 state comes from the process readiness signal: not ready → `Starting`, ready → `Serving`, draining → `Draining`. The
 OoP serve path uses the gear's *full* `ReadinessState` (startup, dependencies, healthchecks and drain, per ADR-0005),
-so a gear failing its readiness check reports `Starting` and is not routed to — as ADR-0009's amended mapping
-requires. The in-process host has no aggregate readiness object and uses its `DependencyChecker` (dependencies +
+so a gear failing its readiness check reports `Starting` and is eligible for fallback when no instance is serving.
+The in-process host has no aggregate readiness object and uses its `DependencyChecker` (dependencies +
 drain).
 
 Gears linked into Flight Control itself renew through `LocalDirectoryClient` like any other registrar. With a shared
@@ -293,12 +340,12 @@ backend this is required: when a Flight Control replica dies, its own records mu
 
 ### Drain sequence
 
-1. Shutdown starts; readiness switches to draining (`host_runtime.rs:2026-2041`).
+1. Shutdown starts and readiness switches to draining.
 2. `PresenceManager` sends an immediate heartbeat with `reported_state = Draining` for each of its records, then keeps
    renewing at the normal interval. It no longer stops on the root cancellation token.
 3. The HTTP server drains in-flight requests (`drain_timeout`, default 30 s).
-4. `PresenceManager` deregisters its records and stops. Today `OopServe::join` aborts the presence tasks and then
-   deregisters (`oop_serve.rs:1043-1070`); deregistration moves into the presence task so it stays the single writer.
+4. The runtime stops presence renewal and `PresenceManager` deregisters its records using the held registration
+   leases.
 
 The edge and label-targeting consumers see `Draining` at step 2 instead of seeing the instance vanish at step 4.
 
@@ -338,20 +385,28 @@ replicas. With a shared backend, ownership uses one fenced claim key per service
 * Registration reserves each service key with `put_if_absent` or per-key CAS. A reservation over another stable owner
   is allowed only when that owner has no live advertising instance. The reservation is checked again after it is
   acquired. Once the instance and lease are written, the registrar CASes its pending reservations to stable ownership
-  and verifies them before returning success. A stale registrar cannot commit after another owner has reserved the
-  key: readers advertise a service only when the current stable claim names that record's gear.
+  and confirms each stable claim before returning success. The registrar reads the claim after publication and
+  advances its version. If a concurrent write already advanced that same stable claim to a strictly newer version,
+  it supplies the same fence. This prevents cleanup that checked for live owners before publication from clearing
+  the claim. Readers advertise a service only when its stable claim names the record's gear.
 * A conflict releases only reservations acquired by that call. A process crash can leave a pending reservation; the
   periodic janitor resolves reservations older than 60 seconds by restoring a still-live previous owner, finalizing a
   live pending owner's record, or setting the owner to empty. Stable orphan claims are likewise set to empty. Claim
-  keys are retained as version fences rather than deleted and recreated.
+  keys are retained as version fences rather than deleted and recreated. Before replacing a stable claim whose
+  owner appears absent from the snapshot, the janitor scans the current owner's instance prefix. It stops at
+  the first instance advertising the service with a matching stored lease. The final CAS still requires the
+  observed claim version. A missed local deadline alone cannot justify transferring a claim.
 * Claims need a backend that declares `CacheConsistency::Linearizable`. A backend configured for eventually
   consistent reads (for example the Kubernetes plugin with `cache_reads: cached`) is refused at startup.
 * Pinned owners (`grpc_service_owners` config and the owners compiled into the binary) are checked before the backend
   is touched, in each replica's memory. Replicas of one application share image and config, so they agree; a pin
   conflict stays permanent, as today.
-* Registration reserves claims, writes the lease and instance keys, then finalizes the claims. A failure part-way
-  returns an error and the worker retries; orphan records and claims are hidden by claim filtering and repaired by the
-  janitor.
+* Registration reserves claims, writes the lease and instance keys, then finalizes the claims. A failed takeover
+  recheck restores the claim using the reservation's version. Rollback of a fresh registration revokes the matching
+  lease before cleaning up metadata. It follows heartbeat revisions for that registration and leaves a successor's
+  lease in place. The janitor cleans up remaining orphan records and claims.
+* Deregistration commits when its guarded lease deletion succeeds. Cleanup of instance metadata and unused claims
+  can continue through the janitor. A cleanup error does not prevent the replica from applying the committed removal.
 
 With `memory`, the existing mutex-based logic stays.
 
@@ -377,6 +432,8 @@ With `memory`, the existing mutex-based logic stays.
   Its obsolete `mark_ready`, `mark_quarantined`, `mark_draining` and `evict_stale` are replaced by the lease model.
 * The implementation over `ClusterCacheBackend` lives in `gears/system/service-discovery/src/infra/storage/`.
   `service-discovery` gains the `stateful` capability for the change feed, the janitor and the lease sweeper.
+  The gear cancels and joins its tasks before stopping the storage plugin. If the task drain exceeds its shutdown
+  budget, the gear aborts the remaining tasks and joins them before stopping the plugin.
 
 ### Replicas and composition
 
@@ -410,10 +467,18 @@ lease expired past `grace` are already absent from the snapshot.
 selection with the gear's k8s Service DNS doing cross-replica balancing) and carries no `InstanceState`. Keeping the
 serving-preference in the directory-sync layer — which already holds each instance's state — avoids leaking
 directory/lease/health semantics into the gateway crate; `ProxyRegistry::rebuild` continues to pick a single stable
-endpoint per gear from whatever instances it is given. The empty-snapshot safety valve in `compute_removals` stays, and
-distinguishes a directory that genuinely returned nothing (routes kept, treated as a transient hiccup) from a snapshot
-emptied by the draining filter (routes pruned). A complete reverse-proxy data plane (load balancing, outlier ejection,
-retries, push updates) is a separate edge decision.
+endpoint per gear from whatever instances it is given. A successful snapshot can be empty because all registrations
+have expired or drained. The edge withdraws their routes, including on the first successful empty poll. The wire responses carry remaining
+route validity rounded down to whole milliseconds. Remote clients measure that duration from request start on their
+monotonic clock, so time spent processing or delivering the response cannot extend the confirmed cutoff.
+ToolKit caches REST and gRPC resolutions only until the earlier of that deadline and its normal cache TTL. The
+built-in proxy selects the first still-confirmed replica that advertises the method in deterministic instance order.
+The request uses that replica's authentication and timeout policy. If its selection expires while processing the
+request, forwarding stops and the next request can select another replica. An unchanged snapshot can extend
+a confirmed cutoff without fetching specs or rebuilding the route table. Removal and drain are observed at the next
+successful poll. An unavailable Directory can leave a route usable only within the validity already confirmed.
+External gateway providers need their own request-time cutoff enforcement. Load balancing, outlier ejection, retries
+and push updates are separate edge decisions.
 
 ### Restart behaviour
 
@@ -423,36 +488,41 @@ retries, push updates) is a separate edge decision.
 * **Shared backend, all replicas down for less than `ttl`:** nothing changes for readers after the restart.
 * **All replicas down between `ttl` and `ttl + grace`:** instances read as `Quarantined` until their next heartbeat
   renews them. Name resolution and the edge fall back to not-serving instances instead of dropping them.
-* **All replicas down longer than `ttl + grace`:** lease keys have expired, so the instances are not visible; the
-  janitor removes their instance keys. Their next heartbeat gets `NOT_FOUND` and re-registers.
+* **All replicas down longer than `ttl + grace`:** records past their last confirmed cutoff are hidden on startup.
+  A prepare without a confirm does not renew the registration across restart. The janitor closes expired sessions,
+  and workers re-register after the directory confirms the old session is gone.
 
 ### Consequences
 
 * Profile 3 HA needs no database. With `backend: k8s` it needs the `ClusterCacheEntry` CRD and a namespaced `Role`
   for Flight Control.
-* With `backend: k8s`, every heartbeat is one write to the Kubernetes API server (etcd): with the default TTL, one write
-  per instance every 10 s, the same rate as kubelet node leases. Each write fans out to every replica's watch, with no
-  extra reads.
+* With `backend: k8s`, a heartbeat with a current storage-version hint normally costs two API writes and uses no
+  extra read. A missing hint or conflict can require a read. At 1,000 instances and a 10 s renewal interval, the
+  expected successful write rate is 200 per second before retries. Redis and PostgreSQL use one mutation in the
+  uncontended path. Replicas apply confirmed lease events without a separate read when the registration is known.
 * Flight Control links `cluster-sdk` and the selected plugin crates. The Kubernetes plugin brings `kube` and
   `k8s-openapi` into the binary built with that feature.
 * Profile 2 keeps losing its registry on restart until a SQLite `ClusterCacheBackend` plugin exists; recovery takes
   one heartbeat interval.
 * `service-discovery` gains the `stateful` capability and a `storage` setting.
-* The directory proto gains fields and one response message; `GetOpenApiSpec` and `RegisterInstanceRequest.openapi_spec`
-  are removed (field 6 reserved against reuse).
+* The directory proto adds registration identities to the registration and mutation paths. The old OpenAPI RPC and
+  request field were removed, with field 6 reserved against reuse.
 * `GearManager`'s public API changes: the `mark_*` methods and `evict_stale` go away. The backend contract, both
   `DirectoryClient` adapters (`LocalDirectoryClient` moves out of toolkit) and replication ordering live in
   `service-discovery`. Toolkit keeps the read model, the registration/projection conversions the adapters share, and
   a test-only `test_support::ManagerDirectoryClient` for tests that cannot depend on `service-discovery`.
-* event-broker's own presence code is replaced by `PresenceManager`.
+* Event Broker's embedded role uses the same lease and recovery protocol via `PresenceManager`.
 * The edge fetches OpenAPI documents from instances, so it needs network access to every proxied instance's REST
   endpoint. It already needs that to proxy requests.
 
 ### Confirmation
 
 * **Lease unit tests (memory):** registration without heartbeats goes `Registered → Quarantined → gone` at `ttl` and
-  `ttl + grace`; re-registration renews the lease; a `Draining` record expires; heartbeat for an unknown instance
-  returns `NotFound`.
+  `ttl + grace`; a `Draining` record expires; heartbeat for an unknown instance returns `NotFound`.
+* **Controlled acceptance tests:** a heartbeat sent at 59 s and first stored at 61 s cannot renew a 30 s lease
+  with 30 s grace, including with no readers or cleanup. Test the exact cutoff, clock error in both directions,
+  lost prepare and confirm responses, restart, and both outcomes of confirm versus closure. A timely renewal
+  delivered through a delayed watch can restore visibility while its new lease is valid.
 * **Presence tests:** a worker whose record was removed re-registers after one heartbeat; during drain the directory
   reports `Draining` until deregistration; in-process registrations in Flight Control keep a valid lease; a worker
   heartbeats at `lease_ttl_ms / 3`.
@@ -460,7 +530,8 @@ retries, push updates) is a separate edge decision.
   unchanged hash none; a hash mismatch keeps the previous routes.
 * **Backend tests** against the standalone plugin and, in CI, the Kubernetes (kind or envtest), Postgres and Redis
   plugins: register, renew, state change, deregister and expiry are reflected in the snapshot of a second
-  `service-discovery` instance; a heartbeat causes no `get`; the janitor removes orphaned keys.
+  `service-discovery` instance; a steady-state heartbeat causes no `get` on write or feed application; the janitor
+  removes orphaned keys.
 * **Replica tests:** two `service-discovery` instances on one backend see each other's registrations; concurrent
   registrations of one gRPC service name by two gears give exactly one owner; stopping one instance loses no records;
   a restarted instance reports ready only after its initial load.
@@ -486,8 +557,7 @@ retries, push updates) is a separate edge decision.
 * Good, because Postgres and Redis come with it for installations without Kubernetes API access.
 * Neutral, because the plugins are linked as libraries, so the `cluster` gear is not a runtime dependency of the
   directory and there is no discovery cycle.
-* Bad, because watch events carry only keys, which forces the split into instance and lease keys to keep heartbeats
-  free of reads.
+* Bad, because keeping heartbeat values and watch payloads small requires separate instance and lease keys.
 * Bad, because cache keys reject `.`, so service names and instance ids need encoding.
 * Bad, because the Kubernetes backend needs the `ClusterCacheEntry` CRD installed.
 * Bad, because there is no SQLite plugin yet, so Profile 2 stays in memory for now.

@@ -177,7 +177,9 @@ pub struct StorageConfig {
         )
     )]
     pub postgres: Option<serde_json::Value>,
-    /// The selected plugin's own configuration.
+    /// The Redis plugin configuration. `wait_replicas` must be zero or omitted
+    /// because the directory requires a linearizable single-node cache.
+    /// The directory enables `value_watch_notifications` unless explicitly disabled.
     #[serde(default)]
     #[cfg_attr(
         not(feature = "storage-redis"),

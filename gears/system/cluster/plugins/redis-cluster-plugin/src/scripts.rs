@@ -75,10 +75,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use cluster_sdk::{ClusterError, ProviderErrorKind};
-use fred::clients::Pool;
+use fred::clients::{Client, Pool, WithOptions};
 use fred::error::Error;
-use fred::interfaces::LuaInterface;
-use fred::types::Value;
+use fred::interfaces::{ClientLike, LuaInterface};
+use fred::types::{ClusterHash, CustomCommand, Value};
 
 use crate::observability::RedisSignals;
 use crate::redis_error::{is_noscript, map_redis_error};
@@ -137,13 +137,18 @@ impl ScriptSpec {
 pub const CACHE_PUT: ScriptSpec = ScriptSpec {
     name: "cache_put",
     source: r"
--- KEYS[1]=entry  ARGV[1]=value  ARGV[2]=px_or_-1  ARGV[3]=channel
+-- KEYS[1]=entry  ARGV[1]=value  ARGV[2]=px_or_-1  ARGV[3]=channel  ARGV[4]=scoped channel (optional)
 -- Returns: the new version, as an integer
+if ARGV[4] and ARGV[4] ~= '' and (
+    not redis.acl_check_cmd('PUBLISH', ARGV[3], '') or
+    not redis.acl_check_cmd('PUBLISH', ARGV[4], '')
+) then return redis.error_reply('NOPERM cache event channel denied') end
 local ver = redis.call('HINCRBY', KEYS[1], 'ver', 1)
 redis.call('HSET', KEYS[1], 'v', ARGV[1])
 if ARGV[2] == '-1' then redis.call('PERSIST', KEYS[1])
 else redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
 if ARGV[3] ~= '' then redis.call('PUBLISH', ARGV[3], 'C') end
+if ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[4], 'C') end
 return ver
 ",
 };
@@ -156,12 +161,17 @@ return ver
 pub const CACHE_PUT_IF_ABSENT: ScriptSpec = ScriptSpec {
     name: "cache_put_if_absent",
     source: r"
--- KEYS[1]=entry  ARGV[1]=value  ARGV[2]=px_or_-1  ARGV[3]=channel
+-- KEYS[1]=entry  ARGV[1]=value  ARGV[2]=px_or_-1  ARGV[3]=channel  ARGV[4]=scoped channel (optional)
 -- Returns: 1 when created (version 1), or false when the key already existed
 if redis.call('EXISTS', KEYS[1]) == 1 then return false end
+if ARGV[4] and ARGV[4] ~= '' and (
+    not redis.acl_check_cmd('PUBLISH', ARGV[3], '') or
+    not redis.acl_check_cmd('PUBLISH', ARGV[4], '')
+) then return redis.error_reply('NOPERM cache event channel denied') end
 redis.call('HSET', KEYS[1], 'v', ARGV[1], 'ver', 1)
 if ARGV[2] ~= '-1' then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
 if ARGV[3] ~= '' then redis.call('PUBLISH', ARGV[3], 'C') end
+if ARGV[4] and ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[4], 'C') end
 return 1
 ",
 };
@@ -177,7 +187,7 @@ pub const CACHE_CAS: ScriptSpec = ScriptSpec {
     name: "cache_cas",
     source: r"
 -- KEYS[1]=entry  ARGV[1]=expected_version  ARGV[2]=new_value
---                ARGV[3]=px_or_-1          ARGV[4]=channel
+--                ARGV[3]=px_or_-1          ARGV[4]=channel  ARGV[5]=scoped channel (optional)
 -- Returns: {1, new_version} on success
 --          {0, current_version, current_value} on version mismatch
 --          {0} when the key is absent (caller reports CasConflict{current: None})
@@ -186,11 +196,16 @@ if not cur then return {0} end
 if cur ~= ARGV[1] then
     return {0, cur, redis.call('HGET', KEYS[1], 'v')}
 end
+if ARGV[5] and ARGV[5] ~= '' and (
+    not redis.acl_check_cmd('PUBLISH', ARGV[4], '') or
+    not redis.acl_check_cmd('PUBLISH', ARGV[5], '')
+) then return redis.error_reply('NOPERM cache event channel denied') end
 local ver = redis.call('HINCRBY', KEYS[1], 'ver', 1)
 redis.call('HSET', KEYS[1], 'v', ARGV[2])
 if ARGV[3] == '-1' then redis.call('PERSIST', KEYS[1])
 else redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
 if ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[4], 'C') end
+if ARGV[5] and ARGV[5] ~= '' then redis.call('PUBLISH', ARGV[5], 'C') end
 return {1, ver}
 ",
 };
@@ -201,6 +216,8 @@ pub const CACHE_CAS_VALUE: ScriptSpec = ScriptSpec {
     source: r"
 -- KEYS[1]=entry  ARGV[1]=expected_value  ARGV[2]=new_value
 --                ARGV[3]=px_or_-1       ARGV[4]=channel
+--                ARGV[5]=scoped channel   ARGV[6]=include value (when present)
+--                ARGV[7]=deadline in Unix milliseconds (optional)
 -- Returns: {1, new_version} on success
 --          {0, current_version, current_value} on value mismatch
 --          {0} when the key is absent
@@ -209,11 +226,32 @@ if not cur then return {0} end
 if cur ~= ARGV[1] then
     return {0, redis.call('HGET', KEYS[1], 'ver'), cur}
 end
+if ARGV[5] and ARGV[5] ~= '' and (
+    not redis.acl_check_cmd('PUBLISH', ARGV[4], '') or
+    not redis.acl_check_cmd('PUBLISH', ARGV[5], '')
+) then return redis.error_reply('NOPERM cache event channel denied') end
+if ARGV[7] then
+    -- Replicas and AOF replay the accepted mutation, without rechecking the clock.
+    if not redis.replicate_commands() then
+        return redis.error_reply('ERR deadline CAS requires effects replication')
+    end
+    local now = redis.call('TIME')
+    local millis = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+    if millis >= tonumber(ARGV[7]) then
+        return {0, redis.call('HGET', KEYS[1], 'ver'), cur}
+    end
+end
 local ver = redis.call('HINCRBY', KEYS[1], 'ver', 1)
 redis.call('HSET', KEYS[1], 'v', ARGV[2])
 if ARGV[3] == '-1' then redis.call('PERSIST', KEYS[1])
 else redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
 if ARGV[4] ~= '' then redis.call('PUBLISH', ARGV[4], 'C') end
+local payload = 'C'
+if ARGV[6] == '1' then
+    ver = redis.call('HGET', KEYS[1], 'ver')
+    payload = 'V' .. ver .. ':' .. ARGV[2]
+end
+if ARGV[5] and ARGV[5] ~= '' then redis.call('PUBLISH', ARGV[5], payload) end
 return {1, ver}
 ",
 };
@@ -229,11 +267,16 @@ return {1, ver}
 pub const CACHE_COMPARE_AND_DELETE: ScriptSpec = ScriptSpec {
     name: "cache_compare_and_delete",
     source: r"
--- KEYS[1]=entry  ARGV[1]=expected_value  ARGV[2]=channel
+-- KEYS[1]=entry  ARGV[1]=expected_value  ARGV[2]=channel  ARGV[3]=scoped channel (optional)
 -- Returns: 1 when deleted, 0 on value mismatch or absent key (never an error)
 if redis.call('HGET', KEYS[1], 'v') ~= ARGV[1] then return 0 end
+if ARGV[3] and ARGV[3] ~= '' and (
+    not redis.acl_check_cmd('PUBLISH', ARGV[2], '') or
+    not redis.acl_check_cmd('PUBLISH', ARGV[3], '')
+) then return redis.error_reply('NOPERM cache event channel denied') end
 redis.call('DEL', KEYS[1])
 if ARGV[2] ~= '' then redis.call('PUBLISH', ARGV[2], 'D') end
+if ARGV[3] and ARGV[3] ~= '' then redis.call('PUBLISH', ARGV[3], 'D') end
 return 1
 ",
 };
@@ -246,10 +289,15 @@ return 1
 pub const CACHE_DELETE: ScriptSpec = ScriptSpec {
     name: "cache_delete",
     source: r"
--- KEYS[1]=entry  ARGV[1]=channel
+-- KEYS[1]=entry  ARGV[1]=channel  ARGV[2]=scoped channel (optional)
 -- Returns: 1 when the key existed, else 0
+if ARGV[2] and ARGV[2] ~= '' and (
+    not redis.acl_check_cmd('PUBLISH', ARGV[1], '') or
+    not redis.acl_check_cmd('PUBLISH', ARGV[2], '')
+) then return redis.error_reply('NOPERM cache event channel denied') end
 if redis.call('DEL', KEYS[1]) == 0 then return 0 end
 if ARGV[1] ~= '' then redis.call('PUBLISH', ARGV[1], 'D') end
+if ARGV[2] and ARGV[2] ~= '' then redis.call('PUBLISH', ARGV[2], 'D') end
 return 1
 ",
 };
@@ -320,8 +368,8 @@ pub const ALL_SCRIPTS: &[ScriptSpec] = &[
 /// reload-and-retry policy is testable without a Redis.
 ///
 /// Not dyn-compatible — the methods return `impl Future` — and deliberately so:
-/// there is exactly one production implementation (the `fred` pool) and one test
-/// double, both known statically, so the seam costs no allocation and no vtable.
+/// the production executor and test doubles are known statically, so the seam
+/// costs no allocation and no vtable.
 pub trait ScriptExecutor: Sync {
     /// `SCRIPT LOAD <source>`, returning the SHA **the server computed**.
     ///
@@ -363,7 +411,7 @@ pub trait ScriptExecutor: Sync {
     ) -> impl Future<Output = Result<Value, Error>> + Send;
 }
 
-/// The production [`ScriptExecutor`]: a connected `fred` command pool.
+/// A [`ScriptExecutor`] backed by a connected `fred` command pool.
 ///
 /// Carries no cluster flag, and that is a consequence of the recovery design
 /// rather than an omission — every method here is either key-routed (`EVALSHA`,
@@ -401,6 +449,48 @@ impl ScriptExecutor for PoolScriptExecutor {
     ) -> Result<Value, Error> {
         self.pool.eval(source, key, args.to_vec()).await
     }
+}
+
+// fred does not implement LuaInterface on WithOptions. Send the one-key
+// commands directly so the script honors the same routing options as WAIT.
+impl ScriptExecutor for WithOptions<Client> {
+    async fn script_load(&self, source: &'static str) -> Result<String, Error> {
+        self.custom(
+            CustomCommand::new_static("SCRIPT LOAD", ClusterHash::Random, false),
+            vec![source],
+        )
+        .await
+    }
+
+    async fn evalsha(&self, sha: &str, key: &str, args: &[Value]) -> Result<Value, Error> {
+        eval_on_client(self, "EVALSHA", sha, key, args).await
+    }
+
+    async fn eval_source(
+        &self,
+        source: &'static str,
+        key: &str,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        eval_on_client(self, "EVAL", source, key, args).await
+    }
+}
+
+async fn eval_on_client(
+    client: &WithOptions<Client>,
+    command: &'static str,
+    script: &str,
+    key: &str,
+    args: &[Value],
+) -> Result<Value, Error> {
+    let mut command_args = vec![Value::from(script), Value::Integer(1), Value::from(key)];
+    command_args.extend_from_slice(args);
+    client
+        .custom(
+            CustomCommand::new_static(command, ClusterHash::from(key), false),
+            command_args,
+        )
+        .await
 }
 
 /// The catalog's SHAs, keyed by [`ScriptSpec::name`].

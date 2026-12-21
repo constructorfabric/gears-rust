@@ -116,8 +116,9 @@ Co-located with source (`src/**/*_tests.rs`). No Kubernetes, no Docker; run with
 | `client.rs` | Namespace resolution order (config → `POD_NAMESPACE` → service-account file → kubeconfig context → `InvalidConfig`), asserting **no `default` fallback**; identity resolution order (config → `POD_NAME` → hostname) and truncation past 512 chars with a WARN |
 | `provider.rs` | All three `provider()` methods return `"k8s"`; each `build_*` returns `InvalidConfig` for an unknown option key and for an invalid `lease_prefix`; the two non-cache providers neither receive nor consult a cache backend (the SDK's "non-cache providers do not receive the cache backend" contract), which here is load-bearing rather than incidental since both are native; and all three provider traits **are** implemented — asserted structurally, so dropping one later is a deliberate change to DESIGN §13 D1 rather than a quiet one |
 
-No Kubernetes API call is executed at layer 1. All request behaviour is covered at
-layer 3.
+Layer 1 uses a scripted Kubernetes client to verify that namespace-wide watch,
+scan, and cleanup operations ignore objects with a name outside the local
+mapping. Layer 3 covers requests against a real Kubernetes server.
 
 ## 3. Layer 2 — Conformance Suite
 
@@ -285,11 +286,12 @@ pub async fn restricted_config(ns: &NamespaceGuard, verbs: &[&str]) -> K8sCluste
 to `kube::Config::from_kubeconfig`. The k3s container needs privileged mode
 (the module handles it), which is the one CI requirement beyond a Docker daemon.
 
-The image comes from `test_containers::k3s()` and is pinned there (`libs/test-containers`,
-workspace docs/TESTING.md 4.4) to `rancher/k3s:v1.37.1-k3s1` rather than the module's default
-(v1.28), because the API server's answers differ across versions: from 1.34 a
-guarded `PUT` on a custom resource deleted since the read is a `404`, where 1.33
-and earlier answer `409` (DESIGN §10). `K8S-CACHE-018`/`019` exercise that `404`
+`test_containers::k3s()` pins `rancher/k3s:v1.37.4-k3s1`
+([ToolKit testing guide §4.4](../../../../../../docs/toolkit_unified_system/15_testing_and_ci.md#44-database-container-images)).
+This patch avoids a Kine bug that returned an empty tombstone on racing deletes
+and caused an HTTP `500`. Starting with Kubernetes 1.34, a guarded
+`PUT` on a custom resource deleted since the read returns `404`. Kubernetes 1.33
+and earlier return `409` (DESIGN §10). `K8S-CACHE-018`/`019` exercise that `404`
 only on 1.34 or later. Set `GEARS_TEST_K3S_TAG` to run the suite against another
 k3s tag, e.g. `v1.33.5-k3s1` for the `409` path. The former `K8S_PLUGIN_K3S_TAG`
 still works when `GEARS_TEST_K3S_TAG` is unset, but is deprecated.
@@ -319,7 +321,7 @@ These mirror the conformance scenarios (§3) with assertions on the actual
 | `K8S-CACHE-004` | `compare_and_swap` under concurrent writers | 20 concurrent tasks CAS the same key from the same expected version; exactly one succeeds and 19 get `CasConflict`, each carrying a populated `current` obtained from the same read that detected the mismatch — asserted alongside a request count showing no second round trip was made for it (DESIGN §6.1) |
 | `K8S-CACHE-005` | A conflicted CAS writes nothing | After 19 conflicts, `spec.version` advanced by exactly 1 and `resourceVersion` changed exactly once. The invariant the conformance model also checks, held here against the real object so a "retry the CAS internally" regression is caught |
 | `K8S-CACHE-006` | TTL expiry is deadline-armed, not interval-polled | A 50 ms TTL produces an `Expired` watch event within ~150 ms and the object is gone — with **no sweep interval configured at all**. Then the negative half: with `cache_watch: false`, the same TTL expires on the fixed-interval fallback and takes proportionally longer. This is the mechanism `SC-CACHE-010` depends on, asserted directly rather than only through its effect (DESIGN §6.2) |
-| `K8S-CACHE-007` | Expiry is enforced on the read path, independent of the sweeper | With the sweeper task killed, an entry past its `expiresAt` reads as `None` from `get` and `contains` and is absent from `scan_prefix`, **while the object still exists** in the API server. The single sharpest statement of DESIGN §6.2's central property: a stopped, throttled, or lagging sweeper cannot cause a stale read |
+| `K8S-CACHE-007` | Expiry is enforced on the read path, independent of the sweeper | With the watcher off and the next sweep outside the test window, the expired object is still present before `get`. The read reclaims it with a guarded delete and returns `None`. A subsequent `contains` returns false (DESIGN §6.2). |
 | `K8S-CACHE-008` | `Ttl::Indefinite` is never swept | An entry written with `Indefinite` has no `spec.expiresAt`, never enters the sweeper's heap, and is still present after many multiples of any TTL in the suite (`SC-CACHE-011`'s real-cluster counterpart) |
 | `K8S-CACHE-009` | `compare_and_delete` is atomic and value-guarded | Match → deleted; mismatch → `Ok(false)` with **no request issued** beyond the read; and the guarded delete carries `resourceVersion` + `uid` so a delete-and-recreate between read and delete leaves the successor's object intact. The SDK's default for this method is explicitly best-effort; this asserts the override actually closes the window (DESIGN §6.1) |
 | `K8S-CACHE-010` | `put_if_absent` on a live key returns `None` and does not overwrite | On a live entry it returns `None` and leaves value and version untouched; asserted via the request counter, the live path is one mutating request (the `CREATE` that got `409 AlreadyExists`) plus one read that confirms the entry is live rather than expired-but-unswept (DESIGN §6.1, §6.2) |
@@ -411,7 +413,7 @@ reach.
 | `K8S-SPEC-001` | Adversarial names produce legal, distinct objects | Elections/locks/services named with `/` separators, uppercase, unicode, and a 4 KiB length are all created successfully; the resulting object names are legal RFC 1123 subdomains ≤ 253 chars; `a/b` and `a-b` land on **different** Leases and do not interfere; each object's `name` annotation round-trips the original exactly. The API server is the authority on legality here, which is why this cannot be a unit test alone (DESIGN §2.2) |
 | `K8S-SPEC-002` | Scope composition survives the mapping | A doubly-scoped name (per-gear then per-shard, `cpt-cf-clst-fr-namespacing-scoped`) maps to a legal object; two shards of one gear do not collide; and the consumer's view stays name-relative. The one scoping interaction that is genuinely K8s-specific (§3 explains why the rest is not) |
 | `K8S-SPEC-003` | `linearizable: true` is declared for both primitives | `features().linearizable` is `true` on the leader and lock backends with no configuration hint involved, and no `weak_consistency` WARN is logged. The positive branch of capability validation, which no other shipped backend reaches unconditionally (DESIGN §3.7) |
-| `K8S-SPEC-004` | Two plugin instances with different `lease_prefix`es are fully isolated | In one namespace: two instances, different prefixes, same coordination names. Neither's elections nor locks are visible to the other across the lock reaper's list. A shared namespace with two independent cluster deployments is a plausible arrangement |
+| `K8S-SPEC-004` | The tested prefixes produce separate election and lock objects | In one namespace, two instances with different prefixes use the same test coordination names. Their elections and locks map to different names and the lock reaper leaves the other instance's objects alone. `K8S-SPEC-018` tests separate namespaces for strict isolation |
 | `K8S-SPEC-005` | End-to-end YAML routing: all three primitives on `k8s` | Via `ClusterWiring::from_config` with `cache`, `leader_election`, and `lock` all bound to `k8s`: the resolved profile writes a cache entry, elects a leader, and takes a lock against the real cluster. Confirms all three provider registrations make `provider: k8s` resolvable per primitive, and that the recommended single-provider shape (DESIGN §3.5) actually resolves end to end from operator YAML |
 | `K8S-SPEC-006` | Mixed routing: a K8s cache beside a foreign lock, and the reverse | Two profiles through `ClusterWiring::from_config`. First `cache: { provider: k8s }` with `lock: { provider: standalone }`: cache writes land as `ClusterCacheEntry` objects in the cluster while the lock is in-process. Then the inverse — `cache: { provider: standalone }` with both K8s coordination primitives — which is the `docs/DESIGN.md` §4.2 "K8s + Redis" shape with standalone standing in for Redis. Per-primitive routing is only meaningfully tested by binding the *same* plugin on both sides of a mix (DESIGN §3.5) |
 | `K8S-SPEC-007` | Clock skew does not affect arbitration | Two candidates whose Lease writes carry `renewTime` values an hour apart (injected by overriding the timestamp source in one instance): leadership is arbitrated identically to the no-skew case — the fast-clock instance does **not** steal a live lease and the slow-clock one does **not** refuse a dead one. `cluster.provider.clock_skew_observed` (WARN) is logged. **The test that would fail against mini-chat's current elector** (DESIGN §2.7, §14), and the sharpest correctness claim in the plugin |

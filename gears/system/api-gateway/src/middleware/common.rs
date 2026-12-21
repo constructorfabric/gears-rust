@@ -41,6 +41,17 @@ pub fn append_bearer_challenge(response: &mut Response, challenge: BearerChallen
     );
 }
 
+/// Use a route template for static policy. On a fallback, Axum has already
+/// stripped the enclosing nest from the URI used by the forwarder.
+pub fn policy_path(req: &Request) -> String {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(
+            || req.uri().path().to_owned(),
+            |matched| resolve_path(req, matched.as_str()),
+        )
+}
+
 pub fn resolve_path(req: &Request, matched_path: &str) -> String {
     req.extensions()
         .get::<axum::extract::NestedPath>()

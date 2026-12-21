@@ -4,6 +4,133 @@ use crate::cache_directory_backend::CacheDirectoryBackend;
 use cluster_sdk::cache::ClusterCacheBackend;
 use testcontainers::runners::AsyncRunner;
 
+#[tokio::test]
+async fn redis_directory_stops_plugin_when_consistency_is_rejected() -> anyhow::Result<()> {
+    use testcontainers::ImageExt;
+
+    let container = test_containers::redis()
+        .with_cmd([
+            "redis-server",
+            "--notify-keyspace-events",
+            "Kxe",
+            "--appendonly",
+            "no",
+        ])
+        .start()
+        .await
+        .context("start non-durable Redis test container")?;
+    let result = async {
+        let port = container.get_host_port_ipv4(6379).await?;
+        let config = serde_json::from_value(serde_json::json!({
+            "backend": "redis",
+            "redis": { "url": format!("redis://127.0.0.1:{port}") },
+        }))?;
+        match build_selected_backend(config, Duration::from_secs(30)).await {
+            Err(error) => anyhow::ensure!(
+                error.to_string().contains("requires a linearizable"),
+                "expected a directory consistency error, got {error:#}"
+            ),
+            Ok(selection) => {
+                if let Some((_, handle)) = selection {
+                    handle.stop().await;
+                }
+                anyhow::bail!("the directory accepted non-durable Redis");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let cleanup = container.rm().await.context("remove Redis container");
+    result.and(cleanup)
+}
+
+#[tokio::test]
+async fn redis_directory_stops_plugin_when_host_post_init_fails() -> anyhow::Result<()> {
+    use testcontainers::ImageExt;
+    use testcontainers::core::Mount;
+    use toolkit::registry::RegistryBuilder;
+    use toolkit::runtime::{DbOptions, HostRuntime};
+
+    struct FailingPostInit;
+
+    #[async_trait::async_trait]
+    impl toolkit::Gear for FailingPostInit {
+        async fn init(&self, _ctx: &GearCtx) -> Result<()> {
+            Ok(())
+        }
+
+        async fn post_init(&self, ctx: &GearCtx) -> Result<()> {
+            ctx.client_hub()
+                .get::<dyn DirectoryClient>()
+                .context("directory client must be available during post_init")?;
+            anyhow::bail!("test system post_init failure");
+        }
+    }
+
+    impl SystemCapability for FailingPostInit {}
+
+    let container = test_containers::redis()
+        .with_cmd([
+            "redis-server",
+            "--save",
+            "",
+            "--notify-keyspace-events",
+            "Kxe",
+            "--appendonly",
+            "yes",
+            "--appendfsync",
+            "always",
+        ])
+        .with_mount(Mount::tmpfs_mount("/data"))
+        .start()
+        .await
+        .context("start durable Redis test container")?;
+    let result = async {
+        let port = container.get_host_port_ipv4(6379).await?;
+        let config = Arc::new(StaticConfigProvider(serde_json::json!({
+            "config": {
+                "storage": {
+                    "backend": "redis",
+                    "redis": { "url": format!("redis://127.0.0.1:{port}") },
+                },
+            },
+        })));
+        let discovery = Arc::new(ServiceDiscoveryGear::default());
+        let failing = Arc::new(FailingPostInit);
+        let mut builder = RegistryBuilder::default();
+        builder.register_core_with_meta("service-discovery", &[], discovery.clone());
+        builder.register_system_with_meta("service-discovery", discovery.clone());
+        builder.register_stateful_with_meta("service-discovery", discovery.clone());
+        builder.register_core_with_meta("fail-post-init", &["service-discovery"], failing.clone());
+        builder.register_system_with_meta("fail-post-init", failing);
+        let runtime = HostRuntime::new(
+            builder.build_topo_sorted()?,
+            config,
+            DbOptions::None,
+            Arc::new(ClientHub::new()),
+            CancellationToken::new(),
+            Uuid::new_v4(),
+            None,
+        );
+        let error = runtime
+            .run_gear_phases()
+            .await
+            .expect_err("post_init must fail");
+        anyhow::ensure!(
+            format!("{error:#}").contains("test system post_init failure"),
+            "unexpected startup error: {error:#}"
+        );
+        anyhow::ensure!(
+            discovery.storage_plugin.lock().is_none(),
+            "host returned before stopping the directory plugin"
+        );
+        Ok(())
+    }
+    .await;
+    let cleanup = container.rm().await.context("remove Redis container");
+    result.and(cleanup)
+}
+
 struct DisconnectFirstFeedBackend {
     inner: Arc<dyn DirectoryBackend>,
     first_feed_started: tokio::sync::watch::Sender<bool>,
@@ -16,22 +143,24 @@ impl DirectoryBackend for DisconnectFirstFeedBackend {
     async fn register(
         &self,
         instance: Arc<GearInstance>,
+        request: crate::directory_backend::RegistrationRequest,
         ttl: Duration,
         grace: Duration,
     ) -> Result<DirectoryRecord, DirectoryBackendError> {
-        self.inner.register(instance, ttl, grace).await
+        self.inner.register(instance, request, ttl, grace).await
     }
 
     async fn heartbeat(
         &self,
         gear: &str,
         instance_id: Uuid,
+        lease: toolkit::directory::RegistrationLease,
         reported: ReportedState,
         ttl: Duration,
         grace: Duration,
     ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
         self.inner
-            .heartbeat(gear, instance_id, reported, ttl, grace)
+            .heartbeat(gear, instance_id, lease, reported, ttl, grace)
             .await
     }
 
@@ -39,8 +168,9 @@ impl DirectoryBackend for DisconnectFirstFeedBackend {
         &self,
         gear: &str,
         instance_id: Uuid,
+    lease: toolkit::directory::RegistrationLease,
     ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
-        self.inner.deregister(gear, instance_id).await
+        self.inner.deregister(gear, instance_id, lease).await
     }
 
     async fn load_all(
@@ -99,6 +229,7 @@ async fn verify_postgres_outage_recovery(
     reader_manager: &GearManager,
     reader_readiness: &dyn Healthcheck,
     id: Uuid,
+    lease: toolkit::directory::RegistrationLease,
 ) -> anyhow::Result<()> {
     use toolkit::HealthcheckStatus;
 
@@ -122,6 +253,7 @@ async fn verify_postgres_outage_recovery(
         writer_client.heartbeat(
             "replicated-gear",
             &id.to_string(),
+            lease,
             Some(cf_system_sdks::directory::ReportedState::Serving),
         ),
     )
@@ -150,6 +282,7 @@ async fn verify_postgres_outage_recovery(
         writer_client.heartbeat(
             "replicated-gear",
             &id.to_string(),
+            lease,
             Some(cf_system_sdks::directory::ReportedState::Draining),
         ),
     )
@@ -292,18 +425,18 @@ async fn real_postgres_gears_recover_after_a_change_feed_disconnect() -> anyhow:
             .context("reader change feed did not start")??;
 
         let id = Uuid::new_v4();
-        writer_gear
+        let lease = writer_gear
             .directory_api
             .get()
             .context("writer DirectoryClient must be initialized")?
-            .register_instance(
+            .register_with_lease(
                 cf_system_sdks::directory::RegisterInstanceInfo::new(
                     "replicated-gear",
                     id.to_string(),
                 )
                 .with_reported_state(cf_system_sdks::directory::ReportedState::Serving),
             )
-            .await?;
+            .await?.lease;
         anyhow::ensure!(
             reader_manager.instances_of("replicated-gear").is_empty(),
             "the reader must not receive the write through its disconnected feed"
@@ -336,6 +469,7 @@ async fn real_postgres_gears_recover_after_a_change_feed_disconnect() -> anyhow:
             &reader_manager,
             reader_readiness.as_ref(),
             id,
+            lease,
         )
         .await?;
         verify_scheduled_janitor(&writer_gear, writer_cache).await?;

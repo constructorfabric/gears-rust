@@ -2,13 +2,13 @@
 //! service-discovery replicas, and the records and changes it exchanges.
 
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use toolkit::runtime::{GearInstance, GrpcServiceNameConflict};
+use toolkit::directory::RegistrationLease;
+use toolkit::runtime::{Endpoint, GearInstance, GrpcServiceNameConflict};
 use uuid::Uuid;
 
-#[cfg(test)]
-use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -24,6 +24,45 @@ pub enum DirectoryBackendError {
     /// gear. Returned to the caller as `ALREADY_EXISTS`.
     #[error(transparent)]
     Conflict(#[from] GrpcServiceNameConflict),
+    /// The caller does not own the active registration, or replayed a spent session.
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "storage-k8s",
+            feature = "storage-postgres",
+            feature = "storage-redis"
+        )),
+        allow(dead_code, reason = "used by feature-gated cache storage")
+    )]
+    #[error("directory registration belongs to another lease")]
+    LeaseConflict,
+    /// A concurrent registration prevented this create from writing a lease.
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "storage-k8s",
+            feature = "storage-postgres",
+            feature = "storage-redis"
+        )),
+        allow(dead_code, reason = "used by feature-gated cache storage")
+    )]
+    #[error("directory registration is contended")]
+    FreshLeaseContended,
+    /// The session ID is invalid for a fresh registration.
+    #[error(transparent)]
+    InvalidSession(#[from] toolkit::directory::DirectoryInvalidArgument),
+    /// The requested generation has conclusively disappeared.
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "storage-k8s",
+            feature = "storage-postgres",
+            feature = "storage-redis"
+        )),
+        allow(dead_code, reason = "used by feature-gated cache storage")
+    )]
+    #[error("directory registration has expired or been removed")]
+    NotFound,
     /// The backend could not complete the operation. Logged, then returned
     /// to the caller as a generic "backend unavailable" error.
     #[cfg_attr(
@@ -36,6 +75,37 @@ pub enum DirectoryBackendError {
     )]
     #[error("directory backend unavailable: {0:#}")]
     Unavailable(anyhow::Error),
+}
+
+/// Ownership supplied by the caller when registering.
+#[derive(Clone, Copy)]
+pub struct RegistrationRequest {
+    /// Caller-generated identifier reused when retrying the same create.
+    pub session_id: Uuid,
+    /// Current ownership proof for a metadata update, absent on a create.
+    pub lease: Option<RegistrationLease>,
+}
+
+impl RegistrationRequest {
+    /// Decide whether a live lease is owned by this request. A request to
+    /// create a session can only replay its original registration.
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "storage-k8s",
+            feature = "storage-postgres",
+            feature = "storage-redis"
+        )),
+        allow(dead_code, reason = "used by feature-gated cache storage")
+    )]
+    pub fn check_live(self, current: RegistrationLease) -> Result<(), DirectoryBackendError> {
+        if self.session_id == current.session_id && self.lease.is_none_or(|lease| lease == current)
+        {
+            Ok(())
+        } else {
+            Err(DirectoryBackendError::LeaseConflict)
+        }
+    }
 }
 
 /// A complete instance record as stored by a [`DirectoryBackend`].
@@ -60,21 +130,53 @@ pub enum DirectoryBackendError {
 pub struct DirectoryRecord {
     /// The registered instance.
     pub instance: Arc<GearInstance>,
+    /// Identifier of the caller's create attempt.
+    pub session_id: Uuid,
+    /// Directory-generated identifier that distinguishes leases across store resets.
+    pub lease_id: Uuid,
     /// Registration lifetime this record belongs to.
     pub generation: u64,
     /// Write counter within [`generation`](Self::generation).
     pub revision: u64,
+    /// Revision of the registration metadata associated with this update.
+    pub registration_revision: u64,
     /// When the registration's lease expires unless renewed.
     pub lease_expires_at: SystemTime,
+    /// Claim observations for shared-store registrations, including hidden services.
+    pub claims: Arc<HashMap<String, ServiceClaim>>,
+}
+
+/// An advertised endpoint and the claim observation used to project it.
+#[derive(Clone, Debug)]
+pub struct ServiceClaim {
+    /// Endpoint advertised by the registration, retained while the service is hidden.
+    pub(crate) endpoint: Endpoint,
+    /// Version of the retained claim key, or zero when the key was absent.
+    pub(crate) version: u64,
+    /// Whether the observed stable claim names the registration's gear.
+    pub(crate) visible: bool,
+}
+
+impl DirectoryRecord {
+    /// Return the ownership proof required to mutate this registration.
+    pub fn owner(&self) -> RegistrationLease {
+        RegistrationLease {
+            session_id: self.session_id,
+            generation: self.generation,
+            lease_id: self.lease_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the production backend that emits these changes is implemented separately"
-    )
+    not(any(
+        test,
+        feature = "storage-k8s",
+        feature = "storage-postgres",
+        feature = "storage-redis"
+    )),
+    allow(dead_code, reason = "shared backends emit changes")
 )]
 /// A change published on the [`DirectoryBackend::changes`] feed.
 pub enum DirectoryChange {
@@ -82,6 +184,15 @@ pub enum DirectoryChange {
     Upsert(DirectoryRecord),
     /// A record's lease was renewed by a heartbeat.
     Renew(DirectoryRecord),
+    /// The stable ownership of a gRPC service was observed.
+    Claim {
+        /// The advertised service name.
+        service: String,
+        /// The version of the retained claim key.
+        version: u64,
+        /// The stable owner, if any.
+        owner: Option<String>,
+    },
     /// A registration was deregistered.
     Remove {
         /// Gear the removed instance belongs to.
@@ -107,6 +218,11 @@ pub enum DirectoryChange {
 /// record backs it.
 #[async_trait]
 pub trait DirectoryBackend: Send + Sync {
+    /// Whether this backend can currently trust its deadline clock.
+    fn deadline_clock_trusted(&self) -> bool {
+        true
+    }
+
     /// Register or re-register `instance`. Implementations MUST:
     ///
     /// 1. **Discard a lapsed record.** A stored record whose lease expired
@@ -120,8 +236,8 @@ pub trait DirectoryBackend: Send + Sync {
     ///    `reported_state` stores `Starting`. Replacing instead of merging
     ///    makes the two halves overwrite each other.
     /// 3. **Enforce first-registration gRPC service-name claims.** If any
-    ///    record of a *different* gear whose lease has not lapsed past `grace`
-    ///    advertises one of the merged record's gRPC service names, write
+    ///    record of a *different* gear still holds an authoritative lease
+    ///    and advertises one of the merged record's gRPC service names, write
     ///    nothing and return [`DirectoryBackendError::Conflict`] with
     ///    `recoverable: true`. Reserve each new name with an atomic per-key
     ///    compare-and-swap, then write the record and revalidate every claim
@@ -138,6 +254,7 @@ pub trait DirectoryBackend: Send + Sync {
     async fn register(
         &self,
         instance: Arc<GearInstance>,
+        request: RegistrationRequest,
         ttl: Duration,
         grace: Duration,
     ) -> Result<DirectoryRecord, DirectoryBackendError>;
@@ -152,10 +269,20 @@ pub trait DirectoryBackend: Send + Sync {
         &self,
         gear: &str,
         instance_id: Uuid,
+        lease: RegistrationLease,
         reported: toolkit::runtime::ReportedState,
         ttl: Duration,
         grace: Duration,
     ) -> Result<Option<DirectoryRecord>, DirectoryBackendError>;
+
+    /// Recover claim-filtered metadata after renewing an instance whose
+    /// generation or metadata revision is missing from the local read model.
+    async fn recover_renewal(
+        &self,
+        record: DirectoryRecord,
+    ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
+        Ok(Some(record))
+    }
 
     /// Remove the record, publishing [`DirectoryChange::Remove`] with its
     /// generation. Returns the removed record, if one was present.
@@ -163,14 +290,18 @@ pub trait DirectoryBackend: Send + Sync {
         &self,
         gear: &str,
         instance_id: Uuid,
+        lease: RegistrationLease,
     ) -> Result<Option<DirectoryRecord>, DirectoryBackendError>;
 
-    /// Load every record whose lease has not lapsed past `grace`.
+    /// Load authoritative records, including leases retained pending closure.
+    /// The local read model hides lapsed leases using their absolute deadline.
     ///
     /// The result MUST reflect at least every change committed before this
     /// call. It need not be a point-in-time snapshot: the caller subscribes
     /// through [`changes`](Self::changes) first and orders the snapshot and
-    /// the feed by record version.
+    /// the feed by record version. Shared backends also return claim versions
+    /// for hidden advertisements so a later claim can update visibility
+    /// independently of lease renewal.
     async fn load_all(
         &self,
         grace: Duration,
@@ -191,6 +322,63 @@ pub trait DirectoryBackend: Send + Sync {
     /// subscriber lagged), it MUST yield an error rather than skip it; the
     /// caller then resubscribes and reloads.
     async fn changes(&self) -> Result<DirectoryChangeStream, DirectoryBackendError>;
+
+    #[cfg(test)]
+    async fn test_owner(&self, gear: &str, id: Uuid, grace: Duration) -> Option<RegistrationLease> {
+        self.load_all(grace)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|record| record.instance.gear == gear && record.instance.instance_id == id)
+            .map(|record| record.owner())
+    }
+
+    #[cfg(test)]
+    async fn test_register(
+        &self,
+        instance: Arc<GearInstance>,
+        ttl: Duration,
+        grace: Duration,
+    ) -> Result<DirectoryRecord, DirectoryBackendError> {
+        let lease = self
+            .test_owner(&instance.gear, instance.instance_id, grace)
+            .await;
+        let session_id = lease.map_or_else(Uuid::now_v7, |lease| lease.session_id);
+        self.register(
+            instance,
+            RegistrationRequest { session_id, lease },
+            ttl,
+            grace,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn test_heartbeat(
+        &self,
+        gear: &str,
+        id: Uuid,
+        reported: toolkit::runtime::ReportedState,
+        ttl: Duration,
+        grace: Duration,
+    ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
+        let Some(lease) = self.test_owner(gear, id, grace).await else {
+            return Ok(None);
+        };
+        self.heartbeat(gear, id, lease, reported, ttl, grace).await
+    }
+
+    #[cfg(test)]
+    async fn test_deregister(
+        &self,
+        gear: &str,
+        id: Uuid,
+    ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
+        let Some(lease) = self.test_owner(gear, id, Duration::ZERO).await else {
+            return Ok(None);
+        };
+        self.deregister(gear, id, lease).await
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +389,8 @@ const CHANGE_FEED_CAPACITY: usize = 256;
 struct State {
     records: HashMap<(String, Uuid), DirectoryRecord>,
     generations: HashMap<(String, Uuid), u64>,
+    sessions: HashMap<(String, Uuid, Uuid), SystemTime>,
+    owners: HashMap<(String, Uuid), RegistrationLease>,
     revision: u64,
 }
 
@@ -211,14 +401,20 @@ impl State {
         key: (String, Uuid),
         instance: GearInstance,
         generation: u64,
+        registration_revision: Option<u64>,
         lease_expires_at: SystemTime,
     ) -> DirectoryRecord {
         self.revision += 1;
+        let owner = self.owners[&key];
         let record = DirectoryRecord {
             instance: Arc::new(instance),
+            session_id: owner.session_id,
+            lease_id: owner.lease_id,
             generation,
             revision: self.revision,
+            registration_revision: registration_revision.unwrap_or(self.revision),
             lease_expires_at,
+            claims: Arc::default(),
         };
         self.records.insert(key, record.clone());
         record
@@ -325,6 +521,7 @@ impl DirectoryBackend for MemoryDirectoryBackend {
     async fn register(
         &self,
         instance: Arc<GearInstance>,
+        request: RegistrationRequest,
         ttl: Duration,
         grace: Duration,
     ) -> Result<DirectoryRecord, DirectoryBackendError> {
@@ -338,7 +535,47 @@ impl DirectoryBackend for MemoryDirectoryBackend {
         {
             state.records.remove(&key);
         }
+        state.sessions.retain(|_, deadline| *deadline > now);
         let existing = state.records.get(&key);
+        let session = (key.0.clone(), key.1, request.session_id);
+        let mut session_deadline = None;
+        if let Some(record) = existing {
+            request.check_live(state.owners[&key])?;
+            if request.lease.is_none() {
+                return Ok(record.clone());
+            }
+        } else {
+            if request.lease.is_some() {
+                return Err(DirectoryBackendError::NotFound);
+            }
+            session_deadline = Some(
+                match cf_system_sdks::directory::registration_session_expires_at(
+                    request.session_id,
+                    now,
+                ) {
+                    Ok(deadline) => deadline,
+                    Err(error)
+                        if error
+                            .is::<cf_system_sdks::directory::DirectoryExpiredRegistrationSession>(
+                            ) =>
+                    {
+                        return Err(DirectoryBackendError::NotFound);
+                    }
+                    Err(error) => {
+                        return Err(DirectoryBackendError::InvalidSession(
+                            error.downcast().unwrap_or_else(|_| {
+                                toolkit::directory::DirectoryInvalidArgument::new(
+                                    "invalid registration session",
+                                )
+                            }),
+                        ));
+                    }
+                },
+            );
+            if state.sessions.contains_key(&session) {
+                return Err(DirectoryBackendError::NotFound);
+            }
+        }
         let merged = Self::merge(existing.map(|record| record.instance.as_ref()), &instance);
         let reported = merged
             .reported_state
@@ -351,9 +588,20 @@ impl DirectoryBackend for MemoryDirectoryBackend {
         } else {
             let generation = state.generations.get(&key).copied().unwrap_or(0) + 1;
             state.generations.insert(key.clone(), generation);
+            if let Some(deadline) = session_deadline {
+                state.sessions.insert(session, deadline);
+            }
+            state.owners.insert(
+                key.clone(),
+                RegistrationLease {
+                    session_id: request.session_id,
+                    lease_id: Uuid::new_v4(),
+                    generation,
+                },
+            );
             generation
         };
-        let record = state.store(key, merged, generation, SystemTime::now() + ttl);
+        let record = state.store(key, merged, generation, None, SystemTime::now() + ttl);
         self.publish(DirectoryChange::Upsert(record.clone()));
         Ok(record)
     }
@@ -362,6 +610,7 @@ impl DirectoryBackend for MemoryDirectoryBackend {
         &self,
         gear: &str,
         instance_id: Uuid,
+        lease: RegistrationLease,
         reported: toolkit::runtime::ReportedState,
         ttl: Duration,
         grace: Duration,
@@ -371,10 +620,14 @@ impl DirectoryBackend for MemoryDirectoryBackend {
         let Some(existing) = state.records.get(&key) else {
             return Ok(None);
         };
+        if state.owners[&key] != lease {
+            return Err(DirectoryBackendError::LeaseConflict);
+        }
         if existing.lease_expires_at + grace <= SystemTime::now() {
             return Ok(None);
         }
         let generation = existing.generation;
+        let registration_revision = existing.registration_revision;
         // Heartbeat only updates reported state and lease; preserve all existing metadata
         // by merging with an empty incoming instance (None).
         let instance = Self::merge(
@@ -382,7 +635,13 @@ impl DirectoryBackend for MemoryDirectoryBackend {
             &GearInstance::new(gear.to_owned(), instance_id),
         )
         .with_reported_state(reported);
-        let record = state.store(key, instance, generation, SystemTime::now() + ttl);
+        let record = state.store(
+            key,
+            instance,
+            generation,
+            Some(registration_revision),
+            SystemTime::now() + ttl,
+        );
         self.publish(DirectoryChange::Renew(record.clone()));
         Ok(Some(record))
     }
@@ -391,9 +650,14 @@ impl DirectoryBackend for MemoryDirectoryBackend {
         &self,
         gear: &str,
         instance_id: Uuid,
+        lease: RegistrationLease,
     ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
         let mut state = self.lock();
-        let removed = state.records.remove(&(gear.to_owned(), instance_id));
+        let key = (gear.to_owned(), instance_id);
+        if state.records.contains_key(&key) && state.owners[&key] != lease {
+            return Err(DirectoryBackendError::LeaseConflict);
+        }
+        let removed = state.records.remove(&key);
         if let Some(record) = &removed {
             self.publish(DirectoryChange::Remove {
                 gear: gear.to_owned(),

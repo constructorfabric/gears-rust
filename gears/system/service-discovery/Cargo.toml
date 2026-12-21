@@ -17,7 +17,7 @@ storage-k8s = ["dep:k8s-cluster-plugin"]
 storage-postgres = ["dep:postgres-cluster-plugin"]
 storage-redis = ["dep:redis-cluster-plugin"]
 # Runs the shared-directory storage contract against real PostgreSQL, Redis and
-# k3s containers (docs/TESTING.md 4), so a default `cargo test` never needs
+# k3s containers (docs/toolkit_unified_system/15_testing_and_ci.md §4), so a default `cargo test` never needs
 # Docker. Every reference to the optional crates below is test-only, so this
 # feature adds nothing to the gear's own artifact beyond the three storage
 # backends. Run with `make test-integration LANE=service-discovery-storage` or
@@ -84,6 +84,6 @@ serde_json = { workspace = true }
 toolkit-transport-grpc = { workspace = true }
 secrecy = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
-standalone-cluster-plugin = { workspace = true }
-# The workspace's pinned PostgreSQL, Redis and k3s images (docs/TESTING.md 4.4).
+standalone-cluster-plugin = { package = "cf-gears-standalone-cluster-plugin", path = "../cluster/plugins/standalone-cluster-plugin" }
+# The workspace's pinned PostgreSQL, Redis and k3s images (docs/toolkit_unified_system/15_testing_and_ci.md §4.4).
 test-containers = { workspace = true }

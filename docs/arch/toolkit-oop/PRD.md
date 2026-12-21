@@ -378,7 +378,7 @@ backends of it, so swapping does not change gear code.
 
 - [ ] `p1` - **ID**: `cpt-cf-fr-oop-lifecycle`
 
-OoP Workers MUST register their REST endpoint and OpenAPI spec with DirectoryService on startup and deregister on
+OoP Workers MUST register their REST endpoint and OpenAPI hash with DirectoryService on startup and deregister on
 graceful shutdown.
 
 Heartbeat-timeout reaping of unresponsive workers is enforced by the directory's instance lease (see
@@ -393,20 +393,22 @@ and it stops receiving traffic within a bounded time, in every profile, without 
 
 - [ ] `p1` - **ID**: `cpt-cf-fr-directory-liveness`
 
-Every registered instance MUST carry a **lease** that is renewed on registration and on every heartbeat. The directory
-MUST derive each instance's observable state from its lease and the state the instance reports about itself
+The directory MUST grant an initial **lease** when creating a registration and extend it on accepted heartbeats.
+It MUST return the existing acknowledgment when replaying the same create request without extending the lease.
+It MUST derive each instance's observable state from its lease and the state the instance reports about itself
 (`Starting` / `Serving` / `Draining`), computed at read time:
 
 - a valid lease reads as `Registered` (reported `Starting`), `Healthy` (reported `Serving`) or `Draining`;
 - a lease expired less than `grace` reads as `Quarantined` (missed heartbeats): not in the serving set, so not
   *preferred* for new traffic — routing falls back to it only when no instance is serving, rather than failing closed;
-- a lease expired `grace` or longer is not returned and MUST be reclaimed.
+- at the committed lease deadline plus `grace`, the instance MUST become invisible and its route validity MUST
+  end. Storage MUST close the expired session authoritatively and reclaim it separately.
 
-A heartbeat for an unknown instance MUST return `NOT_FOUND` so the worker re-registers within one heartbeat. A single
-per-process renewer (the `PresenceManager`) MUST renew the lease for every record the process registered — the OoP
-presence writer, grpc-hub's registrar, the REST advertiser and event-broker's role registration — and, during graceful
-drain, MUST report `Draining` for the whole drain window before deregistering. Lease `ttl` and `grace` are configurable
-and default to 30 s.
+Heartbeat and deregistration MUST carry the current registration lease. A heartbeat for a closed or absent session
+MUST return `NOT_FOUND` so the worker can re-register. An ownership conflict MUST stop recovery for that registration.
+A single renewer (the `PresenceManager`) MUST renew each record registered by the OoP presence writer, grpc-hub's
+registrar, the REST advertiser, or Event Broker's role registration. During graceful drain, it MUST report
+`Draining` through the drain window before deregistering. Lease `ttl` and `grace` are configurable and default to 30 s.
 
 - **Rationale**: In-memory registrations that never heartbeat, and crashed workers that never deregister, otherwise keep
   receiving traffic indefinitely. A lease makes liveness self-correcting and bounds the time a dead instance is routable
@@ -422,9 +424,10 @@ replicas expose a consistent directory and registrations survive process restart
 the in-memory backend for single-process deployments and configurable Kubernetes, PostgreSQL, and Redis cache
 backends for shared deployments. The shared backend MUST provide atomic compare-and-set operations for registration
 ownership and lease renewal. Replicas MUST consume cache changes, perform periodic full snapshots to recover missed
-events, and reclaim expired registrations and ownership claims. A steady-state heartbeat MUST require one backend
-mutation and zero backend reads; cache misses and compare-and-set conflicts MAY require reads. A restarted replica
-MUST rebuild its local read model from the shared snapshot before reporting ready.
+events, and reclaim expired registrations and ownership claims. A steady-state heartbeat MUST issue one mutation
+and zero reads at the cache interface. Kubernetes uses two guarded writes to implement that mutation. Cache misses
+and compare-and-set conflicts MAY require reads. A restarted replica MUST rebuild its local read model from the
+shared snapshot before reporting ready.
 
 - **Rationale**: Replicated control-plane pods must not maintain divergent or process-local registrations. Persistent
   shared storage allows restarts and replica scaling without losing directory state.
@@ -670,7 +673,7 @@ Details body. The caller process MUST NOT crash.
 
 1. Platform operator configures the gear in the deployment manifest as OoP.
 2. Flight Control spawns the OoP Worker process.
-3. OoP Worker starts its HTTP server and registers with DirectoryService (REST endpoint + OpenAPI spec).
+3. OoP Worker starts its HTTP server and registers with DirectoryService (REST endpoint and OpenAPI hash).
 4. Flight Control's api-gateway adds reverse-proxy routes for the gear's public API.
 5. External clients access the gear through the gateway; other gears call it directly via ClientHub.
 

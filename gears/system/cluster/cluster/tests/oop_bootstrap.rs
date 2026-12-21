@@ -89,9 +89,17 @@ impl DirectoryService for StubDirectory {
 
     async fn register_instance(
         &self,
-        _request: Request<RegisterInstanceRequest>,
+        request: Request<RegisterInstanceRequest>,
     ) -> Result<Response<RegisterInstanceResponse>, Status> {
-        Ok(Response::new(RegisterInstanceResponse::default()))
+        let session_id = request.into_inner().session_id;
+        Ok(Response::new(RegisterInstanceResponse {
+            lease_ttl_ms: 30_000,
+            lease: Some(cf_system_sdks::directory::ProtoRegistrationLease {
+                lease_id: session_id.clone(),
+                session_id,
+                generation: 1,
+            }),
+        }))
     }
 
     async fn deregister_instance(

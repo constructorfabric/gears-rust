@@ -34,10 +34,11 @@ fn finish_fixture(result: anyhow::Result<()>, cleanup: anyhow::Result<()>) -> an
 
 struct RegisteredInstances {
     live_id: Uuid,
-    live_generation: u64,
+    live_lease: RegistrationLease,
+    live_request: RegistrationRequest,
     live_revision: u64,
     expired_id: Uuid,
-    expired_generation: u64,
+    expired_lease: RegistrationLease,
     expired_at: SystemTime,
 }
 
@@ -161,9 +162,14 @@ async fn exercise_live_replicas(
     let reader = CacheDirectoryBackend::new(Arc::clone(&reader_cache), GRACE)?;
     let mut changes = reader.changes().await?;
     let id = Uuid::new_v4();
+    let request = RegistrationRequest {
+        session_id: Uuid::now_v7(),
+        lease: None,
+    };
     let registered = writer
         .register(
             instance(GEAR, id, SERVICE, ReportedState::Starting),
+            request,
             LIVE_TTL,
             GRACE,
         )
@@ -178,7 +184,14 @@ async fn exercise_live_replicas(
 
     counted.reset();
     let heartbeat = writer
-        .heartbeat(GEAR, id, ReportedState::Serving, LIVE_TTL, GRACE)
+        .heartbeat(
+            GEAR,
+            id,
+            registered.owner(),
+            ReportedState::Serving,
+            LIVE_TTL,
+            GRACE,
+        )
         .await?
         .context("heartbeat must find the registered instance")?;
     ensure!(
@@ -204,7 +217,7 @@ async fn exercise_live_replicas(
                 let backend = CacheDirectoryBackend::new(cache, GRACE)?;
                 let gear = format!("claim-{round}-{contender}");
                 let result = backend
-                    .register(
+                    .test_register(
                         instance(&gear, Uuid::new_v4(), &service, ReportedState::Serving),
                         LIVE_TTL,
                         GRACE,
@@ -244,7 +257,7 @@ async fn exercise_live_replicas(
 
     let expired_id = Uuid::new_v4();
     let expired = writer
-        .register(
+        .test_register(
             instance(
                 EXPIRED_GEAR,
                 expired_id,
@@ -257,10 +270,11 @@ async fn exercise_live_replicas(
         .await?;
     Ok(RegisteredInstances {
         live_id: id,
-        live_generation: registered.generation,
+        live_lease: registered.owner(),
+        live_request: request,
         live_revision: heartbeat.revision,
         expired_id,
-        expired_generation: expired.generation,
+        expired_lease: expired.owner(),
         expired_at: expired.lease_expires_at,
     })
 }
@@ -268,7 +282,7 @@ async fn exercise_live_replicas(
 async fn exercise_restarted_replicas(
     restarted_cache: Arc<dyn ClusterCacheBackend>,
     reader_cache: Arc<dyn ClusterCacheBackend>,
-    registered: RegisteredInstances,
+    registered: &RegisteredInstances,
 ) -> anyhow::Result<()> {
     let restarted = CacheDirectoryBackend::new(Arc::clone(&restarted_cache), GRACE)?;
     let reader = CacheDirectoryBackend::new(Arc::clone(&reader_cache), GRACE)?;
@@ -279,17 +293,18 @@ async fn exercise_restarted_replicas(
         .find(|record| record.instance.instance_id == registered.live_id)
         .context("a valid registration must survive restart of every replica")?;
     ensure!(
-        live.generation == registered.live_generation
+        live.owner() == registered.live_lease
             && live.revision == registered.live_revision
             && live.instance.reported_state == Some(ReportedState::Serving)
             && live.instance.grpc_services.contains_key(SERVICE),
         "the restarted replica must restore the complete live registration"
     );
+    let manager = Arc::new(toolkit::runtime::GearManager::new().with_lease_policy(LIVE_TTL, GRACE));
+    let replica = crate::replica::DirectoryReplica::new(Arc::clone(&manager));
+    replica.replace_snapshot(snapshot, std::time::Instant::now());
     ensure!(
-        snapshot
-            .iter()
-            .all(|record| record.instance.instance_id != registered.expired_id),
-        "the expired registration must not appear after downtime"
+        manager.instances_of(EXPIRED_GEAR).is_empty(),
+        "the expired registration must be hidden after downtime"
     );
     let reader_snapshot = reader.load_all(GRACE).await?;
     ensure!(
@@ -303,6 +318,7 @@ async fn exercise_restarted_replicas(
             .heartbeat(
                 EXPIRED_GEAR,
                 registered.expired_id,
+                registered.expired_lease,
                 ReportedState::Serving,
                 LIVE_TTL,
                 GRACE,
@@ -347,7 +363,7 @@ async fn exercise_restarted_replicas(
         "the janitor must release the expired service claim"
     );
     let replacement = restarted
-        .register(
+        .test_register(
             instance(
                 EXPIRED_GEAR,
                 registered.expired_id,
@@ -359,7 +375,7 @@ async fn exercise_restarted_replicas(
         )
         .await?;
     ensure!(
-        replacement.generation > registered.expired_generation,
+        replacement.generation > registered.expired_lease.generation,
         "re-registering an expired instance must use a new generation"
     );
 
@@ -369,6 +385,7 @@ async fn exercise_restarted_replicas(
         .heartbeat(
             GEAR,
             registered.live_id,
+            registered.live_lease,
             ReportedState::Draining,
             LIVE_TTL,
             GRACE,
@@ -383,7 +400,7 @@ async fn exercise_restarted_replicas(
     )
     .await?;
     let removed = restarted
-        .deregister(GEAR, registered.live_id)
+        .deregister(GEAR, registered.live_id, registered.live_lease)
         .await?
         .context("restored instance must be deregistered")?;
     wait_for_change(&mut changes, "remote deregistration", |change| {
@@ -407,7 +424,7 @@ async fn exercise_restarted_replicas(
         "deregistration must remove the stored instance after a state-changing heartbeat"
     );
     let successor = restarted
-        .register(
+        .test_register(
             instance(GEAR, registered.live_id, SERVICE, ReportedState::Serving),
             LIVE_TTL,
             GRACE,
@@ -417,18 +434,76 @@ async fn exercise_restarted_replicas(
         successor.generation > removed.generation,
         "a new registration must advance the generation"
     );
+    verify_successor_is_fenced(&stale_reader, registered, &successor).await
+}
+
+async fn verify_successor_is_fenced(
+    backend: &CacheDirectoryBackend,
+    registered: &RegisteredInstances,
+    successor: &DirectoryRecord,
+) -> anyhow::Result<()> {
+    for state in [ReportedState::Serving, ReportedState::Draining] {
+        ensure!(
+            matches!(
+                backend
+                    .heartbeat(
+                        GEAR,
+                        registered.live_id,
+                        registered.live_lease,
+                        state,
+                        LIVE_TTL,
+                        GRACE
+                    )
+                    .await,
+                Err(DirectoryBackendError::LeaseConflict)
+            ),
+            "a stale replica must not renew or drain a successor generation"
+        );
+    }
     ensure!(
-        stale_reader
-            .heartbeat(
-                GEAR,
-                registered.live_id,
-                ReportedState::Serving,
-                LIVE_TTL,
-                GRACE,
-            )
-            .await?
-            .is_none(),
-        "a stale replica must not renew a successor generation"
+        matches!(
+            backend
+                .deregister(GEAR, registered.live_id, registered.live_lease)
+                .await,
+            Err(DirectoryBackendError::LeaseConflict)
+        ),
+        "a stale deregistration must leave the successor intact"
+    );
+    ensure!(
+        matches!(
+            backend
+                .register(
+                    instance(
+                        GEAR,
+                        registered.live_id,
+                        "stale.Service",
+                        ReportedState::Draining
+                    ),
+                    registered.live_request,
+                    LIVE_TTL,
+                    GRACE,
+                )
+                .await,
+            Err(DirectoryBackendError::LeaseConflict)
+        ),
+        "a replayed initial registration must leave the successor intact"
+    );
+    let snapshot = backend.load_all(GRACE).await?;
+    let unchanged = snapshot
+        .iter()
+        .find(|record| record.instance.instance_id == registered.live_id)
+        .context("stale operations must leave the successor present")?;
+    ensure!(
+        unchanged.owner() == successor.owner()
+            && unchanged.revision == successor.revision
+            && unchanged.lease_expires_at == successor.lease_expires_at
+            && unchanged.instance.reported_state == Some(ReportedState::Serving)
+            && unchanged.instance.grpc_services.contains_key(SERVICE)
+            && !unchanged
+                .instance
+                .grpc_services
+                .contains_key("stale.Service"),
+        "stale mutations must not change successor state, lease, or service ownership"
     );
     Ok(())
 }
@@ -470,7 +545,7 @@ where
     let registered = live.context("two-replica checks")?;
     let visible_until = registered
         .expired_at
-        .checked_add(GRACE)
+        .checked_add(GRACE + CLOSURE_CLOCK_MARGIN)
         .context("expired lease deadline overflow")?;
     if let Ok(remaining) = visible_until.duration_since(SystemTime::now()) {
         tokio::time::sleep(remaining + Duration::from_millis(250)).await;
@@ -488,7 +563,7 @@ where
         };
     let result = tokio::time::timeout(
         PHASE_TIMEOUT,
-        exercise_restarted_replicas(restarted_cache, reader_cache, registered),
+        exercise_restarted_replicas(restarted_cache, reader_cache, &registered),
     )
     .await
     .context("timed out during restart and expiry checks")
@@ -554,7 +629,10 @@ async fn redis_shared_directory() -> anyhow::Result<()> {
         run_backend_contract(|| {
             let url = url.clone();
             async move {
-                let config = serde_json::from_value(serde_json::json!({ "url": url }))?;
+                let config = serde_json::from_value(serde_json::json!({
+                    "url": url,
+                    "value_watch_notifications": true,
+                }))?;
                 let handle = redis_cluster_plugin::RedisClusterPlugin::builder(config)
                     .build_and_start()
                     .await?;
@@ -568,8 +646,35 @@ async fn redis_shared_directory() -> anyhow::Result<()> {
     finish_fixture(result, cleanup)
 }
 
+#[path = "cache_directory_backend/lease_benchmark.rs"]
+mod lease_benchmark;
+
 #[tokio::test]
 async fn k8s_shared_directory() -> anyhow::Result<()> {
+    with_k3s(false, |client_config| {
+        run_backend_contract(move || k8s_plugin(client_config.clone()))
+    })
+    .await
+}
+
+async fn k8s_plugin(client_config: kube::Config) -> anyhow::Result<TestPlugin> {
+    let client = kube::Client::try_from(client_config)?;
+    let config = serde_json::from_value(serde_json::json!({
+        "namespace": "default",
+        "identity": format!("directory-{}", Uuid::new_v4().simple()),
+    }))?;
+    let handle = k8s_cluster_plugin::K8sCachePlugin::builder(config)
+        .with_client(client)
+        .build_and_start()
+        .await?;
+    Ok((handle.cache(), StoragePluginHandle::K8s(handle)))
+}
+
+async fn with_k3s<F, Fut>(diagnostics: bool, run: F) -> anyhow::Result<()>
+where
+    F: FnOnce(kube::Config) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
     use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
     use kube::api::{Api, PostParams};
     use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -578,6 +683,9 @@ async fn k8s_shared_directory() -> anyhow::Result<()> {
     use testcontainers_modules::k3s::KUBE_SECURE_PORT;
 
     let kubeconfig_dir = tempfile::tempdir().context("create k3s kubeconfig directory")?;
+    if diagnostics {
+        lease_benchmark::configure_api_audit(kubeconfig_dir.path())?;
+    }
     let container = test_containers::k3s(kubeconfig_dir.path())
         .start()
         .await
@@ -610,24 +718,12 @@ async fn k8s_shared_directory() -> anyhow::Result<()> {
         )
         .await
         .context("timed out waiting for cache CRD")??;
-        run_backend_contract(|| {
-            let client_config = client_config.clone();
-            async move {
-                let client = Client::try_from(client_config)?;
-                let config = serde_json::from_value(serde_json::json!({
-                    "namespace": "default",
-                    "identity": format!("directory-{}", Uuid::new_v4().simple()),
-                }))?;
-                let handle = k8s_cluster_plugin::K8sCachePlugin::builder(config)
-                    .with_client(client)
-                    .build_and_start()
-                    .await?;
-                Ok((handle.cache(), StoragePluginHandle::K8s(handle)))
-            }
-        })
-        .await
+        run(client_config).await
     }
     .await;
+    if diagnostics {
+        lease_benchmark::print_k3s_diagnostics(kubeconfig_dir.path(), &container).await;
+    }
     let cleanup = container.rm().await.context("remove k3s container");
     finish_fixture(result, cleanup)
 }

@@ -173,3 +173,30 @@ after rotating credentials.
 Database connections use the standard toolkit connection fields above; the chart has
 no chart-specific database values. Local YAML examples under `config/` continue to use
 SQLite.
+
+## Helm Directory storage
+
+The PostgreSQL and MySQL presets configure Types Registry. The Directory uses
+memory by default with the standard release image.
+
+For a shared PostgreSQL Directory, build and publish a Flight Control image
+with the `service-discovery-storage-postgres` Cargo feature in addition to the
+features needed by your deployment. Create Secret
+`flight-control-directory-postgres` with key `DIRECTORY_DATABASE_URL` containing
+the PostgreSQL connection string for the Directory's dedicated credentials.
+Set the schema in `values-directory-postgres.yaml` to match your provisioned
+store. See the [Directory store isolation guidance](../../gears/system/service-discovery/README.md#isolate-the-directorys-store).
+
+For example, to use PostgreSQL for both the Directory and Types Registry:
+
+```bash
+chart=apps/cf-gears-flight-control/deploy/helm/flight-control
+helm install flight-control "$chart" \
+  -f "$chart/values-postgres.yaml" \
+  -f "$chart/values-directory-postgres.yaml" \
+  --set image.registry=registry.example.com \
+  --set image.repository=platform/flight-control \
+  --set-string image.tag=directory-postgres
+```
+
+Omit `values-postgres.yaml` if Types Registry should keep its SQLite default.

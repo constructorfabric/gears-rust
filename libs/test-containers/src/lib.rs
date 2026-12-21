@@ -32,9 +32,9 @@
 //! | `GEARS_TEST_CLICKHOUSE_TAG` | [`CLICKHOUSE_TAG`] |
 //! | `GEARS_TEST_REDIS_TAG` | [`REDIS_TAG`] |
 //! | `GEARS_TEST_KAFKA_TAG` | [`KAFKA_TAG`] |
+//! | `GEARS_TEST_K3S_TAG` | [`K3S_TAG`] |
 //! | `GEARS_TEST_VAULT_IMAGE` | [`VAULT_IMAGE`] |
 //! | `GEARS_TEST_VAULT_TAG` | [`VAULT_TAG`] |
-//! | `GEARS_TEST_K3S_TAG` | [`K3S_TAG`] |
 //!
 //! An unset *or empty* variable means "use the constant". For k3s, the
 //! deprecated `K8S_PLUGIN_K3S_TAG` is still honored when `GEARS_TEST_K3S_TAG`
@@ -150,7 +150,7 @@ pub const KAFKA_TAG: &str = "4.3.1";
 /// `PUT` on a custom resource deleted since the read answers `404` rather than
 /// `409`, and the k8s cluster plugin's suite covers that path. Run against a
 /// 1.33 or older tag through [`ENV_K3S_TAG`] for the `409` path.
-pub const K3S_TAG: &str = "v1.37.1-k3s1";
+pub const K3S_TAG: &str = "v1.37.4-k3s1";
 
 /// Repository of the `netshoot` image: `tc` for the benchmarks that add
 /// round-trip time to a database container (`netem`, run with `NET_ADMIN`
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(CLICKHOUSE_TAG, "25.6");
         assert_eq!(REDIS_TAG, "8.12-alpine");
         assert_eq!(KAFKA_TAG, "4.3.1");
-        assert_eq!(K3S_TAG, "v1.37.1-k3s1");
+        assert_eq!(K3S_TAG, "v1.37.4-k3s1");
         assert_eq!(NETSHOOT_IMAGE, "nicolaka/netshoot");
         assert_eq!(
             NETSHOOT_TAG,
@@ -626,10 +626,10 @@ mod tests {
         assert_eq!(ENV_CLICKHOUSE_TAG, "GEARS_TEST_CLICKHOUSE_TAG");
         assert_eq!(ENV_REDIS_TAG, "GEARS_TEST_REDIS_TAG");
         assert_eq!(ENV_KAFKA_TAG, "GEARS_TEST_KAFKA_TAG");
-        assert_eq!(ENV_VAULT_IMAGE, "GEARS_TEST_VAULT_IMAGE");
-        assert_eq!(ENV_VAULT_TAG, "GEARS_TEST_VAULT_TAG");
         assert_eq!(ENV_K3S_TAG, "GEARS_TEST_K3S_TAG");
         assert_eq!(ENV_K3S_TAG_LEGACY, "K8S_PLUGIN_K3S_TAG");
+        assert_eq!(ENV_VAULT_IMAGE, "GEARS_TEST_VAULT_IMAGE");
+        assert_eq!(ENV_VAULT_TAG, "GEARS_TEST_VAULT_TAG");
         assert_eq!(ENV_GRAPH_LANE_REQUIRED, "GEARS_TEST_PG_GRAPH_REQUIRED");
     }
 
@@ -654,9 +654,9 @@ mod tests {
             (ENV_CLICKHOUSE_TAG, clickhouse_tag, CLICKHOUSE_TAG),
             (ENV_REDIS_TAG, redis_tag, REDIS_TAG),
             (ENV_KAFKA_TAG, kafka_tag, KAFKA_TAG),
+            (ENV_K3S_TAG, k3s_tag, K3S_TAG),
             (ENV_VAULT_IMAGE, vault_image, VAULT_IMAGE),
             (ENV_VAULT_TAG, vault_tag, VAULT_TAG),
-            (ENV_K3S_TAG, k3s_tag, K3S_TAG),
         ];
         // The legacy k3s variable would otherwise leak into the "unset" case.
         temp_env::with_var(ENV_K3S_TAG_LEGACY, None::<&str>, || {

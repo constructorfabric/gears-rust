@@ -51,12 +51,7 @@ pub async fn license_validation_middleware(
     next: Next,
 ) -> Response {
     let method = req.method().clone();
-    let path = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or_else(|| req.uri().path().to_owned(), |p| p.as_str().to_owned());
-
-    let path = common::resolve_path(&req, path.as_str());
+    let path = common::policy_path(&req);
 
     let Some(required) = map.get(&method, &path) else {
         return next.run(req).await;
