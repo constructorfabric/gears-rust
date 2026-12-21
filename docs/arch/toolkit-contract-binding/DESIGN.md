@@ -1521,7 +1521,8 @@ that closed the questions this section used to list. In summary: code-first with
 a committed `.proto` regenerated from the contract IR (`toolkit-contract-protogen`,
 pinned by `proto.lock.toml`); `tonic` for the transport; server-streaming only;
 and REST and gRPC projections do coexist on one base trait — the `api-contracts`
-example ships both.
+example ships both. Which scenarios use gRPC, and with which auth plane, is listed in
+[toolkit-oop DESIGN § 3.11](../toolkit-oop/DESIGN.md#311-transport-per-scenario).
 
 Since then the gRPC projection also generates the consumer side: a
 `<Contract>GrpcResolvingClient` that `#[toolkit::consumes(.., transport = grpc)]`

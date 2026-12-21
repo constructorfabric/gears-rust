@@ -404,7 +404,7 @@ let user = users.get_user(ctx.clone(), id).await?;
 ```
 
 If `users-info` later runs in its own process, this code is unchanged — configuration
-decides whether `ClientHub` returns the local adapter or a gRPC client.
+decides whether `ClientHub` returns the local adapter or a generated REST client.
 
 ## Where to go next
 
@@ -413,7 +413,7 @@ decides whether `ClientHub` returns the local adapter or a gRPC client.
   <LinkCard title="Add authorization" href="../add-authorization/" description="The PolicyEnforcer → AccessScope flow in depth." />
   <LinkCard title="Add a database" href="../add-a-database/" description="SecureConn, Scopable, transactions, and migrations." />
   <LinkCard title="Add pagination and filtering" href="../add-pagination-odata/" description="OData $filter / $orderby / $select and cursor pages." />
-  <LinkCard title="Run a gear out-of-process" href="../out-of-process/" description="Expose the same SDK over gRPC, selected by config." />
+  <LinkCard title="Run a gear out-of-process" href="../out-of-process/" description="Run the gear as its own process; consumers call the same SDK over REST." />
 </CardGrid>
 
 The full `users-info` example adds City and Address entities, streaming sub-clients, and

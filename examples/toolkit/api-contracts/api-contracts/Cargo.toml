@@ -87,6 +87,8 @@ static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+# The gRPC identity tests use a shared secret for the hub layer.
+secrecy = { workspace = true }
 http-body = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 tower = { workspace = true, features = ["util"] }

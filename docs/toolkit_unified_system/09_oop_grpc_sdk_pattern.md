@@ -4,6 +4,8 @@ ToolKit can run a gear as a separate process. Calls between processes use REST b
 
 **Design references:** [toolkit-oop DESIGN](../arch/toolkit-oop/DESIGN.md) · [ADR-0001 deployment profiles](../arch/toolkit-oop/ADR/0001-cpt-cf-adr-deployment-profiles.md) · [ADR-0005 eventual readiness](../arch/toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md) · [ADR-0008 two-plane auth](../arch/toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md) · [toolkit-contract-binding DESIGN](../arch/toolkit-contract-binding/DESIGN.md) · [binding ADR-0004 consumer wiring](../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) · [binding ADR-0008 gRPC projection](../arch/toolkit-contract-binding/ADR/0008-cpt-cf-binding-adr-grpc-projection.md) · [binding ADR-0009 client circuit breaker](../arch/toolkit-contract-binding/ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md)
 
+See [Transport per Scenario](../arch/toolkit-oop/DESIGN.md#311-transport-per-scenario) for the supported transport and credential on each hop. Use REST for tenant calls between nodes in 1.0. The tenant gRPC example below runs on one host.
+
 ## Core invariants
 
 - **Rule**: For OoP gears, use the SDK pattern with a single `*-sdk` crate containing API trait, types, gRPC client, and wiring helpers.
@@ -190,17 +192,24 @@ under the generated name, so grpc-hub publishes it in the directory under that n
 ```rust
 #[async_trait]
 impl GrpcServiceCapability for PaymentsGear {
-    async fn get_grpc_services(&self, _ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
-        let svc = Arc::clone(&self.service);
+    async fn get_grpc_services(&self, ctx: &GearCtx) -> anyhow::Result<Vec<RegisterGrpcServiceFn>> {
+        let authn = ctx.client_hub().get::<dyn AuthNResolverApi>()?;
+        let server = PaymentApiGrpcService::new(Arc::clone(&self.service))
+            .with_authenticator(DynBearerAuthenticator::new(
+                AuthNResolverBearerAuthenticator::new(authn),
+            ))
+            .into_server();
         Ok(vec![RegisterGrpcServiceFn {
             service_name: payments_sdk::PAYMENT_API_GRPC_SERVICE,
             register: Box::new(move |routes| {
-                routes.add_service(PaymentApiGrpcService::new(Arc::clone(&svc)).into_server()); // hand-written
+                routes.add_service(server.clone());
             }),
         }])
     }
 }
 ```
+
+Declare `#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]` on the application gear and configure a trusted resolver. The example uses its client after consumer wiring.
 
 The provider's process must run grpc-hub with an address the directory can register: a routable
 `listen_addr`, or an `advertise_addr` when `listen_addr` is unspecified (`0.0.0.0`); otherwise the consumer's readiness probe never finds the service and logs a hint after about
@@ -208,7 +217,7 @@ ten rounds.
 
 For a tenant-plane contract (methods take `SecurityContext`) the client sends only the caller's bearer, and grpc-hub does not authenticate it:
 
-- set `internal_auth_enforcement: permissive` on a hub that has `internal_auth`, or it refuses every call;
+- the default `required` hub with `internal_auth` rejects bearer-only calls unless the method is explicitly exempt. The isolated loopback example uses `internal_auth_enforcement: permissive`;
 - `permissive` applies to every service on the process's one hub (a call without an internal token reaches platform-plane services too; a present but invalid token is still refused), so serve only tenant-plane services there and keep platform-plane services (cluster, the directory) in processes whose hub is `required`;
 - authenticate the bearer in the server, for example with the in-process `AuthNResolverApi` wrapped in `AuthNResolverBearerAuthenticator`.
 
@@ -229,7 +238,7 @@ for development only. The gRPC client has no TLS yet, so the bearer would also c
 text. A tenant-plane gRPC service is therefore reachable only from the same host.
 
 The `api-contracts` example (`api-contracts/src/grpc_gear.rs`, `config/oop-api-contracts.yaml`) runs this
-setup in the OoP E2E suite.
+setup in the OoP E2E suite. The `grpc_oop_identity` integration test checks missing credentials, invalid tokens and forged `x-secctx-bin` metadata.
 
 ### Consumer
 
@@ -356,7 +365,8 @@ and, for the generated-contract variant, [Provider](#provider) above.
 
 ## Quick checklist
 
-- [ ] Prefer `#[toolkit::grpc_contract]` + `#[toolkit::consumes(..., transport = grpc)]`; write the client by hand only when the macros cannot express it.
+- [ ] For REST, declare a contract and REST projection in the SDK. Configure `oop_http` and authenticate tenant requests on every hop.
+- [ ] For supported gRPC scenarios, prefer `#[toolkit::grpc_contract]` + `#[toolkit::consumes(..., transport = grpc)]`; write the client by hand only when the macros cannot express it.
 - [ ] Create a `*-sdk` crate with the API trait, types and the client.
 - [ ] Implement the gRPC server in the gear crate and expose it with `capabilities = [grpc]` + `GrpcServiceCapability`.
 - [ ] Hand-written clients: connect with `toolkit_transport_grpc::client` utilities and `GrpcClientConfig`; attach only the caller's bearer with `attach_bearer`, never the `SecurityContext` with `attach_secctx`.
