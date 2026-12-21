@@ -209,13 +209,13 @@ impl OneStepPath {
                 let named = value.get(spec.kind().key);
                 let held = current.facts.iter().find(|fact| {
                     fact.category == spec.category
-                        && fact.owner == owner_key
                         && (spec.kind().single
-                            || named.is_some_and(|named| {
-                                fact.value
-                                    .get(spec.kind().key)
-                                    .is_some_and(|held| same_name(held, named))
-                            }))
+                            || (fact.owner == owner_key
+                                && named.is_some_and(|named| {
+                                    fact.value
+                                        .get(spec.kind().key)
+                                        .is_some_and(|held| same_name(held, named))
+                                })))
                 });
                 Ok(match held {
                     Some(held) => Built::Skipped(Held(held.node_key.clone())),
