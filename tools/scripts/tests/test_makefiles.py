@@ -328,6 +328,33 @@ class LibraryConsumerTests(unittest.TestCase):
         for word in REPOSITORY_ONLY + ("cf-gears-",):
             self.assertNotIn(word, result.stdout)
 
+    @unittest.skipIf(os.name == "nt", "uses a POSIX cargo stub")
+    def test_scoped_test_requires_packages_before_running_nextest(self):
+        cargo = self.project / "cargo"
+        cargo.write_text("""#!/bin/sh
+case "$*" in
+    "gears ls packages "*--include-rdeps*) echo "$PACKAGES" ;;
+    "nextest run "*) echo "$*" > nextest.args ;;
+    *) exit 2 ;;
+esac
+""", encoding="utf-8")
+        cargo.chmod(0o755)
+        (self.project / "cargo-nextest").symlink_to(cargo)
+        env = clean_env()
+        env["PATH"] = str(self.project) + os.pathsep + env.get("PATH", "")
+        args = self.project / "nextest.args"
+
+        env["PACKAGES"] = ""
+        missing = self.make("test", "GEAR=missing", "CI_PREINSTALLED_TOOLS=nextest", env=env)
+        self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+        self.assertIn("GEAR=missing: no package", missing.stderr)
+        self.assertFalse(args.exists())
+
+        env["PACKAGES"] = "-p my-gear -p dependent"
+        found = self.make("test", "GEAR=my-gear", "CI_PREINSTALLED_TOOLS=nextest", env=env)
+        self.assertEqual(found.returncode, 0, found.stdout + found.stderr)
+        self.assertIn("nextest run -p my-gear -p dependent", args.read_text(encoding="utf-8"))
+
     def test_nextest_run_saves_reports_without_an_enrich_script(self):
         result = self.make("-n", "project-lane", "JUNIT_DIR=reports")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
