@@ -153,6 +153,13 @@ uninstall-hooks:
 setup: .setup-stamp py-env install-hooks
 	$(call print_target_banner)
 
+ifeq ($(shell uname -s),Darwin)
+BREW_OPENSSL_PREFIX := $(shell brew --prefix openssl@3 2>/dev/null)
+ifneq ($(wildcard $(BREW_OPENSSL_PREFIX)/lib/pkgconfig/openssl.pc),)
+.setup-stamp: export PKG_CONFIG_PATH := $(if $(PKG_CONFIG_PATH),$(PKG_CONFIG_PATH):,)$(BREW_OPENSSL_PREFIX)/lib/pkgconfig
+endif
+endif
+
 # Re-run setup when a makefile changes (prerequisites are set at the end of this file),
 # so developers who already have .setup-stamp pick up newly-added tools.
 .setup-stamp:
@@ -160,26 +167,7 @@ setup: .setup-stamp py-env install-hooks
 	@echo "Installing required development tools..."
 	rustup component add clippy
 	cargo install lychee
-	@if [ "$$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then \
-		openssl_prefix="$$(brew --prefix openssl@3 2>/dev/null || true)"; \
-		if [ -f "$$openssl_prefix/lib/pkgconfig/openssl.pc" ]; then \
-			export PKG_CONFIG_PATH="$$openssl_prefix/lib/pkgconfig$${PKG_CONFIG_PATH:+:$$PKG_CONFIG_PATH}"; \
-		fi; \
-	fi; \
-	openssl_env_configured=0; \
-	if [ -n "$${OPENSSL_DIR:-}" ]; then openssl_env_configured=1; fi; \
-	if [ -n "$${OPENSSL_INCLUDE_DIR:-}" ] && [ -n "$${OPENSSL_LIB_DIR:-}" ]; then openssl_env_configured=1; fi; \
-	if [ "$$openssl_env_configured" -eq 0 ] && ! pkg-config --exists openssl 2>/dev/null; then \
-		echo "ERROR: cargo-geiger requires OpenSSL development files, but pkg-config cannot find openssl."; \
-		case "$$(uname -s)" in \
-			Darwin) echo "Install them with: brew install openssl@3 pkg-config" ;; \
-			Linux) echo "On Debian/Ubuntu install them with: sudo apt-get install pkg-config libssl-dev" ;; \
-			*) echo "Install pkg-config and your platform's OpenSSL development package." ;; \
-		esac; \
-		echo "Alternatively, set OPENSSL_DIR to an existing OpenSSL installation."; \
-		echo "Then rerun: make setup"; \
-		exit 1; \
-	fi; \
+	@sh tools/scripts/check_openssl.sh
 	cargo install cargo-geiger
 	cargo install cargo-deny
 	cargo install --locked cargo-gears@$(CARGO_GEARS_VERSION)
