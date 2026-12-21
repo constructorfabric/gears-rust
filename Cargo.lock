@@ -4246,6 +4246,7 @@ dependencies = [
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
+ "futures",
  "http",
  "http-body-util",
  "inventory",

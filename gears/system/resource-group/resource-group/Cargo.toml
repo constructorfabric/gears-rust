@@ -61,6 +61,10 @@ uuid = { workspace = true }
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 
+# Membership-guard dispatch: per-guard timeouts and panic containment
+tokio = { workspace = true, features = ["time"] }
+futures = { workspace = true }
+
 # Error handling
 thiserror = { workspace = true }
 
@@ -84,7 +88,7 @@ toolkit-macros = { workspace = true }
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 # "test-support" enables `connect_db_with_metric_callback` and
