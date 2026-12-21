@@ -12,7 +12,7 @@
 use super::test_common as common;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMete
 use sea_orm::{ConnectionTrait, DatabaseExecutor, DbBackend, Statement};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use toolkit_taskward::{WorkerAction as _, WorkerBuilder};
+use toolkit_taskward::{Directive, WorkerAction as _, WorkerBuilder, WorkerListener};
 
 use super::metrics::names::{
     BATCH_SIZE, DEAD_LETTERED, DEAD_LETTERS, DELIVERY_LAG, ENQUEUED, HANDLED, HANDLER_DURATION,
@@ -54,6 +54,10 @@ const GAUGES: [&str; 6] = [
 ];
 
 const PREFIX: &str = "toolkit_outbox";
+
+/// Hang guard for joining a worker the test has cancelled: a stopped worker
+/// returns within its stop grace, so reaching this bound is a bug.
+const JOIN_BOUND: Duration = Duration::from_secs(10);
 
 // ======================================================================
 // Reading the metrics back
@@ -1705,9 +1709,32 @@ async fn no_provider_no_queries(db: TestDb) {
     handle.stop().await;
 }
 
+/// Counts the sequencer passes that end in the error arm for one partition.
+/// With the outgoing table renamed away every pass on that partition ends
+/// there, and the arm answers `Proceed` with no rows claimed; the other
+/// `Proceed` with no rows, a lock-contention retry, cannot occur with one
+/// sequencer and no other writer.
+struct FailedSequencerPasses {
+    partition_id: i64,
+    passes: Arc<AtomicU64>,
+}
+
+impl WorkerListener<SequencerReport> for FailedSequencerPasses {
+    fn on_complete(&self, _duration: Duration, directive: &Directive<SequencerReport>) {
+        if let Directive::Proceed(report) = directive
+            && report.partition_id == self.partition_id
+            && report.rows_claimed == 0
+        {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The failures a worker absorbs itself are counted once each: the
 /// sequencer's partition errors, the reconciler's failed discovery, and the
-/// partitions a vacuum pass fails to drain.
+/// partitions a vacuum pass fails to drain. The sequencer retries a failed
+/// partition after its cooldown, so its errors are compared with the failed
+/// passes the test itself counts, not with a fixed number.
 async fn absorbed_worker_errors(db: TestDb) {
     let recorder = Recorder::new();
     let outbox = sampled_outbox(&db, &recorder, &[("w", 2)]).await;
@@ -1739,8 +1766,14 @@ async fn absorbed_worker_errors(db: TestDb) {
         db.db.clone(),
         Arc::clone(&prioritizer),
     );
-    let builder = WorkerBuilder::<SequencerReport>::new("sequencer", cancel.clone())
-        .notifier(prioritizer.notifier());
+    let sequencer_cancel = cancel.child_token();
+    let failed_passes = Arc::new(AtomicU64::new(0));
+    let builder = WorkerBuilder::<SequencerReport>::new("sequencer", sequencer_cancel.clone())
+        .notifier(prioritizer.notifier())
+        .listener(FailedSequencerPasses {
+            partition_id: a,
+            passes: Arc::clone(&failed_passes),
+        });
     let worker = outbox
         .metrics()
         .listen(builder, Worker::Sequencer)
@@ -1752,8 +1785,16 @@ async fn absorbed_worker_errors(db: TestDb) {
     recorder
         .wait_for(Duration::from_secs(10), |s| errors(s, "sequencer") >= 1)
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(errors(&recorder.read(), "sequencer"), 1);
+    // Stop the worker first: with no pass running, the failed passes and the
+    // counted errors are final and can be compared.
+    sequencer_cancel.cancel();
+    tokio::time::timeout(JOIN_BOUND, sequencing)
+        .await
+        .expect("the sequencer stops")
+        .unwrap();
+    let passes = failed_passes.load(Ordering::SeqCst);
+    assert!(passes >= 1);
+    assert_eq!(errors(&recorder.read(), "sequencer"), passes);
     db.exec(&rename("outgoing", "_away", "")).await;
 
     // The reconciler counts a failed discovery itself.
@@ -1801,7 +1842,6 @@ async fn absorbed_worker_errors(db: TestDb) {
         assert_eq!(errors(&s, worker), 0, "{worker}");
     }
     cancel.cancel();
-    sequencing.await.unwrap();
     vacuuming.await.unwrap();
 }
 

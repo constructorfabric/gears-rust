@@ -3080,7 +3080,7 @@ Rust API; REST contracts and dependency versions are unchanged.
 - [ ] `make ci`, gear tests on three backends, SDK feature builds and `make e2e-local` green; human review. The local handoff and bounded legacy/new coexistence remain as P28/P29 specify; final deployment still waits for Checkpoint 9
   - Local run (2026-12-15, macOS 27, Docker Desktop with 8 GB), base `c1f498398`: fmt, clippy (with `cargo hack --each-feature`), deny, test-macros, test-db on sqlite/pg/pgq/mysql, lychee, gts-docs and dylint pass; SDK `cargo hack check --feature-powerset --all-targets` passes; `make e2e-local` 904 passed, 35 skipped, 8 xfailed; integration lanes users-info, usage-collector pg/ch and oagw-db/oagw-cluster pass.
   - Host-only failures, outside this task: `rustls-corecrypto-provider` FIPS tests (macOS 27 is not in `SUPPORTED_OE_MACOS_MAJOR`) and six `event-broker-cli` tests. One compares the token file's path (`/var` vs `/private/var`); five lose the journal, which the CLI keeps under `dirs::data_local_dir()` (`src/context/resolve.rs`), on macOS `~/Library/Application Support`, while the tests set `XDG_DATA_HOME`. Types-registry lane 51/52: `discovery_filters_behave_on_mysql` fails when Docker OOM-kills MySQL containers (exit 137) under the parallel lane, and passes alone (3/3).
-  - Still open: a green run on CI and human review. Main CI also flakes on `delivery_behaves_on_sqlite_control` (outbox delivery deadline, `types-registry/tests/common/mod.rs:167`) in 3 of its last 5 failed runs
+  - Still open: a green run on CI and human review. Main CI also flakes on `delivery_behaves_on_sqlite_control` (outbox delivery deadline, `types-registry/tests/it/common/mod.rs:175`) in 3 of its last 5 failed runs
 
 ---
 
