@@ -6,7 +6,7 @@
 //! `tenant_id` + `user_type` attributes on the client's service-account
 //! user instead of installing per-client protocol mappers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use account_management_sdk::idp_service_account::{
@@ -15,6 +15,7 @@ use account_management_sdk::idp_service_account::{
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use secrecy::SecretString;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
@@ -37,16 +38,16 @@ use crate::domain::ports::purge::TenantAccountPurgeHook;
 /// Prefix of the Keycloak `clientId` of every service-account client created by this plugin.
 pub const SP_CLIENT_ID_PREFIX: &str = "svc";
 const NAME_MAX_LEN: usize = 40;
-/// Page size for the owned-client walk in [`ServiceAccountFacade::list_owned_reps`].
-///
-/// Sized well above any realistic `per_tenant_quota` so the common case is a
-/// single round trip, while still bounding one response body. It is NOT a
-/// result cap — the walk pages to exhaustion.
+/// Page size of the client and user searches, see
+/// [`ServiceAccountFacade::search_page`]. It bounds one response body and is
+/// NOT a result cap — the walks page to exhaustion.
 const SA_LIST_PAGE_SIZE: usize = 100;
+/// How often [`ServiceAccountFacade::purge_tenant_accounts_impl`] searches for
+/// clients to delete before it gives up. Two passes are normal: one that
+/// deletes and one that finds nothing.
+const SA_PURGE_MAX_PASSES: usize = 10;
 /// Prefix Keycloak puts before the client id to name a service-account user.
 const KC_SA_USERNAME_PREFIX: &str = "service-account-";
-/// Page size for the user search in [`ServiceAccountFacade::search_subjects`].
-const SA_USER_PAGE_SIZE: usize = 100;
 /// How many accounts that the user search did not settle are read at a time.
 const SA_SUBJECT_READ_CONCURRENCY: usize = 4;
 const SA_TENANT_ID_ATTR: &str = "tenant_id";
@@ -416,6 +417,37 @@ impl ServiceAccountFacade {
         Ok(resolved)
     }
 
+    /// One page of a Keycloak admin search; `url` carries the query without
+    /// the paging. Only an EMPTY page means that there are no more rows.
+    ///
+    /// Keycloak selects the rows of a page first and loads them afterwards. A
+    /// row that is deleted in between is left out, so a page can be shorter
+    /// than [`SA_LIST_PAGE_SIZE`] although more rows follow.
+    ///
+    /// Advance `first` by the number of rows received, not by the page size:
+    /// the rows behind a deleted one move up by one. Should a left-out row
+    /// still count, the next page overlaps this one instead of skipping a row,
+    /// so a walk must expect to see a row twice.
+    async fn search_page<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        path_template: &'static str,
+        first: usize,
+    ) -> Result<Vec<T>, PluginError> {
+        let url = format!("{url}&first={first}&max={SA_LIST_PAGE_SIZE}");
+        self.kc_factory
+            .with_reactive_401_bootstrap(|bootstrap| {
+                let url = url.clone();
+                async move {
+                    let (status, body) = bootstrap
+                        .raw_request("GET", &url, None, path_template)
+                        .await?;
+                    kc_json("GET", path_template, status, &body)
+                }
+            })
+            .await
+    }
+
     /// Prefix query + ownership filter — the tenant's owned SP clients.
     /// Shared by quota / list / purge so the filter cannot drift.
     ///
@@ -425,52 +457,45 @@ impl ServiceAccountFacade {
     /// under-count and let a tenant exceed its cap, `list` would hide
     /// accounts, and — worst — the tenant-deprovision purge would leave live
     /// `client_credentials` credentials behind a torn-down tenant with no
-    /// error raised. Walking to exhaustion is what makes "every owned client"
-    /// literally true.
+    /// error raised.
+    ///
+    /// # What a caller can rely on
+    ///
+    /// No client is returned twice, and a walk during which no client of the
+    /// tenant is deleted returns every one. Offset paging cannot promise more:
+    /// a client deleted on a page that was already read moves the later rows
+    /// up, and one row per deletion can be missed. The next walk sees it. The
+    /// listing and the best-effort quota live with that; the purge does not,
+    /// see [`Self::purge_tenant_accounts_impl`].
     async fn list_owned_reps(&self, tenant_id: Uuid) -> Result<Vec<SaClientRep>, PluginError> {
         let prefix = format!("{SP_CLIENT_ID_PREFIX}-{tenant_id}-");
+        // `search=true` is KC's INFIX match, not exact-prefix — it widens
+        // the result set rather than narrowing it. Ownership is enforced
+        // client-side below via `starts_with(prefix)` + `owner_matches`.
+        //
+        // Paging therefore counts SERVER-side rows (pre-filter), which is
+        // why the walk below keys on the raw page length and not on how many
+        // rows survived the filter.
+        let url = format!(
+            "{}/clients?clientId={}&search=true",
+            self.admin_base(),
+            encode_component(&prefix),
+        );
         let mut owned = Vec::new();
+        let mut seen = HashSet::new();
         let mut first = 0usize;
         loop {
-            // `search=true` is KC's INFIX match, not exact-prefix — it widens
-            // the result set rather than narrowing it. Ownership is enforced
-            // client-side below via `starts_with(prefix)` + `owner_matches`.
-            //
-            // Paging therefore counts SERVER-side rows (pre-filter), which is
-            // why the loop termination below keys on the raw page length and
-            // not on how many survived the filter.
-            let url = format!(
-                "{}/clients?clientId={}&search=true&first={first}&max={SA_LIST_PAGE_SIZE}",
-                self.admin_base(),
-                encode_component(&prefix),
-            );
             let page: Vec<SaClientRep> = self
-                .kc_factory
-                .with_reactive_401_bootstrap(|bootstrap| {
-                    let url = url.clone();
-                    async move {
-                        let (status, body) = bootstrap
-                            .raw_request("GET", &url, None, "/admin/realms/{realm}/clients")
-                            .await?;
-                        kc_json("GET", "/admin/realms/{realm}/clients", status, &body)
-                    }
-                })
+                .search_page(&url, "/admin/realms/{realm}/clients", first)
                 .await?;
-            let page_len = page.len();
-            owned.extend(
-                page.into_iter()
-                    .filter(|r| r.client_id.starts_with(&prefix) && owner_matches(r, tenant_id)),
-            );
-            // A short page means the server had nothing more to give. A full
-            // page might be the last one, in which case the next request
-            // returns empty and ends the loop — one extra round trip, versus
-            // silently dropping accounts.
-            if page_len < SA_LIST_PAGE_SIZE {
-                break;
+            if page.is_empty() {
+                return Ok(owned);
             }
-            first += page_len;
+            first += page.len();
+            owned.extend(page.into_iter().filter(|r| {
+                r.client_id.starts_with(&prefix) && owner_matches(r, tenant_id) && seen.insert(r.id)
+            }));
         }
-        Ok(owned)
     }
 
     /// Count `svc-<tenant>-` clients; reject at the configured quota with
@@ -1076,8 +1101,9 @@ impl ServiceAccountFacade {
         let mut subjects = HashMap::with_capacity(wanted.len());
         // `username` is an infix match. `q` keeps out users that other tenants
         // named after this tenant's accounts, which would add pages.
-        let query = format!(
-            "username={}&q={}&max={SA_USER_PAGE_SIZE}",
+        let url = format!(
+            "{}/users?username={}&q={}",
+            self.admin_base(),
             encode_component(&format!(
                 "{KC_SA_USERNAME_PREFIX}{SP_CLIENT_ID_PREFIX}-{tenant_id}-"
             )),
@@ -1085,20 +1111,13 @@ impl ServiceAccountFacade {
         );
         let mut first = 0usize;
         while !wanted.is_empty() {
-            let url = format!("{}/users?{query}&first={first}", self.admin_base());
             let page: Vec<SaUserRep> = self
-                .kc_factory
-                .with_reactive_401_bootstrap(|bootstrap| {
-                    let url = url.clone();
-                    async move {
-                        let (status, body) = bootstrap
-                            .raw_request("GET", &url, None, "/admin/realms/{realm}/users")
-                            .await?;
-                        kc_json("GET", "/admin/realms/{realm}/users", status, &body)
-                    }
-                })
+                .search_page(&url, "/admin/realms/{realm}/users", first)
                 .await?;
-            let page_len = page.len();
+            if page.is_empty() {
+                break;
+            }
+            first += page.len();
             for user in page {
                 if is_service_account_of(&user, tenant_id)
                     && let Ok(subject_id) = user.id.parse()
@@ -1107,10 +1126,6 @@ impl ServiceAccountFacade {
                     subjects.insert(client_uuid, subject_id);
                 }
             }
-            if page_len < SA_USER_PAGE_SIZE {
-                break;
-            }
-            first += page_len;
         }
         Ok(subjects)
     }
@@ -1203,16 +1218,35 @@ impl ServiceAccountFacade {
         }))
     }
 
+    /// Delete the tenant's clients until a whole walk finds none.
+    ///
+    /// One walk is not enough: it can miss a client while others are deleted
+    /// (see [`Self::list_owned_reps`]), for example by a second purge of the
+    /// same tenant, and a missed client is a credential that outlives its
+    /// tenant. If clients are still found after [`SA_PURGE_MAX_PASSES`], the
+    /// outcome is uncertain and the deprovision caller retries.
     async fn purge_tenant_accounts_impl(&self, tenant_id: Uuid) -> Result<usize, PluginError> {
         let mut deleted_count = 0usize;
-        for rep in self.list_owned_reps(tenant_id).await? {
-            match self.delete_client_by_uuid(&rep.client_id, rep.id).await {
-                Ok(()) => deleted_count += 1,
-                Err(PluginError::SaNotFound { .. }) => {}
-                Err(e) => return Err(e),
+        for _ in 0..SA_PURGE_MAX_PASSES {
+            let reps = self.list_owned_reps(tenant_id).await?;
+            if reps.is_empty() {
+                return Ok(deleted_count);
+            }
+            for rep in reps {
+                match self.delete_client_by_uuid(&rep.client_id, rep.id).await {
+                    Ok(()) => deleted_count += 1,
+                    Err(PluginError::SaNotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
-        Ok(deleted_count)
+        Err(PluginError::AmbiguousCreated {
+            stage: AmbiguousStage::KcClientDelete,
+            detail: format!(
+                "tenant {tenant_id}: service-account clients are still found after \
+                 {SA_PURGE_MAX_PASSES} delete passes"
+            ),
+        })
     }
 }
 

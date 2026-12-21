@@ -8,7 +8,7 @@ use secrecy::ExposeSecret as _;
 use serde_json::json;
 use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, method, path, path_regex, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use crate::config::ServiceAccountConfig;
 use crate::domain::credstore::CredStoreReader;
@@ -165,6 +165,107 @@ fn build_facade(server: &MockServer, cfg: ServiceAccountConfig) -> ServiceAccoun
         Arc::new(crate::domain::test_support::NoopMetrics),
     ));
     ServiceAccountFacade::new(cfg, factory, noop_sa_metrics(), noop_failure_metrics())
+}
+
+/// Rows behind a Keycloak admin search, answered by `first` and `max` the way
+/// Keycloak does it: the window is selected first and the rows are loaded
+/// afterwards, so a row that is deleted in between is missing from its page.
+#[derive(Clone, Default)]
+struct Rows(Arc<Mutex<RowsState>>);
+
+#[derive(Default)]
+struct RowsState {
+    rows: Vec<serde_json::Value>,
+    /// Pages answered so far.
+    pages: usize,
+    /// Rows left out of the page that would hold them.
+    left_out: Vec<Uuid>,
+    /// Whether left-out rows still count in the next window. Deleted rows do
+    /// not.
+    still_counted: bool,
+    /// A row deleted just before the page with this number is answered.
+    deleted_before_page: Option<(usize, Uuid)>,
+}
+
+impl Rows {
+    fn new(rows: Vec<serde_json::Value>) -> Self {
+        let state = RowsState {
+            rows,
+            ..RowsState::default()
+        };
+        Self(Arc::new(Mutex::new(state)))
+    }
+
+    fn remove(&self, id: &str) -> bool {
+        let mut state = self.0.lock();
+        let before = state.rows.len();
+        state.rows.retain(|row| row["id"] != id);
+        state.rows.len() < before
+    }
+
+    fn ids(&self) -> Vec<String> {
+        let state = self.0.lock();
+        state.rows.iter().map(row_id).collect()
+    }
+
+    fn pages(&self) -> usize {
+        self.0.lock().pages
+    }
+}
+
+fn row_id(row: &serde_json::Value) -> String {
+    row["id"].as_str().expect("row id").to_owned()
+}
+
+impl Respond for Rows {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let param = |name: &str| -> Option<usize> {
+            let (_, value) = request.url.query_pairs().find(|(key, _)| key == name)?;
+            value.parse().ok()
+        };
+        let (Some(first), Some(max)) = (param("first"), param("max")) else {
+            return ResponseTemplate::new(400).set_body_string("no first or max");
+        };
+        let mut state = self.0.lock();
+        state.pages += 1;
+        if let Some((page, id)) = state.deleted_before_page
+            && page == state.pages
+        {
+            state.rows.retain(|row| row["id"] != id.to_string());
+        }
+        let left_out: Vec<String> = state.left_out.iter().map(Uuid::to_string).collect();
+        let (gone, page): (Vec<_>, Vec<_>) = state
+            .rows
+            .iter()
+            .skip(first)
+            .take(max)
+            .cloned()
+            .partition(|row| left_out.contains(&row_id(row)));
+        if !state.still_counted {
+            state.rows.retain(|row| !gone.contains(row));
+        }
+        ResponseTemplate::new(200).set_body_json(page)
+    }
+}
+
+/// Mount the client search over `clients` and a delete that takes effect.
+async fn mount_clients(server: &MockServer, clients: &Rows) {
+    Mock::given(method("GET"))
+        .and(path("/admin/realms/platform/clients"))
+        .and(query_param("search", "true"))
+        .and(query_param("max", "100"))
+        .respond_with(clients.clone())
+        .mount(server)
+        .await;
+    let clients = clients.clone();
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/admin/realms/platform/clients/.+$"))
+        .respond_with(move |request: &Request| {
+            let id = request.url.path().rsplit('/').next().unwrap_or_default();
+            ResponseTemplate::new(if clients.remove(id) { 204 } else { 404 })
+        })
+        .mount(server)
+        .await;
 }
 
 async fn mount_bootstrap_token(server: &MockServer) {
@@ -330,12 +431,7 @@ async fn create_rejects_when_quota_reached() {
             })
         })
         .collect();
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(existing)))
-        .mount(&server)
-        .await;
+    mount_clients(&server, &Rows::new(existing)).await;
 
     let facade = build_facade(&server, sa_cfg());
     let ctx = build_system_ctx(Uuid::nil());
@@ -1254,27 +1350,25 @@ async fn list_returns_tenant_accounts_with_scopes() {
     let tenant = Uuid::new_v4();
     let prefix = format!("svc-{tenant}-");
 
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
+    mount_client_search(
+        &server,
+        vec![
+            json!({
                 "id": CLIENT_UUID,
                 "clientId": format!("{prefix}metrics"),
                 "enabled": true,
                 "defaultClientScopes": ["mon:metrics:write"],
                 "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
-            },
-            {
+            }),
+            json!({
                 "id": "44444444-4444-4444-4444-444444444444",
                 "clientId": "unrelated-client",
                 "enabled": true,
                 "defaultClientScopes": [],
-            }
-        ])))
-        .mount(&server)
-        .await;
-
+            }),
+        ],
+    )
+    .await;
     mount_user_search(
         &server,
         tenant,
@@ -1320,25 +1414,15 @@ fn sa_user_rep(tenant: Uuid, name: &str, id: impl std::fmt::Display) -> serde_js
 }
 
 async fn mount_client_search(server: &MockServer, clients: Vec<serde_json::Value>) {
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(clients)))
-        .mount(server)
-        .await;
+    mount_clients(server, &Rows::new(clients)).await;
 }
 
-/// First page of the user search for `tenant`, matched on the whole query.
+/// The user search for `tenant`, matched on the whole query.
 async fn mount_user_search(server: &MockServer, tenant: Uuid, users: Vec<serde_json::Value>) {
-    mount_user_page(server, tenant, 0, users).await;
+    mount_users(server, tenant, &Rows::new(users)).await;
 }
 
-async fn mount_user_page(
-    server: &MockServer,
-    tenant: Uuid,
-    first: usize,
-    users: Vec<serde_json::Value>,
-) {
+async fn mount_users(server: &MockServer, tenant: Uuid, users: &Rows) {
     Mock::given(method("GET"))
         .and(path("/admin/realms/platform/users"))
         .and(query_param(
@@ -1346,9 +1430,8 @@ async fn mount_user_page(
             format!("service-account-svc-{tenant}-"),
         ))
         .and(query_param("q", format!("tenant_id:{tenant}")))
-        .and(query_param("first", first.to_string()))
         .and(query_param("max", "100"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+        .respond_with(users.clone())
         .mount(server)
         .await;
 }
@@ -1389,6 +1472,30 @@ fn accounts(count: usize) -> Vec<(String, Uuid, Uuid)> {
         .collect()
 }
 
+fn client_rows(tenant: Uuid, accounts: &[(String, Uuid, Uuid)]) -> Rows {
+    Rows::new(
+        accounts
+            .iter()
+            .map(|(name, client, _)| owned_client_rep(tenant, *client, name))
+            .collect(),
+    )
+}
+
+fn user_reps(tenant: Uuid, accounts: &[(String, Uuid, Uuid)]) -> Vec<serde_json::Value> {
+    accounts
+        .iter()
+        .map(|(name, _, subject)| sa_user_rep(tenant, name, subject))
+        .collect()
+}
+
+/// The listing of `accounts` with every subject reported.
+fn all_settled(accounts: &[(String, Uuid, Uuid)]) -> Vec<(String, Option<Uuid>)> {
+    accounts
+        .iter()
+        .map(|(name, _, subject)| (name.clone(), Some(*subject)))
+        .collect()
+}
+
 async fn list_subjects(server: &MockServer, tenant: Uuid) -> Vec<(String, Option<Uuid>)> {
     build_facade(server, sa_cfg())
         .list_inner(&build_system_ctx(Uuid::nil()), tenant)
@@ -1399,51 +1506,86 @@ async fn list_subjects(server: &MockServer, tenant: Uuid) -> Vec<(String, Option
         .collect()
 }
 
-/// The cost of a listing: one user search per page, and no read per account.
-/// The walk ends when every account is settled, so a last page that is full
-/// is not followed by an empty one.
+/// The cost of a listing: the pages of the client search up to an empty one,
+/// and the pages of the user search until every account is settled. No read
+/// per account.
 #[tokio::test]
 async fn list_reads_subjects_a_page_at_a_time() {
-    for (count, searches) in [(6, 1), (100, 1), (101, 2)] {
+    for (count, client_pages, user_pages) in [(6, 2, 1), (100, 2, 1), (101, 3, 2)] {
         let server = MockServer::start().await;
         mount_bootstrap_token(&server).await;
         let tenant = Uuid::new_v4();
         let accounts = accounts(count);
-        let clients: Vec<_> = accounts
-            .iter()
-            .map(|(name, client, _)| owned_client_rep(tenant, *client, name))
-            .collect();
+        let clients = client_rows(tenant, &accounts);
+        mount_clients(&server, &clients).await;
         // Not the client order: the listing must not follow the user search.
-        let users: Vec<_> = accounts
-            .iter()
-            .rev()
-            .map(|(name, _, subject)| sa_user_rep(tenant, name, subject))
-            .collect();
-        for first in [0, 100] {
-            let page: Vec<_> = clients.iter().skip(first).take(100).cloned().collect();
-            Mock::given(method("GET"))
-                .and(path("/admin/realms/platform/clients"))
-                .and(query_param("first", first.to_string()))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!(page)))
-                .mount(&server)
-                .await;
-            let page = users.iter().skip(first).take(100).cloned().collect();
-            mount_user_page(&server, tenant, first, page).await;
-        }
+        let mut users = user_reps(tenant, &accounts);
+        users.reverse();
+        mount_user_search(&server, tenant, users).await;
 
         let listed = list_subjects(&server, tenant).await;
 
-        let expected: Vec<_> = accounts
-            .into_iter()
-            .map(|(name, _, subject)| (name, Some(subject)))
-            .collect();
-        assert_eq!(listed, expected);
+        assert_eq!(listed, all_settled(&accounts));
+        assert_eq!(clients.pages(), client_pages, "{count} accounts");
         assert_eq!(
             subject_requests(&server).await,
-            (searches, 0),
+            (user_pages, 0),
             "{count} accounts"
         );
     }
+}
+
+/// A page can be short although more rows follow. Whether the left-out row
+/// still counts in the next window or not, no other account may be missed or
+/// listed twice.
+#[tokio::test]
+async fn list_goes_on_after_a_short_page_of_clients() {
+    for still_counted in [false, true] {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let mut accounts = accounts(250);
+        let clients = client_rows(tenant, &accounts);
+        let (_, left_out, _) = accounts.remove(40);
+        clients.0.lock().left_out = vec![left_out];
+        clients.0.lock().still_counted = still_counted;
+        mount_clients(&server, &clients).await;
+        mount_user_search(&server, tenant, user_reps(tenant, &accounts)).await;
+
+        let listed = list_subjects(&server, tenant).await;
+
+        assert_eq!(listed, all_settled(&accounts), "counted: {still_counted}");
+        assert_eq!(clients.pages(), 4, "counted: {still_counted}");
+    }
+}
+
+/// A short page of users must not leave the rest to one read per account.
+#[tokio::test]
+async fn list_goes_on_after_a_short_page_of_users() {
+    let server = MockServer::start().await;
+    mount_bootstrap_token(&server).await;
+    let tenant = Uuid::new_v4();
+    let accounts = accounts(150);
+    mount_clients(&server, &client_rows(tenant, &accounts)).await;
+    let users = Rows::new(user_reps(tenant, &accounts));
+    let (_, client, subject) = accounts[40];
+    users.0.lock().left_out = vec![subject];
+    mount_users(&server, tenant, &users).await;
+    mount_sa_user(
+        &server,
+        client,
+        ResponseTemplate::new(200).set_body_json(json!({"id": subject})),
+    )
+    .await;
+
+    let listed = list_subjects(&server, tenant).await;
+
+    assert_eq!(listed, all_settled(&accounts));
+    assert_eq!(
+        subject_requests(&server).await,
+        (3, 1),
+        "only the left-out account is read on its own"
+    );
 }
 
 /// Every second account is settled by the search; the others are read one by
@@ -1483,7 +1625,7 @@ async fn list_reports_each_subject_in_provider_order() {
         .map(|(name, _, subject)| (name, Some(subject)))
         .collect();
     assert_eq!(listed, expected);
-    assert_eq!(subject_requests(&server).await, (1, 6));
+    assert_eq!(subject_requests(&server).await, (2, 6));
 }
 
 /// A role is granted to the listed subject, so a user found by name counts
@@ -1553,6 +1695,7 @@ async fn list_does_not_trust_a_user_found_by_name_alone() {
         mount_bootstrap_token(&server).await;
         let client = Uuid::new_v4();
         mount_client_search(&server, vec![owned_client_rep(tenant, client, "ci")]).await;
+        let searches = 1 + usize::from(!users.is_empty());
         mount_user_search(&server, tenant, users).await;
         mount_sa_user(
             &server,
@@ -1565,7 +1708,7 @@ async fn list_does_not_trust_a_user_found_by_name_alone() {
 
         let subject: Uuid = SA_USER_UUID.parse().expect("uuid");
         assert_eq!(listed, [("ci".to_owned(), Some(subject))], "{case}");
-        assert_eq!(subject_requests(&server).await, (1, 1), "{case}");
+        assert_eq!(subject_requests(&server).await, (searches, 1), "{case}");
     }
 }
 
@@ -1861,27 +2004,10 @@ async fn quota_and_purge_do_not_read_subjects() {
     let server = MockServer::start().await;
     mount_bootstrap_token(&server).await;
     let tenant = Uuid::new_v4();
-    mount_client_search(
-        &server,
-        (0..10)
-            .map(|i| owned_client_rep(tenant, Uuid::new_v4(), &format!("acct{i}")))
-            .collect(),
-    )
-    .await;
-    Mock::given(method("DELETE"))
-        .and(path_regex(r"^/admin/realms/platform/clients/.+$"))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(10)
-        .mount(&server)
-        .await;
+    mount_clients(&server, &client_rows(tenant, &accounts(10))).await;
 
     let facade = build_facade(&server, sa_cfg());
-    let req =
-        IdpProvisionServiceAccountRequest::new(sa_tenant_ctx(tenant), "one-more".into(), vec![]);
-    let err = facade
-        .create_inner(&build_system_ctx(Uuid::nil()), &req)
-        .await
-        .expect_err("quota must reject");
+    let err = create_one_more(&facade, tenant).await;
     assert!(
         matches!(err, PluginError::SaQuotaExceeded { .. }),
         "{err:?}"
@@ -1893,6 +2019,49 @@ async fn quota_and_purge_do_not_read_subjects() {
 
     assert_eq!(deleted, 10);
     assert_eq!(subject_requests(&server).await, (0, 0));
+}
+
+async fn create_one_more(facade: &ServiceAccountFacade, tenant: Uuid) -> PluginError {
+    let req =
+        IdpProvisionServiceAccountRequest::new(sa_tenant_ctx(tenant), "one-more".into(), vec![]);
+    facade
+        .create_inner(&build_system_ctx(Uuid::nil()), &req)
+        .await
+        .expect_err("create must be refused")
+}
+
+/// 159 of 160 accounts are visible: the quota check must count all of them
+/// over a short page, and none twice when the pages overlap.
+#[tokio::test]
+async fn quota_counts_past_a_short_page_and_nothing_twice() {
+    for still_counted in [false, true] {
+        for (quota, full) in [(159, true), (160, false)] {
+            let server = MockServer::start().await;
+            mount_bootstrap_token(&server).await;
+            let tenant = Uuid::new_v4();
+            let accounts = accounts(160);
+            let clients = client_rows(tenant, &accounts);
+            clients.0.lock().left_out = vec![accounts[40].1];
+            clients.0.lock().still_counted = still_counted;
+            mount_clients(&server, &clients).await;
+            // A create that passes the quota check ends here.
+            Mock::given(method("POST"))
+                .and(path("/admin/realms/platform/clients"))
+                .respond_with(ResponseTemplate::new(409))
+                .mount(&server)
+                .await;
+
+            let mut cfg = sa_cfg();
+            cfg.per_tenant_quota = quota;
+            let err = create_one_more(&build_facade(&server, cfg), tenant).await;
+
+            assert_eq!(
+                matches!(err, PluginError::SaQuotaExceeded { .. }),
+                full,
+                "quota {quota}, counted: {still_counted}: {err:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2019,55 +2188,27 @@ async fn purge_deletes_owned_clients_and_tolerates_races() {
     let server = MockServer::start().await;
     mount_bootstrap_token(&server).await;
     let tenant = Uuid::new_v4();
-    let other = Uuid::new_v4();
-    let prefix = format!("svc-{tenant}-");
-    let owned_a = "55555555-5555-5555-5555-555555555555";
-    let owned_b = "66666666-6666-6666-6666-666666666666";
-    let foreign = "77777777-7777-7777-7777-777777777777";
-
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "id": owned_a,
-                "clientId": format!("{prefix}metrics"),
-                "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
-            },
-            {
-                "id": owned_b,
-                "clientId": format!("{prefix}push"),
-                "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
-            },
-            {
-                // substring noise: prefix matches but owner is foreign
-                "id": foreign,
-                "clientId": format!("{prefix}stray"),
-                "attributes": { "cf.provisioning.tenant_id": [other.to_string()] },
-            },
-        ])))
-        .mount(&server)
-        .await;
-
+    let [owned, raced, foreign] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    // Substring noise: the prefix matches but the owner is foreign.
+    let mut stray = owned_client_rep(tenant, foreign, "stray");
+    stray["attributes"] = json!({ "cf.provisioning.tenant_id": [Uuid::new_v4().to_string()] });
+    let clients = Rows::new(vec![
+        owned_client_rep(tenant, owned, "metrics"),
+        owned_client_rep(tenant, raced, "push"),
+        stray,
+    ]);
+    // A concurrent revoke removes this one first, so the purge gets a 404.
+    let revoked = clients.clone();
     Mock::given(method("DELETE"))
-        .and(path(format!("/admin/realms/platform/clients/{owned_a}")))
-        .respond_with(ResponseTemplate::new(204))
+        .and(path(format!("/admin/realms/platform/clients/{raced}")))
+        .respond_with(move |_: &Request| {
+            revoked.remove(&raced.to_string());
+            ResponseTemplate::new(404)
+        })
         .expect(1)
         .mount(&server)
         .await;
-    // Concurrent revoke already removed this one — tolerated.
-    Mock::given(method("DELETE"))
-        .and(path(format!("/admin/realms/platform/clients/{owned_b}")))
-        .respond_with(ResponseTemplate::new(404))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("DELETE"))
-        .and(path(format!("/admin/realms/platform/clients/{foreign}")))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(0)
-        .mount(&server)
-        .await;
+    mount_clients(&server, &clients).await;
 
     let facade = build_facade(&server, sa_cfg());
     let deleted = facade
@@ -2075,6 +2216,80 @@ async fn purge_deletes_owned_clients_and_tolerates_races() {
         .await
         .expect("purge must succeed");
     assert_eq!(deleted, 1);
+    assert_eq!(clients.ids(), [foreign.to_string()]);
+}
+
+/// A credential must not outlive its tenant because another deletion ran at
+/// the same time: neither behind a short page, nor in a row that moved up past
+/// the walk when a row on an earlier page was deleted.
+#[tokio::test]
+async fn purge_leaves_no_client_behind_while_others_are_deleted() {
+    for still_counted in [false, true] {
+        for deleted_before_page in [1, 2, 3] {
+            let server = MockServer::start().await;
+            mount_bootstrap_token(&server).await;
+            let tenant = Uuid::new_v4();
+            let accounts = accounts(250);
+            let clients = client_rows(tenant, &accounts);
+            {
+                let mut state = clients.0.lock();
+                state.left_out = vec![accounts[40].1];
+                state.still_counted = still_counted;
+                state.deleted_before_page = Some((deleted_before_page, accounts[7].1));
+            }
+            mount_clients(&server, &clients).await;
+
+            build_facade(&server, sa_cfg())
+                .purge_tenant_accounts(tenant)
+                .await
+                .expect("purge must succeed");
+
+            // The left-out row stands for a client that is already gone.
+            let left: Vec<_> = clients
+                .ids()
+                .into_iter()
+                .filter(|id| *id != accounts[40].1.to_string())
+                .collect();
+            assert!(
+                left.is_empty(),
+                "counted: {still_counted}, page {deleted_before_page}: {left:?}"
+            );
+        }
+    }
+}
+
+/// Deletes that never take effect must end in an error the deprovision caller
+/// retries, not in a loop and not in a success.
+#[tokio::test]
+async fn purge_gives_up_when_clients_stay_listed() {
+    for status in [204, 404] {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let clients = client_rows(tenant, &accounts(2));
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        mount_clients(&server, &clients).await;
+
+        let err = build_facade(&server, sa_cfg())
+            .purge_tenant_accounts(tenant)
+            .await
+            .expect_err("clients are left");
+
+        assert!(
+            matches!(
+                err,
+                PluginError::AmbiguousCreated {
+                    stage: AmbiguousStage::KcClientDelete,
+                    ..
+                }
+            ),
+            "kc {status}: {err:?}"
+        );
+        assert_eq!(clients.pages(), 20, "ten passes of two pages");
+    }
 }
 
 /// A KC failure mid-purge propagates so the deprovision caller retries.
@@ -2113,70 +2328,33 @@ async fn purge_propagates_kc_failures() {
 /// silently: the quota gate under-counts, `list` hides accounts, and the
 /// deprovision purge leaves live credentials behind a torn-down tenant.
 ///
-/// The fixture serves a FULL first page (`max` rows) so the walk cannot stop
-/// early, then a partial second page that terminates it.
+/// The fixture serves a FULL first page (`max` rows) and one row more.
 #[tokio::test]
 async fn list_owned_reps_pages_past_the_first_full_page() {
     let server = MockServer::start().await;
     mount_bootstrap_token(&server).await;
     let tenant = Uuid::new_v4();
-    let prefix = format!("svc-{tenant}-");
+    // The production page size plus one, so that a change to it forces a look
+    // at this test.
+    let clients = client_rows(tenant, &accounts(101));
+    mount_clients(&server, &clients).await;
 
-    // Page size is the production constant; keep the fixture keyed to it so
-    // a change to one forces a look at the other.
-    let page_size = 100usize;
-    let first_page: Vec<_> = (0..page_size)
-        .map(|i| {
-            json!({
-                "id": Uuid::new_v4(),
-                "clientId": format!("{prefix}acct{i}"),
-                "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
-            })
-        })
-        .collect();
-    let tail_id = "88888888-8888-8888-8888-888888888888";
-
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .and(query_param("first", "0"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(first_page)))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .and(query_param("first", page_size.to_string()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {
-                "id": tail_id,
-                "clientId": format!("{prefix}tail"),
-                "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
-            },
-        ])))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    // Every listed account must be deletable, including the one that only the
-    // second page reveals — that is the credential a truncating walk strands.
-    Mock::given(method("DELETE"))
-        .and(path_regex(r"^/admin/realms/platform/clients/.+$"))
-        .respond_with(ResponseTemplate::new(204))
-        .mount(&server)
-        .await;
-
-    let facade = build_facade(&server, sa_cfg());
-    let deleted = facade
+    let deleted = build_facade(&server, sa_cfg())
         .purge_tenant_accounts(tenant)
         .await
         .expect("purge must succeed");
+    assert_eq!(deleted, 101, "purge must delete every client");
+    // The purge repeats its walk until a walk finds nothing, so the total
+    // alone passes a walk that stops early. One full walk asks for three
+    // pages (first=0, 100, 101) and the walk that confirms the tenant is empty
+    // asks for one. A walk that stops after a full or a short page asks for
+    // three in all.
     assert_eq!(
-        deleted,
-        page_size + 1,
-        "purge must delete the second page too; a truncating walk would report {page_size}"
+        clients.pages(),
+        4,
+        "the first walk must page past the first full page"
     );
+    assert_eq!(clients.ids(), Vec::<String>::new());
 }
 
 // -----------------------------------------------------------------------
@@ -2307,12 +2485,7 @@ async fn create_quota_reject_emits_failure_sa_create_sa_quota_exceeded() {
         })
         .collect();
 
-    Mock::given(method("GET"))
-        .and(path("/admin/realms/platform/clients"))
-        .and(query_param("search", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!(existing)))
-        .mount(&server)
-        .await;
+    mount_clients(&server, &Rows::new(existing)).await;
 
     let sa_rec = RecordingSpMetrics::new();
     let fail_rec = RecordingFailureMetrics::new();
