@@ -360,6 +360,15 @@ gears:
         # rather than silently shipping a half-wired stack.
         required: true
 
+  # Products needs a database for its registry and transactional outbox.
+  bss-products:
+    database:
+      server: "sqlite_users"
+      file: "bss_products.db"
+      params:
+        # Wait for the write lock when the outbox worker is active.
+        transaction_mode: "immediate"
+
   chat-engine:
     database:
       server: "sqlite_users"

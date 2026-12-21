@@ -126,13 +126,22 @@ class RepositoryMakeTests(unittest.TestCase):
                                *arguments], cwd=self.root, env=clean_env(), text=True, encoding="utf-8",
                               errors="replace", capture_output=True)
 
-    def test_default_run_keeps_orders_without_its_test_policy_plugin(self):
-        # The Orders e2e suite supplies the plugin's mandatory policy. Quickstart does not.
+    def test_default_run_skips_postgres_orders_but_keeps_products(self):
+        # Enabling the test policy feature also pulls Orders back in transitively.
         result = self.make("-n", "run", "GEAR=", "PRESET=",
-                           "EXAMPLE_SERVER_ALL_FEATURES=bss-orders bss-orders-test-authz")
+                           "EXAMPLE_SERVER_ALL_FEATURES=bss-orders bss-orders-test-authz bss-products")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("--features bss-orders ", result.stdout)
-        self.assertNotIn("bss-orders-test-authz", result.stdout)
+        self.assertIn("--features bss-products ", result.stdout)
+        self.assertNotIn("bss-orders", result.stdout)
+
+    def test_only_unscoped_all_checks_quickstart_readiness(self):
+        # Skip the prerequisites so the fixture only needs the Makefiles.
+        for gear in ("", "bss-products"):
+            with self.subTest(gear=gear):
+                result = self.make("-n", "-o", "check", "-o", "test-integration",
+                                   "-o", "e2e-local", "-o", "openapi", "all", f"GEAR={gear}")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("ci.py quickstart-smoke" in result.stdout, not gear)
 
     def test_help_uses_all_files_without_creating_a_virtual_environment(self):
         result = self.make("help")

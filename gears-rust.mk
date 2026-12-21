@@ -97,9 +97,11 @@ SPACE := $(EMPTY) $(EMPTY)
 COMMA := ,
 
 EXAMPLE_SERVER_BIN ?= cf-gears-example-server
-EXAMPLE_SERVER_DEBUG_BINARY ?= target/debug/$(EXAMPLE_SERVER_BIN)
+EXAMPLE_SERVER_DEBUG_BINARY ?= $(or $(CARGO_TARGET_DIR),target)/debug/$(EXAMPLE_SERVER_BIN)
 EXAMPLE_SERVER_MANIFEST ?= apps/cf-gears-example-server/Cargo.toml
-EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default bss-orders-test-authz fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver
+# Orders requires PostgreSQL and a configured Event Broker. The SQLite quickstart
+# cannot host it. The Orders e2e suite selects its own features and supplies both.
+EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default bss-orders bss-orders-test-authz fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver
 EXAMPLE_SERVER_ALL_FEATURES := $(strip $(shell cargo gears ls features --manifest $(EXAMPLE_SERVER_MANIFEST) 2>/dev/null))
 EXAMPLE_SERVER_FEATURES ?= $(subst $(SPACE),$(COMMA),$(filter-out $(EXAMPLE_SERVER_FEATURE_EXCLUDES),$(EXAMPLE_SERVER_ALL_FEATURES)))
 EXAMPLE_SERVER_FEATURE_ARGS ?= $(if $(EXAMPLE_SERVER_FEATURES),--features $(EXAMPLE_SERVER_FEATURES),)
@@ -1556,6 +1558,13 @@ help.RELEASE.text = Build an optimized (release) image instead of a dev build.
 
 .PHONY: all dist check gear-ci ci_test ci_docs build build-debug .cargo-build .split-debug quickstart example run full-make-matrix
 
+## Check that the default make run features start with a fresh quickstart configuration.
+.PHONY: quickstart-smoke
+quickstart-smoke:
+	@test -n "$(EXAMPLE_SERVER_FEATURES)" || (echo "No example server features found. Check cargo gears ls features." >&2; exit 1)
+	cargo build --bin $(EXAMPLE_SERVER_BIN) $(EXAMPLE_SERVER_FEATURE_ARGS)
+	$(PYTHON_BOOTSTRAP) tools/scripts/ci.py quickstart-smoke "$(EXAMPLE_SERVER_DEBUG_BINARY)"
+
 # Start server with quickstart config
 quickstart:
 	$(call print_target_banner)
@@ -1685,6 +1694,10 @@ make-benchmark: py-env
 
 # Run all necessary quality checks and tests using reusable debug artifacts.
 all: check test-integration e2e-local openapi
+ifeq ($(GEAR),)
+	# Run after OpenAPI and e2e because they build the same binary with different features.
+	$(MAKE) quickstart-smoke
+endif
 	$(call print_target_banner)
 	@echo ""
 	@echo "  CONGRATULATIONS! All 'make all' tasks have been completed!"
