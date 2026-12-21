@@ -459,8 +459,8 @@ pub(crate) struct OrderPlacedV1 {
     pub total_cents: i64,
     #[schemars(regex(pattern = r"^[A-Z]{3}$"))]
     pub currency: String,
-    // Present on every event, `null` when unset: the macro's serde neither skips nor
-    // defaults a field; the schema requires it and admits `null`.
+    // Present on every event, `null` when unset: the schema requires the field and admits
+    // `null`. The macro's serde alone would read an absent field as `None`.
     #[schemars(required, extend("type" = ["string", "null"]), length(max = 64))]
     pub coupon_code: Option<String>,
 }
@@ -564,7 +564,8 @@ fn the_worked_example_is_admitted_and_holds_events_to_its_data() {
         )
         .expect("an event within the data contract must validate");
 
-    // The macro's serde requires every field, so the schema refuses an absent one.
+    // `schemars(required)` makes the schema refuse an absent field, even though the
+    // macro's serde would read it as `None`.
     let absent_coupon = store.validate_payload_with(
         OrderPlacedV1::TYPE_ID,
         &stored_event(serde_json::json!({

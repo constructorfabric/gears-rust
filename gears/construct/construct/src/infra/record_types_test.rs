@@ -985,9 +985,7 @@ proptest! {
 /// Every example record, with all its optional payload members present, reads
 /// into its typed envelope and writes back to the same JSON, and passes its
 /// schema, so the Rust types and the generated schemas describe one wire
-/// format. Optional members must be present: `gts-macros` 0.12 reads every
-/// payload member as required and writes an absent one as `null` (see
-/// `construct_sdk::gts`).
+/// format. Optional members must be present: an absent one is written as `null`.
 #[tokio::test]
 async fn every_example_reads_into_its_typed_envelope_and_back() {
     use construct_sdk::gts::{
