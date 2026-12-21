@@ -58,8 +58,8 @@ async fn native_refuses_a_plaintext_host_before_any_connection() {
     assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing may be dialled");
 }
 
-/// A loopback IP literal, a UDS and a named pipe stay plaintext under
-/// `native`; the loopback client really dials. In a FIPS build the default
+/// A loopback IP literal and a UDS stay plaintext under `native`; the
+/// loopback client really dials. In a FIPS build the default
 /// requirement keeps them on TLS: refused before any connection.
 #[tokio::test]
 async fn native_allows_local_plaintext_endpoints() {
@@ -85,22 +85,23 @@ async fn native_allows_local_plaintext_endpoints() {
             );
         }
         Err(err) => {
-            assert!(fips, "plaintext to a loopback literal under native: {err:#}");
+            assert!(
+                fips,
+                "plaintext to a loopback literal under native: {err:#}"
+            );
             assert!(format!("{err:#}").contains("FIPS"), "{err:#}");
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing may be dialled");
         }
     }
-    for endpoint in ["unix:///tmp/gears-hub.sock", r"pipe://\\.\pipe\gears-hub"] {
-        let connector = native.directory_connector(endpoint);
-        assert_eq!(connector.is_err(), fips, "{endpoint}, fips {fips}");
-        if let Ok(connector) = connector {
-            assert!(
-                connector.is_none(),
-                "{endpoint} stays on tonic's own connector"
-            );
-        }
+    let uds = native.directory_connector("unix:///tmp/gears-hub.sock");
+    assert_eq!(uds.is_err(), fips, "fips {fips}: {uds:?}");
+    if let Ok(connector) = uds {
+        assert!(connector.is_none(), "a UDS stays on tonic's own connector");
     }
+    // No client connects to a named pipe: tonic would dial the URI over TCP.
+    let pipe = native.directory_connector(r"pipe://\\.\pipe\gears-hub");
+    assert!(pipe.is_err(), "{pipe:?}");
 }
 
 /// Outside `native`, a plaintext host is dialled as before, except in mode

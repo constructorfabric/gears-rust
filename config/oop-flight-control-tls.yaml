@@ -52,6 +52,8 @@ gears:
       bind_addr: "127.0.0.1:8087"
       internal_bind_addr: "127.0.0.1:8443"
       internal_advertise_uri: "https://localhost:8443"
+      # Every process of this topology runs on this host.
+      internal_allow_loopback_advertise: true
       internal_tls:
         bundle: internal
         client_auth: required

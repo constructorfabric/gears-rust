@@ -1,8 +1,9 @@
 //! TLS on grpc-hub's TCP listener: client authentication, ALPN, the contract
-//! gRPC client and a Profile 2 child end to end, rotation, the handshake
-//! timeout, the mode checks. The shared machinery (config builds per
-//! generation, failure reasons, audit rate limit, the handshake cap) is tested
-//! with `ToolKit`'s TLS listener and `toolkit_security::tls::ServerTls`.
+//! gRPC client, a Profile 2 child and directory registration end to end,
+//! rotation, the handshake timeout, the mode checks. The shared machinery
+//! (config builds per generation, failure reasons, audit rate limit, the
+//! handshake cap) is tested with `ToolKit`'s TLS listener and
+//! `toolkit_security::tls::ServerTls`.
 
 use std::convert::Infallible;
 use std::future::{Ready, ready};
@@ -10,13 +11,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
+use cf_system_sdks::directory::{
+    DIRECTORY_SERVICE_NAME, DirectoryClient as _, DirectoryGrpcClient, RegisterInstanceInfo,
+};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SerialNumber};
 use rustls::pki_types::ServerName;
 use rustls::sign::CertifiedKey;
+use secrecy::SecretString;
 use tokio::io::AsyncReadExt;
 use tonic::body::Body;
 use tonic::server::NamedService;
-use toolkit::contracts::GrpcHubCapability as _;
+use toolkit::contract_support::runtime::tls::ClientTlsContext;
+use toolkit::contracts::{GrpcHubCapability as _, RegisterGrpcServiceFn};
 use toolkit::lifecycle::ReadySignal;
 use toolkit::runtime::{GearInstallers, GrpcInstallerData};
 use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec};
@@ -83,7 +89,7 @@ impl Pki {
     }
 
     /// A client bundle with a leaf of this CA.
-    fn client_bundle(&self) -> Arc<TlsBundle> {
+    pub fn client_bundle(&self) -> Arc<TlsBundle> {
         self.write_leaf("client", &["worker"], 10);
         self.bundle("client")
     }
@@ -155,6 +161,56 @@ impl tower::Service<http::Request<Body>> for Echo {
     }
 }
 
+/// Installs [`Echo`], counting its calls in `calls`.
+pub fn echo_installer(calls: &Arc<AtomicUsize>) -> RegisterGrpcServiceFn {
+    let echo = Echo(Arc::clone(calls));
+    RegisterGrpcServiceFn {
+        service_name: ECHO,
+        register: Box::new(move |routes| {
+            routes.add_service(echo.clone());
+        }),
+    }
+}
+
+/// A `DirectoryService` that accepts every call with an empty message, which
+/// a protobuf client decodes as a default response; counts its calls.
+#[derive(Clone)]
+struct AcceptingDirectory(Arc<AtomicUsize>);
+
+impl NamedService for AcceptingDirectory {
+    const NAME: &'static str = DIRECTORY_SERVICE_NAME;
+}
+
+impl tower::Service<http::Request<Body>> for AcceptingDirectory {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future =
+        Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(RawBytes);
+            Ok(grpc.unary(Reply(Vec::new()), req).await)
+        })
+    }
+}
+
+/// Installs [`AcceptingDirectory`], counting its calls in `calls`.
+fn directory_installer(calls: &Arc<AtomicUsize>) -> RegisterGrpcServiceFn {
+    let directory = AcceptingDirectory(Arc::clone(calls));
+    RegisterGrpcServiceFn {
+        service_name: DIRECTORY_SERVICE_NAME,
+        register: Box::new(move |routes| {
+            routes.add_service(directory.clone());
+        }),
+    }
+}
+
 struct Reply(Vec<u8>);
 
 impl tonic::server::UnaryService<Vec<u8>> for Reply {
@@ -221,23 +277,46 @@ struct TlsHub {
 
 impl TlsHub {
     async fn start(server: Arc<TlsBundle>, client_auth: ClientAuth) -> Self {
-        Self::start_with_timeout(
+        Self::start_with(
             server,
             client_auth,
             toolkit::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+            echo_installer,
         )
         .await
     }
 
-    async fn start_with_timeout(
+    /// A hub that serves [`AcceptingDirectory`] instead of [`Echo`].
+    async fn start_directory(server: Arc<TlsBundle>, client_auth: ClientAuth) -> Self {
+        Self::start_with(
+            server,
+            client_auth,
+            toolkit::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+            directory_installer,
+        )
+        .await
+    }
+
+    async fn start_with(
         server: Arc<TlsBundle>,
         client_auth: ClientAuth,
         handshake_timeout: Duration,
+        installer: fn(&Arc<AtomicUsize>) -> RegisterGrpcServiceFn,
     ) -> Self {
         let hub = GrpcHub {
             handshake_timeout,
             ..GrpcHub::default()
         };
+        Self::serve(hub, server, client_auth, installer).await
+    }
+
+    /// Serves `hub` with `server` as its TLS bundle.
+    async fn serve(
+        hub: GrpcHub,
+        server: Arc<TlsBundle>,
+        client_auth: ClientAuth,
+        installer: fn(&Arc<AtomicUsize>) -> RegisterGrpcServiceFn,
+    ) -> Self {
         hub.set_listen_addr_tcp("127.0.0.1:0".parse().unwrap());
         hub.auth_layer
             .set(InternalAuthGrpcLayer::disabled())
@@ -249,16 +328,10 @@ impl TlsHub {
         );
         let hub = Arc::new(hub);
         let calls = Arc::new(AtomicUsize::new(0));
-        let echo = Echo(Arc::clone(&calls));
         let data = GrpcInstallerData {
             gears: vec![GearInstallers {
-                gear_name: "echo".to_owned(),
-                installers: vec![toolkit::contracts::RegisterGrpcServiceFn {
-                    service_name: ECHO,
-                    register: Box::new(move |routes| {
-                        routes.add_service(echo.clone());
-                    }),
-                }],
+                gear_name: "test".to_owned(),
+                installers: vec![installer(&calls)],
             }],
             more_batches: false,
         };
@@ -301,7 +374,7 @@ impl TlsHub {
 
 /// A channel of the contract gRPC client (`toolkit_contract::grpc`) with
 /// `bundle`, as a wired `#[grpc_contract]` client builds it.
-fn contract_channel(endpoint: &str, bundle: Arc<TlsBundle>) -> tonic::transport::Channel {
+pub fn contract_channel(endpoint: &str, bundle: Arc<TlsBundle>) -> tonic::transport::Channel {
     let config = toolkit_contract::runtime::config::ClientConfig::new(endpoint)
         .with_require_tls(true)
         .with_tls_bundle(bundle);
@@ -309,14 +382,27 @@ fn contract_channel(endpoint: &str, bundle: Arc<TlsBundle>) -> tonic::transport:
 }
 
 async fn echo(channel: tonic::transport::Channel) -> Result<String, tonic::Status> {
+    echo_with_token(channel, None).await
+}
+
+/// [`echo`] with `token` as the platform token of the call.
+pub async fn echo_with_token(
+    channel: tonic::transport::Channel,
+    token: Option<&str>,
+) -> Result<String, tonic::Status> {
     let mut grpc = tonic::client::Grpc::new(channel);
     grpc.ready()
         .await
         .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
     let path = http::uri::PathAndQuery::from_static("/grpc_hub.test.Echo/Call");
-    let reply = grpc
-        .unary(tonic::Request::new(Vec::new()), path, RawBytes)
-        .await?;
+    let mut request = tonic::Request::new(Vec::new());
+    if let Some(token) = token {
+        toolkit_transport_grpc::attach_internal_token_grpc(
+            request.metadata_mut(),
+            &SecretString::from(token),
+        )?;
+    }
+    let reply = grpc.unary(request, path, RawBytes).await?;
     Ok(String::from_utf8(reply.into_inner()).unwrap())
 }
 
@@ -384,6 +470,45 @@ async fn optional_accepts_both() {
         .await
         .unwrap();
     assert_eq!(identified, "peer:1");
+    hub.stop().await;
+}
+
+/// `optional` does not mean unverified: a certificate another CA issued is
+/// refused during the handshake (the server answers with a TLS alert), not
+/// downgraded to an anonymous connection.
+#[tokio::test]
+async fn optional_refuses_a_foreign_ca() {
+    let pki = Pki::new("installation");
+    let foreign = Pki::new("foreign");
+    let intruder = foreign_client_bundle(&foreign, &pki);
+    let hub = TlsHub::start(pki.server_bundle(), ClientAuth::Optional).await;
+
+    // In TLS 1.3 the client finishes first, so the refusal can surface from
+    // the first read instead of from `connect`.
+    let tcp = TcpStream::connect(hub.addr()).await.unwrap();
+    let localhost = ServerName::try_from("localhost").unwrap();
+    let refused = match raw_client(&intruder).connect(localhost, tcp).await {
+        Ok(mut stream) => stream.read_u8().await.unwrap_err(),
+        Err(err) => err,
+    };
+    let alert = refused
+        .get_ref()
+        .and_then(|err| err.downcast_ref::<rustls::Error>());
+    assert!(
+        matches!(alert, Some(rustls::Error::AlertReceived(_))),
+        "{refused:?}"
+    );
+
+    assert!(
+        echo(contract_channel(&hub.endpoint, intruder))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        hub.calls.load(Ordering::SeqCst),
+        0,
+        "no gRPC byte was served"
+    );
     hub.stop().await;
 }
 
@@ -465,6 +590,67 @@ async fn a_client_without_h2_alpn_is_refused() {
     hub.stop().await;
 }
 
+/// The TLS settings of a `native` process whose `tls.client.bundle` is
+/// `bundle`.
+fn native_process(bundle: Arc<TlsBundle>) -> ClientTlsContext {
+    ClientTlsContext::new(
+        BetweenProcesses::Native,
+        std::collections::BTreeMap::from([("internal".to_owned(), bundle)]),
+        Some("internal"),
+    )
+    .unwrap()
+}
+
+/// The channel of `process`'s directory client to `endpoint`, built as the
+/// out-of-process bootstrap builds it.
+fn directory_channel(endpoint: &str, process: &ClientTlsContext) -> tonic::transport::Channel {
+    let connector = process
+        .directory_connector(endpoint)
+        .unwrap()
+        .expect("an https endpoint gets the TLS connector");
+    toolkit_transport_grpc::client::connect_lazy_with_connector(
+        endpoint.to_owned(),
+        &toolkit_transport_grpc::client::GrpcClientConfig::new("directory"),
+        connector,
+    )
+    .unwrap()
+}
+
+/// A worker registers in the directory through a `required` hub only with a
+/// certificate of the installation CA: without one, or with one of another
+/// CA, the registration fails and the `DirectoryService` never sees it.
+#[tokio::test]
+async fn directory_registration_needs_a_certificate_of_the_installation_ca() {
+    let pki = Pki::new("installation");
+    let foreign = Pki::new("foreign");
+    let hub = TlsHub::start_directory(pki.server_bundle(), ClientAuth::Required).await;
+    let register = async |bundle: Arc<TlsBundle>| {
+        let channel = directory_channel(&hub.endpoint, &native_process(bundle));
+        DirectoryGrpcClient::from_channel(channel)
+            .register_instance(RegisterInstanceInfo::new("worker", "worker-1"))
+            .await
+    };
+
+    for bundle in [
+        pki.anonymous_bundle(),
+        foreign_client_bundle(&foreign, &pki),
+    ] {
+        let name = bundle.name().to_owned();
+        assert!(register(bundle).await.is_err(), "{name} must be refused");
+    }
+    assert_eq!(
+        hub.calls.load(Ordering::SeqCst),
+        0,
+        "no registration reached the directory"
+    );
+
+    register(pki.client_bundle())
+        .await
+        .expect("a worker with an installation certificate registers");
+    assert_eq!(hub.calls.load(Ordering::SeqCst), 1);
+    hub.stop().await;
+}
+
 /// A Profile 2 child dials the bound endpoint its host hands it
 /// (`TOOLKIT_DIRECTORY_ENDPOINT`, from `GrpcHubCapability::bound_endpoint`)
 /// with its own process TLS: `tls.between_processes: native` and its own
@@ -473,8 +659,6 @@ async fn a_client_without_h2_alpn_is_refused() {
 /// certificate.
 #[tokio::test]
 async fn a_profile_2_child_reaches_the_tls_hub_with_its_own_bundle() {
-    use toolkit::contract_support::runtime::tls::ClientTlsContext;
-
     let pki = Pki::new("installation");
     let hub = TlsHub::start(pki.server_bundle(), ClientAuth::Required).await;
     let child_endpoint = hub.endpoint.clone();
@@ -483,22 +667,8 @@ async fn a_profile_2_child_reaches_the_tls_hub_with_its_own_bundle() {
         "{child_endpoint}"
     );
 
-    let child = ClientTlsContext::new(
-        BetweenProcesses::Native,
-        std::collections::BTreeMap::from([("internal".to_owned(), pki.client_bundle())]),
-        Some("internal"),
-    )
-    .unwrap();
-    let connector = child
-        .directory_connector(&child_endpoint)
-        .unwrap()
-        .expect("an https endpoint gets the TLS connector");
-    let channel = toolkit_transport_grpc::client::connect_lazy_with_connector(
-        child_endpoint.clone(),
-        &toolkit_transport_grpc::client::GrpcClientConfig::new("directory"),
-        connector,
-    )
-    .unwrap();
+    let child = native_process(pki.client_bundle());
+    let channel = directory_channel(&child_endpoint, &child);
     assert_eq!(echo(channel).await.unwrap(), "peer:1");
 
     // Without the hub's TLS the same child refuses the plaintext endpoint
@@ -549,6 +719,97 @@ async fn rotation_reaches_new_connections_and_keeps_open_ones() {
     hub.stop().await;
 }
 
+/// The warnings logged on this thread while the subscriber is installed, one
+/// line of fields per event.
+#[derive(Clone, Default)]
+struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(Vec<String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{field}={value:?}"));
+            }
+        }
+        let mut fields = Fields(Vec::new());
+        event.record(&mut fields);
+        self.0.lock().push(fields.0.join(" "));
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// The host of `advertise_addr` is compared with each reloaded leaf: one that
+/// no longer names it is logged, once, and served all the same.
+#[tokio::test]
+async fn a_reloaded_leaf_without_the_advertise_host_warns() {
+    const WARNING: &str = "has no SAN for the advertised host";
+
+    let logged = Warnings::default();
+    let _guard = tracing::subscriber::set_default(logged.clone());
+    let pki = Pki::new("installation");
+    let server = pki.server_bundle();
+    let client = pki.client_bundle();
+    let hub = GrpcHub::default();
+    hub.advertise_addr
+        .set(("localhost".to_owned(), None))
+        .unwrap();
+    let hub = TlsHub::serve(
+        hub,
+        Arc::clone(&server),
+        ClientAuth::Required,
+        echo_installer,
+    )
+    .await;
+    let port = hub.endpoint.strip_prefix("https://localhost:").unwrap();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let leaf_in_use = async || {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let stream = raw_client(&client).connect(name, tcp).await.unwrap();
+        stream.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+    };
+    let warnings = || -> Vec<String> {
+        let logged = logged.0.lock();
+        logged
+            .iter()
+            .filter(|line| line.contains(WARNING))
+            .cloned()
+            .collect()
+    };
+
+    let renewed = pki.write_leaf("server", &["localhost", "127.0.0.1"], 2);
+    server.reload_if_changed(SystemTime::now());
+    assert_eq!(leaf_in_use().await, renewed);
+    assert!(warnings().is_empty(), "{:?}", warnings());
+
+    let without_host = pki.write_leaf("server", &["127.0.0.1"], 3);
+    server.reload_if_changed(SystemTime::now());
+    for _ in 0..2 {
+        assert_eq!(leaf_in_use().await, without_host, "the new leaf is served");
+    }
+    let warnings = warnings();
+    assert_eq!(warnings.len(), 1, "once per reload: {warnings:?}");
+    assert!(warnings[0].contains("localhost"), "{warnings:?}");
+    assert!(warnings[0].contains("grpc_hub"), "{warnings:?}");
+    hub.stop().await;
+}
+
 /// A client that never sends its `ClientHello` holds only its own task: a
 /// full TLS call goes through meanwhile, and the stalled connection is closed
 /// once the handshake timeout passes.
@@ -556,7 +817,13 @@ async fn rotation_reaches_new_connections_and_keeps_open_ones() {
 async fn a_stalled_handshake_does_not_block_accepts() {
     let pki = Pki::new("installation");
     let timeout = Duration::from_secs(3);
-    let hub = TlsHub::start_with_timeout(pki.server_bundle(), ClientAuth::Required, timeout).await;
+    let hub = TlsHub::start_with(
+        pki.server_bundle(),
+        ClientAuth::Required,
+        timeout,
+        echo_installer,
+    )
+    .await;
 
     let started = Instant::now();
     let mut stalled = TcpStream::connect(hub.addr()).await.unwrap();

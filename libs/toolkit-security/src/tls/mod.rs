@@ -14,6 +14,7 @@
 
 mod bundle;
 mod endpoint;
+mod pem;
 mod profile;
 mod server;
 mod x509;
@@ -23,6 +24,7 @@ pub use bundle::{
     TlsBundleSpec, TlsFingerprints, TlsMaterial, TlsMinVersion,
 };
 pub use endpoint::{is_local_endpoint, is_loopback_ip_literal};
+pub use pem::pem_error_text;
 pub use profile::secure_profile_listener_violation;
 pub use rustls::crypto::CryptoProvider;
 pub use server::{ClientAuth, ListenerTlsConfig, PeerCertificates, ServerTls, ServerTlsError};

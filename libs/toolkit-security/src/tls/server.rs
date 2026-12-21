@@ -8,6 +8,9 @@
 //! they were made with. The bundle's reloader ([`TlsBundle::watch`]) is the
 //! only thing that re-reads files.
 //!
+//! A listener that asks for client certificates does not resume sessions, so
+//! the client certificate is verified on every connection.
+//!
 //! The shape of a listener's `tls` block ([`ListenerTlsConfig`]) is shared by
 //! every inter-process listener: `oop_http.tls`, api-gateway's
 //! `internal_tls` and grpc-hub's `tls`.
@@ -17,7 +20,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::server::{
+    ClientHello, NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier,
+};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +122,8 @@ struct Current {
     generation: u64,
     config: Arc<rustls::ServerConfig>,
     /// A newer generation whose config could not be built: logged and
-    /// counted once, retried on each new handshake.
+    /// counted once, and not built again. `config` stays in use until a later
+    /// generation builds.
     failed: Option<u64>,
 }
 
@@ -324,9 +330,23 @@ fn build_server_config(
     };
     let mut config = builder.with_cert_resolver(Arc::new(FixedIdentity(Arc::clone(identity))));
     config.alpn_protocols = alpn.to_vec();
+    if client_auth != ClientAuth::None {
+        disable_resumption(&mut config);
+    }
     #[cfg(feature = "fips")]
     apply_fips_hardening(&mut config).map_err(fail)?;
     Ok(Arc::new(config))
+}
+
+/// Make every handshake a full one. On resumption rustls restores the client
+/// chain stored with the session and does not run the verifier again, so a
+/// client could keep reconnecting after its certificate expired. ADR-0013 has
+/// no revocation lists and relies on short certificate lifetimes instead.
+fn disable_resumption(config: &mut rustls::ServerConfig) {
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    // The third way to resume, a `ticketer`, is off in rustls unless set, and
+    // nothing here sets it (asserted by a test).
 }
 
 /// The server-side counterpart of `toolkit-http`'s client hardening

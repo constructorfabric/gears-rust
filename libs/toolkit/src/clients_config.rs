@@ -83,29 +83,48 @@ pub fn provided_wiring(
     serde_json::from_value(Value::Object(merged)).map_err(|e| anyhow::anyhow!("{path}: {e}"))
 }
 
+/// One client that a gear's `clients` section configures.
+#[derive(Debug, Clone)]
+pub struct ConfiguredClient {
+    /// The config path of its entry (`gears.orders.clients.consumes.billing`).
+    pub path: String,
+    /// Its static endpoints, each with its key in the entry (`endpoint`,
+    /// `grpc_endpoint`).
+    pub endpoints: Vec<(&'static str, String)>,
+    /// Its tuning, over `clients.defaults`.
+    pub tuning: ClientTuning,
+}
+
 /// Every client of gear `gear` that its `clients` section configures, with
 /// its config path: `clients.defaults` (the tuning of every client the
 /// section does not list), each `clients.consumes.<dep>` and each remote
 /// `clients.provides.<contract>`, the latter two over `defaults`. Empty
 /// without a section. Used by start-up checks that must see every client
-/// before any is wired (ADR-0013: bundle names, `native` rules).
+/// before any is wired (ADR-0013: bundle names, static endpoints, `native`
+/// rules).
 ///
 /// # Errors
-/// The section or an entry is malformed, as for [`consumer_wiring`].
-pub fn configured_tunings(
+/// The section or an entry is malformed, as for [`consumer_wiring`], or a
+/// provided contract with `transport: rest` has an `endpoint` that is not an
+/// `http` or `https` URL.
+pub fn configured_clients(
     cfg: &dyn ConfigProvider,
     gear: &str,
-) -> anyhow::Result<Vec<(String, ClientTuning)>> {
+) -> anyhow::Result<Vec<ConfiguredClient>> {
     let Some(section) = section(cfg, gear)? else {
         return Ok(Vec::new());
     };
-    let mut tunings = Vec::new();
+    let mut clients = Vec::new();
     if section.get("defaults").is_some() {
         let path = format!("gears.{gear}.clients.defaults");
         let merged = merged(section, None, &path, &[])?;
         let tuning = serde_json::from_value(Value::Object(merged))
             .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-        tunings.push((path, tuning));
+        clients.push(ConfiguredClient {
+            path,
+            endpoints: Vec::new(),
+            tuning,
+        });
     }
     for (group, own_keys) in [("consumes", CONSUMER_KEYS), ("provides", PROVIDED_KEYS)] {
         let Some(entries) = section.get(group) else {
@@ -116,29 +135,58 @@ pub fn configured_tunings(
             let path = format!("gears.{gear}.clients.{group}.{name}");
             let entry = entry(section, group, name, gear)?;
             let merged = merged(section, entry, &path, own_keys)?;
-            let tuning = if group == "consumes" {
-                serde_json::from_value::<ConsumerWiring>(Value::Object(merged)).map(|w| w.tuning)
+            let (endpoints, tuning) = if group == "consumes" {
+                serde_json::from_value::<ConsumerWiring>(Value::Object(merged)).map(|w| {
+                    let endpoints = [("endpoint", w.endpoint), ("grpc_endpoint", w.grpc_endpoint)];
+                    let set = endpoints.into_iter().filter_map(|(key, e)| Some((key, e?)));
+                    (set.collect(), w.tuning)
+                })
             } else {
                 match serde_json::from_value::<ClientWiring>(Value::Object(merged)) {
                     Ok(ClientWiring::Local) => continue,
-                    Ok(ClientWiring::Rest { tuning, .. } | ClientWiring::Grpc { tuning, .. }) => {
-                        Ok(tuning)
+                    Ok(ClientWiring::Rest { endpoint, tuning }) => {
+                        check_rest_endpoint(&endpoint)
+                            .map_err(|e| anyhow::anyhow!("{path}.endpoint: {e}"))?;
+                        Ok((vec![("endpoint", endpoint)], tuning))
+                    }
+                    Ok(ClientWiring::Grpc { endpoint, tuning }) => {
+                        Ok((vec![("endpoint", endpoint)], tuning))
                     }
                     Err(e) => Err(e),
                 }
             }
             .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-            tunings.push((path, tuning));
+            clients.push(ConfiguredClient {
+                path,
+                endpoints,
+                tuning,
+            });
         }
     }
-    Ok(tunings)
+    Ok(clients)
+}
+
+/// The endpoint of a REST client is an `http` or `https` URL: the HTTP client
+/// refuses any other scheme (`unix:` included) on every call. The message does
+/// not repeat the endpoint, which may carry credentials.
+fn check_rest_endpoint(endpoint: &str) -> Result<(), &'static str> {
+    let supported = endpoint.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if supported {
+        Ok(())
+    } else {
+        Err("must be an http:// or https:// URL with `transport: rest`")
+    }
 }
 
 /// Check every client that the `clients` sections of `gears` configure
 /// against the process TLS settings (ADR-0013): a named bundle exists and,
-/// under `native`, has a `ca`, and `require_tls` is not `false`. Run at
-/// start-up for the gears linked into the binary, before any is wired; gears
-/// of other binaries in a shared config are not checked.
+/// under `native`, has a `ca`, `require_tls` is not `false`, and a static
+/// `endpoint` or `grpc_endpoint` is `https` or local. In every mode, the
+/// `endpoint` of a provided contract with `transport: rest` is an `http` or
+/// `https` URL. Run at start-up for the gears linked into the binary, before
+/// any is wired; gears of other binaries in a shared config are not checked.
 ///
 /// # Errors
 /// A section is malformed, or a client breaks a rule; the message names the
@@ -149,9 +197,18 @@ pub fn check_client_tls<'a>(
     tls: &toolkit_contract::runtime::tls::ClientTlsContext,
 ) -> anyhow::Result<()> {
     for gear in gears {
-        for (path, tuning) in configured_tunings(cfg, gear)? {
+        for client in configured_clients(cfg, gear)? {
+            let ConfiguredClient {
+                path,
+                endpoints,
+                tuning,
+            } = client;
             tls.check_client(tuning.tls_bundle_name(), tuning.require_tls)
                 .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+            for (key, endpoint) in endpoints {
+                tls.check_static_endpoint(&endpoint, tuning.require_tls)
+                    .map_err(|e| anyhow::anyhow!("{path}.{key}: {e}"))?;
+            }
         }
     }
     Ok(())

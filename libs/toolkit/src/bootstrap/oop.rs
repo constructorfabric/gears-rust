@@ -1009,7 +1009,7 @@ async fn build_oop_serve_options(
     // Fail fast on a malformed or unreachable advertise_uri rather than only
     // when the directory rejects the registration — the same late-failure the
     // label validation below avoids.
-    validate_advertise_uri(&advertise_uri, cfg.allow_loopback_advertise)?;
+    validate_oop_advertise_uri(&advertise_uri, cfg.allow_loopback_advertise)?;
     let secure_profile =
         tls.is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
     super::tls::check_oop_listener(&super::tls::OopListenerCheck {
@@ -1147,7 +1147,23 @@ fn default_advertise_uri(listen_addr: std::net::SocketAddr, tls: bool) -> String
     format!("{scheme}://{host}:{}", listen_addr.port())
 }
 
-/// Reject a malformed or unreachable `advertise_uri` at start-up (fail fast).
+/// [`validate_advertise_uri`] for `oop_http.advertise_uri`.
+fn validate_oop_advertise_uri(uri: &str, allow_loopback: bool) -> Result<()> {
+    validate_advertise_uri(
+        uri,
+        allow_loopback,
+        "oop_http.advertise_uri",
+        "oop_http.allow_loopback_advertise",
+    )
+    .map(drop)
+}
+
+/// Reject a malformed or unreachable advertised URI of an inter-process
+/// listener at start-up (fail fast). `setting` is its config path and
+/// `opt_in` the path of the setting behind `allow_loopback`, both for messages.
+/// Returns the host in the form a URL parser gives it: an IPv4 address in any
+/// spelling (`127.1`, `0x7f.0.0.1`, `2130706433`) is dotted decimal, an IPv6
+/// address is in brackets.
 ///
 /// Checks shape (parseable `http`/`https` URL, non-empty host, no userinfo) and,
 /// unless `allow_loopback`, rejects a loopback / unspecified host - a
@@ -1155,37 +1171,58 @@ fn default_advertise_uri(listen_addr: std::net::SocketAddr, tls: bool) -> String
 /// (`cpt-cf-adr-instance-addressable-discovery` section 5). The default derives
 /// loopback from an unspecified bind, so this also covers an *unset* value. The
 /// directory enforces its full endpoint ruleset server-side.
-fn validate_advertise_uri(uri: &str, allow_loopback: bool) -> Result<()> {
-    let parsed = url::Url::parse(uri)
-        .with_context(|| format!("invalid oop_http.advertise_uri: not a valid URL: {uri}"))?;
+///
+/// # Errors
+/// The first rule broken. A URI that may hold a password is not repeated.
+pub fn validate_advertise_uri(
+    uri: &str,
+    allow_loopback: bool,
+    setting: &str,
+    opt_in: &str,
+) -> Result<String> {
+    let parsed =
+        url::Url::parse(uri).with_context(|| format!("invalid {setting}: not a valid URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("invalid {setting}: must not contain userinfo");
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         anyhow::bail!(
-            "invalid oop_http.advertise_uri: scheme must be http or https (got '{}')",
+            "invalid {setting}: scheme must be http or https (got '{}')",
             parsed.scheme()
         );
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        anyhow::bail!("invalid oop_http.advertise_uri: missing host: {uri}");
+    let host = parsed.host_str().unwrap_or_default();
+    if host.is_empty() {
+        anyhow::bail!("invalid {setting}: missing host: {uri}");
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        anyhow::bail!("invalid oop_http.advertise_uri: must not contain userinfo: {uri}");
+    // The URL parser repairs `http:host` and `http:\\host`, but clients get the
+    // string as written, and refuse to dial those.
+    let dialable = uri
+        .parse::<http::Uri>()
+        .is_ok_and(|uri| uri.authority().is_some());
+    if !dialable {
+        anyhow::bail!("invalid {setting}: not an absolute URL: {uri}");
     }
     if !allow_loopback && is_loopback_host(&parsed) {
         anyhow::bail!(
-            "invalid oop_http.advertise_uri: '{uri}' is a loopback/unspecified address, which is \
+            "invalid {setting}: '{uri}' is a loopback/unspecified address, which is \
              unreachable by other gears in multi-host Profile 2 / Profile 3 (a registered-but-\
-             unreachable instance). Set oop_http.advertise_uri to a routable host, or set \
-             oop_http.allow_loopback_advertise = true for single-host / local-dev."
+             unreachable instance). Set {setting} to a routable host, or set \
+             {opt_in} = true for single-host / local-dev."
         );
     }
-    Ok(())
+    Ok(host.to_owned())
 }
 
 /// Whether `uri`'s host is loopback / unspecified, i.e. unreachable from other hosts.
 fn is_loopback_host(uri: &url::Url) -> bool {
     match uri.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        // An IPv4-mapped address is the IPv4 one.
+        Some(url::Host::Ipv6(ip)) => {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        }
         Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         None => false,
     }

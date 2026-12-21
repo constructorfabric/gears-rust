@@ -6,6 +6,7 @@
 use crate::config::{ClientAuthConfig, TlsConfig, TlsRootConfig, TlsVersion};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::sync::{Arc, OnceLock};
+use toolkit_security::tls::pem_error_text;
 
 /// Cached native root certificates.
 /// Always stores Ok; empty vec means no certs found (warned, not errored).
@@ -318,11 +319,14 @@ fn load_client_auth(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsConfigError> {
     // `pem_file_iter` reports file-open errors eagerly and per-section parse
     // errors lazily from the iterator; map both to the same path-context error.
+    // The error itself is never interpolated: it repeats the offending line,
+    // which is key material when the path names a key file by mistake.
     let cert_err = |e: rustls_pki_types::pem::Error| {
         TlsConfigError::Other(
             format!(
-                "failed to load client certificate chain from {}: {e}",
-                auth.cert_chain.display()
+                "failed to load client certificate chain from {}: {}",
+                auth.cert_chain.display(),
+                pem_error_text(&e)
             )
             .into(),
         )
@@ -486,7 +490,13 @@ pub fn custom_roots_client_config(
 pub fn load_pem_bundle(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
     let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| with_context("invalid PEM certificate bundle", e))?;
+        // Not the error itself, nor as a `source()`: it repeats the offending
+        // line of the input.
+        .map_err(|e| {
+            TlsConfigError::Other(
+                format!("invalid PEM certificate bundle: {}", pem_error_text(&e)).into(),
+            )
+        })?;
     if certs.is_empty() {
         return Err(TlsConfigError::Other(
             "PEM certificate bundle contains no certificates".into(),
@@ -783,6 +793,43 @@ mod tests {
             msg.contains("client certificate chain") && msg.contains("cert.pem"),
             "error should name the missing cert path, got: {msg}"
         );
+    }
+
+    /// A key file whose line breaks were lost, given where certificates are
+    /// expected: the parse error repeats that line, our error must not, in no
+    /// form (text, byte list, `source()` chain).
+    #[test]
+    fn pem_errors_do_not_repeat_the_content() {
+        const SECRET: &str = "c2VjcmV0LWtleS1ieXRlcw";
+        let secret_bytes = format!("{:?}", SECRET.as_bytes());
+        let secret_bytes = secret_bytes.trim_matches(['[', ']']);
+        let pems = [
+            // The whole key on the BEGIN line, with and without the END label.
+            format!("-----BEGIN PRIVATE KEY-----{SECRET}-----END PRIVATE KEY-----"),
+            format!("-----BEGIN {SECRET}-----\nAAAA\n"),
+            format!("-----BEGIN CERTIFICATE-----\n{SECRET}!\n-----END CERTIFICATE-----\n"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for pem in pems {
+            let path = dir.path().join("chain.pem");
+            std::fs::write(&path, &pem).unwrap();
+            let auth = ClientAuthConfig::new(path.clone(), path);
+            for err in [
+                load_client_auth(&auth).map(drop).unwrap_err(),
+                load_pem_bundle(pem.as_bytes()).map(drop).unwrap_err(),
+            ] {
+                let mut texts = vec![format!("{err:?}")];
+                let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+                while let Some(e) = source {
+                    texts.push(e.to_string());
+                    source = e.source();
+                }
+                for text in texts {
+                    assert!(!text.contains(SECRET), "{text}");
+                    assert!(!text.contains(secret_bytes), "{text}");
+                }
+            }
+        }
     }
 
     /// Generate a self-signed ECDSA P-256 / SHA-256 identity and write it to a

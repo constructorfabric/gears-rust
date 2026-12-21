@@ -5,9 +5,11 @@
 //! connections and runs each TLS handshake in its own task, under a timeout,
 //! so a client that never completes its handshake holds only its own task:
 //! accepts and other handshakes go on. At most
-//! [`DEFAULT_MAX_HANDSHAKES`] handshakes run at once; a connection beyond
-//! that is closed at once (`overloaded`). Completed connections wait in a
-//! channel until the server takes them ([`TlsIncoming::poll_accept`]).
+//! [`DEFAULT_MAX_HANDSHAKES`] handshakes run at once, and one peer address may
+//! hold at most a quarter of them, so a single address cannot lock the others
+//! out; a connection beyond either limit is closed at once (`overloaded`).
+//! Completed connections wait in a channel until the server takes them
+//! ([`TlsIncoming::poll_accept`]).
 //!
 //! [`TlsListener`] serves a [`TlsIncoming`] with `axum::serve` like a plain
 //! `TcpListener`; other servers (grpc-hub's tonic server) poll the
@@ -15,7 +17,10 @@
 //!
 //! Each handshake uses the server config of the bundle's current generation
 //! ([`ServerTls::config`]), chosen after the `ClientHello` arrives: a
-//! rotation applies to the next handshake, open connections keep theirs.
+//! rotation applies to the next handshake, open connections keep theirs. When
+//! a reloaded leaf no longer covers the advertised host
+//! ([`TlsListenerOptions::with_advertised_host`]), the first handshake after
+//! the reload logs a warning; the new leaf is served all the same.
 //!
 //! A failed handshake closes the connection, is counted in the metric
 //! `toolkit.tls.handshake.failures` (`listener`, `reason`) and emits a
@@ -31,8 +36,9 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -42,7 +48,7 @@ use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
 use axum::serve::IncomingStream;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_rustls::server::TlsStream;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use toolkit_security::tls::{PeerCertificates, ServerTls};
@@ -53,6 +59,15 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many TLS handshakes a listener runs at once.
 pub const DEFAULT_MAX_HANDSHAKES: usize = 1024;
+
+/// One peer address may hold at most one in this many of a listener's
+/// handshake slots (rounded up, so at least one).
+const PEER_SHARE_DIVISOR: usize = 4;
+
+/// The longest `detail` of an audit event, in bytes. The text of a handshake
+/// error can repeat parts of the peer's certificate, whose size the peer
+/// chooses.
+const MAX_AUDIT_DETAIL: usize = 256;
 
 /// At most this many audit events per listener and reason in one
 /// [`AUDIT_WINDOW`]; the rest are counted and reported with the first event
@@ -92,8 +107,8 @@ pub enum HandshakeFailure {
     ProtocolMismatch,
     /// The connection failed during the handshake (reset, EOF).
     ConnectionClosed,
-    /// The cap on handshakes in flight was reached; the connection was
-    /// closed without a handshake.
+    /// The cap on handshakes in flight, or one peer address's share of it,
+    /// was reached; the connection was closed without a handshake.
     Overloaded,
     /// Anything else.
     Other,
@@ -185,8 +200,12 @@ pub struct TlsListenerOptions {
     /// How long a client has to complete its handshake.
     pub handshake_timeout: Duration,
     /// How many handshakes may run at once; a connection accepted beyond
-    /// that is closed at once and counted as `overloaded`.
+    /// that is closed at once and counted as `overloaded`. One peer address
+    /// may hold at most a quarter of them (rounded up).
     pub max_handshakes: usize,
+    /// The host the listener is advertised at. When set, a reloaded leaf
+    /// certificate without a SAN for it is logged as a warning.
+    pub advertised_host: Option<String>,
 }
 
 impl TlsListenerOptions {
@@ -198,6 +217,7 @@ impl TlsListenerOptions {
             name,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_handshakes: DEFAULT_MAX_HANDSHAKES,
+            advertised_host: None,
         }
     }
 
@@ -212,6 +232,16 @@ impl TlsListenerOptions {
     #[must_use]
     pub fn with_max_handshakes(mut self, max: usize) -> Self {
         self.max_handshakes = max.max(1);
+        self
+    }
+
+    /// The host other processes dial (of the listener's advertised URI). The
+    /// start-up check compares it with the leaf in use then; with this set,
+    /// the listener repeats the comparison for each reloaded leaf and warns
+    /// on a mismatch. It never refuses the reload.
+    #[must_use]
+    pub fn with_advertised_host(mut self, host: Option<String>) -> Self {
+        self.advertised_host = host;
         self
     }
 }
@@ -262,17 +292,19 @@ impl TlsIncoming {
         let local_addr = tcp.local_addr()?;
         let (tx, ready) = mpsc::channel(READY_QUEUE);
         let stop = CancellationToken::new();
-        let audit = Arc::new(HandshakeAudit::new(
-            options.name,
-            local_addr,
-            tls.bundle().name().to_owned(),
-        ));
+        let setup = TlsSetup {
+            audit: HandshakeAudit::new(options.name, local_addr, tls.bundle().name().to_owned()),
+            advertised: options
+                .advertised_host
+                .clone()
+                .map(|host| AdvertisedHost::new(options.name, host, &tls)),
+            tls,
+            timeout: options.handshake_timeout,
+        };
         let accept_loop = tokio::spawn(accept_loop(
             tcp,
-            tls,
-            audit,
-            Arc::new(Semaphore::new(options.max_handshakes.max(1))),
-            options.handshake_timeout,
+            Arc::new(setup),
+            Arc::new(HandshakeSlots::new(options.max_handshakes)),
             tx,
             stop.clone(),
         ));
@@ -418,12 +450,18 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+/// What every handshake of a listener needs.
+struct TlsSetup {
+    tls: Arc<ServerTls>,
+    advertised: Option<AdvertisedHost>,
+    audit: HandshakeAudit,
+    timeout: Duration,
+}
+
 async fn accept_loop(
     tcp: TcpListener,
-    tls: Arc<ServerTls>,
-    audit: Arc<HandshakeAudit>,
-    permits: Arc<Semaphore>,
-    handshake_timeout: Duration,
+    setup: Arc<TlsSetup>,
+    slots: Arc<HandshakeSlots>,
     ready: mpsc::Sender<Accepted>,
     stop: CancellationToken,
 ) {
@@ -456,21 +494,25 @@ async fn accept_loop(
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-            // Too many handshakes in flight: close at once rather than queue.
-            drop(stream);
-            audit.failed(peer, HandshakeFailure::Overloaded, None);
-            continue;
+        let slot = match slots.try_acquire(peer.ip()) {
+            Ok(slot) => slot,
+            Err(limit) => {
+                // Too many handshakes in flight: close at once rather than queue.
+                drop(stream);
+                let failure = HandshakeFailure::Overloaded;
+                setup.audit.failed(peer, failure, Some(&limit));
+                continue;
+            }
         };
-        let tls = Arc::clone(&tls);
-        let audit = Arc::clone(&audit);
+        let setup = Arc::clone(&setup);
         let ready = ready.clone();
         handshakes.spawn(async move {
-            let deadline = tokio::time::Instant::now() + handshake_timeout;
-            match tokio::time::timeout_at(deadline, handshake(stream, &tls)).await {
+            let audit = &setup.audit;
+            let outcome = tokio::time::timeout(setup.timeout, handshake(stream, &setup)).await;
+            // The slot covers the handshake only, not the wait for the server.
+            drop(slot);
+            match outcome {
                 Ok(Ok(stream)) => {
-                    // The permit covers the handshake only, not the wait.
-                    drop(permit);
                     // The receiver is gone only when the server stopped.
                     drop(ready.send((stream, peer)).await);
                 }
@@ -481,6 +523,139 @@ async fn accept_loop(
     }
 }
 
+/// The handshakes a listener may still start: the global cap, and per peer
+/// address a share of it.
+struct HandshakeSlots {
+    permits: Arc<Semaphore>,
+    per_peer: usize,
+    /// Handshakes in flight by [`peer_key`]. An entry exists only while the
+    /// peer holds a slot, so there are never more entries than slots.
+    pending: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// Which limit refused a handshake: the `detail` of the `overloaded` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotLimit {
+    Listener,
+    Peer,
+}
+
+impl fmt::Display for SlotLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Listener => "the listener's limit of pending handshakes is reached",
+            Self::Peer => "the peer address's share of pending handshakes is reached",
+        })
+    }
+}
+
+impl HandshakeSlots {
+    fn new(max_handshakes: usize) -> Self {
+        let max = max_handshakes.max(1);
+        Self {
+            permits: Arc::new(Semaphore::new(max)),
+            per_peer: max.div_ceil(PEER_SHARE_DIVISOR),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A slot for one handshake with `peer`, returned when the guard drops.
+    fn try_acquire(self: &Arc<Self>, peer: IpAddr) -> Result<HandshakeSlot, SlotLimit> {
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map_err(|_| SlotLimit::Listener)?;
+        let peer = peer_key(peer);
+        let mut pending = self.lock_pending();
+        let held = pending.entry(peer).or_insert(0);
+        // A refused peer already holds slots, so its entry is not a new one.
+        if *held >= self.per_peer {
+            return Err(SlotLimit::Peer);
+        }
+        *held += 1;
+        drop(pending);
+        Ok(HandshakeSlot {
+            slots: Arc::clone(self),
+            peer,
+            _permit: permit,
+        })
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One handshake in flight; see [`HandshakeSlots::try_acquire`].
+struct HandshakeSlot {
+    slots: Arc<HandshakeSlots>,
+    peer: IpAddr,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut pending = self.slots.lock_pending();
+        if let Some(held) = pending.get_mut(&self.peer) {
+            *held -= 1;
+            if *held == 0 {
+                pending.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// The address a peer's share is counted under: an IPv4 address (also when
+/// mapped into IPv6), or the /64 prefix of an IPv6 address, since one host
+/// usually has a whole /64 to choose addresses from.
+fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// Repeats the start-up check of the advertised host for each reloaded leaf.
+struct AdvertisedHost {
+    listener: &'static str,
+    host: String,
+    /// The newest bundle generation compared with `host`; the start-up check
+    /// covers the first one.
+    checked: AtomicU64,
+}
+
+impl AdvertisedHost {
+    fn new(listener: &'static str, host: String, tls: &ServerTls) -> Self {
+        Self {
+            listener,
+            host,
+            checked: AtomicU64::new(tls.bundle().current().generation()),
+        }
+    }
+
+    /// Warn, once per generation, when the leaf in use does not cover the
+    /// advertised host.
+    fn check(&self, tls: &ServerTls) {
+        let material = tls.bundle().current();
+        let generation = material.generation();
+        if self.checked.fetch_max(generation, Ordering::Relaxed) >= generation {
+            return;
+        }
+        if !material.leaf_matches_host(&self.host) {
+            tracing::warn!(
+                listener = self.listener,
+                advertised_host = %self.host,
+                bundle = tls.bundle().name(),
+                generation,
+                "the reloaded TLS leaf certificate has no SAN for the advertised host; clients \
+                 verifying the server name will refuse the handshake"
+            );
+        }
+    }
+}
+
 /// Read the `ClientHello`, then complete the handshake with the config of
 /// the bundle's current generation.
 ///
@@ -488,11 +663,15 @@ async fn accept_loop(
 /// shutdown) drops the half-open connection, which closes it.
 async fn handshake(
     stream: TcpStream,
-    tls: &ServerTls,
+    setup: &TlsSetup,
 ) -> Result<TlsStream<TcpStream>, (HandshakeFailure, io::Error)> {
     let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
         .await
         .map_err(|err| (HandshakeFailure::of_hello(&err), err))?;
+    let tls = &setup.tls;
+    if let Some(advertised) = &setup.advertised {
+        advertised.check(tls);
+    }
     start
         .into_stream(tls.config())
         .await
@@ -529,6 +708,32 @@ struct HandshakeAudit {
     failures: opentelemetry::metrics::Counter<u64>,
 }
 
+/// `detail` as text of at most [`MAX_AUDIT_DETAIL`] bytes, plus `...` when
+/// it was cut. Formatting stops at the limit, so the whole text is never
+/// built.
+fn bounded_detail(detail: &dyn fmt::Display) -> String {
+    use fmt::Write as _;
+
+    struct Bounded(String);
+    impl fmt::Write for Bounded {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let room = MAX_AUDIT_DETAIL - self.0.len();
+            if s.len() <= room {
+                self.0.push_str(s);
+                return Ok(());
+            }
+            self.0.push_str(&s[..s.floor_char_boundary(room)]);
+            Err(fmt::Error)
+        }
+    }
+
+    let mut text = Bounded(String::new());
+    if write!(text, "{detail}").is_err() {
+        text.0.push_str("...");
+    }
+    text.0
+}
+
 struct AuditWindow {
     started: Instant,
     emitted: u32,
@@ -547,7 +752,12 @@ impl HandshakeAudit {
         }
     }
 
-    fn failed(&self, peer: SocketAddr, failure: HandshakeFailure, err: Option<&io::Error>) {
+    fn failed(
+        &self,
+        peer: SocketAddr,
+        failure: HandshakeFailure,
+        detail: Option<&dyn fmt::Display>,
+    ) {
         #[cfg(feature = "otel")]
         self.failures.add(
             1,
@@ -568,7 +778,7 @@ impl HandshakeAudit {
         let Some(suppressed) = self.admit(failure, Instant::now()) else {
             return;
         };
-        let detail = err.map(ToString::to_string).unwrap_or_default();
+        let detail = detail.map(bounded_detail).unwrap_or_default();
         tracing::warn!(
             target: HANDSHAKE_AUDIT_TARGET,
             event = "tls_handshake_failed",

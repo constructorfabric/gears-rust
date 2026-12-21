@@ -21,7 +21,7 @@ fn fixture() -> Fixture {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
     let key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec!["worker".to_owned()])
+    let leaf = CertificateParams::new(vec!["worker".to_owned(), "127.0.0.1".to_owned()])
         .unwrap()
         .signed_by(&key, &ca)
         .unwrap();
@@ -141,8 +141,8 @@ fn native_client_checks() {
     assert!(none.check_client(Some("public"), None).is_ok());
 }
 
-/// `native` requires TLS; plaintext to a loopback literal, a UDS or a named
-/// pipe is exempt unless the FIPS-build default keeps loopback on TLS too.
+/// `native` requires TLS; plaintext to a loopback literal or a UDS
+/// is exempt unless the FIPS-build default keeps loopback on TLS too.
 #[tokio::test]
 async fn native_requires_tls_with_the_local_exemption() {
     let f = fixture();
@@ -216,18 +216,21 @@ fn local_exemption_never_relaxes_an_independent_requirement() {
         let ctx = context(&f, mode, Some("internal"));
         for explicit in [None, Some(true), Some(false)] {
             let case = format!("{mode:?}, require_tls {explicit:?}, fips {fips}");
+            // `mesh` ignores the build default.
+            let required = explicit.unwrap_or(fips && mode != BetweenProcesses::Mesh);
             let expected = match mode {
-                BetweenProcesses::Native if explicit.unwrap_or(fips) => TlsRequirement::Required,
+                _ if required => TlsRequirement::Required,
                 BetweenProcesses::Native => TlsRequirement::RequiredExceptLocal,
-                BetweenProcesses::Mesh if explicit.unwrap_or(false) => TlsRequirement::Required,
-                BetweenProcesses::None if explicit.unwrap_or(fips) => TlsRequirement::Required,
                 BetweenProcesses::Mesh | BetweenProcesses::None => TlsRequirement::Optional,
             };
             assert_eq!(ctx.requirement(explicit), expected, "{case}");
 
             let refused = ctx.check_client(None, explicit);
             if mode == BetweenProcesses::Native && explicit == Some(false) {
-                assert!(refused.unwrap_err().contains("require_tls: false"), "{case}");
+                assert!(
+                    refused.unwrap_err().contains("require_tls: false"),
+                    "{case}"
+                );
             } else {
                 assert!(refused.is_ok(), "{case}: {refused:?}");
             }
@@ -263,7 +266,7 @@ fn local_exemption_never_relaxes_an_independent_requirement() {
             }
         }
         if mode == BetweenProcesses::Native {
-            let transport = native_transport(ctx.requirement(None));
+            let transport = native_transport(&ctx.requirement(None));
             let want = if fips {
                 toolkit_http::TransportSecurity::TlsOnly
             } else {
@@ -330,18 +333,46 @@ fn none_keeps_the_build_default() {
     assert_eq!(ctx.requirement(Some(false)), TlsRequirement::Optional);
 }
 
+/// In every mode the client uses the default bundle: it reaches a server that
+/// only the bundle's `ca` vouches for and that requires the bundle's
+/// certificate. Without the bundle the same request fails.
 #[tokio::test]
-async fn configure_http_client_builds_in_every_mode() {
+async fn configure_http_client_applies_the_default_bundle_in_every_mode() {
+    use toolkit::runtime::{TlsListener, TlsListenerOptions, TlsMakeService};
+    use toolkit_security::tls::{ClientAuth, ServerTls};
+
     let f = fixture();
+    let server = ServerTls::new(
+        Arc::clone(&f.bundles["internal"]),
+        ClientAuth::Required,
+        vec![b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/ping", tcp.local_addr().unwrap());
+    let options = TlsListenerOptions::new("test");
+    let listener = TlsListener::new(tcp, Arc::new(server), &options).unwrap();
+    let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+    tokio::spawn(async move { axum::serve(listener, TlsMakeService::new(router)).await });
+    let get = async |ctx: &ClientTlsContext| {
+        ctx.configure_http_client(toolkit_http::HttpClientBuilder::new().retry(None))
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .map(|response| response.status().as_u16())
+    };
+
     for mode in [
         BetweenProcesses::None,
         BetweenProcesses::Native,
         BetweenProcesses::Mesh,
     ] {
-        let ctx = context(&f, mode, Some("internal"));
-        ctx.configure_http_client(toolkit_http::HttpClientBuilder::new())
-            .build()
-            .unwrap();
+        let with_bundle = get(&context(&f, mode, Some("internal"))).await;
+        assert!(matches!(with_bundle, Ok(200)), "{mode}: {with_bundle:?}");
+        let without = get(&context(&f, mode, None)).await;
+        assert!(without.is_err(), "{mode}: {without:?}");
     }
 }
 
@@ -361,8 +392,8 @@ fn tls_is_a_known_tuning_key_and_rejects_unknown_subkeys() {
 
 /// The directory client's connector (TLS-3): `https` gets the default
 /// bundle in every mode. Plaintext follows [`ClientTlsContext::requirement`]
-/// of an unset `require_tls`: under `native` only a loopback IP literal, a
-/// UDS or a named pipe, and none of them in a FIPS build; under `none` every
+/// of an unset `require_tls`: under `native` only a loopback IP literal or a
+/// UDS, and neither in a FIPS build; under `none` every
 /// endpoint, and none in a FIPS build; under `mesh` every endpoint.
 #[tokio::test]
 async fn directory_connector_follows_the_mode() {
@@ -564,7 +595,10 @@ async fn the_secure_profile_keeps_grpc_clients_local() {
     }
 
     for local in ["https://127.0.0.1:50051", "https://[::1]:50051"] {
-        assert!(none.directory_connector(local).unwrap().is_some(), "{local}");
+        assert!(
+            none.directory_connector(local).unwrap().is_some(),
+            "{local}"
+        );
         assert!(
             none.process_grpc_connector("cluster", local)
                 .unwrap()
@@ -591,7 +625,10 @@ async fn the_secure_profile_keeps_grpc_clients_local() {
             }
             Err(err) => {
                 assert!(fips, "{local}: {err}");
-                assert!(err.contains("FIPS") && err.contains("https"), "{local}: {err}");
+                assert!(
+                    err.contains("FIPS") && err.contains("https"),
+                    "{local}: {err}"
+                );
             }
         }
     }

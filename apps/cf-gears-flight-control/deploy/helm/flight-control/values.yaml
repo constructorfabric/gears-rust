@@ -56,6 +56,7 @@ tls:
   listeners: true               # false: bundle and clients only, listeners stay plaintext (rollout step 1)
   betweenProcesses: none        # none | native | mesh (`native` needs enabled: true, `mesh` forbids it)
   mesh: ""                      # the declared mesh (istio, linkerd, ...); required with `mesh`
+  secureProfile: false          # renders tls.secure_profile: true (last rollout step; needs native or mesh); removes internal routes from the edge
   clientAuth: required          # none | optional | required; use `optional` while rolling out
   reloadInterval: 30s           # how often the process re-reads the mounted files
   secretName: ""                # an existing Secret; empty with certManager.enabled -> <fullname>-tls
@@ -79,7 +80,7 @@ tls:
   extraDnsNames: []             # more names peers dial (for example per-instance names)
   ipAddresses: []
   loopbackIpSan: true           # IP SAN 127.0.0.1: the reverse proxy dials its own grpc-hub pod-locally
-  probePort: 0                  # Flight Control's probes stay on the edge listener
+  probePort: 0                  # must stay 0: Flight Control's probes stay on the edge listener
   internalListener:             # the listener other processes call (ADR-0013); only with TLS on
     enabled: true
     port: 8443
@@ -88,17 +89,18 @@ tls:
         api-gateway:
           config:
             internal_bind_addr: "0.0.0.0:{{ .Values.tls.internalListener.port }}"
-            internal_advertise_uri: 'https://{{ include "toolkit-common.fullname" . }}-internal:{{ .Values.tls.internalListener.port }}'
+            internal_advertise_uri: 'https://{{ include "toolkit-common.internalName" . }}:{{ .Values.tls.internalListener.port }}'
             internal_tls:
               bundle: internal
               client_auth: "{{ .Values.tls.clientAuth }}"
-            # Set to false once every worker uses the internal listener (the secure profile requires it).
+            # Set to false once every worker uses the internal listener. tls.secureProfile renders false,
+            # and an override back to true is a render error.
             internal_routes_on_edge: true
-  # Merged last when TLS is on, over the rendered config and internalListener.config: an override
-  # here (for example api-gateway.config.internal_routes_on_edge: false) always wins. grpc-hub serves
-  # TLS and advertises its Service DNS name; the reverse proxy reaches its own pod's grpc-hub at
-  # https://127.0.0.1 (a SAN with loopbackIpSan), never another replica's in-memory directory.
-  config:
+  # The chart's own config of the TLS listeners, merged only while they serve TLS (not with listeners: false).
+  # grpc-hub serves TLS and advertises its Service DNS name; the reverse proxy reaches its own pod's grpc-hub
+  # at https://127.0.0.1 (a SAN with loopbackIpSan), never another replica's in-memory directory. Set a key to
+  # null to leave it out, for example to switch grpc-hub in a later step (see the guide).
+  listenerConfig:
     gears:
       api-gateway:
         config:
@@ -110,6 +112,10 @@ tls:
           tls:
             bundle: internal
             client_auth: "{{ .Values.tls.clientAuth }}"
+  # Your overrides, merged last whenever tls.enabled is true, also with listeners: false: a key here (for example
+  # tls.bundles.internal.ca, a trust set from another mount) wins over every chart default. Refused under mesh.
+  # With enabled: false it is left out without an error, so that switching TLS off is a valid rollback.
+  config: {}
 
 probes:
   liveness:

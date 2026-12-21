@@ -165,6 +165,9 @@ The platform carrier is phase-specific: Phase 1 uses the `X-ToolKit-Internal-Tok
 moves it to the connection-level handshake and drops the per-request header. The type marker is stable either way —
 codegen keys off the context type, so signatures don't change across phases.
 
+> **Amended by [ADR-0013 (Encryption Between Processes)](0013-cpt-cf-adr-encryption-between-processes.md) (proposed).** mTLS between processes arrives before
+> Phase 2 and protects the channel only. The per-request header is kept under it until the SPIFFE phase.
+
 Two responsibilities are deliberately split:
 
 * **Carrier/plane selection** is a *contract* concern — decided at compile time by the context type, so a platform-plane

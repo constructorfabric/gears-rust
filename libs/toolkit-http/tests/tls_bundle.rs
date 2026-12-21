@@ -11,7 +11,7 @@ mod tests {
     use super::common;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
 
     use common::{
@@ -22,7 +22,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use toolkit_http::{HttpClient, HttpClientBuilder, HttpError, TransportSecurity};
-    use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec};
+    use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec, TlsMinVersion};
 
     /// Bundle files in a temporary directory.
     struct BundleFiles {
@@ -125,22 +125,53 @@ mod tests {
 
     /// The failure is the server certificate, not some other transport error.
     fn is_unknown_issuer(err: &HttpError) -> bool {
-        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-        while let Some(e) = source {
-            if let Some(rustls::Error::InvalidCertificate(cert_err)) =
-                e.downcast_ref::<rustls::Error>()
-            {
-                return *cert_err == rustls::CertificateError::UnknownIssuer;
-            }
-            if let Some(io) = e.downcast_ref::<std::io::Error>()
-                && let Some(inner) = io.get_ref()
-            {
-                source = Some(inner as &(dyn std::error::Error + 'static));
-                continue;
-            }
-            source = e.source();
+        matches!(
+            common::rustls_error(err),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        )
+    }
+
+    /// A server from the trusted CA whose certificate does not name the
+    /// dialled host is refused.
+    #[tokio::test]
+    async fn a_trusted_server_with_the_wrong_name_is_refused() {
+        let server = private_pki("server");
+        let files = BundleFiles::new();
+        let client = client(&load(files.trust(&server.ca_pem)));
+        // The certificate names `localhost` only.
+        let port = spawn_tls_server(&server).await.port();
+        let err = get_text(&client, &format!("https://127.0.0.1:{port}/"))
+            .await
+            .expect_err("the certificate does not name 127.0.0.1");
+        assert!(common::is_wrong_name(&err), "{err:?}");
+        let body = get_text(&client, &format!("https://localhost:{port}/"))
+            .await
+            .unwrap();
+        assert_eq!(body, "tls-ok");
+    }
+
+    /// `min_version: tls13` refuses a server that speaks TLS 1.2 only; the
+    /// default accepts it.
+    #[tokio::test]
+    async fn a_tls13_bundle_refuses_a_tls12_server() {
+        let server = private_pki("server");
+        let files = BundleFiles::new();
+        let spec = files.trust(&server.ca_pem);
+        let (addr, _) = spawn_tls_server_with(server.acceptor_tls12_only(Vec::new())).await;
+        let url = format!("https://localhost:{}/", addr.port());
+
+        let strict = load(spec.clone().with_min_version(TlsMinVersion::Tls13));
+        let err = get_text(&client(&strict), &url)
+            .await
+            .expect_err("no shared TLS version");
+        assert!(common::is_version_refusal(&err), "{err:?}");
+
+        if common::client_has_tls12() {
+            let body = get_text(&client(&load(spec)), &url).await.unwrap();
+            assert_eq!(body, "tls-ok");
         }
-        false
     }
 
     #[tokio::test]
@@ -348,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_from_loopback_to_a_plaintext_host_name_is_refused() {
         install_crypto_provider();
-        let target = spawn_plain_server().await;
+        let (target, target_hits) = spawn_counting_plain_server().await;
         let start = spawn_redirecting_server(format!("http://localhost:{}/", target.port())).await;
         let client = HttpClientBuilder::new()
             .retry(None)
@@ -361,14 +392,30 @@ mod tests {
             .expect_err("the redirect target is a plaintext host name");
         let text = format!("{err:?} {err}");
         assert!(text.contains("loopback IP literal"), "{text}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0, "nothing was dialled");
+
+        // The counter works, and it was read after every earlier connection:
+        // the listener accepts in order.
+        get_text(&client, &format!("http://127.0.0.1:{}/", target.port()))
+            .await
+            .unwrap();
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1, "only this request");
     }
 
     /// A plaintext server answering `200 plain-ok`.
     async fn spawn_plain_server() -> std::net::SocketAddr {
+        spawn_counting_plain_server().await.0
+    }
+
+    /// [`spawn_plain_server`] that also counts the connections it accepts.
+    async fn spawn_counting_plain_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     if common::read_head(&mut tcp).await.is_some() {
                         drop(
@@ -381,7 +428,7 @@ mod tests {
                 });
             }
         });
-        addr
+        (addr, hits)
     }
 
     /// `TlsOnlyExceptLoopback` (the client side of `native`): plaintext to a

@@ -7,7 +7,9 @@
 //! and before system `post_init` and `start`. It wires other consumers after
 //! application `init` and before application `post_init` and `start`. Registry
 //! clients can wire earlier. Facade resolution uses the client visible to the
-//! caller and can also invoke DNS registration if wiring leaves the hub empty.
+//! caller. Only in a process without a host runtime does it invoke DNS
+//! registration on an empty hub; inside one, a facade resolved before wiring
+//! stays unbound, since only wiring has the process TLS settings.
 //!
 //! # Why the SDK submits its own registration
 //!
@@ -47,7 +49,7 @@
 //! `https://` address connects over TLS with the bundle named by
 //! `clients.consumes.cluster.tls.bundle`, or else `tls.client.bundle`. Under
 //! `tls.between_processes: native` a plaintext address is refused unless it is a
-//! loopback IP literal, a UDS or a named pipe, and that exemption holds only
+//! loopback IP literal or a UDS (`unix:`), and that exemption holds only
 //! while no independent requirement applies: an explicit `require_tls: true`, or
 //! an unset one on a FIPS build, refuses every plaintext address, loopback
 //! included (ADR-0013 "Exemptions"). In the other modes a plaintext address is
@@ -445,8 +447,7 @@ fn build_remote(
     internal_token_provider: Option<&InternalTokenProvider>,
 ) -> toolkit::Result<WireOutcome> {
     if let Some(endpoint) = resolver.static_grpc_endpoint() {
-        let client =
-            RemoteClusterClient::fixed(endpoint, internal_token_provider, &tls.address)?;
+        let client = RemoteClusterClient::fixed(endpoint, internal_token_provider, &tls.address)?;
         tracing::info!(
             endpoint = %endpoint,
             "cluster: registered a remote client (static address from clients.consumes)"
@@ -460,12 +461,8 @@ fn build_remote(
     if std::env::var(POD_NAMESPACE_ENV).is_ok_and(|namespace| !namespace.trim().is_empty()) {
         // A namespace that is not a DNS label is a wiring error from
         // `derive_endpoint`. A blank one reads as unset, as it does there.
-        let client = register_dns_client(
-            hub,
-            internal_token_provider,
-            &tls.address,
-            tls.derive_https,
-        )?;
+        let client =
+            register_dns_client(hub, internal_token_provider, &tls.address, tls.derive_https)?;
         spawn_descriptor_prefetch(client);
         return Ok(WireOutcome::Remote);
     }

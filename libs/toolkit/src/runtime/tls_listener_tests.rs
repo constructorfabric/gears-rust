@@ -15,6 +15,7 @@ struct Logs(Arc<StdMutex<Vec<u8>>>);
 
 impl Logs {
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        crate::test_tracing::keep_interest_shared();
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -329,6 +330,104 @@ fn audit_events_are_rate_limited_per_listener_and_reason() {
     assert_eq!(audit.admit(NotTls, start + AUDIT_WINDOW), Some(0));
 }
 
+/// A self-signed client certificate with thousands of key usages: rustls
+/// repeats each of them in the error text, before it looks for an issuer.
+#[tokio::test]
+async fn a_crafted_client_certificate_does_not_grow_the_audit_event() {
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let (logs, _guard) = Logs::capture();
+    let pki = TestPki::new();
+    let addr = serve(
+        pki.server_tls(ClientAuth::Required),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await;
+
+    let mut params = CertificateParams::new(vec!["worker".to_owned()]).unwrap();
+    params.extended_key_usages = (0..2000)
+        .map(|n| ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 4, 1, 99_999, n]))
+        .collect();
+    let key = KeyPair::generate().unwrap();
+    let certificate = params.self_signed(&key).unwrap();
+    let roots = pki.client_bundle(None).current().trust().unwrap().clone();
+    let config = rustls::ClientConfig::builder_with_provider(toolkit_security::tls::tls_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    // Under TLS 1.3 the client may finish before the server refuses it.
+    if let Ok(mut stream) = connect(&connector, addr).await {
+        assert!(get_on(&mut stream, "/peer").await.is_err());
+    }
+
+    let line = logs.wait_for_reason("untrusted_client_certificate").await;
+    assert!(line.contains("detail="), "{line}");
+    assert!(line.contains("..."), "the detail is cut: {line}");
+    assert!(line.len() < 1024, "{} bytes", line.len());
+}
+
+#[test]
+fn audit_detail_is_cut_on_a_char_boundary() {
+    let whole = "x".repeat(MAX_AUDIT_DETAIL);
+    assert_eq!(bounded_detail(&whole), whole);
+    assert_eq!(bounded_detail(&format!("{whole}y")), format!("{whole}..."));
+    // Two-byte characters after one byte: the limit falls inside one of them.
+    let accents = format!("x{}", "\u{e9}".repeat(MAX_AUDIT_DETAIL));
+    let cut = bounded_detail(&accents);
+    let kept = cut.strip_suffix("...").expect("cut");
+    assert_eq!(kept.len(), MAX_AUDIT_DETAIL - 1);
+    assert!(accents.starts_with(kept));
+}
+
+/// The start-up check of the advertised host is repeated for a reloaded
+/// leaf: a mismatch is logged once and the new leaf is served.
+#[tokio::test]
+async fn a_reloaded_leaf_without_the_advertised_host_warns() {
+    const WARNING: &str = "has no SAN for the advertised host";
+    let (logs, _guard) = Logs::capture();
+    let pki = TestPki::new();
+    let tls = pki.server_tls(ClientAuth::None);
+    let bundle = Arc::clone(tls.bundle());
+    let options =
+        TlsListenerOptions::new("test").with_advertised_host(Some("orders.gears.svc".to_owned()));
+    let addr = serve_with(tls, &options).await;
+    let connector = TestPki::raw_connector(&pki.client_bundle(None));
+    let rotate = |host: &str| {
+        let (cert, key, leaf) = pki.server_leaf_for(host);
+        std::fs::write(pki.path("tls.crt"), cert).unwrap();
+        std::fs::write(pki.path("tls.key"), key).unwrap();
+        assert!(matches!(
+            bundle.reload_if_changed(std::time::SystemTime::now()),
+            toolkit_security::tls::ReloadOutcome::Reloaded { .. }
+        ));
+        leaf
+    };
+
+    connect(&connector, addr).await.unwrap();
+    rotate("orders.gears.svc");
+    connect(&connector, addr).await.unwrap();
+    assert!(!logs.text().contains(WARNING), "{}", logs.text());
+
+    let leaf = rotate("billing.gears.svc");
+    for _ in 0..2 {
+        let stream = connect(&connector, addr).await.unwrap();
+        assert_eq!(stream.get_ref().1.peer_certificates().unwrap()[0], leaf);
+    }
+    let text = logs.text();
+    let warnings: Vec<&str> = text.lines().filter(|l| l.contains(WARNING)).collect();
+    assert_eq!(warnings.len(), 1, "once per reload: {text}");
+    assert!(warnings[0].contains("WARN"), "{text}");
+    assert!(warnings[0].contains("orders.gears.svc"), "{text}");
+    assert!(warnings[0].contains("listener=\"test\""), "{text}");
+}
+
 #[tokio::test]
 async fn client_auth_none_sets_no_peer_chain() {
     let pki = TestPki::new();
@@ -357,6 +456,85 @@ async fn beyond_the_handshake_cap_a_connection_is_closed_as_overloaded() {
         .expect("closed at once, not queued");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     logs.wait_for_reason("overloaded").await;
+}
+
+#[test]
+fn one_address_cannot_hold_every_handshake_slot() {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let slots = Arc::new(HandshakeSlots::new(8));
+    let greedy: Vec<_> = (0..2)
+        .map(|_| slots.try_acquire(ip("10.0.0.1")).ok().unwrap())
+        .collect();
+    let refused = |addr: &str| slots.try_acquire(ip(addr)).err();
+    assert_eq!(refused("10.0.0.1"), Some(SlotLimit::Peer));
+    assert_eq!(refused("::ffff:10.0.0.1"), Some(SlotLimit::Peer));
+
+    // Others still get in, until the listener's own cap.
+    let mut others: Vec<_> = (2..8)
+        .map(|n| slots.try_acquire(ip(&format!("10.0.0.{n}"))).ok().unwrap())
+        .collect();
+    assert_eq!(refused("10.0.0.9"), Some(SlotLimit::Listener));
+
+    // A finished handshake returns its slot; a refusal took none.
+    others.pop();
+    assert_eq!(refused("10.0.0.1"), Some(SlotLimit::Peer));
+    drop(greedy);
+    drop(slots.try_acquire(ip("10.0.0.1")).ok().unwrap());
+    others.clear();
+    assert!(
+        slots.lock_pending().is_empty(),
+        "no entry outlives its slots"
+    );
+    assert_eq!(slots.permits.available_permits(), 8);
+}
+
+#[test]
+fn an_ipv6_peer_is_counted_by_its_64_prefix() {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    assert_eq!(peer_key(ip("2001:db8::1")), peer_key(ip("2001:db8::2:3")));
+    assert_ne!(peer_key(ip("2001:db8::1")), peer_key(ip("2001:db8:0:1::1")));
+    assert_eq!(peer_key(ip("::ffff:10.0.0.1")), ip("10.0.0.1"));
+}
+
+/// On the wire: a peer at its share is refused while the listener has free
+/// slots, and is served again once its handshakes have ended.
+#[tokio::test]
+async fn a_peer_at_its_share_is_closed_and_recovers() {
+    let (logs, _guard) = Logs::capture();
+    let pki = TestPki::new();
+    let options = TlsListenerOptions::new("test").with_max_handshakes(8);
+    let addr = serve_with(pki.server_tls(ClientAuth::None), &options).await;
+
+    let mut silent = Vec::new();
+    for _ in 0..2 {
+        silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut refused = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0_u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(2), refused.read(&mut buf))
+        .await
+        .expect("closed at once, not queued");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let line = logs.wait_for_reason("overloaded").await;
+    assert!(line.contains("the peer address's share"), "{line}");
+
+    // The slots come back once the listener has seen the closed connections;
+    // until then a request is refused.
+    drop(silent);
+    let client = TestPki::http_client(pki.client_bundle(None));
+    let url = format!("https://{addr}/peer");
+    let served = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(response) = client.get(&url).send().await {
+                break response.text().await.expect("body");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the peer is served again");
+    assert_eq!(served, "none from 127.0.0.1");
 }
 
 #[tokio::test]

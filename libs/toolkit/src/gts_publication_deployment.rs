@@ -127,8 +127,8 @@ fn publisher_tunings(
             if job.require_tls == Some(true) {
                 tuning.require_tls = Some(true);
             }
-            // Under `native`, plaintext stays allowed to a loopback IP literal,
-            // a UDS or a named pipe (ADR-0013 "Exemptions").
+            // Under `native`, plaintext stays allowed to a loopback IP literal
+            // or a UDS (ADR-0013 "Exemptions").
             let local_plaintext = tuning.allows_local_plaintext()
                 && toolkit_security::tls::is_local_endpoint(&endpoint.to_string());
             tuning.check_tls().map_err(|e| {
@@ -145,7 +145,7 @@ fn publisher_tunings(
                     || toolkit_security::tls::is_local_endpoint(&endpoint.to_string()),
                 "gears.{}.clients (consumes.{} over defaults): the secure profile \
                  (tls.secure_profile) with tls.between_processes none allows only a registry \
-                 endpoint at a loopback IP literal, a UDS or a named pipe",
+                 endpoint at a loopback IP literal or a UDS",
                 descriptor.gear,
                 descriptor.provider
             );
@@ -156,8 +156,8 @@ fn publisher_tunings(
                 descriptor.gear,
                 descriptor.provider,
                 if tuning.allows_local_plaintext() {
-                    " (tls.between_processes is native: plaintext only to a loopback IP literal, \
-                     a UDS or a named pipe)"
+                    " (tls.between_processes is native: plaintext only to a loopback IP literal \
+                     or a UDS)"
                 } else if tuning.require_tls.is_none() {
                     " (the FIPS-build default; set `require_tls: false` to opt in to plaintext)"
                 } else {

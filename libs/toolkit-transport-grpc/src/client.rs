@@ -7,6 +7,20 @@
 //!
 //! **Note:** This gear handles both transport-level configuration and connection retries
 //! ([`connect_with_retry`]). For RPC-level retry logic, see the [`crate::rpc_retry`] gear.
+//!
+//! # TLS between processes
+//!
+//! [`connect_with_stack`], [`connect_lazy`] and [`connect_with_retry`] do not
+//! know the process TLS policy (`tls.between_processes`, `tls.secure_profile`;
+//! ADR-0013 `cpt-cf-adr-encryption-between-processes`). They refuse `https`,
+//! and they dial any `http` endpoint in plaintext, also under `native`: the
+//! caller's credentials then cross the network unencrypted. A client built
+//! with them is an independently constructed client in the sense of ADR-0013
+//! "Secure installation profile", outside the guarantees given there. Between
+//! processes use a generated contract client (`#[toolkit::consumes]`), or take
+//! the connector from `ClientTlsContext::process_grpc_connector`
+//! (`toolkit_contract::runtime::tls`) and pass it to
+//! [`connect_lazy_with_connector`] or [`connect_with_connector`].
 
 use std::time::Duration;
 
@@ -203,6 +217,9 @@ pub fn refuse_https_without_tls(uri: &str) -> anyhow::Result<()> {
 /// For RPC-level retry logic, use [`crate::rpc_retry::call_with_retry`] after obtaining
 /// a client from this function.
 ///
+/// **Not covered by the process TLS policy**: plaintext only, in every
+/// `tls.between_processes` mode; see the [module docs](self#tls-between-processes).
+///
 /// # Example
 ///
 /// ```ignore
@@ -278,6 +295,9 @@ where
 /// the startup window (pair it with a caller-side retry loop), and tonic
 /// reconnects automatically after transient failures.
 ///
+/// **Not covered by the process TLS policy**: plaintext only, in every
+/// `tls.between_processes` mode; see the [module docs](self#tls-between-processes).
+///
 /// # Runtime context
 /// Must be called from within a Tokio runtime context (building the lazy
 /// `Channel` initialises the hyper reactor); this is enforced with a runtime
@@ -335,6 +355,9 @@ where
 /// - `max_backoff`: Strict upper bound on backoff duration (each delay is capped here)
 ///
 /// Full jitter is then applied to each delay to spread out concurrent retries.
+///
+/// **Not covered by the process TLS policy**: plaintext only, in every
+/// `tls.between_processes` mode; see the [module docs](self#tls-between-processes).
 ///
 /// # Example
 ///

@@ -20,7 +20,7 @@ pub const BUNDLE: &str = "internal";
 /// A CA dedicated to one test and a leaf for `localhost` issued by it, used as
 /// the server and the client identity.
 pub struct TlsFixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     bundle: Arc<TlsBundle>,
 }
 
@@ -50,7 +50,21 @@ impl TlsFixture {
         )
         .with_reload_interval(Duration::ZERO);
         let bundle = TlsBundle::load(BUNDLE, spec).expect("a valid bundle");
-        Self { _dir: dir, bundle }
+        Self { dir, bundle }
+    }
+
+    /// [`Self::context`] with a default bundle that trusts the CA and has no
+    /// certificate.
+    pub fn context_without_identity(&self, mode: BetweenProcesses) -> ClientTlsContext {
+        let spec = TlsBundleSpec::new(None, None, Some(self.dir.path().join("ca.crt")))
+            .with_reload_interval(Duration::ZERO);
+        let bundle = TlsBundle::load(BUNDLE, spec).expect("a valid bundle");
+        ClientTlsContext::new(
+            mode,
+            BTreeMap::from([(BUNDLE.to_owned(), bundle)]),
+            Some(BUNDLE),
+        )
+        .expect("the default bundle is defined")
     }
 
     /// The process TLS settings in `mode`, with [`BUNDLE`] as the default bundle.

@@ -1571,6 +1571,56 @@ async fn the_spawn_phase_passes_restart_policies_and_observes_children() {
     assert_eq!(runtime.dep_checker.failed_children(), ["second"]);
 }
 
+/// A host under a TLS mode, or the secure profile, says for each child that
+/// its own `tls` settings do not reach it; a plain host says nothing.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn the_spawn_phase_warns_that_children_do_not_inherit_tls() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let spawn = async |tls: ClientTlsContext| {
+        let cancel = CancellationToken::new();
+        let mut runtime = runtime(
+            RegistryBuilder::default().build_topo_sorted().unwrap(),
+            &FakeRegistry::with(&[]),
+            &cancel,
+        )
+        .with_client_tls(Some(tls));
+        runtime.oop_options = Some(children(&Arc::new(FakeBackend::default())));
+        runtime.run_oop_spawn_phase().await.unwrap();
+    };
+    let warnings = |lines: &[&str]| {
+        lines
+            .iter()
+            .filter(|l| l.contains("WARN") && l.contains("does not inherit the host's `tls`"))
+            .map(|l| (l.contains("gear=first"), l.contains("gear=second")))
+            .collect::<Vec<_>>()
+    };
+
+    spawn(ClientTlsContext::default()).await;
+    logs_assert(|lines: &[&str]| match warnings(lines).as_slice() {
+        [] => Ok(()),
+        found => Err(format!("a host without TLS warns: {found:?}")),
+    });
+
+    let mesh = ClientTlsContext::new(
+        BetweenProcesses::Mesh,
+        std::collections::BTreeMap::new(),
+        None,
+    );
+    spawn(mesh.unwrap()).await;
+    spawn(ClientTlsContext::default().with_secure_profile(true)).await;
+    logs_assert(|lines: &[&str]| {
+        let found = warnings(lines);
+        let per_child = [(true, false), (false, true)];
+        if found == per_child.repeat(2) {
+            Ok(())
+        } else {
+            Err(format!("one warning per child and host: {found:?}"))
+        }
+    });
+}
+
 /// A failed application start also holds back its children.
 #[tokio::test]
 async fn an_application_start_failure_does_not_spawn_children() {

@@ -336,7 +336,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       configs, Helm values and local scripts that start an OoP gear on loopback need the opt-out.
 - **Serve the main listener over TLS** when `oop_http.tls` is set (`bundle`, `client_auth: none | optional |
   required`; cpt-cf-adr-encryption-between-processes). The listener runs tokio-rustls on the process rustls provider,
-  each handshake in its own task under a 10 s timeout (at most 1024 at once), with the server config of the bundle's current generation, so a
+  each handshake in its own task under a 10 s timeout (at most 1024 at once, a quarter of them per peer address), with the server config of the bundle's current generation, so a
   rotated certificate reaches new connections while open ones keep theirs. The verified client chain is kept as the
   request extension `PeerCertificates` (not used for authorization). With TLS set:
     - the plaintext `probe_bind_addr` sidecar serves only `/healthz`, `/readyz` and `/health`;
@@ -1688,6 +1688,7 @@ tls:
   listeners: true          # false: clients only, listeners stay plaintext (rollout step 1)
   betweenProcesses: none   # none | native | mesh; `native` needs enabled, `mesh` forbids it
   mesh: ""                 # declared mesh, required with `mesh`
+  secureProfile: false     # true renders tls.secure_profile: true, needs native or mesh; false renders nothing
   clientAuth: required     # none | optional | required (listener client_auth)
   secretName: ""           # existing Secret (tls.crt, tls.key, ca.crt); empty with certManager -> <fullname>-tls
   certManager:
@@ -1695,17 +1696,18 @@ tls:
     issuerRef: { name: "", kind: Issuer, group: cert-manager.io }
     duration: 168h         # short-lived: ADR-0013 adds no revocation list
     renewBefore: 48h
-  probePort: 8081          # OoP charts: plaintext probe listener (oop_http.probe_bind_addr) while TLS is on;
-                           # Flight Control defaults to 0 (probes stay on the edge listener `http`)
-  config: {}               # chart-specific config merged last, so an operator override wins
-                           # (Flight Control: grpc-hub tls, reverse proxy at https://127.0.0.1)
+  probePort: 8081          # OoP charts: plaintext probe listener (oop_http.probe_bind_addr), required while TLS
+                           # is served; Flight Control must keep 0 (probes stay on the edge listener `http`)
+  listenerConfig: {}       # Flight Control only: the chart's own listener config (grpc-hub tls, reverse proxy
+                           # at https://127.0.0.1), merged only while the listeners serve TLS
+  config: {}               # operator overrides, merged last whenever `enabled` is true; refused under `mesh`
 ```
 
 `dnsNames` come from the Service names (`<name>`, `.<ns>`, `.svc`, `.svc.<clusterDomain>`, and the `-internal` Service
 of Flight Control, also while `listeners: false`) plus `tls.extraDnsNames`; Flight Control adds the IP SAN `127.0.0.1`
 (`tls.loopbackIpSan`) for its reverse proxy's pod-local dial of grpc-hub. cert-manager Secret rotation reaches the process through the bundle
-reload (`reloadInterval`, default 30 s); no pod restart is involved. The Secret is mounted with mode `0440` and the pod gets `fsGroup: 1000` (`tls.fsGroup`). Each chart validates its `tls` block with a `values.schema.json`; `native` fails at render time for a plaintext non-loopback `directoryEndpoint`, `listeners: false`, or a disabled internal listener. The Flight Control chart adds a separate
-`<name>-internal` Service and container port for the internal listener (`internal_bind_addr`, `internal_tls`,
+reload (`reloadInterval`, default 30 s); no pod restart is involved. The Secret is mounted with mode `0440` and the pod gets `fsGroup: 1000` (`tls.fsGroup`). Each chart validates its `tls` block with a `values.schema.json`; `native` fails at render time for a plaintext non-loopback `directoryEndpoint`, `listeners: false`, or a disabled internal listener. After `tls.config` and `config.data` overrides, the rendered listeners are checked against the mode and the secure profile. `secureProfile` refuses `optional` client auth, needs `required` under `native`, and is a render error under `none`, where the runtime allows only local channels. It also renders `internal_routes_on_edge: false` for Flight Control and refuses an override to `true`. A `secure_profile` or `between_processes` override that contradicts the chart values is a render error, as are a missing or colliding probe port on a TLS OoP chart, an internal listener port that collides with another listener, an `internal_bind_addr` or `probe_bind_addr` override off the chart's port, a listener `tls` override while `listeners` is `false`, `certManager.enabled` without `enabled` or together with `secretName`, and a chart-made certificate without the IP SAN that the reverse proxy dials. CI covers these cases in `tools/scripts/helm-tls-render-tests.sh`. The Flight Control chart adds a separate
+`<name>-internal` Service (`<name>` cut to 54 characters) and container port for the internal listener (`tls.internalListener`: `internal_bind_addr`, `internal_tls`,
 `internal_advertise_uri` from that Service's DNS name) and keeps its probes on the edge listener; grpc-hub serves TLS
 and advertises the Service name. A worker's `directoryEndpoint` is switched to `https` by the operator as a separate
 step of the rollout.
@@ -2046,7 +2048,7 @@ routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Co
   `trusted_proxy_hops` is the edge's: on the internal listener the client address is the peer address.
 - **Edge.** Serves every route by default (`internal_routes_on_edge: true`), so workers with a static endpoint keep
   working during the rollout. The secure installation profile sets `internal_routes_on_edge: false`; the edge then
-  answers 404 for internal routes. The edge listener, its TLS and its `/healthz`/`/readyz` probes stay outside
+  answers 404 for internal routes, and its `/openapi.json` leaves them out. The edge listener, its TLS and its `/healthz`/`/readyz` probes stay outside
   ADR-0013 (ADR-0007).
 - **Internal listener.** Plaintext, or TLS from `internal_tls` (the shape of `oop_http.tls`) on the same TLS listener
   as `oop_http`, with the handshake audit event labelled `api_gateway_internal`. It is bound with the edge at the
@@ -2055,7 +2057,8 @@ routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Co
 - **Directory.** The REST providers linked into Flight Control are advertised at `internal_advertise_uri` (or the URI
   derived from the bound address, `https` with TLS) instead of the edge's `advertise_uri`. An unspecified
   `internal_bind_addr` without `internal_advertise_uri` is a start-up error.
-- **Checks.** `internal_advertise_uri` follows the `oop_http.advertise_uri` rules, and the listener-side `native` and
+- **Checks.** `internal_advertise_uri` follows the `oop_http.advertise_uri` rules (a loopback host needs
+  `internal_allow_loopback_advertise: true`, an unspecified one is always refused), and the listener-side `native` and
   `mesh` checks apply; under `native` a process that runs api-gateway without its internal listener is refused.
 
 ##### One directory per installation

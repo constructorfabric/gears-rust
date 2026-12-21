@@ -9,6 +9,7 @@ on:
       - 'examples/**/deploy/helm/**'
       - 'gears/**/deploy/helm/**'
       - 'tools/scripts/update-helm-deps.sh'
+      - 'tools/scripts/helm-tls-render-tests.sh'
       - '.github/workflows/helm.yml'
   workflow_dispatch:
 
@@ -88,3 +89,6 @@ jobs:
             --set tls.certManager.enabled=true --set tls.certManager.issuerRef.name=gears-ca)
           grep -q -- '- 127.0.0.1' <<<"$out" && grep -q -- '- demo-flight-control-internal$' <<<"$out" \
             || { echo "::error::Flight Control certificate lacks the 127.0.0.1 or -internal SAN"; exit 1; }
+
+      - name: Helm template (TLS modes, secure profile, overrides and ports)
+        run: bash tools/scripts/helm-tls-render-tests.sh

@@ -1855,6 +1855,20 @@ impl HostRuntime {
             // Use args from execution config as-is (user controls --config via args)
             let args = gear_cfg.args.clone();
 
+            if let Some(tls) = self.ctx_builder.client_tls()
+                && (tls.secure_profile()
+                    || tls.mode() != toolkit_contract::runtime::tls::BetweenProcesses::None)
+            {
+                tracing::warn!(
+                    gear = %gear_cfg.gear_name,
+                    between_processes = %tls.mode(),
+                    secure_profile = tls.secure_profile(),
+                    "the child process does not inherit the host's `tls` settings: it reads the \
+                     `tls` section of its own config, and without one runs with \
+                     tls.between_processes none"
+                );
+            }
+
             let spawn_config = OopSpawnConfig {
                 gear_name: gear_cfg.gear_name.clone(),
                 binary: gear_cfg.binary.clone(),

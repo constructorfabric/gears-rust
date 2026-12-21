@@ -93,6 +93,11 @@ compromised sibling gear.
 | 2 (multi-node, P2) | Bootstrap token for first enrollment        | **mTLS with platform CA (required)** | Plain TCP rejected at the listener once mTLS lands           |
 | 3 (K8s)            | **K8s SA token + TokenReview**              | **mTLS + SPIFFE (cert-manager)**   | NetworkPolicy is defense-in-depth, not the primary boundary  |
 
+> **Amended by [ADR-0013 (Encryption Between Processes)](0013-cpt-cf-adr-encryption-between-processes.md) (proposed).** Transport mTLS arrives before workload
+> identity. Until the SPIFFE phase the per-request `X-ToolKit-Internal-Token` is kept under mTLS, plain TCP stays
+> allowed by default and is refused where ADR-0013's mode or secure profile requires it, a declared mesh is an
+> alternative to native mTLS, and ToolKit polls the certificate files instead of watching them.
+
 ### Credential and identity abstraction
 
 Every participant selects its platform credential through one `internal_auth` config block

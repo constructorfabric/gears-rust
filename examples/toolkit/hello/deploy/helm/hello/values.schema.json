@@ -23,6 +23,9 @@
         "mesh": {
           "type": "string"
         },
+        "secureProfile": {
+          "type": "boolean"
+        },
         "clientAuth": {
           "type": "string",
           "enum": [

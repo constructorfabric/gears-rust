@@ -91,7 +91,7 @@ use tonic::transport::{Channel, Endpoint};
 use toolkit::discovery::{EndpointResolver, ResolveTarget};
 use toolkit_contract::runtime::config::InternalTokenProvider;
 use toolkit_contract::runtime::platform_credential::internal_auth_interceptor;
-use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext, TlsRequirement};
+use toolkit_contract::runtime::tls::{ClientTlsContext, TlsRequirement};
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::cache::ClusterCacheBackend;
@@ -160,16 +160,14 @@ impl AddressTls {
         }
     }
 
-    /// The rules of a client with no `require_tls` of its own: the mode's.
-    /// Under `native` a loopback address keeps its plaintext exemption only
-    /// while no independent requirement applies, so on a FIPS build, whose
-    /// default `require_tls` is `true`, it must use TLS too (ADR-0013
-    /// "Exemptions"). The other modes keep their own rule, as the toolkit's
-    /// process-level clients do.
+    /// The rules of a client with no `require_tls` of its own
+    /// ([`ClientTlsContext::requirement`] of an unset one). On a FIPS build,
+    /// whose default `require_tls` is `true`, every plaintext address is
+    /// refused, loopback included, in every mode except `mesh` (ADR-0013
+    /// "FIPS behaviour"). On other builds only the rule of the mode applies.
     pub(crate) fn process_default(context: Option<&ClientTlsContext>) -> Self {
         let context = context.cloned().unwrap_or_default();
-        let require_tls = context.mode() == BetweenProcesses::Native
-            && context.requirement(None) == TlsRequirement::Required;
+        let require_tls = context.requirement(None) == TlsRequirement::Required;
         Self {
             context,
             require_tls,
@@ -502,14 +500,16 @@ impl RemoteClusterClient {
     /// connects over TLS with the default client bundle (`tls.client.bundle`,
     /// or the `WebPKI` roots without one); under `tls.between_processes:
     /// native` a plaintext endpoint is refused unless it is a loopback IP
-    /// literal, a UDS or a named pipe, and on a FIPS build, whose default
-    /// `require_tls` is `true`, a loopback one is refused too. `None` (no
-    /// process TLS settings, as outside a host runtime) is mode `none`.
+    /// literal or a UDS (`unix:`). On a FIPS build, whose default
+    /// `require_tls` is `true`, every plaintext endpoint is refused, loopback
+    /// included, in every mode except `mesh`. `None` (no process TLS settings,
+    /// as outside a host runtime) is mode `none`.
     ///
     /// # Errors
     /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI, is
-    /// refused under `native`, or its TLS config cannot be built. That is the
-    /// only failure mode there is: everything after it is lazy.
+    /// refused by the TLS mode or the FIPS default, or its TLS config cannot
+    /// be built. That is the only failure mode there is: everything after it
+    /// is lazy.
     pub fn connect_lazy(
         endpoint: &str,
         internal_token_provider: Option<&InternalTokenProvider>,

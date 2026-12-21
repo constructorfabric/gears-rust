@@ -247,7 +247,7 @@ pub struct ClientConfig {
     pub tls_bundle: Option<Arc<toolkit_security::tls::TlsBundle>>,
 
     /// With [`require_tls`](Self::require_tls), still allow plaintext to a
-    /// local endpoint: a loopback IP literal, a UDS or a named pipe, never a
+    /// local endpoint: a loopback IP literal or a UDS, never a
     /// host name (`localhost` included). Set under
     /// `tls.between_processes: native` (ADR-0013 "Exemptions") only while
     /// `require_tls` is unset and the build default does not require TLS. An
@@ -255,8 +255,8 @@ pub struct ClientConfig {
     /// plaintext endpoint, loopback included, in every mode.
     pub allow_local_plaintext: bool,
 
-    /// Dial only a local endpoint (a loopback IP literal, a UDS or a named
-    /// pipe); any other endpoint is refused. A host rule on top of
+    /// Dial only a local endpoint (a loopback IP literal or a UDS);
+    /// any other endpoint is refused. A host rule on top of
     /// [`Self::require_tls`]: plaintext stays refused when that is set. Set
     /// under the secure profile with `tls.between_processes: none` (ADR-0013
     /// "Secure installation profile").
@@ -382,7 +382,7 @@ impl ClientConfig {
         if self.local_only && !toolkit_security::tls::is_local_endpoint(&self.base_url) {
             return Some(format!(
                 "the secure profile (tls.secure_profile) with tls.between_processes none allows \
-                 only an inter-process endpoint at a loopback IP literal, a UDS or a named pipe \
+                 only an inter-process endpoint at a loopback IP literal or a UDS \
                  (a host name, localhost included, gets no exemption): {}",
                 self.base_url
             ));
@@ -396,7 +396,7 @@ impl ClientConfig {
             }
             return Some(format!(
                 "tls.between_processes is native: an inter-process endpoint must be https, \
-                 or plaintext to a loopback IP literal, a UDS or a named pipe (a host name, \
+                 or plaintext to a loopback IP literal or a UDS (a host name, \
                  localhost included, gets no exemption): {}",
                 self.base_url
             ));

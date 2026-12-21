@@ -87,6 +87,22 @@ impl Pki {
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
+    /// Server side for `localhost` that speaks TLS 1.2 only, offering `alpn`.
+    #[allow(dead_code, reason = "used by the TLS bundle suites only")]
+    pub fn acceptor_tls12_only(&self, alpn: Vec<Vec<u8>>) -> tokio_rustls::TlsAcceptor {
+        // A peer, not the code under test: AWS-LC also in a FIPS build,
+        // because the macOS FIPS provider has no TLS 1.2 to offer.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![self.leaf.clone()], self.leaf_key.clone_key())
+            .unwrap();
+        config.alpn_protocols = alpn;
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
     /// Server side for `localhost` that requires a client certificate issued
     /// by `client_ca`: a client without one fails the handshake.
     #[allow(dead_code, reason = "used by the tls_bundle suite only")]
@@ -106,6 +122,61 @@ impl Pki {
             .unwrap();
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
+}
+
+/// Whether the client's provider implements TLS 1.2 (the macOS FIPS one does
+/// not).
+#[allow(dead_code, reason = "used by the TLS bundle suites only")]
+pub fn client_has_tls12() -> bool {
+    toolkit_security::tls::configured_provider()
+        .cipher_suites
+        .iter()
+        .any(|suite| suite.tls13().is_none())
+}
+
+/// The first rustls error in `err`'s source chain.
+#[allow(dead_code, reason = "used by the TLS bundle suites only")]
+pub fn rustls_error<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut source = Some(err);
+    while let Some(e) = source {
+        if let Some(found) = e.downcast_ref::<rustls::Error>() {
+            return Some(found);
+        }
+        // An I/O error reports the source of the error it wraps, not the
+        // wrapped error itself.
+        source = match e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+        {
+            Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+            None => e.source(),
+        };
+    }
+    None
+}
+
+/// The server certificate chains to a trusted CA but does not name the host.
+#[allow(dead_code, reason = "used by the TLS bundle suites only")]
+pub fn is_wrong_name(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        rustls_error(err),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. }
+        ))
+    )
+}
+
+/// The peer refused the handshake because no TLS version is shared.
+#[allow(dead_code, reason = "used by the TLS bundle suites only")]
+pub fn is_version_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        rustls_error(err),
+        Some(
+            rustls::Error::PeerIncompatible(_)
+                | rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion)
+        )
+    )
 }
 
 /// TLS server for `localhost` that answers every request with `200 tls-ok`.

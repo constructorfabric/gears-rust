@@ -1036,7 +1036,13 @@ impl GrpcHub {
         let layer = self.effective_auth_layer()?;
         let late = late.map(|r| (r, endpoint));
         if let Some(tls) = tls {
-            let incoming = crate::tls::TlsIncoming::new(listener, tls, self.handshake_timeout)?;
+            let advertised_host = self.advertise_addr.get().map(|(host, _)| host.clone());
+            let incoming = crate::tls::TlsIncoming::new(
+                listener,
+                tls,
+                self.handshake_timeout,
+                advertised_host,
+            )?;
             // tonic ends serving cleanly when its incoming stream ends, so a
             // dead accept loop is reported here, through the failure token,
             // as an error (the stream itself stays pending).
@@ -3759,6 +3765,75 @@ mod tests {
             CancellationToken::new(),
         )
         .with_client_tls(Some(process))
+    }
+
+    /// The TLS path keeps platform-plane authentication: with `internal_auth`
+    /// configured, a caller with a valid client certificate and no internal
+    /// token (or a wrong one) is refused before the service, and served with
+    /// the right one (ADR-0013 "Relation to the auth planes").
+    #[tokio::test]
+    async fn a_client_certificate_does_not_replace_the_internal_token() {
+        use crate::tls::tests::{Pki, contract_channel, echo_installer, echo_with_token};
+        use std::sync::atomic::Ordering;
+
+        const SECRET: &str = "dev-internal-token";
+
+        let pki = Pki::new("installation");
+        let ctx = tls_ctx(
+            serde_json::json!({
+                "listen_addr": "127.0.0.1:0",
+                "internal_auth": { "provider": "shared_secret", "secret": SECRET },
+                "tls": { "bundle": "internal", "client_auth": "required" },
+            }),
+            toolkit_security::tls::BetweenProcesses::Native,
+            &pki,
+        );
+        let hub = Arc::new(GrpcHub::default());
+        hub.init(&ctx).await.expect("init");
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let data = GrpcInstallerData {
+            gears: vec![GearInstallers {
+                gear_name: "test".to_owned(),
+                installers: vec![echo_installer(&calls)],
+            }],
+            more_batches: false,
+        };
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = {
+            let hub = Arc::clone(&hub);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                hub.run_with_installers(data, cancel, ReadySignal::from_sender(tx))
+                    .await
+            })
+        };
+        await_ready(rx).await;
+        let endpoint = hub.get_bound_endpoint().expect("bound endpoint");
+        assert!(endpoint.starts_with("https://"), "{endpoint}");
+
+        let channel = contract_channel(&endpoint, pki.client_bundle());
+        for token in [None, Some("wrong-token")] {
+            let refused = echo_with_token(channel.clone(), token)
+                .await
+                .expect_err("a client certificate alone is not a platform identity");
+            assert_eq!(
+                refused.code(),
+                tonic::Code::Unauthenticated,
+                "{token:?}: {refused}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the service never ran");
+
+        let reply = echo_with_token(channel, Some(SECRET))
+            .await
+            .expect("the certificate and the token together are accepted");
+        assert_eq!(reply, "peer:1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        cancel.cancel();
+        task.await.unwrap().expect("clean shutdown");
     }
 
     /// `init` resolves `tls` from the process bundles and applies the mode

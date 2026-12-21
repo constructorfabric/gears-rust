@@ -46,8 +46,8 @@ fn connect_lazy_touches_no_network() {
     // over.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client =
-        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
+    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None, Some(&plaintext()))
+        .expect("a valid endpoint");
 
     assert!(client.cache_backend("orders").is_ok());
     assert!(client.lock_backend("orders").is_ok());
@@ -62,8 +62,8 @@ fn a_factory_call_names_no_bound_profile_and_still_succeeds() {
     // `ProfileNotBound` - the same answer a bound-then-removed profile gives.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client =
-        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
+    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None, Some(&plaintext()))
+        .expect("a valid endpoint");
     assert!(client.cache_backend("no-such-profile").is_ok());
 }
 
@@ -79,6 +79,12 @@ fn an_invalid_endpoint_is_the_only_construction_failure() {
 
 fn tls_context(mode: BetweenProcesses) -> ClientTlsContext {
     ClientTlsContext::new(mode, BTreeMap::new(), None).expect("no default bundle to resolve")
+}
+
+/// Settings that allow plaintext on every build, for the tests that are not
+/// about TLS: a FIPS build refuses it in the other modes.
+fn plaintext() -> ClientTlsContext {
+    tls_context(BetweenProcesses::Mesh)
 }
 
 /// The plaintext shape of the endpoint `wiring::derive_endpoint` produces: a
@@ -110,8 +116,7 @@ fn native_refuses_a_plaintext_host_name_before_any_channel_exists() {
 /// keeps loopback on TLS too (ADR-0013 "Exemptions"). Read from the toolkit,
 /// not restated here.
 fn native_default_exempts_loopback() -> bool {
-    tls_context(BetweenProcesses::Native).requirement(None)
-        == TlsRequirement::RequiredExceptLocal
+    tls_context(BetweenProcesses::Native).requirement(None) == TlsRequirement::RequiredExceptLocal
 }
 
 /// The local exemption: a loopback IP literal is plaintext under `native`
@@ -138,37 +143,76 @@ fn native_exempts_a_loopback_ip_literal_only_without_the_fips_default() {
     }
 }
 
-/// The policy of a client with no `require_tls` of its own: only `native`
-/// with the FIPS default adds a requirement beyond the mode's rule. Modes
-/// `none` and `mesh` keep plaintext, as the toolkit's process-level clients do.
+/// The policy of a client with no `require_tls` of its own is the toolkit's
+/// requirement for the mode: a FIPS build refuses plaintext in every mode
+/// except `mesh`, no TLS context (mode `none`) included (ADR-0013 "FIPS
+/// behaviour").
 #[test]
-fn the_process_default_adds_a_requirement_only_under_native_with_the_fips_default() {
-    assert!(
-        !super::AddressTls::process_default(None).require_tls,
-        "no context is mode none"
-    );
-    for mode in [BetweenProcesses::None, BetweenProcesses::Mesh] {
-        assert!(
-            !super::AddressTls::process_default(Some(&tls_context(mode))).require_tls,
-            "{mode:?}"
-        );
+fn the_process_default_is_the_requirement_of_the_mode() {
+    let fips_default = ClientTlsContext::default().requirement(None) == TlsRequirement::Required;
+    let require_tls = |context: Option<&ClientTlsContext>| {
+        super::AddressTls::process_default(context).require_tls
+    };
+
+    assert_eq!(require_tls(None), fips_default, "no context is mode none");
+    for (mode, expected) in [
+        (BetweenProcesses::None, fips_default),
+        (BetweenProcesses::Native, fips_default),
+        (BetweenProcesses::Mesh, false),
+    ] {
+        let context = tls_context(mode);
+        assert_eq!(require_tls(Some(&context)), expected, "{mode:?}");
     }
-    assert_eq!(
-        super::AddressTls::process_default(Some(&tls_context(BetweenProcesses::Native)))
-            .require_tls,
-        !native_default_exempts_loopback(),
-    );
 }
 
-/// Mode `none` (and no TLS context at all) keeps the plaintext channel.
+/// Mode `none` (and no TLS context at all) keeps the plaintext channel, unless
+/// the FIPS default requires TLS: then a plaintext address is refused before
+/// any channel exists, as the wiring refuses it. `mesh` keeps plaintext on
+/// every build.
 #[test]
-fn mode_none_keeps_a_plaintext_channel_to_a_host_name() {
+fn mode_none_keeps_plaintext_only_without_the_fips_default() {
     let runtime = entered();
     let _reactor = runtime.enter();
-    let tls = tls_context(BetweenProcesses::None);
-    RemoteClusterClient::connect_lazy(DERIVED, None, Some(&tls))
-        .expect("mode none sends plaintext");
-    RemoteClusterClient::connect_lazy(DERIVED, None, None).expect("no context is mode none");
+    let none = tls_context(BetweenProcesses::None);
+    let fips_default = none.requirement(None) == TlsRequirement::Required;
+    for endpoint in [DERIVED, "http://127.0.0.1:9090"] {
+        for context in [None, Some(&none)] {
+            let result = RemoteClusterClient::connect_lazy(endpoint, None, context);
+            if fips_default {
+                let err = result.expect_err("the FIPS default requires TLS in mode none");
+                assert!(
+                    matches!(err, ClusterError::InvalidConfig { ref reason }
+                        if reason.contains("require_tls")),
+                    "{endpoint}: expected InvalidConfig naming require_tls, got: {err}"
+                );
+            } else {
+                result.unwrap_or_else(|err| panic!("{endpoint}: mode none, got: {err}"));
+            }
+        }
+        RemoteClusterClient::connect_lazy(endpoint, None, Some(&plaintext()))
+            .expect("mesh leaves the encryption to the mesh");
+    }
+}
+
+/// The secure profile reaches a client built from the process context: with
+/// mode `none` only a local address may be dialled, whatever its scheme. No
+/// reactor here either: the refusal comes before any channel exists.
+#[test]
+fn the_secure_profile_with_mode_none_refuses_every_remote_address() {
+    let strict = tls_context(BetweenProcesses::None).with_secure_profile(true);
+    for endpoint in [
+        DERIVED,
+        "https://cluster.platform.svc.cluster.local:9090",
+        "https://localhost:9090",
+    ] {
+        let err = RemoteClusterClient::connect_lazy(endpoint, None, Some(&strict))
+            .expect_err("the profile keeps mode none on the host");
+        assert!(
+            matches!(err, ClusterError::InvalidConfig { ref reason }
+                if reason.contains("secure profile")),
+            "{endpoint}: expected InvalidConfig naming the profile, got: {err}"
+        );
+    }
 }
 
 /// An `https` endpoint goes through the TLS connector, under every mode: the
@@ -218,8 +262,8 @@ fn the_sync_accessors_fail_safe_before_a_descriptor_is_fetched() {
     // being falsely satisfied.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client =
-        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
+    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None, Some(&plaintext()))
+        .expect("a valid endpoint");
 
     let cache = client.cache_backend("orders").expect("a handle");
     assert_eq!(cache.consistency(), CacheConsistency::EventuallyConsistent);
@@ -242,8 +286,8 @@ fn every_factory_hands_back_a_trait_object() {
     // these bindings are the compile-time statement of it.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client =
-        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
+    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None, Some(&plaintext()))
+        .expect("a valid endpoint");
 
     let _cache: Arc<dyn crate::cache::ClusterCacheBackend> =
         client.cache_backend("orders").expect("a handle");
@@ -262,7 +306,7 @@ async fn an_unreachable_cluster_is_a_retryable_provider_error() {
     //
     // Port 1 on loopback refuses immediately, which keeps the test fast and makes
     // the failure a connection error rather than a timeout.
-    let client = RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None, None)
+    let client = RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None, Some(&plaintext()))
         .expect("a valid endpoint");
     let cache = client.cache_backend("orders").expect("a handle");
 
@@ -288,7 +332,7 @@ async fn a_descriptor_fetch_against_an_unreachable_cluster_reports_the_same() {
     // `descriptor()` is the only `async` member of the trait and the only thing
     // `resolve()` awaits. It must fail like any other call rather than hanging:
     // startup never blocks on cluster reachability (invariant I6).
-    let client = RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None, None)
+    let client = RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None, Some(&plaintext()))
         .expect("a valid endpoint");
 
     let err = client

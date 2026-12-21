@@ -222,6 +222,112 @@ fn native_mode_refusals() {
     assert_eq!(tls.mode(), BetweenProcesses::Native);
 }
 
+/// A static endpoint that `native` would refuse on every call stops start-up
+/// and names its setting; `https`, a local endpoint and the other modes pass.
+#[test]
+fn native_refuses_a_plaintext_static_endpoint() {
+    let pki = Pki::new();
+    let fips = toolkit_contract::wiring::ClientTuning::default().effective_require_tls();
+    let config = |mode: &str, client: &str| {
+        format!(
+            "tls:\n  between_processes: {mode}\n  mesh: istio\n{}  client:\n    bundle: internal\n\
+             gears:\n  orders:\n    clients:\n      {client}\n",
+            pki.bundles_yaml()
+        )
+    };
+    let consumes = |entry: &str| format!("consumes: {{ billing: {{ {entry} }} }}");
+    let provides = |transport: &str, endpoint: &str| {
+        format!(
+            "provides: {{ orders_api: {{ transport: {transport}, endpoint: \"{endpoint}\" }} }}"
+        )
+    };
+    let plain = "http://billing.gears.svc:8080";
+    for (client, setting) in [
+        (
+            consumes(&format!("endpoint: \"{plain}\"")),
+            "gears.orders.clients.consumes.billing.endpoint",
+        ),
+        (
+            consumes(&format!(
+                "endpoint: \"https://billing:8443\", grpc_endpoint: \"{plain}\""
+            )),
+            "gears.orders.clients.consumes.billing.grpc_endpoint",
+        ),
+        (
+            consumes("endpoint: \"http://localhost:8080\""),
+            "gears.orders.clients.consumes.billing.endpoint",
+        ),
+        (
+            provides("rest", plain),
+            "gears.orders.clients.provides.orders_api.endpoint",
+        ),
+        (
+            provides("grpc", plain),
+            "gears.orders.clients.provides.orders_api.endpoint",
+        ),
+        // An explicit `true` drops the loopback exemption.
+        (
+            consumes("endpoint: \"http://127.0.0.1:8080\", require_tls: true"),
+            "gears.orders.clients.consumes.billing.endpoint",
+        ),
+    ] {
+        let err = err_of(&config("native", &client));
+        assert!(err.contains(&format!("{setting}: must be https")), "{err}");
+        load(&config("mesh", &client)).unwrap();
+        load(&config("none", &client)).unwrap();
+    }
+
+    load(&config(
+        "native",
+        &consumes("endpoint: \"https://billing:8443\", grpc_endpoint: \"HTTPS://billing:9443\""),
+    ))
+    .unwrap();
+    // A loopback literal is exempt, except by the FIPS-build default.
+    let local = load(&config(
+        "native",
+        &consumes("endpoint: \"http://127.0.0.1:8080\", grpc_endpoint: \"http://[::1]:9090\""),
+    ));
+    assert_eq!(local.is_err(), fips, "{local:?}");
+}
+
+/// A provided contract over REST needs an `http` or `https` endpoint in every
+/// mode; the HTTP client refuses any other on every call. gRPC takes a UDS.
+#[test]
+fn a_rest_endpoint_that_is_not_http_is_refused_at_start_up() {
+    let config = |transport: &str, endpoint: &str| {
+        format!(
+            "gears:\n  orders:\n    clients:\n      provides:\n        orders_api:\n          \
+             transport: {transport}\n          endpoint: \"{endpoint}\"\n"
+        )
+    };
+    for endpoint in ["unix:/run/x.sock", "grpc://billing:50051", "billing:8080"] {
+        let err = err_of(&config("rest", endpoint));
+        assert!(
+            err.contains("gears.orders.clients.provides.orders_api.endpoint: must be an http://"),
+            "{err}"
+        );
+        assert!(!err.contains(endpoint), "{err}");
+    }
+    load(&config("rest", "HTTP://127.0.0.1:8080")).unwrap();
+    load(&config("rest", "https://billing:8443")).unwrap();
+    load(&config("grpc", "unix:/run/x.sock")).unwrap();
+}
+
+/// Start-up logs the effective mode, also when `tls` is not configured.
+#[test]
+#[tracing_test::traced_test]
+fn start_up_logs_the_effective_mode() {
+    load_process_tls(&parse("").unwrap()).unwrap();
+    assert!(logs_contain(
+        "tls.between_processes: none, tls.secure_profile: false"
+    ));
+    let mesh = "tls:\n  between_processes: mesh\n  mesh: istio\n  secure_profile: true\n";
+    load_process_tls(&parse(mesh).unwrap()).unwrap();
+    assert!(logs_contain(
+        "tls.between_processes: mesh, tls.secure_profile: true"
+    ));
+}
+
 #[test]
 fn mesh_needs_a_declared_mesh() {
     for mesh in ["", "  mesh: \"  \"\n"] {
@@ -316,10 +422,49 @@ async fn reloaders_stop_on_cancel() {
         pki.path("ca.crt")
     );
     let tls = load(&yaml).unwrap();
+    let bundle = Arc::clone(tls.client_context().bundle("polled").unwrap());
+    let rotate = || std::fs::copy(Pki::new().path("ca.crt"), pki.path("ca.crt")).unwrap();
+    let first = bundle.current().generation();
     let cancel = CancellationToken::new();
     tls.spawn_reloaders(&cancel);
+    // The reloader task holds one reference, a poll in flight another. No poll
+    // has started: the task first runs at the next await.
+    let without_reloader = Arc::strong_count(&bundle) - 1;
+
+    // Running: a changed file is picked up.
+    rotate();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while bundle.current().generation() == first {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reloader picks the change up");
+
+    // Stopped: the task and any poll in flight end, and a change stays pending.
     cancel.cancel();
-    tokio::task::yield_now().await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while Arc::strong_count(&bundle) > without_reloader {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reloader ends on cancel");
+    let stopped = bundle.current().generation();
+    rotate();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        bundle.current().generation(),
+        stopped,
+        "no poll after cancel"
+    );
+    assert!(
+        matches!(
+            bundle.reload_if_changed(std::time::SystemTime::now()),
+            toolkit_security::tls::ReloadOutcome::Reloaded { .. }
+        ),
+        "the change was there to be picked up"
+    );
 }
 
 /// The listener side of `oop_http` (ADR-0013): building the server TLS from

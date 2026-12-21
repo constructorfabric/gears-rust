@@ -35,11 +35,14 @@ Public HTTPS at the gateway protects only the incoming connection.
 | Deployment | Example | How ToolKit treats the call |
 | --- | --- | --- |
 | Profile 1 | Orders and AuthZ share a process. | A direct Rust call has no network connection to encrypt. |
-| Profile 2 | A host starts a child process on the same machine. | A loopback IP, Unix socket or named pipe qualifies for the local exception. A process on another VM needs network protection under the secure profile. |
+| Profile 2 | A host starts a child process on the same machine. | A loopback IP or Unix socket qualifies for the local exception. A process on another VM needs network protection under the secure profile. |
 | Profile 3 | Orders calls `authz.gears.svc` in Kubernetes. | A Service name counts as a network destination even if both pods run on one node. |
 
 The loopback exception applies to IP literals such as `127.0.0.1` and `::1`. Hostnames,
 including `localhost`, do not qualify. An independent TLS requirement still applies locally.
+For example, directory clients in a FIPS build refuse plaintext even over loopback or a Unix
+socket, unless a mesh is declared. See
+[exemptions](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md#exemptions).
 
 ## Inter-process protection modes
 
@@ -131,8 +134,8 @@ oop_http:
     client_auth: required
 ```
 
-The `client_auth` setting applies to the listener. With `none`, only the server presents a
-certificate. With `optional`, a caller may omit its certificate, but the server rejects an
+The `client_auth` setting applies to the listener. With `none`, the
+runtime default, only the server presents a certificate. With `optional`, a caller may omit its certificate, but the server rejects an
 untrusted one. With `required`, both cases fail. The secure profile rejects `optional`
 even on loopback.
 
@@ -309,8 +312,11 @@ request to an HTTPS replica or the reverse. Calls can fail while replicas use di
 
 1. **Prepare trust and identities.** Start with `none` and the secure profile off. Configure
    clients, including direct gateway upstreams, before switching listeners. On FIPS builds,
-   upgraded Kubernetes DNS clients default to HTTPS even in `none`. Coordinate that upgrade
-   with the cluster listener switch.
+   upgraded directory clients of every worker and of the gateway proxy require HTTPS even in
+   `none`, on loopback too, and Kubernetes DNS cluster clients default to HTTPS. Switch grpc-hub
+   to TLS, both directory endpoints to `https` and the cluster listener in the same step as that
+   upgrade, or declare an existing mesh. The default Flight Control configuration uses a plaintext
+   loopback directory endpoint, so a FIPS build does not start with it.
 2. **Switch one service at a time.** Enable HTTPS with `client_auth: optional`. This accepts
    a missing client certificate and rejects an untrusted one. Update advertised and static
    endpoints, direct gateways, gRPC and DNS clients at the same time. When grpc-hub switches,

@@ -143,6 +143,11 @@ pub fn expand_grpc_client(
         ///   is the tonic request message type for the corresponding RPC.
         /// - Each domain response type must be constructible from the tonic response
         ///   inner type, typically via `From<ProtoResponse>` or `Into<DomainResponse>`.
+        ///
+        /// Not covered by the process TLS policy (`tls.between_processes`, ADR-0013):
+        /// `connect` and `connect_with_config` are plaintext only, in every mode. Between
+        /// processes use a contract client, or `from_channel` with a channel built from
+        /// `ClientTlsContext::process_grpc_connector`.
         #vis struct #struct_ident {
             inner: #tonic_client_type,
         }

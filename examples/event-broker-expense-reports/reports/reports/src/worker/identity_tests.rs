@@ -2,7 +2,7 @@ use toolkit_auth::TokenError;
 use toolkit_security::SecurityContext;
 use uuid::{Uuid, uuid};
 
-use super::{SignInFailure, WorkerIdentityError, WorkerSignIn};
+use super::{SignInFailure, TokenIssuer, WorkerIdentityError, WorkerSignIn};
 
 const TENANT_A: Uuid = uuid!("a0000000-0000-4000-8000-000000000001");
 const TENANT_B: Uuid = uuid!("b0000000-0000-4000-8000-000000000002");
@@ -45,6 +45,35 @@ fn an_identity_naming_no_caller_or_another_tenant_is_not_accepted() {
             ("nil tenant configured", Err(SignInFailure::NotAccepted)),
         ]
     );
+}
+
+/// A key file whose line breaks were lost, named as a CA bundle: the parse
+/// error repeats that line, the set-up error must not, in no form (text, byte
+/// list, `source()` chain).
+#[test]
+fn an_unreadable_ca_file_is_named_without_its_content() {
+    const SECRET: &str = "c2VjcmV0LWtleS1ieXRlcw";
+    let secret_bytes = format!("{:?}", SECRET.as_bytes());
+    let secret_bytes = secret_bytes.trim_matches(['[', ']']);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("ca.pem");
+    for pem in [
+        format!("-----BEGIN PRIVATE KEY-----{SECRET}-----END PRIVATE KEY-----"),
+        format!("-----BEGIN CERTIFICATE-----\n{SECRET}!\n-----END CERTIFICATE-----\n"),
+    ] {
+        std::fs::write(&path, pem).expect("the file is written");
+        let error = TokenIssuer::read_bundle(&path).expect_err("not a CA bundle");
+        let text = error.to_string();
+        assert!(
+            text.contains("ca.pem") && text.contains("cannot be read as PEM: a PEM "),
+            "{text}"
+        );
+        assert!(std::error::Error::source(&error).is_none(), "{error:?}");
+        for text in [text, format!("{error:?}")] {
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(!text.contains(secret_bytes), "{text}");
+        }
+    }
 }
 
 #[test]

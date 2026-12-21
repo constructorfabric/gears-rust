@@ -1023,7 +1023,7 @@ impl InternalAuthenticator for AxisInternal {
 }
 
 /// `OperationBuilder` routes: `/axis/v1/p` platform, `/anon` anonymous, `/auth` authenticated.
-fn axis_gear(bearer: bool, internal: bool) -> Router {
+fn axis_routes() -> (Router, OopRoutePolicy) {
     use crate::api::{OpenApiRegistryImpl, OperationBuilder};
 
     async fn ok() -> &'static str {
@@ -1059,7 +1059,13 @@ fn axis_gear(bearer: bool, internal: bool) -> Router {
         .handler(ok)
         .json_response(StatusCode::OK, "OK")
         .register(router, &registry);
+    let policy = OopRoutePolicy::from_specs(registry.operation_specs.iter());
+    (router, policy)
+}
 
+/// [`axis_routes`] behind the ingress layers, with the given authenticators.
+fn axis_gear(bearer: bool, internal: bool) -> Router {
+    let (router, policy) = axis_routes();
     let mut options = OopServeOptions::new(
         "axis-gear".to_owned(),
         "i-1".to_owned(),
@@ -1074,7 +1080,6 @@ fn axis_gear(bearer: bool, internal: bool) -> Router {
         options =
             options.with_internal_authenticator(Some(DynInternalAuthenticator::new(AxisInternal)));
     }
-    let policy = OopRoutePolicy::from_specs(registry.operation_specs.iter());
     layer_gear_router(
         router,
         policy,
@@ -2558,6 +2563,127 @@ mod tls {
             assert!(result.is_err(), "{identity:?}: {result:?}");
         }
         stop(server, &cancel).await;
+    }
+
+    /// Both auth planes apply behind the TLS listener, and a verified client
+    /// certificate is not a credential of either.
+    #[tokio::test]
+    async fn a_client_certificate_alone_does_not_authenticate() {
+        let pki = TestPki::new();
+        let addr = free_addr();
+        let cancel = CancellationToken::new();
+        let options = OopServeOptions::new(
+            "axis-gear".to_owned(),
+            "i-1".to_owned(),
+            format!("https://{addr}"),
+            addr,
+            Arc::new(E2eDirectory::default()),
+        )
+        .with_bearer_authenticator(Some(DynBearerAuthenticator::new(AxisBearer)))
+        .with_internal_authenticator(Some(DynInternalAuthenticator::new(AxisInternal)))
+        .with_tls(Some(pki.server_tls(ClientAuth::Required)));
+        let mut server =
+            OopHttpServer::start(readiness(Vec::<String>::new()), options, cancel.clone())
+                .await
+                .expect("server should bind");
+        let (router, policy) = axis_routes();
+        server
+            .attach(router, "{}".to_owned(), policy)
+            .expect("attach");
+
+        let client = TestPki::http_client(pki.client_bundle(Some(false)));
+        let status = async |path: &str, header: Option<(&str, &str)>| {
+            let mut request = client.get(&format!("https://{addr}{path}"));
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            request.send().await.expect("request").status().as_u16()
+        };
+        // The connection itself is accepted: an anonymous route answers.
+        assert_eq!(status("/axis/v1/anon", None).await, 200);
+
+        let tenant = "/axis/v1/auth";
+        assert_eq!(status(tenant, None).await, 401);
+        let bearer = |value| Some(("authorization", value));
+        assert_eq!(status(tenant, bearer("Bearer wrong")).await, 401);
+        assert_eq!(status(tenant, bearer(AXIS_BEARER)).await, 200);
+
+        let platform = "/axis/v1/p";
+        assert_eq!(status(platform, None).await, 401);
+        assert_eq!(
+            status(platform, Some(("x-toolkit-internal-token", AXIS_SA))).await,
+            200
+        );
+        stop(server, &cancel).await;
+    }
+
+    /// The accept loop dies while a client holds a streaming response: the
+    /// process is cancelled at once, and the open stream delays the end of
+    /// the server by a bounded time only.
+    #[tokio::test]
+    async fn an_open_stream_does_not_hold_a_server_whose_accept_loop_died() {
+        use futures_util::StreamExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use crate::runtime::tls_test_pki::connect;
+
+        let pki = TestPki::new();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(pki.server_tls(ClientAuth::None).config());
+        let connector = TestPki::raw_connector(&pki.client_bundle(None));
+        let (client, accepted) = tokio::join!(connect(&connector, addr), async {
+            let (stream, peer) = tcp.accept().await.unwrap();
+            (acceptor.accept(stream).await.unwrap(), peer)
+        });
+        let mut client = client.unwrap();
+
+        let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+        let (listener, tx) =
+            crate::runtime::tls_listener::tests::listener_with_loop(tokio::spawn(async move {
+                drop(failed.await);
+                panic!("accept loop bug")
+            }));
+        tx.send(accepted).await.unwrap();
+        let router = Router::new().route(
+            "/stream",
+            get(|| async {
+                let first = futures_util::stream::iter([Ok::<_, std::io::Error>("event")]);
+                Body::from_stream(first.chain(futures_util::stream::pending()))
+            }),
+        );
+        let cancel = CancellationToken::new();
+        let served = tokio::spawn(serve_loop(
+            MainListener::Tls(listener),
+            router,
+            DrainGuard::new(readiness(Vec::<String>::new())),
+            None,
+            Duration::from_millis(100),
+            cancel.clone(),
+        ));
+
+        client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while !seen.windows(5).any(|w| w == b"event") {
+            let mut chunk = [0_u8; 256];
+            let n = client.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0, "the stream is open");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+
+        fail.send(()).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), cancel.cancelled())
+            .await
+            .expect("the process is cancelled while the stream is still open");
+        let result = tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the open stream does not hold the serve loop")
+            .expect("no panic");
+        assert!(result.is_err(), "{result:?}");
+        drop(client);
     }
 
     #[tokio::test]

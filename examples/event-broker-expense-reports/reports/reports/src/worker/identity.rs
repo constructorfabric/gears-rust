@@ -18,6 +18,7 @@ use toolkit_auth::{
 };
 use toolkit_http::HttpClientConfig;
 use toolkit_security::SecurityContext;
+use toolkit_security::tls::pem_error_text;
 use url::Url;
 use uuid::Uuid;
 
@@ -44,9 +45,9 @@ impl TokenIssuer {
     }
 
     fn read_bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>, WorkerSignInSetupError> {
-        let unreadable = |source| WorkerSignInSetupError::UnreadableCa {
+        let unreadable = |err: pem::Error| WorkerSignInSetupError::UnreadableCa {
             path: path.to_owned(),
-            source,
+            reason: pem_error_text(&err),
         };
         let certificates = CertificateDer::pem_file_iter(path)
             .map_err(unreadable)?
@@ -307,13 +308,15 @@ impl From<EventBrokerError> for SignInFailure {
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerSignInSetupError {
     #[error(
-        "worker_token_issuer.ca_certificate_paths: {} cannot be read as PEM: {source}",
+        "worker_token_issuer.ca_certificate_paths: {} cannot be read as PEM: {reason}",
         .path.display()
     )]
     UnreadableCa {
         path: PathBuf,
-        #[source]
-        source: pem::Error,
+        /// What is wrong with the file. The parse error itself is dropped: it
+        /// repeats the offending line, which is key material when the path
+        /// names a key file by mistake.
+        reason: String,
     },
     #[error(
         "worker_token_issuer.ca_certificate_paths: {} holds no certificate",

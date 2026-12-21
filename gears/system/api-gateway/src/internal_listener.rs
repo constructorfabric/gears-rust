@@ -32,7 +32,7 @@
 //! address is the peer address: `trusted_proxy_hops` is the edge's.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -41,9 +41,11 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use axum::{Extension, Router};
+use dashmap::DashSet;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OperationSpec;
+use toolkit::bootstrap::oop::validate_advertise_uri;
 use toolkit::bootstrap::tls::{
     API_GATEWAY_INTERNAL_LISTENER, ListenerTlsCheck, build_listener_tls,
     check_internal_listener_configured, check_listener_tls,
@@ -57,6 +59,9 @@ use crate::config::ApiGatewayConfig;
 /// The `listener` label of the internal listener's TLS handshake audit
 /// events and metric.
 pub const INTERNAL_LISTENER_NAME: &str = "api_gateway_internal";
+
+/// The config path of the opt-in to a loopback advertised host, for messages.
+const ALLOW_LOOPBACK_ADVERTISE: &str = "api-gateway.config.internal_allow_loopback_advertise";
 
 /// The listener a request arrived on (request extension).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +104,9 @@ pub struct RouteSurfaces {
     /// Route template (unprefixed, as declared) → method → internal.
     routes: Arc<HashMap<String, HashMap<Method, bool>>>,
     router: GatedRouter,
+    /// Templates without an operation already reported by
+    /// [`note_undeclared`](Self::note_undeclared).
+    undeclared: Arc<DashSet<String>>,
 }
 
 impl RouteSurfaces {
@@ -117,7 +125,26 @@ impl RouteSurfaces {
         Self {
             routes: Arc::new(routes),
             router: gated,
+            undeclared: Arc::default(),
         }
+    }
+
+    /// Report, once per template, a request on the internal listener for a
+    /// gear route that no operation declares (a raw `Router::route`). Its
+    /// surface is unknown, so only the edge serves it. axum does not list the
+    /// routes of a router, so such a route shows only when it is called.
+    fn note_undeclared(&self, template: &str) {
+        if self.routes.contains_key(template)
+            || crate::gear::is_gateway_route(template)
+            || !self.undeclared.insert(template.to_owned())
+        {
+            return;
+        }
+        tracing::warn!(
+            path = %template,
+            "a gear route without an OperationSpec was called on the internal listener, which \
+             does not serve it: register it with OperationBuilder, or call it on the edge listener"
+        );
     }
 
     /// Whether `method` on `template` is internal; `None` when no operation
@@ -186,6 +213,9 @@ pub async fn route_surface_gate(
     if served {
         return next.run(request).await;
     }
+    if internal && let Some(template) = template.as_deref() {
+        surfaces.note_undeclared(template);
+    }
     tracing::debug!(
         method = %request.method(),
         path = %request.uri().path(),
@@ -195,12 +225,102 @@ pub async fn route_surface_gate(
     (surfaces.router.refusal)()
 }
 
+/// How many routes a start-up warning names.
+const LISTED_ROUTES: usize = 10;
+
+/// The settings that decide the start-up warnings about the route split.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteSplit {
+    pub mode: BetweenProcesses,
+    pub secure_profile: bool,
+    /// Whether the edge serves internal routes, the profile applied.
+    pub edge_serves_internal: bool,
+}
+
+/// The start-up warnings about routes that a listener does not serve, or
+/// still serves, for a gateway with the internal listener.
+pub fn route_split_warnings<'a>(
+    specs: impl IntoIterator<Item = &'a OperationSpec>,
+    split: RouteSplit,
+) -> Vec<String> {
+    let (internal, exposed): (Vec<_>, Vec<_>) =
+        specs.into_iter().partition(|spec| spec.is_internal());
+    let mut warnings = Vec::new();
+    if !internal.is_empty() {
+        if split.secure_profile && !split.edge_serves_internal {
+            warnings.push(format!(
+                "tls.secure_profile: the edge listener does not serve {} internal route(s), only \
+                 the internal listener does; a route for external clients needs `.exposed()`: {}",
+                internal.len(),
+                list_routes(&internal)
+            ));
+        } else if split.mode == BetweenProcesses::Native && split.edge_serves_internal {
+            warnings.push(format!(
+                "tls.between_processes: native: the edge listener, which has no TLS setting, still \
+                 serves {} internal route(s) until tls.secure_profile is enabled",
+                internal.len()
+            ));
+        }
+    }
+    if !exposed.is_empty() {
+        warnings.push(format!(
+            "the service directory advertises the REST gears of this process at the internal \
+             listener, which does not serve their {} exposed route(s); a process that resolves \
+             such a gear through the directory gets 404 for: {}",
+            exposed.len(),
+            list_routes(&exposed)
+        ));
+    }
+    warnings
+}
+
+/// `METHOD path` of the first [`LISTED_ROUTES`] of `specs`, sorted by path.
+fn list_routes(specs: &[&OperationSpec]) -> String {
+    let mut routes: Vec<_> = specs
+        .iter()
+        .map(|spec| (spec.path.as_str(), spec.method.as_str()))
+        .collect();
+    routes.sort_unstable();
+    let listed: Vec<_> = routes
+        .iter()
+        .take(LISTED_ROUTES)
+        .map(|(path, method)| format!("{method} {path}"))
+        .collect();
+    let listed = listed.join(", ");
+    match routes.len().saturating_sub(LISTED_ROUTES) {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
+    }
+}
+
+/// The rules of `oop_http.advertise_uri` for `uri`
+/// ([`validate_advertise_uri`]), plus one: an unspecified host is refused
+/// whatever `allow_loopback` says, as a URI derived from an unspecified bind
+/// is. Returns the host.
+fn check_advertise_uri(uri: &str, allow_loopback: bool) -> anyhow::Result<String> {
+    let setting = API_GATEWAY_INTERNAL_LISTENER.advertise_uri;
+    let host = validate_advertise_uri(uri, allow_loopback, setting, ALLOW_LOOPBACK_ADVERTISE)?;
+    let unspecified = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_unspecified());
+    if unspecified {
+        anyhow::bail!(
+            "invalid {setting}: '{uri}' names an unspecified address, which other processes \
+             cannot reach, whatever {ALLOW_LOOPBACK_ADVERTISE} says; set a routable host"
+        );
+    }
+    Ok(host)
+}
+
 /// The internal listener's settings, resolved and checked at `init`.
 #[derive(Clone)]
 pub struct InternalListenerSettings {
     addr: SocketAddr,
     tls: Option<Arc<ServerTls>>,
     explicit_advertise: Option<String>,
+    allow_loopback_advertise: bool,
     prefix: String,
 }
 
@@ -210,6 +330,7 @@ impl std::fmt::Debug for InternalListenerSettings {
             .field("addr", &self.addr)
             .field("tls", &self.tls.as_ref().map(|tls| tls.bundle().name()))
             .field("explicit_advertise", &self.explicit_advertise)
+            .field("allow_loopback_advertise", &self.allow_loopback_advertise)
             .field("prefix", &self.prefix)
             .finish()
     }
@@ -251,7 +372,9 @@ impl InternalListenerSettings {
     /// `native` without the internal listener, the secure profile with an
     /// edge that serves the internal routes on a routable address, an invalid
     /// `internal_bind_addr`, an `internal_tls` that cannot be built, or a
-    /// broken listener or advertise rule. Messages name the setting.
+    /// broken listener or advertise rule, which includes a loopback advertised
+    /// host without `internal_allow_loopback_advertise`. Messages name the
+    /// setting.
     pub fn resolve(
         cfg: &ApiGatewayConfig,
         tls_context: Option<&ClientTlsContext>,
@@ -280,19 +403,9 @@ impl InternalListenerSettings {
             addr,
             tls,
             explicit_advertise: cfg.internal_advertise_uri.clone(),
+            allow_loopback_advertise: cfg.internal_allow_loopback_advertise,
             prefix: prefix.to_owned(),
         };
-        check_listener_tls(
-            &API_GATEWAY_INTERNAL_LISTENER,
-            &ListenerTlsCheck {
-                mode,
-                listen_addr: addr,
-                advertise_uri: &settings.advertise_uri(addr),
-                advertise_explicit: settings.explicit_advertise.is_some(),
-                tls: settings.tls.as_deref(),
-                secure_profile: tls_context.is_some_and(ClientTlsContext::secure_profile),
-            },
-        )?;
         if addr.ip().is_unspecified() && settings.explicit_advertise.is_none() {
             anyhow::bail!(
                 "{}: must be set when {} is an unspecified address ({addr}): the gears this \
@@ -302,6 +415,19 @@ impl InternalListenerSettings {
                 API_GATEWAY_INTERNAL_LISTENER.listen_addr
             );
         }
+        let advertise_uri = settings.advertise_uri(addr);
+        check_advertise_uri(&advertise_uri, settings.allow_loopback_advertise)?;
+        check_listener_tls(
+            &API_GATEWAY_INTERNAL_LISTENER,
+            &ListenerTlsCheck {
+                mode,
+                listen_addr: addr,
+                advertise_uri: &advertise_uri,
+                advertise_explicit: settings.explicit_advertise.is_some(),
+                tls: settings.tls.as_deref(),
+                secure_profile: tls_context.is_some_and(ClientTlsContext::secure_profile),
+            },
+        )?;
         Ok(Some(settings))
     }
 
@@ -330,10 +456,11 @@ impl InternalListenerSettings {
         let advertised = self.advertise_uri(bound);
         log_bound(bound, self.tls.as_ref());
         let socket = if let Some(tls) = &self.tls {
+            let host = check_advertise_uri(&advertised, self.allow_loopback_advertise)?;
             InternalSocket::Tls(TlsListener::new(
                 tcp,
                 Arc::clone(tls),
-                &TlsListenerOptions::new(INTERNAL_LISTENER_NAME),
+                &TlsListenerOptions::new(INTERNAL_LISTENER_NAME).with_advertised_host(Some(host)),
             )?)
         } else {
             InternalSocket::Plain(tcp)

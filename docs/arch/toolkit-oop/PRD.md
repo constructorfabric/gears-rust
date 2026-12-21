@@ -130,8 +130,9 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 ### 3.1 Gear-Specific Environment Constraints
 
 - OoP Workers MUST run on Linux, macOS, or Windows. K8s Native profile requires Linux containers.
-- On-premise single-host communication uses UDS (Unix) or named pipes (Windows). Multi-host communication uses TCP and
-  requires mTLS (P2).
+- On-premise single-host communication uses UDS (Unix) or named pipes (Windows). Multi-host communication uses TCP (P2);
+  the secure installation profile requires native mTLS or a declared mesh for it
+  ([ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md)).
 - K8s Native profile requires Kubernetes 1.26+ with DNS-based service discovery.
 - The built-in api-gateway is Axum-based and runs inside the Flight Control process. External gateways are configured via
   the GatewayProvider abstraction.
@@ -164,7 +165,8 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 - Deployment Profile 2 (Self-Hosted): OoP Workers over UDS/pipes, bootstrap-token platform
   auth) and multi-node on-premise (mTLS). Deferred from P1 — the platform-plane `BootstrapToken` / `MtlsIdentity`
   credential variants are defined for forward-compatibility but are not validated/wired in P1 (which targets Profile 1 +
-  Profile 3)
+  Profile 3). Native mTLS that protects the channel is decided separately in
+  [ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md) and does not use these variants
 - Multi-gear OoP Workers (bundled binaries running several gears in one process)
 - OoP plugins: plugin gears running out-of-process with transport-transparent ClientHub resolution (Path C — hybrid
   transport abstraction behind `ClientHub` scoped)
@@ -748,8 +750,9 @@ Details body. The caller process MUST NOT crash.
 
 ## 11. Assumptions
 
-- All OoP communication within a single host or k8s cluster occurs over a trusted network. Multi-host on-premise (P2)
-  will add mTLS.
+- All OoP communication within a single host or k8s cluster occurs over a trusted network. Where that does not hold,
+  including multi-host on-premise (P2), traffic between processes is protected as
+  [ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md) defines.
 - The existing `OperationBuilder` (type-state builder pattern with compile-time enforcement of handler + response +
   auth) already generates correct OpenAPI 3.x specs via `utoipa` and `OpenApiRegistryImpl.build_openapi()`. No major
   changes to OpenAPI generation are needed.

@@ -46,6 +46,7 @@ tls:
   listeners: true               # false: bundle and clients only, listeners stay plaintext (rollout step 1)
   betweenProcesses: none        # none | native | mesh (`native` needs enabled: true, `mesh` forbids it)
   mesh: ""                      # the declared mesh (istio, linkerd, ...); required with `mesh`
+  secureProfile: false          # renders tls.secure_profile: true (last rollout step); needs native or mesh
   clientAuth: required          # none | optional | required; use `optional` while rolling out
   reloadInterval: 30s           # how often the process re-reads the mounted files
   secretName: ""                # an existing Secret; empty with certManager.enabled -> <fullname>-tls
@@ -68,8 +69,9 @@ tls:
   clusterDomain: cluster.local
   extraDnsNames: []             # more names peers dial (for example per-instance names)
   ipAddresses: []
-  probePort: 8081               # plaintext probe listener (/healthz, /readyz, /health) when TLS is on
-  config: {}                    # merged over the rendered config when TLS is on
+  probePort: 8081               # plaintext probe listener (/healthz, /readyz, /health); required while TLS is served
+  config: {}                    # your overrides, merged last whenever enabled is true; refused under mesh, and
+                                # left out without an error when enabled is false (a rollback)
 
 probes:
   liveness:

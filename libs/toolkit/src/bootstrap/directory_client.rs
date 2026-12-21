@@ -12,7 +12,7 @@ use toolkit_transport_grpc::client::{GrpcClientConfig, connect_lazy_with_connect
 ///
 /// The endpoint is checked against `tls` first
 /// ([`ClientTlsContext::directory_connector`]): under `native` a plaintext
-/// endpoint that is not a loopback IP literal, a UDS or a named pipe is
+/// endpoint that is not a loopback IP literal or a UDS is
 /// refused here, before a channel or a credential exists. An `https`
 /// endpoint connects over TLS with the default client bundle; any other one
 /// uses tonic's own connector, as before.

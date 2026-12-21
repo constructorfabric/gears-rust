@@ -5,7 +5,11 @@
 //! validates the files; [`TlsBundle::reload_if_changed`] re-reads them and
 //! swaps in the new material only when it validates. Readers take one
 //! immutable [`TlsMaterial`] snapshot, so identity and trust always come from
-//! the same generation of files.
+//! the same generation of files. The files are read twice and used only when
+//! both reads agree. That catches a set replaced while it is being read (the
+//! atomic swap of a Kubernetes volume), not files written one after another
+//! with a pause: a set read in the pause is validated, and used if valid (the
+//! new identity with the old `ca`), until the next poll reads the rest.
 //!
 //! The initial load (`TLS bundle loaded`) and each successful reload
 //! (`TLS bundle reloaded`) are logged at `INFO` with the bundle name, the
@@ -15,7 +19,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -142,6 +146,16 @@ pub enum TlsBundleError {
         /// The I/O error.
         #[source]
         source: std::io::Error,
+    },
+    /// The files kept changing while they were read, so no consistent set
+    /// could be loaded.
+    #[error(
+        "tls.bundles.{bundle}: the files kept changing while they were being read; \
+         no consistent set could be loaded"
+    )]
+    Unstable {
+        /// Bundle name.
+        bundle: String,
     },
     /// A file was read but its content is refused.
     #[error("tls.bundles.{bundle}.{setting}: {reason} ({})", path.display())]
@@ -300,6 +314,11 @@ pub enum ReloadOutcome {
         /// Generation of the new material.
         generation: u64,
     },
+    /// The files changed while they were being read, so what was read may mix
+    /// two rotations. The previous material stays and the next poll reads
+    /// again; this is not a failed reload, but every fifth in a row is logged
+    /// as a warning.
+    ChangedDuringRead,
     /// The files changed but do not validate; the previous material stays.
     Failed(TlsBundleError),
 }
@@ -316,7 +335,13 @@ struct ReloadState {
     /// on every poll, so a failure that depends on time (a leaf that is not
     /// valid yet) clears by itself.
     last_failure: Option<(Option<Files>, String)>,
+    /// How many polls in a row ended in [`ReloadOutcome::ChangedDuringRead`].
+    unsettled: u32,
 }
+
+/// Every how many [`ReloadOutcome::ChangedDuringRead`] in a row a warning is
+/// logged: files that never settle keep an old leaf in use until it expires.
+const UNSETTLED_WARN_EVERY: u32 = 5;
 
 /// A loaded, reloadable bundle. Share it as `Arc<TlsBundle>`.
 pub struct TlsBundle {
@@ -326,6 +351,7 @@ pub struct TlsBundle {
     material: RwLock<Arc<TlsMaterial>>,
     reload: Mutex<ReloadState>,
     reload_failures: AtomicU64,
+    client_fips_logged: AtomicBool,
 }
 
 impl fmt::Debug for TlsBundle {
@@ -356,6 +382,8 @@ impl TlsBundle {
     /// [`TlsBundleError::Config`] when `certificate` and `private_key` are not
     /// set together or the bundle has neither an identity nor `ca`;
     /// [`TlsBundleError::Read`] for an unreadable file;
+    /// [`TlsBundleError::Unstable`] when the files do not stop changing while
+    /// they are read;
     /// [`TlsBundleError::Invalid`] when a file does not parse, the chain is
     /// out of order, the leaf is outside its validity window, the provider
     /// refuses the key, or the key does not match the leaf.
@@ -366,7 +394,7 @@ impl TlsBundle {
         now: SystemTime,
     ) -> Result<Arc<Self>, TlsBundleError> {
         check_spec(name, &spec)?;
-        let files = read_files(name, &spec)?;
+        let files = read_settled(name, || read_files(name, &spec))?;
         let material = Arc::new(validate(name, &spec, &files, &provider, now, 1)?);
         log_published(name, &material, LOADED);
         Ok(Arc::new(Self {
@@ -377,8 +405,10 @@ impl TlsBundle {
             reload: Mutex::new(ReloadState {
                 current: files,
                 last_failure: None,
+                unsettled: 0,
             }),
             reload_failures: AtomicU64::new(0),
+            client_fips_logged: AtomicBool::new(false),
         }))
     }
 
@@ -434,10 +464,24 @@ impl TlsBundle {
     /// the bundle and file (never key bytes) and counted in
     /// [`Self::reload_failures`].
     ///
+    /// New content is read twice, and used only when both reads agree: files
+    /// replaced between two reads (a Kubernetes volume update) would otherwise
+    /// pair the old identity with the new `ca`. See
+    /// [`ReloadOutcome::ChangedDuringRead`]. A read error, of either read, is a
+    /// failed reload.
+    ///
     /// Blocking file I/O: call it from a blocking context. Meant for one
     /// caller at a time (the bundle's reloader).
     pub fn reload_if_changed(&self, now: SystemTime) -> ReloadOutcome {
-        let files = match read_files(&self.name, &self.spec) {
+        self.reload_with(now, || read_files(&self.name, &self.spec))
+    }
+
+    fn reload_with(
+        &self,
+        now: SystemTime,
+        mut read: impl FnMut() -> Result<Files, TlsBundleError>,
+    ) -> ReloadOutcome {
+        let files = match read() {
             Ok(files) => files,
             Err(err) => return self.fail(None, err),
         };
@@ -446,8 +490,14 @@ impl TlsBundle {
             if state.current == files {
                 // Back to the content in use: a later failure is news again.
                 state.last_failure = None;
+                state.unsettled = 0;
                 return ReloadOutcome::Unchanged;
             }
+        }
+        match read() {
+            Ok(again) if again == files => {}
+            Ok(_) => return self.changed_during_read(),
+            Err(err) => return self.fail(None, err),
         }
         // Content that differs from the material in use is validated on every
         // poll, also when it failed before: whether a leaf is valid depends on
@@ -471,6 +521,7 @@ impl TlsBundle {
                     let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
                     state.current = files;
                     state.last_failure = None;
+                    state.unsettled = 0;
                 }
                 // From the snapshot just published, not `current()`: the log
                 // names exactly the generation and certificates swapped in.
@@ -481,12 +532,36 @@ impl TlsBundle {
         }
     }
 
+    fn changed_during_read(&self) -> ReloadOutcome {
+        let consecutive = {
+            let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
+            state.unsettled = state.unsettled.saturating_add(1);
+            state.unsettled
+        };
+        if consecutive.is_multiple_of(UNSETTLED_WARN_EVERY) {
+            tracing::warn!(
+                bundle = %self.name,
+                consecutive,
+                "TLS bundle files changed while being read on several polls in a row; keeping \
+                 the previous material"
+            );
+        } else {
+            tracing::debug!(
+                bundle = %self.name,
+                consecutive,
+                "TLS bundle files changed while being read; reading them again on the next poll"
+            );
+        }
+        ReloadOutcome::ChangedDuringRead
+    }
+
     fn fail(&self, files: Option<Files>, err: TlsBundleError) -> ReloadOutcome {
         let failure = (files, err.to_string());
         let repeated = {
             let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
             let repeated = state.last_failure.as_ref() == Some(&failure);
             state.last_failure = Some(failure);
+            state.unsettled = 0;
             repeated
         };
         if repeated {
@@ -511,6 +586,16 @@ impl TlsBundle {
     /// not build its config from it). The consumer logs the reason.
     pub fn record_failure(&self) {
         self.reload_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Log, once per bundle, whether the first TLS client config built from it
+    /// reports `fips()` (ADR-0013 "FIPS behaviour"). The code that builds
+    /// client configs calls it; every config of a bundle comes from the same
+    /// provider and hardening, so the first one speaks for all.
+    pub fn log_client_config(&self, fips: bool) {
+        if !self.client_fips_logged.swap(true, Ordering::Relaxed) {
+            tracing::info!(bundle = %self.name, fips, "TLS client config built from the bundle");
+        }
     }
 
     /// Poll the files every `reload_interval` until `shutdown` completes. A
@@ -566,6 +651,29 @@ struct Files {
     certificate: Option<Vec<u8>>,
     private_key: Option<Zeroizing<Vec<u8>>>,
     ca: Option<Vec<u8>>,
+}
+
+/// How often [`read_settled`] reads the files at most.
+const MAX_LOAD_READS: usize = 6;
+
+/// Read until two reads in a row agree, so the result is not a set replaced
+/// while it was being read. An atomic replacement (a Kubernetes volume update) costs at most
+/// two extra reads.
+fn read_settled(
+    name: &str,
+    mut read: impl FnMut() -> Result<Files, TlsBundleError>,
+) -> Result<Files, TlsBundleError> {
+    let mut previous = read()?;
+    for _ in 1..MAX_LOAD_READS {
+        let next = read()?;
+        if next == previous {
+            return Ok(next);
+        }
+        previous = next;
+    }
+    Err(TlsBundleError::Unstable {
+        bundle: name.to_owned(),
+    })
 }
 
 fn read_files(name: &str, spec: &TlsBundleSpec) -> Result<Files, TlsBundleError> {
@@ -721,7 +829,8 @@ fn check_client_config(
 fn parse_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
     let certs = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("invalid PEM: {e}"))?;
+        // Never the error itself: it repeats the offending line of the file.
+        .map_err(|e| format!("invalid PEM: {}", super::pem_error_text(&e)))?;
     if certs.is_empty() {
         return Err("contains no PEM certificate".to_owned());
     }
