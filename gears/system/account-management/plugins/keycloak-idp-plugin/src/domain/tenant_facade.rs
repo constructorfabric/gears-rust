@@ -103,8 +103,14 @@ fn realm_owner_tenant_id(body: &str) -> Option<Uuid> {
 /// sets the OAuth 2.0 device-flow lifespan and polling interval from the
 /// body; without `attributes` it resets the CIBA and PAR settings kept
 /// there, and with them it removes every attribute the map omits, the
-/// ownership marker included; and the stored browser security headers are
-/// such attributes unless `browserSecurityHeaders` is sent too.
+/// ownership marker included; and on 26.0 the stored browser security
+/// headers are such attributes unless `browserSecurityHeaders` is sent too.
+/// The settings a realm read returns as top-level fields rather than in
+/// `attributes` (the brute-force settings, `displayNameHtml`, the
+/// `webAuthnPolicy*` fields) are not removed that way, and both
+/// `webAuthnPolicy*` policies are rebuilt only from a body that names their
+/// relying party, so none of them is carried. Checked against Keycloak
+/// 26.0.0 and 26.8.2.
 const ERASURE_CARRIED_REALM_FIELDS: [&str; 4] = [
     "oauth2DeviceCodeLifespan",
     "oauth2DevicePollingInterval",
@@ -1770,7 +1776,8 @@ impl TenantFacade {
     ///
     /// * [`PluginError::BootstrapPermsMissing`] when Keycloak answers 403.
     /// * [`PluginError::KcRest`] on any other failed read or update,
-    ///   including a timeout ([`KcStatusKind::Timeout`]).
+    ///   including a read whose body is not a realm and a timeout
+    ///   ([`KcStatusKind::Timeout`]).
     pub async fn erase_realm_display_name(
         &self,
         actor: &SecurityContext,
@@ -1817,8 +1824,8 @@ impl TenantFacade {
     /// `GET /admin/realms/{realm}`: the realm representation when the
     /// realm carries `tenant_id`'s ownership marker, `None` when it is
     /// absent (404) or not ours. 403 →
-    /// [`PluginError::BootstrapPermsMissing`]; any other non-2xx →
-    /// [`PluginError::KcRest`].
+    /// [`PluginError::BootstrapPermsMissing`]; any other non-2xx, or a 2xx
+    /// whose body is not a realm object → [`PluginError::KcRest`].
     async fn read_owned_realm(
         &self,
         bootstrap: &KcAdminClient,
@@ -1849,14 +1856,21 @@ impl TenantFacade {
                 body_first_2kb: truncate_2kb(&body),
             });
         }
+        // A 2xx body that is not a realm object is a failed read, not a
+        // foreign realm: `None` would report the erasure done while the
+        // name stays on the sign-in pages.
+        let Ok(serde_json::Value::Object(representation)) = serde_json::from_str(&body) else {
+            return Err(PluginError::KcRest {
+                method: "GET",
+                path_template: "/admin/realms/{realm}".into(),
+                status: KcStatusKind::Http(status),
+                body_first_2kb: truncate_2kb(&body),
+            });
+        };
         if realm_owner_tenant_id(&body) != Some(tenant_id) {
             return Ok(None);
         }
-        // The marker was read from this body, so it parses as an object.
-        match serde_json::from_str(&body) {
-            Ok(serde_json::Value::Object(map)) => Ok(Some(map)),
-            _ => Ok(None),
-        }
+        Ok(Some(representation))
     }
 
     /// `PUT /admin/realms/{realm}` with `payload`: `true` once Keycloak

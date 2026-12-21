@@ -6018,6 +6018,44 @@ async fn erasure_leaves_absent_and_foreign_realms_alone() {
     }
 }
 
+/// A 2xx realm read whose body is not a realm is a failed read, not a
+/// foreign realm: the erasure must not report success while the former
+/// tenant name is still on the sign-in pages.
+#[tokio::test]
+async fn erasure_undecodable_realm_body_is_a_retryable_error() {
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    for body in ["{broken", "[]"] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+
+            let err = build_facade(&server)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .expect_err("a body that is not a realm must fail the erasure");
+            assert!(
+                matches!(
+                    err,
+                    PluginError::KcRest {
+                        method: "GET",
+                        status: KcStatusKind::Http(200),
+                        ..
+                    }
+                ),
+                "{body}: {err}"
+            );
+            assert!(realm_puts(&server, &realm).await.is_empty(), "{body}");
+        })
+        .await;
+    }
+}
+
 /// A failed update surfaces as `KcRest` with the status, so the hook can
 /// tell AM to retry.
 #[tokio::test]

@@ -127,8 +127,9 @@ pub enum PrincipalLifecycleEvent {
     /// event. AM tells an erased name by its value, the tenant's own id,
     /// which create and rename refuse. A tenant that took its own id as a
     /// name before that was refused counts as erased, so its hard delete
-    /// delivers this event as well; a copy of such a name already holds the
-    /// id, so the event changes nothing in it.
+    /// delivers this event as well. A gear may still hold a name such a
+    /// tenant had before that rename, and MUST replace it as for any other
+    /// erasure.
     /// The tenant stays soft-deleted, and its retention window is unchanged;
     /// at the end of it the hard delete waits until every hook has taken this
     /// event once more.

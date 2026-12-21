@@ -52,8 +52,9 @@ impl PrincipalLifecycleHookV1 for KeycloakLifecycleHook {
 ///
 /// A 2xx reaches here when its body could not be read or decoded: the
 /// transport keeps the observed status on a body-read failure (see
-/// `kc_http`), and the token fetch keeps it on a token response it cannot
-/// decode. Either is a blip on the way back, not a refusal. Treating it as
+/// `kc_http`), the token fetch keeps it on a token response it cannot
+/// decode, and the erasure's realm read keeps it on a realm body it cannot
+/// decode. Each is a blip on the way back, not a refusal. Treating it as
 /// terminal would park the tenant's hard delete for an operator.
 fn translate_hook_failure(err: &PluginError) -> PrincipalLifecycleHookError {
     let retryable = match err {

@@ -1452,6 +1452,43 @@ async fn erasure_rewrites_only_the_erased_tenants_conversion_rows() {
     );
 }
 
+/// A tenant that took its own id as a name before create and rename
+/// refused it counts as erased, yet a conversion request it filed under an
+/// earlier name still carries that name. An explicit erasure rewrites the
+/// copy even though `tenants.name` already holds the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erasure_of_a_tenant_already_named_by_its_id_rewrites_its_conversion_rows() {
+    let h = setup_sqlite().await.expect("harness");
+    let conv_repo = Arc::new(ConversionRepoImpl::new(Arc::clone(&h.provider)));
+    let root = Uuid::from_u128(0x9F10);
+    let legacy = Uuid::from_u128(0x9F11);
+    let id_name = legacy.hyphenated().to_string();
+    seed_root(&h, root).await;
+    create_active_child(&h, legacy, root, &id_name, false, 1).await;
+
+    let now = fixed_now();
+    // Filed before the rename: the snapshot holds the earlier name.
+    let request = seed_pending_conversion(&conv_repo, legacy, root, now).await;
+    h.repo
+        .schedule_deletion(&allow_all(), legacy, Uuid::nil(), now, None)
+        .await
+        .expect("soft delete");
+
+    let erased = h
+        .repo
+        .erase_tenant_name(&allow_all(), legacy, now)
+        .await
+        .expect("erase");
+    assert_eq!(erased.name, id_name);
+    assert_eq!(
+        raw_conversion_row(&h.provider, request)
+            .await
+            .child_tenant_name,
+        id_name,
+        "the earlier name on the request must be replaced too"
+    );
+}
+
 /// A conversion request checks the tenant before it inserts the row,
 /// outside any transaction. If a soft delete and an erasure both commit
 /// in between, the delayed INSERT must be refused rather than store the
