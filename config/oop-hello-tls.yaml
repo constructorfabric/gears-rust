@@ -1,0 +1,45 @@
+# Local multi-process over native mTLS: hello OoP gear. The TLS variant of
+# config/oop-hello.yaml (ADR-0013), used by `make e2e-oop-tls`.
+#
+# Run (from the repository root, after config/oop-flight-control-tls.yaml):
+#   TOOLKIT_DIRECTORY_ENDPOINT=https://localhost:50051 \
+#     cargo run -p hello --features oop_module --bin hello-oop -- --config config/oop-hello-tls.yaml
+#
+# Then:
+#   curl http://127.0.0.1:8087/hello/v1/ping          # through the edge (plaintext)
+#   curl --cacert target/oop-tls-pki/ca.crt --cert target/oop-tls-pki/tls.crt \
+#     --key target/oop-tls-pki/tls.key https://localhost:9091/hello/v1/ping
+#   curl http://127.0.0.1:9291/readyz                 # the plaintext probe listener
+
+server:
+  home_dir: "~/.cf-gears-hello"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-hello-tls.log"
+    file_level: info
+
+tls:
+  between_processes: native
+  secure_profile: true
+  bundles:
+    internal:
+      certificate: target/oop-tls-pki/tls.crt
+      private_key: target/oop-tls-pki/tls.key
+      ca: target/oop-tls-pki/ca.crt
+  client:
+    bundle: internal
+
+oop_http:
+  listen_addr: "127.0.0.1:9091"
+  probe_bind_addr: "127.0.0.1:9291"
+  advertise_uri: "https://localhost:9091"
+  allow_loopback_advertise: true
+  tls:
+    bundle: internal
+    client_auth: required
+
+gears:
+  hello:
+    config: {}

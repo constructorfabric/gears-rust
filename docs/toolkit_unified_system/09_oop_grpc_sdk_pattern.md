@@ -70,9 +70,11 @@ The decision of record is
 client and the client-side checks of each mode (TLS-1 of #6470), the TLS listener of
 `oop_http` with its listener-side checks (TLS-2a; see
 [TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)), Flight Control's internal
-listener (TLS-2b), and gRPC client and server TLS (TLS-3; see [gRPC over TLS](#grpc-over-tls)).
-Start-up accepts all three modes. Helm and cert-manager wiring, the TLS e2e suite and the
-secure-profile check follow in TLS-4.
+listener (TLS-2b), gRPC client and server TLS (TLS-3; see [gRPC over TLS](#grpc-over-tls)),
+and the secure installation profile with the TLS example configs (TLS-4a; see
+[Secure installation profile](#secure-installation-profile-tlssecure_profile) and
+[Native mTLS between the example processes](#native-mtls-between-the-example-processes)).
+Start-up accepts all three modes. Helm and cert-manager wiring follow in TLS-4b.
 
 Each process reads its own `tls` section; an OoP child does not take it from the host.
 
@@ -102,6 +104,7 @@ gears:
 | Key | Meaning |
 |-----|---------|
 | `tls.between_processes` | `none`: no declaration, clients follow `require_tls` and the build default. `native`: every inter-process client, REST and gRPC, requires TLS and has a bundle with `ca`. `mesh`: you declare that a mesh protects the hops. The process cannot verify this: an unset `require_tls` is `false`, also in a FIPS build, so a client then accepts a plaintext `http` endpoint, and a missing or partly deployed mesh leaves that hop unencrypted without an error. A FIPS build logs that the channel is outside its FIPS boundary. Declare `mesh` only when its mTLS, peer identity included, is enforced on every hop the gears dial; prefer `native` where you cannot confirm that, or where the channel must stay inside the FIPS boundary. |
+| `tls.secure_profile` | `false` (default) or `true`: the start-up check of the secure installation profile; see [Secure installation profile](#secure-installation-profile-tlssecure_profile). |
 | `tls.mesh` | The declared mesh. Required, and non-empty, with `mesh`; ignored with a warning otherwise. |
 | `tls.bundles.<name>` | A named bundle. `certificate` and `private_key` go together (the identity presented for mTLS); `ca` replaces the WebPKI roots and any `tls_roots`. A bundle needs an identity, a `ca`, or both. |
 | `tls.client.bundle` | The bundle of every inter-process client that names none, including clients wired through the directory, the edge reverse proxy, the `OpenAPI` spec fetcher and the `publish-gts` job. |
@@ -177,6 +180,63 @@ oop_http:
   (attributes `listener`, `reason`, with `otel`) and emits an audit event on the tracing target
   `toolkit::tls::audit`, rate-limited per listener and reason. The event fields and the reasons are listed in
   ADR-0013 "Failure behaviour".
+
+### Secure installation profile (`tls.secure_profile`)
+
+```yaml
+tls:
+  between_processes: native
+  secure_profile: true    # default false
+```
+
+`tls.secure_profile` turns on the start-up check of the secure installation profile (#6292 sets
+it; ADR-0013 "Secure installation profile"). Off by default, so an existing installation starts
+unchanged. With it on, start-up also stops when:
+
+- an inter-process listener (`oop_http`, api-gateway's internal listener, grpc-hub) sets
+  `client_auth: optional`, in any mode;
+- under `none`: such a listener is not bound to loopback, a UDS or a named pipe, and neither is
+  api-gateway's edge listener (`bind_addr`) when no `internal_bind_addr` is set, since the edge
+  then serves the internal routes;
+- under `native`: such a listener is not bound to loopback and has no `client_auth: required`,
+  or the default client bundle or a client's own bundle lacks `certificate`, `private_key` or
+  `ca`.
+
+Under `none` the profile also makes every inter-process client local-only: an endpoint other than
+a loopback IP literal, a UDS or a named pipe is refused at connect time, over `http` and `https`
+alike, since directory-resolved endpoints are not known at start-up. A client that requires TLS
+(`require_tls: true`, or the FIPS-build default) keeps requiring it on loopback. The plaintext
+probe listener (`oop_http.probe_bind_addr`) serves only the probes under the profile, also without
+`oop_http.tls`. Under `mesh` the profile adds
+only the `optional` refusal. api-gateway drops the internal routes from the edge listener under the profile, whatever
+`internal_routes_on_edge` says. Each process logs one `secure profile: ...` line at start-up.
+
+### Native mTLS between the example processes
+
+`config/oop-*-tls.yaml` run the OoP example topology (Flight Control, `hello`, the
+`api-contracts` provider and its REST and gRPC consumers) over native mTLS with the secure
+profile on; `make e2e-oop-tls` runs the e2e OoP suite on them. From the repository root:
+
+```sh
+python3 testing/e2e/suites/oop/tls_pki.py target/oop-tls-pki   # test CA and one leaf
+cargo run -p cf-gears-flight-control -- --config config/oop-flight-control-tls.yaml run
+TOOLKIT_DIRECTORY_ENDPOINT=https://localhost:50051 \
+  cargo run -p hello --features oop_module --bin hello-oop -- --config config/oop-hello-tls.yaml
+```
+
+- Every worker listener serves TLS with `client_auth: required` and advertises
+  `https://localhost:<port>`; its plaintext probe listener (`oop_http.probe_bind_addr`) answers
+  only the probes.
+- Flight Control serves the routes workers call on its internal listener
+  (`https://localhost:8443`, mTLS) and the DirectoryService over TLS on grpc-hub; the edge
+  listener stays plaintext for external clients and, under the profile, no longer serves the
+  internal routes.
+- The provider's grpc-hub serves the gRPC projection over TLS (`https://localhost:9192`).
+- Endpoints name `localhost`, never `127.0.0.1`: a loopback IP literal is exempt from the TLS
+  requirement of `native`, so a missing TLS setting would pass unnoticed.
+- `api-contracts-consumer-oop publish-gts --registry https://localhost:8443` publishes the GTS
+  documents of its authn stack to Flight Control over the internal listener with the client
+  bundle and the `oop_http.internal_auth` platform credential.
 
 ## OoP Bootstrap Library
 

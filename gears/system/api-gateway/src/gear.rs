@@ -282,8 +282,9 @@ impl ApiGateway {
     /// With the internal listener configured, layer the edge/internal route
     /// gate (ADR-0013) over `router`: the internal listener serves only
     /// internal routes, and the edge refuses them with
-    /// `internal_routes_on_edge: false`. Unchanged without the internal
-    /// listener. `startup` marks a start-up router, whose refusals are its
+    /// `internal_routes_on_edge: false` or under the secure profile
+    /// (`tls.secure_profile`), which overrides that setting. Unchanged
+    /// without the internal listener. `startup` marks a start-up router, whose refusals are its
     /// `503` starting response. Apply before
     /// [`apply_prefix`](Self::apply_prefix), so the gate sees the declared
     /// route template.
@@ -302,10 +303,15 @@ impl ApiGateway {
             .iter()
             .map(|entry| entry.value().clone())
             .collect();
+        let secure_profile = self
+            .client_tls
+            .lock()
+            .as_ref()
+            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
         let surfaces = RouteSurfaces::from_specs(
             &specs,
             GatedRouter {
-                edge_serves_internal: config.internal_routes_on_edge,
+                edge_serves_internal: config.internal_routes_on_edge && !secure_profile,
                 proxy_fallback: config.gateway_proxy.enabled && !startup,
                 refusal: if startup {
                     bootstrap::starting_response

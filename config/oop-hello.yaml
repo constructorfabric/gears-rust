@@ -28,6 +28,7 @@ oop_http:
   # tls:
   #   bundle: internal          # tls.bundles.internal: certificate, private_key, ca
   #   client_auth: required     # none (default) | optional | required (needs `ca`)
+  # config/oop-hello-tls.yaml is this config with native mTLS on (make e2e-oop-tls).
 
 gears:
   hello:

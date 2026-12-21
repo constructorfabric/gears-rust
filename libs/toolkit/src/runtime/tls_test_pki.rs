@@ -55,15 +55,22 @@ impl TestPki {
     /// Write a new server leaf (new key, new serial) over `tls.crt` and
     /// `tls.key`; returns its DER.
     pub fn rotate_server_leaf(&self) -> CertificateDer<'static> {
+        let (cert, key, der) = self.next_server_leaf();
+        std::fs::write(self.path("tls.crt"), cert).unwrap();
+        std::fs::write(self.path("tls.key"), key).unwrap();
+        der
+    }
+
+    /// A new server leaf (new key, new serial) for the same names, not
+    /// written: its certificate PEM, key PEM and DER.
+    pub fn next_server_leaf(&self) -> (String, String, CertificateDer<'static>) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["orders.gears.svc".to_owned()]).unwrap();
         params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
         let cert = params.signed_by(&key, &self.ca).unwrap();
-        std::fs::write(self.path("tls.crt"), cert.pem()).unwrap();
-        std::fs::write(self.path("tls.key"), key.serialize_pem()).unwrap();
-        cert.der().clone()
+        (cert.pem(), key.serialize_pem(), cert.der().clone())
     }
 
     /// The server bundle (`tls.crt`, `tls.key`, and `ca.crt` when `ca`),

@@ -218,6 +218,11 @@ pub struct OopServeOptions {
     pub tls: Option<Arc<ServerTls>>,
     /// How long a client has to complete its TLS handshake (with `tls`).
     pub handshake_timeout: Duration,
+    /// Serve only the probes on the probe sidecar, also without `tls`: set
+    /// under the secure installation profile (`tls.secure_profile`), where
+    /// the sidecar may sit on a routable address that inter-process callers
+    /// do not use.
+    pub probes_only_sidecar: bool,
 }
 
 impl OopServeOptions {
@@ -252,6 +257,7 @@ impl OopServeOptions {
             labels: BTreeMap::new(),
             tls: None,
             handshake_timeout: super::DEFAULT_HANDSHAKE_TIMEOUT,
+            probes_only_sidecar: false,
         }
     }
 
@@ -1066,8 +1072,9 @@ impl OopHttpServer {
             let probe_listener = tokio::net::TcpListener::bind(addr).await?;
             let bound_probe = probe_listener.local_addr()?;
             options.probe_bind_addr = Some(bound_probe);
-            // A TLS listener keeps the OpenAPI documents off the plaintext port.
-            let routes = if options.tls.is_some() {
+            // A TLS listener, and the secure profile, keep the OpenAPI
+            // documents off the plaintext probe port.
+            let routes = if options.tls.is_some() || options.probes_only_sidecar {
                 ProbeRoutes::ProbesOnly
             } else {
                 ProbeRoutes::WithOpenApi
