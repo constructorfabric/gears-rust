@@ -10,7 +10,19 @@
       }
     },
     "expect": { "person": "add", "commitment": "add" },
-    "holds": [{ "property": "me", "value": { "name": "Dana" } }]
+    "holds": [{ "property": "me", "value": { "name": "Dana" } }],
+    "links": [
+      {
+        "kind": "owner",
+        "from": { "property": "commitment" },
+        "to": { "property": "me", "name": "Dana" }
+      },
+      {
+        "kind": "counterpart",
+        "from": { "property": "commitment" },
+        "to": { "property": "person", "name": "Priya Shah" }
+      }
+    ]
   },
   {
     "name": "a-tracker-issue-assigned-to-the-person-names-its-ticket-and-project",
