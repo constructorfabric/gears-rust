@@ -257,7 +257,7 @@ async fn the_broker_uses_the_merged_role_for_its_single_directory_registration()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let instance = bootstrap_instance(&broker.safe_log(&pair.workload)?)?;
+        let instance = bootstrap_instance(&broker.safe_log()?)?;
         let [
             registered,
             first_heartbeat,
@@ -368,7 +368,7 @@ async fn assert_distributed_sqlite_refusals(
         // Drain the observer's connections before reading and reusing the recorder.
         let _receiver = stop.send(());
         tokio::time::timeout(OBSERVE, task).await???;
-        let log = broker.safe_log(&pair.workload)?;
+        let log = broker.safe_log()?;
         let instance = bootstrap_instance(&log);
         let sqlite_refused = log.contains(sqlite_diagnostic);
         let cleanup_gears: Vec<_> = log
@@ -555,7 +555,7 @@ async fn the_broker_exports_a_trace_on_bind_failure_and_cache_telemetry_on_clean
     );
     let mut failed = pair.rendered_broker("occupied", &pair.grpc, &rendered)?;
     assert_eq!(failed.exited().await?.code(), Some(1));
-    let log = failed.safe_log(&pair.workload)?;
+    let log = failed.safe_log()?;
     ensure!(
         log.contains("Address already in use") || log.contains("address already in use"),
         "expected listener bind failure"
@@ -587,7 +587,7 @@ async fn the_broker_exports_a_trace_on_bind_failure_and_cache_telemetry_on_clean
     let _stream_url = pair.subscription(&base).await?;
     broker.terminate()?;
     assert_eq!(broker.exited().await?.code(), Some(0));
-    let log = broker.safe_log(&pair.workload)?;
+    let log = broker.safe_log()?;
     ensure!(
         log.contains("deregistered from DirectoryService"),
         "owned broker did not deregister"

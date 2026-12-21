@@ -1,19 +1,36 @@
-//! Owns the loopback processes used by the executable cutover tests.
+//! Event Broker layer over the shared multi-process harness (`oop-harness`).
+//!
+//! The harness owns process spawning, supervision, binary selection, ports,
+//! readiness polling and log capture. This file keeps only what is specific to
+//! the broker: the Core (flight-control) config, the broker config, the owner
+//! and unknown bearer fixtures, registry documents and the EB-specific
+//! assertions.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(feature = "e2e-flight-control")]
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitStatus};
+#[cfg(feature = "e2e-flight-control")]
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
+use oop_harness::binary;
+#[cfg(feature = "e2e-flight-control")]
+use oop_harness::failure;
+use oop_harness::poll::{RECHECK, STARTUP};
+use oop_harness::process::clean_command;
+use oop_harness::readiness::{self, AdmissionChecks};
+use oop_harness::{Home, ProcessOptions, ports};
 use reqwest::{Client, Url};
 #[cfg(feature = "e2e-flight-control")]
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
+
+pub use oop_harness::Process;
 
 pub const OWNER: &str = "local-cutover-owner-fixture";
 pub const OWNER_SUBJECT: uuid::Uuid = uuid::uuid!("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
@@ -26,229 +43,43 @@ const EVENT: &str = "gts.cf.core.events.event.v1~";
 const REGISTRY_ENTITIES: &str = "/types-registry/v2/platform/entities";
 const POLICY: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authz_resolver.plugin.v1~cf.e2e.eb_test_policy.plugin.v1";
 const AUTH_PLUGIN: &str = "gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1";
-const STARTUP: Duration = Duration::from_secs(30);
-const CALL: Duration = Duration::from_secs(3);
-const REAP: Duration = Duration::from_secs(5);
-const RECHECK: Duration = Duration::from_millis(40);
+const AUTH_SERVICE: &str = "test_flight_control.v1.BearerValidation";
 
-pub struct Process {
-    child: Child,
-    executable: PathBuf,
-    log: PathBuf,
+/// Spawns a broker-fixture process whose log must never carry a test credential.
+fn start_process(command: Command, home: &Path, name: &str, workload: &str) -> Result<Process> {
+    Process::spawn(
+        command,
+        home,
+        name,
+        ProcessOptions::default()
+            .role("broker")
+            .secrets([OWNER, UNKNOWN, workload]),
+    )
 }
 
-impl Process {
-    fn start(mut command: Command, home: &Path, name: &str) -> Result<Self> {
-        let executable = fs::canonicalize(command.get_program())?;
-        let log = home.join(format!("{name}.log"));
-        let file = File::create_new(&log)?;
-        command
-            .stdout(Stdio::from(file.try_clone()?))
-            .stderr(Stdio::from(file));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let child = command.spawn()?;
-        println!("Started {name} pid {}", child.id());
-        Ok(Self {
-            child,
-            executable,
-            log,
-        })
-    }
-
-    #[cfg(feature = "e2e-flight-control")]
-    pub fn require_live(&mut self) -> Result<()> {
-        if let Some(status) = self.child.try_wait()? {
-            anyhow::bail!("owned broker exited before HTTP acceptance ({status})");
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance check ownership before each probe"
-    )]
-    pub(super) fn require_owned(&mut self) -> Result<()> {
-        if let Some(status) = self.child.try_wait()? {
-            anyhow::bail!("owned broker exited before readiness ({status})");
-        }
-        self.verify_identity()
-    }
-
-    #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance report broker ownership and reuse Core"
-    )]
-    pub(super) fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    fn log(&self) -> Result<String> {
-        Ok(fs::read_to_string(&self.log)?)
-    }
-
-    #[cfg(feature = "e2e-flight-control")]
-    pub(super) fn bound_http(&self, workload: &str) -> Result<Option<SocketAddr>> {
-        let log = self.safe_log(workload)?;
-        let mut events = log
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
-        let Some(event) = events.find(|event| {
-            event["fields"]["message"]
-                == "OoP HTTP server bound (probes live; gear routes attach after start)"
-        }) else {
-            return Ok(None);
-        };
-        let addr: SocketAddr = event["fields"]["addr"]
-            .as_str()
-            .context("broker bound address")?
-            .parse()?;
-        ensure!(
-            addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0,
-            "unexpected broker listener"
-        );
-        Ok(Some(addr))
-    }
-
-    pub async fn exited(&mut self) -> Result<ExitStatus> {
-        let started = Instant::now();
-        let until = started + STARTUP;
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                println!(
-                    "Joined child {} ({status}) in {} ms",
-                    self.child.id(),
-                    started.elapsed().as_millis()
-                );
-                return Ok(status);
-            }
-            ensure!(
-                Instant::now() < until,
-                "process stayed up past the startup deadline"
-            );
-            sleep(RECHECK).await;
-        }
-    }
-
-    pub(super) fn verify_identity(&self) -> Result<()> {
-        let pid = self.child.id();
-        #[cfg(target_os = "linux")]
-        {
-            let process = PathBuf::from(format!("/proc/{pid}"));
-            let stat = fs::read_to_string(process.join("stat"))?;
-            let (_, fields) = stat
-                .rsplit_once(") ")
-                .context("process status has a command")?;
-            let group = fields
-                .split_whitespace()
-                .nth(2)
-                .context("process group")?
-                .parse::<u32>()?;
-            let actual = fs::read_link(process.join("exe"))?;
-            ensure!(
-                group == pid && !actual.as_os_str().is_empty() && actual == self.executable,
-                "owned process identity changed"
-            );
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            let output = Command::new("ps")
-                .args(["-p", &pid.to_string(), "-o", "pgid=,comm="])
-                .output()?;
-            let output = std::str::from_utf8(&output.stdout)?.trim();
-            let (group, program) = output
-                .split_once(char::is_whitespace)
-                .context("process identity")?;
-            ensure!(
-                group.parse::<u32>()? == pid
-                    && !program.trim().is_empty()
-                    && fs::canonicalize(program.trim())? == self.executable,
-                "owned process identity changed"
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(all(unix, feature = "e2e-flight-control"))]
-    pub fn terminate(&mut self) -> Result<()> {
-        self.require_live()?;
-        self.verify_identity()?;
-        let status = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status()?;
-        ensure!(status.success(), "could not signal owned process");
-        Ok(())
-    }
-
-    #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance require a clean exit on completion"
-    )]
-    pub(super) async fn finish(&mut self) -> Result<()> {
-        #[cfg(unix)]
-        {
-            self.terminate()?;
-            let Ok(status) = timeout(REAP, self.exited()).await else {
-                self.stop()?;
-                anyhow::bail!("child did not exit cleanly within {REAP:?}");
-            };
-            let status = status?;
-            ensure!(status.success(), "child failed during shutdown ({status})");
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            self.stop()
-        }
-    }
-
-    pub fn stop(&mut self) -> Result<()> {
-        if self.child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        self.verify_identity()?;
-        let pid = self.child.id();
-        // On Windows Child::kill uses the owned process handle.
-        let started = Instant::now();
-        self.child.kill()?;
-        let until = started + REAP;
-        loop {
-            if let Some(status) = self.child.try_wait()? {
-                println!(
-                    "Joined child {pid} ({status}) in {} ms",
-                    started.elapsed().as_millis()
-                );
-                return Ok(());
-            }
-            ensure!(Instant::now() < until, "owned child did not exit");
-            std::thread::sleep(RECHECK);
-        }
-    }
-
-    pub fn safe_log(&self, workload: &str) -> Result<String> {
-        let log = self.log()?;
-        ensure!(
-            [OWNER, UNKNOWN, workload]
-                .into_iter()
-                .all(|value| !log.contains(value)),
-            "credential appeared in process output"
-        );
-        Ok(log)
-    }
+/// The credential-checked log for an error report. A log that carries a
+/// credential is replaced by a one-line notice, so the report never hides the
+/// error it describes and never prints the credential.
+pub fn report_log(process: &Process) -> String {
+    process
+        .safe_log()
+        .unwrap_or_else(|error| format!("log withheld: {error}"))
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Err(e) = self.stop() {
-            eprintln!("Child teardown failed: {e}");
-        }
-    }
+/// Waits for Core to publish its endpoints and admit the broker fixture plugins.
+async fn admitted(core: &mut Process, client: &Client, workload: &str) -> Result<(String, Url)> {
+    let admission = readiness::flight_control_admitted(
+        core,
+        client,
+        workload,
+        &AdmissionChecks {
+            label: "Core",
+            registry_entities: &[POLICY, AUTH_PLUGIN],
+            grpc_services: &[AUTH_SERVICE],
+        },
+    )
+    .await?;
+    Ok((admission.grpc, admission.gateway))
 }
 
 #[derive(Debug)]
@@ -264,42 +95,19 @@ struct Binaries {
 )]
 impl Binaries {
     fn selected() -> Result<Self> {
-        let broker = Self::explicit("E2E_BINARY")?;
-        let core = Self::explicit("E2E_FLIGHT_CONTROL_BINARY")?;
+        let broker = binary::validated_env_path("E2E_BINARY")?;
+        let core = binary::validated_env_path("E2E_FLIGHT_CONTROL_BINARY")?;
         ensure!(
             broker != core,
             "broker and flight control must use distinct executables"
         );
         Ok(Self { broker, core })
     }
-
-    fn explicit(variable: &str) -> Result<PathBuf> {
-        let path = PathBuf::from(
-            std::env::var_os(variable).with_context(|| format!("{variable} is required"))?,
-        );
-        ensure!(
-            path.is_absolute(),
-            "{variable} must select an absolute executable path"
-        );
-        let path = fs::canonicalize(path)
-            .with_context(|| format!("{variable} must select an existing executable"))?;
-        let metadata = path.metadata()?;
-        ensure!(metadata.is_file(), "{variable} must select a file");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            ensure!(
-                metadata.permissions().mode() & 0o111 != 0,
-                "{variable} must be executable"
-            );
-        }
-        Ok(path)
-    }
 }
 
 pub struct Pair {
     core: Process,
-    home: TempDir,
+    home: Home,
     pub workload: String,
     pub grpc: String,
     #[cfg(feature = "e2e-flight-control")]
@@ -342,132 +150,9 @@ fn core_config(home: &Path, auth: &Value) -> Value {
     })
 }
 
-fn command(binary: &Path) -> Command {
-    let mut cmd = Command::new(binary);
-    cmd.env_clear();
-    for name in ["PATH", "SystemRoot", "TMPDIR", "TEMP", "TMP"] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
-    cmd
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct ResolveGrpcServiceRequest {
-    #[prost(string, tag = "1")]
-    service_name: String,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct ResolveGrpcServiceResponse {
-    #[prost(string, tag = "1")]
-    endpoint_uri: String,
-}
-
-async fn resolve_auth_service(endpoint: &str, workload: &str) -> Result<()> {
-    let transport = tonic::transport::Endpoint::from_shared(endpoint.to_owned())?
-        .connect_timeout(CALL)
-        .timeout(CALL)
-        .connect()
-        .await?;
-    let mut directory = tonic::client::Grpc::new(transport);
-    directory.ready().await?;
-    let mut request = tonic::Request::new(ResolveGrpcServiceRequest {
-        service_name: "test_flight_control.v1.BearerValidation".into(),
-    });
-    request
-        .metadata_mut()
-        .insert("x-toolkit-internal-token", workload.parse()?);
-    let response: tonic::Response<ResolveGrpcServiceResponse> = directory
-        .unary(
-            request,
-            tonic::codegen::http::uri::PathAndQuery::from_static(
-                "/directory.v1.DirectoryService/ResolveGrpcService",
-            ),
-            tonic_prost::ProstCodec::default(),
-        )
-        .await?;
-    assert_eq!(
-        response.into_inner(),
-        ResolveGrpcServiceResponse {
-            endpoint_uri: endpoint.to_owned()
-        }
-    );
-    Ok(())
-}
-
-async fn admitted(core: &mut Process, client: &Client, workload: &str) -> Result<(String, Url)> {
-    let until = Instant::now() + STARTUP;
-    loop {
-        if let Some(status) = core.child.try_wait()? {
-            anyhow::bail!("Core exited before admission ({status})");
-        }
-        core.verify_identity()?;
-        let log = core.safe_log(workload)?;
-        let events: Vec<Value> = log
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        let field = |message: &str, name: &str| {
-            events
-                .iter()
-                .find(|event| event["fields"]["message"] == message)
-                .and_then(|event| event["fields"][name].as_str())
-        };
-        if events.iter().any(|e| {
-            e["fields"]["message"] == "late gRPC services installed on the running listener"
-        }) && let Some(grpc) = field("gRPC hub listening", "bound_addr")
-            && let Some(http) = field(
-                "REST host endpoint published for directory registration",
-                "endpoint",
-            )
-        {
-            let addr: SocketAddr = grpc.parse()?;
-            let base = Url::parse(http)?;
-            ensure!(
-                addr.ip() == Ipv4Addr::LOCALHOST
-                    && base.scheme() == "http"
-                    && base.host_str() == Some("127.0.0.1"),
-                "unexpected fixture listener"
-            );
-            let mut active = true;
-            for id in [POLICY, AUTH_PLUGIN] {
-                core.verify_identity()?;
-                let url = base.join(&format!(
-                    "/types-registry/v2/platform/entities/{id}?$select=content"
-                ))?;
-                let response = client
-                    .get(url)
-                    .header("x-toolkit-internal-token", workload)
-                    .send()
-                    .await?;
-                if !response.status().is_success() {
-                    active = false;
-                    break;
-                }
-                let body: Value = response.json().await?;
-                active &= body["gts_id"] == id && body["lifecycle_status"] == "active";
-            }
-            if active {
-                let endpoint = format!("http://{addr}");
-                core.verify_identity()?;
-                resolve_auth_service(&endpoint, workload).await?;
-                core.verify_identity()?;
-                return Ok((endpoint, base));
-            }
-        }
-        ensure!(
-            Instant::now() < until,
-            "Core did not admit its fixture plugins"
-        );
-        sleep(RECHECK).await;
-    }
-}
-
 impl Pair {
     pub async fn start() -> Result<Self> {
-        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let addr = ports::free_loopback_addr()?;
         Self::start_with_addr(addr).await
     }
 
@@ -482,9 +167,7 @@ impl Pair {
                 || PathBuf::from(env!("CARGO_BIN_EXE_cf-gears-event-broker-server")),
                 PathBuf::from,
             ),
-            core: std::env::var_os("E2E_FLIGHT_CONTROL_BINARY")
-                .map(PathBuf::from)
-                .context("E2E_FLIGHT_CONTROL_BINARY is required for the split-process test")?,
+            core: binary::env_path("E2E_FLIGHT_CONTROL_BINARY", "the split-process test")?,
         };
         Self::launch(addr, binaries, &[]).await
     }
@@ -496,16 +179,14 @@ impl Pair {
     )]
     pub(super) async fn start_selected(documents: &[Value]) -> Result<Self> {
         let binaries = Binaries::selected()?;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let addr = ports::ephemeral();
         Self::launch(addr, binaries, documents).await
     }
 
     async fn launch(addr: SocketAddr, binaries: Binaries, documents: &[Value]) -> Result<Self> {
-        let home = tempfile::tempdir()?;
-        let core_home = home.path().join("flight-control");
-        let eb_home = home.path().join("event-broker");
-        fs::create_dir(&core_home)?;
-        fs::create_dir(&eb_home)?;
+        let home = Home::new()?;
+        let core_home = home.create_dir("flight-control")?;
+        let eb_home = home.create_dir("event-broker")?;
         let workload = uuid::Uuid::new_v4().to_string();
         let auth = json!({"provider":"shared_secret","secret":workload,"peer_name":"e2e-platform"});
         let config = core_home.join("config.yaml");
@@ -517,31 +198,27 @@ impl Pair {
             });
         }
         fs::write(&config, settings.to_string())?;
-        let mut cmd = command(&binaries.core);
+        let mut cmd = clean_command(&binaries.core);
         cmd.arg("--config").arg(config).arg("run");
         let started = Instant::now();
-        let mut core = Process::start(cmd, &core_home, "flight-control")?;
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(CALL)
-            .build()?;
+        let mut core = start_process(cmd, &core_home, "flight-control", &workload)?;
+        let client = readiness::http_client()?;
         let admission = timeout(STARTUP, admitted(&mut core, &client, &workload)).await;
         let (grpc, gateway) = match admission {
             Ok(Ok(endpoints)) => {
                 println!(
                     "Core {} admitted in {} ms",
-                    core.child.id(),
+                    core.pid(),
                     started.elapsed().as_millis()
                 );
                 endpoints
             }
             Ok(Err(error)) => {
-                let output = core.safe_log(&workload)?;
+                let output = report_log(&core);
                 return Err(error.context(format!("Core failed before admission:\n{output}")));
             }
             Err(_) => {
-                let output = core.safe_log(&workload)?;
+                let output = report_log(&core);
                 anyhow::bail!("Core admission timed out after {STARTUP:?}:\n{output}");
             }
         };
@@ -579,7 +256,7 @@ impl Pair {
     )]
     pub(super) fn core_pid(&self) -> Result<u32> {
         self.core.verify_identity()?;
-        Ok(self.core.child.id())
+        Ok(self.core.pid())
     }
 
     #[cfg(feature = "e2e-flight-control")]
@@ -797,11 +474,11 @@ impl Pair {
             Ok(Ok(etags)) => Ok(etags),
             Ok(Err(error)) => Err(error.context(format!(
                 "broker failed before base schema publication:\n{}",
-                broker.safe_log(&self.workload)?
+                report_log(broker)
             ))),
             Err(_) => anyhow::bail!(
                 "base schemas absent after {STARTUP:?}:\n{}",
-                broker.safe_log(&self.workload)?
+                report_log(broker)
             ),
         }
     }
@@ -885,7 +562,7 @@ impl Pair {
             ("rendered-role", &inherited, &valid, 0),
             ("invalid-rendered-role", &inherited, &invalid, 1),
         ] {
-            let mut cmd = command(&self.broker_binary);
+            let mut cmd = clean_command(&self.broker_binary);
             cmd.args(["-vv", "check"])
                 .env("TOOLKIT_CONFIG_PATH", path)
                 .env(
@@ -893,9 +570,9 @@ impl Pair {
                     json!({"config":rendered}).to_string(),
                 )
                 .env("TOOLKIT_DIRECTORY_ENDPOINT", "invalid directory endpoint");
-            let mut process = Process::start(cmd, self.home.path(), label)?;
+            let mut process = start_process(cmd, self.home.path(), label, &self.workload)?;
             assert_eq!(process.exited().await?.code(), Some(expected));
-            let log = process.safe_log(&self.workload)?;
+            let log = process.safe_log()?;
             if expected == 1 {
                 ensure!(
                     log.contains(
@@ -909,7 +586,7 @@ impl Pair {
     }
 
     pub fn broker(&self, name: &str, args: &[&str], endpoint: Option<&str>) -> Result<Process> {
-        let mut cmd = command(&self.broker_binary);
+        let mut cmd = clean_command(&self.broker_binary);
         cmd.arg("--config")
             .arg(&self.config)
             .args(args)
@@ -917,14 +594,14 @@ impl Pair {
         if let Some(endpoint) = endpoint {
             cmd.env("E2E_FLIGHT_CONTROL_ENDPOINT", endpoint);
         }
-        Process::start(cmd, self.home.path(), name)
+        start_process(cmd, self.home.path(), name, &self.workload)
     }
 
     pub async fn refusal_exit(&self, broker: &mut Process) -> Result<ExitStatus> {
         let until = Instant::now() + STARTUP;
         let url = format!("{}/event-broker/v1/consumer-groups", self.base);
         loop {
-            if let Some(status) = broker.child.try_wait()? {
+            if let Some(status) = broker.try_exit()? {
                 return Ok(status);
             }
             if let Ok(response) = self.client.get(&url).bearer_auth(OWNER).send().await
@@ -946,7 +623,7 @@ impl Pair {
 
     pub fn finish(mut self) -> Result<()> {
         self.core.stop()?;
-        self.core.safe_log(&self.workload)?;
+        self.core.safe_log()?;
         Ok(())
     }
 
@@ -957,8 +634,12 @@ impl Pair {
     )]
     pub(super) async fn finish_selected(&mut self) -> Result<()> {
         let stopped = self.core.finish().await;
-        let output = self.core.safe_log(&self.workload)?;
-        stopped.with_context(|| format!("Core shutdown failed:\n{output}"))
+        let output = self.core.safe_log();
+        let shown = output
+            .as_ref()
+            .map_or_else(|error| format!("log withheld: {error}"), Clone::clone);
+        stopped.with_context(|| format!("Core shutdown failed:\n{shown}"))?;
+        output.map(|_| ())
     }
 }
 
@@ -983,10 +664,8 @@ impl std::fmt::Debug for auth_wire::AuthenticateRequest {
 #[cfg(feature = "e2e-flight-control")]
 impl Pair {
     pub async fn remote_cluster(&self) -> Result<(Process, String)> {
-        let binary = std::env::var_os("E2E_REMOTE_FLIGHT_CONTROL_BINARY")
-            .context("E2E_REMOTE_FLIGHT_CONTROL_BINARY is required for remote cluster tests")?;
-        let home = self.home.path().join("remote-cluster");
-        fs::create_dir(&home)?;
+        let binary = binary::env_path("E2E_REMOTE_FLIGHT_CONTROL_BINARY", "remote cluster tests")?;
+        let home = self.home.create_dir("remote-cluster")?;
         let auth =
             json!({"provider":"shared_secret","secret":self.workload,"peer_name":"e2e-platform"});
         let mut cfg = core_config(&home, &auth);
@@ -996,9 +675,9 @@ impl Pair {
         }}});
         let path = home.join("config.yaml");
         fs::write(&path, cfg.to_string())?;
-        let mut cmd = command(Path::new(&binary));
+        let mut cmd = clean_command(Path::new(&binary));
         cmd.arg("--config").arg(path).arg("run");
-        let mut process = Process::start(cmd, &home, "remote")?;
+        let mut process = start_process(cmd, &home, "remote", &self.workload)?;
         let (endpoint, _) = admitted(&mut process, &self.client, &self.workload).await?;
         Ok((process, endpoint))
     }
@@ -1017,14 +696,14 @@ impl Pair {
         directory: &str,
         rendered: &Value,
     ) -> Result<Process> {
-        let mut cmd = command(&self.broker_binary);
+        let mut cmd = clean_command(&self.broker_binary);
         cmd.arg("--config")
             .arg(&self.config)
             .args(["--e2e-flight-control", "run"])
             .env("TOOLKIT_DIRECTORY_ENDPOINT", directory)
             .env("E2E_FLIGHT_CONTROL_ENDPOINT", &self.grpc)
             .env("TOOLKIT_MODULE_CONFIG", rendered.to_string());
-        Process::start(cmd, self.home.path(), name)
+        start_process(cmd, self.home.path(), name, &self.workload)
     }
 
     pub async fn subscription(&self, base: &str) -> Result<String> {
@@ -1088,14 +767,12 @@ impl Pair {
 
     #[cfg(unix)]
     pub async fn legacy_gateway(&self) -> Result<(Process, String)> {
-        let binary = std::env::var_os("E2E_LEGACY_GATEWAY_BINARY")
-            .context("E2E_LEGACY_GATEWAY_BINARY is required for the paired MIME test")?;
+        let binary = binary::env_path("E2E_LEGACY_GATEWAY_BINARY", "the paired MIME test")?;
         let core: Value = serde_json::from_slice(&fs::read(
             self.home.path().join("flight-control/config.yaml"),
         )?)?;
-        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-        let home = self.home.path().join("legacy-gateway");
-        fs::create_dir(&home)?;
+        let addr = ports::free_loopback_addr()?;
+        let home = self.home.create_dir("legacy-gateway")?;
         let mut cfg = self.broker_config()?;
         cfg["server"]["home_dir"] = json!(home);
         for gear in [
@@ -1114,14 +791,14 @@ impl Pair {
             json!({"config":{"vendor":"constructorfabric","priority":100}});
         let path = home.join("config.yaml");
         fs::write(&path, cfg.to_string())?;
-        let mut cmd = command(Path::new(&binary));
+        let mut cmd = clean_command(Path::new(&binary));
         cmd.arg("--config").arg(&path).arg("run");
-        let mut process = Process::start(cmd, &home, "gateway-comparator")?;
+        let mut process = start_process(cmd, &home, "gateway-comparator", &self.workload)?;
         let base = format!("http://{addr}");
         let deadline = Instant::now() + STARTUP;
         loop {
             process.require_live()?;
-            let log = process.safe_log(&self.workload)?;
+            let log = process.safe_log()?;
             let bound = log
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -1146,7 +823,7 @@ impl Pair {
                 process.verify_identity()?;
                 println!(
                     "Legacy gateway {} --config {} run, owned address {base}",
-                    process.executable.display(),
+                    process.executable().display(),
                     path.display()
                 );
                 return Ok((process, base));
@@ -1169,23 +846,23 @@ impl Pair {
         value["gears"]["api-gateway"]["config"]["bind_addr"] =
             self.gateway.socket_addrs(|| None)?[0].to_string().into();
         fs::write(&config, value.to_string())?;
-        let mut cmd = command(&self.core.executable);
+        let mut cmd = clean_command(self.core.executable());
         cmd.arg("--config").arg(config).arg("run");
-        self.core = Process::start(cmd, &home, "restarted-flight-control")?;
+        self.core = start_process(cmd, &home, "restarted-flight-control", &self.workload)?;
         let (grpc, gateway) = admitted(&mut self.core, &self.client, &self.workload).await?;
         assert_eq!((grpc, gateway), (self.grpc.clone(), self.gateway.clone()));
         Ok(())
     }
 
     pub fn core_log(&self) -> Result<String> {
-        self.core.safe_log(&self.workload)
+        self.core.safe_log()
     }
 
     /// Attaches the broker's credential-checked log to a startup failure as
     /// error context; a log that carries a test credential is replaced by the
     /// one-line redaction notice, never printed.
-    fn with_broker_log(&self, broker: &Process, error: anyhow::Error) -> anyhow::Error {
-        let context = match broker.safe_log(&self.workload) {
+    fn with_broker_log(broker: &Process, error: anyhow::Error) -> anyhow::Error {
+        let context = match broker.safe_log() {
             Ok(log) => format!("owned broker log:\n{log}"),
             Err(error) => format!("owned broker log withheld: {error}"),
         };
@@ -1197,18 +874,11 @@ impl Pair {
     /// notice. A write error is reported on stderr and not returned, so the
     /// scenario's own failure always reaches the caller.
     fn print_failure_logs(&self, broker: &Process, out: &mut impl Write) {
-        let sections = [
-            ("owned broker", broker.safe_log(&self.workload)),
+        let report = failure::render_logs([
+            ("owned broker", broker.safe_log()),
             ("Core", self.core_log()),
-        ]
-        .map(|(name, log)| match log {
-            Ok(log) => format!("{name} log:\n{log}"),
-            Err(error) => format!("{name} log withheld: {error}"),
-        });
-        let report = sections.join("\n");
-        if let Err(error) = writeln!(out, "{report}") {
-            eprintln!("failure logs not written: {error}");
-        }
+        ]);
+        failure::print_report(out, &report);
     }
 
     /// Runs a test scenario against `broker` and prints the Pair's logs when
@@ -1229,22 +899,7 @@ impl Pair {
         out: &mut impl Write,
         scenario: impl AsyncFnOnce(&mut Process) -> Result<T>,
     ) -> Result<T> {
-        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-        use std::task::Poll;
-
-        let outcome = {
-            let mut running = std::pin::pin!(scenario(&mut *broker));
-            std::future::poll_fn(|cx| {
-                // Holds because a panicked scenario is dropped unpolled and
-                // only the log files are read afterwards.
-                match catch_unwind(AssertUnwindSafe(|| running.as_mut().poll(cx))) {
-                    Ok(Poll::Pending) => Poll::Pending,
-                    Ok(Poll::Ready(result)) => Poll::Ready(Ok(result)),
-                    Err(payload) => Poll::Ready(Err(payload)),
-                }
-            })
-            .await
-        };
+        let outcome = failure::catch_panics(scenario(&mut *broker)).await;
         match outcome {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
@@ -1253,7 +908,7 @@ impl Pair {
             }
             Err(payload) => {
                 self.print_failure_logs(broker, out);
-                resume_unwind(payload)
+                std::panic::resume_unwind(payload)
             }
         }
     }
@@ -1265,22 +920,22 @@ impl Pair {
         let until = Instant::now() + STARTUP;
         loop {
             if let Err(error) = broker.require_live() {
-                return Err(self.with_broker_log(broker, error));
+                return Err(Self::with_broker_log(broker, error));
             }
-            if let Some(addr) = broker.bound_http(&self.workload)? {
+            if let Some(addr) = broker.bound_http()? {
                 let base = format!("http://{addr}");
                 let groups = format!("{base}/event-broker/v1/consumer-groups");
                 if let Ok(response) = self.client.get(groups).bearer_auth(OWNER).send().await
                     && response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
                 {
                     if let Err(error) = broker.require_live() {
-                        return Err(self.with_broker_log(broker, error));
+                        return Err(Self::with_broker_log(broker, error));
                     }
                     return Ok((base, response));
                 }
             }
             if Instant::now() >= until {
-                return Err(self.with_broker_log(
+                return Err(Self::with_broker_log(
                     broker,
                     anyhow::anyhow!("broker did not serve the authenticated route"),
                 ));
@@ -1293,7 +948,7 @@ impl Pair {
         let mut traces = Vec::new();
         for event in self
             .core
-            .safe_log(&self.workload)?
+            .safe_log()?
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         {
