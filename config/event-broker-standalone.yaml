@@ -113,14 +113,18 @@ gears:
       engine: sqlite
       file: "event_broker.db" # -> ~/.cf-gears-event-broker/event-broker/event_broker.db
       # These are not optional tuning. The config-driven connect path applies
-      # no SQLite defaults of its own, so without them the database runs with
-      # `busy_timeout = 0` on a rollback journal: a second writer is refused
-      # immediately with "database is locked" rather than waiting, and readers
-      # block writers. Concurrent publishes then surface that as a 503.
+      # no SQLite defaults of its own: on a rollback journal with deferred
+      # transactions a transaction that reads and then writes is refused at
+      # once with "database is locked" rather than waiting (SQLite does not
+      # apply busy_timeout to that refusal), and readers block writers.
+      # Concurrent publishes then surface that as a 503. With
+      # transaction_mode "immediate" a transaction that may write takes the
+      # write lock up front, so it waits under busy_timeout instead.
       params:
         journal_mode: "WAL"
         busy_timeout: "5000"
         synchronous: "NORMAL"
+        transaction_mode: "immediate"
       #
       # PostgreSQL or MySQL/MariaDB instead: replace `engine`, `file` and
       # `params` above. A DSN or the separate fields both work; `params` on
