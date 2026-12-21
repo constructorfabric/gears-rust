@@ -4,7 +4,8 @@ mod file;
 mod resolve;
 
 pub use file::{
-    ContextEntry, ContextFile, ContextFileError, ContextIdentity, ContextUpdate, FileLocation,
+    ContextEntry, ContextFile, ContextFileError, ContextIdentity, ContextTls, ContextUpdate,
+    FileLocation,
 };
 pub use resolve::{
     ConfigSource, ContextResolver, ContextSelection, CredentialOrigin, Environment, Flags,

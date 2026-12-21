@@ -1077,6 +1077,132 @@ fn the_registry_setting_precedence() {
     }
 }
 
+/// A self-signed CA certificate, PEM.
+fn ca_pem() -> String {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+
+    let (Ok(mut params), Ok(key)) = (
+        CertificateParams::new(Vec::<String>::new()),
+        KeyPair::generate(),
+    ) else {
+        panic!("cannot generate the CA parameters");
+    };
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let Ok(ca) = CertifiedIssuer::self_signed(params, key) else {
+        panic!("cannot self-sign the CA");
+    };
+    ca.pem()
+}
+
+/// A directory holding `config.yaml`, whose current context `tls` reaches
+/// `broker` with `tls.ca: ca.crt`, and `ca.crt` itself when `ca` is given.
+fn tls_config(broker: &str, ca: Option<&str>) -> TempDir {
+    let Ok(dir) = TempDir::new() else {
+        panic!("cannot create the temp dir");
+    };
+    let config = format!(
+        "current-context: tls
+contexts:
+  tls:
+    broker: {broker}
+    auth:
+      kind: static-bearer
+      token-env: TLS_TOKEN
+    identity:
+      subject: 11111111-1111-1111-1111-111111111111
+      tenant: 22222222-2222-2222-2222-222222222222
+    tls:
+      ca: ca.crt
+"
+    );
+    let written = std::fs::write(dir.path().join("config.yaml"), config).and_then(|()| match ca {
+        Some(pem) => std::fs::write(dir.path().join("ca.crt"), pem),
+        None => Ok(()),
+    });
+    assert!(written.is_ok(), "cannot write the fixture: {written:?}");
+    dir
+}
+
+fn resolve_in(dir: &TempDir, flags: &Flags) -> Result<ResolvedContext, ResolveError> {
+    let config = dir.path().join("config.yaml").display().to_string();
+    ContextResolver::new(bare_env(&[
+        ("EVENTCTL_CONFIG", config.as_str()),
+        ("TLS_TOKEN", "token-from-env"),
+    ]))
+    .resolve(flags)
+}
+
+#[test]
+fn a_context_tls_block_reaches_the_broker_over_https_only() {
+    let ca = ca_pem();
+
+    // The context's broker, and a broker the flag names, are both reached
+    // under the context's bundle, its relative `ca` joined to the file's
+    // directory.
+    let dir = tls_config("https://broker.example:8443", Some(&ca));
+    let expected_ca = Some(dir.path().join("ca.crt"));
+    for flags in [
+        Flags::default(),
+        Flags {
+            broker: Some(raw_broker("https://other.example:8443")),
+            ..Flags::default()
+        },
+    ] {
+        let Ok(context) = resolve_in(&dir, &flags) else {
+            panic!("an https broker with a loadable ca did not resolve");
+        };
+        assert_eq!(
+            context.broker().tls().map(|spec| spec.ca.clone()),
+            Some(expected_ca.clone()),
+            "flags {flags:?}"
+        );
+    }
+
+    // A plaintext broker is refused before any client exists, whichever
+    // host it names.
+    for broker in ["http://127.0.0.1:8080", "http://10.0.0.1:8080"] {
+        let dir = tls_config(broker, Some(&ca));
+        let Err(error) = resolve_in(&dir, &Flags::default()) else {
+            panic!("{broker} resolved under a tls block");
+        };
+        let Ok(endpoint) = BrokerEndpoint::parse(broker) else {
+            panic!("the broker URL does not parse");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("context tls sets tls, so the broker must be an https URL, not {endpoint}")
+        );
+        assert_eq!(
+            error,
+            ResolveError::TlsNeedsHttps {
+                context: "tls".to_owned(),
+                endpoint,
+            }
+        );
+        assert_eq!(error.exit_code(), ExitCode::USAGE);
+    }
+
+    // A ca file that cannot be read is a usage error naming the context.
+    let dir = tls_config("https://broker.example:8443", None);
+    let Err(error) = resolve_in(&dir, &Flags::default()) else {
+        panic!("a missing ca file resolved");
+    };
+    assert!(
+        matches!(&error, ResolveError::TlsUnloadable { context, .. } if context == "tls"),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::USAGE);
+}
+
+#[test]
+fn a_context_without_tls_keeps_the_default_transport() {
+    let fx = Fixture::new();
+    let Ok(context) = ContextResolver::new(fx.env(&[])).resolve(&Flags::default()) else {
+        panic!("the current context did not resolve");
+    };
+    assert_eq!(context.broker().tls(), None);
+}
+
 #[test]
 fn the_clear_text_policy_covers_the_registry() {
     let fx = Fixture::new();

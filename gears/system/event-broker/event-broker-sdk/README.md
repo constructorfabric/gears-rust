@@ -629,6 +629,43 @@ returns for the provider's first token.
 A client that forwards each user's own token is built without a provider. In process
 (`LocalBroker`) no bearer is sent, and nothing changes.
 
+## TLS between processes
+
+`RestBroker::new` keeps the `toolkit-http` defaults: `https` against the WebPKI roots, and
+plaintext `http` outside FIPS builds. A client inside a Gears process passes the process's
+inter-process TLS settings
+([ADR-0013](../../../../docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md),
+[chapter 17](../../../../docs/toolkit_unified_system/17_mtls_between_processes.md)):
+
+```rust
+use event_broker_sdk::rest::{RestBroker, RestTls};
+
+// In `Gear::init`. Outside a bootstrapped process `client_tls()` is `None`.
+let tls = ctx.client_tls().map_or_else(RestTls::default, RestTls::process);
+let broker = RestBroker::new(broker_url)?
+    .with_tls(tls)?
+    .with_token_provider(tokens.clone())?;
+```
+
+| `tls.between_processes` | What the client does |
+|---|---|
+| `native` | `https` with the default client bundle (`tls.client.bundle`): its `ca` verifies the broker, its certificate is the client identity. Plaintext only to a loopback IP literal; `localhost` and other names are refused. The bundle must have a `ca`, and under `tls.secure_profile` a certificate too. |
+| `mesh` | Plaintext to the local proxy is allowed; the mesh protects the hop. |
+| `none` | The build default. Under `tls.secure_profile` only a loopback IP literal may be dialled. |
+
+`with_tls` checks the broker URL before any request, so a refused URL fails start-up
+rather than a call. The client shares the process's bundle, so a reloaded certificate or
+trust set applies to every new connection. Unary calls and delivery streams use the same
+client; a later `with_sync_wait` or `with_token_provider` keeps the policy. Under a policy
+the client follows no redirect, and the scheme and host checks run on the request URL and
+again on every connection. To use another defined bundle, pass
+`RestTls::process(settings.with_default_bundle(Some("name"))?)`, where `settings` is the
+`ClientTlsContext` that `ctx.client_tls()` returned.
+
+A client outside a Gears process (a CLI, a test) names its own trust and identity with
+`RestTls::bundle(TlsBundle::load(name, spec)?)`: `https` only, verified against the bundle's
+`ca`, presenting its certificate when it has one.
+
 ---
 
 ## Features

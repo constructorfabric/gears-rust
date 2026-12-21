@@ -6,6 +6,12 @@
 //! swaps in the new material only when it validates. Readers take one
 //! immutable [`TlsMaterial`] snapshot, so identity and trust always come from
 //! the same generation of files.
+//!
+//! The initial load (`TLS bundle loaded`) and each successful reload
+//! (`TLS bundle reloaded`) are logged at `INFO` with the bundle name, the
+//! generation and the SHA-256 fingerprints of the leaf and of the sorted
+//! trusted CA certificates ([`TlsMaterial::fingerprints`]), taken from the
+//! snapshot published. Private keys and PEM text are never logged.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -195,7 +201,81 @@ impl TlsMaterial {
     pub fn leaf_not_after(&self) -> Option<SystemTime> {
         self.leaf_not_after
     }
+
+    /// SHA-256 fingerprints of this generation's public certificates, through
+    /// the application crypto facade ([`crate::crypto::hash::Sha256`]). Only
+    /// DER certificates are hashed: never the private key or PEM text.
+    ///
+    /// # Errors
+    /// The application crypto backend is unavailable.
+    pub fn fingerprints(&self) -> Result<TlsFingerprints, crate::crypto::CryptoError> {
+        crate::crypto::initialize()?;
+        let leaf = self
+            .identity
+            .as_ref()
+            .and_then(|key| key.cert.first())
+            .map(sha256_fingerprint);
+        let mut trust: Vec<String> = self
+            .trust_certificates
+            .iter()
+            .map(sha256_fingerprint)
+            .collect();
+        trust.sort_unstable();
+        trust.dedup();
+        Ok(TlsFingerprints { leaf, trust })
+    }
 }
+
+/// SHA-256 fingerprints of one bundle generation (ADR-0013 "Rotation"):
+/// lowercase hex over each certificate's DER encoding, as
+/// `openssl x509 -outform DER | sha256sum` prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TlsFingerprints {
+    /// The leaf certificate, when the bundle has an identity.
+    pub leaf: Option<String>,
+    /// The `ca` certificates, sorted, without duplicates; empty without `ca`.
+    pub trust: Vec<String>,
+}
+
+fn sha256_fingerprint(der: &CertificateDer<'_>) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let digest = crate::crypto::hash::Sha256::digest(der);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Log the material `bundle` publishes, at `INFO`: its generation and
+/// fingerprints come from `material` itself, the exact snapshot published.
+fn log_published(bundle: &str, material: &TlsMaterial, message: &'static str) {
+    let generation = material.generation();
+    match material.fingerprints() {
+        Ok(fingerprints) => {
+            let leaf_sha256 = fingerprints.leaf.as_deref().unwrap_or("none");
+            let trust_ca_sha256 = fingerprints.trust.join(",");
+            tracing::info!(
+                bundle,
+                generation,
+                leaf_sha256,
+                trust_ca_sha256 = %trust_ca_sha256,
+                "{message}"
+            );
+        }
+        Err(error) => tracing::warn!(
+            bundle,
+            generation,
+            %error,
+            "{message}; certificate fingerprints are unavailable"
+        ),
+    }
+}
+
+const LOADED: &str = "TLS bundle loaded";
+const RELOADED: &str = "TLS bundle reloaded";
 
 impl fmt::Debug for TlsMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -287,12 +367,13 @@ impl TlsBundle {
     ) -> Result<Arc<Self>, TlsBundleError> {
         check_spec(name, &spec)?;
         let files = read_files(name, &spec)?;
-        let material = validate(name, &spec, &files, &provider, now, 1)?;
+        let material = Arc::new(validate(name, &spec, &files, &provider, now, 1)?);
+        log_published(name, &material, LOADED);
         Ok(Arc::new(Self {
             name: name.to_owned(),
             spec,
             provider,
-            material: RwLock::new(Arc::new(material)),
+            material: RwLock::new(material),
             reload: Mutex::new(ReloadState {
                 current: files,
                 last_failure: None,
@@ -381,14 +462,19 @@ impl TlsBundle {
             generation,
         ) {
             Ok(material) => {
+                let material = Arc::new(material);
                 *self
                     .material
                     .write()
-                    .unwrap_or_else(PoisonError::into_inner) = Arc::new(material);
-                let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
-                state.current = files;
-                state.last_failure = None;
-                tracing::info!(bundle = %self.name, generation, "TLS bundle reloaded");
+                    .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&material);
+                {
+                    let mut state = self.reload.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.current = files;
+                    state.last_failure = None;
+                }
+                // From the snapshot just published, not `current()`: the log
+                // names exactly the generation and certificates swapped in.
+                log_published(&self.name, &material, RELOADED);
                 ReloadOutcome::Reloaded { generation }
             }
             Err(err) => self.fail(Some(files), err),
