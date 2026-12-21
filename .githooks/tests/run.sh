@@ -855,6 +855,13 @@ else
         file:///c:/r/t/docs/a.md file:///D:/r/t/docs/a.md 'file:///C:/r/t/docs/..%5c..%5cx.md' 'file:///D:/..%2fC:/r/t'
     mlt_check "md-links: _mlt_pairs, a file URL with a host is outside" file:///tmp/r/t/ \
         'docs/doc.md\tfile://tmp/r/t\tE' file://tmp/r/t
+    mlt_check "md-links: _mlt_pairs, 01 is not 1 (string compare)" file:///tmp/1/t/ \
+        'docs/doc.md\t../../../01/t/README.md\tE' file:///tmp/01/t/README.md
+    mlt_check "md-links: _mlt_pairs, Windows file:/// after another drive" file:///C:/r/t/ \
+        'docs/doc.md\tD:/x\tE\ndocs/doc.md\tfile:///\tE' file:///D:/x file:///
+    mlt_check "md-links: _mlt_pairs, encoded tab stays encoded" file:///tmp/r/t/ \
+        'docs/doc.md\tdocs/missing%09E\ndocs/doc.md\t../../a%09b.md\tE' \
+        file:///tmp/r/t/docs/missing%09E file:///tmp/r/a%09b.md
     # shellcheck disable=SC2031 # the restricted PATH of an earlier subshell does not reach this one
     PATH=$(printf '%s\n' "$PATH" | sed "s#^$T/reallychee:##")
 fi

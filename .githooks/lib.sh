@@ -162,7 +162,7 @@ _mlt_pairs() {
     # collapse the path s into seg[1..n]; returns n. A Windows drive ("C:") is upper-cased and pinned:
     # ".." never removes it, so a link to another drive stays on that drive
     function segs(s, seg,   a, m, i, n, lo) {
-        m = split(s, a, "/"); n = 0; lo = 0; i = 1
+        split("", seg); m = split(s, a, "/"); n = 0; lo = 0; i = 1
         while (i <= m && a[i] == "") i++
         if (win && a[i] ~ /^[A-Za-z]:$/) { seg[++n] = toupper(a[i]); lo = 1; i++ }
         for (; i <= m; i++) {
@@ -178,14 +178,15 @@ _mlt_pairs() {
         k = segs(substr(pre, 8), root)
         d = gsub(/\//, "/", f)
     }
-    { u = $0; sub(/[?#].*/, "", u); u = dec(u) }
+    # a decoded tab or newline would break the tab-separated records: keep it encoded
+    { u = $0; sub(/[?#].*/, "", u); u = dec(u); gsub(/\t/, "%09", u); gsub(/\n/, "%0A", u) }
     index(u, "file://") != 1 { next }
     # file://host/...: not a path on this machine
     substr(u, 8, 1) != "/" { print f "\t" u "\tE"; next }
     {
         if (win) gsub(/\\/, "/", u)
         n = segs(substr(u, 8), seg)
-        for (c = 0; c < k && c < n && seg[c + 1] == root[c + 1]; c++) ;
+        for (c = 0; c < k && c < n && seg[c + 1] "" == root[c + 1] ""; c++) ;  # "" "": compare as strings, 1 != 01
         if (c == k) {
             if (n == k) next
             p = seg[k + 1]
@@ -194,6 +195,8 @@ _mlt_pairs() {
         } else {
             # another drive: as is; else relative to the .md file: up out of its directory (d levels),
             # then up out of the root
+            # no path at all (file:///): as is
+            if (n == 0) { print f "\t" u "\tE"; next }
             if (win && c == 0) {
                 p = seg[1]
                 for (i = 2; i <= n; i++) p = p "/" seg[i]
