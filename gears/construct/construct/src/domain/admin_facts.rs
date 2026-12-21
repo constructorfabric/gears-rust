@@ -189,6 +189,7 @@ impl AdminFactsService {
         subject_id: Uuid,
         property: &str,
         value: &Value,
+        links: &[(String, NodeKey)],
     ) -> Result<NewFact, DomainError> {
         // @cpt-begin:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-authorize
         let deadline = self.ports.writes.deadline();
@@ -206,6 +207,7 @@ impl AdminFactsService {
                 &Origin::Administrator { administrator: by },
                 property,
                 value,
+                links,
                 deadline,
             )
             .await

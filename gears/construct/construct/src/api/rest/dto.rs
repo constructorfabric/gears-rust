@@ -724,6 +724,22 @@ pub struct AdminFactRequest {
     /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
     /// for a `project`. A node that needs an owner is not added here.
     pub value: serde_json::Value,
+    /// Links from the new fact to facts the subject holds already. Only an add takes them.
+    #[serde(default)]
+    pub links: Vec<AdminLinkRequest>,
+}
+
+/// A link from a fact an administrator adds to a fact the subject holds already.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct AdminLinkRequest {
+    /// The link kind, such as `belongs_to`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
+    pub kind: String,
+    /// The id of the fact the link goes to.
+    #[schema(min_length = 1, max_length = 200)]
+    pub to: String,
 }
 
 /// The longest property name an administrator's body takes; every name of
@@ -738,6 +754,24 @@ impl AdminFactRequest {
     /// A property name longer than 64 characters or of other characters
     /// than lower-case letters, digits and `_`, which no person type has.
     pub fn into_property(self) -> Result<(String, serde_json::Value), BodyMistake> {
+        if !self.links.is_empty() {
+            return Err(BodyMistake {
+                field: "links",
+                rule: "only an added fact takes links",
+            });
+        }
+        self.into_parts()
+            .map(|(property, value, _)| (property, value))
+    }
+
+    /// The property, its value and the links of an added fact.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::into_property`], without the refusal of links.
+    pub fn into_parts(
+        self,
+    ) -> Result<(String, serde_json::Value, Vec<AdminLinkRequest>), BodyMistake> {
         let plausible = (1..=MAX_PROPERTY_CHARS).contains(&self.property.len())
             && self
                 .property
@@ -749,7 +783,7 @@ impl AdminFactRequest {
                 rule: "no person type has this property",
             });
         }
-        Ok((self.property, self.value))
+        Ok((self.property, self.value, self.links))
     }
 }
 
