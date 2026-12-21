@@ -181,6 +181,13 @@ impl OneStepPath {
                             }))
                 });
                 Ok(match held {
+                    Some(_) if !links.is_empty() => {
+                        return Err(DomainError::InvalidValue {
+                            field: "links",
+                            rule: "the profile holds this value already, so it takes no links"
+                                .to_owned(),
+                        });
+                    }
                     Some(held) => Built::Skipped(Held(held.node_key.clone())),
                     None => Built::Step(
                         spec.category,
@@ -425,6 +432,8 @@ fn link_steps(
                 .iter()
                 .find(|fact| &fact.node_key == to)
                 .ok_or_else(|| refused("the subject holds no such fact"))?;
+            let fields = serde_json::json!({});
+            spec.check(&fields).map_err(|rule| refused(&rule))?;
             let ends = spec.kind();
             if !ends.from.contains(&property) || !ends.to.contains(&target.category.name()) {
                 return Err(refused("the link kind does not join these two kinds"));
@@ -435,7 +444,7 @@ fn link_steps(
                     kind: kind.clone(),
                     from: from.clone(),
                     to: to.clone(),
-                    properties: vec![Property::new(kind, serde_json::json!({}))],
+                    properties: vec![Property::new(kind, fields)],
                 },
                 confidence: None,
             })

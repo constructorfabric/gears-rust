@@ -424,6 +424,32 @@ async fn an_add_stores_a_ticket_and_its_link_to_a_product_in_one_plan() {
 }
 
 #[tokio::test]
+async fn an_add_of_a_value_held_already_refuses_links() {
+    let fixture = fixture_with_product();
+    let product = fixture.fact("product");
+
+    let refused = fixture
+        .service()
+        .add(
+            &fixture.admin(),
+            fixture.subject,
+            "product",
+            &json!({ "name": "Atlas" }),
+            &[("uses".to_owned(), product)],
+        )
+        .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(DomainError::InvalidValue { field: "links", .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(fixture.writer.plans().is_empty());
+}
+
+#[tokio::test]
 async fn an_add_refuses_a_link_that_does_not_fit_and_stores_nothing() {
     let fixture = fixture_with_product();
     let product = fixture.fact("product");
