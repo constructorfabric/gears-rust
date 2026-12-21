@@ -719,7 +719,7 @@ Two checks need extra work before the command can run them on a laptop. **REST:*
 
 | Question | Command | What to look for |
 |---|---|---|
-| Which version will the crate get? | `release-plz update --package <crate>`, then `git diff -- '**/Cargo.toml' '**/CHANGELOG.md'`. Undo with `git restore .` | The proposed version and the changelog entry from your commits |
+| Which version will the crate get? | Start from a clean worktree (`git status --porcelain` prints nothing; commit or stash first). Run `release-plz update --package <crate>`, then `git diff -- '**/Cargo.toml' '**/CHANGELOG.md' Cargo.lock`. Undo only the preview with `git restore -- '**/Cargo.toml' '**/CHANGELOG.md' Cargo.lock` | The proposed version and the changelog entry from your commits |
 | Did I break the Rust API? | `cargo semver-checks check-release --package <crate>` | It compares with the last published version and names the bump it requires. Alpha items are not checked |
 | Did I break the REST API? | `make openapi`, then `git show origin/main:docs/api/api.json > /tmp/api.base.json` and `oasdiff breaking /tmp/api.base.json docs/api/api.json` | No output means no break. Changes to Alpha operations are not reported |
 | Does it build with and without Alpha? | `cargo check --package <crate>` and `RUSTFLAGS='--cfg gears_alpha_api="<gear>"' cargo check --package <crate>` | Both pass. A failure without the `cfg` means an Alpha item is used from unmarked code |
