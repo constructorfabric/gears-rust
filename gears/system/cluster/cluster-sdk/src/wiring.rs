@@ -47,17 +47,28 @@
 //! `https://` address connects over TLS with the bundle named by
 //! `clients.consumes.cluster.tls.bundle`, or else `tls.client.bundle`. Under
 //! `tls.between_processes: native` a plaintext address is refused unless it is a
-//! loopback IP literal, a UDS or a named pipe. In the other modes it is refused
-//! when `require_tls` is in effect. What differs by source is when the check runs:
+//! loopback IP literal, a UDS or a named pipe, and that exemption holds only
+//! while no independent requirement applies: an explicit `require_tls: true`, or
+//! an unset one on a FIPS build, refuses every plaintext address, loopback
+//! included (ADR-0013 "Exemptions"). In the other modes a plaintext address is
+//! refused when `require_tls` is in effect. What differs by source is when the
+//! check runs:
 //!
 //! - step 3: at wiring, so a refused static address fails start-up;
-//! - step 4: at wiring too. The derived address is always plaintext, so `native`
-//!   refuses it and a static `https://` address takes its place. The FIPS default
-//!   of `require_tls` does not apply here, only an explicit `true`, so FIPS
-//!   Kubernetes deployments that rely on a mesh without declaring it keep
-//!   working;
+//! - step 4: at wiring too. Kubernetes DNS gives a host and a port but no scheme,
+//!   so the wiring chooses it: `https` under `native` or when `require_tls` is in
+//!   effect, else `http`. `require_tls` is in effect when it is explicitly `true`,
+//!   or when it is unset on a FIPS build in mode `none`. Under `mesh` an unset
+//!   value means plaintext to the local proxy. The `https` address uses the same
+//!   connector and bundle as a static one, so the server certificate must cover
+//!   the Service name `cluster.<namespace>.svc.cluster.local`. The scheme is fixed
+//!   when the client is built, and a failed handshake never falls back to `http`;
 //! - step 5: for each address the directory returns, when its channel is built. A
 //!   refused address fails the RPC with nothing sent.
+//!
+//! The derived scheme does not relax or replace the checks of the other steps. A
+//! static address is checked as configured and never falls through to DNS when it
+//! is refused.
 //!
 //! The host passes the static address inside the resolver, which reports it
 //! through [`EndpointResolver::static_grpc_endpoint`] without a lookup.
@@ -124,8 +135,12 @@ pub const POD_NAMESPACE_ENV: &str = "POD_NAMESPACE";
 
 /// Builds the endpoint of the deployed cluster gear from Kubernetes convention.
 ///
-/// `http://cluster.{namespace}.svc.cluster.local:{CLUSTER_GRPC_PORT}`, with the
-/// namespace from [`POD_NAMESPACE_ENV`].
+/// `{scheme}://cluster.{namespace}.svc.cluster.local:{CLUSTER_GRPC_PORT}`, with
+/// the namespace from [`POD_NAMESPACE_ENV`]. The scheme follows the policy of a
+/// default [`ClientTuning`] with no process TLS settings: `https` when
+/// `require_tls` is in effect by default (a FIPS build), else `http`. The
+/// wiring derives the same address under its own TLS policy instead (see the
+/// [module docs](self)).
 ///
 /// # Why a missing namespace is an error rather than a default
 ///
@@ -140,6 +155,15 @@ pub const POD_NAMESPACE_ENV: &str = "POD_NAMESPACE";
 /// [`ClusterError::InvalidConfig`] naming [`POD_NAMESPACE_ENV`] when it is unset
 /// or empty, or when the namespace is not a usable DNS label.
 pub fn derive_endpoint() -> Result<String, ClusterError> {
+    derive_endpoint_with_tls(ClientTuning::default().effective_require_tls())
+}
+
+/// [`derive_endpoint`] with the scheme chosen by the caller's TLS policy:
+/// `https` when `https` is `true`, else `http`.
+///
+/// # Errors
+/// See [`derive_endpoint`].
+fn derive_endpoint_with_tls(https: bool) -> Result<String, ClusterError> {
     let namespace = std::env::var(POD_NAMESPACE_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -163,8 +187,9 @@ pub fn derive_endpoint() -> Result<String, ClusterError> {
         });
     }
 
+    let scheme = if https { "https" } else { "http" };
     Ok(format!(
-        "http://{CLUSTER_GEAR}.{namespace}.svc.cluster.local:{CLUSTER_GRPC_PORT}"
+        "{scheme}://{CLUSTER_GEAR}.{namespace}.svc.cluster.local:{CLUSTER_GRPC_PORT}"
     ))
 }
 
@@ -183,43 +208,54 @@ pub fn derive_endpoint() -> Result<String, ClusterError> {
 /// `internal_token_provider` is the process's platform-plane credential source,
 /// forwarded to [`RemoteClusterClient::connect_lazy`] so every outbound call
 /// carries `X-ToolKit-Internal-Token`. `None` attaches nothing. `client_tls`
-/// is the process TLS context, forwarded likewise: under
-/// `tls.between_processes: native` the derived plaintext endpoint is refused.
+/// is the process TLS context, forwarded likewise. It also picks the scheme of
+/// the derived endpoint by the wiring's rule with `require_tls` unset: `https`
+/// under `tls.between_processes: native`, or on a FIPS build in mode `none`,
+/// else `http`.
 ///
 /// # Errors
-/// [`ClusterError::InvalidConfig`] from [`derive_endpoint`], from an endpoint
-/// tonic cannot parse, or from an endpoint the TLS mode refuses.
+/// [`ClusterError::InvalidConfig`] from [`derive_endpoint`], or when the TLS
+/// connector for the derived endpoint cannot be built.
 pub fn register_remote_client(
     hub: &ClientHub,
     internal_token_provider: Option<&InternalTokenProvider>,
     client_tls: Option<&ClientTlsContext>,
 ) -> Result<Arc<dyn ClusterClient>, ClusterError> {
+    let https = ClientTuning::default()
+        .with_client_tls(client_tls.cloned())
+        .effective_require_tls();
     register_dns_client(
         hub,
         internal_token_provider,
-        &AddressTls::new(client_tls, false),
+        &AddressTls::process_default(client_tls),
+        https,
     )
 }
 
-/// [`register_remote_client`] with the wiring's own TLS rules.
+/// [`register_remote_client`] with the wiring's own TLS rules. `https` picks
+/// the scheme of the derived endpoint, and `tls` checks it like any other
+/// address.
 fn register_dns_client(
     hub: &ClientHub,
     internal_token_provider: Option<&InternalTokenProvider>,
     tls: &AddressTls,
+    https: bool,
 ) -> Result<Arc<dyn ClusterClient>, ClusterError> {
     if let Some(existing) = hub.try_get::<dyn ClusterClient>() {
         return Ok(existing);
     }
-    let endpoint = derive_endpoint()?;
-    // The derived address is a valid URI, so a refusal here is about TLS.
+    let endpoint = derive_endpoint_with_tls(https)?;
+    // The derived address is a valid URI, and its scheme already satisfies the
+    // policy it was chosen by. A failure here means the TLS connector cannot be
+    // built from the configured bundle.
     let client =
         RemoteClusterClient::fixed(&endpoint, internal_token_provider, tls).map_err(|err| {
             let [grpc_endpoint, _] = STATIC_ENDPOINT_KEYS;
             ClusterError::InvalidConfig {
                 reason: format!(
-                    "cannot address the cluster gear through Kubernetes DNS: {err}. The address \
-                     derived from {POD_NAMESPACE_ENV} is always plaintext; set \
-                     `{grpc_endpoint}` to the `https://` address of the cluster process instead"
+                    "cannot address the cluster gear through Kubernetes DNS at `{endpoint}`: \
+                     {err}. Fix the TLS bundle, or set `{grpc_endpoint}` to address the cluster \
+                     process explicitly"
                 ),
             }
         })?;
@@ -338,10 +374,13 @@ fn wire(
 /// The TLS rules of the addresses this registration may use. See the
 /// [module docs](self).
 struct WiringTls {
-    /// For a static address and each address of the directory.
-    configured: AddressTls,
-    /// For the derived DNS address: without the FIPS default of `require_tls`.
-    derived: AddressTls,
+    /// For every address: the static one, the derived one and each address of
+    /// the directory.
+    address: AddressTls,
+    /// Whether the derived DNS address uses `https`: under `native`, or when
+    /// `require_tls` is in effect (an explicit `true`, or the FIPS default in
+    /// mode `none`).
+    derive_https: bool,
 }
 
 impl WiringTls {
@@ -362,11 +401,14 @@ impl WiringTls {
             .unwrap_or_default()
             .with_default_bundle(tuning.tls_bundle_name())
             .map_err(invalid)?;
+        let effective = tuning.effective_require_tls();
         // `native` has its own rule in the context, with the local exemption.
-        let require_tls = tuning.effective_require_tls() && !tuning.allows_local_plaintext();
+        let require_tls = effective && !tuning.allows_local_plaintext();
         Ok(Self {
-            configured: AddressTls::new(Some(&context), require_tls),
-            derived: AddressTls::new(Some(&context), tuning.require_tls == Some(true)),
+            address: AddressTls::new(Some(&context), require_tls),
+            // `native` counts as in effect. The derived host is a DNS name, never
+            // local, so the local exemption does not apply to it.
+            derive_https: effective,
         })
     }
 }
@@ -390,7 +432,7 @@ pub fn static_remote_client(
     RemoteClusterClient::fixed(
         endpoint,
         tuning.internal_token_provider.as_ref(),
-        &WiringTls::new(tuning)?.configured,
+        &WiringTls::new(tuning)?.address,
     )
 }
 
@@ -404,7 +446,7 @@ fn build_remote(
 ) -> toolkit::Result<WireOutcome> {
     if let Some(endpoint) = resolver.static_grpc_endpoint() {
         let client =
-            RemoteClusterClient::fixed(endpoint, internal_token_provider, &tls.configured)?;
+            RemoteClusterClient::fixed(endpoint, internal_token_provider, &tls.address)?;
         tracing::info!(
             endpoint = %endpoint,
             "cluster: registered a remote client (static address from clients.consumes)"
@@ -418,7 +460,12 @@ fn build_remote(
     if std::env::var(POD_NAMESPACE_ENV).is_ok_and(|namespace| !namespace.trim().is_empty()) {
         // A namespace that is not a DNS label is a wiring error from
         // `derive_endpoint`. A blank one reads as unset, as it does there.
-        let client = register_dns_client(hub, internal_token_provider, &tls.derived)?;
+        let client = register_dns_client(
+            hub,
+            internal_token_provider,
+            &tls.address,
+            tls.derive_https,
+        )?;
         spawn_descriptor_prefetch(client);
         return Ok(WireOutcome::Remote);
     }
@@ -428,7 +475,7 @@ fn build_remote(
             resolver,
             PROFILE_SERVICE,
             internal_token_provider,
-            tls.configured,
+            tls.address,
         );
         tracing::info!(
             service = PROFILE_SERVICE,

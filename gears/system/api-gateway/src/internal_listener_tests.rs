@@ -973,13 +973,16 @@ async fn the_route_split_holds_under_a_prefix() {
 }
 
 /// With the reverse proxy on, unmatched requests reach the proxy fallback on
-/// the edge only; the internal listener never proxies.
+/// the edge only; the internal listener never proxies. The process runs in
+/// `mesh`, which keeps the plaintext directory endpoint allowed in a FIPS
+/// build too (its default refuses plaintext under `none`).
 #[tokio::test]
 async fn the_internal_listener_does_not_proxy() {
     let config = gateway_config(&json!({
         "gateway_proxy": {"enabled": true, "directory_endpoint": "http://127.0.0.1:1"},
     }));
-    let running = Running::start(config, None).await;
+    let mesh = ClientTlsContext::new(BetweenProcesses::Mesh, BTreeMap::new(), None).unwrap();
+    let running = Running::start(config, Some(mesh)).await;
     let edge = running
         .edge_get(
             "/orders/v1/orders",
