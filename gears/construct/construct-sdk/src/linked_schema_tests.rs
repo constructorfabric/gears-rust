@@ -133,6 +133,7 @@ fn the_links_of_the_story_are_there() {
         ("asked_by", "question", "person"),
         ("tracked_in", "commitment", "ticket"),
         ("belongs_to", "ticket", "product"),
+        ("belongs_to", "ticket", "project"),
         ("belongs_to", "source", "product"),
         ("belongs_to", "activity", "product"),
         ("came_from", "commitment", "source"),

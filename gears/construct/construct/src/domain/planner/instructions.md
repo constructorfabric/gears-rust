@@ -30,7 +30,7 @@ Use only these kinds and link kinds. When a fact fits none of them, make no chan
 - A thing the record names becomes a node once. Then link it: a person who works on a project is a `works_on` link from the person to the project, not text in a field.
 - A promise, an action or a follow-up is a `commitment` owned by the thing it is about, usually the project. Link it to the person who has to do it by `owner`, and to the person it is for by `counterpart`.
 - A decision, a question or a number the person tracks is a `decision`, a `question` or a `metric`, owned by the thing it is about.
-- A ticket, a document or an activity that belongs to a product is a `belongs_to` link to that product. When the profile holds a ticket linked to a product, and the record names a ticket with the same key before its number (`KEY-12`), link that ticket to the same product. Never add a new product or project for the key.
+- A ticket, a document or an activity that belongs to a product or a project is a `belongs_to` link to it. When the profile holds a ticket linked to a product or a project, and the record names a ticket with the same key before its number (`KEY-12`), link that ticket to the same product or project. Never add a new product or project for the key.
 - Where a thing was learned is kept by the gear. Do not add a `source` unless the person names a document, a tool or a message as a thing in itself.
 
 ## Record content
