@@ -117,8 +117,12 @@ impl ClientTlsContext {
     /// The TLS requirement of an inter-process client whose own setting is
     /// `explicit` (`require_tls`), in this mode:
     ///
-    /// - `native`: always required, local endpoints exempt. An explicit
-    ///   `false` is refused at start-up ([`Self::check_client`]).
+    /// - `native`: always required. Local endpoints are exempt only when no
+    ///   independent requirement applies: an explicit `true` or, with
+    ///   `require_tls` unset, the FIPS-build default keeps TLS required for
+    ///   every endpoint, loopback included (ADR-0013 "Exemptions"). An
+    ///   explicit `false` is refused at start-up ([`Self::check_client`]) and
+    ///   never lowers the requirement below the mode's.
     /// - `mesh`: plaintext to the local proxy is the norm, so an unset
     ///   `require_tls` is `false` even in a FIPS build; an explicit `true`
     ///   stays.
@@ -126,7 +130,13 @@ impl ClientTlsContext {
     #[must_use]
     pub fn requirement(&self, explicit: Option<bool>) -> TlsRequirement {
         let required = match self.mode {
-            BetweenProcesses::Native => return TlsRequirement::RequiredExceptLocal,
+            BetweenProcesses::Native => {
+                return if explicit.unwrap_or_else(crate::runtime::config::default_require_tls) {
+                    TlsRequirement::Required
+                } else {
+                    TlsRequirement::RequiredExceptLocal
+                };
+            }
             BetweenProcesses::Mesh => explicit.unwrap_or(false),
             BetweenProcesses::None => {
                 explicit.unwrap_or_else(crate::runtime::config::default_require_tls)
@@ -178,7 +188,8 @@ impl ClientTlsContext {
     /// Configure `builder` for a process-level inter-process client that has
     /// no per-client settings (the edge reverse proxy, the `OpenAPI` spec
     /// fetcher): the default bundle, and the transport of this mode.
-    /// `native` requires TLS with the local exemption; `mesh` allows
+    /// `native` requires TLS with the local exemption, except in FIPS builds
+    /// where the default requirement keeps loopback on TLS too; `mesh` allows
     /// plaintext even where the FIPS default would refuse it; `none` keeps
     /// the builder's transport.
     #[must_use]
@@ -191,13 +202,24 @@ impl ClientTlsContext {
             None => builder,
         };
         match self.mode {
-            BetweenProcesses::Native => {
-                builder.transport(toolkit_http::TransportSecurity::TlsOnlyExceptLoopback)
-            }
+            BetweenProcesses::Native => builder.transport(native_transport(self.requirement(None))),
             BetweenProcesses::Mesh => {
                 builder.transport(toolkit_http::TransportSecurity::AllowInsecureHttp)
             }
             BetweenProcesses::None => builder,
+        }
+    }
+}
+
+/// The transport of a `native` client with `requirement`: the loopback
+/// exemption only for [`TlsRequirement::RequiredExceptLocal`].
+fn native_transport(requirement: TlsRequirement) -> toolkit_http::TransportSecurity {
+    match requirement {
+        TlsRequirement::RequiredExceptLocal => {
+            toolkit_http::TransportSecurity::TlsOnlyExceptLoopback
+        }
+        TlsRequirement::Required | TlsRequirement::Optional => {
+            toolkit_http::TransportSecurity::TlsOnly
         }
     }
 }
