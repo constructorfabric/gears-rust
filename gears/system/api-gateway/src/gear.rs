@@ -2255,7 +2255,9 @@ mod tests {
     /// interceptor: the shared-secret credential is built and attached before
     /// the connect attempt. The endpoint is unreachable, so the connect itself
     /// fails after exhausting retries — but the outbound platform-plane path
-    /// (`cpt-cf-adr-two-plane-auth`) is exercised.
+    /// (`cpt-cf-adr-two-plane-auth`) is exercised. `mesh` keeps the plaintext
+    /// endpoint allowed in a FIPS build too, so the failure is the connect, not
+    /// a TLS refusal.
     #[tokio::test]
     async fn connect_directory_attaches_internal_auth_credential() {
         let cfg = GatewayProxyConfig {
@@ -2280,24 +2282,41 @@ mod tests {
             interceptor.is_some(),
             "internal_auth must yield a credential"
         );
-        let result = ApiGateway::connect_directory(&cfg, interceptor, None).await;
+        let mesh = mesh_tls();
+        let err = ApiGateway::connect_directory(&cfg, interceptor, Some(&mesh))
+            .await
+            .err()
+            .expect("connect must fail against an unreachable directory endpoint");
         assert!(
-            result.is_err(),
-            "connect must fail against an unreachable directory endpoint"
+            !err.to_string().contains("dialled over https"),
+            "mesh must not refuse the plaintext endpoint: {err}"
         );
+    }
+
+    /// A `mesh` client TLS context with no bundles: plaintext stays allowed
+    /// there even where a FIPS build's default refuses it.
+    fn mesh_tls() -> toolkit_contract::runtime::tls::ClientTlsContext {
+        toolkit_contract::runtime::tls::ClientTlsContext::new(
+            toolkit_security::tls::BetweenProcesses::Mesh,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap()
     }
 
     /// Under `tls.between_processes: native` a plaintext directory endpoint
     /// named by host is refused before any connection (ADR-0013); a loopback
-    /// IP literal is exempt.
+    /// IP literal is exempt, except in a FIPS build, whose default requirement
+    /// keeps loopback on TLS too.
     #[tokio::test]
     async fn connect_directory_refuses_plaintext_host_under_native() {
-        let native = toolkit_contract::runtime::tls::ClientTlsContext::new(
-            toolkit_security::tls::BetweenProcesses::Native,
-            std::collections::BTreeMap::new(),
-            None,
-        )
-        .unwrap();
+        use toolkit_contract::runtime::tls::{ClientTlsContext, TlsRequirement};
+        use toolkit_security::tls::BetweenProcesses;
+
+        let fips = ClientTlsContext::default().requirement(None) == TlsRequirement::Required;
+        let native =
+            ClientTlsContext::new(BetweenProcesses::Native, std::collections::BTreeMap::new(), None)
+                .unwrap();
         let cfg = GatewayProxyConfig {
             enabled: true,
             directory_endpoint: Some("http://localhost:1".to_owned()),
@@ -2308,12 +2327,16 @@ mod tests {
             .err()
             .expect("a plaintext host must be refused under native");
         assert!(err.to_string().contains("native"), "{err}");
-        assert!(
-            native
-                .directory_connector("http://127.0.0.1:1")
-                .unwrap()
-                .is_none()
-        );
+        match native.directory_connector("http://127.0.0.1:1") {
+            Ok(connector) => {
+                assert!(!fips, "a FIPS build must refuse plaintext to loopback");
+                assert!(connector.is_none());
+            }
+            Err(err) => assert!(
+                fips && err.contains("FIPS") && err.contains("require_tls"),
+                "fips {fips}: {err}"
+            ),
+        }
     }
 
     /// The reverse-proxy supervisor returns immediately (no connect attempt)
@@ -2482,7 +2505,8 @@ mod tests {
         // Pre-cancel so `backoff_or_cancel` returns immediately after the first
         // failed connect attempt, keeping the test fast and deterministic.
         cancel.cancel();
-        ApiGateway::proxy_sync_supervisor(cfg, None, registry, None, cancel).await;
+        // `mesh`, so a FIPS build reaches the connect instead of a TLS refusal.
+        ApiGateway::proxy_sync_supervisor(cfg, None, registry, Some(mesh_tls()), cancel).await;
     }
 
     #[test]

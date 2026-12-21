@@ -4,12 +4,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use secrecy::SecretString;
+use toolkit_contract::runtime::tls::TlsRequirement;
 use toolkit_security::tls::BetweenProcesses;
 
 use super::*;
 
 fn context(mode: BetweenProcesses) -> ClientTlsContext {
     ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap()
+}
+
+/// A FIPS build: an unset `require_tls` defaults to `true`.
+fn fips() -> bool {
+    context(BetweenProcesses::None).requirement(None) == TlsRequirement::Required
 }
 
 /// A TCP listener on `127.0.0.1` that counts the connections it accepts.
@@ -53,40 +59,69 @@ async fn native_refuses_a_plaintext_host_before_any_connection() {
 }
 
 /// A loopback IP literal, a UDS and a named pipe stay plaintext under
-/// `native`; the loopback client really dials.
+/// `native`; the loopback client really dials. In a FIPS build the default
+/// requirement keeps them on TLS: refused before any connection.
 #[tokio::test]
 async fn native_allows_local_plaintext_endpoints() {
     use cf_system_sdks::directory::DirectoryClient as _;
 
+    let fips = fips();
     let (port, accepted) = recording_listener().await;
     let native = context(BetweenProcesses::Native);
-    let client = lazy_directory_client(
+    let loopback = lazy_directory_client(
         &format!("http://127.0.0.1:{port}"),
         &native,
         InternalAuthInterceptor::disabled(),
-    )
-    .unwrap();
-    // The listener drops the connection, so the call fails, after dialling.
-    assert!(client.resolve_grpc_service("x.v1.Svc").await.is_err());
-    assert!(
-        accepted.load(Ordering::SeqCst) >= 1,
-        "the loopback literal is dialled"
     );
+    match loopback {
+        Ok(client) => {
+            assert!(!fips, "a FIPS build must refuse plaintext to loopback");
+            // The listener drops the connection, so the call fails, after
+            // dialling.
+            assert!(client.resolve_grpc_service("x.v1.Svc").await.is_err());
+            assert!(
+                accepted.load(Ordering::SeqCst) >= 1,
+                "the loopback literal is dialled"
+            );
+        }
+        Err(err) => {
+            assert!(fips, "plaintext to a loopback literal under native: {err:#}");
+            assert!(format!("{err:#}").contains("FIPS"), "{err:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing may be dialled");
+        }
+    }
     for endpoint in ["unix:///tmp/gears-hub.sock", r"pipe://\\.\pipe\gears-hub"] {
-        assert!(
-            native.directory_connector(endpoint).unwrap().is_none(),
-            "{endpoint} stays on tonic's own connector"
-        );
+        let connector = native.directory_connector(endpoint);
+        assert_eq!(connector.is_err(), fips, "{endpoint}, fips {fips}");
+        if let Ok(connector) = connector {
+            assert!(
+                connector.is_none(),
+                "{endpoint} stays on tonic's own connector"
+            );
+        }
     }
 }
 
-/// Outside `native`, a plaintext host is dialled as before.
+/// Outside `native`, a plaintext host is dialled as before, except in mode
+/// `none` of a FIPS build: the directory client has no `require_tls` of its
+/// own, so the FIPS default refuses plaintext, loopback included. `mesh`
+/// always allows it.
 #[tokio::test]
 async fn other_modes_keep_plaintext_hosts() {
-    for mode in [BetweenProcesses::None, BetweenProcesses::Mesh] {
+    let fips = fips();
+    for endpoint in ["http://localhost:1", "http://127.0.0.1:1"] {
+        let none = lazy_directory_client(endpoint, &context(BetweenProcesses::None), credential());
+        match none {
+            Ok(_) => assert!(!fips, "{endpoint}: a FIPS build must refuse plaintext"),
+            Err(err) => assert!(
+                fips && format!("{err:#}").contains("FIPS"),
+                "{endpoint}, fips {fips}: {err:#}"
+            ),
+        }
         assert!(
-            lazy_directory_client("http://localhost:1", &context(mode), credential()).is_ok(),
-            "{mode}"
+            lazy_directory_client(endpoint, &context(BetweenProcesses::Mesh), credential()).is_ok(),
+            "mesh, {endpoint}"
         );
     }
 }

@@ -447,6 +447,232 @@ fn reload_refuses_material_that_expired_meanwhile() {
     ));
 }
 
+/// Formatted JSON log records, read back by the rotation-log tests.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Run `f` with a JSON subscriber on this thread; returns its result, the
+/// raw log text and the `fields` of every `TLS bundle …` record.
+fn with_logs<T>(f: impl FnOnce() -> T) -> (T, String, Vec<serde_json::Value>) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(buffer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let events = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| {
+            record["fields"]["message"]
+                .as_str()
+                .is_some_and(|m| m == "TLS bundle loaded" || m == "TLS bundle reloaded")
+        })
+        .map(|record| {
+            assert_eq!(record["level"], "INFO", "{record}");
+            record["fields"].clone()
+        })
+        .collect();
+    (out, text, events)
+}
+
+/// SHA-256 of a PEM certificate's DER, computed independently of the bundle.
+fn fp(pem: &str) -> String {
+    let der = parse_certificates(pem.as_bytes()).unwrap();
+    hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der[0]))
+}
+
+fn sorted_join(mut fps: Vec<String>) -> String {
+    fps.sort();
+    fps.join(",")
+}
+
+fn assert_event(
+    event: &serde_json::Value,
+    message: &str,
+    generation: u64,
+    leaf: &str,
+    trust: &str,
+) {
+    assert_eq!(event["message"], message, "{event}");
+    assert_eq!(event["bundle"], "internal", "{event}");
+    assert_eq!(event["generation"].as_u64(), Some(generation), "{event}");
+    assert_eq!(event["leaf_sha256"], leaf, "{event}");
+    assert_eq!(event["trust_ca_sha256"], trust, "{event}");
+}
+
+/// No private key or PEM text reaches the log.
+fn assert_no_secrets(text: &str, keys: &[&Leaf]) {
+    assert!(!text.contains("-----BEGIN"), "{text}");
+    assert!(!text.contains("PRIVATE KEY"), "{text}");
+    for leaf in keys {
+        let body = leaf.key_pem.lines().nth(1).unwrap();
+        assert!(!text.contains(body), "key material in the log: {text}");
+    }
+}
+
+/// The initial load logs the bundle name, generation 1, the leaf and the
+/// trusted CA fingerprints; the same values are on the published material.
+#[test]
+fn initial_load_logs_the_published_fingerprints() {
+    let ca = Ca::new("a");
+    let leaf = ca.leaf();
+    let files = Files::new();
+    let spec = files.bundle(&leaf, &ca.pem());
+    let (bundle, text, events) = with_logs(|| load(spec).unwrap());
+    assert_eq!(events.len(), 1, "{text}");
+    assert_event(
+        &events[0],
+        "TLS bundle loaded",
+        1,
+        &fp(&leaf.cert_pem),
+        &fp(&ca.pem()),
+    );
+    let published = bundle.current().fingerprints().unwrap();
+    assert_eq!(published.leaf.as_deref(), Some(fp(&leaf.cert_pem).as_str()));
+    assert_eq!(published.trust, vec![fp(&ca.pem())]);
+    assert_no_secrets(&text, &[&leaf]);
+}
+
+#[test]
+fn a_trust_only_bundle_logs_no_leaf() {
+    let ca_a = Ca::new("a");
+    let ca_b = Ca::new("b");
+    let files = Files::new();
+    let trust = format!("{}{}", ca_a.pem(), ca_b.pem());
+    let spec = TlsBundleSpec::new(None, None, Some(files.write("ca.crt", &trust)));
+    let (_bundle, text, events) = with_logs(|| load(spec).unwrap());
+    assert_eq!(events.len(), 1, "{text}");
+    assert_event(
+        &events[0],
+        "TLS bundle loaded",
+        1,
+        "none",
+        &sorted_join(vec![fp(&ca_a.pem()), fp(&ca_b.pem())]),
+    );
+}
+
+/// A leaf-only renewal changes the leaf fingerprint and the generation;
+/// the logged CA set stays the same (ADR-0013 "Confirmation").
+#[test]
+fn leaf_only_reload_keeps_the_logged_ca_set() {
+    let ca = Ca::new("a");
+    let first = ca.leaf();
+    let files = Files::new();
+    let bundle = load(files.bundle(&first, &ca.pem())).unwrap();
+    let renewed = ca.leaf();
+    files.bundle(&renewed, &ca.pem());
+    let (outcome, text, events) = with_logs(|| bundle.reload_if_changed(SystemTime::now()));
+    assert!(matches!(outcome, ReloadOutcome::Reloaded { generation: 2 }));
+    assert_eq!(events.len(), 1, "{text}");
+    assert_event(
+        &events[0],
+        "TLS bundle reloaded",
+        2,
+        &fp(&renewed.cert_pem),
+        &fp(&ca.pem()),
+    );
+    assert_ne!(fp(&first.cert_pem), fp(&renewed.cert_pem));
+    assert_no_secrets(&text, &[&first, &renewed]);
+}
+
+/// The three CA rotation phases: each successful reload logs the exact
+/// generation published, its leaf and the sorted trust set.
+#[test]
+fn ca_rotation_logs_each_trust_set() {
+    let old = Ca::new("old");
+    let new = Ca::new("new");
+    let old_leaf = old.leaf();
+    let files = Files::new();
+    let bundle = load(files.bundle(&old_leaf, &old.pem())).unwrap();
+    let both = sorted_join(vec![fp(&old.pem()), fp(&new.pem())]);
+
+    // Phase 1: trust both CAs, the leaf stays.
+    files.write("ca.crt", &format!("{}{}", new.pem(), old.pem()));
+    let (_, text, events) = with_logs(|| bundle.reload_if_changed(SystemTime::now()));
+    assert_eq!(events.len(), 1, "{text}");
+    assert_event(
+        &events[0],
+        "TLS bundle reloaded",
+        2,
+        &fp(&old_leaf.cert_pem),
+        &both,
+    );
+
+    // Phase 2: roll the leaf to the new CA, both CAs still trusted.
+    let new_leaf = new.leaf();
+    files.write("tls.crt", &new_leaf.cert_pem);
+    files.write("tls.key", &new_leaf.key_pem);
+    let (_, text, events) = with_logs(|| bundle.reload_if_changed(SystemTime::now()));
+    assert_eq!(events.len(), 1, "{text}");
+    assert_event(
+        &events[0],
+        "TLS bundle reloaded",
+        3,
+        &fp(&new_leaf.cert_pem),
+        &both,
+    );
+
+    // A failed reload logs no new generation and keeps the published one.
+    files.write("ca.crt", "garbage");
+    let (_, text, events) = with_logs(|| bundle.reload_if_changed(SystemTime::now()));
+    assert!(events.is_empty(), "{text}");
+    assert_eq!(bundle.current().generation(), 3);
+
+    // Phase 3: drop the old CA.
+    files.write("ca.crt", &new.pem());
+    let (_, text, events) = with_logs(|| bundle.reload_if_changed(SystemTime::now()));
+    assert_eq!(events.len(), 1, "{text}");
+    assert_event(
+        &events[0],
+        "TLS bundle reloaded",
+        4,
+        &fp(&new_leaf.cert_pem),
+        &fp(&new.pem()),
+    );
+    assert_eq!(
+        bundle.current().fingerprints().unwrap().trust,
+        vec![fp(&new.pem())]
+    );
+    assert_no_secrets(&text, &[&old_leaf, &new_leaf]);
+}
+
+/// Duplicate CA certificates count once and the order in `ca` does not
+/// matter.
+#[test]
+fn trust_fingerprints_are_sorted_and_unique() {
+    let ca_a = Ca::new("a");
+    let ca_b = Ca::new("b");
+    let files = Files::new();
+    let trust = format!("{}{}{}", ca_b.pem(), ca_a.pem(), ca_b.pem());
+    let spec = TlsBundleSpec::new(None, None, Some(files.write("ca.crt", &trust)));
+    let bundle = load(spec).unwrap();
+    let mut expected = vec![fp(&ca_a.pem()), fp(&ca_b.pem())];
+    expected.sort();
+    let fingerprints = bundle.current().fingerprints().unwrap();
+    assert_eq!(fingerprints.trust, expected);
+    assert!(fingerprints.leaf.is_none());
+}
+
 #[cfg(feature = "tls-reload")]
 #[tokio::test(flavor = "multi_thread")]
 async fn watch_polls_until_shutdown() {

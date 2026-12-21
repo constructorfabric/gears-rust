@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext, TlsRequirement};
 
 use super::RemoteClusterClient;
 use crate::cache::CacheConsistency;
@@ -81,8 +81,9 @@ fn tls_context(mode: BetweenProcesses) -> ClientTlsContext {
     ClientTlsContext::new(mode, BTreeMap::new(), None).expect("no default bundle to resolve")
 }
 
-/// The endpoint `wiring::derive_endpoint` produces: a cluster-internal host
-/// name, so not local.
+/// The plaintext shape of the endpoint `wiring::derive_endpoint` produces: a
+/// cluster-internal host name, so not local. The wiring derives `https` under
+/// `native`; this constant checks the client's own refusal of the `http` form.
 const DERIVED: &str = "http://cluster.platform.svc.cluster.local:9090";
 
 /// Under `native` a plaintext endpoint at a host name is refused by the
@@ -104,16 +105,59 @@ fn native_refuses_a_plaintext_host_name_before_any_channel_exists() {
     }
 }
 
-/// The local exemption: a loopback IP literal is plaintext under `native`.
+/// Whether `native` keeps the loopback exemption for a client with no
+/// `require_tls` of its own: not on a FIPS build, whose default `require_tls`
+/// keeps loopback on TLS too (ADR-0013 "Exemptions"). Read from the toolkit,
+/// not restated here.
+fn native_default_exempts_loopback() -> bool {
+    tls_context(BetweenProcesses::Native).requirement(None)
+        == TlsRequirement::RequiredExceptLocal
+}
+
+/// The local exemption: a loopback IP literal is plaintext under `native`
+/// unless the FIPS default requires TLS, in which case it is refused before
+/// any channel exists.
 #[test]
-fn native_allows_a_loopback_ip_literal() {
+fn native_exempts_a_loopback_ip_literal_only_without_the_fips_default() {
     let runtime = entered();
     let _reactor = runtime.enter();
     let tls = tls_context(BetweenProcesses::Native);
+    let exempt = native_default_exempts_loopback();
     for endpoint in ["http://127.0.0.1:9090", "http://[::1]:9090"] {
-        RemoteClusterClient::connect_lazy(endpoint, None, Some(&tls))
-            .unwrap_or_else(|err| panic!("{endpoint}: loopback is exempt, got: {err}"));
+        let result = RemoteClusterClient::connect_lazy(endpoint, None, Some(&tls));
+        if exempt {
+            result.unwrap_or_else(|err| panic!("{endpoint}: loopback is exempt, got: {err}"));
+        } else {
+            let err = result.expect_err("the FIPS default keeps loopback on TLS");
+            assert!(
+                matches!(err, ClusterError::InvalidConfig { ref reason }
+                    if reason.contains("require_tls")),
+                "{endpoint}: expected InvalidConfig naming require_tls, got: {err}"
+            );
+        }
     }
+}
+
+/// The policy of a client with no `require_tls` of its own: only `native`
+/// with the FIPS default adds a requirement beyond the mode's rule. Modes
+/// `none` and `mesh` keep plaintext, as the toolkit's process-level clients do.
+#[test]
+fn the_process_default_adds_a_requirement_only_under_native_with_the_fips_default() {
+    assert!(
+        !super::AddressTls::process_default(None).require_tls,
+        "no context is mode none"
+    );
+    for mode in [BetweenProcesses::None, BetweenProcesses::Mesh] {
+        assert!(
+            !super::AddressTls::process_default(Some(&tls_context(mode))).require_tls,
+            "{mode:?}"
+        );
+    }
+    assert_eq!(
+        super::AddressTls::process_default(Some(&tls_context(BetweenProcesses::Native)))
+            .require_tls,
+        !native_default_exempts_loopback(),
+    );
 }
 
 /// Mode `none` (and no TLS context at all) keeps the plaintext channel.
@@ -497,19 +541,26 @@ async fn native_refuses_a_plaintext_host_name_from_the_directory() {
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-/// The local exemption holds for a resolved address too: a loopback IP literal
-/// is dialled in plaintext (the HTTP/2 preface is the first thing written).
+/// The local exemption holds for a resolved address too, while no independent
+/// requirement applies: a loopback IP literal is dialled in plaintext (the
+/// HTTP/2 preface is the first thing written). On a FIPS build the default
+/// `require_tls` refuses it like any other plaintext address.
 #[tokio::test]
-async fn native_allows_a_loopback_ip_literal_from_the_directory() {
+async fn native_exempts_a_loopback_literal_from_the_directory_without_the_fips_default() {
     let fixture = crate::tls_fixture::TlsFixture::new();
     let (listener, port) = loopback_listener().await;
+    let (credential, reads) = counted_credential();
     let client = RemoteClusterClient::resolving(
         MovingResolver::at(&format!("http://127.0.0.1:{port}")),
         "cluster",
-        None,
-        super::AddressTls::new(Some(&fixture.context(BetweenProcesses::Native)), false),
+        Some(&credential),
+        super::AddressTls::process_default(Some(&fixture.context(BetweenProcesses::Native))),
     );
 
+    if !native_default_exempts_loopback() {
+        assert_loopback_refused(&client, &listener, &reads).await;
+        return;
+    }
     let call = tokio::spawn(async move { client.descriptor("orders").await });
     let (mut socket, _) = listener.accept().await.expect("the client dials");
     let mut first = [0_u8; 3];
@@ -518,6 +569,41 @@ async fn native_allows_a_loopback_ip_literal_from_the_directory() {
         .expect("the client writes first");
     assert_eq!(&first, b"PRI", "an HTTP/2 preface in plaintext");
     call.abort();
+}
+
+/// An explicit `require_tls: true` removes the loopback exemption under
+/// `native` on every build: the loopback address the directory returns is
+/// refused, nothing is dialled and the platform credential is not read.
+#[tokio::test]
+async fn native_with_an_explicit_require_tls_refuses_a_loopback_address_from_the_directory() {
+    let fixture = crate::tls_fixture::TlsFixture::new();
+    let (listener, port) = loopback_listener().await;
+    let (credential, reads) = counted_credential();
+    let client = RemoteClusterClient::resolving(
+        MovingResolver::at(&format!("http://127.0.0.1:{port}")),
+        "cluster",
+        Some(&credential),
+        super::AddressTls::new(Some(&fixture.context(BetweenProcesses::Native)), true),
+    );
+    assert_loopback_refused(&client, &listener, &reads).await;
+}
+
+/// Asserts that a call of `client` is refused for `require_tls`, that nothing
+/// dialled `listener`, and that the platform credential was never read.
+async fn assert_loopback_refused(
+    client: &RemoteClusterClient,
+    listener: &tokio::net::TcpListener,
+    reads: &std::sync::atomic::AtomicUsize,
+) {
+    let err = client
+        .descriptor("orders")
+        .await
+        .expect_err("TLS is required for loopback too");
+    assert!(err.to_string().contains("require_tls"), "{err}");
+    let dialled =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(dialled.is_err(), "the refused address was dialled");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 /// An `https` address from the directory connects over mTLS with the client's
