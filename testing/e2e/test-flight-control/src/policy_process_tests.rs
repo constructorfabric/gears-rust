@@ -181,8 +181,14 @@ fn selections(entries: &[Value]) -> Vec<(&str, &str, &str)> {
 /// writer is asynchronous, so lazily emitted selection lines can trail the HTTP response that
 /// triggered them. On timeout the last log is returned so the caller's assertion shows the diff.
 async fn log_with_selections(core: &Core, expected: usize) -> Result<String> {
-    core.log_until(|entries| selections(entries).len() >= expected)
-        .await
+    let deadline = tokio::time::Instant::now() + CALL;
+    loop {
+        let log = core.log()?;
+        if selections(&events(&log)).len() >= expected || tokio::time::Instant::now() >= deadline {
+            return Ok(log);
+        }
+        sleep(LOG_RECHECK).await;
+    }
 }
 
 fn gateway_route(base: &Url, route: &str) -> String {
