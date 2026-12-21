@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -1274,6 +1275,13 @@ async fn list_returns_tenant_accounts_with_scopes() {
         .mount(&server)
         .await;
 
+    mount_user_search(
+        &server,
+        tenant,
+        vec![sa_user_rep(tenant, "metrics", SA_USER_UUID)],
+    )
+    .await;
+
     let facade = build_facade(&server, sa_cfg());
     let ctx = build_system_ctx(Uuid::nil());
     let list = facade
@@ -1284,6 +1292,607 @@ async fn list_returns_tenant_accounts_with_scopes() {
     assert_eq!(list[0].client_id, format!("{prefix}metrics"));
     assert!(list[0].enabled);
     assert_eq!(list[0].scopes, vec!["mon:metrics:write"]);
+}
+
+/// One owned client as the Keycloak client search reports it.
+fn owned_client_rep(tenant: Uuid, client_uuid: Uuid, name: &str) -> serde_json::Value {
+    json!({
+        "id": client_uuid,
+        "clientId": format!("svc-{tenant}-{name}"),
+        "enabled": true,
+        "serviceAccountsEnabled": true,
+        "defaultClientScopes": [],
+        "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
+    })
+}
+
+/// The service-account user of account `name`, provisioned completely, as the
+/// Keycloak user search reports it.
+fn sa_user_rep(tenant: Uuid, name: &str, id: impl std::fmt::Display) -> serde_json::Value {
+    json!({
+        "id": id.to_string(),
+        "username": format!("service-account-svc-{tenant}-{name}"),
+        "attributes": {
+            "tenant_id": [tenant.to_string()],
+            "user_type": ["gts.cf.core.security.subject_service.v1~"],
+        },
+    })
+}
+
+async fn mount_client_search(server: &MockServer, clients: Vec<serde_json::Value>) {
+    Mock::given(method("GET"))
+        .and(path("/admin/realms/platform/clients"))
+        .and(query_param("search", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(clients)))
+        .mount(server)
+        .await;
+}
+
+/// First page of the user search for `tenant`, matched on the whole query.
+async fn mount_user_search(server: &MockServer, tenant: Uuid, users: Vec<serde_json::Value>) {
+    mount_user_page(server, tenant, 0, users).await;
+}
+
+async fn mount_user_page(
+    server: &MockServer,
+    tenant: Uuid,
+    first: usize,
+    users: Vec<serde_json::Value>,
+) {
+    Mock::given(method("GET"))
+        .and(path("/admin/realms/platform/users"))
+        .and(query_param(
+            "username",
+            format!("service-account-svc-{tenant}-"),
+        ))
+        .and(query_param("q", format!("tenant_id:{tenant}")))
+        .and(query_param("first", first.to_string()))
+        .and(query_param("max", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(users)))
+        .mount(server)
+        .await;
+}
+
+async fn mount_sa_user(
+    server: &MockServer,
+    client_uuid: impl std::fmt::Display,
+    response: ResponseTemplate,
+) {
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/admin/realms/platform/clients/{client_uuid}/service-account-user"
+        )))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+/// `(user searches, service-account-user reads)` the server has received.
+async fn subject_requests(server: &MockServer) -> (usize, usize) {
+    let requests = server
+        .received_requests()
+        .await
+        .expect("request recording is on");
+    let count = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with(suffix))
+            .count()
+    };
+    (count("/platform/users"), count("/service-account-user"))
+}
+
+/// Accounts for a listing: name, client uuid, subject.
+fn accounts(count: usize) -> Vec<(String, Uuid, Uuid)> {
+    (0..count)
+        .map(|i| (format!("acct{i:03}"), Uuid::new_v4(), Uuid::new_v4()))
+        .collect()
+}
+
+async fn list_subjects(server: &MockServer, tenant: Uuid) -> Vec<(String, Option<Uuid>)> {
+    build_facade(server, sa_cfg())
+        .list_inner(&build_system_ctx(Uuid::nil()), tenant)
+        .await
+        .expect("list must succeed")
+        .into_iter()
+        .map(|a| (a.name, a.subject_id))
+        .collect()
+}
+
+/// The cost of a listing: one user search per page, and no read per account.
+/// The walk ends when every account is settled, so a last page that is full
+/// is not followed by an empty one.
+#[tokio::test]
+async fn list_reads_subjects_a_page_at_a_time() {
+    for (count, searches) in [(6, 1), (100, 1), (101, 2)] {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let accounts = accounts(count);
+        let clients: Vec<_> = accounts
+            .iter()
+            .map(|(name, client, _)| owned_client_rep(tenant, *client, name))
+            .collect();
+        // Not the client order: the listing must not follow the user search.
+        let users: Vec<_> = accounts
+            .iter()
+            .rev()
+            .map(|(name, _, subject)| sa_user_rep(tenant, name, subject))
+            .collect();
+        for first in [0, 100] {
+            let page: Vec<_> = clients.iter().skip(first).take(100).cloned().collect();
+            Mock::given(method("GET"))
+                .and(path("/admin/realms/platform/clients"))
+                .and(query_param("first", first.to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!(page)))
+                .mount(&server)
+                .await;
+            let page = users.iter().skip(first).take(100).cloned().collect();
+            mount_user_page(&server, tenant, first, page).await;
+        }
+
+        let listed = list_subjects(&server, tenant).await;
+
+        let expected: Vec<_> = accounts
+            .into_iter()
+            .map(|(name, _, subject)| (name, Some(subject)))
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(
+            subject_requests(&server).await,
+            (searches, 0),
+            "{count} accounts"
+        );
+    }
+}
+
+/// Every second account is settled by the search; the others are read one by
+/// one, more of them than are read at a time, and the first ones answer last.
+/// A listing in completion order would come out shuffled.
+#[tokio::test]
+async fn list_reports_each_subject_in_provider_order() {
+    let server = MockServer::start().await;
+    mount_bootstrap_token(&server).await;
+    let tenant = Uuid::new_v4();
+    let accounts = accounts(12);
+    mount_client_search(
+        &server,
+        accounts
+            .iter()
+            .map(|(name, client, _)| owned_client_rep(tenant, *client, name))
+            .collect(),
+    )
+    .await;
+    let mut users = Vec::new();
+    for (i, (name, client, subject)) in (0u64..).zip(&accounts) {
+        if i % 2 == 0 {
+            users.push(sa_user_rep(tenant, name, subject));
+        } else {
+            let response = ResponseTemplate::new(200)
+                .set_body_json(json!({"id": subject}))
+                .set_delay(Duration::from_millis(300 - 20 * i));
+            mount_sa_user(&server, client, response).await;
+        }
+    }
+    mount_user_search(&server, tenant, users).await;
+
+    let listed = list_subjects(&server, tenant).await;
+
+    let expected: Vec<_> = accounts
+        .into_iter()
+        .map(|(name, _, subject)| (name, Some(subject)))
+        .collect();
+    assert_eq!(listed, expected);
+    assert_eq!(subject_requests(&server).await, (1, 6));
+}
+
+/// A role is granted to the listed subject, so a user found by name counts
+/// only if its managed attributes say it is a service account of this tenant.
+/// Otherwise the subject comes from the read that Keycloak answers through
+/// the client.
+#[tokio::test]
+async fn list_does_not_trust_a_user_found_by_name_alone() {
+    let tenant = Uuid::new_v4();
+    let service = "gts.cf.core.security.subject_service.v1~";
+    let user = |attributes: serde_json::Value| {
+        let mut rep = sa_user_rep(tenant, "ci", Uuid::new_v4());
+        rep["attributes"] = attributes;
+        rep
+    };
+    let with = |field: &str, value: serde_json::Value| {
+        let mut rep = sa_user_rep(tenant, "ci", Uuid::new_v4());
+        rep[field] = value;
+        rep
+    };
+    let near = |name: &str| vec![sa_user_rep(tenant, name, Uuid::new_v4())];
+    let cases = [
+        ("no user found", vec![]),
+        (
+            "human user of this tenant",
+            vec![user(
+                json!({"tenant_id": [tenant.to_string()], "user_type": ["user"]}),
+            )],
+        ),
+        (
+            "human user of another tenant",
+            vec![user(
+                json!({"tenant_id": [Uuid::new_v4().to_string()], "user_type": ["user"]}),
+            )],
+        ),
+        (
+            "service account of another tenant",
+            vec![user(
+                json!({"tenant_id": [Uuid::new_v4().to_string()], "user_type": [service]}),
+            )],
+        ),
+        (
+            "two tenants on one user",
+            vec![user(json!({
+                "tenant_id": [tenant.to_string(), Uuid::new_v4().to_string()],
+                "user_type": [service],
+            }))],
+        ),
+        (
+            "no user type",
+            vec![user(json!({"tenant_id": [tenant.to_string()]}))],
+        ),
+        (
+            "half-created, no attributes",
+            vec![with("attributes", json!(null))],
+        ),
+        (
+            "id that is not a uuid",
+            vec![with("id", json!("f:ldap:ci"))],
+        ),
+        ("longer name", near("ci-2")),
+        ("name inside a longer one", near("x-ci")),
+        ("shorter name", near("c")),
+    ];
+    for (case, users) in cases {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let client = Uuid::new_v4();
+        mount_client_search(&server, vec![owned_client_rep(tenant, client, "ci")]).await;
+        mount_user_search(&server, tenant, users).await;
+        mount_sa_user(
+            &server,
+            client,
+            ResponseTemplate::new(200).set_body_json(json!({"id": SA_USER_UUID})),
+        )
+        .await;
+
+        let listed = list_subjects(&server, tenant).await;
+
+        let subject: Uuid = SA_USER_UUID.parse().expect("uuid");
+        assert_eq!(listed, [("ci".to_owned(), Some(subject))], "{case}");
+        assert_eq!(subject_requests(&server).await, (1, 1), "{case}");
+    }
+}
+
+/// Keycloak stores user names in lower case, client ids as they were given.
+#[tokio::test]
+async fn list_matches_the_lower_case_user_name_of_a_client() {
+    let server = MockServer::start().await;
+    mount_bootstrap_token(&server).await;
+    let tenant = Uuid::new_v4();
+    mount_client_search(
+        &server,
+        vec![owned_client_rep(tenant, Uuid::new_v4(), "HandMade")],
+    )
+    .await;
+    let subject = Uuid::new_v4();
+    mount_user_search(
+        &server,
+        tenant,
+        vec![sa_user_rep(tenant, "handmade", subject)],
+    )
+    .await;
+
+    let listed = list_subjects(&server, tenant).await;
+
+    assert_eq!(listed, [("HandMade".to_owned(), Some(subject))]);
+    assert_eq!(subject_requests(&server).await, (1, 0));
+}
+
+#[tokio::test]
+async fn list_leaves_out_a_client_deleted_between_the_two_reads() {
+    for gone in [404, 410] {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let clients = ["before", "vanished", "after"].map(|name| (name, Uuid::new_v4()));
+        mount_client_search(
+            &server,
+            clients
+                .iter()
+                .map(|(name, client)| owned_client_rep(tenant, *client, name))
+                .collect(),
+        )
+        .await;
+        mount_user_search(
+            &server,
+            tenant,
+            ["before", "after"]
+                .map(|name| sa_user_rep(tenant, name, Uuid::new_v4()))
+                .to_vec(),
+        )
+        .await;
+        mount_sa_user(&server, clients[1].1, ResponseTemplate::new(gone)).await;
+
+        let listed = list_subjects(&server, tenant).await;
+
+        let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["before", "after"], "kc {gone}");
+        assert!(listed.iter().all(|(_, subject)| subject.is_some()));
+    }
+}
+
+/// Keycloak has no service-account user for such a client and answers the
+/// read with 400, so the listing must not ask.
+#[tokio::test]
+async fn list_keeps_an_account_with_service_accounts_switched_off() {
+    for with_other_account in [true, false] {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let off = Uuid::new_v4();
+        let mut clients = vec![owned_client_rep(tenant, off, "off")];
+        clients[0]["serviceAccountsEnabled"] = json!(false);
+        if with_other_account {
+            clients.push(owned_client_rep(tenant, Uuid::new_v4(), "on"));
+        }
+        mount_client_search(&server, clients).await;
+        mount_user_search(
+            &server,
+            tenant,
+            vec![sa_user_rep(tenant, "on", SA_USER_UUID)],
+        )
+        .await;
+        mount_sa_user(
+            &server,
+            off,
+            ResponseTemplate::new(400).set_body_json(json!({
+                "errorMessage": "Service account not enabled for the client"
+            })),
+        )
+        .await;
+
+        let list = build_facade(&server, sa_cfg())
+            .list_inner(&build_system_ctx(Uuid::nil()), tenant)
+            .await
+            .expect("the listing must survive a switched-off account");
+
+        assert_eq!(list[0].client_id, build_client_id(tenant, "off"));
+        assert_eq!(list[0].subject_id, None);
+        assert_eq!(list.len(), 1 + usize::from(with_other_account));
+        assert!(list[1..].iter().all(|a| a.subject_id.is_some()));
+        assert_eq!(
+            subject_requests(&server).await,
+            (usize::from(with_other_account), 0),
+            "nothing to look up means no search"
+        );
+    }
+}
+
+/// Mounts the accounts `good` and `odd`. Keycloak has no user for `odd` in the
+/// search and answers the reads of its user with 409 and then with `second`.
+async fn mount_conflicting_account(server: &MockServer, tenant: Uuid, second: ResponseTemplate) {
+    mount_bootstrap_token(server).await;
+    let odd = Uuid::new_v4();
+    mount_client_search(
+        server,
+        vec![
+            owned_client_rep(tenant, odd, "odd"),
+            owned_client_rep(tenant, Uuid::new_v4(), "good"),
+        ],
+    )
+    .await;
+    mount_user_search(
+        server,
+        tenant,
+        vec![sa_user_rep(tenant, "good", SA_USER_UUID)],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/admin/realms/platform/clients/{odd}/service-account-user"
+        )))
+        .respond_with(ResponseTemplate::new(409))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    mount_sa_user(server, odd, second).await;
+}
+
+/// The user of `odd` was deleted and another user took its name. The account
+/// has no subject and must not hide the others.
+#[tokio::test]
+async fn list_keeps_an_account_whose_user_name_was_taken() {
+    let server = MockServer::start().await;
+    let tenant = Uuid::new_v4();
+    mount_conflicting_account(&server, tenant, ResponseTemplate::new(409)).await;
+
+    let good = SA_USER_UUID.parse().expect("uuid");
+    assert_eq!(
+        list_subjects(&server, tenant).await,
+        [("odd".to_owned(), None), ("good".to_owned(), Some(good))]
+    );
+    assert_eq!(
+        subject_requests(&server).await.1,
+        2,
+        "one more read, not more"
+    );
+}
+
+/// Two listings read the user of `odd` at the same time after it was deleted.
+/// Keycloak creates it for one and answers the other with 409. The account has
+/// a subject, so the listing must report it.
+#[tokio::test]
+async fn list_reports_a_subject_that_another_read_created() {
+    let server = MockServer::start().await;
+    let tenant = Uuid::new_v4();
+    let subject = Uuid::new_v4();
+    mount_conflicting_account(
+        &server,
+        tenant,
+        ResponseTemplate::new(200).set_body_json(json!({ "id": subject })),
+    )
+    .await;
+
+    assert_eq!(
+        list_subjects(&server, tenant).await[0],
+        ("odd".to_owned(), Some(subject))
+    );
+}
+
+/// The second read decides: if it fails, nothing is known about the subject.
+#[tokio::test]
+async fn list_fails_when_the_read_after_a_conflict_fails() {
+    for (case, second) in unusable_answers() {
+        let server = MockServer::start().await;
+        let tenant = Uuid::new_v4();
+        mount_conflicting_account(&server, tenant, second).await;
+
+        assert_list_fails(&server, tenant, case).await;
+    }
+}
+
+/// Answers that must fail a listing, wherever Keycloak gives them.
+fn unusable_answers() -> [(&'static str, ResponseTemplate); 5] {
+    [
+        ("5xx", ResponseTemplate::new(503).set_body_string("kc down")),
+        ("403", ResponseTemplate::new(403)),
+        ("401 after the retry", ResponseTemplate::new(401)),
+        ("400", ResponseTemplate::new(400)),
+        (
+            "body that is not JSON",
+            ResponseTemplate::new(200).set_body_string("<html>"),
+        ),
+    ]
+}
+
+/// List and check that the call fails as one failed operation.
+async fn assert_list_fails(server: &MockServer, tenant: Uuid, case: &str) {
+    let sa_rec = RecordingSpMetrics::new();
+    let fail_rec = RecordingFailureMetrics::new();
+    let facade = build_facade_with_metrics(
+        server,
+        sa_cfg(),
+        Arc::clone(&sa_rec) as _,
+        Arc::clone(&fail_rec) as _,
+    );
+    let err = facade
+        .list_inner(&build_system_ctx(Uuid::nil()), tenant)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{case}: the listing must fail"));
+
+    assert!(matches!(err, PluginError::KcRest { .. }), "{case}: {err:?}");
+    let ops: Vec<_> = sa_rec.recorded().into_iter().map(|(op, _)| op).collect();
+    assert_eq!(ops, [SaOp::List], "{case}: one operation, whatever it read");
+    assert_eq!(fail_rec.recorded().len(), 1, "{case}: one failure");
+}
+
+/// An unreadable subject fails the listing: an entry without one would
+/// read as "this account has no subject".
+#[tokio::test]
+async fn list_fails_when_one_subject_cannot_be_read() {
+    let no_id = (
+        "user without an id",
+        ResponseTemplate::new(200).set_body_json(json!({"username": "x"})),
+    );
+    for (case, response) in unusable_answers().into_iter().chain([no_id]) {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let bad = Uuid::new_v4();
+        mount_client_search(
+            &server,
+            vec![
+                owned_client_rep(tenant, Uuid::new_v4(), "good"),
+                owned_client_rep(tenant, bad, "bad"),
+            ],
+        )
+        .await;
+        mount_user_search(
+            &server,
+            tenant,
+            vec![sa_user_rep(tenant, "good", SA_USER_UUID)],
+        )
+        .await;
+        mount_sa_user(&server, bad, response).await;
+
+        assert_list_fails(&server, tenant, case).await;
+    }
+}
+
+/// A failed search is a provider failure, not a reason to read every account
+/// one by one.
+#[tokio::test]
+async fn list_fails_when_the_user_search_fails() {
+    let gone = ("404", ResponseTemplate::new(404));
+    for (case, response) in unusable_answers().into_iter().chain([gone]) {
+        let server = MockServer::start().await;
+        mount_bootstrap_token(&server).await;
+        let tenant = Uuid::new_v4();
+        let client = Uuid::new_v4();
+        mount_client_search(&server, vec![owned_client_rep(tenant, client, "ci")]).await;
+        Mock::given(method("GET"))
+            .and(path("/admin/realms/platform/users"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        mount_sa_user(
+            &server,
+            client,
+            ResponseTemplate::new(200).set_body_json(json!({"id": SA_USER_UUID})),
+        )
+        .await;
+
+        assert_list_fails(&server, tenant, case).await;
+        assert_eq!(subject_requests(&server).await.1, 0, "{case}");
+    }
+}
+
+/// The quota gate and the deprovision purge need the clients, not their
+/// subjects.
+#[tokio::test]
+async fn quota_and_purge_do_not_read_subjects() {
+    let server = MockServer::start().await;
+    mount_bootstrap_token(&server).await;
+    let tenant = Uuid::new_v4();
+    mount_client_search(
+        &server,
+        (0..10)
+            .map(|i| owned_client_rep(tenant, Uuid::new_v4(), &format!("acct{i}")))
+            .collect(),
+    )
+    .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/admin/realms/platform/clients/.+$"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(10)
+        .mount(&server)
+        .await;
+
+    let facade = build_facade(&server, sa_cfg());
+    let req =
+        IdpProvisionServiceAccountRequest::new(sa_tenant_ctx(tenant), "one-more".into(), vec![]);
+    let err = facade
+        .create_inner(&build_system_ctx(Uuid::nil()), &req)
+        .await
+        .expect_err("quota must reject");
+    assert!(
+        matches!(err, PluginError::SaQuotaExceeded { .. }),
+        "{err:?}"
+    );
+    let deleted = facade
+        .purge_tenant_accounts(tenant)
+        .await
+        .expect("purge must succeed");
+
+    assert_eq!(deleted, 10);
+    assert_eq!(subject_requests(&server).await, (0, 0));
 }
 
 #[tokio::test]

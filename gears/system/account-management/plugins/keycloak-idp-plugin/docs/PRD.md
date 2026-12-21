@@ -434,7 +434,7 @@ Successful rotation **MUST** preserve the account identity (client id, subject i
 
 - [ ] `p1` - **ID**: `cpt-cf-keycloak-idp-plugin-fr-service-account-list`
 
-Listing **MUST** return only accounts owned by the requested tenant (prefix plus ownership-marker check enforced client-side over the provider's search results) and **MUST** omit credentials. The listing reports each account's client id, enabled state, and attached client scopes as reported by the provider (including realm-default scopes). Listing is unpaginated by decision of the owning contract (service-account PRD §4.2 places pagination out of scope); adding it would require an SPI change owned by the service-account gear.
+Listing **MUST** return only accounts owned by the requested tenant (prefix plus ownership-marker check enforced client-side over the provider's search results) and **MUST** omit credentials. The listing reports each account's client id, enabled state, attached client scopes as reported by the provider (including realm-default scopes), and current subject id (the service-account user UUID). The subject id equals the one creation returned unless the service-account user was replaced in Keycloak since then. One unusual account **MUST NOT** hide the others: a client deleted while the listing runs is left out, and a client with service accounts switched off in Keycloak is listed without a subject id, because Keycloak keeps no service-account user for it. A client whose service-account user was deleted and whose user name another user then took is also listed without a subject id. A subject id that cannot be read for any other reason **MUST** fail the listing. Listing is unpaginated by decision of the owning contract (service-account PRD §4.2 places pagination out of scope); adding it would require an SPI change owned by the service-account gear.
 
 - **Rationale**: A bounded query contract prevents cross-tenant disclosure; today's consumer population per tenant is small enough for unpaginated listing.
 - **Actors**: `cpt-cf-keycloak-idp-plugin-actor-service-account-consumer`
@@ -816,7 +816,7 @@ Account Management sends the tenant context, user identifier, and partial update
 - The consuming platform module has authorized its caller and supplies the owning tenant id.
 
 **Main Flow**:
-1. The consumer calls `list`; the plugin returns the tenant's accounts (client id, enabled state, provider-reported scopes), enforcing ownership client-side and omitting every credential.
+1. The consumer calls `list`; the plugin returns the tenant's accounts (client id, subject id, enabled state, provider-reported scopes), enforcing ownership client-side and omitting every credential.
 2. The consumer calls `revoke` for an account; the plugin verifies ownership and deletes the client, preventing new token issuance.
 
 **Postconditions**:

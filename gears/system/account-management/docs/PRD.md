@@ -708,9 +708,9 @@ The system **MUST** provision, through the IdP integration contract, a confident
 
 **Actors**: `cpt-cf-account-management-actor-tenant-admin`, `cpt-cf-account-management-actor-idp`
 
-The system **MUST** list a target tenant's service accounts through the IdP integration contract, identifying each by its client identifier and by the name its creator supplied, reported unchanged. The listing **MUST NOT** carry a client secret in any field.
+The system **MUST** list a target tenant's service accounts through the IdP integration contract, identifying each by its client identifier, by the name its creator supplied (reported unchanged), and by the subject identifier its tokens carry. An account for which the identity provider has no subject **MUST** be listed without a subject identifier, and a subject identifier that cannot be read **MUST** fail the listing instead of being left out. The listing **MUST NOT** carry a client secret in any field.
 
-- **Rationale**: Administrators need inventory for audit, rotation, and revocation, and the verbatim name is the only provider-independent way to recognise an account when the identity provider assigns client identifiers the caller cannot predict. Inventory access must not become credential access.
+- **Rationale**: Administrators need inventory for audit, rotation, and revocation, and the verbatim name is the only provider-independent way to recognise an account when the identity provider assigns client identifiers the caller cannot predict. Roles are assigned to the subject identifier, so it must be available without a new account or a new secret. Inventory access must not become credential access.
 
 #### Service Account Secret Rotation
 
