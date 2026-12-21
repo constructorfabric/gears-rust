@@ -694,7 +694,7 @@ fn default_entries() -> Vec<NodeKind> {
         ),
         reference(
             "ticket",
-            "A ticket in a tracker, where a commitment is followed.",
+            "A ticket in a tracker, where a commitment is followed. A ticket the person names is one they work with, also when the message only asks the assistant to read or act on it: add it, and do not store the request.",
             "id",
             vec![
                 req("id", text("The ticket's id in its tracker.", 200)),
