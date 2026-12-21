@@ -785,9 +785,9 @@ or attempt to infer cycles from application code.
    silently select a remote provider.
 3. For an absent provider, prepare the consumer's resolving proxy before its
    initializer can call it. REST resolves by gear and gRPC by versioned service.
-   A static override stays pinned. The host supplies [explicit scoped bindings](#select-an-instance-of-the-same-contract).
-   Automatic plugin selection and remote discovery by scope remain separate
-   work under #6191 and #6179.
+   A static override stays pinned. These rules describe named dependencies.
+   For a plugin chosen at call time, use [scoped binding](#select-an-instance-of-the-same-contract).
+
 4. The generated handle uses weak references. Holding handles in both directions
    does not keep either target alive. Consumer proxies retain separate transport
    settings and credentials even when their resolver is shared.
@@ -874,49 +874,57 @@ time. Staging multiple contracts together remains implementation work.
 
 #### Select an instance of the same contract
 
-A scope is an exact key such as a plugin instance ID. It does not change
-the SDK method or choose a transport. The host installs a scoped binding
-explicitly. Keep the existing hook order and publication boundary.
+**Proposed for Contracts 1.0 (Option B).** Keep `from` and `bind()` for
+fixed dependencies. A gear can also consume a contract whose providers
+have different gear names. Omit `from` only when the contract supplies a
+typed adapter for dynamic binding. Reject unsupported omissions at compile
+time. The adapter defines the stable contract key, scope encoding and
+supported transports. Use the consumer's transport policy and credentials.
+No provider name is needed to configure a dynamic lookup.
 
-| Contracts 1.0 lookup | Selection |
+For example, the [rate aggregator](../../../gears/bss/rate-provider/rate-provider/src/infra/discovery.rs)
+chooses a plugin instance from Types Registry by vendor and priority.
+Its GTS instance ID identifies a source without telling us which gear
+hosts it. The [consumer declaration and call](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#scopes-and-transport)
+use the same Rust interface for local, REST and gRPC calls.
+
+| Lookup | Selection |
 |---|---|
-| `get_scoped` or `try_get_scoped` | Find the exact provider entry. Apply the owner rule to that entry. A missing target gives an error or `None`. |
-| `bind_scoped` with a named provider | Require the selected scope and provider to match. Resolve by the handle's original gear view, even after cache invalidation. |
-| `bind_scoped` with an explicit remote proxy | Use only the consumer's proxy for that contract and scope at the configured endpoint. Direct lookups cannot see this proxy. |
+| `get_scoped` or `try_get_scoped` | Read only the exact published provider entry. Apply the owner rule. A miss returns an error or `None`. |
+| `bind_scoped` with a named provider | Require both scope and provider to match. Retain the original gear view across cache invalidation. |
+| `bind_scoped` with an explicit consumer proxy | Use only its configured endpoint. Direct lookups cannot see this proxy. |
+| `bind_scoped` without an explicit binding | Create a handle using the typed adapter. Resolve each call as described below. |
 
-A provider override changes the client for peers. An explicit proxy is a
-separate binding choice. Neither lookup falls back across scopes or to the
-ordinary client. Key cached bindings by consumer, contract and optional
-scope. Reject duplicate strict registrations. Legacy `register_scoped`
-replaces the whole entry and invalidates cached targets.
+1. Check the exact contract and scope in the caller's gear view. For a
+   published provider, the owner uses its local implementation and peers
+   use the provider-selected client. Legacy single-client entries still
+   share that client. A known local provider awaiting publication, a failed
+   factory or a missing required local target cannot trigger remote fallback.
+2. Only for an absent registration with remote discovery enabled, ask
+   [Directory for the exact contract and scope](../toolkit-oop/DESIGN.md#cross-gear-discovery-for-scoped-contracts).
+   Use the configured transport. Require exactly one eligible target.
+   Never fall back to another scope, transport or ordinary client.
+3. Apply the existing deadline, retry and authorization rules to the chosen
+   source. Only the gear may select another plugin after failure. Obtaining
+   a handle early creates no startup edge to every plugin and changes no
+   publication phase. The gear defines readiness when no source is available
+   (plugin policy in #6191 and #6179).
 
-**Rate Provider example.** The aggregator and ECB source implement
-`RateProviderV1`. The [aggregator](../../../gears/bss/rate-provider/rate-provider/src/infra/discovery.rs)
-selects a source by its instance ID. With overrides on both registrations,
-calling the aggregator through its own scope skips the network hop to
-itself. Fetching the ECB quote still crosses the network. A Ledger caller
-goes through both endpoints.
+Key handles by consumer, contract and scope. Reject duplicate strict
+registrations. Legacy `register_scoped` replaces the entry and invalidates
+cached targets. If caching addresses, isolate selectors, protocols, gRPC
+service names and consumer settings. Recheck local ownership before reuse.
 
-The prototype used the real aggregator, a simulated registry and source,
-explicit registrations and test-only loopback adapters. All four REST/gRPC
-transport combinations passed. The experiment did not generate BSS clients
-or change BSS startup.
-
-**Later work on remote discovery.** For a known gear, evaluate
-[`DirectoryClient::resolve_by_labels`](../../../libs/system-sdks/sdks/directory/src/api.rs)
-before adding another Directory API. It filters gear instances by equality
-on published labels. Out-of-process hosts publish `oop_http.labels`.
-A plugin ID need not identify a process. Define how a scope maps to a gear
-and labels before using the result.
-
-- For equivalent replicas of one target, select a serving match
-  (`Ready` or `Healthy`) with a
-  REST endpoint or the requested gRPC service. Keep cache entries separate
-  for different selectors and protocols. No eligible match means unavailable.
-- If one endpoint serves several instances of the same interface, labels
-  alone cannot select a handler. Define how the request identifies the
-  instance and how the server validates and authorizes that choice before
-  supporting shared-endpoint dispatch.
+**What the prototype verified.** Two processes ran
+`bss-rate-provider-ecb-plugin` and `bss-rate-provider-http-json-plugin`.
+Selecting their respective IDs returned `ecb` and `bank-x` over both REST
+and the same test gRPC service (`fixture.Rates`). Each uncached lookup used
+one Directory call. After ECB deregistration the aggregator selected
+`bank-x`. Unknown and duplicate eligible sources failed closed.
+The test used a SQLite-backed Types Registry, a gRPC Directory, hand-written
+transport adapters, an explicitly installed factory and synthetic quotes.
+It did not test generated BSS clients, production authentication or a
+replicated Directory.
 
 #### Readiness and Directory
 
@@ -988,6 +996,7 @@ split hosts, then run transport failures over REST and supported gRPC paths.
 | B pauses in `post_init()` or `start()` | A can hold a handle. B can use prepared private state. Observe zero dispatches to B until publication. Fail either hook and verify no publication. |
 | B selects an outbound REST or gRPC override | B's lookups, declared handles and incoming handler share one local instance with zero outbound calls. Peer and process views use the configured transport. Repeat with both cache orders and after replacement. |
 | Same trait, separate aggregator and source scopes | Test REST/REST, REST/gRPC, gRPC/REST and gRPC/gRPC. Count calls per endpoint. Removing the source must fail the single-source fetch without rerouting it to the aggregator. |
+| Dynamic scope across two gears | Exercise both sources over REST and a shared gRPC service name. Reject unknown, ambiguous, unhealthy and wrong-service matches. Verify that only the aggregator switches sources after removal. |
 | Scoped handles | Test owner and peer in both cache orders, removal, replacement, failed local construction and isolation of explicit remote proxies. |
 | Local factory fails under an override | Optional self-access fails without remote fallback while peers retain their client. Exposure or required local access fails startup. |
 | B stages two contracts and the second blocks then fails | No view or waiting handle can reach the first. Verify both become visible together on success. |

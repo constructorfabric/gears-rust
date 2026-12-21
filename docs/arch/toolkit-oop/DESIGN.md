@@ -1910,6 +1910,48 @@ Regardless of edge mode, the following is always true:
 - No Tyk/Kong/GitHub-specific claims appear in `SecurityContext`
 - Switching from Mode A to Mode B (or vice versa) requires **zero changes** to application gears
 
+### Cross-gear discovery for scoped contracts
+
+**Proposed extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#proposed-extension-for-contracts-10)**
+([#6844](https://github.com/constructorfabric/gears-rust/issues/6844), part of #6336).
+`resolve_by_labels(gear, selector)` needs a gear name. The edge snapshot
+`list_all_instances()` omits labels. Keep both APIs unchanged.
+
+- **Lookup.** Add `DirectoryClient::resolve_instances(&LabelSelector)`
+  locally and remotely. One request returns all exact matches across gears,
+  including state and endpoints. The prototype scans Directory records on
+  the server. One network call does not imply constant lookup cost.
+- **Wire format.** Add `bool all_gears = 3` to `ListInstancesRequest`.
+  Require an empty gear name and nonempty validated `match_labels` when
+  true. Otherwise require a gear name and preserve named filtering.
+  Add `repeated GrpcServiceEndpoint grpc_services = 10` to `InstanceInfo`.
+  Preserve the service-to-endpoint map on registration, renewal and
+  reconciliation. Reject conflicting entries for one service.
+- **Identity.** Publishers and consumers must agree on a versioned contract
+  key and deterministic label encoding for the entire scope. For example,
+  the prototype pairs `contract=rate-provider-v1` with `rate-source` set
+  to UUIDv5 over the bytes of `scope.as_str()` (including `gts:`) in
+  `NAMESPACE_OID`. Raw GTS IDs can exceed label limits. Finalize and test
+  the encoding before rollout. Authenticate publishers and authorize their
+  contract and scope claims. Labels grant no access to the target.
+- **Selection.** The client verifies the selector, keeps only `Ready` or
+  `Healthy` matches and requires `rest_endpoint` for REST or the exact
+  versioned service in `grpc_services` for gRPC. A primary endpoint may
+  belong to another service or protocol. Never substitute it. Fail on
+  zero or multiple eligible records. Require normal transport authentication
+  and authorization. Each endpoint serves one logical instance of that
+  contract until request-level dispatch is defined.
+- **gRPC ownership.** Preserve ordinary single-gear ownership. Only an
+  explicit host policy may allow several named publishers for one scoped
+  service. Existing ownership pins still restrict this set. Reject
+  `resolve_grpc_service(name)` for scoped services. Enforce the policy
+  atomically across competing registrations, including shared storage.
+- **Rollout.** Upgrade Directory authorities first. Verify old named clients
+  against new servers and new clients against old servers. Require support
+  before enabling scoped publishers or clients. Unsupported requests and
+  absent service metadata must fail closed. Never retry as an unfiltered
+  scan or unqualified service lookup.
+
 ## 4. Additional context
 
 ### REST Client Generation — Flow
