@@ -195,6 +195,14 @@ class RepositoryMakeTests(unittest.TestCase):
         stale = self.make("-q", ".setup-stamp")
         self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
 
+    def test_setup_checks_openssl_before_installing_cargo_geiger(self):
+        result = self.make("-n", "-B", ".setup-stamp")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pkg-config --exists openssl", result.stdout)
+        self.assertIn("brew install openssl@3 pkg-config", result.stdout)
+        self.assertIn("Alternatively, set OPENSSL_DIR", result.stdout)
+        self.assertLess(result.stdout.index("pkg-config --exists openssl"), result.stdout.index("cargo install cargo-geiger"))
+
     def test_aggregate_targets_accept_extra_prerequisites(self):
         (self.root / "extra.mk").write_text("ci: project-check\nproject-check:\n\t@echo project-check\n", encoding="utf-8")
         result = self.make("-f", "Makefile", "-f", "extra.mk", "-n", "ci")
