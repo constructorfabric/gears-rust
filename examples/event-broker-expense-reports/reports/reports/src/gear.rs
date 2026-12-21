@@ -152,6 +152,32 @@ pub struct ReportsGear {
     worker: OnceLock<WorkerStart>,
     /// Set by `init` in the worker role only; the worker role's healthcheck.
     readiness: OnceLock<Arc<WorkerReadiness>>,
+    /// Test-only: keeps tests independent of the host name.
+    #[cfg(test)]
+    replica_id_override: Option<ReplicaId>,
+}
+
+/// Picks the replica id: the environment value when it is set, else the host
+/// name, which is read only then. The error names where the value came from
+/// and never quotes it.
+fn resolve_replica_id(
+    env: Result<String, std::env::VarError>,
+    host_name: impl FnOnce() -> std::io::Result<std::ffi::OsString>,
+) -> anyhow::Result<ReplicaId> {
+    let (source, id) = match env {
+        Ok(id) => (REPLICA_ID_VARIABLE, id),
+        Err(std::env::VarError::NotPresent) => {
+            let host_name = host_name()
+                .map_err(|error| anyhow::anyhow!("the host name cannot be read: {error}"))?
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("the host name is not UTF-8"))?;
+            ("the host name", host_name)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{REPLICA_ID_VARIABLE} is not UTF-8")
+        }
+    };
+    ReplicaId::try_new(id).map_err(|error| anyhow::anyhow!("{source} {error}"))
 }
 
 /// The api role's broker client, which the submit and the feed routes share;
@@ -209,22 +235,13 @@ impl ReportsGear {
     }
 
     /// This pod's replica id: `REPLICA_ID` when it is set, else the host name.
-    /// The error names where the value came from and never quotes it.
-    fn replica_id() -> anyhow::Result<ReplicaId> {
-        let (source, id) = match std::env::var(REPLICA_ID_VARIABLE) {
-            Ok(id) => (REPLICA_ID_VARIABLE, id),
-            Err(std::env::VarError::NotPresent) => {
-                let host_name = hostname::get()
-                    .map_err(|error| anyhow::anyhow!("the host name cannot be read: {error}"))?
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("the host name is not UTF-8"))?;
-                ("the host name", host_name)
-            }
-            Err(std::env::VarError::NotUnicode(_)) => {
-                anyhow::bail!("{REPLICA_ID_VARIABLE} is not UTF-8")
-            }
-        };
-        ReplicaId::try_new(id).map_err(|error| anyhow::anyhow!("{source} {error}"))
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn replica_id(&self) -> anyhow::Result<ReplicaId> {
+        #[cfg(test)]
+        if let Some(id) = &self.replica_id_override {
+            return Ok(id.clone());
+        }
+        resolve_replica_id(std::env::var(REPLICA_ID_VARIABLE), hostname::get)
     }
 
     /// The example's topic, which the browser feed consumes.
@@ -265,7 +282,7 @@ impl Gear for ReportsGear {
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
         }
         if config.role() == Role::Worker {
-            let replica = Self::replica_id()?;
+            let replica = self.replica_id()?;
             let tenants = config
                 .worker_tenants()
                 .iter()
