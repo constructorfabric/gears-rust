@@ -121,7 +121,8 @@ Both return `Page<ModelSummary>` with the original page metadata. Call
 `client.list_models(&ctx, &query)` without a selection for full
 `ModelEntryV1` rows. The derive checks field names and Rust types at compile
 time. The typed method rejects a separate selection before calling the
-provider. A missing requested field in a response fails decoding.
+provider. A missing selected field fails decoding unless the wire mapping
+explicitly defines omission as `None`. Nullability alone is insufficient.
 
 Keep the generic method outside the base trait so existing `dyn` callers,
 implementations and mocks continue to compile. The target binding chooses
@@ -181,7 +182,7 @@ pub struct ApiContracts;
 The host obtains the local implementation from `build_local_v2` and calls
 the generated registrar with that service, the router and the OpenAPI
 registry. The gear needs no `impl RestApiCapability` for these routes.
-An outbound REST override can change what ClientHub returns to callers.
+An outbound REST override changes the client for other gears.
 Incoming requests still reach the local implementation. Preserve the
 existing SDK module paths and v1 registration during migration.
 
@@ -239,10 +240,11 @@ Store the handle for protected operations. Acquiring it grants no permissions. I
 
 Keep `authz-resolver-sdk` in the consumer's `Cargo.toml`. Once all direct implementation uses are gone, remove the consumer's dependency on the provider crate. The embedded binary explicitly links AuthZ Resolver. A separate AM worker can omit it. The same call site works in both deployments.
 
-| Composition | Target of a bound handle |
+| Composition | ClientHub target |
 |---|---|
 | Local provider with default wiring | The provider's registered implementation |
-| Local provider with a `clients.provides` transport override | The provider's registered transport client |
+| Provider's own view for an unscoped, automatically wired contract with a local factory | Its published local implementation, even under a REST or gRPC override. No remote fallback. |
+| Other gear or process hub with a `clients.provides` transport override | The provider's registered transport client |
 | Separate process | The consumer's proxy with its own `clients.consumes` settings, using REST or opt-in gRPC when the contract and endpoint support it |
 
 #### Provider change in API Contracts
@@ -335,7 +337,7 @@ requires an installed target.
 
 Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind()` on the consumer's own view installs the handle.
 
-- If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. That is its impl or its `clients.provides` transport client.
+- If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. Apply the [self-call rule](#calling-a-gears-own-implementation) to the provider's own view.
 - If the provider is absent from the process, the host prepares the consumer's own proxy before parallel `init()`.
 - If the gear is present but has no matching provider declaration, do not assume an early proxy. Audit its existing wiring before making a startup call.
 
@@ -355,7 +357,7 @@ hold a handle while the provider is still starting.
 |---|---|---|
 | Acquire a handle | Consumer A calls `bind()` for a declared dependency during `init()` | A can store the handle. An async call can wait within A's startup deadline. |
 | Prepare the implementation | Provider B can build private service state during `init()`. Its local factory can return that instance or construct one during automatic wiring after `start()`. | B can use its initialized state internally. Construction alone gives other gears no access. |
-| Publish the provider | The host runs B's automatic wiring after B completes `init()`, `post_init()` and `start()`, in that order. | Local calls can resolve once wiring succeeds. Each remote surface also needs its authentication checks before accepting calls. |
+| Publish the provider | The host runs B's automatic wiring after B completes `init()`, `post_init()` and `start()`, in that order. | Publish B's contracts together once all required wiring succeeds. Each remote surface also needs its authentication checks before accepting calls. |
 
 A failed hook prevents publication of that provider. A hook or wiring failure
 aborts host startup. Calls already made to completed peers may have had effects.
@@ -363,17 +365,24 @@ See [publication sequencing](../DESIGN.md#publish-each-provider-independently).
 
 #### Calling a gear's own implementation
 
-When B needs its own behavior in memory, retain the private service or a
-typed reference such as `Arc<dyn PaymentApiV2>` and call it directly with
-the required caller context. Run only operations whose prerequisites are
-ready. A hook waiting for B's own publication would block the very step
-that makes B callable.
+During startup, use B's private service with the required caller context.
+Only call operations whose prerequisites are ready. B can hold a declared
+handle but waiting for its own publication blocks startup. Automatic wiring
+does not make `get()` available in `post_init()`.
 
-An SDK trait describes the interface. A ClientHub lookup selects a configured
-client. Even in B, `get()` can return a REST or gRPC client if
-`clients.provides` selects that transport. `try_get_local()` checks the
-registration slot, not the transport. Keep the existing lookup rules.
-Incoming routes always use the local implementation.
+After publication, B uses its usual SDK lookup for an unscoped, automatically
+wired `#[provides]` contract with a local factory. No new attribute or transport check is needed.
+
+```rust
+let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
+```
+
+With B's own gear context this returns B's local implementation, even if
+`clients.provides` selects REST or gRPC. Incoming generated routes use the
+same instance. Other gears in the process and the process hub keep the
+configured client. This avoids routing B back through its own endpoint.
+If B's local target is unavailable, fail its lookup without a network call.
+Preserve caller authorization. See [routing and factory failures](../DESIGN.md#route-calls-by-the-owning-gear).
 
 **Migration check.** Legacy `post_init()` runs after group initialization and
 consumed-client proxy wiring. A provider that explicitly registered its own
@@ -616,7 +625,7 @@ startup with the configuration path.
 
 A consumer using both remote transports for the same provider must supply `grpc_endpoint` if it
 sets `endpoint`. A pinned address has no Directory fallback or hot reload. A provider registration
-still takes precedence. An explicit provider transport applies process-wide. Consumer transport
+still takes precedence. On main, an explicit provider transport applies process-wide. Consumer transport
 selection and SDK-specific options are separate work in #5752 and #6106.
 
 ## Considered Options

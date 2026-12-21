@@ -485,7 +485,7 @@ because a gear links the SDK or enables a client feature.
    `rest::register_<contract>_rest_routes` by convention. Production code
    must also work with aliases, re-exports and versioned modules.
 3. Build the local service once during provider wiring. Retain it by
-   provider and contract type. Share it with the local client when selected.
+   provider and contract type. Share it with the provider's own SDK calls.
    Even if `clients.provides` selects a remote client, mount only the
    retained local service. Looking up the outbound client could send an
    incoming request back to the same endpoint.
@@ -627,8 +627,12 @@ ID, discovery identity or OpenAPI schema per consumer.
    `page_info`. This path makes no promise of fewer database reads.
 5. **REST.** Add the derived `$select` to a copy of the query. Keep the
    filter, ordering and paging rules above. Decode selected keys directly
-   into the requested shape. Ignore extra fields. Fail on missing keys or
-   malformed values. Only a nullable field accepts explicit null. Never fill
+   into the requested shape. Ignore extra fields. Reject malformed values and missing
+   selected keys by default. Accept explicit null only on nullable fields.
+   Decode an omitted key as `None` only where the wire mapping explicitly
+   encodes `None` by omission, as for Model Registry's `info.base_url`.
+   Test omitted, null and present values against local results. Reject a
+   missing required parent even if its child allows omission. Never fill
    missing full-model fields with defaults or retry with a wider selection.
    Keep the same rules for selected single objects without a page wrapper.
 
@@ -777,8 +781,7 @@ or attempt to infer cycles from application code.
    A declaration alone does not activate a binding.
 2. On the first `bind()` in that consumer's hub view, install a forwarding handle.
    When the named application provider declares the contract locally, resolve its
-   own registration. That registration can be an implementation or an explicitly
-   configured provider transport. A disabled conditional local contract must not
+   registration [according to the owning gear](#route-calls-by-the-owning-gear). A disabled conditional local contract must not
    silently select a remote provider.
 3. For an absent provider, prepare the consumer's resolving proxy before its
    initializer can call it. REST resolves by gear and gRPC by versioned service.
@@ -809,21 +812,15 @@ Only B's hooks, automatic wiring and publication have a fixed order.
 |---|---|
 | A acquires a handle | Resolve the declared binding plan. Returning a handle neither constructs B nor makes B callable. |
 | B prepares its implementation | Run B's `init()`, `post_init()` and `start()` in order. Keep any service state created by those hooks private. Other completed providers may serve. |
-| The host publishes B | After the hooks succeed, run automatic wiring. A local factory may return prepared state or create the implementation here. Successful provider registration makes the target visible to local callers. Install and advertise each remote surface only with its required authentication in place. |
+| The host publishes B | After the hooks succeed, run automatic wiring. A local factory may return prepared state or create the implementation here. Publish B's registrations together after all required wiring succeeds. Install and advertise each remote surface only with its required authentication in place. |
 | A later peer fails | Abort startup and withdraw serving state. Already executed calls may have changed state |
 
-**Self-calls.** If B needs its own implementation, retain it privately and
-have the local factory return that same instance. For example, a payment
-gear can call `self.service.get_invoice(caller, id).await?` using the SDK
-trait. Preserve authorization and domain checks. Never wait for B's own
-public handle during B's startup. A shared registration via
-`ClientHub::register` is immediately visible to other views. Delaying
-route installation alone cannot protect local callers.
-
-An explicit provider transport override can put a transport client in
-that shared slot. Caller identity does not override the transport choice.
-Keep internal calls and inbound handlers on the local service to avoid
-a network round trip or routing a request back into the same handler.
+Stage all of B's automatic registrations privately. Validate required
+targets against the staged set before exposing any of them to hub lookups
+or waking waiting handles. On failure discard the set and abort startup.
+This boundary covers one provider. It does not delay a completed peer.
+Direct `ClientHub::register` is immediately visible and cannot implement
+this staging by itself.
 
 Automatic wiring runs in HostRuntime. Calling `Gear::init()` directly does not
 run it. Evaluate conditional factories against initialized state. A registration
@@ -838,6 +835,40 @@ early manual registrations into this guarantee. Retain the existing barriers
 for legacy gears. The PoC selects the participating surfaces explicitly and
 restricts individual OoP publication to authenticated loopback hosts. Production
 listener isolation and TLS integration still require verification.
+
+#### Route calls by the owning gear
+
+For an unscoped, automatically wired `#[provides]` contract with a local
+factory, keep the local instance and the configured client in the same
+provider record. Use the gear identity of the ClientHub view obtained from
+`GearCtx`, independent of the request identity. Passing a handle to another
+gear preserves its original binding. Keep domain and authorization checks.
+
+| After B publishes | Default | B sets `clients.provides` to REST or gRPC |
+|---|---|---|
+| B's own view | Local service | Same local service |
+| Generated incoming REST handler, if exposed | Local service | Same local service |
+| Another gear's view or the process hub | Local service | Configured transport client |
+
+Apply the rule to `get`, `try_get`, `try_get_local` and declared `bind`
+handles, including handles acquired before publication. Keep the usual
+`#[consumes]` requirement for binding. For peers, `try_get_local` checks
+the provider slot and can still return a transport client. Keep eager
+and lazy selections separate by owner in weak caches. Retire both targets
+and invalidate cached selections together on removal or replacement.
+
+Run the local factory once during wiring even with an override and no
+`expose`. Audit factories for new startup costs and side effects. If local
+service is required by default routing, exposure or a required self-binding,
+failure aborts startup. If only optional self-access needs it, log a warning
+and keep the configured transport for peers. B's lookup remains unavailable
+and must never fall back to a proxy. Contracts without a local factory,
+scoped registrations, manual registrations and absent providers retain
+their existing routing.
+
+The prototype verified the split for REST and gRPC and reused the same
+local instance for incoming REST. It published one contract record at a
+time. Staging multiple contracts together remains implementation work.
 
 #### Readiness and Directory
 
@@ -907,7 +938,9 @@ split hosts, then run transport failures over REST and supported gRPC paths.
 | Scenario | Required observation |
 |---|---|
 | B pauses in `post_init()` or `start()` | A can hold a handle. B can use prepared private state. Observe zero dispatches to B until publication. Fail either hook and verify no publication. |
-| B selects an outbound REST or gRPC override | An ordinary hub lookup honors the configured client. B's direct service call and inbound handler make zero outbound calls to B. |
+| B selects an outbound REST or gRPC override | B's lookups, declared handles and incoming handler share one local instance with zero outbound calls. Peer and process views use the configured transport. Repeat with both cache orders and after replacement. |
+| Local factory fails under an override | Optional self-access fails without remote fallback while peers retain their client. Exposure or required local access fails startup. |
+| B stages two contracts and the second blocks then fails | No view or waiting handle can reach the first. Verify both become visible together on success. |
 | Legacy provider registers explicitly in `init()` | Its existing lookup in `post_init()` still works. Verify consumed proxies are also installed before that hook. |
 | Cyclic handles, one-way read and C → A → B | Both start orders converge when providers succeed within budget |
 | Mutual waits or cancellation | Bounded exit without publishing an unfinished provider |
