@@ -314,7 +314,7 @@ impl ClientTuning {
     }
 
     /// Whether plaintext to a local endpoint stays allowed although TLS is
-    /// required (`native` mode).
+    /// required (`native` mode with `require_tls` unset, outside FIPS builds).
     #[must_use]
     pub fn allows_local_plaintext(&self) -> bool {
         self.tls_requirement() == crate::runtime::tls::TlsRequirement::RequiredExceptLocal

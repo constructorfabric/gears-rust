@@ -144,6 +144,11 @@ fn native_client_checks() {
 #[tokio::test]
 async fn native_requires_tls_with_the_local_exemption() {
     let f = fixture();
+    if crate::runtime::config::default_require_tls() {
+        // FIPS builds: the default requirement keeps loopback on TLS; the
+        // cross-product test below covers that case.
+        return;
+    }
     let ctx = context(&f, BetweenProcesses::Native, Some("internal"));
     let t = ClientTuning::default().with_client_tls(Some(ctx));
     assert!(t.effective_require_tls());
@@ -180,6 +185,106 @@ async fn native_requires_tls_with_the_local_exemption() {
             "{endpoint}"
         );
     }
+}
+
+/// #6509: every mode × `require_tls` (unset, `true`, `false`) × endpoint
+/// kind. The `native` local exemption never relaxes an explicit `true` or
+/// the effective FIPS default; `native` still refuses an explicit `false`;
+/// `none` and `mesh` keep their semantics.
+#[test]
+fn local_exemption_never_relaxes_an_independent_requirement() {
+    let f = fixture();
+    let fips = crate::runtime::config::default_require_tls();
+    let local = [
+        "http://127.0.0.1:8080",
+        "http://127.10.0.1:8080",
+        "http://[::1]:8080",
+        "unix:///run/gears.sock",
+    ];
+    let remote = ["http://localhost:8080", "http://10.1.2.3:8080"];
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let ctx = context(&f, mode, Some("internal"));
+        for explicit in [None, Some(true), Some(false)] {
+            let case = format!("{mode:?}, require_tls {explicit:?}, fips {fips}");
+            let expected = match mode {
+                BetweenProcesses::Native if explicit.unwrap_or(fips) => TlsRequirement::Required,
+                BetweenProcesses::Native => TlsRequirement::RequiredExceptLocal,
+                BetweenProcesses::Mesh if explicit.unwrap_or(false) => TlsRequirement::Required,
+                BetweenProcesses::None if explicit.unwrap_or(fips) => TlsRequirement::Required,
+                BetweenProcesses::Mesh | BetweenProcesses::None => TlsRequirement::Optional,
+            };
+            assert_eq!(ctx.requirement(explicit), expected, "{case}");
+
+            let refused = ctx.check_client(None, explicit);
+            if mode == BetweenProcesses::Native && explicit == Some(false) {
+                assert!(refused.unwrap_err().contains("require_tls: false"), "{case}");
+            } else {
+                assert!(refused.is_ok(), "{case}: {refused:?}");
+            }
+
+            let t = tuning(None, explicit).with_client_tls(Some(ctx.clone()));
+            assert_eq!(
+                t.allows_local_plaintext(),
+                expected == TlsRequirement::RequiredExceptLocal,
+                "{case}"
+            );
+            assert!(
+                t.apply_to("https://orders:8443")
+                    .tls_scheme_violation()
+                    .is_none(),
+                "{case}"
+            );
+            for endpoint in local {
+                let cfg = t.apply_to(endpoint);
+                let refused = cfg.tls_scheme_violation().is_some();
+                assert_eq!(
+                    refused,
+                    expected == TlsRequirement::Required,
+                    "{case}, {endpoint}"
+                );
+            }
+            for endpoint in remote {
+                let refused = t.apply_to(endpoint).tls_scheme_violation().is_some();
+                assert_eq!(
+                    refused,
+                    expected != TlsRequirement::Optional,
+                    "{case}, {endpoint}"
+                );
+            }
+        }
+        if mode == BetweenProcesses::Native {
+            let transport = native_transport(ctx.requirement(None));
+            let want = if fips {
+                toolkit_http::TransportSecurity::TlsOnly
+            } else {
+                toolkit_http::TransportSecurity::TlsOnlyExceptLoopback
+            };
+            assert_eq!(transport, want, "process-level native client, fips {fips}");
+        }
+    }
+}
+
+/// An explicit `require_tls: true` under `native` refuses plaintext to a
+/// loopback literal when the client is built, not only in the scheme check.
+#[tokio::test]
+async fn native_explicit_require_tls_refuses_loopback_at_build() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::Native, Some("internal"));
+    let cfg = tuning(None, Some(true))
+        .with_client_tls(Some(ctx))
+        .apply_to("http://127.0.0.1:8080");
+    assert!(cfg.require_tls && !cfg.allow_local_plaintext);
+    let err = crate::runtime::client::build_default_http_client("t", &cfg)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+        "{err:?}"
+    );
 }
 
 /// An explicit `require_tls: true` outside `native` keeps refusing every
