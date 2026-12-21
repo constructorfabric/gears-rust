@@ -12,7 +12,7 @@ use toolkit_macros::domain_model;
 
 use super::admission::{Admission, AdmissionOutcome};
 use super::error::DomainError;
-use super::plan::{Change, NodeKey, Origin, Plan, Property, Step};
+use super::plan::{Change, Forgetting, NodeKey, Origin, Plan, Property, Step};
 use super::planner::catalog::{Catalog, Catalogs, KindSpec};
 use super::planner::processing::Written;
 use super::profile::Category;
@@ -324,6 +324,8 @@ impl OneStepPath {
                         tenant_id: key.tenant_id,
                         subject_id: key.subject_id,
                         origin: origin.clone(),
+                        restated: Vec::new(),
+                        forgetting: Forgetting::default(),
                         profile_version: version,
                         steps: std::iter::once(Step {
                             entity_kind: category.name().to_owned(),

@@ -39,7 +39,7 @@ fn the_instructions_list_every_kind_and_link_kind_with_its_owner_and_form() {
     let text = instructions(&catalog());
 
     for line in [
-        "- project (owned by the person): A project the person works on or follows. Value: {name (required): text (The project's name.)",
+        "- project (owned by the person): A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task. Value: {name (required): text (The project's name.)",
         "- commitment (owned by a node of: me, person, project,",
         "kind (required): action | promise | follow-up (What sort of commitment it is.)",
         "- me (owned by the person, only one):",

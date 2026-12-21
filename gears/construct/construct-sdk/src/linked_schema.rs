@@ -307,14 +307,15 @@ fn learned_schema() -> Value {
     json!({
         "type": "array",
         "maxItems": LEARNED_MAX,
-        "description": "Where the node was learned: the tool and the message of each write that touched it, the newest last.",
+        "description": "Where the node was learned: the tool and the message of each write that touched it, and the record of each record that wrote it or bore it out, the newest last.",
         "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["tool"],
             "properties": {
                 "tool": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The tool the node was learned in." },
-                "message": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The message or record it was learned from." }
+                "message": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The message or record it was learned from." },
+                "record": record_schema()
             }
         }
     })
@@ -560,7 +561,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "project",
-            "A project the person works on or follows.",
+            "A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task.",
             vec![
                 name("The project's name."),
                 status("Where the project stands, in a word or two."),
@@ -603,7 +604,7 @@ fn default_things() -> Vec<NodeKind> {
                 status("Where the relation stands, in a word or two."),
                 opt(
                     "contract",
-                    text("The customer's contract, as the person states it.", 500),
+                    text("The customer's contract, as the person states it: the renewal, the deadline, what the customer asks for.", 500),
                 ),
             ],
         ),
@@ -642,7 +643,7 @@ fn default_entries() -> Vec<NodeKind> {
     vec![
         entry(
             "commitment",
-            "Something the person or somebody else has to do: an action, a promise or a follow-up.",
+            "Something the person or somebody else has to do: an action, a promise or a follow-up. A request to the assistant is not one. A sentence like \"I promised X by Friday\" or \"I must send Y by Monday\" states one. When it is about no named project or other thing, the person (`me`) owns it; when the profile has no `me`, add it first with the person's name, or the name \"me\" when it is not known, at the confidence of the commitment.",
             "text",
             vec![
                 req(
@@ -694,7 +695,7 @@ fn default_entries() -> Vec<NodeKind> {
         ),
         reference(
             "ticket",
-            "A ticket in a tracker, where a commitment is followed.",
+            "A ticket in a tracker, where a commitment is followed. A ticket the person names counts, also when they only ask the assistant to read or rewrite it.",
             "id",
             vec![
                 req("id", text("The ticket's id in its tracker.", 200)),

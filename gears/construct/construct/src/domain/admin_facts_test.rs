@@ -31,8 +31,8 @@ use crate::domain::sensitive_data::{SensitiveDataCheck, SensitiveDataChecks, Sen
 use crate::domain::subject_settings::{SubjectKey, SubjectSettings};
 use crate::infra::processing_contexts::ServiceIdentity;
 use crate::test_support::{
-    AllowResolver, DenyResolver, FixedRules, FixedSubjectSettings, MemoryProfile, MemoryReviews,
-    MemoryWriter, OwnerOnlyResolver, RecordingAdminEvents, RecordingAdmissionEvents,
+    AllowResolver, DenyResolver, FailingWriter, FixedRules, FixedSubjectSettings, MemoryProfile,
+    MemoryReviews, MemoryWriter, OwnerOnlyResolver, RecordingAdminEvents, RecordingAdmissionEvents,
     RecordingEvents, RecordingResolver, RecordingReviewEvents, SlowResolver, SubstringCheck,
     context_of, open_rules, stored_fact,
 };
@@ -1082,21 +1082,6 @@ async fn a_delete_of_a_fact_already_gone_closes_its_open_request() {
         fixture.events.taken().is_empty(),
         "nothing was deleted by the administrator"
     );
-}
-
-/// A writer that fails every write.
-struct FailingWriter;
-
-#[async_trait]
-impl PlanWriter for FailingWriter {
-    async fn write_by(
-        &self,
-        _: &SecurityContext,
-        _: &Plan,
-        _deadline: tokio::time::Instant,
-    ) -> Result<Written, DomainError> {
-        Err(DomainError::Unavailable("graph storage is down".to_owned()))
-    }
 }
 
 /// A writer whose first write conflicts because someone stored the plan's

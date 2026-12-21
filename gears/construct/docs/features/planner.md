@@ -256,7 +256,7 @@ deployment configuration.
    connector's - `inst-process-context`
 3. [ ] - `p1` - Read the profile, run the agent loop, run the sensitive-data checks on the plan, and give the plan
    and the verdicts to Admission, which answers within the 20-second write budget or admits nothing, so the write
-   starts within the budget of the settings read that let it. A plan without steps, or an admitted plan with every value blocked, stores nothing -
+   starts within the budget of the settings read that let it. A plan without steps or facts its record names again, or an admitted plan with every value blocked, stores nothing -
    `inst-process-chain`
 4. [ ] - `p1` - For a fact candidate or a screen text the agent loop refuses every remove and replace call, so no
    value taken away lets the model add again a node, a single node or a link the profile holds; the plan also loses

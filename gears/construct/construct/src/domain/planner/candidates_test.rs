@@ -2,7 +2,7 @@ use serde_json::json;
 
 use super::candidates::{gate, signal};
 use super::test_data::{SUBJECT, TENANT, catalog, origin};
-use crate::domain::plan::{Change, NodeKey, Plan, Property, Step};
+use crate::domain::plan::{Change, Forgetting, NodeKey, Plan, Property, Step};
 use crate::domain::profile::Candidate;
 
 fn adding(kind: &str, key: &NodeKey, owner: Option<&NodeKey>, value: serde_json::Value) -> Step {
@@ -13,7 +13,7 @@ fn adding(kind: &str, key: &NodeKey, owner: Option<&NodeKey>, value: serde_json:
             owner: owner.cloned(),
             properties: vec![Property::new(kind, value)],
         },
-        confidence: Some(0.9),
+        confidence: Some(0.7),
     }
 }
 
@@ -22,6 +22,8 @@ fn plan(steps: Vec<Step>) -> Plan {
         tenant_id: TENANT,
         subject_id: SUBJECT,
         origin: origin(),
+        restated: Vec::new(),
+        forgetting: Forgetting::default(),
         profile_version: Some(7),
         steps,
         candidates: None,
@@ -105,6 +107,44 @@ fn a_second_message_promotes_and_the_candidate_is_gone() {
     )]);
 
     gate(&catalog(), &mut plan, &held, &signal("agent", "two"), 2);
+
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.candidates, Some(Vec::new()));
+}
+
+#[test]
+fn a_step_the_planner_is_sure_of_is_stored_at_once_and_a_weaker_one_waits() {
+    let sure = NodeKey::new_in(TENANT);
+    let unsure = NodeKey::new_in(TENANT);
+    let mut sure_step = adding("project", &sure, None, json!({ "name": "Orion" }));
+    sure_step.confidence = Some(0.9);
+    let mut unsure_step = adding("team", &unsure, None, json!({ "name": "Platform" }));
+    unsure_step.confidence = Some(0.89);
+    let mut plan = plan(vec![sure_step, unsure_step]);
+
+    gate(&catalog(), &mut plan, &[], &signal("agent", "one"), 2);
+
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].entity_kind, "project");
+    let held = plan.candidates.expect("the weaker one is held");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].kind, "team");
+}
+
+#[test]
+fn a_sure_step_takes_a_held_candidate_with_it() {
+    let key = NodeKey::new_in(TENANT);
+    let mut step = adding("project", &key, None, json!({ "name": "Orion" }));
+    step.confidence = Some(0.95);
+    let mut plan = plan(vec![step]);
+
+    gate(
+        &catalog(),
+        &mut plan,
+        &[held_project(&["agent/earlier"])],
+        &signal("agent", "now"),
+        3,
+    );
 
     assert_eq!(plan.steps.len(), 1);
     assert_eq!(plan.candidates, Some(Vec::new()));
