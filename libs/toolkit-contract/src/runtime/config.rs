@@ -249,9 +249,10 @@ pub struct ClientConfig {
     /// With [`require_tls`](Self::require_tls), still allow plaintext to a
     /// local endpoint: a loopback IP literal, a UDS or a named pipe, never a
     /// host name (`localhost` included). Set under
-    /// `tls.between_processes: native` (ADR-0013 "Exemptions"). Outside
-    /// `native`, an explicit `require_tls: true` refuses every plaintext
-    /// endpoint, loopback included; under `native` it changes nothing.
+    /// `tls.between_processes: native` (ADR-0013 "Exemptions") only while
+    /// `require_tls` is unset and the build default does not require TLS. An
+    /// explicit `require_tls: true` or the FIPS-build default refuses every
+    /// plaintext endpoint, loopback included, in every mode.
     pub allow_local_plaintext: bool,
 
     /// A TLS setting that could not be resolved (an undefined bundle name).
