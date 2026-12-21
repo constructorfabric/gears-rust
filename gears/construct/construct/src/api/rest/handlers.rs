@@ -9,12 +9,12 @@ use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::api::rest::error::{
-    bad_fact_body, bad_resolution, bad_text, for_admin_facts, for_export, for_facts, for_rest,
-    for_reviews, for_schema, for_settings, no_such_fact, too_long,
+    bad_fact_body, bad_resolution, bad_text, for_admin_facts, for_export, for_facts,
+    for_record_forget, for_rest, for_reviews, for_schema, for_settings, no_such_fact, too_long,
 };
 use crate::api::rest::types::{
-    ConcreteAdminFacts, ConcreteErasure, ConcreteIntake, ConcreteProfile, ConcreteReviewQueue,
-    ConcreteSchema, ConcreteSettings, ConcreteSubjectControl,
+    ConcreteAdminFacts, ConcreteErasure, ConcreteIntake, ConcreteProfile, ConcreteRecordForget,
+    ConcreteReviewQueue, ConcreteSchema, ConcreteSettings, ConcreteSubjectControl,
 };
 use crate::domain::plan::NodeKey;
 use crate::domain::planner::manage::ManageFacts;
@@ -22,11 +22,11 @@ use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{Resolution, ReviewText};
 
 use super::dto::{
-    AdminFactRequest, FlagFactRequest, ManageFactsRequest, ManageFactsResponse,
-    PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto, PutSubjectSettingsRequest,
-    RecordOutcomeDto, RecordQuery, RecordRequest, ResolutionRequest, ReviewRequestDto,
-    ReviewRequestsPageDto, StoredFactDto, SubjectExportDto, SubjectFactDto, SubjectFactsPageDto,
-    SubjectSchemaDto, SubjectSettingsDto, TenantQuery,
+    AdminFactRequest, FlagFactRequest, ForgetRecordsRequest, ForgottenDto, ManageFactsRequest,
+    ManageFactsResponse, PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto,
+    PutSubjectSettingsRequest, RecordOutcomeDto, RecordQuery, RecordRequest, ResolutionRequest,
+    ReviewRequestDto, ReviewRequestsPageDto, StoredFactDto, SubjectExportDto, SubjectFactDto,
+    SubjectFactsPageDto, SubjectSchemaDto, SubjectSettingsDto, TenantQuery,
 };
 
 /// The answer's status: 202 for a received record, which is processed later,
@@ -64,6 +64,41 @@ pub async fn submit_record(
     // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-answer
     Ok((status_of(outcome), Json(RecordOutcomeDto::from(outcome))))
     // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-answer
+}
+
+/// Forgets records the calling connector sent for the named tenant, and answers how many facts were removed, how
+/// many stay without the records, and how many stay under review.
+///
+/// @cpt-dod:cpt-cf-construct-dod-record-intake-forget:p1
+pub async fn forget_records(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(svc): Extension<Arc<ConcreteRecordForget>>,
+    Query(query): Query<RecordQuery>,
+    Json(request): Json<ForgetRecordsRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let records: Vec<_> = request.records.into_iter().map(Into::into).collect();
+    let span = tracing::info_span!(
+        "record_forget",
+        tenant_id = %query.tenant,
+        connector = %ctx.subject_id(),
+        records = records.len()
+    );
+    let forgotten = async {
+        svc.forget(&ctx, query.tenant, &records)
+            .await
+            .map_err(for_record_forget)
+    }
+    .instrument(span.clone())
+    .await?;
+    span.in_scope(|| {
+        tracing::info!(
+            removed = forgotten.removed,
+            kept = forgotten.kept,
+            under_review = forgotten.under_review,
+            "construct records forgotten"
+        );
+    });
+    Ok(Json(ForgottenDto::from(forgotten)))
 }
 
 /// @cpt-dod:cpt-cf-construct-dod-subject-settings-routes:p1

@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use construct::domain::plan::{Change, NodeKey, Plan};
+use construct::config::AdmissionConfig;
+use construct::domain::admission::meets_floor;
+use construct::domain::plan::{Change, Forgetting, NodeKey, Plan, Step};
 use construct::domain::planner::agent::{Planner, PlannerCaps};
 use construct::domain::planner::catalog::Catalog;
 use construct::domain::profile::{Fact, Profile};
@@ -52,6 +54,8 @@ struct Case {
     gone: Vec<Held>,
     #[serde(default)]
     holds: Vec<Held>,
+    #[serde(default)]
+    links: Vec<ExpectedLink>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -59,6 +63,43 @@ struct Case {
 struct Held {
     property: String,
     value: Value,
+}
+
+/// A link the plan's outcome must hold.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedLink {
+    kind: String,
+    from: End,
+    to: End,
+}
+
+/// One end of an expected link: a node of a kind.
+/// With `name`, the node must hold that name.
+/// Without it, any node of the kind fits, for nodes whose name the model words.
+/// The unnamed ends of one kind in a case stand for one node.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct End {
+    property: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl End {
+    fn shown(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{} {name}", self.property),
+            None => self.property.clone(),
+        }
+    }
+
+    /// Whether `held` fits a stated name. An unnamed end fits through the case's binding, not here.
+    fn names(&self, held: &HeldEnd) -> bool {
+        self.name
+            .as_ref()
+            .is_none_or(|name| held.name.as_ref() == Some(&comparable(name)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -98,12 +139,43 @@ fn shown(decisions: &BTreeMap<String, Decision>) -> String {
         .join(", ")
 }
 
+/// One end of a link the outcome holds: the node, its kind and its comparable `name`, when it has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldEnd {
+    key: NodeKey,
+    property: String,
+    name: Option<String>,
+}
+
+#[derive(Debug)]
+struct HeldLink {
+    kind: String,
+    from: HeldEnd,
+    to: HeldEnd,
+}
+
+/// A step of the plan with its label for the report.
+struct LabelledStep {
+    label: String,
+    step: Step,
+}
+
+/// A link of the plan or the profile, by the keys of its ends.
+struct JoinedLink {
+    kind: String,
+    from: NodeKey,
+    to: NodeKey,
+}
+
 struct Outcome {
     decided: BTreeMap<String, Decision>,
     /// How many operations the plan holds per kind of node. A remove and an add of one kind are one replace and
     /// count once; a link is not an operation on a kind.
     operations: BTreeMap<String, usize>,
     held: Vec<(String, Value)>,
+    /// The links the plan adds, joined with the ones the profile holds, as the held nodes are.
+    links: Vec<HeldLink>,
+    steps: Vec<LabelledStep>,
     dropped: bool,
 }
 
@@ -285,8 +357,114 @@ fn outcome(profile: &Profile, plan: Option<&Plan>) -> Outcome {
         decided,
         operations,
         held,
+        links: held_links(profile, plan),
+        steps: labelled_steps(plan),
         dropped: plan.is_none(),
     }
+}
+
+/// The links the profile holds that the plan leaves, plus the ones it adds. A link whose end the plan retires goes
+/// with it, and a link with an end no node of the profile or the plan holds is left out.
+fn held_links(profile: &Profile, plan: Option<&Plan>) -> Vec<HeldLink> {
+    let end = |key: &NodeKey, property: &str, value: &Value| HeldEnd {
+        key: key.clone(),
+        property: property.to_owned(),
+        name: value.get("name").map(stored),
+    };
+    let mut ends: HashMap<NodeKey, HeldEnd> = profile
+        .facts
+        .iter()
+        .map(|fact| {
+            (
+                fact.node_key.clone(),
+                end(&fact.node_key, &fact.property, &fact.value),
+            )
+        })
+        .collect();
+    let mut links: Vec<JoinedLink> = profile
+        .links
+        .iter()
+        .map(|link| JoinedLink {
+            kind: link.kind.clone(),
+            from: link.from.clone(),
+            to: link.to.clone(),
+        })
+        .collect();
+    let mut retired = HashSet::new();
+    for step in plan.map(|plan| plan.steps.as_slice()).unwrap_or_default() {
+        match &step.change {
+            Change::AddEntity {
+                key, properties, ..
+            } => {
+                if let Some(property) = properties.first() {
+                    ends.insert(key.clone(), end(key, &property.name, &property.value));
+                }
+            }
+            Change::ReplaceEntity {
+                old,
+                key,
+                properties,
+                ..
+            } => {
+                if key != old {
+                    retired.insert(old.clone());
+                }
+                if let Some(property) = properties.first() {
+                    ends.insert(key.clone(), end(key, &property.name, &property.value));
+                }
+            }
+            Change::RemoveEntity { entity } => {
+                retired.insert(entity.clone());
+            }
+            Change::AddLink { kind, from, to, .. } => links.push(JoinedLink {
+                kind: kind.clone(),
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            Change::RemoveLink { kind, from, to } => {
+                links.retain(|link| !(link.kind == *kind && link.from == *from && link.to == *to));
+            }
+            // The planner changes whole entities, and `outcome` refuses any other change.
+            Change::AddProperty { .. }
+            | Change::ReplaceProperty { .. }
+            | Change::RemoveProperty { .. } => {}
+        }
+    }
+    links
+        .into_iter()
+        .filter(|link| !retired.contains(&link.from) && !retired.contains(&link.to))
+        .filter_map(|link| {
+            Some(HeldLink {
+                kind: link.kind,
+                from: ends.get(&link.from)?.clone(),
+                to: ends.get(&link.to)?.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Each step of the plan, labelled by what it does and to which kind.
+fn labelled_steps(plan: Option<&Plan>) -> Vec<LabelledStep> {
+    plan.map(|plan| plan.steps.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|step| {
+            let verb = match &step.change {
+                Change::AddEntity { .. } => "add",
+                Change::ReplaceEntity { .. } => "replace",
+                Change::RemoveEntity { .. } => "remove",
+                Change::AddProperty { .. } => "add property of",
+                Change::ReplaceProperty { .. } => "replace property of",
+                Change::RemoveProperty { .. } => "remove property of",
+                Change::AddLink { .. } => "link",
+                Change::RemoveLink { .. } => "unlink",
+            };
+            LabelledStep {
+                label: format!("{verb} {}", step.entity_kind),
+                step: step.clone(),
+            }
+        })
+        .collect()
 }
 
 fn comparable(text: &str) -> String {
@@ -352,6 +530,102 @@ fn missing(case: &Case, outcome: &Outcome) -> Vec<String> {
             format!(
                 "{}: {} is not held (held: {held})",
                 kept.property, kept.value
+            )
+        })
+        .collect()
+}
+
+/// The steps of the plan Admission would drop it for: those that do not meet its default confidence floor.
+fn unsure(outcome: &Outcome) -> Vec<String> {
+    let floor = AdmissionConfig::default().confidence_floor;
+    outcome
+        .steps
+        .iter()
+        .filter(|labelled| !meets_floor(&labelled.step, floor))
+        .map(|labelled| match labelled.step.confidence {
+            Some(confidence) => format!(
+                "{} at {confidence} is under the confidence floor {floor}",
+                labelled.label
+            ),
+            None => format!("{} has no confidence, the floor is {floor}", labelled.label),
+        })
+        .collect()
+}
+
+/// The node each kind without a stated name stands for.
+type Binding<'a> = HashMap<&'a str, &'a NodeKey>;
+
+/// Every way to pick one node per unnamed kind. A kind no held link ends at has no node to pick and stays unbound.
+fn bindings<'a>(case: &'a Case, outcome: &'a Outcome) -> Vec<Binding<'a>> {
+    let unnamed: BTreeSet<&str> = case
+        .links
+        .iter()
+        .flat_map(|link| [&link.from, &link.to])
+        .filter(|end| end.name.is_none())
+        .map(|end| end.property.as_str())
+        .collect();
+    let mut all = vec![Binding::new()];
+    for property in unnamed {
+        let mut nodes: Vec<&NodeKey> = Vec::new();
+        for held in outcome.links.iter().flat_map(|link| [&link.from, &link.to]) {
+            if held.property == property && !nodes.contains(&&held.key) {
+                nodes.push(&held.key);
+            }
+        }
+        if nodes.is_empty() {
+            continue;
+        }
+        all = all
+            .into_iter()
+            .flat_map(|binding| {
+                nodes.iter().map(move |node| {
+                    let mut picked = binding.clone();
+                    picked.insert(property, node);
+                    picked
+                })
+            })
+            .collect();
+    }
+    all
+}
+
+/// Whether the outcome holds `expected`, an unnamed end being the node `binding` gives its kind.
+fn holds(outcome: &Outcome, expected: &ExpectedLink, binding: &Binding) -> bool {
+    let fits = |end: &End, held: &HeldEnd| {
+        end.property == held.property
+            && end.names(held)
+            && (end.name.is_some() || binding.get(end.property.as_str()) == Some(&&held.key))
+    };
+    outcome.links.iter().any(|held| {
+        held.kind == expected.kind
+            && fits(&expected.from, &held.from)
+            && fits(&expected.to, &held.to)
+    })
+}
+
+/// The links the case expects that the outcome does not hold.
+/// The unnamed ends of one kind stand for one node: the links are held only when one node of the kind has all of them.
+/// Otherwise the report is against the node that has the most.
+fn missing_links(case: &Case, outcome: &Outcome) -> Vec<String> {
+    let mut best: Option<Vec<&ExpectedLink>> = None;
+    for binding in bindings(case, outcome) {
+        let lacking: Vec<&ExpectedLink> = case
+            .links
+            .iter()
+            .filter(|expected| !holds(outcome, expected, &binding))
+            .collect();
+        if best.as_ref().is_none_or(|best| lacking.len() < best.len()) {
+            best = Some(lacking);
+        }
+    }
+    best.unwrap_or_default()
+        .into_iter()
+        .map(|expected| {
+            format!(
+                "link {} from {} to {} is not held",
+                expected.kind,
+                expected.from.shown(),
+                expected.to.shown()
             )
         })
         .collect()
@@ -625,6 +899,25 @@ fn every_case_fits_the_profile_schema_and_its_record_type() {
                 case.name
             );
         }
+        for link in &case.links {
+            let spec = catalog
+                .link(&link.kind)
+                .unwrap_or_else(|| panic!("{}: no link kind {}", case.name, link.kind));
+            assert!(
+                spec.kind().from.contains(&link.from.property.as_str()),
+                "{}: a {} link does not start at a {}",
+                case.name,
+                link.kind,
+                link.from.property
+            );
+            assert!(
+                spec.kind().to.contains(&link.to.property.as_str()),
+                "{}: a {} link does not end at a {}",
+                case.name,
+                link.kind,
+                link.to.property
+            );
+        }
         let record = received(case);
         let schema = payload_schema(&record.envelope.type_id);
         let validator = jsonschema::validator_for(&schema).expect("a valid schema");
@@ -679,9 +972,11 @@ async fn judge(
     }
 }
 
-/// Why a case missed, or `None` when it was decided and held as expected. A second node of an expected kind does not
-/// make a case miss here: it counts against precision in the persona and kind tallies, which are what the persona
-/// floors gate, and the decision-target test scores whole cases only.
+/// Why a case missed, or `None` when it was decided and held as expected.
+/// Every step must meet the confidence floor, and every expected link must be held.
+/// A second node of an expected kind is not a miss here: it counts against precision in the tallies.
+/// Only the decision-target test fails on a miss.
+/// The persona test reports the `MISS` line and scores its tallies as before.
 fn miss(case: &Case, judged: &Judged) -> Option<String> {
     if judged.outcome.dropped {
         Some("dropped".to_owned())
@@ -691,10 +986,15 @@ fn miss(case: &Case, judged: &Judged) -> Option<String> {
             shown(&case.expect),
             shown(&judged.outcome.decided)
         ))
-    } else if !judged.not_held.is_empty() {
-        Some(judged.not_held.join(", "))
     } else {
-        None
+        let why: Vec<String> = judged
+            .not_held
+            .iter()
+            .cloned()
+            .chain(unsure(&judged.outcome))
+            .chain(missing_links(case, &judged.outcome))
+            .collect();
+        (!why.is_empty()).then(|| why.join(", "))
     }
 }
 
@@ -982,6 +1282,8 @@ fn canned_outcome(
             .iter()
             .map(|(kind, value)| ((*kind).to_owned(), value.clone()))
             .collect(),
+        links: Vec::new(),
+        steps: Vec::new(),
         dropped: false,
     }
 }
@@ -1083,6 +1385,8 @@ fn canned_plan(changes: Vec<(&str, Change)>) -> Plan {
         tenant_id: TENANT,
         subject_id: SUBJECT,
         origin: construct::domain::plan::Origin::Retention,
+        restated: Vec::new(),
+        forgetting: Forgetting::default(),
         profile_version: Some(1),
         steps: changes
             .into_iter()
@@ -1522,4 +1826,285 @@ fn missing_and_duplicates_read_the_held_nodes_of_a_real_outcome() {
     assert_eq!(lacking.len(), 1);
     assert!(lacking[0].contains("Nobody") && lacking[0].contains("Tiny Lisp"));
     assert_eq!(duplicates(&result).len(), 1);
+}
+
+fn key_of(node: &(String, Change)) -> NodeKey {
+    match &node.1 {
+        Change::AddEntity { key, .. } => key.clone(),
+        _ => unreachable!("an added node"),
+    }
+}
+
+fn link(kind: &str, from: &NodeKey, to: &NodeKey) -> (String, Change) {
+    (
+        kind.to_owned(),
+        Change::AddLink {
+            kind: kind.to_owned(),
+            from: from.clone(),
+            to: to.clone(),
+            properties: Vec::new(),
+        },
+    )
+}
+
+/// Gives every step of the plan `confidence`.
+fn confident(mut plan: Plan, confidence: f32) -> Plan {
+    for step in &mut plan.steps {
+        step.confidence = Some(confidence);
+    }
+    plan
+}
+
+/// The case a request to the person makes: the commitment is owned by `me` and is to the asker.
+fn request_case() -> Case {
+    serde_json::from_value(json!({
+        "name": "request",
+        "profile": [{ "property": "me", "value": { "name": "Dana" } }],
+        "record": { "user_says": "x" },
+        "expect": { "person": "add", "commitment": "add" },
+        "links": [
+            {
+                "kind": "owner",
+                "from": { "property": "commitment" },
+                "to": { "property": "me", "name": "dana" }
+            },
+            {
+                "kind": "counterpart",
+                "from": { "property": "commitment" },
+                "to": { "property": "person", "name": "Priya Shah" }
+            }
+        ],
+    }))
+    .expect("a case")
+}
+
+enum Owner {
+    Me,
+    Asker,
+    Nobody,
+    /// A `counterpart` link to `me`, where the case expects an `owner` link.
+    CounterpartMe,
+    /// The `owner` link to `me` on a second commitment, not the one the `counterpart` link is on.
+    OtherCommitment,
+}
+
+/// What the planner made of the request: the person `asker` and the commitment, a `counterpart` link to the asker,
+/// and an `owner` link to `owner`.
+fn request_outcome(owner: &Owner, asker: &str) -> Outcome {
+    let (profile, keys) = canned_profile(&[("me", "Dana")]);
+    let asker = add("person", asker);
+    let commitment = add("commitment", "send the draft");
+    let mut changes = vec![
+        link("counterpart", &key_of(&commitment), &key_of(&asker)),
+        asker.clone(),
+        commitment.clone(),
+    ];
+    match owner {
+        Owner::Me => changes.push(link("owner", &key_of(&commitment), &keys[0])),
+        Owner::Asker => changes.push(link("owner", &key_of(&commitment), &key_of(&asker))),
+        Owner::Nobody => {}
+        Owner::CounterpartMe => {
+            changes.push(link("counterpart", &key_of(&commitment), &keys[0]));
+        }
+        Owner::OtherCommitment => {
+            let other = add("commitment", "book the room");
+            changes.push(link("owner", &key_of(&other), &keys[0]));
+            changes.push(other);
+        }
+    }
+    outcome(&profile, Some(&confident(planned(&changes), 0.7)))
+}
+
+const ASKER: &str = "Priya Shah";
+
+#[test]
+fn a_plan_with_the_expected_links_is_right() {
+    let case = request_case();
+    let result = judged(request_outcome(&Owner::Me, ASKER));
+    assert_eq!(miss(&case, &result), None);
+}
+
+#[test]
+fn a_plan_with_an_owner_link_to_someone_else_misses_and_names_the_link() {
+    let case = request_case();
+    let result = judged(request_outcome(&Owner::Asker, ASKER));
+    let mut run = Run::default();
+    record(&mut run, &case, &result);
+    assert_eq!(run.right, 0);
+    assert_eq!(
+        run.report,
+        "MISS request: link owner from commitment to me dana is not held\n"
+    );
+}
+
+#[test]
+fn a_plan_with_no_owner_link_or_one_of_another_kind_misses() {
+    let case = request_case();
+    for owner in [Owner::Nobody, Owner::CounterpartMe] {
+        let result = judged(request_outcome(&owner, ASKER));
+        assert_eq!(
+            miss(&case, &result).as_deref(),
+            Some("link owner from commitment to me dana is not held")
+        );
+    }
+}
+
+#[test]
+fn a_counterpart_link_to_another_person_misses() {
+    let case = request_case();
+    let result = judged(request_outcome(&Owner::Me, "Tom Berg"));
+    assert_eq!(
+        miss(&case, &result).as_deref(),
+        Some("link counterpart from commitment to person Priya Shah is not held")
+    );
+}
+
+#[test]
+fn links_on_two_commitments_do_not_make_the_one_the_case_expects() {
+    let case = request_case();
+    let result = judged(request_outcome(&Owner::OtherCommitment, ASKER));
+    assert_eq!(
+        miss(&case, &result).as_deref(),
+        Some("link owner from commitment to me dana is not held")
+    );
+}
+
+#[test]
+fn a_stated_name_does_not_fit_a_node_without_one() {
+    let case: Case = serde_json::from_value(json!({
+        "name": "named",
+        "profile": [],
+        "record": { "user_says": "x" },
+        "links": [{
+            "kind": "owner",
+            "from": { "property": "commitment" },
+            "to": { "property": "person", "name": "Priya Shah" }
+        }],
+    }))
+    .expect("a case");
+    let (profile, _) = canned_profile(&[]);
+    let nameless = (
+        "person".to_owned(),
+        Change::AddEntity {
+            key: NodeKey(format!("construct:{TENANT}:{}", Uuid::new_v4())),
+            owner: None,
+            properties: vec![construct::domain::plan::Property::new(
+                "person",
+                json!({ "role": "manager" }),
+            )],
+        },
+    );
+    let commitment = add("commitment", "book the room");
+    let plan = planned(&[
+        link("owner", &key_of(&commitment), &key_of(&nameless)),
+        nameless,
+        commitment,
+    ]);
+    assert_eq!(
+        missing_links(&case, &outcome(&profile, Some(&plan))).len(),
+        1
+    );
+}
+
+#[test]
+fn a_link_the_profile_holds_is_held_until_the_plan_removes_it_or_an_end() {
+    let (mut profile, keys) = canned_profile(&[("me", "Dana"), ("project", "Tiny Lisp")]);
+    profile.links.push(construct::domain::profile::Link {
+        kind: "works_on".to_owned(),
+        from: keys[0].clone(),
+        to: keys[1].clone(),
+        fields: json!({}),
+    });
+    let case: Case = serde_json::from_value(json!({
+        "name": "held link",
+        "profile": [],
+        "record": { "user_says": "x" },
+        "links": [{
+            "kind": "works_on",
+            "from": { "property": "me", "name": "Dana" },
+            "to": { "property": "project", "name": "Tiny Lisp" }
+        }],
+    }))
+    .expect("a case");
+    assert!(missing_links(&case, &outcome(&profile, None)).is_empty());
+    let unlinked = planned(&[(
+        "works_on".to_owned(),
+        Change::RemoveLink {
+            kind: "works_on".to_owned(),
+            from: keys[0].clone(),
+            to: keys[1].clone(),
+        },
+    )]);
+    let removed = planned(&[(
+        "project".to_owned(),
+        Change::RemoveEntity {
+            entity: keys[1].clone(),
+        },
+    )]);
+    let retired_from = planned(&[(
+        "me".to_owned(),
+        Change::RemoveEntity {
+            entity: keys[0].clone(),
+        },
+    )]);
+    let replaced = |kept: &NodeKey| {
+        planned(&[(
+            "project".to_owned(),
+            Change::ReplaceEntity {
+                old: keys[1].clone(),
+                key: kept.clone(),
+                owner: None,
+                properties: vec![construct::domain::plan::Property::new(
+                    "project",
+                    json!({ "name": "Tiny Lisp", "status": "finished" }),
+                )],
+            },
+        )])
+    };
+    let moved = replaced(&NodeKey(format!("construct:{TENANT}:{}", Uuid::new_v4())));
+    for plan in [unlinked, removed, retired_from, moved] {
+        assert_eq!(
+            missing_links(&case, &outcome(&profile, Some(&plan))).len(),
+            1
+        );
+    }
+    let in_place = replaced(&keys[1]);
+    assert!(missing_links(&case, &outcome(&profile, Some(&in_place))).is_empty());
+}
+
+fn person_at(confidence: Option<f32>) -> Outcome {
+    let (profile, _) = canned_profile(&[]);
+    let mut plan = planned(&[add("person", "Ines Haugen")]);
+    plan.steps[0].confidence = confidence;
+    outcome(&profile, Some(&plan))
+}
+
+#[test]
+fn a_step_under_the_confidence_floor_misses_and_the_report_names_it() {
+    let case = canned_case(&json!({ "person": "add" }), &json!([]));
+    let mut run = Run::default();
+    record(&mut run, &case, &judged(person_at(Some(0.5))));
+    assert_eq!(run.right, 0);
+    assert_eq!(
+        run.report,
+        "MISS canned: add person at 0.5 is under the confidence floor 0.6\n"
+    );
+}
+
+#[test]
+fn a_step_at_the_confidence_floor_is_not_a_miss() {
+    let case = canned_case(&json!({ "person": "add" }), &json!([]));
+    let floor = AdmissionConfig::default().confidence_floor;
+    assert_eq!(miss(&case, &judged(person_at(Some(floor)))), None);
+}
+
+#[test]
+fn a_step_with_no_confidence_or_one_that_is_not_a_number_misses_as_in_admission() {
+    let case = canned_case(&json!({ "person": "add" }), &json!([]));
+    for confidence in [None, Some(f32::NAN)] {
+        assert!(
+            miss(&case, &judged(person_at(confidence))).is_some(),
+            "{confidence:?}"
+        );
+    }
 }

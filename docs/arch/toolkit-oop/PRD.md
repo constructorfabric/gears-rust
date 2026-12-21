@@ -131,7 +131,7 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 
 - OoP Workers MUST run on Linux, macOS, or Windows. K8s Native profile requires Linux containers.
 - On-premise single-host communication uses UDS (Unix) or named pipes (Windows). Multi-host communication uses TCP and
-  requires mTLS (P2).
+  requires transport protection (P2; native TLS and mesh are proposed in ADR-0013, not on main).
 - K8s Native profile requires Kubernetes 1.26+ with DNS-based service discovery.
 - The built-in api-gateway is Axum-based and runs inside the Flight Control process. External gateways are configured via
   the GatewayProvider abstraction.
@@ -320,20 +320,19 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 1. Start the HTTP server immediately and serve liveness probe (`/healthz` → 200).
 2. In the background, retry registration with Flight Control (DirectoryService) using exponential backoff until
    successful. Re-register on connection loss.
-3. In the background, resolve all dependencies declared in the gear's `deps` via DirectoryService. Wire REST clients
-   into ClientHub as dependencies become available.
-4. Serve readiness probe (`/readyz`) returning 503 with unresolved dependency list until all critical `deps` are
-   resolved and the gear's registered healthcheck reports `Healthy`/`Degraded`; then 200.
-5. Serve diagnostics endpoint (`/health`) returning the full `HealthcheckReport` (`status` + per-component `components`),
-   `200` for `Healthy`/`Degraded` and `503` for `Unhealthy`.
-6. Gear developers MUST NOT write retry loops, health-check polling, or registration code. The `deps` declaration in
-   `#[toolkit::gear(deps = [...])]` is the only input required.
+3. Wire system and GTS publication clients in their earlier phases. In the default lifecycle, wire remaining application consumers after `init` and before `post_init`. Prefer a provider registration, including any provider-side transport override. Otherwise install a per-owner resolving proxy.
+4. Return 503 from `/readyz` during startup or drain, while discovery targets remain unresolved or if a check is unhealthy. Local registrations and static endpoints need no discovery probe. Return 200 for ready and degraded states.
+5. Serve the full health report on `/health`.
+6. Gear developers MUST NOT implement discovery retry loops, health polling or registration. The runtime owns these operations.
 
-Gears with no `deps` (e.g., service-discovery, types-registry) become ready immediately after `start()`.
+`#[toolkit::consumes]` adds no startup or drain ordering edge. Legacy `deps` still links the provider and orders startup and stop for gears that declare it. Eager providers register their implementation explicitly in `init`.
 
-- **Rationale**: Kubernetes-native — no init containers, no deployment ordering, no single point of failure. Gears
-  start independently and converge to ready state. Readiness probes gate traffic naturally. The same `deps` metadata
-  already used for topo-sort in Profile 1 drives readiness gating in Profiles 2 and 3.
+**Under review (#6285, #6286).** The [binding proposal](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings) allows a gear to acquire a handle and make a bounded async call during parallel application `init()`.
+HostRuntime SHALL publish each participating provider after its own required hooks,
+automatic wiring and authentication checks succeed. Missing required registrations
+fail startup. The process MAY still return 503 on `/readyz` while a completed peer serves.
+
+- **Rationale**: A handle may be available before its provider. Application contract cycles must be able to converge without a startup ordering cycle.
 - **Actors**: `cpt-cf-actor-oop-worker`
 
 #### Internal Gear Authentication
@@ -695,7 +694,11 @@ Details body. The caller process MUST NOT crash.
 
 **Alternative Flows**:
 
-- **Pod crashes**: K8s restarts the pod. GatewayProvider deregisters stale routes on health check failure.
+- **Pod crashes**: Kubernetes restarts the pod. During lease grace
+  (`cpt-cf-fr-directory-liveness`), the built-in edge can retain a `Quarantined` instance
+  if no instance of that gear is serving. If the entire Directory snapshot becomes empty,
+  the edge preserves routes for the first three consecutive empty polls. A replacement
+  pod may register before the edge prunes the routes.
 
 #### Inter-Gear Call Across Process Boundary
 
@@ -757,7 +760,8 @@ Details body. The caller process MUST NOT crash.
 ## 11. Assumptions
 
 - All OoP communication within a single host or k8s cluster occurs over a trusted network. Multi-host on-premise (P2)
-  will add mTLS.
+  needs transport protection; native TLS, mesh support and a secure profile are proposed separately (ADR-0013) and are
+  not on main. Tenant calls default to REST; gRPC is a supported opt-in only.
 - The existing `OperationBuilder` (type-state builder pattern with compile-time enforcement of handler + response +
   auth) already generates correct OpenAPI 3.x specs via `utoipa` and `OpenApiRegistryImpl.build_openapi()`. No major
   changes to OpenAPI generation are needed.

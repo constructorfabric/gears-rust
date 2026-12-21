@@ -222,16 +222,36 @@ impl ProcessingContexts for Contexts {
     }
 }
 
-/// The profile of [`profile`], for the test's subject. It keeps the subject of the context of each read.
+/// The profile of [`profile`], for the test's subject, one version newer on each read. It keeps the subject of the
+/// context of each read.
 #[derive(Default)]
 pub(super) struct Profiles {
     pub(super) failing: bool,
     pub(super) hanging: bool,
     /// The person's forget marks, on every read.
     pub(super) marks: Vec<Mark>,
+    /// What every read after the first finds.
+    pub(super) later: LaterReads,
+    /// Runs once, at the second read, as a change that lands between two reads.
+    pub(super) between: Mutex<Option<Between>>,
     pub(super) readers: Mutex<Vec<Uuid>>,
     /// The candidates the profile holds.
     pub(super) candidates: Mutex<Vec<crate::domain::profile::Candidate>>,
+}
+
+/// A change that lands between two reads.
+pub(super) type Between = Box<dyn FnOnce() + Send>;
+
+/// What a read after the first finds.
+#[derive(Default)]
+pub(super) enum LaterReads {
+    /// The facts of the first.
+    #[default]
+    Same,
+    /// No facts.
+    NoFacts,
+    /// The same nodes, each with another value.
+    OtherValues,
 }
 
 #[async_trait]
@@ -243,18 +263,38 @@ impl ProfileSource for Profiles {
         subject_id: Uuid,
     ) -> Result<Profile, DomainError> {
         assert_eq!((tenant_id, subject_id), (TENANT, SUBJECT));
-        self.readers.lock().expect("lock").push(ctx.subject_id());
+        let reads = {
+            let mut readers = self.readers.lock().expect("lock");
+            readers.push(ctx.subject_id());
+            readers.len() as u64
+        };
         if self.hanging {
             std::future::pending::<()>().await;
         }
         if self.failing {
             Err(DomainError::Unavailable("graph storage is down".to_owned()))
         } else {
-            Ok(Profile {
+            if reads == 2
+                && let Some(between) = self.between.lock().expect("lock").take()
+            {
+                between();
+            }
+            let mut read = Profile {
                 marks: self.marks.clone(),
                 candidates: self.candidates.lock().expect("lock").clone(),
                 ..profile()
-            })
+            };
+            read.version = read.version.map(|first| first + reads - 1);
+            match (reads > 1, &self.later) {
+                (false, _) | (true, LaterReads::Same) => {}
+                (true, LaterReads::NoFacts) => read.facts.clear(),
+                (true, LaterReads::OtherValues) => {
+                    for fact in &mut read.facts {
+                        fact.value = json!({ "name": "Someone else" });
+                    }
+                }
+            }
+            Ok(read)
         }
     }
 }
