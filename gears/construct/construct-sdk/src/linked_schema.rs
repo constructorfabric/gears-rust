@@ -864,6 +864,13 @@ fn default_links() -> Vec<LinkKind> {
             vec![],
         ),
         link(
+            "belongs_to",
+            "A ticket, a document or an activity belongs to a product or a project. A ticket with the key of a held ticket (`KEY-12`) belongs to what that ticket belongs to; add no new product or project for the key.",
+            &["ticket", "source", "activity"],
+            &["product", "project"],
+            vec![],
+        ),
+        link(
             "came_from",
             "An entry was learned from a source.",
             &ENTRIES,
