@@ -50,7 +50,8 @@ k8s-auth = ["bootstrap", "dep:toolkit-k8s-auth"]
 # unconditional and `toolkit-contract` is depended on with `rest-client` below.
 contract-grpc-client = ["toolkit-contract/grpc-client"]
 
-# OpenTelemetry support for distributed tracing
+# OpenTelemetry support for distributed tracing, and the metrics of the
+# toolkit's own libraries: with `db`, the outbox's metrics (`toolkit-db/otel`).
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
@@ -59,6 +60,7 @@ otel = [
     "dep:opentelemetry-otlp",
     "dep:tonic",
     "toolkit-trace-context/otel",
+    "toolkit-db?/otel",
 ]
 
 bootstrap = [

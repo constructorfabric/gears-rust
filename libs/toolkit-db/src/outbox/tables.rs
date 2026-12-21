@@ -2,6 +2,8 @@ use super::types::OutboxError;
 
 pub const DEFAULT_OUTBOX_TABLE_PREFIX: &str = "toolkit_outbox";
 pub const DEFAULT_OUTBOX_MIGRATION_NAME: &str = "m001_create_toolkit_outbox_schema";
+/// The second outbox migration: the index the metrics' dead-letter gauges read.
+pub const DEFAULT_METRICS_MIGRATION_NAME: &str = "m002_toolkit_outbox_metrics_indexes";
 
 const MAX_IDENTIFIER_LEN: usize = 63;
 const MAX_PREFIX_LEN: usize = 36;
@@ -29,7 +31,9 @@ pub struct OutboxTables {
     idx_trace_mail: String,
     idx_trace_retrying: String,
     idx_trace_key: String,
+    idx_dl_open: String,
     migration_name: String,
+    metrics_migration_name: String,
 }
 
 impl Default for OutboxTables {
@@ -67,7 +71,12 @@ impl OutboxTables {
             idx_trace_mail: indexed(&prefix, "trace_mail"),
             idx_trace_retrying: indexed(&prefix, "trace_retrying"),
             idx_trace_key: indexed(&prefix, "trace_key"),
+            idx_dl_open: indexed(&prefix, "dl_open"),
             migration_name: migration_name(&prefix),
+            metrics_migration_name: prefixed_migration_name(
+                &prefix,
+                DEFAULT_METRICS_MIGRATION_NAME,
+            ),
             prefix,
         };
 
@@ -75,7 +84,6 @@ impl OutboxTables {
         Ok(tables)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn prefix(&self) -> &str {
         &self.prefix
     }
@@ -174,8 +182,17 @@ impl OutboxTables {
         &self.idx_trace_key
     }
 
+    /// Open dead letters by partition, oldest first, for the gauges.
+    pub(crate) fn idx_dl_open(&self) -> &str {
+        &self.idx_dl_open
+    }
+
     pub(crate) fn migration_name(&self) -> &str {
         &self.migration_name
+    }
+
+    pub(crate) fn metrics_migration_name(&self) -> &str {
+        &self.metrics_migration_name
     }
 
     fn validate_derived_identifiers(&self) -> Result<(), OutboxError> {
@@ -200,6 +217,7 @@ impl OutboxTables {
             self.idx_trace_mail(),
             self.idx_trace_retrying(),
             self.idx_trace_key(),
+            self.idx_dl_open(),
         ] {
             if ident.len() > MAX_IDENTIFIER_LEN {
                 return Err(OutboxError::InvalidTablePrefix {
@@ -241,10 +259,14 @@ fn indexed(prefix: &str, suffix: &str) -> String {
 }
 
 fn migration_name(prefix: &str) -> String {
+    prefixed_migration_name(prefix, DEFAULT_OUTBOX_MIGRATION_NAME)
+}
+
+fn prefixed_migration_name(prefix: &str, name: &str) -> String {
     if prefix == DEFAULT_OUTBOX_TABLE_PREFIX {
-        DEFAULT_OUTBOX_MIGRATION_NAME.to_owned()
+        name.to_owned()
     } else {
-        format!("{DEFAULT_OUTBOX_MIGRATION_NAME}__{prefix}")
+        format!("{name}__{prefix}")
     }
 }
 
@@ -364,6 +386,26 @@ mod tests {
         let tables = OutboxTables::default();
 
         assert_eq!(tables.migration_name(), DEFAULT_OUTBOX_MIGRATION_NAME);
+    }
+
+    #[test]
+    fn metrics_migration_and_index_follow_the_prefix() {
+        let default = OutboxTables::default();
+        assert_eq!(
+            default.metrics_migration_name(),
+            DEFAULT_METRICS_MIGRATION_NAME
+        );
+        assert_eq!(default.idx_dl_open(), "idx_toolkit_outbox_dl_open");
+
+        let custom = OutboxTables::new("mini_chat_outbox").unwrap();
+        assert_eq!(
+            custom.metrics_migration_name(),
+            "m002_toolkit_outbox_metrics_indexes__mini_chat_outbox"
+        );
+        assert_eq!(custom.idx_dl_open(), "idx_mini_chat_outbox_dl_open");
+        // Sorted by name, the runner applies it after the schema it indexes.
+        assert!(custom.migration_name() < custom.metrics_migration_name());
+        assert!(default.migration_name() < default.metrics_migration_name());
     }
 
     #[test]

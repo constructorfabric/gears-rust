@@ -29,6 +29,7 @@ make build                 # whole-project example server release binary
 make run                   # default example server
 make test                  # unit tests (workspace, all OS)
 make test-integration LANE=toolkit-db-sqlite  # integration — SQLite
+make test-integration LANE=toolkit-db-sqlite-no-otel  # integration — SQLite, without the outbox metrics
 make test-integration LANE=toolkit-db-pg  # integration — PostgreSQL
 make test-integration LANE=toolkit-db-pgq  # integration — PostgreSQL 19 SQL/PGQ (Docker)
 make test-integration LANE=toolkit-db-mysql  # integration — MySQL
@@ -163,6 +164,7 @@ behind the `integration` Cargo feature so that `cargo test --workspace` (without
 
 ```bash
 make test-integration LANE=toolkit-db-sqlite  # quick, no external services needed
+make test-integration LANE=toolkit-db-sqlite-no-otel  # the same without the `otel` feature
 make test-integration LANE=toolkit-db-pg      # requires Postgres
 make test-integration LANE=toolkit-db-pgq     # requires Docker; PostgreSQL 19 SQL/PGQ lane (testcontainers)
 make test-integration LANE=toolkit-db-mysql   # requires MySQL

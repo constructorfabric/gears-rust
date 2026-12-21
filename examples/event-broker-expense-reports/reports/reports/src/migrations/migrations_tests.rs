@@ -207,6 +207,7 @@ fn the_gear_lists_every_migration_in_runner_order() {
         owned(&[
             "m001_create_event_broker_producer_registrations",
             "m001_create_toolkit_outbox_schema",
+            "m002_toolkit_outbox_metrics_indexes",
             "m20261202_000001_reports",
             "m20261202_000002_worker_consumer_group",
             "m20261202_000003_consumer_offsets",
@@ -240,6 +241,7 @@ async fn migrating_creates_every_table_of_the_reports_database() {
     assert_eq!(
         catalog,
         vec![
+            entry("index", "idx_toolkit_outbox_dl_open"),
             entry("index", "idx_toolkit_outbox_dl_status_deadline"),
             entry("index", "idx_toolkit_outbox_dl_status_failed"),
             entry("index", "idx_toolkit_outbox_incoming_body_id"),
@@ -433,6 +435,7 @@ async fn migrating_twice_applies_nothing_the_second_time() {
     let names = owned(&[
         "m001_create_event_broker_producer_registrations",
         "m001_create_toolkit_outbox_schema",
+        "m002_toolkit_outbox_metrics_indexes",
         "m20261202_000001_reports",
         "m20261202_000002_worker_consumer_group",
         "m20261202_000003_consumer_offsets",
@@ -441,14 +444,14 @@ async fn migrating_twice_applies_nothing_the_second_time() {
     let first = database.migrate().await;
     assert_eq!(
         (first.applied, first.skipped, first.applied_names),
-        (5, 0, names.clone())
+        (6, 0, names.clone())
     );
     assert_eq!(database.history().await, names);
 
     let second = database.migrate().await;
     assert_eq!(
         (second.applied, second.skipped, second.applied_names),
-        (0, 5, Vec::<String>::new())
+        (0, 6, Vec::<String>::new())
     );
     assert_eq!(database.history().await, names);
 }

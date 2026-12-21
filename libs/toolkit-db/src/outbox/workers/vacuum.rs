@@ -50,8 +50,20 @@ impl CollectableTraces {
 pub struct VacuumReport {
     /// Number of partitions visited in this sweep.
     pub partitions_swept: usize,
-    /// Total outgoing + body rows deleted across all partitions.
+    /// Messages (outgoing rows, each with its body) deleted across all
+    /// partitions, also those of a partition that then failed to drain.
     pub rows_deleted: u64,
+    /// Partitions the sweep failed to drain. Logged and skipped, so they never
+    /// fail the pass; counted here for the worker-error metric.
+    pub drain_errors: u32,
+}
+
+/// The outgoing rows of one committed chunk. The chunk does not lock the rows it
+/// selects, so a parallel pass can select the same ones; only one deletes them.
+#[derive(Default)]
+struct Chunk {
+    selected: usize,
+    deleted: u64,
 }
 
 /// Standalone vacuum background task that garbage-collects processed
@@ -124,10 +136,17 @@ impl WorkerAction for VacuumTask {
                 break;
             }
             match self
-                .drain_partition(&self.db, &store, *partition_id, *snapshot_counter, cancel)
+                .drain_partition(
+                    &self.db,
+                    &store,
+                    *partition_id,
+                    *snapshot_counter,
+                    &mut total_deleted,
+                    cancel,
+                )
                 .await
             {
-                Ok(deleted) => total_deleted += deleted,
+                Ok(()) => {}
                 Err(e) => {
                     warn!(
                         partition_id,
@@ -157,6 +176,7 @@ impl WorkerAction for VacuumTask {
         let report = VacuumReport {
             partitions_swept: dirty.len(),
             rows_deleted: total_deleted,
+            drain_errors: errors,
         };
         Ok(Directive::Idle(report))
     }
@@ -164,18 +184,19 @@ impl WorkerAction for VacuumTask {
 
 impl VacuumTask {
     /// Drain a single partition and decrement its counter.
-    /// Returns the number of rows deleted. Extracted so the caller can catch
-    /// errors per-partition.
+    /// Adds each committed chunk to `deleted`, so an error later in the drain
+    /// does not lose the count. Extracted so the caller can catch errors
+    /// per-partition.
     async fn drain_partition(
         &self,
         db: &Db,
         store: &OutboxStore<'_>,
         partition_id: i64,
         snapshot_counter: i64,
+        deleted: &mut u64,
         cancel: &CancellationToken,
-    ) -> Result<u64, OutboxError> {
-        let deleted = self
-            .vacuum_partition(db, store, partition_id, cancel)
+    ) -> Result<(), OutboxError> {
+        self.vacuum_partition(db, store, partition_id, deleted, cancel)
             .await?;
 
         // Only decrement counter if vacuum completed without cancellation.
@@ -191,7 +212,7 @@ impl VacuumTask {
             .await?;
         }
 
-        Ok(deleted)
+        Ok(())
     }
 
     /// Collect all dirty partitions (counter > 0) via paginated cursor.
@@ -247,15 +268,16 @@ impl VacuumTask {
 
     /// Drain a single partition: read `processed_seq`, then delete all
     /// outgoing + body rows with `seq <= processed_seq` in bounded chunks
-    /// until `deleted < batch_size`.
-    /// Returns total rows deleted for this partition.
+    /// until a chunk is smaller than `batch_size`.
+    /// Adds the outgoing rows that each committed chunk deleted to `deleted`.
     async fn vacuum_partition(
         &self,
         db: &Db,
         store: &OutboxStore<'_>,
         partition_id: i64,
+        deleted: &mut u64,
         cancel: &CancellationToken,
-    ) -> Result<u64, OutboxError> {
+    ) -> Result<(), OutboxError> {
         // Read processed_seq (PK lookup, cheap).
         let row = {
             let conn = db.sea_internal();
@@ -268,7 +290,7 @@ impl VacuumTask {
         };
 
         let Some(row) = row else {
-            return Ok(0);
+            return Ok(());
         };
         let processed_seq: i64 = row.try_get_by_index(0).map_err(|e| {
             OutboxError::Database(sea_orm::DbErr::Custom(format!(
@@ -276,11 +298,10 @@ impl VacuumTask {
             )))
         })?;
         if processed_seq == 0 {
-            return Ok(0);
+            return Ok(());
         }
 
         let vacuum_sql = store.vacuum_cleanup();
-        let mut total_deleted: u64 = 0;
 
         // Delete in bounded chunks until drained.
         // The bulkhead holds the maintenance semaphore for the entire sweep.
@@ -289,7 +310,7 @@ impl VacuumTask {
                 break;
             }
 
-            let deleted = Self::delete_chunk(
+            let chunk = Self::delete_chunk(
                 db,
                 store,
                 vacuum_sql,
@@ -299,18 +320,19 @@ impl VacuumTask {
             )
             .await?;
 
-            total_deleted += deleted as u64;
+            *deleted += chunk.deleted;
 
-            if deleted < self.batch_size {
+            // Not `deleted`: a parallel pass can delete rows of a full chunk
+            // first, and there can still be more rows after it.
+            if chunk.selected < self.batch_size {
                 break; // Partition drained.
             }
         }
 
-        Ok(total_deleted)
+        Ok(())
     }
 
     /// Execute one bounded chunk of cleanup for a single partition.
-    /// Returns the number of outgoing rows deleted.
     async fn delete_chunk(
         db: &Db,
         store: &OutboxStore<'_>,
@@ -318,7 +340,7 @@ impl VacuumTask {
         partition_id: i64,
         processed_seq: i64,
         batch_limit: i64,
-    ) -> Result<usize, OutboxError> {
+    ) -> Result<Chunk, OutboxError> {
         let txn = db.begin_tx().await?;
 
         let limit = batch_limit;
@@ -333,7 +355,7 @@ impl VacuumTask {
 
         if rows.is_empty() {
             txn.rollback().await?;
-            return Ok(0);
+            return Ok(Chunk::default());
         }
 
         let mut outgoing_ids: Vec<i64> = Vec::with_capacity(rows.len());
@@ -348,19 +370,17 @@ impl VacuumTask {
             }
         }
 
-        let count = outgoing_ids.len();
-
         // DELETE outgoing rows by ID.
-        if !outgoing_ids.is_empty() {
-            let delete_sql = store.build_delete_outgoing_batch(outgoing_ids.len());
-            let values: Vec<sea_orm::Value> = outgoing_ids.iter().map(|&id| id.into()).collect();
-            txn.execute_raw(Statement::from_sql_and_values(
+        let delete_sql = store.build_delete_outgoing_batch(outgoing_ids.len());
+        let values: Vec<sea_orm::Value> = outgoing_ids.iter().map(|&id| id.into()).collect();
+        let deleted = txn
+            .execute_raw(Statement::from_sql_and_values(
                 store.backend(),
                 &delete_sql,
                 values,
             ))
-            .await?;
-        }
+            .await?
+            .rows_affected();
 
         // DELETE body rows by ID.
         if !body_ids.is_empty() {
@@ -375,7 +395,10 @@ impl VacuumTask {
         }
 
         txn.commit().await?;
-        Ok(count)
+        Ok(Chunk {
+            selected: outgoing_ids.len(),
+            deleted,
+        })
     }
 }
 
