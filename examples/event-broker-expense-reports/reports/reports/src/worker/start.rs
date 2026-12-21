@@ -323,7 +323,7 @@ impl RunningWorker {
     /// broker that accepts connections and never answers, each such request
     /// waits up to the broker client's 35 s request timeout
     /// (`gears/system/event-broker/event-broker-sdk/src/rest/client.rs:54-56`,
-    /// `:132`), and a slot can meet two in a row (a SEEK, then its LEAVE), so
+    /// `:139`), and a slot can meet two in a row (a SEEK, then its LEAVE), so
     /// the stop can outlast the gear's 30 s stop timeout.
     ///
     /// While the broker answers, the worker's whole stop, from the gear's

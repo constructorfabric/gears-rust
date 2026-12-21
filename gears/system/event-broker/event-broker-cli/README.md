@@ -314,7 +314,8 @@ refused before it is parsed, with exit 2: `cannot read the config file <path>
   is refused with exit 3: `no credential: <source> is larger than the 1 MiB cap`;
 - `identity`, the subject and tenant the run acts as, as ids or as the claim
   names to read the token's JWT payload with;
-- `allow-insecure-http`, below.
+- `allow-insecure-http`, below;
+- `tls`, the CA and client certificate the broker client uses, below.
 
 One context is selected: `--context NAME`, else `EVENTCTL_CONTEXT`, else the
 file's `current-context`. No context and no `--broker` is exit 2.
@@ -344,6 +345,36 @@ with exit 2 before any call, unless the selected context sets
 (`127.0.0.0/8`, `::1`) or the name `localhost`; no name is resolved, so any
 other name is remote. The same key covers the registry endpoint, which
 receives the caller's bearer too.
+
+## `tls`
+
+A broker that serves its API under a private CA, or that requires a client
+certificate (`tls.between_processes: native` with `client_auth: required`,
+see [ADR-0013](../../../../docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)),
+is reached with a `tls` block in the context:
+
+```yaml
+contexts:
+  prod:
+    broker: https://event-broker.gears.svc:8443
+    tls:
+      ca: ca.crt                # PEM trust bundle; the WebPKI roots without it
+      certificate: client.crt   # PEM client chain, leaf first
+      private-key: client.key   # PEM key of the leaf
+```
+
+The block needs a `ca`, a `certificate` with its `private-key`, or both; half
+an identity is exit 2. Relative paths are joined to the config file's
+directory. The block applies to the broker whichever source names it
+(`--broker`, `EVENTCTL_BROKER` or the context), and only to the broker: the
+registry client keeps its own defaults.
+
+With a `tls` block the broker URL must be `https`, loopback included: an
+`http` URL is exit 2, `context <name> sets tls, so the broker must be an https
+URL, not <url>`, before any call. A file that cannot be read, or a key that
+does not match its certificate, is exit 2, `context <name>: tls: <reason>`,
+naming the file and never its contents. The client follows no redirect under a
+`tls` block, and the files are read once per client; a run does not watch them.
 
 ## Output and errors
 

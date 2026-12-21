@@ -7,7 +7,8 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use event_broker_sdk::EventBrokerError;
-use event_broker_sdk::rest::RestBroker;
+use event_broker_sdk::rest::{RestBroker, RestTls};
+use toolkit_security::tls::{TlsBundle, TlsBundleSpec};
 use url::{Host, Position, Url};
 
 use crate::exit::{BrokerFailure, StderrLine};
@@ -41,13 +42,21 @@ impl fmt::Debug for RawBrokerUrl {
     }
 }
 
+/// The name the CLI's TLS bundle carries in messages.
+pub const TLS_BUNDLE: &str = "eventctl";
+
 /// The broker's base URL: always an absolute `http` or `https` URL with a
-/// host.
+/// host, and the TLS bundle its client uses, when the selected context sets
+/// one.
 #[derive(Clone, PartialEq, Eq)]
-pub struct BrokerEndpoint(Url);
+pub struct BrokerEndpoint {
+    url: Url,
+    tls: Option<TlsBundleSpec>,
+}
 
 impl BrokerEndpoint {
-    /// An endpoint at `url` (for example `http://127.0.0.1:8080`).
+    /// An endpoint at `url` (for example `http://127.0.0.1:8080`), with the
+    /// `toolkit-http` TLS defaults.
     ///
     /// # Errors
     ///
@@ -57,15 +66,35 @@ impl BrokerEndpoint {
     pub fn parse(url: &str) -> Result<Self, BrokerUrlError> {
         let url = Url::parse(url)?;
         match url.scheme() {
-            "http" | "https" => Ok(Self(url)),
+            "http" | "https" => Ok(Self { url, tls: None }),
             _ => Err(BrokerUrlError::NotHttp),
         }
+    }
+
+    /// This endpoint reached under `tls`: over `https` only, verified against
+    /// the bundle's `ca` (the `WebPKI` roots without one), presenting its
+    /// certificate when it has one. `None` keeps the defaults.
+    #[must_use]
+    pub fn with_tls(self, tls: Option<TlsBundleSpec>) -> Self {
+        Self { tls, ..self }
+    }
+
+    /// The TLS bundle the client uses, when one is set.
+    #[must_use]
+    pub const fn tls(&self) -> Option<&TlsBundleSpec> {
+        self.tls.as_ref()
+    }
+
+    /// Whether the scheme is `https`.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.url.scheme() == "https"
     }
 
     /// The base URL.
     #[must_use]
     pub fn url(&self) -> &str {
-        self.0.as_str()
+        self.url.as_str()
     }
 
     /// Whether the CLI refuses to send a credential to this endpoint: a
@@ -75,10 +104,10 @@ impl BrokerEndpoint {
     /// name counts as remote.
     #[must_use]
     pub fn refuses_credential(&self, allow_insecure_http: bool) -> bool {
-        if allow_insecure_http || self.0.scheme() != "http" {
+        if allow_insecure_http || self.url.scheme() != "http" {
             return false;
         }
-        !Self::is_loopback(self.0.host().as_ref())
+        !Self::is_loopback(self.url.host().as_ref())
     }
 
     /// Whether `host` is a loopback address or the name `localhost`.
@@ -91,14 +120,22 @@ impl BrokerEndpoint {
         }
     }
 
-    /// A REST client for this broker. Wire logging stays off: it prints
-    /// request and response bodies.
+    /// A REST client for this broker, under the endpoint's TLS bundle when it
+    /// has one. Wire logging stays off: it prints request and response bodies.
     ///
     /// # Errors
     ///
-    /// [`EventBrokerError::Transport`] if the HTTP client cannot be built.
+    /// [`EventBrokerError::Transport`] if the bundle's files cannot be loaded,
+    /// the bundle refuses the URL (plaintext `http`) or the HTTP client cannot
+    /// be built.
     pub fn connect(&self) -> Result<RestBroker, EventBrokerError> {
-        RestBroker::new(self.url())
+        let broker = RestBroker::new(self.url())?;
+        let Some(spec) = &self.tls else {
+            return Ok(broker);
+        };
+        let bundle = TlsBundle::load(TLS_BUNDLE, spec.clone())
+            .map_err(|error| EventBrokerError::Transport(format!("tls: {error}")))?;
+        broker.with_tls(RestTls::bundle(bundle))
     }
 }
 
@@ -108,7 +145,7 @@ impl BrokerEndpoint {
 // been pasted into: `http://<redacted>@127.0.0.1:8080/`.
 impl fmt::Display for BrokerEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let url = &self.0;
+        let url = &self.url;
         let userinfo = if url[Position::BeforeUsername..Position::AfterPassword].is_empty() {
             ""
         } else {
@@ -156,7 +193,7 @@ impl CallLog {
     /// A log for the calls to `endpoint`, written when `on`.
     #[must_use]
     pub fn new(on: bool, endpoint: &BrokerEndpoint) -> Self {
-        let url = &endpoint.0;
+        let url = &endpoint.url;
         let host = url.host_str().unwrap_or_default();
         // http and https always have a known default port.
         let port = url.port_or_known_default().unwrap_or_default();

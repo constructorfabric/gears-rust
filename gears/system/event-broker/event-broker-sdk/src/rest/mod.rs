@@ -6,6 +6,8 @@
 
 mod client;
 mod stream;
+mod tls;
 mod wire;
 
 pub use client::{RestBroker, StreamTransport};
+pub use tls::RestTls;

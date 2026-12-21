@@ -31,7 +31,7 @@ use super::{TenantWatch, WorkerReadiness, WorkerWiringError};
 /// milliseconds while the broker answers, and up to the broker client's 35 s
 /// request timeout per request while it accepts connections and never
 /// answers (`gears/system/event-broker/event-broker-sdk/src/rest/client.rs:54-56`,
-/// `:132`). The next start follows the end of the stop after the backoff
+/// `:139`). The next start follows the end of the stop after the backoff
 /// (1 s, doubling up to 30 s), so it comes at most 20 s, plus the stop, plus
 /// 30 s after the last start.
 const JOIN_BOUND: Duration = Duration::from_secs(20);
