@@ -32,6 +32,7 @@ pub(crate) const RECORD_RESOURCE: ResourceType =
 
 pub(crate) mod actions {
     pub const SEND: &str = "send";
+    pub const FORGET: &str = "forget";
 }
 
 /// The longest a record takes from the read of its subject's settings to the

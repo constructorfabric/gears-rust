@@ -2,7 +2,7 @@ use serde_json::json;
 
 use super::candidates::{gate, signal};
 use super::test_data::{SUBJECT, TENANT, catalog, origin};
-use crate::domain::plan::{Change, NodeKey, Plan, Property, Step};
+use crate::domain::plan::{Change, Forgetting, NodeKey, Plan, Property, Step};
 use crate::domain::profile::Candidate;
 
 fn adding(kind: &str, key: &NodeKey, owner: Option<&NodeKey>, value: serde_json::Value) -> Step {
@@ -22,6 +22,8 @@ fn plan(steps: Vec<Step>) -> Plan {
         tenant_id: TENANT,
         subject_id: SUBJECT,
         origin: origin(),
+        restated: Vec::new(),
+        forgetting: Forgetting::default(),
         profile_version: Some(7),
         steps,
         candidates: None,

@@ -55,6 +55,19 @@ pub fn for_rest(e: DomainError) -> CanonicalError {
     }
 }
 
+/// The REST answer for a domain error on the record forget route: a list of records out of bounds is 422 about the
+/// records, as a refused record is. The rest is mapped as everywhere else.
+#[must_use]
+pub fn for_record_forget(e: DomainError) -> CanonicalError {
+    match e {
+        DomainError::InvalidValue { field, rule } => RecordError::invalid_argument()
+            .with_field_violation(field, rule, "invalid_value")
+            .with_override(Http::status_code(422))
+            .create(),
+        other => for_rest(other),
+    }
+}
+
 /// Logs a subject settings read or write the caller's policy scope leaves out,
 /// with its ids as fields and an event of its own, so it is not taken for a
 /// policy denial. The ids stay out of the answer.

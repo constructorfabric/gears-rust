@@ -16,7 +16,7 @@ use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
 use super::error::DomainError;
-use super::plan::{Change, NodeKey, Origin, Plan, Step};
+use super::plan::{Change, Forgetting, NodeKey, Origin, Plan, Step};
 use super::planner::processing::{PlanWriter, ProcessingContexts, Written};
 use super::profile::{owned_by, owners};
 use super::profile_read::{StoredFact, read_failure};
@@ -421,6 +421,8 @@ pub(crate) fn removals(
         tenant_id: key.tenant_id,
         subject_id: key.subject_id,
         origin,
+        restated: Vec::new(),
+        forgetting: Forgetting::default(),
         profile_version: version,
         steps: facts
             .iter()

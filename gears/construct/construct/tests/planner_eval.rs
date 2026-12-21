@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use construct::config::AdmissionConfig;
 use construct::domain::admission::meets_floor;
-use construct::domain::plan::{Change, NodeKey, Plan, Step};
+use construct::domain::plan::{Change, Forgetting, NodeKey, Plan, Step};
 use construct::domain::planner::agent::{Planner, PlannerCaps};
 use construct::domain::planner::catalog::Catalog;
 use construct::domain::profile::{Fact, Profile};
@@ -1385,6 +1385,8 @@ fn canned_plan(changes: Vec<(&str, Change)>) -> Plan {
         tenant_id: TENANT,
         subject_id: SUBJECT,
         origin: construct::domain::plan::Origin::Retention,
+        restated: Vec::new(),
+        forgetting: Forgetting::default(),
         profile_version: Some(1),
         steps: changes
             .into_iter()

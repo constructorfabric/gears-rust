@@ -94,6 +94,9 @@ pub struct PlanDraft<'a> {
     only_adds: bool,
     pub(super) version: Option<u64>,
     pub(super) steps: Vec<DraftStep>,
+    /// The stored nodes a refused call named again, in the order first named: the plan adds its record to their
+    /// sources.
+    pub(super) restated: Vec<NodeKey>,
 }
 
 impl<'a> PlanDraft<'a> {
@@ -112,6 +115,7 @@ impl<'a> PlanDraft<'a> {
             only_adds: false,
             version: profile.version,
             steps: Vec::new(),
+            restated: Vec::new(),
         }
     }
 
@@ -209,7 +213,8 @@ impl<'a> PlanDraft<'a> {
     ///
     /// # Errors
     ///
-    /// [`ToolRefusal`] when the call breaks a rule; the draft does not change.
+    /// [`ToolRefusal`] when the call breaks a rule; the draft takes no step. A call refused because a stored node
+    /// already holds what it states names that node again, and the draft remembers it in `restated`.
     ///
     /// @cpt-dod:cpt-cf-construct-dod-planner-tools:p1
     pub fn apply(&mut self, call: &ToolCall) -> Result<String, ToolRefusal> {
@@ -243,6 +248,7 @@ impl<'a> PlanDraft<'a> {
         let category = spec.category;
         let owner = self.owner_for(category, owner)?;
         if let Some(number) = self.held_number(category, &value, owner.as_ref(), None) {
+            self.restate(number, &value);
             return Err(ToolRefusal::AlreadyExists { kind, number });
         }
         if let Some(number) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -431,10 +437,12 @@ impl<'a> PlanDraft<'a> {
                 reason,
             })?;
         if fact.value == value {
+            self.restate(number, &value);
             return Err(ToolRefusal::AlreadyHeld { number });
         }
         let owner = fact.owner.clone().map(NodeRef::Stored);
         if let Some(held) = self.held_number(category, &value, owner.as_ref(), Some(number)) {
+            self.restate(held, &value);
             return Err(ToolRefusal::AlreadyHeld { number: held });
         }
         if let Some(held) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -528,6 +536,15 @@ impl<'a> PlanDraft<'a> {
             return Err(ToolRefusal::NumberUsed(number));
         }
         Ok(index)
+    }
+
+    /// Remembers that a call named the stored node on line `number` again, when the node holds everything the call
+    /// stated.
+    fn restate(&mut self, number: usize, stated: &Value) {
+        let fact = &self.nodes[number - 1];
+        if holds_all(&fact.value, stated) && !self.restated.contains(&fact.node_key) {
+            self.restated.push(fact.node_key.clone());
+        }
     }
 
     fn untouched(&self) -> impl Iterator<Item = (usize, &Fact)> {
@@ -644,6 +661,18 @@ fn same_value(stored: &Value, new: &Value) -> bool {
         (Value::String(stored), Value::String(new)) => comparable(stored) == comparable(new),
         _ => stored == new,
     }
+}
+
+/// Whether `held` holds every field of `stated`, each the same by [`same_value`].
+fn holds_all(held: &Value, stated: &Value) -> bool {
+    stated.as_object().map_or_else(
+        || same_value(held, stated),
+        |fields| {
+            fields
+                .iter()
+                .all(|(name, value)| held.get(name).is_some_and(|held| same_value(held, value)))
+        },
+    )
 }
 
 fn comparable(text: &str) -> String {

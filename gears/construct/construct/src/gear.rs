@@ -20,8 +20,8 @@ use graph_storage_sdk::GraphStorageClientV1;
 
 use crate::api::rest::routes;
 use crate::api::rest::types::{
-    ConcreteAdminFacts, ConcreteErasure, ConcreteIntake, ConcreteProfile, ConcreteReviewQueue,
-    ConcreteSchema, ConcreteSettings, ConcreteSubjectControl,
+    ConcreteAdminFacts, ConcreteErasure, ConcreteIntake, ConcreteProfile, ConcreteRecordForget,
+    ConcreteReviewQueue, ConcreteSchema, ConcreteSettings, ConcreteSubjectControl,
 };
 use crate::config::ConstructConfig;
 use crate::domain::local_client::LocalClient;
@@ -63,6 +63,7 @@ pub struct ConstructGear {
     admin_facts: OnceLock<Arc<ConcreteAdminFacts>>,
     manage: OnceLock<Arc<ManageFacts>>,
     erasure: OnceLock<Arc<ConcreteErasure>>,
+    record_forget: OnceLock<Arc<ConcreteRecordForget>>,
     /// The processing worker, until `start` takes it.
     worker: Mutex<Option<Worker>>,
     running: Mutex<Option<Running>>,
@@ -103,6 +104,7 @@ impl Default for ConstructGear {
             admin_facts: OnceLock::new(),
             manage: OnceLock::new(),
             erasure: OnceLock::new(),
+            record_forget: OnceLock::new(),
             worker: Mutex::new(None),
             running: Mutex::new(None),
             deletion: Mutex::new(None),
@@ -213,6 +215,9 @@ impl Gear for ConstructGear {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
         self.erasure
             .set(pipeline.erasure)
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        self.record_forget
+            .set(pipeline.record_forget)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
         *self.worker.lock() = pipeline.worker;
         // @cpt-begin:cpt-cf-construct-algo-erasure-wire:p1:inst-wire-tasks
@@ -330,6 +335,12 @@ impl ConstructGear {
         let router = routes::register_admin_facts_routes(router, openapi, admin_facts);
         let router = routes::register_manage_route(router, openapi, manage);
         let router = routes::register_erasure_routes(router, openapi, erasure);
+        let record_forget = self
+            .record_forget
+            .get()
+            .map(Arc::clone)
+            .ok_or_else(|| anyhow::anyhow!("Record forget not initialized"))?;
+        let router = routes::register_record_forget_route(router, openapi, record_forget);
         info!("Construct gear: REST routes registered");
         Ok(router)
         // @cpt-end:cpt-cf-construct-algo-gear-foundation-start-gear:p1:inst-start-rest
