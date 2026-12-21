@@ -306,19 +306,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install actionlint
-        run: |
-          set -euo pipefail
-          ver=1.7.12
-          tarball="actionlint_${ver}_linux_amd64.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/$tarball" "https://github.com/rhysd/actionlint/releases/download/v${ver}/${tarball}"
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/$tarball" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/actionlint"
-          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/actionlint" actionlint
-          echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
-
+      # Same flags as `make check-workflows` in gears-rust.mk (the local entry point); keep them in sync.
       - name: Lint GitHub Actions workflows
-        run: make check-workflows
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        with:
+          args: -shellcheck= -pyflakes=
 
       - name: Validate gear naming conventions
         run: python3 tools/scripts/validate_gear_names.py

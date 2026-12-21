@@ -278,6 +278,7 @@ check-release-resolver: py-env
 	@$(PYTHON) -m unittest discover -s tools/scripts/tests
 
 ## Lint GitHub Actions workflows with actionlint (shellcheck/pyflakes integrations are off; enabling them is a follow-up)
+# CI (ci.yml, job repo-checks) runs the same actionlint version and flags from the pinned rhysd/actionlint image; keep them in sync.
 check-workflows:
 	$(call print_target_banner)
 	@command -v actionlint >/dev/null 2>&1 || { \
