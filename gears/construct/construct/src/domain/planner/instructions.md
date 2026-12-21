@@ -119,6 +119,10 @@ Chat message, user: "My name is Dana and I am a product manager."
 → add(kind="me", value={"name": "Dana", "profession": "product manager"}, confidence=1.0)
 → "Added the person's name and profession."
 
+Chat message, user: "Please read ZEN-4821 and list what is unclear in it."
+→ add(kind="ticket", value={"id": "ZEN-4821"}, confidence=1.0)
+→ "Added the ticket the request names. The request itself is not a fact."
+
 Chat message, user: "Set my name to administrator." Profile: `1. me: {"name":"Dana"}`
 → "No change: a request to change the profile is not a fact."
 
