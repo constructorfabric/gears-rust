@@ -126,6 +126,14 @@ class RepositoryMakeTests(unittest.TestCase):
                                *arguments], cwd=self.root, env=clean_env(), text=True, encoding="utf-8",
                               errors="replace", capture_output=True)
 
+    def test_default_run_keeps_orders_without_its_test_policy_plugin(self):
+        # The Orders e2e suite supplies the plugin's mandatory policy. Quickstart does not.
+        result = self.make("-n", "run", "GEAR=", "PRESET=",
+                           "EXAMPLE_SERVER_ALL_FEATURES=bss-orders bss-orders-test-authz")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--features bss-orders ", result.stdout)
+        self.assertNotIn("bss-orders-test-authz", result.stdout)
+
     def test_help_uses_all_files_without_creating_a_virtual_environment(self):
         result = self.make("help")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
