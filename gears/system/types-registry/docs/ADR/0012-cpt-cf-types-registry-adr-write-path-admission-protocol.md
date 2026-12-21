@@ -134,7 +134,7 @@ A new registration request has exactly one successful acceptance result: `202 Ac
 
 A synchronous `200 OK / unchanged` acceptance for an all-equal batch is not offered either — see *Sub-choices within the selected option*, below.
 
-An all-equal batch is reachable: content identical to what was just read satisfies `match_resource_version(v)` without another writer. It is a redundant submission, not a race the server must resolve.
+An all-equal batch can satisfy `match_resource_version(v)` without a concurrent write. With publisher ordering enabled, platform publishers submit equal content to confirm the publisher stamp.
 
 The preconditions rule out the raced form:
 
@@ -146,7 +146,7 @@ The preconditions rule out the raced form:
   content write advances an active entity's version, even if that write
   makes the content equal. A tombstone instead yields `entity_deleted`.
 
-`unchanged` is therefore a **guarantee** rather than an acceptance path: a redundant submission creates no revision and no `resource_version` increment. The operation's per-candidate result records that outcome.
+The worker records `unchanged` as a per-candidate result. It guarantees that the update creates no revision and leaves `resource_version` intact, even when it advances the publisher stamp.
 
 The acceptance transaction stores the operation and its candidates and enqueues the operation UUID through the ToolKit transactional outbox. Request identity and workflow state are one record. A separate request record would exist only to hold a synchronous no-op receipt, and with no such path there is no request without an operation. The operation carries the scoped `Idempotency-Key`, its fingerprint, the plane, and the principal. The outbox owns leases, retry, duplicate delivery, and dead letters; the operation owns client-visible progress. A worker performs checks outside a long transaction and commits bounded admission units in short transactions.
 
@@ -244,7 +244,7 @@ Each exact candidate GTS Identifier has one result with status `pending`, `runni
 
 * deletion is a lifecycle transition with no redundant branch;
 * creation declares `must_not_exist`, which fails once the entity exists;
-* only a candidate carrying the `resource_version` it read can be proved redundant.
+* only an update matching the current `resource_version` can confirm equal content.
 
 The database enforces the first two restrictions.
 
@@ -313,14 +313,18 @@ On startup, a domain or platform gear:
 
 1. batch-reads the current snapshots for its desired exact GTS Identifiers;
 2. compares canonical authored content locally;
-3. skips the POST when every desired definition is already current;
-4. submits only missing or differing candidates with preconditions derived from the read;
-5. polls the operation and gates its own readiness on the required per-candidate outcomes;
+3. before publisher ordering, skips equal definitions and omits the POST when nothing remains;
+4. submits candidates with preconditions derived from the read, including equal definitions for platform publication once publisher ordering is enabled;
+5. polls the operation and checks every item outcome, including any blocked dependents, before declaring readiness;
 6. performs a fresh read and a new reconciliation cycle after a precondition failure or a dependency-not-yet-registered failure.
 
-Types Registry becomes ready when its own storage and workers are ready. It does not know how many registrants exist, wait for a staged set, or coordinate readiness across gears.
+A lower publisher version fails the item with `superseded` and leaves the newer publication intact. A fresh read confirming that the entity remains `ACTIVE` satisfies the startup requirement with a warning. A deleted, missing or unverified entity cannot satisfy it.
 
-The SDK provides this workflow as a convenience helper while retaining lower-level batch-get, submit, and get-operation methods. A helper invocation generates one key and reuses it across transport retries and polling. Crash-resumable callers may persist and supply the key.
+For both inline registry seeds and application manifests, verify every `superseded` identifier without the cache before deciding whether to stop. If a superseded dependency blocked another candidate, preserve the candidate’s original `blocked_by_dependency` result. Reconcile only the blocked candidates in dependency order, using fresh preconditions and a new idempotency key per submission. Omit verified dependencies so the worker uses their committed versions. Each dependent must independently pass the same startup checks within the original deadline.
+
+Types Registry becomes ready when its own storage, workers and seeds are ready. It does not know how many registrants exist, wait for a staged set, or coordinate readiness across gears.
+
+The SDK provides this workflow as a convenience helper while retaining lower-level batch-get, submit, and get-operation methods. The helper generates a new idempotency key for each new batch submission, reuses it for retries of that submission and polls the accepted operation by UUID. Callers that need to resume after a crash can persist their own key and use the lower-level methods.
 
 ### Control-plane records are registry entities with built-in validators
 
@@ -331,13 +335,13 @@ Types Registry provides a closed in-process validator for these platform-defined
 ### Consequences
 
 * Real registration work always costs at least acceptance plus operation polling; the SDK hides that loop for callers that want a terminal result.
-* Every accepted POST costs an operation, its candidate rows, an outbox message, and a poll. The startup helper avoids the POST entirely, so no correct path pays this.
+* Every accepted POST costs an operation, its candidate rows, an outbox message, and a poll. Before publisher ordering, the startup helper skips the POST when all definitions match. With ordering enabled, platform reconciliation pays this cost even for equal definitions to confirm the publisher stamp.
 * Request identity needs no storage of its own: the operation is the receipt, so replay and conflict semantics cost one unique constraint rather than a second table and a second insert per write.
 * The content-equality rule is implemented once, in the worker, instead of also as a whole-batch predicate under a row lock in the request handler.
 * Clients distinguish request retry from a new reconciliation attempt. Reusing a completed key does not ask the server to compare against today's state.
 * Every update candidate carries an explicit resource version, and every create candidate explicitly requires absence.
 * Batch outcomes are deterministic with respect to dependency units, but a mixed success/failure result is valid.
-* Types Registry leaves the platform startup critical path; each registrant owns its retry and readiness.
+* Types Registry never waits for registrants. The runtime coordinates publication retries for its application group before initialization.
 * The worker must be safe under outbox redelivery and lease expiry.
 
 ### Confirmation
@@ -345,7 +349,7 @@ Types Registry provides a closed in-process validator for these platform-defined
 This decision is confirmed when:
 
 * every accepted request returns `202` with an operation UUID without waiting for admission, and no successful acceptance has any other shape;
-* an all-equal request is accepted as an ordinary operation whose candidates all terminate `unchanged`, and no storage path produces a request record without an operation;
+* an all-equal update batch is accepted as an ordinary operation. Each candidate that passes all admission checks, including publisher ordering when enabled, terminates `unchanged`. No storage path produces a request record without an operation;
 * a matching key replay returns the same operation even after another request changes current state;
 * the same scoped key with another fingerprint is rejected;
 * two callers on different planes may use the same key value without collision, and so may two principals in one tenant;
@@ -368,8 +372,9 @@ This decision is confirmed when:
 * cycles in the combined `$ref` and derivation graph are refused, both within one batch and by a revision that would close a cycle across operations;
 * concurrent first-family admission leaves exactly one owner;
 * the retention sweep removes a terminal operation exactly when no revision reaches any of its items, which is exercised on a successful deletion and a successful dry run — both of which carry `succeeded` items and no revision — as well as on an operation in which nothing succeeded;
-* a gear with current definitions performs only the batch read and reports `UpToDate`;
-* a gear with stale definitions submits a conditional batch, polls it, and gates only its own readiness;
+* before publisher ordering, a gear with current definitions performs only the batch read and reports `UpToDate`;
+* with publisher ordering, equal content is submitted for stamp confirmation. Each superseded entity requires a fresh read confirming it is active. For both seeds and manifests, a dependent blocked by that entity must pass a separate reconciliation before startup. The original outcomes remain unchanged;
+* a gear with stale definitions submits a conditional batch and polls for the outcomes used by application preparation;
 * Types Registry reaches ready state before any domain gear registers definitions;
 * tenant-scoped control-plane registration is rejected and Source Claim invariants are enforced without P2 hooks;
 * a dry run of each mutation kind reports the same per-candidate statuses and diagnostics as the real operation while leaving every entity, revision, current pointer, resource version, and lifecycle status untouched, and returns no revision and no resulting resource version for a candidate that would have committed;
@@ -397,15 +402,14 @@ This decision is confirmed when:
 * Good, because a redundant raw POST terminates in one round trip.
 * Bad, because strict replay of the no-op requires a separate durable receipt, and therefore a second table holding the optional half of a one-to-one relation.
 * Bad, because the whole-batch equality predicate duplicates, under a row lock in the request handler, a rule the worker already applies per candidate.
-* Bad, because the state it optimizes is reached only by a caller that reconciled and submitted anyway, and such a caller would not have sent the request.
+* Bad, because content equality alone cannot establish whether a platform publisher may advance the stamp or must receive `superseded`.
 
 ### Always asynchronous with no synchronous no-op path
 
 * Good, because no successful acceptance has a second shape, so the response depends on nothing at all.
 * Good, because request identity and workflow state collapse into one record, sparing a table, a foreign key, an insert per write, and a `disposition` discriminator.
 * Good, because the content-equality rule has exactly one implementation and no row-locked snapshot read remains on the acceptance path.
-* Bad, because a redundant submission now costs an operation, its rows, an outbox message, and a poll.
-* Bad, because `unchanged` appears in both vocabularies while being unreachable for a correct caller, which reads as dead vocabulary until explained.
+* Bad, because even a batch that only confirms publisher stamps costs an operation, its rows, an outbox message, and a poll.
 
 ### All-or-nothing batch
 
@@ -427,7 +431,7 @@ This decision is confirmed when:
 
 Alternatives considered while shaping the option above, recorded here rather than in *Decision Outcome*, which states what was chosen.
 
-A synchronous `200 OK / unchanged` acceptance for an all-equal batch is not offered either, and the reason is not economy of response shapes. The state such a path would optimize is reached only by a caller that read current state, compared it, found equality, and submitted anyway — which is a caller defect rather than a workflow, since a caller that reconciled sends no POST at all. The optimization belongs there, where it costs nothing, and §Startup places it there.
+A synchronous `200 OK / unchanged` shortcut would bypass the worker's admission checks. Before publisher ordering, startup reconciliation can skip an all-equal batch locally. With ordering enabled, even identical content can advance the publisher stamp or fail as `superseded`. The worker decides each outcome under the write-order claim.
 
 It is a mode rather than a separate validation operation for one reason. A separate operation is a second implementation of the ordered check sequence, and the two drift; a drifted check that passes before deployment and fails at admission is the exact failure a pre-deployment gate exists to prevent. As a mode it is the same code path with the commit suppressed, so drift is not merely discouraged but unrepresentable. It is consequently orthogonal to `kind` rather than three further values in it.
 
@@ -439,7 +443,7 @@ It is a mode rather than a separate validation operation for one reason. A separ
 
 Per-candidate outcomes keep “some candidates were rejected” distinct from “the worker gave up,” which a merged operation outcome would obscure.
 
-The governing rule is: **status distinguishes effects; reason distinguishes causes**. `succeeded` changed the entity, through a revision or a lifecycle transition. `unchanged` proved the submission redundant and changed nothing. All failed ways of producing nothing differ only by reason.
+Outside Dry Run, `succeeded` records a revision or a lifecycle transition. `unchanged` confirms equal authored content and may advance only the publisher stamp. A `failed` item changes nothing and carries the reason.
 
 ## More Information
 

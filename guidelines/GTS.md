@@ -137,10 +137,10 @@ gts.<vendor>.<package>.<namespace>.<type>.v<MAJOR>[.<MINOR>]~
 
 Gears use `cf` as the vendor name, as it's a part of the Constructor Fabric Foundation.
 
-Gears have several predifined packages - 'core', 'genai', 'example', etc
+Gear packages include `toolkit`, `core`, `genai` and `example`.
 
 ```text
-gts.cf.core.toolkit.plugin.v1~    -- base plugin schema
+gts.cf.toolkit.plugins.plugin.v1~ -- base plugin schema
 gts.cf.core.oagw.upstream.v1~    -- OAGW upstream resource type
 gts.cf.core.oagw.auth_plugin.v1~ -- OAGW auth plugin type
 gts.cf.genai.model.provider.v1~  -- AI model provider base type
@@ -162,10 +162,10 @@ Gears examples:
 
 ```text
 -- Tenant resolver plugin (derives from base plugin)
-gts.cf.core.toolkit.plugin.v1~cf.core.tenant_resolver.plugin.v1~
+gts.cf.toolkit.plugins.plugin.v1~cf.core.tenant_resolver.plugin.v1~
 
 -- CredStore plugin
-gts.cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~
+gts.cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v1~
 
 -- Azure AI Studio provider (third-party vendor extending Gears base)
 gts.cf.genai.model.provider.v1~msft.azure._.ai_studio.v1~
@@ -256,7 +256,8 @@ A **domain-level grouping** — a bounded context, service, or application area.
 
 | Package | Meaning |
 |---------|---------|
-| `core` | Core platform services (toolkit, OAGW, events, resource groups) |
+| `toolkit` | ToolKit contracts (plugins, authorization permissions) |
+| `core` | Core platform services (OAGW, events, resource groups) |
 | `genai` | Generative AI subsystem (model registry, LLM gateway) |
 | `bss` | Business support (billing, licensing, usage) |
 
@@ -288,7 +289,7 @@ gts.cf.bss.billing.invoice.v1~        -- namespace: billing
 When namespace is irrelevant, use `_`:
 
 ```text
-gts.cf.core.toolkit.plugin.v1~cf.core._.admin.v1
+gts.cf.toolkit.plugins.plugin.v1~cf.core._.admin.v1
 gts.cf.em.event.type.v1~cf.idp._.tenant_created.v1~
 ```
 
@@ -325,7 +326,7 @@ Prefer **major-only versioning** for simplicity. Use **minor versions** when you
 | Concept | Ends with `~` | Purpose | Example |
 |---------|:---:|---------|---------|
 | **Type (Schema)** | Yes | Defines structure, validation rules, reusable contracts | `gts.cf.core.oagw.auth_plugin.v1~` |
-| **Derived Type** | Yes | Specializes a base type for a vendor or context | `gts.cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~` |
+| **Derived Type** | Yes | Specializes a base type for a vendor or context | `gts.cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v1~` |
 | **Well-Known Instance** | No | Canonical named value shared across systems | `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.apikey.v1` |
 | **Anonymous Instance** | N/A | Runtime object with UUID `id` and separate `type` | `id: UUID`, `type: "gts.cf.core.events.type.v1~..."` |
 
@@ -512,11 +513,11 @@ Gears generate GTS type schemas from Rust structs using the `#[struct_to_gts_sch
 use toolkit_gts::gts_id;
 
 // Suffix without "gts." prefix — the macro adds it
-const TYPE_ID: &str = gts_id!("cf.core.toolkit.plugin.v1~");
-// Expands to: "gts.cf.core.toolkit.plugin.v1~"
+const TYPE_ID: &str = gts_id!("cf.toolkit.plugins.plugin.v1~");
+// Expands to: "gts.cf.toolkit.plugins.plugin.v1~"
 
 // Already-prefixed literals are passed through unchanged
-const ALSO_OK: &str = gts_id!("gts.cf.core.toolkit.plugin.v1~");
+const ALSO_OK: &str = gts_id!("gts.cf.toolkit.plugins.plugin.v1~");
 
 // URI form for $id / $ref in JSON schemas and RFC 9457 type URIs
 use toolkit_gts::gts_uri;
@@ -537,7 +538,7 @@ use toolkit_gts::gts_type_schema;
 #[gts_type_schema(
     dir_path = "schemas",
     base = true,
-    type_id = gts_id!("cf.core.toolkit.plugin.v1~"),
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~"),
     description = "Base toolkit plugin schema",
     properties = "id,vendor,priority,properties"
 )]
@@ -567,7 +568,7 @@ use toolkit_gts::PluginV1;
 #[gts_type_schema(
     dir_path = "schemas",
     base = PluginV1,
-    type_id = gts_id!("cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~"),
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v1~"),
     description = "CredStore plugin specification",
     properties = ""
 )]
@@ -887,12 +888,12 @@ With `GTS_ID_PREFIX=acme.`, the macros expand as follows:
 use toolkit_gts::gts_id;
 
 // Suffix written without prefix — the macro prepends the configured prefix
-const TYPE_ID: &str = gts_id!("cf.core.toolkit.plugin.v1~");
-// Expands to: "acme.cf.core.toolkit.plugin.v1~" (instead of "gts.cf.core.toolkit.plugin.v1~")
+const TYPE_ID: &str = gts_id!("cf.toolkit.plugins.plugin.v1~");
+// Expands to: "acme.cf.toolkit.plugins.plugin.v1~" (instead of "gts.cf.toolkit.plugins.plugin.v1~")
 
 // Already-prefixed literals are detected and passed through unchanged
-const ALSO_OK: &str = gts_id!("acme.cf.core.toolkit.plugin.v1~");
-// Expands to: "acme.cf.core.toolkit.plugin.v1~" (no doubling)
+const ALSO_OK: &str = gts_id!("acme.cf.toolkit.plugins.plugin.v1~");
+// Expands to: "acme.cf.toolkit.plugins.plugin.v1~" (no doubling)
 ```
 
 #### Prefix validation rules
@@ -922,7 +923,7 @@ The prefix is validated at compile time — an invalid value fails the build wit
 #### What you need to do
 
 - **Always write GTS identifiers via `gts_id!("suffix")`** — never hardcode the `gts.` prefix in string literals
-- **Write suffixes without the prefix** — `gts_id!("cf.core.toolkit.plugin.v1~")`, not `gts_id!("gts.cf.core.toolkit.plugin.v1~")`
+- **Write suffixes without the prefix** — `gts_id!("cf.toolkit.plugins.plugin.v1~")`, not `gts_id!("gts.cf.toolkit.plugins.plugin.v1~")`
 - **Use `GTS_ID_PREFIX` constant** (from `toolkit_gts`) when you need to reference the prefix at runtime, e.g. for string manipulation or validation
 - **Set the env var for the entire build** — since the prefix is baked into the binary at compile time, all crates in the dependency graph must be compiled with the same `GTS_ID_PREFIX` value. Cargo handles this automatically via `rerun-if-env-changed`
 
@@ -959,7 +960,7 @@ Base types define **foundational, stable concepts** that derived types specializ
 
 | Base Type | Purpose |
 |-----------|---------|
-| `gts.cf.core.toolkit.plugin.v1~` | Base plugin schema — all Gears plugins derive from this |
+| `gts.cf.toolkit.plugins.plugin.v1~` | Base plugin schema — all Gears plugins derive from this |
 | `gts.cf.core.events.type.v1~` | Base event schema — id, type_id, occurred_at, payload |
 | `gts.cf.core.oagw.auth_plugin.v1~` | OAGW auth plugin type |
 | `gts.cf.genai.model.provider.v1~` | AI model provider type |
@@ -1004,7 +1005,7 @@ If you name types poorly (e.g., flatten the hierarchy, use inconsistent packages
 |---------|---------|
 | `gts.cf.core.oagw.*` | All OAGW types (upstreams, routes, auth plugins, etc.) |
 | `gts.cf.genai.model.provider.v1~msft.*` | All Microsoft-derived provider types |
-| `gts.cf.core.toolkit.plugin.v1~*` | All derived plugin types and instances |
+| `gts.cf.toolkit.plugins.plugin.v1~*` | All derived plugin types and instances |
 | `gts.cf.core.events.type.v1~cf.core.audit.event.v1~abc.*` | All of vendor ABC's audit events |
 
 ### 8.3 Naming Rules That Enable Security
@@ -1042,10 +1043,10 @@ Derived types extend base types for specialization. In Gears, plugins, vendor-sp
 **Gears derived type examples:**
 
 ```text
-Base:    gts.cf.core.toolkit.plugin.v1~
-Derived: gts.cf.core.toolkit.plugin.v1~cf.core.tenant_resolver.plugin.v1~
-         gts.cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~
-         gts.cf.core.toolkit.plugin.v1~cf.core.mini_chat_model_policy.plugin.v1~
+Base:    gts.cf.toolkit.plugins.plugin.v1~
+Derived: gts.cf.toolkit.plugins.plugin.v1~cf.core.tenant_resolver.plugin.v1~
+         gts.cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v1~
+         gts.cf.toolkit.plugins.plugin.v1~cf.core.mini_chat_model_policy.plugin.v1~
 
 Base:    gts.cf.core.events.type.v1~
 Derived: gts.cf.core.events.type.v1~cf.core.audit.event.v1~

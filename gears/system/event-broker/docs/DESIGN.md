@@ -320,8 +320,8 @@ classDiagram
 
 **Key Domain Entities**:
 
-- **Topic** (an instance of `gts.cf.core.events.topic.v1~`): A named logical event stream, identified by the instance's own GTS identifier. It carries the stream's own data - `id`, `description`, `retention` - and declares no traits. A topic is divided into **partitions**, whose count is broker configuration, resolved per topic from its resolved settings and handed to the backend with the topic ([feature 0007 §2.6](features/0007-storage-backend-api.md#26-provision-query-maintain)). All sequencing, offsets, and ordering semantics are scoped to a single `(topic, partition)`. Persistence properties are determined by the chosen storage backend (e.g., a backend over process memory loses its log on restart; one over a durable medium keeps it). Declared by its owning gear in the GTS inventory, seeded through the registry's `entities:` configuration, or written through its platform API; never created through the broker's REST API.
-- **Event Type** (a derived type schema under `gts.cf.core.events.event.v1~`): Defines the payload contract for a category of events by narrowing the base event schema, plus the trait metadata governing them - owning topic, allowed subject types. Declared by its owning gear in the GTS inventory, seeded through the registry's `entities:` configuration, or written through its platform API; never created through the broker's REST API.
+- **Topic** (an instance of `gts.cf.core.events.topic.v1~`): A named logical event stream, identified by the instance's own GTS identifier. It carries the stream's own data - `id`, `description`, `retention` - and declares no traits. A topic is divided into **partitions**, whose count is broker configuration, resolved per topic from its resolved settings and handed to the backend with the topic ([feature 0007 §2.6](features/0007-storage-backend-api.md#26-provision-query-maintain)). All sequencing, offsets, and ordering semantics are scoped to a single `(topic, partition)`. Persistence properties are determined by the chosen storage backend (e.g., a backend over process memory loses its log on restart; one over a durable medium keeps it). Its owning gear declares it through `gts_publication`. The registry can also admit it through configured `entities` or its platform API. The broker's REST API provides no creation route.
+- **Event Type** (a derived type schema under `gts.cf.core.events.event.v1~`): Defines the payload contract for a category of events by narrowing the base event schema, plus the trait metadata governing them - owning topic, allowed subject types. Its owning gear declares it through `gts_publication`. The registry can also admit it through configured `entities` or its platform API. The broker's REST API provides no creation route.
 - **Event** (`gts.cf.core.events.event.v1~`): An immutable record in a `(topic, partition)` log. The `partition` is **backend-assigned**: ingest resolves the partition key - the member the event type's partition-key pointer names, which defaults to `subject_tenant`, so a tenant's events are totally ordered unless its type says otherwise - and the backend maps that key to a partition ([feature 0007 §2.2](features/0007-storage-backend-api.md#22-append); [`ADR/0002-partition-selection.md`](ADR/0002-partition-selection.md), under revision); producers set neither `partition` nor a routing key on publish input. The `sequence` (formerly `offset`) is the **broker-logical, consumer-visible ordering key** returned by the storage backend boundary, monotonic within `(topic, partition)` and starting from 1 on a fresh partition (see [§ Offset Semantics](#offset-semantics) and [ADR-0001](ADR/0001-offset-semantics.md)). Backends may use native positions internally (Kafka offset / DB row sequence / file segment offset / etc.) but MUST translate them before exposing `sequence`. `sequence_time` records when the backend assigned the public sequence. The producer chain `meta.producer` / `meta.previous` / `meta.sequence` lives inside the publish-input `meta` block (chained / monotonic modes; absent in stateless), is used for ingest-side dedup, and is stripped from the consumer read projection. See §3.2 "Producer Modes" and §3.7 "Two Sequences".
 - **Subscription** (`gts.cf.core.events.subscription.v1~`): An **ephemeral** resource representing a single consumer instance. Lives in the cache (ClusterCapabilities-backed), not in the broker's database. Has a UUID identity, a TTL (`session_timeout`), and a list of assigned `(topic, partition)` pairs across one or more topics. When session expires, the subscription is removed from its group automatically. Subscriptions never outlive the consumer process.
 - **ConsumerGroup** (`gts.cf.core.events.consumer_group.v1~`): A GTS-typed consumer group identifier. **Persistent broker resource** stored in `event_broker_consumer_group` (one row per registered group). Two creation paths, one table - but each path is exclusive to one of the two GTS-instance shapes:
@@ -359,7 +359,7 @@ A named, partitioned log of events identified by a GTS topic identifier. See [`s
 
 **Base type**: `gts.cf.core.events.topic.v1~`. It declares the members every topic carries: `id` and `description`, both required, and an optional `retention`.
 
-A concrete topic is an **instance** of that base, for example `gts.cf.core.events.topic.v1~vendor.users.v1`. It is declared by its owning gear in the GTS inventory, seeded through the registry's `entities:` configuration, or written through its platform API; the broker registers nothing, and `event-broker-sdk` declares the base type in the inventory. Events are instances of their event type; the topic is the stream those events land in.
+A concrete topic is an **instance** of that base, for example `gts.cf.core.events.topic.v1~vendor.users.v1`. Event Broker publishes the base type from `event-broker-sdk`. Each gear that owns a concrete topic includes the instance in its own publication manifest. Events are instances of their event type; the topic is the stream those events land in.
 
 **A topic carries the stream's own data, and nothing else.** What it is called, what it is for, and how long its events are kept are properties of the stream, so they live on the topic. How many partitions the broker gives it and which backend stores them are the broker's concerns, configured there - the partition count per topic in the resolved settings, the storing backend per `backend_routing` ([feature 0005 §2.2](features/0005-backend-registry-and-routing.md#22-backend-routing)); see §4.1 "Deployment Modes". A topic declares no traits.
 
@@ -400,14 +400,13 @@ There is no mechanism to grow or shrink partitions on a live topic; the migratio
 #### Event Type
 
 A concrete event type is a **derived GTS type schema** chained under `gts.cf.core.events.event.v1~`, not a
-resource the broker stores. It is declared by its owning gear in the GTS inventory, seeded through the registry's
-`entities:` configuration, or written through its platform API; the broker registers nothing, and
-`event-broker-sdk` declares the base type in the inventory. A published event is an instance of the derived type,
+resource the broker stores. Event Broker publishes the base schema from `event-broker-sdk`.
+The gear that owns the concrete event type publishes its derived schema. A published event is an instance of the derived type,
 and the derived schema *is* the payload contract, narrowing the base's `data` member.
 
 The Rust base is `event_broker_sdk::gts::EventV1<P>`. Owning gears declare derived types with
-`#[toolkit_gts::gts_type_schema(base = EventV1, ..)]`; their fields define `data`, and the macro
-submits the schema to the inventory. A payload-bearing declaration requires `data`; a unit declaration
+`#[toolkit_gts::local::gts_type_schema(base = EventV1, ..)]`. Their fields define `data`.
+The owning gear lists the declaring crate in `gts_publication(crates = [...])`. A payload-bearing declaration requires `data`; a unit declaration
 leaves it optional. See the [SDK declaration example](../event-broker-sdk/README.md#gts-event-declarations).
 
 The metadata governing a type lives in its `x-gts-traits`, whose shape the base declares in
@@ -808,15 +807,18 @@ Key methods:
 
 **Current implementation status** (`eb-gts-type-registration`): `cf.core.events.topic.v1~` and
 `cf.core.events.event.v1~` are base GTS type schemas declared in
-`event-broker-sdk` (`#[gts_type_schema(..., base = true)]`), which `types-registry` seeds from the
-process-wide `toolkit-gts` inventory at startup. `SpecificationManager`'s production implementation
+`event-broker-sdk` (`#[gts_type_schema(..., base = true)]`). The broker declares
+`gts_publication(crates = [event_broker_sdk])`. The runtime publishes the SDK's declarations
+and awaits admission before application `init` in both embedded and remote deployments.
+
+`SpecificationManager`'s production implementation
 is `infra/specification.rs`'s `TypesRegistrySpecificationManager`, which serves topics and event
 types from the gear database's specification cache (`event_broker_spec_cache`). `bulk_load` fills
 that cache from `types-registry` through `PlatformTypesRegistryApi`, resolved from `ClientHub`, at
-start and on the `workers.specification_refresh_interval_secs` cadence. It sees only the registry's
-database catalogue, which the GTS inventory, the registry's `entities:` configuration and
-platform-API writes fill; an entity registered through the legacy `TypesRegistryClient` is not
-visible to it. Compiled payload validators are keyed by a fingerprint of their `data_schema`, so a
+the start of `serve()` and on the `workers.specification_refresh_interval_secs` cadence.
+The broker reads the managed catalogue populated by gear publications, registry seeds and
+platform API writes. Entries registered only through the legacy `TypesRegistryClient` are
+invisible to the broker. Compiled payload validators are keyed by a fingerprint of their `data_schema`, so a
 changed schema recompiles; lookups are by GTS identifier, with no lookup by UUID.
 Cursor storage is durable and SeaORM-backed (`Storage`'s `impl CursorRepo` in
 `infra/storage/facade.rs`), and events go straight to the topic's `backend::Backend`, resolved
@@ -2666,7 +2668,7 @@ modules:
 
 ### 4.2 Caching Strategy
 
-**Topic/Event Type metadata** (SpecificationManager): Cached in-memory with indexed lookups (by GTS ID, by UUID). Loaded at module init, updated on specification changes. Hash-based change detection avoids unnecessary cache invalidation.
+**Topic/Event Type metadata** (`SpecificationManager`). The broker builds the manager during `init` and starts populating the database-backed `event_broker_spec_cache` in `serve()`. Periodic refreshes use `PlatformTypesRegistryApi` to read the managed catalogue.
 
 **Event data**: Not cached. Events are read from the storage backend on every consumption request. The `(topic, partition, sequence)` index provides efficient range scans.
 

@@ -123,8 +123,10 @@ defaults are not inserted. Consumers choose freshness, lifecycle and availabilit
 and construct their own payload envelopes; existing consumers migrate separately in T38.
 
 **Intermediate AM topology.** An embedded `legacy_only` registry serves the
-legacy client and v1 routes. It skips seeding, admission and service-directory
-advertisement. New API calls go to the remote registry. AM publishes through
+legacy client and v1 routes. It loads the linked inventory and configured
+`entities` into its in-memory catalogue at startup. It skips database seeding,
+managed admission and service-directory advertisement. New API calls go to
+the remote registry. AM publishes through
 `gts_publication(...)`, including its RG declarations. RG reads definitions
 through `TypesRegistryApi` with the caller's context and stores only type keys
 and their identifiers locally.
@@ -345,8 +347,11 @@ before publishing both contracts in `ClientHub`. Missing database or failed seed
 - Each client's identity LRU retains up to `max_identity_entries` registry-issued ID/UUID pairs (16 384 by default). Reads, resolutions and discovery supply pairs.
   Discovery leaves snapshots and their freshness unchanged. Pairs survive expiry of snapshots and observed mutations because deleted entities still resolve.
   Recreate the client or restart its consumer after purge (ADR-0013, deferred) or when switching logical registries, since old pairs can still resolve offline.
-- Legacy and new catalogues share seeds but no later writes until T38. Dependencies
-  registered only through legacy cannot support publication through the new API.
+- During migration, an embedded registry in full mode loads the same initial
+  declarations into both catalogues. Later writes stay in the catalogue that
+  accepted them. A type registered only through `TypesRegistryClient` is lost
+  on restart unless another source recreates it. Consumers that need durable
+  registrations must use the managed API.
 - Shared-database outbox polling can delay admission by one minute; keep
   reconciliation deadlines and `worker.operation_timeout` above it.
 

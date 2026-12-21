@@ -1,24 +1,22 @@
 # cf-gears-toolkit-gts
 
-ToolKit integration with the [Global Type System](https://github.com/hypernetix/gts-spec) (GTS). Provides a process-wide link-time **inventory** of GTS Type Schemas and well-known Instances, proc-macros that populate it, and a small set of shipped platform base types (`PluginV1<P>`, `AuthzPermissionV1`).
+ToolKit integration with the [Global Type System](https://github.com/hypernetix/gts-spec) (GTS). This crate collects Type Schemas and well-known Instances and supplies the platform base types `PluginV1<P>` and `AuthzPermissionV1`.
 
 ## What this crate is for
 
-- **Link-time inventory** — any `#[gts_type_schema(...)]`-annotated struct or `gts_instance!` declaration, in any crate linked into the process, lands in a shared `inventory`-based collector. `types-registry::init()` reads the collector and registers everything before publishing its client. No per-gear registration code is required for entries known at compile time.
-- **Platform base types** — this crate also ships the handful of shipped base Type Schemas that many gears need directly: `PluginV1<P>` (base of every toolkit plugin instance) and `AuthzPermissionV1` (base of every authorization permission).
+1. **Declare documents in their crate.** Call `toolkit_gts::declare_gts_inventory!()` once at the crate root and use the macros in `toolkit_gts::local` for its schemas and instances.
+2. **Assign publication to the owning gear.** In its `#[toolkit::gear(...)]` attribute, list the declaring crates in `gts_publication(crates = [crate, my_sdk])`. Include only crates this gear publishes. Linking an SDK alone does not publish its declarations to a remote registry.
+3. **Let the runtime publish the manifest.** The runtime uses the Types Registry SDK to reconcile the declarations and await admission before any application gear enters `init`. This works with both embedded and remote registries. A terminal refusal fails application preparation.
 
-Gear-specific declarations use the inventory macros below, or the crate-local
-macros when their gear owns publication. Configured-only schemas use
-`gts_type_schema_template` to generate their document without joining either
-inventory; the caller includes the configured document in its startup manifest.
+For configuration-dependent documents, add an `entities` builder to `gts_publication`. A gear with only configured documents can use `gts_publication(entities = Self::plugin_instance)`. See [ToolKit startup](../../docs/toolkit_unified_system/08_lifecycle_stateful_tasks.md#startup-sequence).
 
 ## Schema templates without registration
 
 `gts_type_schema_template` forwards to the same upstream schema generator as
 `gts_type_schema`, preserving its attributes and generated accessors. It emits no
 inventory entry or declaration provenance and needs no `declare_gts_inventory!()`.
-The type ID in the attribute is still a compile-time literal. Applying runtime
-configuration and publishing the resulting document remain the caller's work.
+The type ID in the attribute is still a compile-time literal. The gear's `entities` builder applies the configuration and returns the resulting
+document for the runtime to publish.
 Consumers depend on `toolkit-gts`, not directly on `gts-macros`.
 
 ```rust
@@ -58,7 +56,7 @@ let schema = ConfiguredV1::<()>::gts_schema_with_refs_as_string();
    ```
 3. Add `mod role;` (and optional `pub use role::RoleV1;`) to `lib.rs`.
 
-`all_inventory_type_schemas()` picks it up automatically — no edits to central lists.
+During the inventory migration, `all_inventory_type_schemas()` includes the base schema in the registry's startup seeds. The registry owns the ToolKit base types.
 
 ## Declaring a well-known GTS instance
 
@@ -72,7 +70,7 @@ Two separate macros by payload shape:
 Pass a struct literal of the conforming Rust type; the compiler checks every field name and type against it. The full Instance Identifier goes in the `id` field as a string literal.
 
 ```rust
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::{AuthzPermissionV1, local::gts_instance};
 
 gts_instance! {
     AuthzPermissionV1 {
@@ -111,25 +109,23 @@ println!("{}", p.resource_type);
 Use when the payload does not correspond to a single canonical Rust struct. Pass a single brace-delimited JSON object literal — its top-level `"id"` key holds the full Instance Identifier.
 
 ```rust
-use toolkit_gts::gts_instance_raw;
+use toolkit_gts::local::gts_instance_raw;
 
 gts_instance_raw!({
     "id": "gts.cf.core.events.topic.v1~cf.core._.audit.v1",
-    "name": "audit",
     "description": "Audit log events",
 });
 ```
 
-No compile-time field checking — validation happens at `types-registry::switch_to_ready()` via full JSON Schema validation.
+The raw macro skips Rust field checks. Types Registry validates the submitted instance against its schema during admission.
 
 ### Generic base types
 
-Some base types (e.g. `PluginV1<P>`) are generic over a derived-spec `P: GtsSchema`. Spell such instances with turbofish — `PluginV1::<DerivedSpec> { …, properties: DerivedSpec }`. The derived spec is declared with `#[gts_macros::struct_to_gts_schema(base = PluginV1, ...)]` in the owning gear and, when its `properties` depend on config, registered with `types-registry` at gear `init()` (in-process: it already has a reference to itself; OoP: via an SDK-level publish helper).
+For a generic base such as `PluginV1<P>`, use `PluginV1::<DerivedSpec> { …, properties: DerivedSpec }`. Declare the derived schema with `#[toolkit_gts::local::gts_type_schema(base = PluginV1, ...)]`. When the instance depends on configuration, build it with the plugin's `entities` callback. During `init`, the plugin binds its scoped client to the admitted instance ID from `ctx.gts_publication_manifest()?`. See the [static CredStore plugin](../../gears/credstore/v2/plugins/static-credstore-plugin/src/gear.rs).
 
 ## Crate-local collectors (publishing your own declarations)
 
-A gear that publishes its declarations to a remote `types-registry` needs to know which are
-its own. Such a crate opts in, without changing any other crate:
+Each crate listed in the owning gear's `crates` array supplies its own collector.
 
 ```rust
 // lib.rs
@@ -141,20 +137,13 @@ pub struct MySpecV1;
 toolkit_gts::local::gts_instance_raw!({ "id": "...", /* ... */ });
 ```
 
-The `local` macros submit each declaration to the crate's own collector and to the
-process-wide inventory, so an embedded registry still seeds it. The crate then exports
-`gts_declarations() -> Vec<(String, String)>` — `(GTS id, JSON text)`, std types only. A gear
-merges its crates' declarations with `toolkit_gts::local::merge_declarations`, which sorts them,
-keeps one of canonically equal duplicates (`same_canonical_content`: key order aside, number
-spelling kept, so `-0.0` ≠ `0.0`) and reports every conflicting id with both origins. The
-crate-root macros keep their process-wide-only behaviour; crates that do not opt in need no
-change. A `local` macro without the declaration fails to compile ("could not find
-`__toolkit_gts_inventory` in the crate root").
+The crate exports `gts_declarations() -> Vec<(String, String)>` with each GTS ID and its JSON text. ToolKit merges the listed collectors when building the gear's manifest. Canonically equal duplicates collapse to one entry. Key order is immaterial, but number spelling is significant (`-0.0` differs from `0.0`). Conflicting declarations report both origins. A `local` macro without the crate-root declaration fails to compile.
 
 Published crates must use `local` macros throughout. Otherwise `gts_declarations()` panics
 with the omitted IDs and migration hint. Other crates' global declarations are unaffected.
 
 ## Boundary with `types-registry`
 
-- `types-registry` is a **content-agnostic** aggregator. It calls `all_inventory_type_schemas()` / `all_inventory_instances()` and registers whatever it finds. It never names specific types, so adding a new GTS Type requires zero edits in `types-registry`.
-- The inventory is process-global. In in-process runs, `types-registry::init()` already sees every contributing crate's entries. In the future OoP world, each process publishes its own inventory to the remote registry via the SDK; gears are not involved in that either way.
+During migration the `local` macros also submit to the process-wide inventory. The legacy crate-root declaration macros submit only to that inventory. In its own `init`, Types Registry can seed declarations linked into its binary through `all_inventory_type_schemas()` and `all_inventory_instances()`. A remote registry cannot see another process's inventory.
+
+This compatibility path ends at T42. After the migration, the registry seeds its control-plane types, the ToolKit base types and its configured `entities`. Application declarations belong to the owning gear's manifest. See [Types Registry startup reconciliation](../../gears/system/types-registry/docs/DESIGN.md#inventory-and-startup-reconciliation).

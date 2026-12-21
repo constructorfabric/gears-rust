@@ -603,11 +603,13 @@ In one sentence: data flows down through the barrier; authority does not.
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-design-interface-gts`
 
-The types-registry is a hard `deps` of the gear (fail-closed `init` when `TypesRegistryClient` is absent from ClientHub) and serves two roles:
+CredStore V2 declares its GTS documents through `gts_publication(crates = [crate, credstore_sdk])`. The runtime collects the credential types, plugin specification, permissions, audit topic and audit event schema from both crates and publishes them to the managed Types Registry catalogue. Every declaration must satisfy the [Types Registry publication checks](../../system/types-registry/docs/DESIGN.md#inventory-and-startup-reconciliation) before any application gear enters `init`. With publisher ordering enabled, a `superseded` write stays failed, but a fresh platform read confirming the entity is `ACTIVE` lets startup proceed. An unmet requirement or expiry of the publication deadline stops startup.
+
+During `init`, CredStore obtains `PlatformTypesRegistryApi` from ClientHub. Initialization fails if the client is missing. CredStore uses this client for secret-type resolution and plugin discovery.
 
 **Secret-type resolution** (§5): every operation resolves the secret's stored type UUID via `get_type_schema_by_uuid` — one lookup against the registry client's built-in TTL cache; credstore adds no cache of its own, so type re-registrations take effect within the client TTL. The resolver (`GtsSecretTypeResolver`, mirroring AM's `GtsTenantTypeChecker`) verifies the schema descends from the base type (`gts.cf.core.credstore.credential.v1~`, §5.1), merges the chain's effective traits (`x-gts-traits`, leaf wins; the base supplies no values, so the optional traits fall back to their schema defaults), and deserializes them into `SecretTypeTraits`. Failure mapping is fail-closed: an unregistered/non-secret type is `UNKNOWN_SECRET_TYPE` (400) when the caller named it, 503 when it came from a stored row (deregistration is an operational inconsistency, not a caller error); registry outage / timeout (2 s probe) / malformed traits → 503. Calls are recorded on the `types_registry` dependency-health metrics.
 
-**Plugin discovery**: plugins register GTS instances derived from the plugin spec type (`…~cf.core.credstore.plugin.v2~`). The gear lazily queries instances by type-id prefix, filters by the configured `vendor`, picks the highest-priority active instance, and resolves its scoped `CredStorePluginClientV2` from ClientHub. No plugin available surfaces as a non-retryable 503 ("no storage plugin registered").
+**Plugin discovery.** On first use, CredStore lists active instances derived from the plugin spec type (`…~cf.core.credstore.plugin.v2~`). It skips instances without a locally bound `CredStorePluginClientV2` in ClientHub. Among the remaining instances matching the configured `vendor`, the lowest numeric `priority` wins. The first listed wins a tie. If none matches, CredStore returns `503` and retries discovery on the next use.
 
 #### Sharing-mode transitions
 
@@ -1136,10 +1138,11 @@ Not garbage, stated for completeness:
 - **The in-memory plugin is not a production store.** It is non-durable, logs a WARN at startup saying so, and must not be used in production.
 - **Audit** (`cpt-cf-credstore-nfr-audit`): every read of a secret (point read, `get_secret`, a collection read with `secret` selected) and every write of a secret (create or replace carrying a secret, a patch that sets or removes the secret, deleting a record that holds a secret) publishes an audit event through the platform `event-broker` gear. Events name the subject, the tenant acted in, the reference, the credential type, the operation and its outcome, and never contain the secret. Publishing is best-effort: if the broker is unavailable or rejects the event, the operation continues without interruption, the gear logs an error (without the secret) and increments the `audit_publish_failed` metric (§10 Observability); the audit never blocks, fails or rolls back a read or a write.
   - **Not audited:** attempts the PDP denies, and reads that resolve nothing (misses). Only operations that reach the secret or change it produce a record.
-  - **Topic and event type:** events go to the topic `gts.cf.core.events.topic.v1~cf.core.credstore.audit.v1` as event type `gts.cf.core.events.event.v1~cf.core.credstore.secret_audit.v1~`; both are declared in the types-registry at gear init (a registration failure is non-fatal: publishing then fails per event and is counted).
+  - **Topic and event type.** CredStore declares the topic `gts.cf.core.events.topic.v1~cf.core.credstore.audit.v1` and the event schema `gts.cf.core.events.event.v1~cf.core.credstore.secret_audit.v1~` in [the audit adapter](../v2/credstore/src/infra/audit.rs). ToolKit publishes both before `init` to the same managed catalogue that Event Broker reads (§4.4). Both declarations must satisfy the startup checks in §4.4. Best-effort delivery applies only to individual events at runtime.
   - **Payload:** `subject_id`, `reference`, `secret_type`, `operation` (`read`, `create`, `replace`, `remove` or `delete`) and `outcome` (`success` or `failure`). The event's tenant is the tenant acted in, never the tenant that owns an inherited secret and never an ancestor tenant. No field can hold the secret.
   - **Publisher:** events are published as the system principal `credstore.system`, not as the caller (a caller allowed to read or write a secret need not be allowed to publish). That principal needs permission to publish to the audit topic; granting it is a deployment policy, not something the gear provisions.
-  - **Broker dependency:** the broker is not an init dependency. The client is resolved at call time on every event; if it is absent the event is dropped, counted, and the error is logged once. Each publish is bounded by a 500 ms timeout.
+  - **Base schemas.** Event Broker normally publishes `gts.cf.core.events.topic.v1~` and `gts.cf.core.events.event.v1~`. If no Event Broker publisher runs during startup, operators must first publish the Event Broker manifest to the same managed catalogue, for example with `publish-gts`, unless both schemas are already active there. On a fresh remote registry, missing base schemas block CredStore audit publication and prevent `init`.
+  - **Broker dependency.** Once the publication checks pass, CredStore can initialize without a running Event Broker. For each event, it looks up `EventBrokerApi` in ClientHub and requests `Ack::Accepted` with a 500 ms timeout. If the broker is absent, CredStore logs the absence once and counts each dropped event in `audit_publish_failed`.
 
 ## 7. Risks / Trade-offs
 
@@ -1252,9 +1255,9 @@ The tool runs stop-the-world with no concurrent writer, so it records no write i
 
 Following the ToolKit plugin pattern:
 
-1. The SDK's `CredStorePluginSpecV2` schema reaches types-registry automatically via the `toolkit-gts` link-time inventory (no per-init registration).
-2. Each plugin registers its GTS instance and its scoped `CredStorePluginClientV2` in ClientHub.
-3. The gear lazily resolves the active plugin: instance query by type-id prefix → filter by configured `vendor` → highest-priority active instance.
+1. CredStore includes the SDK's `CredStorePluginSpecV2` schema in its publication manifest. Each storage plugin declares its instance through `gts_publication(entities = Self::plugin_instance)`.
+2. Once the publication checks pass, each plugin binds its scoped `CredStorePluginClientV2` in ClientHub during `init` using its declared instance ID.
+3. On first use, CredStore lists active instances through `PlatformTypesRegistryApi` and applies the vendor and priority rules in §4.4 only to instances with a locally bound client.
 
 **Exactly one storage plugin is active per deployment** (vendor match). The gear handles all cross-cutting concerns; plugins are per-tenant value stores only.
 
