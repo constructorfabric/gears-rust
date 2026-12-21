@@ -29,3 +29,6 @@ pub type ConcreteAdminFacts = crate::domain::admin_facts::AdminFactsService;
 
 /// The erasure request used by the REST layer.
 pub type ConcreteErasure = crate::domain::erasure::ErasureService;
+
+/// A connector's forget of its records, used by the REST layer.
+pub type ConcreteRecordForget = crate::domain::record_forget::RecordForgetService;

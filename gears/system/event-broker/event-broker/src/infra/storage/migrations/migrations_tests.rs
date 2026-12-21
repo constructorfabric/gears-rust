@@ -73,8 +73,9 @@ fn col(name: &str, ty: &str, notnull: bool, pk: i64) -> (String, String, bool, i
 async fn the_binding_and_identity_tables_have_typed_columns() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("schema.db").to_string_lossy()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("schema.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await
@@ -170,8 +171,9 @@ async fn index_info(
 async fn the_spec_cache_holds_a_topic_and_a_subject_type_list_indexed_by_kind_and_topic() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("schema.db").to_string_lossy()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("schema.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await

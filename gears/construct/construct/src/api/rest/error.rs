@@ -55,6 +55,19 @@ pub fn for_rest(e: DomainError) -> CanonicalError {
     }
 }
 
+/// The REST answer for a domain error on the record forget route: a list of records out of bounds is 422 about the
+/// records, as a refused record is. The rest is mapped as everywhere else.
+#[must_use]
+pub fn for_record_forget(e: DomainError) -> CanonicalError {
+    match e {
+        DomainError::InvalidValue { field, rule } => RecordError::invalid_argument()
+            .with_field_violation(field, rule, "invalid_value")
+            .with_override(Http::status_code(422))
+            .create(),
+        other => for_rest(other),
+    }
+}
+
 /// Logs a subject settings read or write the caller's policy scope leaves out,
 /// with its ids as fields and an event of its own, so it is not taken for a
 /// policy denial. The ids stay out of the answer.
@@ -166,6 +179,7 @@ pub fn for_settings(e: DomainError) -> CanonicalError {
         // The settings routes refuse no record; a refusal here is mapped like
         // any other error.
         e @ (DomainError::Refused(_)
+        | DomainError::Unauthenticated(_)
         | DomainError::Unavailable(_)
         | DomainError::WriteUnknown(_)
         | DomainError::NoSuchFact(_)
@@ -233,6 +247,7 @@ pub fn for_export(e: DomainError) -> CanonicalError {
                 .create()
         }
         e @ (DomainError::Refused(_)
+        | DomainError::Unauthenticated(_)
         | DomainError::Unavailable(_)
         | DomainError::WriteUnknown(_)
         | DomainError::NotConfigured(_)
@@ -292,6 +307,7 @@ pub fn for_facts(e: DomainError, subject_id: Uuid) -> CanonicalError {
             SubjectFactsError::unimplemented("this deployment does not provide this call").create()
         }
         e @ (DomainError::Refused(_)
+        | DomainError::Unauthenticated(_)
         | DomainError::Unavailable(_)
         | DomainError::WriteUnknown(_)
         | DomainError::InvalidQuery(_)
@@ -364,6 +380,7 @@ pub fn for_reviews(e: DomainError) -> CanonicalError {
         }
         e @ (DomainError::Refused(_)
         | DomainError::OutOfScope(_)
+        | DomainError::Unauthenticated(_)
         | DomainError::Unavailable(_)
         | DomainError::WriteUnknown(_)
         | DomainError::NotVisible(_)
@@ -423,6 +440,7 @@ pub fn for_admin_facts(e: DomainError, subject_id: Uuid) -> CanonicalError {
         }
         e @ (DomainError::Refused(_)
         | DomainError::OutOfScope(_)
+        | DomainError::Unauthenticated(_)
         | DomainError::Unavailable(_)
         | DomainError::WriteUnknown(_)
         | DomainError::NotVisible(_)
@@ -477,6 +495,13 @@ impl From<DomainError> for CanonicalError {
                 log_out_of_scope(&refused);
                 RecordError::permission_denied()
                     .with_reason("ACCESS_DENIED")
+                    .create()
+            }
+            // The listener's token, never the dependency's text.
+            DomainError::Unauthenticated(msg) => {
+                tracing::warn!(msg = %msg, "construct caller not authenticated by a dependency");
+                CanonicalError::unauthenticated()
+                    .with_reason("AUTHN_FAILED")
                     .create()
             }
             // @cpt-end:cpt-cf-construct-algo-gear-foundation-map-errors:p1:inst-map-forbidden-return

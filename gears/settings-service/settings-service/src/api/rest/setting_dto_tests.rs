@@ -168,7 +168,7 @@ mod history {
     use time::OffsetDateTime;
     use uuid::Uuid;
 
-    use crate::api::rest::setting_dto::{AuditRecordDto, render_record};
+    use crate::api::rest::setting_dto::{AuditRecordDto, Reader, render_record};
     use crate::audit::{
         ActorClassification, AuditOperation, AuditOutcome, AuditValue, StoredAuditRecord,
     };
@@ -191,28 +191,96 @@ mod history {
             change_set_id: None,
             occurred_at: OffsetDateTime::UNIX_EPOCH,
             retain_until: None,
+            change_ref: None,
+            detail: None,
+            instance_id: None,
+            instance_label: None,
         }
     }
 
     #[test]
     fn a_pii_actor_is_masked_without_the_entitlement_and_shown_with_it() {
-        let hidden = render_record(&record(ActorClassification::Pii), false, false, true);
+        let hidden = render_record(
+            &record(ActorClassification::Pii),
+            &[],
+            false,
+            false,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(
             (hidden.actor.as_str(), hidden.actor_masked),
             (MASK_TOKEN, true)
         );
-        let shown = render_record(&record(ActorClassification::Pii), false, true, true);
+        let shown = render_record(
+            &record(ActorClassification::Pii),
+            &[],
+            false,
+            true,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(
             (shown.actor.as_str(), shown.actor_masked),
             ("admin@acme", false)
         );
-        let module = render_record(&record(ActorClassification::Public), false, false, true);
+        let module = render_record(
+            &record(ActorClassification::Public),
+            &[],
+            false,
+            false,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(module.actor, "admin@acme");
     }
 
     #[test]
+    fn an_attached_pii_report_actor_is_masked_without_the_entitlement_and_shown_with_it() {
+        let mut report = record(ActorClassification::Pii);
+        report.operation = AuditOperation::Activation;
+        report.actor = "consumer@acme".to_owned();
+        report.change_ref = Some(Uuid::nil());
+        // The listed record's own actor is public, so only the attached
+        // report's actor can ask for the entitlement.
+        let listed = record(ActorClassification::Public);
+        let hidden = render_record(
+            &listed,
+            std::slice::from_ref(&report),
+            false,
+            false,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
+        assert_eq!(hidden.activations.len(), 1);
+        assert_eq!(hidden.activations[0].actor, MASK_TOKEN);
+        let shown = render_record(
+            &listed,
+            std::slice::from_ref(&report),
+            false,
+            true,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
+        assert_eq!(shown.activations[0].actor, "consumer@acme");
+    }
+
+    #[test]
     fn recorded_values_follow_the_setting_classification_and_secrets_stay_masked() {
-        let public = render_record(&record(ActorClassification::Public), false, false, true);
+        let public = render_record(
+            &record(ActorClassification::Public),
+            &[],
+            false,
+            false,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(public.pre_value, Some(json!("old")));
         assert_eq!(
             public.post_value,
@@ -221,10 +289,26 @@ mod history {
         );
         assert!(!public.values_masked);
 
-        let pii = render_record(&record(ActorClassification::Public), true, false, true);
+        let pii = render_record(
+            &record(ActorClassification::Public),
+            &[],
+            true,
+            false,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(pii.pre_value, Some(json!(MASK_TOKEN)));
         assert!(pii.values_masked);
-        let entitled = render_record(&record(ActorClassification::Public), true, true, true);
+        let entitled = render_record(
+            &record(ActorClassification::Public),
+            &[],
+            true,
+            true,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(entitled.pre_value, Some(json!("old")));
     }
 
@@ -248,7 +332,15 @@ mod history {
     #[test]
     fn each_status_is_on_the_wire_and_the_name_key_only_with_a_name() {
         for (name, status, shown) in every_name() {
-            let mut dto = render_record(&record(ActorClassification::Public), false, true, true);
+            let mut dto = render_record(
+                &record(ActorClassification::Public),
+                &[],
+                false,
+                true,
+                true,
+                Reader::Platform,
+                &|_| true,
+            );
             dto.name_actor(name);
             let wire = serde_json::to_value(&dto).expect("a record serializes");
             let object = wire.as_object().expect("an object");
@@ -266,9 +358,12 @@ mod history {
         for (may_read_pii, actor_shown) in [(false, true), (true, false), (false, false)] {
             let rendered = render_record(
                 &record(ActorClassification::Pii),
+                &[],
                 false,
                 may_read_pii,
                 actor_shown,
+                Reader::Platform,
+                &|_| true,
             );
             assert!(rendered.actor_masked);
             assert_eq!(rendered.actor_name_status, "masked");
@@ -287,7 +382,15 @@ mod history {
 
     #[test]
     fn an_unmasked_record_without_an_answer_carries_no_name() {
-        let dto = render_record(&record(ActorClassification::Public), false, true, true);
+        let dto = render_record(
+            &record(ActorClassification::Public),
+            &[],
+            false,
+            true,
+            true,
+            Reader::Platform,
+            &|_| true,
+        );
         assert_eq!(dto.actor_name_status, "unavailable");
         assert_eq!(dto.actor_name, None);
     }
@@ -296,14 +399,25 @@ mod history {
     fn a_definition_record_has_no_tenant_key() {
         let mut definition = record(ActorClassification::Public);
         definition.tenant_id = None;
-        let wire = serde_json::to_value(render_record(&definition, false, true, true))
-            .expect("a record serializes");
-        assert!(wire.get("tenant_id").is_none(), "{wire}");
-        let scoped = serde_json::to_value(render_record(
-            &record(ActorClassification::Public),
+        let wire = serde_json::to_value(render_record(
+            &definition,
+            &[],
             false,
             true,
             true,
+            Reader::Platform,
+            &|_| true,
+        ))
+        .expect("a record serializes");
+        assert!(wire.get("tenant_id").is_none(), "{wire}");
+        let scoped = serde_json::to_value(render_record(
+            &record(ActorClassification::Public),
+            &[],
+            false,
+            true,
+            true,
+            Reader::Platform,
+            &|_| true,
         ))
         .expect("a record serializes");
         assert_eq!(scoped["tenant_id"], json!(Uuid::nil().to_string()));

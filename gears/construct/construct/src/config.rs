@@ -169,7 +169,7 @@ impl Default for ProcessingConfig {
             queue_capacity: NonZeroUsize::new(256).unwrap_or(NonZeroUsize::MIN),
             workers: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
             max_rounds: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
-            max_tokens: NonZeroU64::new(32_000).unwrap_or(NonZeroU64::MIN),
+            max_tokens: NonZeroU64::new(50_000).unwrap_or(NonZeroU64::MIN),
             max_reruns: 2,
             promotion_signals: crate::domain::planner::candidates::PROMOTION_SIGNALS,
             run_without_sensitive_data_checks: false,
@@ -501,6 +501,13 @@ mod tests {
         assert!(config.connectors_off.is_empty());
         assert!(config.processing_identity.is_none() && config.model.is_none());
         assert_eq!(config.processing.max_reruns, 2);
+        assert_eq!(
+            (
+                config.processing.max_rounds.get(),
+                config.processing.max_tokens.get()
+            ),
+            (8, 50_000)
+        );
         assert!((config.admission.confidence_floor - 0.6).abs() < f32::EPSILON);
         assert_eq!(config.profile_category_check, None);
     }

@@ -1398,6 +1398,17 @@ jobs:
           large-packages: true
           swap-storage: true
 
+      # The instrumented test binaries of the whole workspace outgrow what the
+      # step above frees: the runner died with "No space left on device" three
+      # times in a row. Drop what the build does not use and show the room left.
+      - name: Free more disk space
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /opt/microsoft /usr/local/.ghcup
+          sudo docker image prune --all --force || true
+          df -h /
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

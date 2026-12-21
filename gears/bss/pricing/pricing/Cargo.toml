@@ -73,7 +73,7 @@ toolkit-canonical-errors = { workspace = true }
 [dev-dependencies]
 # `tests/gts_publication.rs`: Pricing's and Products' manifests admitted by the
 # real registry over an isolated database.
-types-registry = { workspace = true }
+types-registry = { workspace = true, features = ["test-util"] }
 bss-products = { package = "cf-gears-bss-products", path = "../../products/products" }
 # `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest
 # the runtime would have admitted.

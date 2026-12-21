@@ -162,13 +162,22 @@ async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
 #[tokio::test]
 async fn the_registry_serves_platform_publications_while_its_application_group_waits() {
     let dir = common::TestDir::new("tr-bootstrap-endpoint");
-    let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("registry.db").display()
-    );
+    // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
+    let database_file = dir.path().join("registry.db");
     let sections = HashMap::from([(
         "types-registry".to_owned(),
-        json!({ "database": { "dsn": dsn, "pool": { "max_conns": 4 } }, "config": {} }),
+        json!({
+            "database": {
+                "engine": "sqlite",
+                "path": std::path::absolute(&database_file)
+                .expect("absolute SQLite test path")
+                .to_str()
+                .expect("SQLite test path is UTF-8")
+                .to_owned(),
+                "pool": { "max_conns": 4 },
+            },
+            "config": {},
+        }),
     )]);
     let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
         json!({ "gears": sections }),

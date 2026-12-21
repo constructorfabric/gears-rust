@@ -7,6 +7,7 @@ use crate::domain::planner::processing::{Changes, Managed};
 use crate::domain::profile::Category;
 use crate::domain::profile_read::{NodeDetails, OriginKind, ProfileView, StoredFact};
 use crate::domain::profile_schema::SchemaChange;
+use crate::domain::record_forget::{Forgotten, ForgottenRecord};
 use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{
     Resolution, ReviewOutcome, ReviewRequest, ReviewStatus, ReviewText,
@@ -55,6 +56,58 @@ impl From<IntakeOutcome> for RecordOutcomeDto {
             IntakeOutcome::Repeat => OutcomeDto::Repeat,
         };
         Self { outcome }
+    }
+}
+
+/// One record the calling connector sent and now forgets: the subject it was about, and its provenance and version
+/// as the connector sent them.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct ForgottenRecordDto {
+    #[schema(value_type = String)]
+    pub subject_id: Uuid,
+    #[schema(max_length = 1024)]
+    pub provenance: String,
+    #[schema(max_length = 256)]
+    pub version: String,
+}
+
+impl From<ForgottenRecordDto> for ForgottenRecord {
+    fn from(record: ForgottenRecordDto) -> Self {
+        Self {
+            subject_id: record.subject_id,
+            provenance: record.provenance,
+            version: record.version,
+        }
+    }
+}
+
+/// The records the calling connector forgets, from 1 to 100.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct ForgetRecordsRequest {
+    pub records: Vec<ForgottenRecordDto>,
+}
+
+/// What forgetting the records did: facts removed, facts kept without the records among their sources, and facts
+/// under review kept without them.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct ForgottenDto {
+    pub removed: usize,
+    pub kept: usize,
+    pub under_review: usize,
+}
+
+impl From<Forgotten> for ForgottenDto {
+    fn from(forgotten: Forgotten) -> Self {
+        Self {
+            removed: forgotten.removed,
+            kept: forgotten.kept,
+            under_review: forgotten.under_review,
+        }
     }
 }
 
@@ -140,7 +193,7 @@ pub struct PatchSubjectSchemaRequest {
 /// The longest `message` a manage-facts call takes, in characters.
 pub const MESSAGE_LIMIT: usize = 4_000;
 /// The longest `conversation` a manage-facts call takes, in characters. It is sent again in every round of the agent
-/// loop, so it is bounded by the token cap over ten rounds.
+/// loop, so it is bounded by the token cap over the rounds.
 pub const CONVERSATION_LIMIT: usize = 16_000;
 
 /// What the subject told an agent, for the gear to decide on and store.

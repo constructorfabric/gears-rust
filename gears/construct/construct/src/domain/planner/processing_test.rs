@@ -7,12 +7,13 @@ use tokio::time::Instant;
 
 use super::processing::{Changes, ManageDeadlines, Managed, NothingStored, Written};
 use super::test_data::{
-    AGENT, Answer, Chain, Profiles, SUBJECT, TENANT, Writer, adding_rust, done, node_key,
-    tool_calls,
+    AGENT, Answer, Chain, LaterReads, Profiles, SUBJECT, TENANT, Writer, adding_rust, done,
+    node_key, screen_text, tool_calls,
 };
 use crate::domain::error::DomainError;
 use crate::domain::model_client::ModelError;
 use crate::domain::plan::{Change, Origin};
+use crate::domain::profile::Mark;
 use crate::domain::record_intake::{DropEvent, DropReason, DropStage, ReceivedRecord};
 use crate::domain::sensitive_data::SensitiveDataKind;
 use crate::test_support::{FailingCheck, example_records, received_chat_record};
@@ -215,8 +216,56 @@ async fn a_plan_a_stage_drops_is_not_written_and_dropped_once() {
     }
 }
 
+/// A person's forget of a node another screen text taught holds against every later screen text or fact candidate,
+/// while a chat message still adds the node again: the person said it.
 #[tokio::test]
-async fn a_fact_candidate_never_removes_or_replaces_a_value() {
+async fn a_guess_never_adds_again_a_node_the_person_forgot_from_another_screen_text() {
+    let forgot_orion = Mark {
+        kind: "project".to_owned(),
+        key: Mark::identity("name", &json!({ "name": "Orion" })).expect("a name"),
+        tool: "chat_engine".to_owned(),
+        message: "screen/0a1b2c3d/sha256:5e2d".to_owned(),
+    };
+    for (record, adds) in [
+        (screen_text(), false),
+        (candidate(), false),
+        (record(), true),
+    ] {
+        let adds_orion = Ok(tool_calls(
+            &[(
+                "add",
+                json!({ "kind": "project", "value": { "name": "Orion" }, "confidence": 0.7 }),
+            )],
+            900,
+        ));
+        let chain = Chain {
+            profiles: Arc::new(Profiles {
+                marks: vec![forgot_orion.clone()],
+                ..Profiles::default()
+            }),
+            ..Chain::new(vec![adds_orion, Ok(done(950))], &[Ok(Written::Stored)])
+        };
+
+        chain.process(&record).await;
+
+        assert_eq!(
+            chain.writer.plans().len(),
+            usize::from(adds),
+            "{}",
+            record.envelope.type_id
+        );
+        assert!(chain.events.taken().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_fact_candidate_or_a_screen_text_never_removes_or_replaces_a_value() {
+    for record in [candidate(), screen_text()] {
+        only_adds(&record).await;
+    }
+}
+
+async fn only_adds(record: &ReceivedRecord) {
     let remove = ("remove", json!({ "number": 3, "confidence": 0.8 }));
     let replace = (
         "replace",
@@ -238,10 +287,14 @@ async fn a_fact_candidate_never_removes_or_replaces_a_value() {
         &[Ok(Written::Stored)],
     );
 
-    only_taking_away.process(&candidate()).await;
-    also_adding.process(&candidate()).await;
+    only_taking_away.process(record).await;
+    also_adding.process(record).await;
 
-    assert!(only_taking_away.writer.plans().is_empty());
+    assert!(
+        only_taking_away.writer.plans().is_empty(),
+        "{}",
+        record.envelope.type_id
+    );
     let plans = also_adding.writer.plans();
     let [plan] = plans.as_slice() else {
         panic!("one write: {plans:?}");
@@ -251,8 +304,50 @@ async fn a_fact_candidate_never_removes_or_replaces_a_value() {
             plan.steps.as_slice(),
             [step] if matches!(step.change, Change::AddEntity { .. } | Change::AddProperty { .. })
         ),
-        "only the add is written: {plan:?}"
+        "only the add of {} is written: {plan:?}",
+        record.envelope.type_id
     );
+}
+
+/// A removal or a replacement is refused when the model calls it, not only dropped from the plan: else what it took
+/// from the draft would let the model add again a node, a single node or a link the profile still holds.
+#[tokio::test]
+async fn a_record_that_only_adds_cannot_add_again_what_a_refused_step_took_away() {
+    for record in [candidate(), screen_text()] {
+        let calls = [
+            ("remove", json!({ "number": 1, "confidence": 0.7 })),
+            (
+                "add",
+                json!({ "kind": "me", "value": { "name": "Dana" }, "confidence": 0.7 }),
+            ),
+            (
+                "replace",
+                json!({ "number": 3, "value": { "name": "Orion" }, "confidence": 0.7 }),
+            ),
+            (
+                "add",
+                json!({ "kind": "project", "value": { "name": "Atlas" }, "confidence": 0.7 }),
+            ),
+            ("remove", json!({ "number": 5, "confidence": 0.7 })),
+            (
+                "link",
+                json!({ "kind": "works_on", "from": 2, "to": 3, "fields": { "role": "lead" }, "confidence": 0.7 }),
+            ),
+        ];
+        let chain = Chain::new(
+            vec![Ok(tool_calls(&calls, 900)), Ok(done(950))],
+            &[Ok(Written::Stored)],
+        );
+
+        chain.process(&record).await;
+
+        let plans = chain.writer.plans();
+        assert!(
+            plans.iter().all(|plan| plan.steps.is_empty()),
+            "{}: the profile keeps its one `me`, its Atlas and its link: {plans:?}",
+            record.envelope.type_id
+        );
+    }
 }
 
 /// The fact `number` of the test profile, of `category`, under an open review request.
@@ -280,6 +375,173 @@ fn project_under_review(chain: &Chain) {
         crate::domain::profile::Category::PROJECT,
         3,
         json!({ "name": "Atlas" }),
+    );
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_again_is_written_without_those_under_review() {
+    let atlas = (
+        "add",
+        json!({ "kind": "project", "value": { "name": "Atlas" }, "confidence": 0.9 }),
+    );
+    let priya = (
+        "add",
+        json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+    );
+    let chain = Chain::new(
+        vec![Ok(tool_calls(&[atlas, priya], 900)), Ok(done(950))],
+        &[Ok(Written::Stored)],
+    );
+    project_under_review(&chain);
+
+    chain.process(&record()).await;
+
+    let plans = chain.writer.plans();
+    let [plan] = plans.as_slice() else {
+        panic!("one write: {plans:?}");
+    };
+    assert!(plan.steps.is_empty(), "{plan:?}");
+    assert_eq!(plan.restated, [node_key(2)]);
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_again_is_written_again_after_a_conflict_without_the_model()
+{
+    let names_again = Ok(tool_calls(
+        &[(
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+        )],
+        900,
+    ));
+    let chain = Chain::new(
+        vec![names_again, Ok(done(950))],
+        &[Ok(Written::Conflict), Ok(Written::Stored)],
+    );
+
+    chain.process(&record()).await;
+
+    let plans = chain.writer.plans();
+    let [first, again] = plans.as_slice() else {
+        panic!("a write and one again: {plans:?}");
+    };
+    assert!(
+        first.steps.is_empty() && again.steps.is_empty(),
+        "{plans:?}"
+    );
+    assert_eq!(first.restated, [node_key(2)]);
+    assert_eq!(again.restated, [node_key(2)]);
+    assert_eq!(
+        (first.profile_version, again.profile_version),
+        (Some(7), Some(8)),
+        "written again on the new read"
+    );
+    assert_eq!(
+        chain.model.requests().len(),
+        2,
+        "one planner run of two rounds"
+    );
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_gone_since_a_conflict_writes_nothing_again() {
+    let names_again = Ok(tool_calls(
+        &[(
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+        )],
+        900,
+    ));
+    let chain = Chain {
+        profiles: Arc::new(Profiles {
+            later: LaterReads::NoFacts,
+            ..Profiles::default()
+        }),
+        ..Chain::new(
+            vec![names_again, Ok(done(950))],
+            &[Ok(Written::Conflict), Ok(Written::Stored)],
+        )
+    };
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+/// Names Priya, fact 2, again, and the first write loses a conflict.
+fn restating_after_a_conflict(profiles: Profiles) -> Chain {
+    let names_again = Ok(tool_calls(
+        &[(
+            "add",
+            json!({ "kind": "person", "value": { "name": "Priya Shah", "space": "work" }, "confidence": 0.9 }),
+        )],
+        900,
+    ));
+    Chain {
+        profiles: Arc::new(profiles),
+        ..Chain::new(
+            vec![names_again, Ok(done(950))],
+            &[Ok(Written::Conflict), Ok(Written::Stored)],
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_a_fact_whose_value_changed_since_a_conflict_writes_nothing_again()
+{
+    let chain = restating_after_a_conflict(Profiles {
+        later: LaterReads::OtherValues,
+        ..Profiles::default()
+    });
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+    assert!(chain.events.taken().is_empty(), "the record is not dropped");
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_a_fact_put_under_review_since_a_conflict_writes_nothing_again() {
+    let chain = restating_after_a_conflict(Profiles::default());
+    let reviews = Arc::clone(&chain.reviews);
+    *chain.profiles.between.lock().unwrap() = Some(Box::new(move || {
+        let mut fact = crate::test_support::stored_fact(
+            crate::domain::profile::Category::PERSON,
+            "person",
+            json!({ "name": "Priya Shah", "space": "work" }),
+            1,
+        );
+        fact.node_key = node_key(2);
+        reviews.open_on(
+            crate::domain::subject_settings::SubjectKey {
+                tenant_id: TENANT,
+                subject_id: SUBJECT,
+            },
+            &fact,
+        );
+    }));
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+}
+
+#[tokio::test]
+async fn a_record_that_only_names_facts_again_is_dropped_after_a_conflict_when_an_erasure_ended_since()
+ {
+    let chain = restating_after_a_conflict(Profiles::default());
+    let generations = Arc::clone(&chain.generations);
+    *chain.profiles.between.lock().unwrap() = Some(Box::new(move || generations.erase()));
+
+    chain.process(&record()).await;
+
+    assert_eq!((chain.reads(), chain.writer.plans().len()), (2, 1));
+    assert_eq!(
+        chain.events.taken(),
+        dropped(DropStage::Admission, DropReason::ErasedSinceTaken)
     );
 }
 

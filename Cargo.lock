@@ -2174,14 +2174,11 @@ dependencies = [
  "cf-gears-bss-rate-provider-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
- "cf-gears-toolkit-db",
- "cf-gears-toolkit-gts",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "inventory",
- "sea-orm-migration",
  "serde",
  "serde_json",
  "time",
@@ -2495,6 +2492,7 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "gts",
+ "hex",
  "jsonschema 0.60.2",
  "schemars 1.2.3",
  "serde",
@@ -2892,6 +2890,7 @@ dependencies = [
  "cf-gears-tenant-resolver",
  "cf-gears-timescaledb-usage-collector-plugin",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-db",
  "cf-gears-tr-authz-plugin",
  "cf-gears-types-registry",
  "cf-gears-usage-collector",
@@ -4384,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service"
-version = "0.4.7"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4395,6 +4394,7 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-credstore",
  "cf-gears-credstore-sdk",
+ "cf-gears-event-broker-sdk",
  "cf-gears-settings-service-sdk",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
@@ -4406,18 +4406,22 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
+ "cf-gears-toolkit-trace-context",
  "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
+ "chrono",
  "figment",
  "fnv",
  "futures-util",
  "gts",
+ "hex",
  "http",
  "inventory",
  "jsonschema 0.60.2",
  "opentelemetry",
  "opentelemetry_sdk",
  "regex",
+ "ryu",
  "sea-orm",
  "sea-orm-migration",
  "secrecy",
@@ -4431,14 +4435,17 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "tracing-test",
  "utoipa",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "cf-gears-settings-service-sdk"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -4447,13 +4454,17 @@ dependencies = [
  "cf-gears-toolkit-odata-macros",
  "cf-gears-toolkit-security",
  "gts-id",
+ "hex",
+ "hostname",
  "jsonschema 0.60.2",
+ "ryu",
  "secrecy",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -6884,6 +6895,7 @@ version = "0.1.0"
 dependencies = [
  "cf-gears-event-broker-sdk",
  "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-db",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
  "event-broker-expense-reports-test-idp",

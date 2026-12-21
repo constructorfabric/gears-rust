@@ -104,7 +104,7 @@ tower = { workspace = true, features = ["util"] }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # The real registry the tests admit the Orders and Event Broker publications into.
-types-registry = { workspace = true }
+types-registry = { workspace = true, features = ["test-util"] }
 # `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest the runtime admits.
 toolkit = { workspace = true, features = ["db", "test-support"] }
 test-containers = { workspace = true }

@@ -92,7 +92,8 @@ pub struct Fact {
     pub owner: Option<NodeKey>,
 }
 
-/// A node the person forgot, and the message it came from: the same message does not create it again.
+/// A node the person forgot, and the message it came from: neither that message nor any fact candidate or screen
+/// text creates it again.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {

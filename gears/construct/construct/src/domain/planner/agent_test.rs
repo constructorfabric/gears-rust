@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::agent::{AgentMessage, Planner, PlannerCaps};
 use super::test_data::{
-    Answer, SUBJECT, ScriptedModel, TENANT, caps, catalog, done, origin, profile, tool_calls, usage,
+    Answer, SUBJECT, ScriptedModel, TENANT, caps, catalog, done, origin, profile, screen_text,
+    tool_calls, usage,
 };
 use crate::domain::model_client::{Message, ModelError, ModelOutput, ModelResponse, ToolCall};
 use crate::domain::plan::{Change, Origin, Plan, Step};
@@ -182,9 +183,14 @@ async fn the_model_gets_the_record_and_the_profile_as_data_but_no_id() {
 }
 
 #[tokio::test]
-async fn each_round_may_answer_with_the_tokens_still_left() {
-    let (_, model, _) = plan_with(
-        vec![Ok(tool_calls(&[add_go()], 900)), Ok(done(950))],
+async fn each_round_may_answer_with_the_tokens_still_left_up_to_one_answer() {
+    let caps = PlannerCaps {
+        max_tokens: NonZeroU64::new(20_000).expect("tokens"),
+        ..caps()
+    };
+    let (_, model, _) = plan_under(
+        caps,
+        vec![Ok(tool_calls(&[add_go()], 4_980)), Ok(done(950))],
         &record(),
     )
     .await;
@@ -194,7 +200,7 @@ async fn each_round_may_answer_with_the_tokens_still_left() {
         .iter()
         .map(|request| request.max_output_tokens)
         .collect();
-    assert_eq!(limits, vec![Some(10_000), Some(10_000 - 920)]);
+    assert_eq!(limits, vec![Some(16_384), Some(20_000 - 5_000)]);
 }
 
 #[tokio::test]
@@ -226,7 +232,7 @@ async fn the_tokens_of_all_rounds_add_up_to_the_cap() {
 }
 
 #[tokio::test]
-async fn a_cap_past_the_largest_answer_limit_asks_for_the_largest() {
+async fn a_cap_past_the_largest_answer_limit_asks_for_one_answer() {
     let caps = PlannerCaps {
         max_tokens: NonZeroU64::new(u64::from(u32::MAX) + 1_000).expect("tokens"),
         ..caps()
@@ -234,7 +240,7 @@ async fn a_cap_past_the_largest_answer_limit_asks_for_the_largest() {
 
     let (_, model, _) = plan_under(caps, vec![Ok(done(900))], &record()).await;
 
-    assert_eq!(model.requests()[0].max_output_tokens, Some(u32::MAX));
+    assert_eq!(model.requests()[0].max_output_tokens, Some(16_384));
 }
 
 #[tokio::test]
@@ -310,11 +316,13 @@ async fn a_step_carries_no_more_confidence_than_its_record() {
     let (above, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &candidate).await;
     let (below, _, _) = plan_with(vec![adds(0.5), Ok(done(950))], &candidate).await;
     let (no_cap, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &record()).await;
+    let (seen, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &screen_text()).await;
 
     let confidence = |plan: Option<Plan>| plan.expect("a plan").steps[0].confidence;
     assert_eq!(confidence(above), Some(0.6));
     assert_eq!(confidence(below), Some(0.5));
     assert_eq!(confidence(no_cap), Some(0.9));
+    assert_eq!(confidence(seen), Some(0.7));
 }
 
 #[tokio::test]

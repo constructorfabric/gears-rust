@@ -3,93 +3,498 @@ status: accepted
 date: 2026-06-02
 ---
 
-# Discovery-Driven Consumer Wiring via `#[toolkit::consumes]`
-
-> **Implementation:** `libs/toolkit-contract-macros/src/consumes.rs` (`#[toolkit::consumes]`) and the proxy-wiring phase in `libs/toolkit/src/runtime/host_runtime.rs`; used by gears such as `settings-service`.
+# Consumer wiring and contract resolution
 
 **ID**: `cpt-cf-binding-adr-consumer-wiring`
 
-## Table of Contents
+## Decision summary
 
-1. [Context and Problem Statement](#context-and-problem-statement)
-2. [Decision Drivers](#decision-drivers)
-3. [Considered Options](#considered-options)
-4. [Decision Outcome](#decision-outcome)
-5. [Pros and Cons of the Options](#pros-and-cons-of-the-options)
-6. [More Information](#more-information)
+**Can A call B from `A.init()`? Yes.** Enable parallel application initialization
+for the caller and individual publication for the provider. Then `bind()` returns
+a handle immediately. The async call can wait for B within A's deadline.
+Independent gears have no guaranteed start or completion order. This works
+in one process and across processes.
+
+**Status.** The accepted [eager API](#decision-outcome) remains available on main.
+The examples marked **After** describe the opt-in proposal under review in #6286.
+[REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
+are part of the same review. #6285 tracks runtime implementation. Generator
+work and gear migrations follow the delivery plan in #6226. The proposal
+requires acceptance and merge of #6467 before implementation starts.
+
+## Contents
+
+- [One call from client to server](#one-call-from-client-to-server)
+- [Typed field selection in Model Registry](#typed-field-selection)
+- [Developer experience and migration examples](#developer-experience-and-migration-examples)
+- [Startup, cycles and deadlines](#lazy-contract-bindings)
+- [Failure and recovery](#failure-and-recovery)
+- [Compatibility and migration](#backward-compatibility-and-migration)
+- [Existing API reference](#decision-outcome) and [client configuration](#consumer-wiring-endpoint-override--client-tuning)
+- [Alternatives](#considered-options) and [verification](#confirmation)
 
 ## Context and Problem Statement
 
-ADR-0001 defines how a gear *provides* a contract to its consumers via `#[toolkit::provides]`. There
-is no symmetric consumer-side counterpart. In the current PoC (`c280de1`), a consumer that needs a
-remote implementation must either:
+A consumer should need only the SDK to call a provider in another process. A hard `deps`
+edge can also link that provider into the consumer's binary. Removing the edge alone
+makes an eager lookup depend on which gear happens to initialize first.
 
-1. Load the **provider's implementation crate** as a stub compiled with `transport = rest` — coupling
-   the consumer's binary to the provider's internal types and build artifacts, or
-2. Hard-code a static endpoint string in `ClientWiring::Rest { endpoint }` and call `wire_*()`
-   manually in `init()` — with no integration with service discovery and no readiness gating.
+### Developer experience and migration examples
 
-The `DirectoryService` was extended in `c280de1` with `resolve_rest_service(name)`, which maps a
-logical gear name to a live REST endpoint. Vision ADR-0007 (`cpt-cf-adr-eventual-readiness`,
-PR #1957) specifies that the OoP runtime should poll `DirectoryService.ResolveRestService(dep)` for
-each declared dependency and wire the resulting endpoint into `ClientHub`, gating `/readyz` until all
-critical dependencies are resolved. No developer-facing API for that polling loop was defined.
+| Task | Before · main | After · proposed |
+|---|---|---|
+| Get a client in `init()` | `get()` needs a registration now | `bind()` returns a handle for a declared contract |
+| Call the client in `init()` | An eager dependency may require B first | An async call can wait for B with a deadline |
+| Provide a contract | Call `self.wire_*` explicitly | Keep `#[provides]` and the factory. The host wires eligible contracts. Add `expose = [rest]` to mount HTTP routes |
+| No setup work | Implement `init()` for wiring | Use `impl Gear for MyGear {}` |
+| Move B to another process | Audit eager lookups and linking | Keep the call site. Change composition and transport configuration |
 
-This ADR introduces `#[toolkit::consumes]` as that developer-facing API and specifies how it integrates
-with the OoP bootstrap and the embedded (in-process) runtime.
+The following excerpts omit unrelated fields and imports. The host enables the
+[proposed lifecycle](../DESIGN.md#what-the-host-enables) for the participating gears.
 
-## Decision Drivers
+#### One call from client to server
 
-* **SDK-crate-only dependency** — the consumer must depend only on the provider's `*-sdk` crate. Loading
-  the provider's implementation crate as a process-time stub must not be required.
-* **No static endpoint configuration** — the endpoint of a remote provider is resolved at runtime
-  through `DirectoryService`, not hard-coded in `config.yaml` or source code. **Amended by
-  `cpt-cf-adr-optional-service-discovery`:** this driver holds for directory-based deployments, but is superseded for
-  the explicit directory-less mode (`discovery: none`), where a static `clients.consumes.<dep>.endpoint` is the
-  supported resolution mechanism (e.g. a k8s Service URL) rather than a dev/test-only escape hatch.
-* **Transparency across runtime profiles** — in Profile 1 (embedded), the local in-process
-  implementation is used without any HTTP hop; in Profile 2/3 (OoP), the generated REST or gRPC
-  client is wired automatically. Gear business logic sees `Arc<dyn BillingApi>` in both cases.
-* **Readiness gating** — a gear must not signal readiness (`/readyz` returning 200) until all of its
-  critical dependencies are resolved and wired, consistent with vision ADR-0007.
-* **Startup must not block on a dependency** — a consumer has to start, and keep starting cleanly,
-  while its provider is absent. Ordering is therefore *not* solved by declaring the dependency; it is
-  solved by resolving lazily (see the topology note under
-  [What the macro generates](#what-the-macro-generates)).
-* **Escape hatch** — a developer must be able to override discovery with a static endpoint for local
-  development and integration testing.
+**Proposed in #6467.** The SDK author declares `get_invoice` once. The
+consumer calls `payments.get_invoice(caller, invoice_id).await?` through
+`PaymentApiV2` in both deployments. The diagram follows a call to a local
+implementation or to a REST provider found through Directory.
 
-## Considered Options
+```mermaid
+flowchart TD
+    Caller["Consumer calls get_invoice"] --> Handle["PaymentApiV2 handle from bind()"]
+    Handle -->|Local implementation| Service["Provider implements PaymentApiV2"]
+    Handle -->|Remote REST| Resolver["PaymentApiV2RestResolvingClient"]
+    Resolver -->|Select endpoint| Client["PaymentApiV2RestClient"]
+    Client -->|HTTP GET| Route["Authenticated invoice route"]
+    Route -->|Generated server| Generated["Generated handler"]
+    Route -->|Custom server| Custom["Gear handler"]
+    Exposure["Provider opts in with expose = [rest]"] -.->|Host mounts routes at setup| Route
+    Generated --> Service
+    Custom --> Service
+```
 
-* **Option A**: Convention-based auto-wiring — the bootstrap scans every `deps` entry, calls
-  `resolve_rest_service(dep)` for each, and attempts to match a registered SDK-trait factory by
-  name. No new macro required on the consumer side.
-* **Option B**: `#[toolkit::consumes]` explicit macro — consumers declare the contract trait type and the
-  logical dep name; the macro registers a typed `ConsumerRegistration`; the bootstrap calls its `wire`
-  closure after discovery.
-* **Option C**: Retain `ClientWiring::Rest { endpoint }` as the primary wiring path; document it as
-  the supported pattern and require authors to configure static endpoints.
+For REST, the client sends `GET /api-contracts/v2/invoices/{invoice_id}`.
+The server supplies the authenticated caller's security context. The client
+decodes the response into an invoice or a contract error. The provider
+chooses **one server mode per projection** in the SDK. The two
+handler branches show alternatives for that same request.
+
+| Role | What you write or configure | What ToolKit supplies |
+|---|---|---|
+| SDK author | One signature, SDK types, idempotency, HTTP verb and path | A transport-free base trait and a separate REST projection |
+| Consumer | Declare `#[consumes]`, call `bind::<dyn PaymentApiV2>()` on ClientHub and use the handle | A binding to the selected target. With `rest-client`, the SDK supplies the resolving client and HTTP client shown above |
+| Provider | Implement `PaymentApiV2`, declare `#[provides]` and supply the local factory | Automatic wiring for eligible contracts |
+| Generated REST server | Enable `rest-server` and set `expose = [rest]` on the provider | Generated handlers and automatic registration of routes and OpenAPI operations |
+| Custom REST server | Choose `server = manual` and supply one registrar for all handlers, policies and OpenAPI operations through `OperationBuilder` | The same generated clients and HTTP binding. With `expose = [rest]`, the host calls your registrar |
+| Host | Configure composition, transport, credentials and lifecycle | Binding plans and [publication checks](#provider-lifecycle) |
+
+`transports` lists the provider's outbound client options. `expose` selects
+inbound protocols. Omitting `expose` preserves existing registration code.
+Several projections can share a listener. The opt-in
+[gRPC projection](0008-cpt-cf-binding-adr-grpc-projection.md) has its own
+generated client and a hand-written tonic server.
+
+#### Typed field selection
+
+**Proposed in #6467, option A.** A model picker needs only an ID and a
+display name. The consuming gear defines the result type. The SDK supplies
+`ModelFields` and an extension method for this operation. Here `Projection`
+selects data fields. The REST projection above describes the HTTP binding.
+
+```rust
+#[derive(Projection)]
+#[projection(of = ModelFields)]
+struct ModelSummary {
+    id: Uuid,
+    name: String,
+}
+
+let page = client.list_models_as::<ModelSummary>(&ctx, &query).await?;
+```
+
+| Binding | What happens for the same call |
+|---|---|
+| Local | The adapter calls the existing SDK and copies `entry.model.id` and `entry.model.name` into each summary. |
+| Out of process over REST | The client sends `GET /model-registry/v1/models?$select=id,name` for an otherwise empty query. It decodes the selected fields directly. |
+
+Both return `Page<ModelSummary>` with the original page metadata. Call
+`client.list_models(&ctx, &query)` without a selection for full
+`ModelEntryV1` rows. The derive checks field names and Rust types at compile
+time. The typed method rejects a separate selection before calling the
+provider. A missing selected field fails decoding unless the wire mapping
+explicitly defines omission as `None`. Nullability alone is insufficient.
+
+Keep the generic method outside the base trait so existing `dyn` callers,
+implementations and mocks continue to compile. The target binding chooses
+the adapter once. The [Model Registry experiment](../DESIGN.md#model-registry-field-selection)
+tested separate adapters. Automatic selection through ClientHub remains
+part of the proposal. This decision covers Local and REST only.
+
+#### One invoice contract from SDK to provider
+
+**Proposed in #6467.** Start in the SDK. Today `contract_v2.rs` and
+`rest_v2.rs` both declare these signatures. In the combined form, the author
+keeps one declaration per method. The error lists illustrate the syntax.
+Use the published responses when migrating an existing API.
+
+```rust
+#[toolkit::contract(
+    gear = "api-contracts", version = "v2",
+    rest(base_path = "/api-contracts/v2", require_full_coverage,
+         openapi_docs, errors(400, 404, 500))
+)]
+pub trait PaymentApiV2: Send + Sync {
+    /// Charge a payment
+    ///
+    /// Reuse the same scoped idempotency key on retry.
+    #[idempotency(IdempotentWrite)]
+    #[post("/payments/charge")]
+    #[retryable]
+    #[rest(errors(400, 409, 500))]
+    async fn charge(&self, ctx: SecurityContext, req: ChargeV2Request)
+        -> Result<ChargeV2Response, CanonicalError>;
+
+    /// Get an invoice
+    ///
+    /// Return the invoice visible to the caller.
+    #[idempotency(SafeRead)]
+    #[get("/invoices/{invoice_id}")]
+    async fn get_invoice(&self, ctx: SecurityContext, invoice_id: String)
+        -> Result<Invoice, CanonicalError>;
+}
+```
+
+The developer implements `PaymentApiV2` and retains the local factory.
+The macro emits the separate REST projection, client and route registrar.
+Keep the existing gear attribute and v1 declaration alongside this one.
+
+```rust
+#[toolkit::provides(
+    contract = api_contracts_sdk::PaymentApiV2,
+    local = Self::build_local_v2,
+    transports = [local, rest],
+    expose = [rest],
+)]
+// Other gear attributes omitted.
+pub struct ApiContracts;
+```
+
+The host obtains the local implementation from `build_local_v2` and calls
+the generated registrar with that service, the router and the OpenAPI
+registry. The gear needs no `impl RestApiCapability` for these routes.
+An outbound REST override changes the client for other gears.
+Incoming requests still reach the local implementation. Preserve the
+existing SDK module paths and v1 registration during migration.
+
+For a custom server, replace the example's REST options with
+
+```rust
+rest(base_path = "/api-contracts/v2", require_full_coverage, server = manual)
+```
+
+Remove `#[rest(errors(...))]` from `charge`. The custom registrar owns
+the summaries and error lists for both methods through `OperationBuilder`.
+With `expose = [rest]`, supply that registrar to the host. To keep full
+control of router setup, omit `expose` and register the projection in
+`RestApiCapability` as today. Never register the same route twice.
+See the [Resource Group provider](../DESIGN.md#resource-group-provider-example).
+Keep the verbs, paths, idempotency and client retry settings in the SDK.
+The consumer keeps the [same call](#a-call-inside-init). Both choices follow
+[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
+and the [same publication checks](../DESIGN.md#contract-authoring-and-publication).
+
+**What happens on the first call?** Suppose the consumer calls
+`get_invoice` from parallel `init()` while the provider is still starting.
+The handle can wait within the caller's budget. A generated handler and a
+custom handler both stay unavailable until their provider has completed
+its required startup and host checks. An unrelated gear can still keep
+`/readyz` at 503. If the connection fails after dispatch, the
+[recovery rules](#failure-and-recovery) permit at most one eligible
+replacement read. Explicit retry on the keyed `charge` allows the configured
+client policy only. The resolver never replays that write.
+
+#### Consumer change in Account Management
+
+**Before — eager lookup.** Account Management lists `authz_resolver` in `deps`. Its `init` needs the AuthZ client to be registered already.
+
+```rust
+let authz = ctx.client_hub().get::<dyn AuthZResolverApi>()?;
+```
+
+**After — lazy binding.** Declare the SDK contract on the gear and acquire a handle in `init`. This partial diff isolates AuthZ. The remaining legacy edges still protect other eager lookups.
+
+```diff
++#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+ #[toolkit::gear(
+     name = "account-management",
+-    deps = [authz_resolver, resource_group, tenant_resolver],
++    deps = [resource_group, tenant_resolver],
+```
+
+```rust
+// Safe in init(), even when AuthZ Resolver has not started yet.
+let authz = ctx.client_hub().bind::<dyn AuthZResolverApi>()?;
+```
+
+Store the handle for protected operations. Acquiring it grants no permissions. If authorization is unavailable, the operation must fail closed.
+
+Keep `authz-resolver-sdk` in the consumer's `Cargo.toml`. Once all direct implementation uses are gone, remove the consumer's dependency on the provider crate. The embedded binary explicitly links AuthZ Resolver. A separate AM worker can omit it. The same call site works in both deployments.
+
+| Composition | ClientHub target |
+|---|---|
+| Local provider with default wiring | The provider's registered implementation |
+| Provider's own view for the selected registration with a local implementation and a configured client | Its published local implementation, even under a REST or gRPC override. No remote fallback. |
+| Other gear or process hub with a `clients.provides` transport override | The provider's registered transport client |
+| Separate process | The consumer's proxy with its own `clients.consumes` settings, using REST or opt-in gRPC when the contract and endpoint support it |
+
+#### Provider change in API Contracts
+
+**Before.** The gear declares both payment contracts with `#[toolkit::provides]` and wires each version in `init`.
+
+```rust
+#[async_trait]
+impl Gear for ApiContracts {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        self.wire_payment_api(ctx).await?;
+        self.wire_payment_api_v2(ctx).await?;
+        tracing::info!("api-contracts initialized");
+        Ok(())
+    }
+}
+```
+
+**After — no manual wiring.** Keep the two `#[provides]` declarations and their factories.
+HostRuntime calls the generated wiring for each enabled contract. If wiring was the only
+reason to implement `init()`, the entire lifecycle implementation becomes
+
+```rust
+impl Gear for ApiContracts {} // Default init(). No self.wire_* calls.
+```
+
+Keep `init()` if the gear has setup work. See [conditional providers](#conditional-providers)
+for contracts that depend on the result.
+
+#### A call inside init
+
+In a host using the proposed lifecycle, suppose A needs one invoice to initialize. B provides `PaymentApiV2`. A declares this
+dependency above `#[toolkit::gear]`.
+
+```rust
+#[toolkit::consumes(contract = api_contracts_sdk::PaymentApiV2, from = "api-contracts")]
+#[toolkit::gear(name = "invoice-reader")]
+struct InvoiceReader;
+```
+
+Inside `InvoiceReader::init()`, assume the caller has a valid `SecurityContext` and invoice ID.
+
+```rust
+// Before: the provider must already have registered a client.
+let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
+```
+
+```rust
+// After: bind() returns immediately. No provider startup order is required.
+let payments = ctx.client_hub().bind::<dyn PaymentApiV2>()?;
+
+// Optional in init(): only this call waits. The host supplies the deadline.
+let invoice = payments.get_invoice(caller, invoice_id).await?;
+```
+
+If A only needs payments later, store the handle and skip the read. The call site is
+identical for embedded, REST and supported gRPC deployments.
+
+## Lazy contract bindings
+
+**Proposed lifecycle for application gears.** A declaration describes what a gear
+consumes. It adds no startup or shutdown edge. There is no `after` list to maintain.
+
+### A cycle across two processes
+
+An arrow means **must finish a call before initialization can complete**.
+The examples assume both peers use the proposed lifecycle.
+
+| During startup | Outcome, assuming healthy peers and sufficient time |
+|---|---|
+| A and B each store a handle | Both can finish independently |
+| `A.init() → B`, B only stores A's handle | B can finish and unblock A, whichever starts first |
+| `C.init() → A` and `A.init() → B` | B becomes callable, then A, then C |
+| `A.init() → B` and `B.init() → A` | Neither can publish. A deadline or cancellation breaks the wait. Propagating the error fails startup |
+
+During migration, also check retained `deps`. If A still declares `deps = [B]`,
+B must finish before A starts. A call from `B.init()` back to A would block
+startup even if A never calls B.
+
+A cycle of handles is valid. A cycle of required calls cannot make progress.
+At request time, avoid recursive calls too. For example, a Tenant Resolver plugin
+reading Account Management's hierarchy must reach a handler that can answer from
+local state without resolving the same tenant through the plugin again.
+
+### Acquiring a handle
+
+An undeclared, ambiguous or unsupported binding fails at acquisition. A planned
+handle can exist before its target. A first bind after the initialization window
+requires an installed target.
+
+Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind()` on the consumer's own view installs the handle.
+
+- If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. Apply the [self-call rule](#calling-a-gears-own-implementation) to the provider's own view.
+- If the provider is absent from the process, the host prepares the consumer's own proxy before parallel `init()`.
+- If the gear is present but has no matching provider declaration, do not assume an early proxy. Audit its existing wiring before making a startup call.
+
+Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
+
+### Provider lifecycle
+
+HostRuntime prepares proxies for absent application providers before parallel init.
+It schedules independent application gears concurrently while respecting retained
+legacy prerequisites. No application may depend on the relative order of independent
+gears across restarts.
+
+For **individual publication**, distinguish three operations. A caller can
+hold a handle while the provider is still starting.
+
+| Operation | Who acts and when | What becomes available |
+|---|---|---|
+| Acquire a handle | Consumer A calls `bind()` for a declared dependency during `init()` | A can store the handle. An async call can wait within A's startup deadline. |
+| Prepare the implementation | Provider B can build private service state during `init()`. Its local factory can return that instance or construct one during automatic wiring after `start()`. | B can use its initialized state internally. Construction alone gives other gears no access. |
+| Publish the provider | The host runs B's automatic wiring after B completes `init()`, `post_init()` and `start()`, in that order. | Publish B's contracts together once all required wiring succeeds. Each remote surface also needs its authentication checks before accepting calls. |
+
+A failed hook prevents publication of that provider. A hook or wiring failure
+aborts host startup. Calls already made to completed peers may have had effects.
+See [publication sequencing](../DESIGN.md#publish-each-provider-independently).
+
+#### Calling a gear's own implementation
+
+During startup, use B's private service with the required caller context.
+Only call operations whose prerequisites are ready. B can hold a declared
+handle but waiting for its own publication blocks startup. Automatic wiring
+does not make `get()` available in `post_init()`.
+
+After publication, B uses its usual SDK lookup. For an automatically wired
+`#[provides]` contract with a local factory, no new attribute is needed.
+For an explicit [scope](#scopes-and-transport), select the instance first.
+
+```rust
+let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
+```
+
+With B's own gear context this returns B's local implementation, even if
+`clients.provides` selects REST or gRPC. Incoming generated routes use the
+same instance. Other gears in the process and the process hub keep the
+configured client. This avoids routing B back through its own endpoint.
+If B's local target is unavailable, fail its lookup without a network call.
+Preserve caller authorization. See [routing and factory failures](../DESIGN.md#route-calls-by-the-owning-gear).
+
+**Migration check.** Legacy `post_init()` runs after group initialization and
+consumed-client proxy wiring. A provider that explicitly registered its own
+client in `init()` could also retrieve it there. Replacing that registration
+with automatic wiring removes this early `get::<dyn MyApi>()` guarantee.
+Use private state or keep legacy registration and lifecycle until the hook
+can run independently. Moving shared registration before `post_init()`
+would let local consumers reach an unfinished provider even with HTTP closed.
+
+### Conditional providers
+
+A gear with setup work keeps its `init()`. For example, the AM prototype initializes hierarchy state there. The predicate on the gear runs afterwards, so the factory runs only when that state exists.
+
+```rust
+#[toolkit::provides(
+    contract = account_management_sdk::hierarchy::TenantHierarchyReadApi,
+    auto_wire = self.hierarchy_read.get().is_some(),
+    local = self.local_hierarchy_read,
+    transports = [local, rest],
+)]
+```
+
+A disabled contract cannot satisfy a required local binding. During migration, an existing explicit registration by the same owner satisfies the wiring step. Legacy consumers can keep `get()` and their ordering requirements.
+
+### Readiness for bound clients
+
+A handle answers “can I refer to B?” Publication answers “can B accept this call?”
+`/readyz` answers “is this process ready for normal traffic?” These can change at
+different times. B may serve an authenticated call while an unrelated gear keeps
+`/readyz` at 503. Directory membership alone proves neither reachability nor domain
+readiness. Guard required domain state inside the operation.
+
+Missing required local registrations or remote proxies fail startup at the wiring
+checkpoint. A remote endpoint may appear later. Keep the existing
+[discovery gates](#discovery-and-readiness) and never wait for both processes to
+report ready before either may publish.
+
+### Deadlines and cancellation
+
+Bound async calls in parallel `init()` inherit its remaining deadline and cancellation
+in the same task. Waiting for registration, discovery and any transport attempts share
+one budget. A nested limit can only shorten it. Explicitly propagate a budget to a
+separate task. The implicit budget covers `init()` only. It does not extend to
+`post_init()` or `start()`. Without a waiting scope a missing local target returns `BINDING_PENDING`.
+Synchronous calls and immediate stream opens cannot suspend for registration.
+
+### Failure and recovery
+
+| Observation | Action |
+|---|---|
+| Still waiting for a local target or proxy to be installed | Stop at cancellation or deadline. No provider call has started |
+| Timeout or cancellation inside a proxy or after dispatch | Treat the outcome as unknown. Do not infer that a write failed |
+| Confirmed connection loss on an eligible discovered unary `SafeRead` | Allow at most one replay to a different serving endpoint within the same budget |
+| Application error, bare 503 or gRPC `Unavailable`, TLS or authentication failure | No replay under this policy |
+| Provider restarts at the same address | A later independent call can use it. The original request gets no same-address replay |
+
+A later call reuses the binding. Consumers sharing a resolver can share discovery
+work. They keep separate clients, credentials, cancellation and deadlines. Writes
+and streams get no additional retry. See the [runtime design](../DESIGN.md#lazy-binding-prototype)
+for eligibility, selection and failure handling.
+
+### Scopes and transport
+
+In Contracts 1.0, a `ClientScope` selects one registration of the same
+Rust interface. The host installs scoped bindings explicitly. Ordinary
+bindings have no scope. Resolve the exact (contract, optional scope) pair
+before comparing the caller with the registration owner. Never substitute
+another scope or an unscoped client.
+
+```rust
+let rates = ctx.client_hub().get_scoped::<dyn RateProviderV1>(&scope)?;
+```
+
+Under a REST or gRPC override, the rate aggregator gets its local service
+for its own scope and the configured client for the ECB source's scope.
+This requires a provider registration with a local implementation.
+Legacy registrations with a single client still share that client.
+
+Support a remote binding to an explicitly configured endpoint for a known
+scope. An explicitly bound consumer proxy remains pinned to that target.
+Defer automatic discovery by scope and dispatch to multiple instances on
+one endpoint. See [scoped routing and discovery](../DESIGN.md#select-an-instance-of-the-same-contract).
+
+Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
+
+With the transport policy proposed in ADR-0013 (#6288), the binding must retain the remote client’s TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Automatic plugin selection and discovery remain follow-up work under #6191 and #6179.
+
+## Backward compatibility and migration
+
+Keep eager `get()` and `try_get()`, explicit provider wiring, system startup and GTS admission intact.
+Retain existing hard dependencies until eager calls, plugins and shutdown constraints have been audited.
+Link intended providers explicitly in the composition root. Check the registered gear set and dependency
+tree before removing an edge. A contract declaration introduces no new drain ordering. Final removal
+of `deps` is tracked in #6384.
 
 ## Decision Outcome
 
-Chosen option: **Option B — `#[toolkit::consumes]` explicit macro.**
-
-Option A requires the framework to infer, for every gear name, which Rust trait `TypeId` to wire.
-There is no static mapping — a gear may provide multiple contracts — and a convention-based
-name→`TypeId` lookup would require either fragile string matching or a global side-table populated
-by provider-side inventory items, reintroducing provider-crate linkage. Option C is the status quo;
-it does not satisfy the SDK-only or discovery requirements.
+**Reference for existing gears on main.** The accepted API uses eager lookup. Keep using
+this path until the opt-in behavior above is implemented and enabled in the host.
+The declaration and configuration syntax below is shared by both paths.
 
 ### Macro shape
 
 ```rust
-#[toolkit::gear(name = "orders")]
 #[toolkit::consumes(contract = billing_sdk::BillingApi, from = "billing")]
 #[toolkit::consumes(contract = inventory_sdk::InventoryApi, from = "inventory")]
-pub struct OrdersGear { … }
+#[toolkit::gear(name = "orders")]
+pub struct OrdersGear;
 ```
 
-Multiple `#[toolkit::consumes]` attributes are allowed on the same struct, one per dependency trait.
+Multiple `#[toolkit::consumes]` attributes are allowed on the same struct.
 Each is independent; they may name the same or different provider gears. One attribute can also
 list several contracts. A top-level `from` applies to every entry, and an entry can set its own
 `from` or `resolving_client`:
@@ -103,7 +508,8 @@ list several contracts. A top-level `from` applies to every entry, and an entry 
         billing_sdk::BillingApi(from = "billing"),
     ],
 )]
-pub struct OrdersGear { … }
+#[toolkit::gear(name = "orders")]
+pub struct OrdersGear;
 ```
 
 The list form expands to the same registrations as one attribute per contract. A contract consumed
@@ -114,7 +520,8 @@ is the default:
 
 ```rust
 #[toolkit::consumes(contract = payments_sdk::PaymentApi, from = "payments", transport = grpc)]
-pub struct OrdersGear { … }
+#[toolkit::gear(name = "orders")]
+pub struct OrdersGear;
 ```
 
 The transport is chosen here, in code, not in config. REST wires
@@ -126,200 +533,61 @@ trait; `resolving_client = path` overrides the path.
 
 ### What the macro generates
 
-For each `#[toolkit::consumes(contract = C, from = "name")]` the macro emits an `inventory::submit!`
-of a `ConsumerRegistration`:
+Each declaration submits a `ConsumerRegistration` with an owner gear, a provider gear and a typed
+wiring function. Put `#[toolkit::consumes]` above `#[toolkit::gear]` so it can read the explicit
+gear name. Otherwise the owner defaults to the struct name in kebab case. The owner selects the hub
+view and configuration. An unknown owner can leave an override unused. HostRuntime uses the process-wide hub for such registrations, including SDK-level clients.
 
-```rust
-inventory::submit! {
-    toolkit::discovery::ConsumerRegistration {
-        owner_gear: "orders",
-        dep_gear:   "billing",
-        wire: |hub: &ClientHub,
-               resolver: Arc<dyn EndpointResolver>,
-               tuning: ClientTuning|
-              -> anyhow::Result<WireOutcome> {
-            // Short-circuit: Profile 1 in-process impl already present.
-            if hub.try_get_local::<dyn billing_sdk::BillingApi>().is_some() {
-                return Ok(WireOutcome::Local);
-            }
-            // This view already holds a proxy for the contract: in a gear's
-            // view, a second `#[consumes]` of it (boot error); in the
-            // process-wide hub, reuse it.
-            if hub.has_remote_proxy::<dyn billing_sdk::BillingApi>() {
-                if let Some(owner) = hub.owner() {
-                    anyhow::bail!("gear `{owner}` declares #[toolkit::consumes] for \
-                                   `billing_sdk::BillingApi` more than once");
-                }
-                return Ok(WireOutcome::Remote);
-            }
-            // `tuning` is prepared by the proxy-wiring phase from the consumer's
-            // `clients.consumes.<dep>` config and already carries the process's
-            // platform-plane credential source, so the resolving client's
-            // platform-plane methods attach `X-ToolKit-Internal-Token`
-            // (no credential in Profile 1 attaches nothing).
-            let client = billing_sdk::BillingApiRestResolvingClient::new(resolver, "billing", tuning);
-            hub.register_remote_proxy::<dyn billing_sdk::BillingApi>(Arc::new(client));
-            Ok(WireOutcome::Remote)
-        },
-    }
-}
-```
+### Relationship to `#[toolkit::provides]`
 
-With `transport = grpc` the closure differs in two places: it builds
-`billing_sdk::BillingApiGrpcResolvingClient::new(resolver, "billing", tuning)`, and both remote
-returns are `WireOutcome::RemoteGrpc { service: billing_sdk::BillingApiGrpcResolvingClient::GRPC_SERVICE }`,
-so the runtime knows which gRPC service to probe for readiness. `WireFn` and
-`ConsumerRegistration` are the same for both transports.
+On main, `#[toolkit::provides]` generates `wire_<contract>`. The provider explicitly calls it to register
+the result of its local factory or a configured transport client. The shared provider registration is
+visible to all consumer views. A local registration in the hub therefore describes ownership and does
+not by itself prove a call stays in memory.
 
-**Each consumer gets its own proxy.** The runtime calls `wire` with the owner gear's view of the
-hub, `ClientHub::for_gear(owner_gear)`. Local and scoped registrations are shared by all views;
-a proxy registered through `register_remote_proxy` belongs to the view's owner. So two gears that
-consume the same contract each get a proxy built from their own `clients.consumes.<dep>` settings
-(endpoint, timeout, retry, `require_tls`, pool), whatever the wiring order. `GearCtx::client_hub()`
-returns the gear's view, and `get`/`try_get` there return, in order: a local impl, the gear's own
-proxy, a process-wide proxy. A local impl registered after wiring still wins. A registration whose
-`owner_gear` is not a gear in the process (an SDK-level one such as cluster-sdk's) is wired into
-the plain hub, and its proxy is process-wide. One gear declaring the same contract twice would get
-one proxy for both declarations. The macro rejects that at compile time for declarations on one
-struct. The wire fn also refuses it at boot, but only on the remote path: with a co-located
-provider both declarations resolve to the local impl.
+### Runtime integration
 
-**The short-circuit must use `try_get_local`, not `try_get`.** Proxies are stored apart from
-local registrations, and `try_get_local` sees only the latter. `try_get` also returns a
-process-wide proxy; reporting that as `Local` would mark the `DependencyChecker` entry resolved.
-The checker is sticky, so `/readyz` would go 200 with no provider up.
+1. The registry orders gears within startup groups using explicit `deps`. A missing hard dependency
+   or a cycle of hard dependencies fails startup. `#[consumes]` does not link a provider crate.
+2. HostRuntime wires registrations in batches. System clients and clients needed for GTS publication
+   have earlier phases. Remaining application consumers are wired after application `init` and before
+   `post_init`. An arbitrary application client is therefore not guaranteed during `init`.
+3. For each owner, HostRuntime reads client settings and supplies the appropriate resolver and tuning.
+   The generated function checks `try_get_local`. A hit returns `WireOutcome::Local`. Plain `try_get`
+   could also see a consumer proxy and would confuse it with a provider registration.
+4. Otherwise the function installs a resolving proxy in the owner's view and returns `Remote` for REST
+   or `RemoteGrpc { service }` for gRPC. A registered in-process dependency with no usable local
+   registration, static override or API for the selected transport fails wiring. A later discovery
+   probe never installs a second proxy.
 
-Two details differ from the sketch this ADR originally carried, both load-bearing:
+### Discovery and readiness
 
-* **`wire` takes an `Arc<dyn EndpointResolver>`, not a resolved `&str` endpoint.** Wiring therefore
-  happens once, at startup, and the client resolves (and re-resolves) the provider address per call.
-  A provider that restarts on a new address is picked up without re-wiring the consumer.
-* **`wire` returns [`WireOutcome`](../../../../libs/toolkit/src/discovery.rs)**, distinguishing a
-  dependency satisfied in-process (`Local`) from one bound to a remote client: `Remote` for a REST
-  client, `RemoteGrpc { service }` for a gRPC client. Only remote deps gate `/readyz` and get a
-  background resolve loop; a co-located local impl is marked readiness-resolved immediately and
-  spawns no directory probe. Returning `()` — as the original sketch did — would have forced every
-  embedded-profile gear to wait on a directory it never needs. `WireOutcome` is
-  `#[non_exhaustive]`.
+| Target | Resolution | Discovery gate |
+|---|---|---|
+| Provider registration | Already in the hub | None |
+| Static proxy | Configured URI | None, even if unreachable |
+| Discovered REST proxy | Provider gear name | Wait for a REST endpoint |
+| Discovered gRPC proxy | Versioned gRPC service name | Wait for that service |
 
-**Topology: `#[toolkit::consumes]` does not inject a topo-sort dependency.** An earlier draft of this
-ADR had it insert `from` into the gear's `deps`; the shipped macro deliberately does not. Two reasons:
-a separate attribute cannot mutate the `&'static` deps baked in by `#[toolkit::gear]`, and
-auto-injecting `from` would make the topo-sort *fail* whenever the provider is remote and therefore
-absent from the local registry — the opposite of the non-blocking-startup model this ADR is built on.
-Co-located hard dependencies stay explicit in `#[toolkit::gear(deps = [...])]`; everything else is
-tolerated lazily by the resolving client.
+HostRuntime collects outstanding targets across consumers and wiring batches. A static address for
+one consumer cannot satisfy another consumer's discovery requirement. All required targets for a
+provider must resolve. With no Directory client, discovery targets remain unresolved. The readiness
+probe stops tracking a target after initial resolution. Generated clients still resolve on calls.
 
-### Runtime integration — proxy-wiring phase (`runtime/host_runtime.rs`)
+Directory prefers `Ready` or `Healthy` instances. If none qualify, it can return a `Registered`
+instance or a `Quarantined` instance during the grace period after lease expiry. It excludes
+observed `Draining` instances and records past grace. This lets two workers discover one another
+without waiting for joint readiness. Callers must still handle unavailable operations.
 
-After init and before post-init, the bootstrap wires every `ConsumerRegistration` into its owner's
-view of the hub, then spawns a resolve loop for the deps that bound through discovery:
+The resolver treats typed `DirectoryNotFound` as an ordinary miss (`Ok(None)`). Directory errors and
+lookup timeouts leave the probe pending with diagnostics. REST and gRPC use separate success caches.
+`DirectoryEndpointResolver` caches hits for 1.5 seconds. The circuit breaker can invalidate a failed
+target so a subsequent call can discover a replacement. See [ADR-0009](0009-cpt-cf-binding-adr-client-circuit-breaker.md).
 
-```text
-for each ConsumerRegistration:
-    (endpoint, grpc_endpoint, tuning) = read_consumer_wiring(owner_gear, dep_gear)  // ConsumerWiring
-    hub = client_hub.for_gear(owner_gear) if owner_gear is a gear here, else client_hub
-    resolver = directory, with endpoint / grpc_endpoint (else endpoint) as static
-               overrides for REST / gRPC lookups
-    outcome = ConsumerRegistration.wire(hub, resolver, tuning)?
-    match outcome:
-        Local                                      → resolve_now += dep_gear
-        Remote, endpoint set                       → resolve_now += dep_gear
-        RemoteGrpc, grpc_endpoint or endpoint set  → resolve_now += dep_gear
-        Remote, in-process dep serves no REST API  → boot error
-        RemoteGrpc, in-process dep serves no gRPC  → boot error
-        Remote                                     → probes[dep_gear] += Rest
-        RemoteGrpc { service }                     → probes[dep_gear] += Grpc(service)
-    if owner_gear wires dep_gear over REST and gRPC and only `endpoint` is set → boot error
-
-mark readiness-resolved: resolve_now - keys(probes)   // no directory probe at all
-spawn probe for probes: loop with exponential backoff (100 ms → 200 ms → … → 30 s cap):
-    for each dep_gear, for each pending target:
-        Rest          → DirectoryService.resolve_rest_service(dep_gear)
-        Grpc(service) → DirectoryService.resolve_grpc_service(service)
-    mark dep_gear readiness-resolved once all of its targets resolved
-    after ~10 rounds, warn once per gRPC service still missing (grpc-hub listen_addr / advertise_addr)
-
-when no dep_gear remains unresolved:
-    state = ready   →   /readyz responds HTTP 200
-```
-
-A dep is resolved at wiring time only when no consumer of it needs discovery: with one consumer on
-a static endpoint and another on discovery, the dep waits for the probe. A dep consumed over both
-transports (by one gear or by two) is probed for both targets and becomes ready only when its REST
-endpoint and its gRPC service both resolve.
-
-"Serves no gRPC" means the dep is a gear in this process without a gRPC service capability; a
-`RemoteGrpc` binding to it could never resolve. When a `RemoteGrpc` client's `clients.consumes` entry sets
-knobs a gRPC client does not apply (the REST-only `pool_max_idle_per_host`, `pool_idle_timeout`,
-`max_concurrent_requests`, and `stream_reconnect`, since gRPC streams do not reconnect yet), the
-phase logs a `warn!` that they have no effect. `clients.provides` with `transport: grpc` warns the same way.
-
-Wiring happens once and up front; the probe only drives *readiness*, not the binding. The client
-registered for a `Remote` dep resolves its endpoint per call through the same
-`EndpointResolver`, so a provider that restarts elsewhere is followed without re-wiring.
-
-Re-resolution is triggered on `DirectoryClient` reconnect to handle provider restarts. The backoff
-policy and reconnect behaviour are consistent with the self-registration retry already specified in
-vision ADR-0007.
-
-**The not-found sentinel is load-bearing.** `EndpointResolver` distinguishes
-`Ok(None)` ("the lookup succeeded; nothing is registered yet") from `Err` ("the
-directory itself failed"), and that distinction decides whether a routine startup
-race is logged at `debug` or `warn`. It only works if the directory client
-constructs the typed `DirectoryNotFound` sentinel: `DirectoryEndpointResolver`
-downcasts to it, and a bare `anyhow` falls through to the `Err` arm. Both clients
-must therefore produce it — `LocalDirectoryClient` on an empty `GearManager`
-lookup, and `DirectoryGrpcClient` on `tonic::Code::NotFound` — and the
-orchestrator's gRPC server must map only genuine not-found to `NotFound` rather
-than blanket-mapping every failure. Getting this wrong is not a loud failure: the
-system still converges, but every unresolved dependency is reported as a
-directory outage, and the resolving client warns on *every* business call to a
-provider that has simply not started yet.
-
-> **Amendment (2026-11-23; implementation ownership):** The local client is now
-> the service-discovery-owned adapter in
-> `gears/system/service-discovery/src/local_directory_client.rs` (see
-> [ADR-0011](../../toolkit-oop/ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md)).
-> This changes its ownership, not the typed `DirectoryNotFound` contract.
-
-**Endpoint resolution is memoized** for `DirectoryEndpointResolver::TTL` (1500 ms).
-Only successes are cached; REST answers are keyed by gear name and gRPC answers by
-service name, apart. An attempt that the client's circuit breaker classifies as an
-endpoint failure (`cpt-cf-binding-adr-client-circuit-breaker`) calls
-`EndpointResolver::invalidate(target)`, at most once per second per endpoint, which
-drops that entry; the next call asks the directory again. A provider that moves is
-therefore followed at the next call after its old endpoint fails, and otherwise
-within roughly the TTL.
-
-**gRPC resolves by service name, not by gear.** `ResolveTarget::Grpc { gear, service }`
-resolves through `DirectoryClient::resolve_grpc_service(service)`, which answers with
-any healthy instance advertising that service, whichever gear it belongs to (see
-`cpt-cf-adr-instance-addressable-discovery`). `from` names the providing gear for
-logs, errors, readiness and the in-process check; it does not filter the lookup.
-The directory refuses a gRPC service name already owned by another gear, so a name
-cannot silently move between gears. The service name carries the contract's major
-version (`cpt-cf-binding-adr-contract-versioning`), so each major resolves on its own.
-
-`EndpointResolver` gained default methods for this: `resolve_grpc_endpoint(service)`
-(default `Ok(None)`, so a resolver written before gRPC consumers leaves them
-unresolved rather than misrouted), `resolve_target(&ResolveTarget)`, and
-`invalidate(&ResolveTarget)` (default no-op). `DirectoryResolvingClient` serves both
-transports and keeps one client per endpoint URI (up to 16), each with its own
-breaker, so the directory's round-robin neither rebuilds clients nor resets breakers.
-
-### Runtime integration — embedded profile (Profile 1)
-
-For a co-located provider the `wire` closure calls `hub.try_get::<dyn BillingApi>()` first; if the
-local implementation is already registered it returns `WireOutcome::Local` immediately — no HTTP
-client, no discovery call, no polling task, and no `/readyz` gating.
-
-Ordering here comes from `#[toolkit::gear(deps = [...])]`, not from `#[toolkit::consumes]`. If the
-provider is declared as a hard dep the topo-sort initialises it first and the short-circuit always
-hits; if it is not, the consumer may wire before the provider registers and will fall through to the
-resolving client. That is a correctness-preserving fallback rather than a failure — the client
-resolves per call — but it costs an HTTP hop to an in-process gear, so declare co-located providers
-in `deps` when you want the local path guaranteed.
+A REST lookup identifies a gear, not its API version. A missing route can still return 404. A gRPC
+service name includes the major version, but cannot prove that a particular method exists. See
+[ADR-0008](0008-cpt-cf-binding-adr-grpc-projection.md) and
+[OoP readiness](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md) for the complete probe semantics.
 
 ### Consumer wiring: endpoint override + client tuning
 
@@ -330,7 +598,7 @@ Client settings live in their own section of the gear's entry, `gears.<gear>.cli
 # config.yaml
 gears:
   orders:
-    config: { ... }                         # the gear's own configuration only
+    config: {}                         # the gear's own configuration only
     clients:
       defaults:                             # tuning for every client this gear builds
         timeout: "5s"
@@ -362,260 +630,45 @@ gears:
 * An OoP child receives the section from the master with its rendered config (`RenderedGearConfig`);
   a `clients` section in the child's local `--config` replaces it, as `config` does.
 
-**Why a separate section.** The keys belong to the framework, not to the gear. Inside `config` they
-reached the gear's own deserializer: a gear with `#[serde(deny_unknown_fields)]` refused them, so
-gears declared placeholder fields only to let them through. The same arrangement is common elsewhere:
-Spring Cloud OpenFeign keeps per-client settings under `spring.cloud.openfeign.client.config.<name>`
-with a `default` entry, Quarkus REST Client under `quarkus.rest-client."<key>"`, Resilience4j under
-`instances.<name>` with `configs.default`. The earlier `config.consumer_wiring` and
-`config.client_wiring` keys are not read any more.
+The declaration selects the transport on main. The consumer entry supplies tuning and endpoints.
+The gRPC path uses timeout, retry, TLS requirement and circuit breaker settings. REST-only connection
+pool, concurrency and stream reconnect settings produce warnings for gRPC. Invalid entries fail
+startup with the configuration path.
 
-`ConsumerWiring` carries **no** `transport` tag (contrast the provider-side `ClientWiring`): the
-transport is chosen in code, by `transport = …` on `#[toolkit::consumes]`. One `clients.consumes.<dep>`
-entry therefore serves every client the gear builds for that dep. A gRPC client reads `timeout`,
-`retry`, `require_tls` and `circuit_breaker`; it ignores the REST pool and concurrency knobs, and
-the phase warns when they are set for it.
+| Override | REST | gRPC |
+|---|---|---|
+| Neither | Discovery | Discovery |
+| `grpc_endpoint` only | Discovery | Static gRPC address |
+| `endpoint` only | Static REST address | Also used for a gRPC-only client |
+| Both | `endpoint` | `grpc_endpoint` |
 
-The circuit breaker is on by default for every client wired here, REST and gRPC; `circuit_breaker:
-{ enabled: false }` turns it off for the dep (`cpt-cf-binding-adr-client-circuit-breaker`).
+A consumer using both remote transports for the same provider must supply `grpc_endpoint` if it
+sets `endpoint`. A pinned address has no Directory fallback or hot reload. A provider registration
+still takes precedence. On main, an explicit provider transport applies process-wide. Consumer transport
+selection and SDK-specific options are separate work in #5752 and #6106.
 
-This is the caller-owned config surface that [DESIGN §1.3](../DESIGN.md#13-operational-semantics)
-specifies for remote contracts — "Own config (URL, timeout, retry policy) via `ClientConfig`" — now
-reachable on the actual high-concurrency gear-to-gear caller. `ConsumerWiring` deserializes into a
-`ClientTuning` whose `apply_to(endpoint)` produces that per-call `ClientConfig`.
+## Considered Options
 
-The proxy-wiring phase (`host_runtime::run_proxy_wiring_phase`) reads the entry via
-`toolkit::clients_config::consumer_wiring(...)`, splits it into `(endpoint, tuning)`, threads the process's platform-plane
-credential onto the tuning, and hands it to `ConsumerRegistration::wire`. A present-but-unparseable
-entry — wrong shape, wrong-typed tuning, or a non-absolute `endpoint` (validated at parse time by
-`ConsumerWiring`'s `deserialize_with`) — is a boot error (`RegistryError::ProxyWiring`), matching the
-provider side (`toolkit::wiring::read_wiring`); it is never downgraded to discovery.
+- **Infer order from `#[consumes]` or add `after`.** Both force users to order
+  gears that may only store each other's handles.
+- **Run all application initializers serially.** If A runs first and waits for B,
+  the host cannot start B. Failing immediately makes a one-way call order-dependent.
+- **Expose unfinished providers.** A 503 readiness response cannot prevent a direct
+  caller from changing state. A later startup failure cannot undo that change.
+- **Wait for the entire process before publishing any provider.** A can block the
+  very barrier that would let it call an already initialized B.
 
-**`endpoint` present** → REST lookups for the dep return that address, bypassing the directory, and
-a REST client of it is readiness-resolved immediately (no probe loop). gRPC lookups return
-`grpc_endpoint` when set, else the same `endpoint`. Lookups for a transport with no override still
-go to the directory, so `grpc_endpoint` alone pins only the gRPC client. The override is logged at
-`warn!`. **Both omitted** → discovery is untouched; only tuning applies. (`StaticEndpointResolver`
-in `toolkit::discovery` has the same split through `with_grpc_endpoint`.) The resolver handed to a
-wire fn reports a gRPC override through `EndpointResolver::static_grpc_endpoint`, without a lookup;
-the default is `None`. A hand-written wire fn whose client cannot resolve per call (cluster-sdk's)
-uses it to pin a channel to the configured address.
+## Confirmation
 
-A gear that consumes one dep over **both** REST and gRPC with only `endpoint` set fails at boot
-(`RegistryError::ProxyWiring`): one address cannot serve an HTTP listener and a gRPC listener, and
-the error asks for `grpc_endpoint`.
-
-The `<owner>` segment is `ConsumerRegistration::owner_gear`. `#[toolkit::consumes]` takes it from
-`name = "..."` of a `#[toolkit::gear]` written below it on the same struct; otherwise it uses the
-**kebab-case of the struct's ident** (`struct ApiContractsConsumer` → `api-contracts-consumer`).
-If `owner_gear` is not a registered gear, the key will not resolve; the proxy-wiring phase emits a
-`warn!` naming both rather than ignoring the override silently.
-
-Known limits of the escape hatch: exactly one address per transport (no list, weights or failover), no fallback to
-the directory if that address is dead, no metadata or version predicate, and it is read once at
-startup with no hot reload.
-
-**The production guard is deferred, and now superseded for directory-less mode.** This ADR originally specified that
-the key's presence in a production configuration should be a fatal startup error. The runtime has no
-deployment-profile or environment concept to key that on — `AppConfig` carries no `profile` field — so the guard
-would require a deliberate config-schema change first.
-`cpt-cf-adr-optional-service-discovery` resolves the direction rather than adding that guard: under the explicit
-`discovery: none` mode the static `endpoint` is a **supported** production resolution mechanism, so a blanket
-"fatal in production" guard would be wrong. The key remains discouraged (and should still warn) under
-`discovery: directory`, where directory resolution is the intended path. That ADR also owns updating the `warn!`
-text and the "dev/test" / "Not for production use" doc comments on `ConsumerWiring::endpoint` and
-`StaticEndpointResolver` so they distinguish the two modes.
-
-### Readiness response shape
-
-`/readyz` is served from `ReadinessReport` (`toolkit::runtime::readiness`). While a consumed
-dependency is still unresolved:
-
-```json
-HTTP 503
-{ "state": "starting", "ready": false, "unresolved_deps": ["billing"] }
-```
-
-Once every remote (`Remote` or `RemoteGrpc`) dependency has resolved:
-
-```json
-HTTP 200
-{ "state": "ready", "ready": true }
-```
-
-`state` is the primary signal and has four variants — `starting`, `ready`, `degraded`, `draining`.
-`degraded` maps to `200` (serving with a healthcheck reporting reduced functionality), `draining`
-to `503` during graceful shutdown. `ready` is a convenience mirror of `state ∈ {ready, degraded}`
-for probes that would rather not encode the state→status mapping. `unresolved_deps` lists only
-dependencies bound remotely and is omitted from the body when empty — a dependency satisfied
-in-process ([`WireOutcome::Local`](#what-the-macro-generates)) never appears there.
-
-This is the shape specified by the accepted eventual-readiness ADR
-(`cpt-cf-adr-eventual-readiness`).
-
-### Known limitation: "resolved" is not "conformant"
-
-**Accepted, not fixed.** A dependency is marked resolved as soon as the directory
-returns *any* live endpoint for the gear name. Nothing checks that the provider
-actually serves this contract: not the base path, not the schema, not the major
-version. A consumer of `PaymentApiV2` therefore goes Ready against a provider
-that only serves `/v1/**`, and discovers the mismatch as a 404 on its first call.
-There is no contract identity on the wire — no hash, no version handshake — so
-schema evolution rests entirely on `oasdiff` in CI.
-
-Two things make this tolerable rather than dangerous. Both versions of a contract
-are normally served by the *same* provider (ADR-0007: parallel traits on one
-router), so "the gear is up but serving the wrong major" means a genuinely
-mis-deployed topology rather than routine startup churn. And the failure is a
-clean 404 at the call site, not silent data corruption.
-
-A gRPC consumer is better placed: it resolves the service name, which carries the
-major version (`billing.v2.PaymentApi`), so it does not go Ready against a provider
-serving only another major. Within one major it still cannot tell an older minor
-release apart; a call to an RPC that release lacks returns canonical `Unimplemented`
-(`cpt-cf-binding-adr-contract-versioning`).
-
-Related and deliberate: `DependencyChecker` stores a bare `bool` per dependency,
-so `Local`, directory-resolved, and static-override all collapse into one
-`true`. `/readyz` cannot distinguish them. `unresolved_deps` is the only
-per-dependency detail exposed.
-
-Closing this needs a contract identity exchanged at resolve time — the provider
-advertising which contracts and majors it serves, and the consumer checking its
-own `base_path`/version from the IR against that. That is a wire-protocol
-addition on both sides and belongs in its own ADR; tracked as follow-up.
-
-### Relationship to `#[toolkit::provides]`
-
-`#[toolkit::provides]` (ADR-0001, producer side) generates a `wire_<contract>()` method on the
-gear struct. `ClientWiring::Rest { endpoint }` within `#[toolkit::provides]` remains valid as a
-standalone-mode override for provider gears that also act as self-contained OoP processes
-(e.g., the `api-contracts` example with `transport = rest`). It is not the primary wiring path for
-consumers in a multi-gear topology. The `wire_*` methods are not removed; they remain usable in
-unit tests and manual integration setups.
-
-### Consequences
-
-* Consumers depend only on the `*-sdk` crate (e.g., `billing-sdk`). The provider's implementation
-  crate (`billing`) is never a direct or transitive dependency of the consumer binary.
-* `ConsumerRegistration` and its `inventory::submit!` become part of the public API surface of
-  `toolkit` (`toolkit::discovery`); changes to its fields are semver breaking changes.
-* Gears declaring `#[toolkit::consumes]` that are built as in-process libraries still compile; the
-  generated `inventory::submit!` is emitted unconditionally. In Profile 1 builds the bootstrap
-  iterates the registrations and the `try_get` short-circuit fires for all of them.
-* Init cycle detection stays with `deps`, not with `consumes`: a cycle `orders → billing → orders`
-  is caught by the existing topo-sort only for providers the author declared in
-  `#[toolkit::gear(deps = [...])]`. A consumed-but-undeclared provider is invisible to cycle
-  detection by design — it may not even be in this process. The resolving client's per-call lookup
-  is what makes that safe: a mutual dependency degrades to `ServiceUnavailable` until both sides are
-  up, instead of deadlocking startup.
-* `SecurityContext` propagation: the generated `BillingApiRestClient` extracts the raw bearer token
-  from the passed `SecurityContext` and forwards it in the `Authorization` header. The full
-  `SecurityContext` struct is not serialised over the wire; the receiving gear reconstructs context
-  from the incoming `Authorization` and `x-secctx-bin` headers via its own middleware, consistent
-  with vision ADR-0002 (`cpt-cf-adr-auth-edge-only`).
-
-### Confirmation
-
-* Unit test: macro expansion for `#[toolkit::consumes(contract = BillingApi, from = "billing")]`
-  produces a `ConsumerRegistration` with the correct `owner_gear`, `dep_gear`, and a `wire`
-  closure that compiles against `billing_sdk` alone (no `billing` impl crate in scope).
-* Unit test: `wire` short-circuits when `hub.try_get::<dyn BillingApi>().is_some()`, returning
-  `WireOutcome::Local` so the dep never gates `/readyz`.
-* Unit tests (`consumes.rs`): `transport = grpc` wires `<Contract>GrpcResolvingClient` and returns
-  `RemoteGrpc { service: …::GRPC_SERVICE }`; REST is the default; an entry can set its own
-  transport; an unknown transport is a compile error.
-* Runtime tests (`host_runtime.rs`): a gRPC dep resolves only when its service is published (a REST
-  endpoint of the gear does not count); a dep consumed over both transports waits for both;
-  `grpc_endpoint` pins only the gRPC client; one `endpoint` for both transports is a boot error.
-* Integration tests (`api-contracts`): `grpc_consumer_runtime.rs` runs a gRPC consumer through the
-  `HostRuntime` phases against a provider published by a gRPC hub; `grpc_resolving.rs` covers
-  eventual readiness, a provider that moved, the breaker, per-major routing and `Unimplemented`.
-* Integration test (Profile 1): `OrdersGear` initialises after `BillingGear` (topo-sort);
-  `wire` short-circuits; `hub.get::<dyn BillingApi>()` returns the local implementation.
-* Integration test (Profile 2/OoP): `OrdersGear` starts as OoP; bootstrap polls
-  `resolve_rest_service("billing")`; wires `BillingApiRestClient`; `/readyz` transitions 503 → 200.
-* Negative compile test: `cargo check --package orders` with only `billing-sdk` (not `billing`) in
-  `Cargo.toml` must pass.
-* Negative runtime test: static endpoint key present in a config tagged `profile = production`
-  causes a fatal startup error with a clear message.
-
-## Pros and Cons of the Options
-
-### Option A: Convention-Based Auto-Wiring
-
-Bootstrap iterates `deps`, calls `resolve_rest_service`, and for each resolved name searches a global
-name → `TypeId` registry to find the matching factory.
-
-* Good, because no new macro syntax is required on the consumer side.
-* Bad, because a gear that provides multiple contracts (e.g., `BillingApi` and `AuditApi`) requires
-  an additional disambiguation step that cannot be expressed by name alone.
-* Bad, because the factory is only available if the provider's inventory item was linked into the
-  binary, reintroducing provider-crate linkage — the exact problem this ADR exists to eliminate.
-* Bad, because convention-based name→type mapping is fragile across rename refactors; the framework
-  cannot distinguish a missing dep from a misspelled dep name until runtime.
-
-### Option B: `#[toolkit::consumes]` Explicit Macro (chosen)
-
-Consumer declares the contract type and dep name explicitly. Macro generates a typed factory owned
-by the consumer binary. No inference, no provider linkage.
-
-* Good, because the trait type is explicit — the compiler verifies it exists in the SDK crate at
-  `cargo check` time.
-* Good, because the factory is owned by the consumer binary; no provider code needs to be linked.
-* Good, because one macro attribute per consumed contract serves as clear, greppable documentation
-  of gear dependencies.
-* Neutral, because requires a new macro attribute; adds a small amount of syntax to learn.
-* Neutral, because adding a consumed contract requires both a `Cargo.toml` dep on the SDK crate and
-  a `#[toolkit::consumes]` attribute — two places. Mitigated: omitting either produces a loud
-  compiler error before any tests run.
-
-### Option C: Static `ClientWiring::Rest { endpoint }` as Primary Path
-
-Document the current pattern; require authors to configure static endpoints.
-
-* Good, because no new framework code is required.
-* Bad, because violates the SDK-only dependency requirement — the provider crate is still needed as
-  a stub in many configurations.
-* Bad, because static endpoints make multi-instance load-balancing and provider restart recovery
-  impossible without manual configuration changes.
-* Bad, because there is no readiness gating — a consumer that cannot reach its provider fails at
-  the first call site with a generic HTTP error rather than at startup with a structured `/readyz`
-  503 that identifies the unresolved dependency.
+Test both startup orders, simultaneous starts, cyclic handles, one-way calls, a
+three-gear chain and mutual waits. Repeat in embedded and separate authenticated
+REST and gRPC hosts. Inject failure at each provider hook. Check publication,
+Directory, readiness, bounded cancellation, independent consumers, legacy wiring
+and release of cyclic handles. Verify recovery with stale leases and without
+replaying writes. See [DESIGN](../DESIGN.md#lazy-binding-prototype) for the matrix.
 
 ## More Information
 
-* ADR-0001 — contract source of truth:
-  [`0001-cpt-cf-binding-adr-contract-source-of-truth.md`](./0001-cpt-cf-binding-adr-contract-source-of-truth.md)
-  — `#[toolkit::provides]` (producer side); this ADR adds the symmetric consumer-side counterpart.
-* Vision ADR-0007 (PR #1957) `cpt-cf-adr-eventual-readiness` — specifies the background dependency
-  resolution loop and readiness gating model; this ADR implements the developer-facing API for that
-  mechanism.
-* Vision DESIGN.md (PR #1957) § `cpt-cf-component-oop-bootstrap` — lists "background dependency
-  resolution — poll `DirectoryService` for each `deps` entry, wire REST clients into `ClientHub`"
-  as a gap; this ADR closes it.
-* Vision ADR-0002 (PR #1957) `cpt-cf-adr-auth-edge-only` — defines `SecurityContext` propagation
-  semantics (`bearer_token` forwarded via `Authorization` header, full context via `x-secctx-bin`);
-  the generated REST client must conform to this protocol.
-* Directory SDK extension: `libs/system-sdks/sdks/directory/src/api.rs` — `resolve_rest_service`
-  added in `c280de1`; this ADR depends on that method being present. gRPC consumers use
-  `resolve_grpc_service`.
-* `cpt-cf-binding-adr-grpc-projection` (ADR-0008) — the generated `<Contract>GrpcResolvingClient`
-  and `<BASE>_GRPC_SERVICE`.
-* `cpt-cf-binding-adr-client-circuit-breaker` (ADR-0009 in this folder) — the breaker in every
-  wired client and the endpoint-failure hook that calls `EndpointResolver::invalidate`.
-* Resolving runtime: `libs/toolkit-contract/src/runtime/resolving.rs` (`DirectoryResolvingClient`,
-  `ResolveTarget`, `EndpointResolver`), gated on `runtime-client`; resolvers in
-  `libs/toolkit/src/discovery.rs`.
-* Topo-sort entry point: `libs/toolkit/src/registry.rs` — `build_topo_sorted`; it sees only the
-  `deps` declared on `#[toolkit::gear]`, never anything from `#[toolkit::consumes]`.
-* `ClientHub`: `libs/toolkit/src/client_hub.rs` — `try_get`, `register`, `get` are the three methods
-  used by the generated `wire` closure.
-* Wiring integration point: `libs/toolkit/src/runtime/host_runtime.rs` —
-  `run_proxy_wiring_phase`, after `DirectoryClient` is in the hub and before `gear.run()`. It is
-  shared by both runtime paths (in-process host and OoP serving); `bootstrap/oop.rs` contains no
-  consumer-wiring code.
-* Consumer client tuning: this ADR's original scope was *discovery* (the endpoint alone), so the
-  wired client used a hardcoded `ClientTuning::default()`. It now parses `clients.consumes.<dep>` into
-  `ConsumerWiring` (optional `endpoint` + flattened `ClientTuning`) and threads it through `WireFn`
-  into the resolving client — the caller-owned config specified for remote contracts.
+The implementation lives in `libs/toolkit-contract-macros/src/consumes.rs`, `libs/toolkit/src/client_hub.rs`,
+`libs/toolkit/src/runtime/host_runtime.rs` and `libs/toolkit/src/discovery.rs`. See the [binding requirements](../PRD.md)
+and [design](../DESIGN.md) for contract eligibility and implementation details.
