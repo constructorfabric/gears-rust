@@ -22,11 +22,11 @@ use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{Resolution, ReviewText};
 
 use super::dto::{
-    AdminFactRequest, FlagFactRequest, ManageFactsRequest, ManageFactsResponse,
-    PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto, PutSubjectSettingsRequest,
-    RecordOutcomeDto, RecordQuery, RecordRequest, ResolutionRequest, ReviewRequestDto,
-    ReviewRequestsPageDto, StoredFactDto, SubjectExportDto, SubjectFactDto, SubjectFactsPageDto,
-    SubjectSchemaDto, SubjectSettingsDto, TenantQuery,
+    AdminAddFactRequest, AdminFactRequest, FlagFactRequest, ManageFactsRequest,
+    ManageFactsResponse, PatchSubjectSchemaRequest, ProfileDto, ProfileNodeDto,
+    PutSubjectSettingsRequest, RecordOutcomeDto, RecordQuery, RecordRequest, ResolutionRequest,
+    ReviewRequestDto, ReviewRequestsPageDto, StoredFactDto, SubjectExportDto, SubjectFactDto,
+    SubjectFactsPageDto, SubjectSchemaDto, SubjectSettingsDto, TenantQuery,
 };
 
 /// The answer's status: 202 for a received record, which is processed later,
@@ -486,7 +486,7 @@ pub async fn admin_add_fact(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<ConcreteAdminFacts>>,
     Path(subject_id): Path<Uuid>,
-    Json(body): Json<AdminFactRequest>,
+    Json(body): Json<AdminAddFactRequest>,
     // @cpt-end:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-parse
 ) -> ApiResult<impl IntoResponse> {
     let fact = async {

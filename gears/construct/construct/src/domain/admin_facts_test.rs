@@ -421,6 +421,26 @@ async fn an_add_stores_a_ticket_and_its_link_to_a_product_in_one_plan() {
         Change::AddLink { kind, from, to, .. }
             if kind == "belongs_to" && from == &added.node_key && to == &product
     ));
+    assert_eq!(
+        fixture.events.taken(),
+        [
+            AdminFactsEvent::Added {
+                tenant_id: fixture.tenant,
+                subject_id: fixture.subject,
+                by: fixture.admin,
+                fact_id: added.node_key.clone(),
+                category: Category::of_stored("ticket"),
+            },
+            AdminFactsEvent::Linked {
+                tenant_id: fixture.tenant,
+                subject_id: fixture.subject,
+                by: fixture.admin,
+                fact_id: added.node_key,
+                link: "belongs_to".to_owned(),
+                to: product,
+            }
+        ]
+    );
 }
 
 #[tokio::test]

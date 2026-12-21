@@ -662,7 +662,10 @@ pub fn register_admin_facts_routes(
         .authenticated()
         .require_license_features::<License>([])
         .path_param("subject_id", "The subject")
-        .json_request::<dto::AdminFactRequest>(openapi, "The property and its value")
+        .json_request::<dto::AdminAddFactRequest>(
+            openapi,
+            "The property, its value and links to facts held already",
+        )
         .handler(handlers::admin_add_fact)
         .json_response_with_schema::<dto::StoredFactDto>(
             openapi,
