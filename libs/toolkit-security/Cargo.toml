@@ -75,6 +75,8 @@ hex = { workspace = true }
 # CA, leaf and client certificates for the TLS bundle tests.
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+# Captures the TLS bundle load and reload log records in the bundle tests.
+tracing-subscriber = { workspace = true }
 pem-rfc7468 = { version = "1", features = ["std"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }

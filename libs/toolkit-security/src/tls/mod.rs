@@ -17,7 +17,7 @@ mod x509;
 
 pub use bundle::{
     BetweenProcesses, DEFAULT_RELOAD_INTERVAL, ReloadOutcome, TlsBundle, TlsBundleError,
-    TlsBundleSpec, TlsMaterial, TlsMinVersion,
+    TlsBundleSpec, TlsFingerprints, TlsMaterial, TlsMinVersion,
 };
 pub use endpoint::{is_local_endpoint, is_loopback_ip_literal};
 pub use rustls::crypto::CryptoProvider;
