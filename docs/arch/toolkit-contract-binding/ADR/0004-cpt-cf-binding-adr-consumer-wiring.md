@@ -447,25 +447,33 @@ for eligibility, selection and failure handling.
 
 ### Scopes and transport
 
-In Contracts 1.0, a `ClientScope` selects one registration of the same
-Rust interface. The host installs scoped bindings explicitly. Ordinary
-bindings have no scope. Resolve the exact (contract, optional scope) pair
-before comparing the caller with the registration owner. Never substitute
-another scope or an unscoped client.
+A `ClientScope` selects one logical registration of a Rust interface.
+Keep `from` for a known gear. For interchangeable providers, adopt
+**Option B** in the Contracts 1.0 proposal. The consumer declares the
+contract alone and supplies the selected instance ID at the call site.
+There is no gear-wide `scoped = true` switch.
 
 ```rust
-let rates = ctx.client_hub().get_scoped::<dyn RateProviderV1>(&scope)?;
+// On the consuming gear
+#[toolkit::consumes(contract = bss_ledger_sdk::RateProviderV1)]
+// Inside the method, after the gear selects a Types Registry instance
+let scope = ClientScope::gts_id(instance.id.as_ref());
+let rates = ctx.client_hub().bind_scoped::<dyn RateProviderV1>(&scope)?;
 ```
 
-Under a REST or gRPC override, the rate aggregator gets its local service
-for its own scope and the configured client for the ECB source's scope.
-This requires a provider registration with a local implementation.
-Legacy registrations with a single client still share that client.
+An explicit binding stays pinned. Otherwise check the exact published
+registration on each call. The owner calls its own implementation locally
+even under REST or gRPC overrides. Only an eligible remote lookup may
+search across gears by contract and scope. Never substitute another
+scope or an unscoped client.
 
-Support a remote binding to an explicitly configured endpoint for a known
-scope. An explicitly bound consumer proxy remains pinned to that target.
-Defer automatic discovery by scope and dispatch to multiple instances on
-one endpoint. See [scoped routing and discovery](../DESIGN.md#select-an-instance-of-the-same-contract).
+Types Registry supplies plugin identities. Service Discovery supplies
+addresses. The gear decides whether to try another source. This avoids
+listing every possible provider in the consumer or querying each gear
+in turn. It requires a Directory extension and controlled sharing of
+gRPC service names. See [binding rules and evidence](../DESIGN.md#select-an-instance-of-the-same-contract)
+and [Service Discovery work](https://github.com/constructorfabric/gears-rust/issues/6844).
+Dispatch to multiple instances behind one endpoint remains deferred.
 
 Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
 
