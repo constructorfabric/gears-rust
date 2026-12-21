@@ -140,11 +140,13 @@ need() {
     return 1
 }
 
-# _mlt_pairs <md>: lychee --dump output on stdin -> "<md>\t<repo path>" per local link (missing_link_targets)
+# _mlt_pairs <md>: lychee --dump output on stdin -> "<md>\t<repo path>" per local link (missing_link_targets),
+# "<md>\t<path>\tE" for a link that leaves the snapshot root (path as written from the .md, "../.." and all)
 _mlt_pairs() {
     # lychee percent-encodes the URL (spaces, non-ASCII, also in the checkout root): decode it byte by
     # byte (LC_ALL=C: %c of a byte > 127 is that byte) after cutting the query and the fragment (a "?" or
-    # "#" in a file name is encoded, so the first raw one is a delimiter), then match the root
+    # "#" in a file name is encoded, so the first raw one is a delimiter), collapse "." and ".." (a decoded
+    # "%2f" is a separator too) and compare the segments with the root's: not below it is outside
     LC_ALL=C awk -v pre="$mlt_pre" -v f="$1" '
     function dec(s,   o, i, h) {
         o = ""
@@ -157,20 +159,69 @@ _mlt_pairs() {
         }
         return o s
     }
-    BEGIN { x = "0123456789abcdef" }
+    # collapse the path s into seg[1..n]; returns n. A Windows drive ("C:") is upper-cased and pinned:
+    # ".." never removes it, so a link to another drive stays on that drive
+    function segs(s, seg,   a, m, i, n, lo) {
+        m = split(s, a, "/"); n = 0; lo = 0; i = 1
+        while (i <= m && a[i] == "") i++
+        if (win && a[i] ~ /^[A-Za-z]:$/) { seg[++n] = toupper(a[i]); lo = 1; i++ }
+        for (; i <= m; i++) {
+            if (a[i] == "" || a[i] == ".") continue
+            if (a[i] == "..") { if (n > lo) n--; continue }
+            seg[++n] = a[i]
+        }
+        return n
+    }
+    BEGIN {
+        x = "0123456789abcdef"
+        win = (pre ~ /^file:\/\/\/[A-Za-z]:/)
+        k = segs(substr(pre, 8), root)
+        d = gsub(/\//, "/", f)
+    }
     { u = $0; sub(/[?#].*/, "", u); u = dec(u) }
-    index(u, pre) == 1 { print f "\t" substr(u, length(pre) + 1) }'
+    index(u, "file://") != 1 { next }
+    # file://host/...: not a path on this machine
+    substr(u, 8, 1) != "/" { print f "\t" u "\tE"; next }
+    {
+        if (win) gsub(/\\/, "/", u)
+        n = segs(substr(u, 8), seg)
+        for (c = 0; c < k && c < n && seg[c + 1] == root[c + 1]; c++) ;
+        if (c == k) {
+            if (n == k) next
+            p = seg[k + 1]
+            for (i = k + 2; i <= n; i++) p = p "/" seg[i]
+            print f "\t" p ((u ~ /\/$/) ? "/" : "")
+        } else {
+            # another drive: as is; else relative to the .md file: up out of its directory (d levels),
+            # then up out of the root
+            if (win && c == 0) {
+                p = seg[1]
+                for (i = 2; i <= n; i++) p = p "/" seg[i]
+                print f "\t" p "\tE"
+                next
+            }
+            p = ""
+            for (i = 0; i < d; i++) p = p "../"
+            for (i = c; i < k; i++) p = p "../"
+            for (i = c + 1; i <= n; i++) p = p seg[i] (i < n ? "/" : "")
+            print f "\t" p "\tE"
+        }
+    }'
 }
 
-# _mlt_missing: "<md>\t<path>" pairs on stdin -> "<md>: <path>" for each path not in $mlt_list
-# (nor a parent directory of a path in it) and not in a submodule (missing_link_targets)
+# _mlt_missing: "<md>\t<path>[\tE]" pairs on stdin -> "<md>: <path>" for each path not in $mlt_list
+# (nor a parent directory of a path in it) and not in a submodule (missing_link_targets); an E pair (a link
+# outside the root) is always reported, as "<md>: <path> (outside the repository)", before any exemption
 _mlt_missing() {
-    while IFS='	' read -r mlt_f mlt_p; do
-        for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) continue 2 ;; esac; done
-        printf '%s\t%s\n' "$mlt_f" "$mlt_p"
+    while IFS='	' read -r mlt_f mlt_p mlt_e; do
+        if [ "$mlt_e" != E ]; then
+            for mlt_s in $mlt_subs; do case $mlt_p in "$mlt_s" | "$mlt_s"/*) continue 2 ;; esac; done
+        fi
+        printf '%s\t%s\t%s\n' "$mlt_f" "$mlt_p" "$mlt_e"
     done | awk -F '\t' '
         # the list: every path and each of its parent directories
         NR == FNR { t[$0] = 1; n = split($0, a, "/"); d = a[1]; for (i = 2; i <= n; i++) { t[d] = 1; d = d "/" a[i] }; next }
+        $3 == "E" { if (!seen[$0]++) print $1 ": " $2 " (outside the repository)"; next }
         !(($2 in t) || (($2 "/") in t) || seen[$0]++) { print $1 ": " $2 }' "$mlt_list" -
 }
 
@@ -178,7 +229,8 @@ _mlt_missing() {
 # and prints "<md>: <path>" for each local link in the .md files to a file that is not in that list, whether
 # or not it exists in the working tree. The .md files are read from <rev> too, not from the disk (which
 # may differ from what is committed or pushed): they are checked out into a snapshot under the git dir.
-# An <md> that is not in the list is skipped. Links into submodules are not checked. Returns 2, with
+# An <md> that is not in the list is skipped. Links into submodules are not checked; links out of the
+# repository are always reported. Returns 2, with
 # lychee's error on stderr, if the links cannot be listed: an empty result then would read as "all fine".
 missing_link_targets() {
     mlt_rev=$1; shift

@@ -67,6 +67,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # The md-links cases run the real lychee. No version, as in docs.yml: the latest one this
+      # install-action revision knows, so it moves with the dependabot bumps of install-action
+      # (whose PRs run these tests) and stays the same as the docs link check.
+      - name: Install lychee
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: lychee
+
+      - name: Check lychee
+        shell: bash
+        run: lychee --version
+
       - name: Run hook tests
         shell: bash
+        env:
+          REQUIRE_LYCHEE: "1"
         run: sh .githooks/tests/run.sh

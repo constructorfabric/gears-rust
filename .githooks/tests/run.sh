@@ -68,6 +68,11 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; nfail=$((nfail + 1)); }
 # skip <case> [reason]: print a SKIP line for the case, with the reason in parentheses if given.
 skip() { echo "SKIP $1${2:+ ($2)}"; }
+# lychee_missing: the real-lychee cases cannot run: a failure if REQUIRE_LYCHEE is set (CI), else a skip.
+lychee_missing() {
+    if [ -n "${REQUIRE_LYCHEE:-}" ]; then fail "md-links (real lychee): lychee is required (REQUIRE_LYCHEE is set) but not installed"
+    else skip "md-links (real lychee)" "lychee not installed"; fi
+}
 # assert <case> <cmd...>: PASS if the command succeeds.
 assert() { name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 
@@ -713,10 +718,27 @@ unset STUB_LYCHEE_DUMP
 assert "pre-commit: encoded root and non-ASCII target -> warning" grep -qx 'docs/x.md: docs/résumé.html' "$T/out"
 assert "pre-commit: encoded root, committed target is fine" test -z "$(grep -x 'docs/x.md: docs/ok.html' "$T/out")"
 
+# a staged link out of the repository: pre-commit only warns (the stub reports docs/../../x.md, like lychee would)
+mkrepo esc; git -C "$r" config --local gears.hooks true
+mkdir -p "$r/docs"; echo 'see [x](../../x.md)' > "$r/docs/x.md"; git -C "$r" add docs/x.md
+STUB_LYCHEE_DUMP="docs/../../x.md"; export STUB_LYCHEE_DUMP
+hook "$r" pre-commit
+unset STUB_LYCHEE_DUMP
+assert "pre-commit: link outside the repository only warns" test "$rc" = 0
+assert "pre-commit: warning names the outside link" grep -qx 'docs/x.md: ../../x.md (outside the repository)' "$T/out"
+
+# lychee missing: a skip, or a failure when REQUIRED (CI)
+out=$(unset REQUIRE_LYCHEE; nfail=0; lychee_missing; echo "nfail=$nfail")
+assert "md-links: lychee missing, not required -> SKIP, no failure" test "$out" = "$(printf 'SKIP md-links (real lychee) (lychee not installed)\nnfail=0')"
+# shellcheck disable=SC2030 # nfail is reset and read inside the command substitution on purpose
+out=$(REQUIRE_LYCHEE=1; nfail=0; lychee_missing; echo "nfail=$nfail")
+assert "md-links: lychee missing, REQUIRE_LYCHEE=1 -> FAIL naming lychee" test "$(printf '%s\n' "$out" | grep -c '^FAIL .*lychee is required')" = 1
+assert "md-links: lychee missing, REQUIRE_LYCHEE=1 -> counted as a failure" test "$(printf '%s\n' "$out" | tail -n 1)" = nfail=1
+
 # ---- md-links with the real lychee: the .md files come from the commit, not the disk ----
 real_lychee=$(PATH=$real_path command -v lychee 2>/dev/null) || real_lychee=""
 if [ -z "$real_lychee" ]; then
-    skip "md-links (real lychee): 11 cases" "lychee not installed"
+    lychee_missing
 else
     mkdir -p "$T/reallychee"; ln -sf "$real_lychee" "$T/reallychee/lychee" 2>/dev/null || cp "$real_lychee" "$T/reallychee/lychee"
     # shellcheck disable=SC2031 # the restricted PATH above lived in a subshell; this is the outer PATH
@@ -780,7 +802,62 @@ else
     push "$other"
     assert "md-links: pushed commit not checked out -> still fails" grep -qx 'docs/doc.md: docs/broken.md' "$T/out"
     assert "md-links: not checked out -> names cfs as skipped" grep -q 'skipping clippy, dylint and cfs' "$T/out"
+
+    # links out of the repository: lychee --offline fails on them, so the hook must too
+    # mlesc <link...>: repo with the links in docs/doc.md, committed and pushed
+    mlesc() {
+        mlrepo; : > "$r/docs/doc.md"
+        for l in "$@"; do printf 'see [x](%s)\n' "$l" >> "$r/docs/doc.md"; done
+        git -C "$r" commit -qam links --no-verify
+        push "$(head_sha)"
+    }
+    # mlpass <case> <link...>: the hook passes and md-links ran
+    mlpass() { c=$1; shift; mlesc "$@"; assert "$c: rc=0" test "$rc" = 0; assert "$c: md-links ran" grep -qx 'hook: md-links' "$T/out"; }
+    # mlesc_fails <case> <expected line>
+    mlesc_fails() { assert "$1: fails" test "$rc" = 1; assert "$1: FAILED md-links" grep -q 'FAILED md-links' "$T/out"; assert "$1: names the link" grep -qxF "$2" "$T/out"; }
+    mlesc '../../some.md'
+    mlesc_fails "md-links: link out of the repository" 'docs/doc.md: ../../some.md (outside the repository)'
+    mlpass "md-links: link to the root directory" '../'
+    mlpass "md-links: root directory with a query and a fragment" '../?raw=1#section'
+    mlpass "md-links: link back into the repository via .." '../docs/../README.md'
+    mlesc '../../some%20file.md?raw=1#section'
+    mlesc_fails "md-links: encoded outside link with a query" 'docs/doc.md: ../../some file.md (outside the repository)'
+    mlesc '%2e%2e/%2e%2e/out.md'
+    mlesc_fails "md-links: encoded dots outside" 'docs/doc.md: ../../out.md (outside the repository)'
+    mlesc '..%2f..%2fout.md'
+    mlesc_fails "md-links: encoded slashes outside" 'docs/doc.md: ../../out.md (outside the repository)'
+    mlesc '../../out.md' 'broken.md'
+    mlesc_fails "md-links: outside link next to a broken one" 'docs/doc.md: ../../out.md (outside the repository)'
+    assert "md-links: the broken link is named too" grep -qx 'docs/doc.md: docs/broken.md' "$T/out"
+    mlrepo; echo 'see [x](../../out.md)' > "$r/docs/[a].md"; git -C "$r" add -A; git -C "$r" commit -qm glob --no-verify
+    push "$(head_sha)"
+    mlesc_fails "md-links: outside link in a file named [a].md (per-file path)" 'docs/[a].md: ../../out.md (outside the repository)'
+    mlrepo; printf '[submodule "sub"]\n\tpath = sub\n\turl = ./nowhere\n' > "$r/.gitmodules"
+    git -C "$r" update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,sub"
+    echo 'see [s](../sub/..%2f..%2fout.md)' > "$r/docs/doc.md"; git -C "$r" add .gitmodules docs; git -C "$r" commit -qm sub --no-verify
+    push "$(head_sha)"
+    mlesc_fails "md-links: outside link past a submodule" 'docs/doc.md: ../../out.md (outside the repository)'
+    git -C "$r" reset -q
+
+    # _mlt_pairs on a synthetic dump: only file URLs outside the root are findings
+    # mlt_check <case> <root prefix> <expected output, printf %b> <urls...>
+    mlt_check() {
+        c=$1; pre=$2; want=$3; shift 3
+        got=$(cd "$r" && . .githooks/lib.sh && mlt_pre=$pre && printf '%s\n' "$@" | _mlt_pairs docs/doc.md)
+        # shellcheck disable=SC2031 # c is set here; the earlier $(...) subshells only read it
+        assert "$c" test "$got" = "$(printf '%b' "$want")"
+    }
+    mlt_check "md-links: _mlt_pairs, root spellings, sibling dir, https" file:///tmp/r/t/ \
+        'docs/doc.md\tdocs/a.md\ndocs/doc.md\t../../t-other/x.md\tE' \
+        file:///tmp/r/t/ file:///tmp/r/t file:///tmp/r/t/docs/a.md file:///tmp/r/t-other/x.md https://example.com/x
+    mlt_check "md-links: _mlt_pairs, Windows drive case, other drive, backslashes" file:///C:/r/t/ \
+        'docs/doc.md\tdocs/a.md\ndocs/doc.md\tD:/r/t/docs/a.md\tE\ndocs/doc.md\t../../x.md\tE\ndocs/doc.md\tD:/C:/r/t\tE' \
+        file:///c:/r/t/docs/a.md file:///D:/r/t/docs/a.md 'file:///C:/r/t/docs/..%5c..%5cx.md' 'file:///D:/..%2fC:/r/t'
+    mlt_check "md-links: _mlt_pairs, a file URL with a host is outside" file:///tmp/r/t/ \
+        'docs/doc.md\tfile://tmp/r/t\tE' file://tmp/r/t
+    # shellcheck disable=SC2031 # the restricted PATH of an earlier subshell does not reach this one
     PATH=$(printf '%s\n' "$PATH" | sed "s#^$T/reallychee:##")
 fi
 
+# shellcheck disable=SC2031 # the nfail resets inside lychee_missing's test subshells are local
 [ "$nfail" = 0 ] || { echo "$nfail case(s) failed"; exit 1; }
