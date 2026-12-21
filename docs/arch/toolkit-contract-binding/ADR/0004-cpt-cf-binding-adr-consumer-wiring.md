@@ -243,7 +243,7 @@ Keep `authz-resolver-sdk` in the consumer's `Cargo.toml`. Once all direct implem
 | Composition | ClientHub target |
 |---|---|
 | Local provider with default wiring | The provider's registered implementation |
-| Provider's own view for an unscoped, automatically wired contract with a local factory | Its published local implementation, even under a REST or gRPC override. No remote fallback. |
+| Provider's own view for the selected registration with a local implementation and a configured client | Its published local implementation, even under a REST or gRPC override. No remote fallback. |
 | Other gear or process hub with a `clients.provides` transport override | The provider's registered transport client |
 | Separate process | The consumer's proxy with its own `clients.consumes` settings, using REST or opt-in gRPC when the contract and endpoint support it |
 
@@ -370,8 +370,9 @@ Only call operations whose prerequisites are ready. B can hold a declared
 handle but waiting for its own publication blocks startup. Automatic wiring
 does not make `get()` available in `post_init()`.
 
-After publication, B uses its usual SDK lookup for an unscoped, automatically
-wired `#[provides]` contract with a local factory. No new attribute or transport check is needed.
+After publication, B uses its usual SDK lookup. For an automatically wired
+`#[provides]` contract with a local factory, no new attribute is needed.
+For an explicit [scope](#scopes-and-transport), select the instance first.
 
 ```rust
 let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
@@ -446,11 +447,29 @@ for eligibility, selection and failure handling.
 
 ### Scopes and transport
 
-Scopes are optional and installed explicitly by composition. Ordinary plans have none. Strict registrations reject duplicates. Legacy scoped registrations replace the old target and invalidate its cache.
+In Contracts 1.0, a `ClientScope` selects one registration of the same
+Rust interface. The host installs scoped bindings explicitly. Ordinary
+bindings have no scope. Resolve the exact (contract, optional scope) pair
+before comparing the caller with the registration owner. Never substitute
+another scope or an unscoped client.
+
+```rust
+let rates = ctx.client_hub().get_scoped::<dyn RateProviderV1>(&scope)?;
+```
+
+Under a REST or gRPC override, the rate aggregator gets its local service
+for its own scope and the configured client for the ECB source's scope.
+This requires a provider registration with a local implementation.
+Legacy registrations with a single client still share that client.
+
+Support a remote binding to an explicitly configured endpoint for a known
+scope. An explicitly bound consumer proxy remains pinned to that target.
+Defer automatic discovery by scope and dispatch to multiple instances on
+one endpoint. See [scoped routing and discovery](../DESIGN.md#select-an-instance-of-the-same-contract).
 
 Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
 
-With the transport policy proposed in ADR-0013 (#6288), the binding must retain the remote client’s TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Scope selection and remote plugin discovery are separate proposals under #6191.
+With the transport policy proposed in ADR-0013 (#6288), the binding must retain the remote client’s TLS context, credentials and discovery state. Recheck the transport policy for each new endpoint. Never fall back to plaintext on TLS failure. A provider-wide override must be explicit. Automatic plugin selection and discovery remain follow-up work under #6191 and #6179.
 
 ## Backward compatibility and migration
 
