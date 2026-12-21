@@ -16,6 +16,7 @@ date: 2026-12-18
 - [Decision Outcome](#decision-outcome)
   - [What each reader does today](#what-each-reader-does-today)
   - [How the library works](#how-the-library-works)
+  - [ToolKit Contracts 1.0](#toolkit-contracts-10)
   - [Consequences](#consequences)
   - [Confirmation](#confirmation)
 - [Pros and Cons of the Options](#pros-and-cons-of-the-options)
@@ -78,7 +79,8 @@ providers and consumers. Both follow the same steps.
    to the shared settings. Return one typed record per entry.
 
 For example, a contract model carries the trait name, kind and version. A
-consumer record carries the contract path, provider name and client transport.
+consumer record for a fixed dependency carries the contract path, provider
+name and client transport.
 Adding support for another attribute means adding its model and checks. Callers
 that already use the other models keep their existing APIs.
 
@@ -110,6 +112,33 @@ The library does no file discovery, macro expansion or code generation. It
 does not load the ToolKit runtime or run the gear. The proc macros generate
 trait checks and registrations. A linter can check one declaration in memory.
 Gearbox finds the files, combines declarations with GDL and plans deployment.
+
+### ToolKit Contracts 1.0
+
+This decision starts the [Contracts 1.0 work in #6226](https://github.com/constructorfabric/gears-rust/issues/6226).
+The first change, [P01](https://github.com/constructorfabric/gears-rust/issues/6739),
+moves the existing rules for `gear`, `contract`, `provides` and `consumes` into
+the library. Both macro crates must preserve the syntax, defaults, diagnostics
+and registrations that existing gears rely on. Once both crates use the model,
+P02 and P04 can proceed in parallel. Gearbox can adopt the published library
+independently.
+
+Later changes extend the model where they introduce new syntax.
+
+- **[P02](https://github.com/constructorfabric/gears-rust/issues/6850)** adds
+  the combined contract declaration and `expose = [rest]` from
+  [the client and server design](https://github.com/constructorfabric/gears-rust/pull/6467).
+  The model describes HTTP mappings, OData options and retry defaults.
+  The macros generate clients, server handlers and route registration.
+- **[P04](https://github.com/constructorfabric/gears-rust/issues/6851)** uses
+  the declarations to build lazy client bindings. At runtime, `ClientHub`
+  resolves the target for the calling gear, contract and scope.
+- **[P08](https://github.com/constructorfabric/gears-rust/issues/6854)** adds
+  [dynamic provider selection](https://github.com/constructorfabric/gears-rust/pull/6845).
+  A fixed dependency keeps its provider name. A consumer may omit `from`
+  only for a contract with a typed adapter for dynamic binding. The model
+  preserves that distinction. Generated checks enforce the adapter requirement
+  at compile time. The caller selects the instance at runtime.
 
 ### Consequences
 
