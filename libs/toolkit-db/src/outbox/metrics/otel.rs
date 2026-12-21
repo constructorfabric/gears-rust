@@ -1039,7 +1039,7 @@ impl Board {
         };
         let (Ok(read) | Err(read)) =
             self.collected
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, next);
         if read == 0 || read & gauge != 0 {
             self.asked.store(true, Ordering::Relaxed);
         }
