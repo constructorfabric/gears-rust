@@ -17,6 +17,9 @@ use super::action::Directive;
 ///
 /// All methods have default no-op implementations; listeners only need to
 /// override the events they care about.
+///
+/// Listener methods must not panic. A panicking one ends the worker under
+/// either panic policy.
 pub trait WorkerListener<P = ()>: Send + Sync {
     /// Called once when the worker loop begins.
     fn on_start(&self) {}
