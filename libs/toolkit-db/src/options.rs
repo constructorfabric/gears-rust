@@ -919,20 +919,15 @@ fn redact_dsn_parts(dsn: &str, mask: &str) -> Option<String> {
         Some((base, query)) => (base, Some(query)),
         None => (dsn, None),
     };
+    // A raw '@' in the query may end a userinfo password that contains '?'. No
+    // parameter name or base tells the two apart: "app:p@1?user=pw@db" has both
+    // a userinfo part and a known parameter. A literal '@' is written as "%40".
+    if query.is_some_and(|query| query.contains('@')) {
+        return None;
+    }
 
-    let is_sqlite = base.trim_start().starts_with("sqlite:");
-    let base = if is_sqlite {
-        // A path may hold '@', but `sqlite://user:pw@host` is not a path.
-        let authority = base
-            .split_once("://")
-            .map_or("", |(_, rest)| rest)
-            .split(['/', '\\'])
-            .next()
-            .unwrap_or_default();
-        if authority
-            .rsplit_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
-        {
+    let base = if let Some(path) = base.trim_start().strip_prefix("sqlite:") {
+        if sqlite_path_has_userinfo(path) {
             return None;
         }
         base.to_owned()
@@ -940,13 +935,24 @@ fn redact_dsn_parts(dsn: &str, mask: &str) -> Option<String> {
         redact_server_base(base, mask).filter(|_| !dsn.contains('#'))?
     };
 
-    match query {
-        Some(query) => {
-            let query = redact_query(query, mask, is_sqlite)?;
-            Some(format!("{base}?{query}"))
-        }
-        None => Some(base),
-    }
+    Some(match query {
+        Some(query) => format!("{base}?{}", redact_query(query, mask)),
+        None => base,
+    })
+}
+
+/// Whether what follows `sqlite:` looks like `user:pw@host` rather than a path.
+/// A path may hold '@', but not after a ':' other than the one of a drive letter.
+fn sqlite_path_has_userinfo(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix("file:").unwrap_or(path);
+    let path = path.trim_start_matches('/');
+    let path = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    path.rsplit_once('@')
+        .is_some_and(|(before, _)| before.contains(':'))
 }
 
 /// Mask the password of a server DSN without its query.
@@ -967,47 +973,44 @@ fn redact_server_base(base: &str, mask: &str) -> Option<String> {
 ///
 /// An unescaped '&' splits a password into further pieces, so after the first
 /// masked value a piece that is not a known parameter is masked as a whole.
-fn redact_query(query: &str, mask: &str, is_sqlite: bool) -> Option<String> {
+fn redact_query(query: &str, mask: &str) -> String {
     let mut masked_one = false;
     let mut pieces = Vec::new();
     for piece in query.split('&') {
-        let key = piece
-            .split_once('=')
-            .map(|(key, _)| key.to_ascii_lowercase());
-        let is_safe = key
-            .as_deref()
-            .is_some_and(|key| SAFE_DSN_PARAMS.contains(&key));
-
-        // An '@' where none belongs is the end of a userinfo password that
-        // contains '?', and the host already printed is a part of it too.
-        let may_hold_at = key.as_deref().is_some_and(|key| {
-            matches!(key, "user" | "application_name") || key.contains("password")
-        });
-        if piece.contains('@') && !may_hold_at && !masked_one && !is_sqlite {
-            return None;
-        }
-
         pieces.push(match piece.split_once('=') {
-            _ if is_safe => piece.to_owned(),
-            Some((key, _)) if !masked_one => format!("{key}={mask}"),
-            _ => mask.to_owned(),
+            Some((key, _)) if SAFE_DSN_PARAMS.contains(&key.to_ascii_lowercase().as_str()) => {
+                piece.to_owned()
+            }
+            Some((key, _)) if !masked_one => {
+                masked_one = true;
+                format!("{key}={mask}")
+            }
+            _ => {
+                masked_one = true;
+                mask.to_owned()
+            }
         });
-        masked_one |= !is_safe;
     }
-    Some(pieces.join("&"))
+    pieces.join("&")
 }
 
 /// Query parameters that are printed as they are. An allow-list, so that a new
 /// or misspelled parameter is masked rather than leaked.
-const SAFE_DSN_PARAMS: [&str; 36] = [
+const SAFE_DSN_PARAMS: &[&str] = &[
     // Postgres and MySQL
     "application_name",
+    "channel_binding",
     "charset",
     "collation",
     "connect_timeout",
     "dbname",
     "host",
     "hostaddr",
+    "keepalives",
+    "keepalives_count",
+    "keepalives_idle",
+    "keepalives_interval",
+    "options",
     "port",
     "socket",
     "ssl-ca",
@@ -1019,8 +1022,10 @@ const SAFE_DSN_PARAMS: [&str; 36] = [
     "sslcert",
     "sslkey",
     "sslmode",
+    "sslnegotiation",
     "sslrootcert",
     "statement-cache-capacity",
+    "target_session_attrs",
     "time-zone",
     "timezone",
     "tls-sni-servername",
@@ -1250,6 +1255,8 @@ mod tests {
     #[test]
     fn unknown_dsn_error_has_no_credentials() {
         for dsn in [
+            // The single slash of https://github.com/constructorfabric/gears-rust/issues/4929
+            "postgres:/app:S3CRET@db/app",
             "Postgres://app:S3CRET@db:5432/app",
             "app:S3CRET@db:5432/app",
             "app:S3CRET://x@db/app",
@@ -1282,18 +1289,24 @@ mod tests {
                 "postgres://db/app?password=***&***&sslmode=require",
             ),
             (
-                "postgres://db/app?user=app@srv&pass=S3CRET",
-                "postgres://db/app?user=app@srv&pass=***",
+                "postgres://db/app?user=app%40srv&pass=S3CRET",
+                "postgres://db/app?user=app%40srv&pass=***",
             ),
             (
-                "postgres://localhost/app?application_name=a@b",
-                "postgres://localhost/app?application_name=a@b",
+                "postgres://db/app?options=-c%20search_path%3Dbss,public\
+                 &target_session_attrs=read-write&channel_binding=require\
+                 &sslnegotiation=direct&keepalives=1&keepalives_idle=30&password=S3CRET",
+                "postgres://db/app?options=-c%20search_path%3Dbss,public\
+                 &target_session_attrs=read-write&channel_binding=require\
+                 &sslnegotiation=direct&keepalives=1&keepalives_idle=30&password=***",
             ),
             (
                 "sqlite:///data/a@b.db?mode=rwc&key=S3CRET",
                 "sqlite:///data/a@b.db?mode=rwc&key=***",
             ),
             ("sqlite://C:/data/a@b.db", "sqlite://C:/data/a@b.db"),
+            ("sqlite:C:\\data\\a@b.db", "sqlite:C:\\data\\a@b.db"),
+            ("sqlite:file:data/a@b.db", "sqlite:file:data/a@b.db"),
             ("sqlite://:memory:", "sqlite://:memory:"),
         ] {
             assert_eq!(redact_credentials_in_dsn(Some(dsn)), expected);
@@ -1312,7 +1325,14 @@ mod tests {
             "postgres://app:p@1/S3CRET@db/app",
             "postgres://app:p@1#S3CRET@db/app",
             "postgres://app@db/app#password=S3CRET",
+            "postgres://app:1?user=S3CRET@db/app",
+            "postgres://app:p@1?user=S3CRET@db/app",
+            "postgres://app:p@1?application_name=S3CRET@db/app",
+            "postgres:/app:S3CRET@db/app",
             "sqlite://app:S3CRET@db/app",
+            "sqlite:app:S3CRET@db/app",
+            "sqlite:/app:S3CRET@db/app",
+            "sqlite://app:12/S3CRET@db/app",
             "host=db password=S3CRET",
         ] {
             assert_eq!(redact_credentials_in_dsn(Some(dsn)), "***", "{dsn}");
@@ -1322,12 +1342,15 @@ mod tests {
     proptest::proptest! {
         /// Whatever unescaped characters a password has, its end never survives.
         #[test]
-        fn redaction_never_prints_the_password(prefix in "[@/?#:&=+;%1x]{0,6}") {
+        fn redaction_never_prints_the_password(
+            prefix in "([@/?#:&=+;%1x]|[?&](user|host|application_name|options)=){0,6}",
+            query_prefix in "[@/?#:&=+;%1x]{0,6}",
+        ) {
             for dsn in [
                 format!("postgres://app:{prefix}S3CRET@db:5432/app"),
                 format!("mysql://app:{prefix}S3CRET@db/app?ssl-mode=REQUIRED"),
-                format!("postgres://db/app?user=app&password={prefix}S3CRET"),
-                format!("postgres://app@db/app?password={prefix}S3CRET&sslmode=require"),
+                format!("postgres://db/app?user=app&password={query_prefix}S3CRET"),
+                format!("postgres://app@db/app?password={query_prefix}S3CRET&sslmode=require"),
             ] {
                 let redacted = redact_credentials_in_dsn(Some(&dsn));
                 proptest::prop_assert!(!redacted.contains("S3CRET"), "{} -> {}", dsn, redacted);
