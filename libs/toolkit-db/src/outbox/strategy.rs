@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::batch::Batch;
@@ -38,6 +40,16 @@ const SHUTTING_DOWN: &str = "outbox shutting down";
 /// pass reserves for its ack.
 pub const ROLLBACK_ALLOWANCE: Duration = Duration::from_secs(2);
 
+/// How long after its nominal end a lease may still be refused to its own
+/// worker.
+///
+/// `SQLite` needs up to one second: it stores and compares the end of a lease
+/// in whole seconds and hands the lease out only after that second. `Postgres`
+/// and `MySQL` compare microseconds and need nothing. The other second covers
+/// the database clock drifting against the worker's monotonic one while the
+/// lease runs.
+const LEASE_END_MARGIN: Duration = Duration::from_secs(2);
+
 /// Sealed trait for compile-time processing mode dispatch.
 ///
 /// Each implementation manages its own transaction scope. The processor
@@ -47,17 +59,28 @@ pub trait ProcessingStrategy: Send + Sync {
     ///
     /// `msg_batch_size` controls how many messages to fetch per cycle
     /// (from `WorkerTuning::batch_size`, possibly degraded by `PartitionMode`).
-    ///
-    /// Returns `Ok(Some(result))` if work was done, `Ok(None)` if the
-    /// partition was empty or locked by another processor.
     fn process(
-        &self,
+        &mut self,
         ctx: &ProcessContext<'_>,
         msg_batch_size: u32,
-    ) -> impl std::future::Future<Output = Result<Option<ProcessResult>, OutboxError>> + Send;
+    ) -> impl std::future::Future<Output = Result<PassOutcome, OutboxError>> + Send;
+}
+
+/// What one pass over a partition came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// The handler was called and its result is stored.
+    Processed(ProcessResult),
+    /// No message, another processor holds the partition or took it over
+    /// before the result was stored, or the outbox is shutting down.
+    NothingToDo,
+    /// An earlier pass of this worker may not have given its lease back; if
+    /// so, that lease has ended once this time has passed.
+    OwnLeaseHeld(Duration),
 }
 
 /// Result of processing a batch.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ProcessResult {
     pub count: u32,
     pub handler_result: HandlerResult,
@@ -216,8 +239,7 @@ fn trace_progress(
 ///
 /// Returns what to deliver. The delivery itself happens **after** the ack
 /// commits: a completion handed to a caller inside the transaction would be a
-/// lie if the transaction then rolled back, which it does when a lease has
-/// expired.
+/// lie if the transaction then rolled back.
 async fn apply_trace_progress(
     conn: &DatabaseExecutor<'_>,
     store: &OutboxStore<'_>,
@@ -451,16 +473,16 @@ impl TransactionalStrategy {
 
 impl ProcessingStrategy for TransactionalStrategy {
     async fn process(
-        &self,
+        &mut self,
         ctx: &ProcessContext<'_>,
         msg_batch_size: u32,
-    ) -> Result<Option<ProcessResult>, OutboxError> {
+    ) -> Result<PassOutcome, OutboxError> {
         let txn = ctx.db.begin_tx().await?;
 
         let Some(proc_row) = try_lock_and_read_state(&txn, &ctx.store, ctx.partition_id).await?
         else {
             txn.commit().await?;
-            return Ok(None);
+            return Ok(PassOutcome::NothingToDo);
         };
 
         let (msgs, trace_ids) = read_messages(
@@ -473,7 +495,7 @@ impl ProcessingStrategy for TransactionalStrategy {
         .await?;
         if msgs.is_empty() {
             txn.commit().await?;
-            return Ok(None);
+            return Ok(PassOutcome::NothingToDo);
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -493,7 +515,7 @@ impl ProcessingStrategy for TransactionalStrategy {
             .handler_call(started, msgs.len(), outcome.as_ref());
         let Some(result) = outcome else {
             txn.rollback().await?;
-            return Ok(None);
+            return Ok(PassOutcome::NothingToDo);
         };
         #[allow(clippy::cast_possible_truncation)]
         let pc = self.handler.processed_count().map(|n| n as u32);
@@ -522,77 +544,12 @@ impl ProcessingStrategy for TransactionalStrategy {
         // Committed, so the completion is now true and may be handed over.
         deliver_claimed(ctx.trace_mailbox, claimed);
 
-        Ok(Some(ProcessResult {
+        Ok(PassOutcome::Processed(ProcessResult {
             count,
             handler_result: result,
             processed_count: pc,
         }))
     }
-}
-
-// ---- Shared lease helpers ----
-
-/// Phase 1: Acquire a time-based lease and read messages.
-/// Returns `None` if another processor holds the lease or no messages are available.
-async fn acquire_lease_and_read(
-    ctx: &ProcessContext<'_>,
-    lease_id: &str,
-    lease_secs: i64,
-    msg_batch_size: u32,
-) -> Result<Option<(Vec<OutboxMessage>, TraceIds)>, OutboxError> {
-    let txn = ctx.db.begin_tx().await?;
-
-    let proc_row = ctx
-        .store
-        .exec_lease_acquire(
-            &DatabaseExecutor::Transaction(&txn),
-            lease_id,
-            lease_secs,
-            ctx.partition_id,
-        )
-        .await?
-        .map(|(processed_seq, attempts)| ProcessorRow {
-            processed_seq,
-            // lease_acquire increments attempts in the DB so a crash leaves
-            // a trace. Subtract 1 so the handler sees the pre-increment
-            // value (0 = first attempt, 1 = one previous attempt, etc.).
-            attempts: attempts.saturating_sub(1),
-        });
-
-    let Some(proc_row) = proc_row else {
-        txn.commit().await?;
-        return Ok(None);
-    };
-
-    let (msgs, trace_ids) = read_messages(
-        &txn,
-        &ctx.store,
-        ctx.partition_id,
-        &proc_row,
-        msg_batch_size,
-    )
-    .await?;
-
-    txn.commit().await?;
-
-    if msgs.is_empty() {
-        // Release the lease AND reset `attempts` back to 0.
-        // The increment from `lease_acquire` is a crash-detection trace only:
-        // if the process crashes between acquire and ack, the next processor
-        // sees a non-zero attempt count. On idle polls (no messages),
-        // `lease_release` resets attempts so they do not accumulate across
-        // empty cycles.
-        let conn = ctx.db.sea_internal();
-        conn.execute_raw(Statement::from_sql_and_values(
-            ctx.store.backend(),
-            ctx.store.lease_release(),
-            [ctx.partition_id.into(), lease_id.into()],
-        ))
-        .await?;
-        return Ok(None);
-    }
-
-    Ok(Some((msgs, trace_ids)))
 }
 
 // ---- Lease-guarded ack helpers ----
@@ -612,9 +569,9 @@ async fn persist_rejections(
     Ok(())
 }
 
-/// Advance the cursor and bump the vacuum counter. Returns `false` if the
-/// lease expired (caller must rollback). Releases the lease if `seq == 0`;
-/// a release that finds another holder is a lost lease too.
+/// Advance the cursor and bump the vacuum counter. Returns `false` if this
+/// worker no longer holds the lease (caller must rollback). Releases the lease
+/// if `seq == 0`; a release that finds another holder is a lost lease too.
 async fn advance_cursor(
     txn: &impl ConnectionTrait,
     ctx: &ProcessContext<'_>,
@@ -652,8 +609,8 @@ async fn advance_cursor(
     Ok(true)
 }
 
-/// Record a retry without advancing the cursor. Returns `false` if the
-/// lease expired.
+/// Record a retry without advancing the cursor. Returns `false` if this worker
+/// no longer holds the lease.
 async fn record_retry(
     txn: &impl ConnectionTrait,
     ctx: &ProcessContext<'_>,
@@ -679,7 +636,8 @@ fn processed_advance_seq(msgs: &[OutboxMessage], processed: u32) -> i64 {
     }
 }
 
-/// Phase 3: Lease-guarded ack. Used by `LeasedStrategy`.
+/// Phase 3: Lease-guarded ack. Used by `LeasedStrategy`. After an `Ok` the
+/// worker no longer holds the lease.
 async fn lease_guarded_ack(
     ctx: &ProcessContext<'_>,
     msgs: &[OutboxMessage],
@@ -688,7 +646,7 @@ async fn lease_guarded_ack(
     result: HandlerResult,
     processed: u32,
     rejections: &[super::batch::Rejection],
-) -> Result<Option<ProcessResult>, OutboxError> {
+) -> Result<PassOutcome, OutboxError> {
     let ack_txn = ctx.db.begin_tx().await?;
     let count = u32::try_from(msgs.len()).unwrap_or(u32::MAX);
 
@@ -774,7 +732,7 @@ async fn lease_guarded_ack(
         // The claims are rolled back with everything else, and are
         // deliberately not delivered: a caller told its batch finished must
         // not learn it from a transaction that did not commit.
-        return Ok(None);
+        return Ok(PassOutcome::NothingToDo);
     }
 
     ack_txn.commit().await?;
@@ -782,7 +740,7 @@ async fn lease_guarded_ack(
         .acked_leased(msgs, &result, processed, rejections);
     deliver_claimed(ctx.trace_mailbox, claimed);
 
-    Ok(Some(ProcessResult {
+    Ok(PassOutcome::Processed(ProcessResult {
         count,
         handler_result: result,
         processed_count: Some(processed),
@@ -829,6 +787,9 @@ pub struct LeasedStrategy {
     handler: Arc<dyn LeasedHandler>,
     worker_id: String,
     lease_config: LeaseConfig,
+    /// When this worker's last lease has surely ended. Set just before the
+    /// commit that takes the lease; `None` once it was given back or lost.
+    own_lease_until: Option<Instant>,
 }
 
 impl LeasedStrategy {
@@ -841,33 +802,117 @@ impl LeasedStrategy {
             handler,
             worker_id,
             lease_config,
+            own_lease_until: None,
         }
+    }
+
+    /// Phase 1: Acquire a time-based lease and read messages.
+    /// Breaks with the outcome of the pass if the lease is refused or no
+    /// messages are available.
+    async fn acquire_lease_and_read(
+        &mut self,
+        ctx: &ProcessContext<'_>,
+        msg_batch_size: u32,
+    ) -> Result<ControlFlow<PassOutcome, (Vec<OutboxMessage>, TraceIds)>, OutboxError> {
+        let lease_secs = i64::try_from(self.lease_config.duration.as_secs()).unwrap_or(i64::MAX);
+        let txn = ctx.db.begin_tx().await?;
+
+        let proc_row = ctx
+            .store
+            .exec_lease_acquire(
+                &DatabaseExecutor::Transaction(&txn),
+                &self.worker_id,
+                lease_secs,
+                ctx.partition_id,
+            )
+            .await?
+            .map(|(processed_seq, attempts)| ProcessorRow {
+                processed_seq,
+                // lease_acquire increments attempts in the DB so a crash leaves
+                // a trace. Subtract 1 so the handler sees the pre-increment
+                // value (0 = first attempt, 1 = one previous attempt, etc.).
+                attempts: attempts.saturating_sub(1),
+            });
+
+        let Some(proc_row) = proc_row else {
+            txn.commit().await?;
+            return Ok(ControlFlow::Break(self.refused_outcome()));
+        };
+
+        // The lease was free to take, so an older one of this worker is gone.
+        self.own_lease_until = None;
+        // The database read its clock before it answered, so counting from now
+        // never ends too early.
+        let lease_end = Instant::now()
+            .checked_add(self.lease_config.duration)
+            .and_then(|end| end.checked_add(LEASE_END_MARGIN));
+
+        let (msgs, trace_ids) = read_messages(
+            &txn,
+            &ctx.store,
+            ctx.partition_id,
+            &proc_row,
+            msg_batch_size,
+        )
+        .await?;
+
+        // Not before the read: if that fails, the lease is rolled back. Before
+        // the commit, because a commit can take effect and still return an error.
+        self.own_lease_until = lease_end;
+        txn.commit().await?;
+
+        if msgs.is_empty() {
+            // Release the lease AND reset `attempts` back to 0.
+            // The increment from `lease_acquire` is a crash-detection trace only:
+            // if the process crashes between acquire and ack, the next processor
+            // sees a non-zero attempt count. On idle polls (no messages),
+            // `lease_release` resets attempts so they do not accumulate across
+            // empty cycles.
+            let conn = ctx.db.sea_internal();
+            conn.execute_raw(Statement::from_sql_and_values(
+                ctx.store.backend(),
+                ctx.store.lease_release(),
+                [ctx.partition_id.into(), self.worker_id.as_str().into()],
+            ))
+            .await?;
+            self.own_lease_until = None;
+            return Ok(ControlFlow::Break(PassOutcome::NothingToDo));
+        }
+
+        Ok(ControlFlow::Continue((msgs, trace_ids)))
+    }
+
+    /// The outcome of a pass whose lease was refused: the holder is this worker
+    /// itself as long as its own last lease may be live, else another one.
+    fn refused_outcome(&self) -> PassOutcome {
+        let left = self
+            .own_lease_until
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero());
+        left.map_or(PassOutcome::NothingToDo, PassOutcome::OwnLeaseHeld)
     }
 }
 
 impl ProcessingStrategy for LeasedStrategy {
     async fn process(
-        &self,
+        &mut self,
         ctx: &ProcessContext<'_>,
         msg_batch_size: u32,
-    ) -> Result<Option<ProcessResult>, OutboxError> {
-        let lease_secs = i64::try_from(self.lease_config.duration.as_secs()).unwrap_or(i64::MAX);
-
+    ) -> Result<PassOutcome, OutboxError> {
         // Capture the clock before Phase 1 so that acquire+read time is
         // deducted from the handler budget. The DB lease starts at SQL
         // NOW(), so our Rust deadline must track the same origin.
-        let lease_start = tokio::time::Instant::now();
+        let lease_start = Instant::now();
 
         // A pass that starts after shutdown takes no lease, so the message
         // keeps its full delivery budget for the next process.
         if ctx.cancel.is_cancelled() {
-            return Ok(None);
+            return Ok(PassOutcome::NothingToDo);
         }
 
-        let Some((msgs, trace_ids)) =
-            acquire_lease_and_read(ctx, &self.worker_id, lease_secs, msg_batch_size).await?
-        else {
-            return Ok(None);
+        let (msgs, trace_ids) = match self.acquire_lease_and_read(ctx, msg_batch_size).await? {
+            ControlFlow::Continue(batch) => batch,
+            ControlFlow::Break(outcome) => return Ok(outcome),
         };
 
         // Phase 2: call handler with graceful two-phase cancellation.
@@ -898,7 +943,7 @@ impl ProcessingStrategy for LeasedStrategy {
         ctx.metrics.handler_call(started, msgs.len(), Some(&result));
 
         // Phase 3: lease-guarded ack
-        lease_guarded_ack(
+        let outcome = lease_guarded_ack(
             ctx,
             &msgs,
             &trace_ids,
@@ -907,7 +952,9 @@ impl ProcessingStrategy for LeasedStrategy {
             batch.processed(),
             batch.rejections(),
         )
-        .await
+        .await?;
+        self.own_lease_until = None;
+        Ok(outcome)
     }
 }
 

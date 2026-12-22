@@ -5,6 +5,7 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use toolkit_security::tls::TlsBundleSpec;
 
 use super::*;
+use crate::runtime::config::ClientConfig;
 use crate::wiring::{ClientTlsSettings, ClientTuning};
 
 /// Bundles `internal` (with `ca`) and `public` (identity only, no `ca`).
@@ -216,18 +217,21 @@ fn local_exemption_never_relaxes_an_independent_requirement() {
         let ctx = context(&f, mode, Some("internal"));
         for explicit in [None, Some(true), Some(false)] {
             let case = format!("{mode:?}, require_tls {explicit:?}, fips {fips}");
+            // `mesh` ignores the build default.
+            let required = explicit.unwrap_or(fips && mode != BetweenProcesses::Mesh);
             let expected = match mode {
-                BetweenProcesses::Native if explicit.unwrap_or(fips) => TlsRequirement::Required,
+                _ if required => TlsRequirement::Required,
                 BetweenProcesses::Native => TlsRequirement::RequiredExceptLocal,
-                BetweenProcesses::Mesh if explicit.unwrap_or(false) => TlsRequirement::Required,
-                BetweenProcesses::None if explicit.unwrap_or(fips) => TlsRequirement::Required,
                 BetweenProcesses::Mesh | BetweenProcesses::None => TlsRequirement::Optional,
             };
             assert_eq!(ctx.requirement(explicit), expected, "{case}");
 
             let refused = ctx.check_client(None, explicit);
             if mode == BetweenProcesses::Native && explicit == Some(false) {
-                assert!(refused.unwrap_err().contains("require_tls: false"), "{case}");
+                assert!(
+                    refused.unwrap_err().contains("require_tls: false"),
+                    "{case}"
+                );
             } else {
                 assert!(refused.is_ok(), "{case}: {refused:?}");
             }
@@ -263,7 +267,7 @@ fn local_exemption_never_relaxes_an_independent_requirement() {
             }
         }
         if mode == BetweenProcesses::Native {
-            let transport = native_transport(ctx.requirement(None));
+            let transport = native_transport(&ctx.requirement(None));
             let want = if fips {
                 toolkit_http::TransportSecurity::TlsOnly
             } else {
@@ -320,34 +324,107 @@ fn mesh_drops_the_require_tls_default() {
 }
 
 /// A client that requires TLS by default (the `AuthN` REST client) accepts
-/// plaintext only for an explicit `require_tls: false`. An unset key is not an
-/// opt-out in any mode, with or without process settings.
+/// plaintext only for an explicit `require_tls: false`, which `native` refuses
+/// at start-up. An unset key is not an opt-out in any mode, with or without
+/// process settings, and the local exemption of `native` does not apply.
 #[test]
 fn only_an_explicit_false_opts_out_of_a_stricter_tls_default() {
-    drop(toolkit_security::tls::configured_provider().install_default());
-    let mode = |mode| Some(ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap());
-    let url = "http://authn:8080";
-    for ctx in [
+    let f = fixture();
+    let local = [
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+        "unix:///run/gears.sock",
+    ];
+    let remote = ["http://localhost:8080", "http://authn:8080"];
+    for mode in [
         None,
-        mode(BetweenProcesses::None),
-        mode(BetweenProcesses::Mesh),
-        mode(BetweenProcesses::Native),
+        Some(BetweenProcesses::None),
+        Some(BetweenProcesses::Mesh),
+        Some(BetweenProcesses::Native),
     ] {
-        let native = ctx
-            .as_ref()
-            .is_some_and(|ctx| ctx.mode() == BetweenProcesses::Native);
+        let ctx = mode.map(|mode| context(&f, mode, Some("internal")));
+        let native = mode == Some(BetweenProcesses::Native);
         for explicit in [None, Some(true), Some(false)] {
-            let case = format!("{ctx:?}, require_tls {explicit:?}");
+            let case = format!("{mode:?}, require_tls {explicit:?}");
             let t = tuning(None, explicit).with_client_tls(ctx.clone());
-            let cfg = t.apply_to(url);
-            assert_eq!(cfg.require_tls, t.effective_require_tls(), "{case}");
             assert_eq!(
-                cfg.with_tls_required_by_default().require_tls,
-                native || explicit != Some(false),
+                t.check_tls().is_err(),
+                native && explicit == Some(false),
                 "{case}"
             );
+            let opted_out = !native && explicit == Some(false);
+            for endpoint in local.into_iter().chain(remote) {
+                let cfg = t.apply_to(endpoint).with_tls_required_by_default();
+                assert_eq!(cfg.require_tls, !opted_out, "{case}, {endpoint}");
+                assert_eq!(
+                    cfg.tls_scheme_violation().is_some(),
+                    !opted_out,
+                    "{case}, {endpoint}"
+                );
+                assert_eq!(
+                    cfg.check_tls_scheme().is_err(),
+                    !opted_out,
+                    "{case}, {endpoint}"
+                );
+            }
+            let cfg = t
+                .apply_to("https://authn:8443")
+                .with_tls_required_by_default();
+            assert!(cfg.check_tls_scheme().is_ok(), "{case}");
         }
     }
+}
+
+/// The client's own default holds whichever setter runs last; a client without
+/// one keeps the local exemption.
+#[test]
+fn a_stricter_tls_default_does_not_depend_on_the_setter_order() {
+    let url = "http://127.0.0.1:8080";
+    let first = ClientConfig::new(url)
+        .with_tls_required_by_default()
+        .with_resolved_require_tls(true, None)
+        .with_local_plaintext(true);
+    let last = ClientConfig::new(url)
+        .with_resolved_require_tls(true, None)
+        .with_local_plaintext(true)
+        .with_tls_required_by_default();
+    let mesh = ClientConfig::new(url)
+        .with_tls_required_by_default()
+        .with_resolved_require_tls(false, None);
+    for cfg in [first, last, mesh] {
+        assert!(cfg.require_tls && !cfg.allow_local_plaintext);
+        assert!(cfg.tls_scheme_violation().is_some());
+    }
+
+    let ordinary = ClientConfig::new(url)
+        .with_resolved_require_tls(true, None)
+        .with_local_plaintext(true);
+    assert!(ordinary.tls_scheme_violation().is_none());
+
+    let opted_out = ClientConfig::new(url)
+        .with_tls_required_by_default()
+        .with_resolved_require_tls(false, Some(false));
+    assert!(!opted_out.require_tls);
+    let back = opted_out.with_local_plaintext(true).with_require_tls(true);
+    assert!(back.tls_scheme_violation().is_some());
+}
+
+/// The same rule in the HTTP client the transport builds.
+#[tokio::test]
+async fn native_refuses_loopback_plaintext_for_a_stricter_tls_default() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::Native, Some("internal"));
+    let cfg = ClientTuning::default()
+        .with_client_tls(Some(ctx))
+        .apply_to("http://127.0.0.1:8080")
+        .with_tls_required_by_default();
+    let err = crate::runtime::client::build_default_http_client("t", &cfg)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]

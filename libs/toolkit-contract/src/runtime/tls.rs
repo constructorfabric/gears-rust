@@ -304,7 +304,9 @@ impl ClientTlsContext {
             None => builder,
         };
         match self.mode {
-            BetweenProcesses::Native => builder.transport(native_transport(self.requirement(None))),
+            BetweenProcesses::Native => {
+                builder.transport(native_transport(&self.requirement(None)))
+            }
             BetweenProcesses::Mesh => {
                 builder.transport(toolkit_http::TransportSecurity::AllowInsecureHttp)
             }
@@ -315,7 +317,7 @@ impl ClientTlsContext {
 
 /// The transport of a `native` client with `requirement`: the loopback
 /// exemption only for [`TlsRequirement::RequiredExceptLocal`].
-fn native_transport(requirement: TlsRequirement) -> toolkit_http::TransportSecurity {
+fn native_transport(requirement: &TlsRequirement) -> toolkit_http::TransportSecurity {
     match requirement {
         TlsRequirement::RequiredExceptLocal => {
             toolkit_http::TransportSecurity::TlsOnlyExceptLoopback

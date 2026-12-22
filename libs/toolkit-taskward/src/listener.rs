@@ -52,7 +52,7 @@ pub trait WorkerListener<P = ()>: Send + Sync {
     /// Called when the worker enters the Idle wait state.
     fn on_idle(&self) {}
 
-    /// Called when the worker enters the Sleep wait state.
+    /// Called when the worker enters the Sleep or Backoff wait state.
     fn on_sleep(&self, _duration: Duration) {}
 }
 

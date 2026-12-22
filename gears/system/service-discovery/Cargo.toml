@@ -34,6 +34,14 @@ integration = [
     "dep:tempfile",
 ]
 
+# The real-backend suites live under `tests/integration/` but are compiled into
+# the library's own test build, through a `#[path]` module in
+# `src/infra/storage/cache_directory_backend.rs` and an `include!` in
+# `src/gear.rs`, both behind the `integration` feature. cargo-shear cannot
+# follow either, so it reports the files as unlinked.
+[package.metadata.cargo-shear]
+ignored-paths = ["tests/integration/*.rs"]
+
 [lib]
 name = "service_discovery"
 
