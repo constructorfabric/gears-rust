@@ -56,199 +56,20 @@
 //! non-blocking-startup model. Declare co-located hard deps explicitly in
 //! `#[toolkit::gear(deps = [...])]`; the resolving client tolerates a
 //! not-yet-ready or remote provider lazily.
+//!
+//! **Shared model.** The grammar, defaults, the owner name and the stacked
+//! duplicate check live in `toolkit_macro_model::contract::consumes`, so
+//! source tools read the same declaration; this module generates the wiring.
 
-use heck::{ToKebabCase, ToSnakeCase};
+use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
-use quote::{ToTokens, format_ident, quote};
+use quote::{format_ident, quote};
+use syn::ItemStruct;
 use syn::Result as SynResult;
-use syn::parse::{Parse, ParseStream};
-use syn::{ItemStruct, Path};
-
-use crate::support::{
-    ContractArgs, append_segment, expr_into_path, expr_into_string, parent_module,
-};
+use toolkit_macro_model::contract::consumes::{self as model, ConsumedContract, Transport};
 
 /// Parsed `#[toolkit::consumes(...)]` attribute: one entry per contract.
-pub struct ConsumesAttr {
-    /// Consumed contracts in declaration order; never empty.
-    pub contracts: Vec<ConsumedContract>,
-}
-
-/// One consumed contract, with the top-level defaults applied.
-pub struct ConsumedContract {
-    /// Path of the contract trait being consumed.
-    pub contract: Path,
-    /// Name of the providing gear (the `from = "..."` argument).
-    pub from: String,
-    /// Optional override for the resolving-client path.
-    ///
-    /// The default (`<parent>::<Contract>RestResolvingClient`, or
-    /// `<parent>::<Contract>GrpcResolvingClient` for `transport = grpc`)
-    /// assumes the SDK re-exports the resolving client at the **same module
-    /// level** as the base contract trait. Set this explicitly when the base
-    /// trait and its projection live in different submodules.
-    pub resolving_client: Option<Path>,
-    /// Transport the client talks to the provider over.
-    pub transport: Transport,
-}
-
-/// The transport of a consumed contract's client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Transport {
-    /// `<Contract>RestResolvingClient`, resolved by gear name. The default.
-    #[default]
-    Rest,
-    /// `<Contract>GrpcResolvingClient`, resolved by gRPC service name.
-    Grpc,
-}
-
-fn expr_into_transport(value: &syn::Expr, key: &syn::Ident) -> SynResult<Transport> {
-    let name = match value {
-        syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(ToString::to_string),
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(s),
-            ..
-        }) => Some(s.value()),
-        _ => None,
-    };
-    match name.as_deref() {
-        Some("rest") => Ok(Transport::Rest),
-        Some("grpc") => Ok(Transport::Grpc),
-        _ => Err(syn::Error::new_spanned(
-            value,
-            format!("`{key}` is `rest` or `grpc`"),
-        )),
-    }
-}
-
-impl Parse for ConsumesAttr {
-    fn parse(input: ParseStream) -> SynResult<Self> {
-        let args: ContractArgs = input.parse()?;
-
-        let mut from: Option<String> = None;
-        let mut resolving_client: Option<Path> = None;
-        let mut transport = Transport::default();
-        for kv in &args.rest {
-            match kv.key.to_string().as_str() {
-                "from" => from = Some(expr_into_string(kv.value.clone(), &kv.key)?),
-                "transport" => transport = expr_into_transport(&kv.value, &kv.key)?,
-                "resolving_client" => {
-                    args.check_per_contract_key(&kv.key)?;
-                    resolving_client = Some(expr_into_path(kv.value.clone(), &kv.key)?);
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        kv.key.span(),
-                        format!("unknown #[toolkit::consumes] arg `{other}`"),
-                    ));
-                }
-            }
-        }
-        args.require_contract()?;
-
-        let mut contracts = Vec::with_capacity(args.contracts.len());
-        for entry in &args.contracts {
-            let mut entry_from = from.clone();
-            let mut entry_resolving_client = resolving_client.clone();
-            let mut entry_transport = transport;
-            for kv in &entry.opts {
-                match kv.key.to_string().as_str() {
-                    "from" => entry_from = Some(expr_into_string(kv.value.clone(), &kv.key)?),
-                    "transport" => entry_transport = expr_into_transport(&kv.value, &kv.key)?,
-                    "resolving_client" => {
-                        entry_resolving_client = Some(expr_into_path(kv.value.clone(), &kv.key)?);
-                    }
-                    other => {
-                        return Err(syn::Error::new(
-                            kv.key.span(),
-                            format!("unknown #[toolkit::consumes] arg `{other}`"),
-                        ));
-                    }
-                }
-            }
-            let from = entry_from.ok_or_else(|| {
-                args.error_at(
-                    entry,
-                    "missing required arg `from = \"provider-gear-name\"`",
-                )
-            })?;
-            contracts.push(ConsumedContract {
-                contract: entry.path.clone(),
-                from,
-                resolving_client: entry_resolving_client,
-                transport: entry_transport,
-            });
-        }
-        Ok(Self { contracts })
-    }
-}
-
-/// A contract this attribute consumes that another `#[toolkit::consumes]` on
-/// the same struct also consumes is an error: the gear would get one client for
-/// both. Each attribute sees the ones written below it, so the topmost of any
-/// pair reports it. At runtime the same duplicate is caught only when the
-/// provider is remote, so a monolith would boot and a split deployment would not.
-fn reject_stacked_duplicates(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<()> {
-    let below: std::collections::HashSet<String> = item
-        .attrs
-        .iter()
-        .filter(|a| {
-            let path = a.path();
-            path.segments.last().is_some_and(|s| s.ident == "consumes")
-                && (path.segments.len() == 1
-                    || path
-                        .segments
-                        .first()
-                        .is_some_and(|s| s.ident == "toolkit" || s.ident == "toolkit_contract"))
-        })
-        // An attribute that does not parse reports its own error when it expands.
-        .filter_map(|a| a.parse_args::<ConsumesAttr>().ok())
-        .flat_map(|other| other.contracts)
-        .map(|c| c.contract.to_token_stream().to_string())
-        .collect();
-    for c in &attr.contracts {
-        if below.contains(&c.contract.to_token_stream().to_string()) {
-            return Err(syn::Error::new_spanned(
-                &c.contract,
-                "contract is consumed by another #[toolkit::consumes] on this struct; \
-                 a gear gets one client per contract",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The `name = "..."` of a `#[toolkit::gear(...)]` (or `#[gear(...)]`) still on
-/// the item, i.e. one written below this attribute.
-fn declared_gear_name(item: &ItemStruct) -> Option<String> {
-    item.attrs.iter().find_map(|attr| {
-        let path = attr.path();
-        let is_gear = path.segments.last().is_some_and(|s| s.ident == "gear")
-            && (path.segments.len() == 1
-                || path.segments.first().is_some_and(|s| s.ident == "toolkit"));
-        if !is_gear {
-            return None;
-        }
-        let mut name = None;
-        // An attribute this cannot parse falls back to the struct ident.
-        let parsed = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let value: syn::LitStr = meta.value()?.parse()?;
-                name = Some(value.value());
-            } else if meta.input.peek(syn::Token![=]) {
-                let _: syn::Expr = meta.value()?.parse()?;
-            } else if meta.input.peek(syn::token::Paren) {
-                // Consume the group whole: syn reports a buffer dropped with
-                // tokens left as a parse error, which would discard `name`.
-                let content;
-                syn::parenthesized!(content in meta.input);
-                let _: proc_macro2::TokenStream = content.parse()?;
-            }
-            Ok(())
-        });
-        parsed.ok().and(name)
-    })
-}
+pub use toolkit_macro_model::contract::consumes::ConsumesDecl as ConsumesAttr;
 
 /// Top-level entry point invoked by the proc-macro shim in `lib.rs`.
 pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream> {
@@ -259,9 +80,8 @@ pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream
     // emitting `stringify!` — `stringify!(ApiContractsConsumer)` would look up
     // `gears.ApiContractsConsumer`, which no config declares, and the override
     // would silently never fire.
-    let owner_gear =
-        declared_gear_name(item).unwrap_or_else(|| item.ident.to_string().to_kebab_case());
-    reject_stacked_duplicates(attr, item)?;
+    let owner_gear = model::owner_gear(&item.ident, &item.attrs);
+    attr.check_item(&item.attrs)?;
     let wirings = attr
         .contracts
         .iter()
@@ -276,28 +96,12 @@ pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream
 /// The wire fn and `ConsumerRegistration` for one consumed contract.
 fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStream> {
     let contract_path = &attr.contract;
-    let contract_ident = contract_path
-        .segments
-        .last()
-        .map(|s| s.ident.clone())
-        .ok_or_else(|| syn::Error::new_spanned(contract_path, "`contract` path is empty"))?;
+    let contract_ident = attr.contract_ident()?;
     let from = &attr.from;
 
-    // Default resolving-client path: `<parent>::<Contract>RestResolvingClient`
-    // (or `GrpcResolvingClient`), mirroring how `#[toolkit::rest_contract]` and
-    // `#[toolkit::grpc_contract]` name it: the REST projection of `PaymentApi` is
-    // `PaymentApiRest`, whose resolving client is `PaymentApiRestResolvingClient`.
-    // The SDK re-exports it at the same level as the base contract trait.
-    let suffix = match attr.transport {
-        Transport::Rest => "RestResolvingClient",
-        Transport::Grpc => "GrpcResolvingClient",
-    };
-    let resolving_client_path = if let Some(p) = &attr.resolving_client {
-        p.clone()
-    } else {
-        let parent = parent_module(contract_path)?;
-        append_segment(&parent, &format_ident!("{contract_ident}{suffix}"))
-    };
+    // `<parent>::<Contract>RestResolvingClient` (or `GrpcResolvingClient`)
+    // unless overridden; the naming rule is the model's.
+    let resolving_client_path = attr.resolving_client_path()?;
     // What the runtime probes for readiness: the provider's REST endpoint, or
     // the gRPC service the client resolves.
     let remote = match attr.transport {
@@ -372,9 +176,6 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
         }
     })
 }
-
-// `parent_module` / `append_segment` are shared with `provides.rs` via
-// `crate::support`.
 
 #[cfg(test)]
 mod tests {
@@ -545,14 +346,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_transport_is_an_error() {
-        let err = expand_with(r#"contract = sdk::Api, from = "b", transport = soap"#)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("`transport` is `rest` or `grpc`"), "{err}");
-    }
-
-    #[test]
     fn a_one_element_list_expands_like_the_single_form() {
         let single = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
         let list = expand_with(r#"contract = [sdk::Api], from = "billing""#).unwrap();
@@ -607,54 +400,6 @@ mod tests {
         ] {
             let err = generate(&attr, &item).unwrap_err().to_string();
             assert!(err.contains("consumed by another"), "{err}");
-        }
-    }
-
-    #[test]
-    fn a_misspelled_contract_key_is_reported_as_unknown() {
-        let err = expand_with(r#"contrct = sdk::Api, from = "b""#).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("unknown #[toolkit::consumes] arg `contrct`"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn list_errors() {
-        for (attr, expected) in [
-            (
-                r#"from = "b", resolving_client = x::C, contract = [sdk::A, sdk::B]"#,
-                "`resolving_client` is per contract",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A, sdk::A]"#,
-                "listed more than once",
-            ),
-            (r#"from = "b", contract = []"#, "lists no contracts"),
-            (
-                r#"contract = [sdk::A(from = "a"), sdk::B]"#,
-                "missing required arg `from",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A(bogus = 1)]"#,
-                "unknown #[toolkit::consumes] arg `bogus`",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A(contract = x)]"#,
-                "cannot be set on a list entry",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A], contract = sdk::B"#,
-                "given more than once",
-            ),
-            (
-                r#"from = "b", contract = sdk::A, contract = [sdk::B]"#,
-                "given more than once",
-            ),
-        ] {
-            let err = expand_with(attr).expect_err(attr);
-            assert!(err.to_string().contains(expected), "{attr}: {err}");
         }
     }
 

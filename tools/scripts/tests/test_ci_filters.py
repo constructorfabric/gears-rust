@@ -135,7 +135,8 @@ class FipsFilterTests(unittest.TestCase):
     def test_native_fips_consumers_trigger_the_filter(self):
         for path in [*(f"libs/{lib}/src/lib.rs" for lib in (
                          "toolkit-security", "toolkit-auth", "toolkit", "toolkit-http", "toolkit-http-proxy",
-                         "toolkit-contract", "toolkit-contract-macros", "rustls-provider")),
+                         "toolkit-contract", "toolkit-contract-macros", "toolkit-macro-model",
+                         "rustls-provider")),
                      f"{FILE_STORAGE}/src/infra/signed_url/provider.rs",
                      f"{FILE_STORAGE}/src/infra/signed_url/signed_url_tests.rs",
                      f"{FILE_STORAGE}/src/infra/content/hash.rs",

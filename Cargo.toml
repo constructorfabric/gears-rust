@@ -56,6 +56,7 @@ members = [
     "tools/gts-analyze",
     "tools/xtask",
     "libs/toolkit",
+    "libs/toolkit-macro-model",
     "libs/toolkit-macros",
     "libs/toolkit-macros-tests",
     "libs/test-containers",
@@ -391,6 +392,8 @@ toolkit-gts = { package = "cf-gears-toolkit-gts", version = "0.3.2", path = "lib
 toolkit-sea-orm-pgq = { package = "cf-gears-toolkit-sea-orm-pgq", version = "0.2.0", path = "libs/toolkit-sea-orm-pgq" }
 toolkit-gts-macros = { package = "cf-gears-toolkit-gts-macros", version = "0.3.1", path = "libs/toolkit-gts-macros" }
 toolkit-macros = { package = "cf-gears-toolkit-macros", version = "0.8.0", path = "libs/toolkit-macros" }
+# Typed models of the ToolKit attributes, shared by both macro crates and source tools (ADR toolkit/0006).
+toolkit-macro-model = { package = "cf-gears-toolkit-macro-model", version = "0.1.0", path = "libs/toolkit-macro-model" }
 toolkit-node-info = { package = "cf-gears-toolkit-node-info", version = "0.7.0", path = "libs/toolkit-node-info" }
 toolkit-odata = { package = "cf-gears-toolkit-odata", version = "0.10.7", path = "libs/toolkit-odata" }
 toolkit-odata-macros = { package = "cf-gears-toolkit-odata-macros", version = "0.7.1", path = "libs/toolkit-odata-macros" }

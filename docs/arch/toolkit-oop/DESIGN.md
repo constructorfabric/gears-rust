@@ -669,6 +669,8 @@ Pipeline:
   `policy::PolicyStack`, `canonical` bridge), and IR validation (`validate_contract`, `validate_http_binding`).
 - `toolkit-contract-macros` (proc-macro): `#[contract]`, `#[rest_contract]`, `#[grpc_contract]`, `#[derive(ProtoBridge)]`,
   `#[derive(ContractError)]`.
+- `toolkit-macro-model` (lib): the typed meaning of `#[gear]`, `#[contract]`, `#[provides]` and `#[consumes]`, shared
+  by both macro crates and source tools (`docs/adrs/toolkit/0006-toolkit-shared-macro-model.md`).
 - `toolkit-contract-protogen`: `generate_proto_file(contract_ir, grpc_binding, schemas, lockfile)` — produces `.proto`
   from the IR + JSON-schemas, with TOML lockfile for wire-stable field numbers.
 - `cargo xtask proto-regen [--check]`: bulk-regenerate `.proto` files across all workspace SDK crates; the `--check`

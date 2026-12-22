@@ -31,109 +31,13 @@
 //! application `init`; a plugin binds its scoped clients in `init` from
 //! `GearCtx::gts_publication_manifest()`. There is no admission callback.
 
+//! The arguments are read by `toolkit_macro_model::gear::GtsPublication`; this
+//! module only generates the capability from them.
+
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Expr, Ident, LitStr, MetaList, Path};
-
-/// Parsed `gts_publication(...)`.
-pub struct GtsPublicationCfg {
-    crates: Vec<Path>,
-    publisher: Path,
-    entities: Option<Path>,
-}
-
-fn expect_path(expr: Expr, what: &str) -> syn::Result<Path> {
-    match expr {
-        Expr::Path(p) => Ok(p.path),
-        other => Err(syn::Error::new_spanned(
-            other,
-            format!("`{what}` must be a path"),
-        )),
-    }
-}
-
-/// Parse the `gts_publication(...)` list of `#[toolkit::gear]`. `publisher` defaults to
-/// `::types_registry_sdk::publication`.
-///
-/// # Errors
-/// An unknown, removed or duplicate argument, a value that is not a path or a
-/// list of paths, a crate listed twice, or neither `crates` nor `entities`.
-pub fn parse(list: &MetaList) -> syn::Result<GtsPublicationCfg> {
-    let mut crates: Option<Vec<Path>> = None;
-    let mut publisher: Option<Path> = None;
-    let mut entities: Option<Path> = None;
-
-    list.parse_nested_meta(|meta| {
-        let key = meta
-            .path
-            .get_ident()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        let duplicate = |seen: bool| -> syn::Result<()> {
-            if seen {
-                Err(meta.error(format!("duplicate `{key}` in `gts_publication(...)`")))
-            } else {
-                Ok(())
-            }
-        };
-        match key.as_str() {
-            "crates" => {
-                duplicate(crates.is_some())?;
-                let Expr::Array(array) = meta.value()?.parse::<Expr>()? else {
-                    return Err(
-                        meta.error("`crates` must be a list, e.g. crates = [crate, my_sdk]")
-                    );
-                };
-                let mut paths = Vec::new();
-                for elem in array.elems {
-                    let path = expect_path(elem, "crates")?;
-                    if paths.contains(&path) {
-                        return Err(syn::Error::new_spanned(
-                            path,
-                            "crate listed twice in `crates`",
-                        ));
-                    }
-                    paths.push(path);
-                }
-                crates = Some(paths);
-            }
-            "publisher" => {
-                duplicate(publisher.is_some())?;
-                publisher = Some(expect_path(meta.value()?.parse()?, "publisher")?);
-            }
-            "entities" => {
-                duplicate(entities.is_some())?;
-                entities = Some(expect_path(meta.value()?.parse()?, "entities")?);
-            }
-            "on_admitted" => {
-                return Err(meta.error(
-                    "`on_admitted` is removed: the runtime admits the manifest before `init`; \
-                     bind plugin clients in `init` from `GearCtx::gts_publication_manifest()`",
-                ));
-            }
-            _ => {
-                return Err(meta
-                    .error("unknown `gts_publication(...)` argument; expected crates, publisher or entities"));
-            }
-        }
-        Ok(())
-    })?;
-
-    let publisher =
-        publisher.unwrap_or_else(|| syn::parse_quote!(::types_registry_sdk::publication));
-    let crates = crates.unwrap_or_default();
-    if crates.is_empty() && entities.is_none() {
-        return Err(syn::Error::new_spanned(
-            &list.path,
-            "`gts_publication(...)` publishes nothing: give `crates = [...]`, `entities = ...` or both",
-        ));
-    }
-    Ok(GtsPublicationCfg {
-        crates,
-        publisher,
-        entities,
-    })
-}
+use syn::{Ident, LitStr, Path};
+use toolkit_macro_model::gear::GtsPublication;
 
 /// The `gts_declarations()` call and origin name of one `crates` entry.
 fn declarations_of(path: &Path) -> (TokenStream, TokenStream) {
@@ -155,7 +59,7 @@ fn declarations_of(path: &Path) -> (TokenStream, TokenStream) {
 }
 
 /// Top-level items for the gear struct `ident` named `name`.
-pub fn expand(cfg: &GtsPublicationCfg, ident: &Ident, name: &LitStr) -> TokenStream {
+pub fn expand(cfg: &GtsPublication, ident: &Ident, name: &LitStr) -> TokenStream {
     let publisher = &cfg.publisher;
     let sources = cfg.crates.iter().map(|path| {
         let (call, origin) = declarations_of(path);
