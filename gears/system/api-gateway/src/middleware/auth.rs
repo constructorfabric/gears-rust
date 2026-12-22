@@ -119,9 +119,17 @@ impl GatewayRoutePolicy {
     /// The request’s cached auth requirement, or a fresh resolution.
     #[must_use]
     pub fn requirement_of(&self, req: &axum::extract::Request) -> AuthRequirement {
-        req.extensions()
-            .get::<ResolvedRequirement>()
-            .map_or_else(|| self.resolve(req.method(), &policy_path(req)), |r| r.0)
+        req.extensions().get::<ResolvedRequirement>().map_or_else(
+            || {
+                let path = common::policy_path(req);
+                if let Some(selection) = req.extensions().get::<toolkit_gateway::ProxySelection>() {
+                    self.resolve_with_selection(req.method(), &path, Some(selection))
+                } else {
+                    self.resolve(req.method(), &path)
+                }
+            },
+            |r| r.0,
+        )
     }
 
     /// Platform templates take precedence over other auth declarations.
@@ -137,10 +145,19 @@ impl GatewayRoutePolicy {
     /// Resolve method/path auth; undeclared HEAD inherits GET.
     #[must_use]
     pub fn resolve(&self, method: &Method, path: &str) -> AuthRequirement {
-        self.resolve_declared(method, path)
+        self.resolve_with_selection(method, path, None)
+    }
+
+    fn resolve_with_selection(
+        &self,
+        method: &Method,
+        path: &str,
+        selection: Option<&toolkit_gateway::ProxySelection>,
+    ) -> AuthRequirement {
+        self.resolve_declared(method, path, selection)
             .or_else(|| {
                 (*method == Method::HEAD)
-                    .then(|| self.resolve_declared(&Method::GET, path))
+                    .then(|| self.resolve_declared(&Method::GET, path, selection))
                     .flatten()
             })
             .unwrap_or(if self.require_auth_by_default {
@@ -151,7 +168,12 @@ impl GatewayRoutePolicy {
     }
 
     /// The requirement declared for exactly `method` on `path`, if any.
-    fn resolve_declared(&self, method: &Method, path: &str) -> Option<AuthRequirement> {
+    fn resolve_declared(
+        &self,
+        method: &Method,
+        path: &str,
+        selection: Option<&toolkit_gateway::ProxySelection>,
+    ) -> Option<AuthRequirement> {
         // Platform-only first: no other declaration may relax it.
         if self
             .platform_routes
@@ -182,9 +204,15 @@ impl GatewayRoutePolicy {
         // Dynamically-registered proxy routes are not in the static matchers.
         // Consult the reverse-proxy registry so each proxied route is enforced
         // exactly as the owning gear declared (authenticated vs anonymous).
-        if let Some(registry) = &self.proxy_registry
-            && let Some(authenticated) = registry.requires_auth(method, path)
-        {
+        let proxy_auth = selection.map_or_else(
+            || {
+                self.proxy_registry
+                    .as_ref()
+                    .and_then(|registry| registry.requires_auth(method, path))
+            },
+            toolkit_gateway::ProxySelection::requires_auth,
+        );
+        if let Some(authenticated) = proxy_auth {
             return Some(if authenticated {
                 AuthRequirement::Required
             } else {
@@ -266,15 +294,6 @@ pub fn build_route_policy(
     .with_platform_routes(Arc::new(platform_routes_map)))
 }
 
-/// Matched route template with `prefix_path` removed; borrows the template before allocating.
-pub(crate) fn policy_path(req: &axum::extract::Request) -> String {
-    let path = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or_else(|| req.uri().path(), axum::extract::MatchedPath::as_str);
-    common::resolve_path(req, path)
-}
-
 /// Keep one plane per request before either authenticator runs, even with `auth_disabled`:
 /// [`retain_route_plane`] refuses both credentials and drops the one the route's plane
 /// does not use.
@@ -336,9 +355,9 @@ pub async fn authn_middleware(
         return next.run(req).await;
     }
 
-    let path = policy_path(&req);
+    let path = common::policy_path(&req);
 
-    let requirement = state.route_policy.resolve(req.method(), path.as_str());
+    let requirement = state.route_policy.requirement_of(&req);
     req.extensions_mut()
         .insert(ResolvedRequirement(requirement));
 

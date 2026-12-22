@@ -34,6 +34,8 @@ struct MockDir {
     heartbeat_release: tokio::sync::Notify,
     /// One-shot gate: hold the next registration before applying its payload.
     hold_register: AtomicBool,
+    lose_register_response: AtomicBool,
+    heartbeat_conflict: AtomicBool,
     register_release: tokio::sync::Notify,
 }
 
@@ -48,6 +50,8 @@ impl MockDir {
             heartbeat_entered: tokio::sync::Notify::new(),
             heartbeat_release: tokio::sync::Notify::new(),
             hold_register: AtomicBool::new(false),
+            lose_register_response: AtomicBool::new(false),
+            heartbeat_conflict: AtomicBool::new(false),
             register_release: tokio::sync::Notify::new(),
         })
     }
@@ -111,13 +115,11 @@ impl DirectoryClient for MockDir {
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
-        self.register_with_lease(info).await.map(|_| ())
-    }
     async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
         if self.hold_register.swap(false, Ordering::SeqCst) {
             self.register_release.notified().await;
         }
+        let session_id = info.session_id;
         let ttl = {
             let mut calls = self.calls.lock().unwrap();
             calls.registers.push((
@@ -129,9 +131,24 @@ impl DirectoryClient for MockDir {
             calls.known.insert((info.gear, info.instance_id));
             (calls.lease_ttl_ms > 0).then(|| Duration::from_millis(calls.lease_ttl_ms))
         };
-        Ok(RegisterAck { lease_ttl: ttl })
+        if self.lose_register_response.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("registration response lost");
+        }
+        Ok(RegisterAck {
+            lease_ttl: ttl,
+            lease: RegistrationLease {
+                session_id,
+                lease_id: session_id,
+                generation: 1,
+            },
+        })
     }
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()> {
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        _lease: RegistrationLease,
+    ) -> Result<()> {
         let mut calls = self.calls.lock().unwrap();
         calls
             .deregisters
@@ -141,13 +158,11 @@ impl DirectoryClient for MockDir {
             .remove(&(gear.to_owned(), instance_id.to_owned()));
         Ok(())
     }
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()> {
-        self.heartbeat(gear, instance_id, None).await
-    }
     async fn heartbeat(
         &self,
         gear: &str,
         instance_id: &str,
+        _lease: RegistrationLease,
         reported: Option<ReportedState>,
     ) -> Result<()> {
         // Compute the result under the lock, then release it before any await.
@@ -156,7 +171,9 @@ impl DirectoryClient for MockDir {
             calls
                 .heartbeats
                 .push((gear.to_owned(), instance_id.to_owned(), reported));
-            if calls
+            if self.heartbeat_conflict.load(Ordering::SeqCst) {
+                Err(DirectoryLeaseConflict.into())
+            } else if calls
                 .known
                 .contains(&(gear.to_owned(), instance_id.to_owned()))
             {
@@ -262,6 +279,10 @@ async fn not_found_heartbeat_triggers_reregistration() {
     let calls = dir.calls.lock().unwrap();
     // One heartbeat (which got NOT_FOUND) and a re-registration.
     assert_eq!(calls.heartbeats.len(), 1);
+    assert_ne!(
+        calls.register_infos[0].session_id,
+        calls.register_infos[1].session_id
+    );
     assert_eq!(
         calls.registers.len(),
         2,
@@ -272,6 +293,100 @@ async fn not_found_heartbeat_triggers_reregistration() {
             .known
             .contains(&("billing".to_owned(), "i1".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn retries_unknown_create_with_the_same_session_before_updating_metadata() {
+    let dir = MockDir::new(30_000);
+    dir.lose_register_response.store(true, Ordering::SeqCst);
+    let pm = PresenceManager::new(
+        dir.clone(),
+        ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
+        Duration::from_secs(5),
+    );
+    let rest = info("billing", "i1").with_rest_endpoint(ServiceEndpoint::http("billing", 8080));
+    assert!(pm.register(rest).await.is_err());
+    pm.register(info("billing", "i1").with_grpc_services(vec![(
+        "billing.Svc".to_owned(),
+        ServiceEndpoint::http("grpc", 9090),
+    )]))
+    .await
+    .unwrap();
+
+    let calls = dir.calls.lock().unwrap();
+    let [first, retry, update] = calls.register_infos.as_slice() else {
+        panic!("expected create, retry and update");
+    };
+    assert_eq!(first, retry);
+    assert_eq!(update.lease.unwrap().session_id, first.session_id);
+    assert!(update.rest_endpoint.is_some());
+    assert_eq!(update.grpc_services.len(), 1);
+}
+
+#[tokio::test]
+async fn rotates_expired_initial_attempt_after_direct_directory_confirms_absence() {
+    use crate::directory::test_support::ManagerDirectoryClient;
+    use crate::runtime::GearManager;
+    use std::time::SystemTime;
+    use uuid::{NoContext, Timestamp, Uuid};
+
+    let directory = Arc::new(ManagerDirectoryClient::new(Arc::new(GearManager::new())));
+    let pm = PresenceManager::new(
+        directory.clone(),
+        ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
+        Duration::from_secs(5),
+    );
+    let id = Uuid::now_v7().to_string();
+    let mut registration = info("billing", &id);
+    let expired = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .checked_sub(Duration::from_secs(3_601))
+        .unwrap();
+    registration.session_id = Uuid::new_v7(Timestamp::from_unix(
+        NoContext,
+        expired.as_secs(),
+        expired.subsec_nanos(),
+    ));
+    let error = pm.register(registration).await.unwrap_err();
+    assert!(error.is::<DirectoryNotFound>());
+    assert!(
+        directory
+            .list_instances("billing")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    pm.renew_all().await;
+    assert_eq!(directory.list_instances("billing").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn conflicting_heartbeat_never_attempts_a_new_registration() {
+    let dir = MockDir::new(30_000);
+    let pm = PresenceManager::new(
+        dir.clone(),
+        ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
+        Duration::from_secs(5),
+    );
+    pm.register(info("billing", "i1")).await.unwrap();
+    dir.heartbeat_conflict.store(true, Ordering::SeqCst);
+
+    pm.renew_all().await;
+    dir.heartbeat_conflict.store(false, Ordering::SeqCst);
+    dir.forget("billing", "i1");
+    pm.renew_all().await;
+
+    assert!(
+        pm.register(info("billing", "i1"))
+            .await
+            .unwrap_err()
+            .is::<DirectoryLeaseConflict>()
+    );
+    let calls = dir.calls.lock().unwrap();
+    assert_eq!(calls.registers.len(), 1);
+    assert_eq!(calls.heartbeats.len(), 1);
 }
 
 #[tokio::test]
@@ -326,7 +441,7 @@ async fn register_merges_halves_so_recovery_keeps_both() {
 }
 
 #[tokio::test]
-async fn untrack_during_an_inflight_heartbeat_prevents_reregistration() {
+async fn deregister_during_an_inflight_heartbeat_prevents_reregistration() {
     let dir = MockDir::new(30_000);
     let deps = Arc::new(DependencyChecker::new());
     let pm = PresenceManager::new(
@@ -347,7 +462,7 @@ async fn untrack_during_an_inflight_heartbeat_prevents_reregistration() {
     let task = tokio::spawn(async move { pm2.renew_all().await });
 
     dir.wait_heartbeat_entered().await;
-    pm.untrack("billing", "i1");
+    pm.deregister("billing", "i1").await.unwrap();
     dir.release_heartbeats();
     task.await.unwrap();
 

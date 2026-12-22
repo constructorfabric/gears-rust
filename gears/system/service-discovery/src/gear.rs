@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use toolkit::context::GearCtx;
 use toolkit::contracts::{
@@ -20,6 +22,7 @@ use toolkit::{DirectoryClient, Healthcheck, HealthcheckResult};
 use cf_system_sdks::directory::DIRECTORY_SERVICE_NAME;
 use cf_system_sdks::directory::labels::is_valid_label_segment;
 
+use crate::cache_directory_backend::{StoragePluginHandle, build_selected_backend};
 use crate::config::ServiceDiscoveryConfig;
 use crate::directory_backend::{
     DirectoryBackend, DirectoryBackendError, DirectoryChange, DirectoryChangeStream,
@@ -52,6 +55,8 @@ use crate::server;
 pub struct ServiceDiscoveryGear {
     directory_api: OnceLock<Arc<dyn DirectoryClient>>,
     directory_backend: OnceLock<Arc<dyn DirectoryBackend>>,
+    storage_plugin: parking_lot::Mutex<Option<StoragePluginHandle>>,
+    tasks: Mutex<Option<DirectoryTasks>>,
     /// Read model plus backend versions, with a directory backend.
     replica: OnceLock<Arc<DirectoryReplica>>,
     /// Set once the backend snapshot has first loaded; gates `/readyz`.
@@ -63,6 +68,8 @@ pub struct ServiceDiscoveryGear {
     /// How often the lease sweeper reclaims records whose lease expired
     /// past grace. Set from the configured `lease.grace` in `init`.
     sweep_interval: OnceLock<Duration>,
+    #[cfg(all(test, feature = "integration"))]
+    backend_janitor_interval: OnceLock<Duration>,
 }
 
 impl Default for ServiceDiscoveryGear {
@@ -70,12 +77,16 @@ impl Default for ServiceDiscoveryGear {
         Self {
             directory_api: OnceLock::new(),
             directory_backend: OnceLock::new(),
+            storage_plugin: parking_lot::Mutex::new(None),
+            tasks: Mutex::new(None),
             replica: OnceLock::new(),
             snapshot_loaded: Arc::new(AtomicBool::new(false)),
             gear_manager: OnceLock::new(),
             gears_service: OnceLock::new(),
             policy: OnceLock::new(),
             sweep_interval: OnceLock::new(),
+            #[cfg(all(test, feature = "integration"))]
+            backend_janitor_interval: OnceLock::new(),
         }
     }
 }
@@ -97,6 +108,32 @@ impl ServiceDiscoveryGear {
         self.directory_backend
             .set(backend)
             .map_err(|_| anyhow::anyhow!("DirectoryBackend already installed"))
+    }
+
+    fn init_directory_client(&self, ctx: &GearCtx, manager: Arc<GearManager>) -> Result<()> {
+        let api: Arc<dyn DirectoryClient> = match self.directory_backend.get() {
+            Some(backend) => {
+                let replica = Arc::new(DirectoryReplica::new(manager));
+                self.replica.set(Arc::clone(&replica)).map_err(|_| {
+                    anyhow::anyhow!("DirectoryReplica already set (init called twice?)")
+                })?;
+                Arc::new(ReplicatedDirectoryClient::new(replica, Arc::clone(backend)))
+            }
+            None => Arc::new(LocalDirectoryClient::new(manager)),
+        };
+
+        self.directory_api
+            .set(Arc::clone(&api))
+            .map_err(|_| anyhow::anyhow!("DirectoryClient already set (init called twice?)"))?;
+        ctx.client_hub().register::<dyn DirectoryClient>(api);
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "integration"))]
+    fn set_backend_janitor_interval_for_test(&self, interval: Duration) -> anyhow::Result<()> {
+        self.backend_janitor_interval
+            .set(interval)
+            .map_err(|_| anyhow::anyhow!("backend janitor interval already set"))
     }
 }
 
@@ -171,30 +208,28 @@ impl toolkit::Gear for ServiceDiscoveryGear {
         }
         manager.set_grpc_service_owners(cfg.grpc_service_owners);
 
-        let api_impl: Arc<dyn DirectoryClient> = match self.directory_backend.get() {
-            Some(backend) => {
-                let replica = Arc::new(DirectoryReplica::new(Arc::clone(&manager)));
-                self.replica.set(Arc::clone(&replica)).map_err(|_| {
-                    anyhow::anyhow!("DirectoryReplica already set (init called twice?)")
-                })?;
-                Arc::new(ReplicatedDirectoryClient::new(replica, Arc::clone(backend)))
-            }
-            None => Arc::new(LocalDirectoryClient::new(Arc::clone(&manager))),
-        };
-
-        // Register in ClientHub directly
-        ctx.client_hub()
-            .register::<dyn DirectoryClient>(api_impl.clone());
-
-        self.directory_api
-            .set(api_impl)
-            .map_err(|_| anyhow::anyhow!("DirectoryClient already set (init called twice?)"))?;
-
-        // Create the GearsService from the catalog built above.
-        let gears_service = Arc::new(GearsService::new(&registry, manager));
+        let gears_service = Arc::new(GearsService::new(&registry, Arc::clone(&manager)));
         self.gears_service
             .set(gears_service)
             .map_err(|_| anyhow::anyhow!("GearsService already set (init called twice?)"))?;
+
+        if let Some((backend, handle)) =
+            build_selected_backend(cfg.storage, manager.lease_grace()).await?
+        {
+            if self.directory_backend.set(backend).is_err() {
+                handle.stop().await;
+                anyhow::bail!(
+                    "a DirectoryBackend was injected while a shared storage backend is configured"
+                );
+            }
+            if let Err(error) = self.init_directory_client(ctx, manager) {
+                handle.stop().await;
+                return Err(error);
+            }
+            *self.storage_plugin.lock() = Some(handle);
+        } else {
+            self.init_directory_client(ctx, manager)?;
+        }
 
         tracing::info!("ServiceDiscoveryGear initialized");
 
@@ -256,7 +291,7 @@ impl Healthcheck for SnapshotLoaded {
 /// Export gRPC services to `grpc-hub`
 #[async_trait]
 impl GrpcServiceCapability for ServiceDiscoveryGear {
-    async fn get_grpc_services(&self, _ctx: &GearCtx) -> Result<Vec<RegisterGrpcServiceFn>> {
+    async fn get_grpc_services(&self, ctx: &GearCtx) -> Result<Vec<RegisterGrpcServiceFn>> {
         let api = self
             .directory_api
             .get()
@@ -269,7 +304,15 @@ impl GrpcServiceCapability for ServiceDiscoveryGear {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("registration policy not initialized"))?;
 
-        let directory_svc = server::make_directory_service(api, policy);
+        let tracker = ctx
+            .client_hub()
+            .get::<toolkit::runtime::ChildRegistrationTracker>()
+            .ok();
+        let directory_svc = cf_system_sdks::directory::DirectoryServiceServer::new(
+            server::DirectoryServiceImpl::new(api)
+                .with_policy(policy)
+                .with_child_tracker(tracker),
+        );
 
         Ok(vec![RegisterGrpcServiceFn {
             service_name: DIRECTORY_SERVICE_NAME,
@@ -284,6 +327,36 @@ impl GrpcServiceCapability for ServiceDiscoveryGear {
 /// practice); bounded below so a misconfigured zero grace cannot hot-loop.
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+const BACKEND_JANITOR_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Leave time for plugin teardown after a stalled backend operation.
+const DIRECTORY_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct DirectoryTasks {
+    cancel: CancellationToken,
+    jobs: JoinSet<()>,
+}
+
+impl DirectoryTasks {
+    async fn stop(mut self, deadline: CancellationToken) {
+        self.cancel.cancel();
+        let drain = async {
+            while let Some(result) = self.jobs.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "service-discovery task failed");
+                }
+            }
+        };
+        let drained = tokio::select! {
+            result = tokio::time::timeout(DIRECTORY_TASK_STOP_TIMEOUT, drain) => result.is_ok(),
+            () = deadline.cancelled() => false,
+        };
+        if !drained {
+            tracing::warn!("service-discovery task shutdown timed out");
+            self.jobs.shutdown().await;
+        }
+    }
+}
 
 /// The lease sweeper. It runs with or without a directory backend: each
 /// replica stamps its own leases, so each reclaims its own expired records.
@@ -302,6 +375,7 @@ async fn sweeper_loop(
     tick.tick().await; // consume the immediate first tick
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => break,
             _ = tick.tick() => sweep(Instant::now()),
         }
@@ -309,11 +383,35 @@ async fn sweeper_loop(
     tracing::debug!("service-discovery lease sweeper stopped");
 }
 
+async fn backend_janitor_loop_with_interval(
+    backend: Arc<dyn DirectoryBackend>,
+    grace: Duration,
+    cancel: CancellationToken,
+    interval: Duration,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            _ = tick.tick() => {
+                if let Err(error) = backend.janitor(grace).await {
+                    tracing::warn!(%error, "service-discovery shared-storage janitor failed");
+                }
+            }
+        }
+    }
+}
+
 /// First delay before retrying a failed snapshot load or resubscribing after
 /// the backend change feed fails.
 const RESYNC_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// Cap on the resubscribe delay while the backend stays unavailable.
 const RESYNC_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Safety-net reload interval while the change feed remains healthy.
+const BACKEND_RESYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 fn next_resync_delay(delay: Duration) -> Duration {
     (delay * 2).min(RESYNC_MAX_BACKOFF)
@@ -338,6 +436,10 @@ async fn load_backend_snapshot(
 /// When the feed fails or ends, resubscribe and reload with backoff. The
 /// backoff resets once a feed delivers a change, so a feed that fails at once
 /// keeps backing off.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "tokio::select! and tracing macros inflate the measured complexity"
+)]
 async fn backend_feed_loop(
     replica: Arc<DirectoryReplica>,
     backend: Arc<dyn DirectoryBackend>,
@@ -352,15 +454,40 @@ async fn backend_feed_loop(
     };
     loaded.store(true, Ordering::Release);
     tracing::info!("service-discovery backend snapshot loaded");
+    let mut resync = tokio::time::interval(BACKEND_RESYNC_INTERVAL);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    resync.tick().await;
+    let mut scans = futures_util::stream::FuturesUnordered::new();
     loop {
         let change = tokio::select! {
             () = cancel.cancelled() => break,
+            _ = resync.tick() => {
+                if scans.is_empty() {
+                    scans.push(load_backend_snapshot(&replica, backend.as_ref()));
+                }
+                continue;
+            }
+            Some(result) = scans.next(), if !scans.is_empty() => {
+                match result {
+                    Ok(()) => {
+                        tracing::debug!("service-discovery periodic backend snapshot completed");
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            error = format!("{error:#}"),
+                            "service-discovery periodic backend snapshot failed"
+                        );
+                    }
+                }
+                continue;
+            }
             change = changes.next() => change,
         };
         if apply_feed_item(&replica, change) {
             retry_delay = RESYNC_INITIAL_BACKOFF;
             continue;
         }
+        scans.clear();
         match resync_backend(&replica, backend.as_ref(), &cancel, &mut retry_delay).await {
             Some(next) => changes = next,
             None => break,
@@ -371,16 +498,28 @@ async fn backend_feed_loop(
 
 /// Apply one item from the change feed. Returns `false` when the feed failed
 /// or ended and the caller must resync.
-fn apply_feed_item(
+pub(crate) fn apply_feed_item(
     replica: &DirectoryReplica,
     item: Option<Result<DirectoryChange, DirectoryBackendError>>,
 ) -> bool {
     match item {
         Some(Ok(change)) => {
             let result = match change {
-                DirectoryChange::Upsert(record) | DirectoryChange::Renew(record) => {
-                    replica.apply_change(record)
+                DirectoryChange::Upsert(record) => replica.apply_change(record),
+                DirectoryChange::Renew(record) => {
+                    replica.apply_renewal(record.clone()).and_then(|handled| {
+                        if handled {
+                            Ok(())
+                        } else {
+                            replica.apply_change(record)
+                        }
+                    })
                 }
+                DirectoryChange::Claim {
+                    service,
+                    version,
+                    owner,
+                } => replica.apply_claim(service, version, owner),
                 DirectoryChange::Remove {
                     gear,
                     instance_id,
@@ -477,11 +616,22 @@ async fn try_sync_backend(
 
 #[async_trait]
 impl RunnableCapability for ServiceDiscoveryGear {
+    fn stop_after_init(&self) -> bool {
+        self.storage_plugin.lock().is_some()
+    }
+
     /// Start the lease sweeper and, with a directory backend, the task that
     /// loads its snapshot and follows its change feed. Neither is awaited:
-    /// readiness waits on the snapshot instead. The tasks self-stop when `cancel`
-    /// (a child of the runtime root token) fires, so [`Self::stop`] is a no-op.
+    /// readiness waits on the snapshot instead. All tasks also stop when the
+    /// runtime cancels its token or calls this gear's stop hook.
     async fn start(&self, cancel: CancellationToken) -> anyhow::Result<()> {
+        let mut tasks = self.tasks.lock().await;
+        anyhow::ensure!(
+            tasks.is_none(),
+            "service-discovery tasks are already running"
+        );
+        let cancel = cancel.child_token();
+        let mut jobs = JoinSet::new();
         let manager = self.gear_manager.get().cloned().ok_or_else(|| {
             anyhow::anyhow!("GearManager not wired; init() must run before start()")
         })?;
@@ -494,37 +644,63 @@ impl RunnableCapability for ServiceDiscoveryGear {
             let replica = self.replica.get().cloned().ok_or_else(|| {
                 anyhow::anyhow!("DirectoryReplica not set; init() must run before start()")
             })?;
-            tokio::spawn(backend_feed_loop(
+            let janitor_interval = {
+                #[cfg(all(test, feature = "integration"))]
+                {
+                    self.backend_janitor_interval
+                        .get()
+                        .copied()
+                        .unwrap_or(BACKEND_JANITOR_INTERVAL)
+                }
+                #[cfg(not(all(test, feature = "integration")))]
+                {
+                    BACKEND_JANITOR_INTERVAL
+                }
+            };
+            jobs.spawn(backend_janitor_loop_with_interval(
+                Arc::clone(&backend),
+                manager.lease_grace(),
+                cancel.clone(),
+                janitor_interval,
+            ));
+            jobs.spawn(backend_feed_loop(
                 Arc::clone(&replica),
                 backend,
                 Arc::clone(&self.snapshot_loaded),
                 cancel.clone(),
             ));
             tracing::info!("service-discovery backend feed task started");
-            tokio::spawn(sweeper_loop(
+            jobs.spawn(sweeper_loop(
                 move |now| replica.sweep(now),
                 interval,
-                cancel,
+                cancel.clone(),
             ));
         } else {
-            tokio::spawn(sweeper_loop(
+            jobs.spawn(sweeper_loop(
                 move |now| {
                     manager.sweep_expired(now);
                 },
                 interval,
-                cancel,
+                cancel.clone(),
             ));
         }
         tracing::info!(
             sweep_interval_secs = interval.as_secs(),
             "service-discovery lease sweeper started"
         );
+        *tasks = Some(DirectoryTasks { cancel, jobs });
         Ok(())
     }
 
-    async fn stop(&self, _deadline_token: CancellationToken) -> anyhow::Result<()> {
-        // The sweeper stops on the root cancellation token propagated to the
-        // task's `cancel`; there is nothing to drain.
+    async fn stop(&self, deadline_token: CancellationToken) -> anyhow::Result<()> {
+        let mut tasks = self.tasks.lock().await;
+        if let Some(tasks) = tasks.take() {
+            tasks.stop(deadline_token).await;
+        }
+        let handle = self.storage_plugin.lock().take();
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
         Ok(())
     }
 }
@@ -533,7 +709,9 @@ impl RunnableCapability for ServiceDiscoveryGear {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::directory_backend::{DirectoryRecord, MemoryDirectoryBackend};
+    use crate::directory_backend::{
+        DirectoryBackendError, DirectoryChangeStream, DirectoryRecord, MemoryDirectoryBackend,
+    };
     use crate::replica::DirectoryReplica;
     use std::sync::atomic::AtomicUsize;
     use tokio_util::sync::CancellationToken;
@@ -542,6 +720,53 @@ mod tests {
     use toolkit::config::ConfigProvider;
     use toolkit::runtime::{Endpoint, GearInstance, ReportedState};
     use uuid::Uuid;
+
+    #[cfg(feature = "storage-redis")]
+    #[tokio::test]
+    async fn redis_directory_rejects_positive_wait_replicas_before_connecting() {
+        let config = serde_json::json!({
+            "storage": {
+                "backend": "redis",
+                "redis": {
+                    "url": "redis://127.0.0.1:0",
+                    "wait_replicas": 1,
+                },
+            },
+        });
+        let error = init_with_config(config)
+            .await
+            .err()
+            .expect("a positive replica wait must fail validation before connecting");
+        assert!(
+            error.to_string().contains("storage.redis.wait_replicas"),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(not(any(
+        feature = "storage-k8s",
+        feature = "storage-postgres",
+        feature = "storage-redis"
+    )))]
+    #[tokio::test]
+    async fn featureless_image_reports_unavailable_backends_without_falling_back() {
+        let local = init_with_config(serde_json::json!({"storage": {"backend": "memory"}}))
+            .await
+            .expect("memory storage must initialize without optional plugins");
+        assert!(local.directory_api.get().is_some());
+        assert!(local.directory_backend.get().is_none());
+
+        for backend in ["k8s", "postgres", "redis"] {
+            let error = init_with_config(serde_json::json!({"storage": {"backend": backend}}))
+                .await
+                .err()
+                .expect("requested backend must fail startup when its plugin is absent");
+            assert_eq!(
+                error.to_string(),
+                format!("storage backend '{backend}' is unavailable; enable storage-{backend}")
+            );
+        }
+    }
 
     struct StaticConfigProvider(serde_json::Value);
     impl ConfigProvider for StaticConfigProvider {
@@ -586,7 +811,7 @@ mod tests {
     async fn start_loads_snapshot_in_background_and_gates_readiness() {
         let memory = MemoryDirectoryBackend::default();
         memory
-            .register(
+            .test_register(
                 Arc::new(
                     GearInstance::new("preexisting-gear", Uuid::new_v4())
                         .with_rest_endpoint(Endpoint::http("127.0.0.1", 8080))
@@ -644,7 +869,7 @@ mod tests {
         );
 
         memory
-            .register(
+            .test_register(
                 Arc::new(GearInstance::new("late-gear", Uuid::new_v4())),
                 Duration::from_secs(30),
                 Duration::from_secs(30),
@@ -656,6 +881,41 @@ mod tests {
         })
         .await;
         cancel.cancel();
+    }
+
+    #[test]
+    fn feed_recovers_metadata_when_renewal_arrives_before_the_registration() {
+        let manager = Arc::new(GearManager::new());
+        let replica = DirectoryReplica::new(Arc::clone(&manager));
+        let instance_id = Uuid::new_v4();
+        let endpoint = Endpoint::http("127.0.0.1", 8080);
+        let record = DirectoryRecord {
+            instance: Arc::new(
+                GearInstance::new("gear", instance_id)
+                    .with_rest_endpoint(endpoint.clone())
+                    .with_reported_state(ReportedState::Serving),
+            ),
+            session_id: Uuid::nil(),
+            lease_id: Uuid::nil(),
+            generation: 1,
+            revision: 2,
+            registration_revision: 1,
+            lease_expires_at: std::time::SystemTime::now() + Duration::from_secs(60),
+            claims: Arc::default(),
+        };
+        assert!(manager.instances_of("gear").is_empty());
+        assert!(apply_feed_item(
+            &replica,
+            Some(Ok(DirectoryChange::Renew(record)))
+        ));
+        let instances = manager.instances_of("gear");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].instance_id, instance_id);
+        assert_eq!(instances[0].rest_endpoint.as_ref(), Some(&endpoint));
+        assert_eq!(
+            instances[0].state(),
+            toolkit::runtime::InstanceState::Healthy
+        );
     }
 
     #[tokio::test]
@@ -691,13 +951,14 @@ mod tests {
         let client_a = ReplicatedDirectoryClient::new(replica_a, backend);
         let gear = "replicated-gear";
         let instance_id = Uuid::new_v4();
-        client_a
-            .register_instance(
+        let lease = client_a
+            .register_with_lease(
                 cf_system_sdks::directory::RegisterInstanceInfo::new(gear, instance_id.to_string())
                     .with_reported_state(cf_system_sdks::directory::ReportedState::Starting),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .lease;
         wait_for("registration must reach the other replica", || {
             manager_b
                 .instances_of(gear)
@@ -714,6 +975,7 @@ mod tests {
             .heartbeat(
                 gear,
                 &instance_id.to_string(),
+                lease,
                 Some(cf_system_sdks::directory::ReportedState::Serving),
             )
             .await
@@ -730,6 +992,7 @@ mod tests {
             .heartbeat(
                 gear,
                 &instance_id.to_string(),
+                lease,
                 Some(cf_system_sdks::directory::ReportedState::Draining),
             )
             .await
@@ -743,7 +1006,7 @@ mod tests {
         .await;
 
         client_a
-            .deregister_instance(gear, &instance_id.to_string())
+            .deregister_instance(gear, &instance_id.to_string(), lease)
             .await
             .unwrap();
         wait_for("deregistration must reach the other replica", || {
@@ -762,7 +1025,7 @@ mod tests {
         let backend = MemoryDirectoryBackend::default();
         let id = Uuid::new_v4();
         backend
-            .register(
+            .test_register(
                 Arc::new(
                     GearInstance::new("grace-gear", id).with_reported_state(ReportedState::Serving),
                 ),
@@ -791,7 +1054,7 @@ mod tests {
         let ttl = Duration::from_secs(30);
         let grace = Duration::from_secs(30);
         let first = backend
-            .register(
+            .test_register(
                 Arc::new(
                     GearInstance::new("grace-gear", id).with_reported_state(ReportedState::Serving),
                 ),
@@ -803,7 +1066,7 @@ mod tests {
         backend.set_lease_age("grace-gear", id, Duration::from_secs(61));
 
         let second = backend
-            .register(
+            .test_register(
                 Arc::new(
                     GearInstance::new("grace-gear", id)
                         .with_reported_state(ReportedState::Starting),
@@ -834,12 +1097,16 @@ mod tests {
 
     /// Delegates to a [`MemoryDirectoryBackend`], but its `load_all` call
     /// number `fail_load` fails, its first `end_feeds` change feeds end
-    /// immediately, and later feeds end after `feed_items` changes.
+    /// immediately, later feeds end after `feed_items` changes, and its
+    /// configured first janitor call fails.
     struct FlakyBackend {
         inner: MemoryDirectoryBackend,
         fail_load: usize,
         end_feeds: usize,
         feed_items: usize,
+        fail_first_janitor_call: bool,
+        janitor_gate: Option<(tokio::sync::Notify, CancellationToken)>,
+        janitor_calls: AtomicUsize,
         subscriptions: AtomicUsize,
         loads: AtomicUsize,
     }
@@ -851,6 +1118,9 @@ mod tests {
                 fail_load,
                 end_feeds,
                 feed_items: usize::MAX,
+                fail_first_janitor_call: false,
+                janitor_gate: None,
+                janitor_calls: AtomicUsize::new(0),
                 subscriptions: AtomicUsize::new(0),
                 loads: AtomicUsize::new(0),
             }
@@ -867,27 +1137,32 @@ mod tests {
         async fn register(
             &self,
             instance: Arc<GearInstance>,
+            request: crate::directory_backend::RegistrationRequest,
             ttl: Duration,
             grace: Duration,
         ) -> Result<DirectoryRecord, DirectoryBackendError> {
-            self.inner.register(instance, ttl, grace).await
+            self.inner.register(instance, request, ttl, grace).await
         }
         async fn heartbeat(
             &self,
             gear: &str,
             id: Uuid,
+            lease: toolkit::directory::RegistrationLease,
             reported: ReportedState,
             ttl: Duration,
             grace: Duration,
         ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
-            self.inner.heartbeat(gear, id, reported, ttl, grace).await
+            self.inner
+                .heartbeat(gear, id, lease, reported, ttl, grace)
+                .await
         }
         async fn deregister(
             &self,
             gear: &str,
             id: Uuid,
+            lease: toolkit::directory::RegistrationLease,
         ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
-            self.inner.deregister(gear, id).await
+            self.inner.deregister(gear, id, lease).await
         }
         async fn load_all(
             &self,
@@ -900,6 +1175,20 @@ mod tests {
             }
             self.inner.load_all(grace).await
         }
+        async fn janitor(&self, grace: Duration) -> Result<(), DirectoryBackendError> {
+            let calls = self.janitor_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_janitor_call && calls == 0 {
+                return Err(DirectoryBackendError::Unavailable(anyhow::anyhow!(
+                    "temporary janitor failure"
+                )));
+            }
+            if let Some((release, exited)) = &self.janitor_gate {
+                let _guard = exited.clone().drop_guard();
+                release.notified().await;
+            }
+            self.inner.janitor(grace).await
+        }
+
         async fn changes(&self) -> Result<DirectoryChangeStream, DirectoryBackendError> {
             if self.subscriptions.fetch_add(1, Ordering::SeqCst) < self.end_feeds {
                 // `unfold` panics if polled again after it ends.
@@ -910,6 +1199,89 @@ mod tests {
                 Ok(Box::pin(self.inner.changes().await?.take(self.feed_items)))
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn janitor_keeps_running_after_backend_failure() {
+        let backend = Arc::new(FlakyBackend {
+            fail_first_janitor_call: true,
+            ..FlakyBackend::new(MemoryDirectoryBackend::default(), usize::MAX, 0)
+        });
+        let cancel = CancellationToken::new();
+        let interval = Duration::from_secs(10);
+        let task = tokio::spawn(backend_janitor_loop_with_interval(
+            backend.clone(),
+            Duration::from_secs(30),
+            cancel.clone(),
+            interval,
+        ));
+
+        tokio::task::yield_now().await;
+        assert_eq!(backend.janitor_calls.load(Ordering::SeqCst), 0);
+        tokio::time::advance(interval).await;
+        tokio::task::yield_now().await;
+        assert_eq!(backend.janitor_calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(interval).await;
+        tokio::task::yield_now().await;
+        assert_eq!(backend.janitor_calls.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        task.await.expect("cancel janitor");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_joins_directory_tasks_with_an_uncancelled_parent() {
+        check_directory_task_shutdown(|_, janitor| janitor.notify_one()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_aborts_and_joins_a_janitor_past_its_deadline() {
+        check_directory_task_shutdown(|deadline, _| deadline.cancel()).await;
+    }
+
+    async fn check_directory_task_shutdown(
+        release_or_expire: impl FnOnce(&CancellationToken, &tokio::sync::Notify),
+    ) {
+        let exited = CancellationToken::new();
+        let backend = Arc::new(FlakyBackend {
+            janitor_gate: Some((tokio::sync::Notify::new(), exited.clone())),
+            ..FlakyBackend::new(MemoryDirectoryBackend::default(), usize::MAX, 0)
+        });
+        let manager = Arc::new(GearManager::new());
+        let gear = ServiceDiscoveryGear {
+            replica: OnceLock::from(Arc::new(DirectoryReplica::new(Arc::clone(&manager)))),
+            gear_manager: OnceLock::from(manager),
+            ..ServiceDiscoveryGear::default()
+        };
+        gear.install_directory_backend(backend.clone()).unwrap();
+
+        let parent = CancellationToken::new();
+        gear.start(parent.clone()).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(BACKEND_JANITOR_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(backend.janitor_calls.load(Ordering::SeqCst), 1);
+
+        let deadline = CancellationToken::new();
+        let mut stop = std::pin::pin!(gear.stop(deadline.clone()));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        assert!(!exited.is_cancelled());
+        release_or_expire(&deadline, &backend.janitor_gate.as_ref().unwrap().0);
+        stop.await.unwrap();
+        assert!(
+            exited.is_cancelled(),
+            "the janitor must exit before stop returns"
+        );
+        assert!(!parent.is_cancelled(), "stop must leave the parent active");
+
+        let loads = backend.loads.load(Ordering::SeqCst);
+        let subscriptions = backend.subscriptions.load(Ordering::SeqCst);
+        assert!(subscriptions > 0, "the feed must have been running");
+        tokio::time::advance(BACKEND_JANITOR_INTERVAL + BACKEND_RESYNC_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(backend.janitor_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.loads.load(Ordering::SeqCst), loads);
+        assert_eq!(backend.subscriptions.load(Ordering::SeqCst), subscriptions);
     }
 
     #[tokio::test]
@@ -934,7 +1306,7 @@ mod tests {
         assert!(loaded.load(Ordering::Acquire));
 
         memory
-            .register(
+            .test_register(
                 Arc::new(GearInstance::new("late-gear", Uuid::new_v4())),
                 Duration::from_secs(30),
                 Duration::from_secs(30),
@@ -1027,7 +1399,7 @@ mod tests {
 
         // The third feed delivers one change and then ends.
         memory
-            .register(
+            .test_register(
                 Arc::new(GearInstance::new("gear", Uuid::new_v4())),
                 Duration::from_secs(30),
                 Duration::from_secs(30),
@@ -1048,6 +1420,120 @@ mod tests {
 
         cancel.cancel();
         task.await.expect("feed loop must stop cleanly on cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_feed_keeps_snapshot_and_retries_after_periodic_scan_failure() {
+        let backend = Arc::new(SnapshotRecoveryBackend {
+            loads: AtomicUsize::new(0),
+            initial_record: DirectoryRecord {
+                instance: Arc::new(GearInstance::new("existing-gear", Uuid::new_v4())),
+                session_id: Uuid::nil(),
+                lease_id: Uuid::nil(),
+                generation: 1,
+                revision: 1,
+                registration_revision: 1,
+                lease_expires_at: std::time::SystemTime::now() + Duration::from_secs(60),
+                claims: Arc::default(),
+            },
+            record: DirectoryRecord {
+                instance: Arc::new(
+                    GearInstance::new("recovered-gear", Uuid::new_v4())
+                        .with_reported_state(ReportedState::Serving),
+                ),
+                session_id: Uuid::nil(),
+                lease_id: Uuid::nil(),
+                generation: 1,
+                revision: 1,
+                registration_revision: 1,
+                lease_expires_at: std::time::SystemTime::now() + Duration::from_secs(60),
+                claims: Arc::default(),
+            },
+        });
+        let manager = Arc::new(GearManager::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backend_feed_loop(
+            Arc::new(DirectoryReplica::new(Arc::clone(&manager))),
+            backend.clone(),
+            Arc::new(AtomicBool::new(false)),
+            cancel.clone(),
+        ));
+        let settle = || async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        settle().await;
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+        assert!(manager.instances_of("recovered-gear").is_empty());
+        tokio::time::advance(BACKEND_RESYNC_INTERVAL).await;
+        settle().await;
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.instances_of("existing-gear").len(), 1);
+        assert!(manager.instances_of("recovered-gear").is_empty());
+
+        tokio::time::advance(BACKEND_RESYNC_INTERVAL).await;
+        settle().await;
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 3);
+        assert_eq!(manager.instances_of("existing-gear").len(), 1);
+        assert_eq!(manager.instances_of("recovered-gear").len(), 1);
+
+        cancel.cancel();
+        task.await.expect("feed loop must stop cleanly on cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn feed_applies_removals_during_a_periodic_scan() {
+        let backend = Arc::new(SnapshotBarrierBackend {
+            inner: MemoryDirectoryBackend::default(),
+            snapshot_taken: Arc::new(tokio::sync::Notify::new()),
+            release_snapshot: Arc::new(tokio::sync::Notify::new()),
+        });
+        let id = Uuid::new_v4();
+        let lease = Duration::from_secs(60);
+        backend
+            .inner
+            .test_register(Arc::new(GearInstance::new("gear", id)), lease, lease)
+            .await
+            .expect("seed backend");
+        let manager = Arc::new(GearManager::new());
+        let cancel = CancellationToken::new();
+        let loaded = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(backend_feed_loop(
+            Arc::new(DirectoryReplica::new(Arc::clone(&manager))),
+            backend.clone(),
+            Arc::clone(&loaded),
+            cancel.clone(),
+        ));
+
+        backend.snapshot_taken.notified().await;
+        backend.release_snapshot.notify_one();
+        tokio::task::yield_now().await;
+        assert!(loaded.load(Ordering::Acquire));
+        assert_eq!(manager.instances_of("gear").len(), 1);
+
+        tokio::time::advance(BACKEND_RESYNC_INTERVAL).await;
+        backend.snapshot_taken.notified().await;
+        backend
+            .inner
+            .test_deregister("gear", id)
+            .await
+            .expect("remove record");
+        tokio::task::yield_now().await;
+        assert!(
+            manager.instances_of("gear").is_empty(),
+            "the feed must apply removal before the scan finishes"
+        );
+
+        backend.release_snapshot.notify_one();
+        tokio::task::yield_now().await;
+        assert!(
+            manager.instances_of("gear").is_empty(),
+            "the older snapshot must not restore the removed record"
+        );
+        cancel.cancel();
+        task.await.expect("cancel feed");
     }
 
     #[test]
@@ -1080,34 +1566,102 @@ mod tests {
         release_snapshot: Arc<tokio::sync::Notify>,
     }
 
+    struct SnapshotRecoveryBackend {
+        loads: AtomicUsize,
+        initial_record: DirectoryRecord,
+        record: DirectoryRecord,
+    }
+
+    #[async_trait]
+    impl DirectoryBackend for SnapshotRecoveryBackend {
+        async fn register(
+            &self,
+            _: Arc<GearInstance>,
+            _: crate::directory_backend::RegistrationRequest,
+            _: Duration,
+            _: Duration,
+        ) -> Result<DirectoryRecord, DirectoryBackendError> {
+            Err(DirectoryBackendError::Unavailable(anyhow::anyhow!(
+                "register not used by snapshot recovery test"
+            )))
+        }
+
+        async fn heartbeat(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: toolkit::directory::RegistrationLease,
+            _: ReportedState,
+            _: Duration,
+            _: Duration,
+        ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
+            Err(DirectoryBackendError::Unavailable(anyhow::anyhow!(
+                "heartbeat not used by snapshot recovery test"
+            )))
+        }
+
+        async fn deregister(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: toolkit::directory::RegistrationLease,
+        ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
+            Err(DirectoryBackendError::Unavailable(anyhow::anyhow!(
+                "deregister not used by snapshot recovery test"
+            )))
+        }
+
+        async fn load_all(
+            &self,
+            _: Duration,
+        ) -> Result<Vec<DirectoryRecord>, DirectoryBackendError> {
+            match self.loads.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(vec![self.initial_record.clone()]),
+                1 => Err(DirectoryBackendError::Unavailable(anyhow::anyhow!(
+                    "temporary snapshot failure"
+                ))),
+                _ => Ok(vec![self.initial_record.clone(), self.record.clone()]),
+            }
+        }
+
+        async fn changes(&self) -> Result<DirectoryChangeStream, DirectoryBackendError> {
+            Ok(Box::pin(futures_util::stream::pending()))
+        }
+    }
+
     #[async_trait]
     impl DirectoryBackend for SnapshotBarrierBackend {
         async fn register(
             &self,
             instance: Arc<GearInstance>,
+            request: crate::directory_backend::RegistrationRequest,
             ttl: Duration,
             grace: Duration,
         ) -> Result<DirectoryRecord, DirectoryBackendError> {
-            self.inner.register(instance, ttl, grace).await
+            self.inner.register(instance, request, ttl, grace).await
         }
 
         async fn heartbeat(
             &self,
             gear: &str,
             id: Uuid,
+            lease: toolkit::directory::RegistrationLease,
             reported: ReportedState,
             ttl: Duration,
             grace: Duration,
         ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
-            self.inner.heartbeat(gear, id, reported, ttl, grace).await
+            self.inner
+                .heartbeat(gear, id, lease, reported, ttl, grace)
+                .await
         }
 
         async fn deregister(
             &self,
             gear: &str,
             id: Uuid,
+            lease: toolkit::directory::RegistrationLease,
         ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
-            self.inner.deregister(gear, id).await
+            self.inner.deregister(gear, id, lease).await
         }
 
         async fn load_all(
@@ -1146,7 +1700,7 @@ mod tests {
             .expect("snapshot scan must start after subscription");
         backend
             .inner
-            .register(
+            .test_register(
                 Arc::new(GearInstance::new("racing-gear", Uuid::new_v4())),
                 Duration::from_secs(30),
                 Duration::from_secs(30),
@@ -1432,5 +1986,10 @@ mod tests {
                 .is_err(),
             "register_rest must fail before init builds the GearsService"
         );
+    }
+
+    #[cfg(feature = "integration")]
+    mod integration_tests {
+        include!("../tests/integration/gear_backend.rs");
     }
 }

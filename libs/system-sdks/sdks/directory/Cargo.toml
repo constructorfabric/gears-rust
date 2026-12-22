@@ -33,6 +33,7 @@ grpc = [
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 
 
 toolkit-transport-grpc = { workspace = true, optional = true }

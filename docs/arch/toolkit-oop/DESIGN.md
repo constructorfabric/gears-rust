@@ -60,7 +60,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-fr-rest-primary`           | Each OoP gear runs Axum with full ToolKit middleware. No gRPC bridge or transcoding layer.                                                                                              |
 | `cpt-cf-fr-direct-communication`   | Generated REST clients resolve target endpoints via DirectoryService (or k8s DNS) and call directly. Gateway is not in the inter-gear path.                                            |
 | `cpt-cf-fr-secctx-propagation`     | `toolkit-http` forwards `Authorization: Bearer <jwt>`; OoP `security_context_middleware` re-validates it via AuthN Resolver and reconstructs SecurityContext (cpt-cf-adr-two-plane-auth). No `x-secctx-bin` over HTTP.                                                          |
-| `cpt-cf-fr-gateway-registration`   | OoP bootstrap self-registers its REST endpoint + OpenAPI spec with `DirectoryService` after the HTTP server starts; the built-in edge discovers gears via `ListAllInstances` and drives `GatewayProvider::register_routes()`. (External providers may instead be driven directly by an adapter.) |
+| `cpt-cf-fr-gateway-registration`   | OoP bootstrap self-registers its REST endpoint and OpenAPI hash with `DirectoryService` after the HTTP server starts; the built-in edge polls `ListAllInstances` and reconciles routes with `GatewayProvider::apply_snapshot`. (External providers may instead be driven directly by an adapter.) |
 | `cpt-cf-fr-gateway-abstraction`    | `GatewayProvider` trait with `ToolKitGatewayProvider` as first implementation.                                                                                                            |
 | `cpt-cf-fr-rest-client-gen`        | Trait-first codegen: `#[toolkit::rest_contract]` emits `RestXxxClient` from the SDK trait (`openapi.json` is a published output, not a codegen input).                                     |
 | `cpt-cf-fr-k8s-native`             | K8s profile uses k8s DNS for discovery. DirectoryService is optional. GatewayProvider handles external gateway registration.                                                             |
@@ -378,7 +378,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       the global limits, with the same effect as `enabled: false`.
 - **Background self-registration** with Flight Control (DirectoryService):
     - Retry `RegisterInstance()` with exponential backoff (100ms → 200ms → ... → 30s cap).
-    - Re-register on connection loss or Flight Control restart.
+    - Retry a create with the same session ID after an unknown outcome. Start a new session after confirmed absence.
     - Gear does not block on registration — HTTP server is up and serving probes immediately.
 - **Consumer wiring on main.** HostRuntime wires system and GTS publication clients in earlier batches.
   Remaining `#[toolkit::consumes]` registrations are wired after application `init` and before `post_init`.
@@ -390,7 +390,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
   allows bounded calls during parallel application initialization. Each participating
   provider can serve after its own lifecycle, wiring and authentication checks succeed.
   The process readiness probe may still report 503. Retain legacy barriers for other gears.
-- Register the gear's REST endpoint and OpenAPI spec with DirectoryService.
+- Register the gear's REST endpoint and OpenAPI hash with DirectoryService.
 - **Build the outbound platform-plane credential** from `oop_http.internal_auth` (a shared secret, or the projected SA
   token at `present.token_path`) and attach it to all system-level outgoing calls automatically.
 - **Install `InternalAuthMiddleware`** (platform plane) to validate incoming system calls — SA token in the first
@@ -399,13 +399,13 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
   `SecurityContext` from the resolver result; it does not perform validation itself.
 - Maintain DirectoryService presence via a per-process **`PresenceManager`** (`runtime::presence_manager`, ADR-0011)
   that owns **lease renewal** for every record the process registered, whoever wrote it (the OoP presence writer,
-  grpc-hub's registrar, `RestAdvertiser`, event-broker roles). Each record carries a *lease* (renewed on register and
-  every heartbeat, at `lease_ttl/3`) and a *reported state* (`Starting`/`Serving`/`Draining`) from the process
-  readiness signal; the directory derives the observable `InstanceState` from both at read time. A heartbeat for an
-  unknown instance returns `NOT_FOUND`, so the writer re-registers within one heartbeat.
+  grpc-hub's registrar, `RestAdvertiser`, event-broker roles). A new registration receives a lease. The manager
+  uses its identity to report `Starting`, `Serving`, or `Draining` and renew at `lease_ttl / 3`. The directory
+  derives the observable `InstanceState` at read time. The manager re-registers after confirmed absence
+  (`NOT_FOUND`) and stops mutating on ownership conflict.
 - Deregister from DirectoryService on graceful shutdown (owned by the `PresenceManager`, after the drain window).
 - The OoP gear does **not** call `GatewayProvider` itself; edge registration is directory-driven. The built-in edge
-  discovers instances via `ListAllInstances` and invokes `GatewayProvider::register_routes()` on their behalf. (An
+  polls `ListAllInstances` and reconciles routes with `GatewayProvider::apply_snapshot`. (An
   external-provider adapter may instead call `GatewayProvider` directly to register/deregister public routes.)
 
 ##### Drain order on graceful shutdown
@@ -568,8 +568,9 @@ Reverse proxy implemented in: `gears/system/api-gateway/src/proxy.rs` (directory
 
 ##### Related components (by ID)
 
-- `cpt-cf-component-oop-bootstrap` — self-registers REST endpoint + OpenAPI spec with `DirectoryService` (the
-  built-in edge then drives `register_routes` / `deregister_routes` from that; external adapters may call them directly)
+- `cpt-cf-component-oop-bootstrap` — self-registers REST endpoint and OpenAPI hash with `DirectoryService` (the
+  built-in edge reconciles routes with `GatewayProvider::apply_snapshot`; external adapters may call
+  `register_routes` and `deregister_routes` directly)
 - `cpt-cf-component-directory-rest` — enumerates gear endpoints (`ListAllInstances`) for edge discovery; the OpenAPI document is fetched by the edge from each instance's `/.well-known/openapi.json` and verified against `openapi_spec_hash` (ADR-0011)
 
 #### REST Client Codegen
@@ -1097,24 +1098,25 @@ pub trait GatewayProvider: Send + Sync {
 **Built-in edge (embedded, K8s with embedded edge).** The api-gateway hosts a `ProxyRegistry` + `Forwarder` (mounted
 as the router fallback, inside the auth/tracing middleware stack) plus a background task that polls
 `DirectoryService.ListAllInstances` on a fixed interval and reconciles the snapshot into the route table via
-`ToolKitGatewayProvider::apply_snapshot` (one router rebuild per poll) to keep it current. This is **directory-driven** — the OoP bootstrap already
-self-registers each instance's REST endpoint + OpenAPI spec, so no gear calls the provider (or the gateway) directly
+`ToolKitGatewayProvider::apply_snapshot` when routes change. Unchanged snapshots can refresh the confirmed cutoffs
+without a router rebuild. This is **directory-driven**. OoP bootstrap self-registers each instance's REST endpoint
+and OpenAPI hash, so no gear calls the provider (or the gateway) directly
 and no bespoke gateway admin API is needed. Notes:
 
 - **Per-route auth**: each route's `authenticated` flag is derived from its OpenAPI `security` requirement and stored
   in the `ProxyRegistry`; the gateway's auth middleware consults it so proxied routes are enforced exactly as the
   owning gear declared (an exposed-but-anonymous route needs no JWT).
-- **Single-endpoint selection (Profile 3)**: a matched path resolves to a single, stable upstream endpoint (the first
-  in deterministic instance order); cross-replica load balancing is delegated to the gear's stable k8s Service DNS
+- **Single-endpoint selection (Profile 3)**: a matched path resolves to the first still-confirmed upstream endpoint
+  that advertises the method in deterministic instance order; cross-replica load balancing is delegated to the gear's stable k8s Service DNS
   rather than balanced in the proxy. The registry is instance-keyed and retains *all* of a gear's registered endpoints,
   so this selection is a localized policy — the extension seam for Profile 2 (Self-Hosted), where the proxy is the
   only load balancer and must select across distinct worker endpoints (e.g. round-robin), and for future metadata
   routing. In k8s all replicas advertise the same Service DNS address, so the retained endpoints are identical and
   selection reduces to that one VIP.
 - **Gated + disabled by default** (`gateway_proxy.enabled`), so the Profile 1 in-process monolith is unaffected.
-- **Spec-less discovery snapshot**: `ListAllInstances` returns only instance identity (stable `instance_id` + gear) +
-  REST endpoint + the `openapi_spec_hash`, not the full OpenAPI document, so the poll response stays small and bounded
-  regardless of gear count or spec size. When the edge sees a hash it has not cached, it fetches the document directly
+- **Spec-less discovery snapshot**: `ListAllInstances` returns instance identity, REST endpoint, `openapi_spec_hash`,
+  observed state and confirmed route validity. The snapshot size is independent of the OpenAPI documents. The edge
+  measures validity from request start and enforces the cutoff when forwarding. When the edge sees a hash it has not cached, it fetches the document directly
   from the instance's `/.well-known/openapi.json`, verifies the fetched document's SHA-256 against the advertised hash,
   and caches it by hash (so an unchanged hash is never re-fetched and co-located instances sharing a hash share one
   copy). Cached documents no instance advertises anymore are dropped. On a hash mismatch — a Service VIP answering from
@@ -1205,7 +1207,8 @@ sequenceDiagram
     ModA->>ModA: client.get_user(id, secctx)
     Note over ModA: Generated client attaches<br/>Authorization: Bearer <jwt>
     ModA->>Dir: resolve_rest_service("gear-b")
-    Dir-->>ModA: ServiceEndpoint { rest_url: "http://..." }
+    Dir-->>ModA: endpoint_uri, route_valid_for_ms
+    ModA->>ModA: check cutoff measured from request start
     ModA->>ModB: HTTP GET /api/users/{id} + headers
     ModB->>ModB: re-validate JWT via AuthN Resolver → SecurityContext
     ModB->>ModB: execute handler
@@ -1234,28 +1237,37 @@ sequenceDiagram
 
     Host->>Worker: spawn process (config: listen addr, directory endpoint)
     Worker->>Worker: start HTTP server (/healthz=200, /readyz=503)
-    Worker->>Worker: init gears, wire #[consumes] clients, post_init, start
-    Note over Worker: HTTP server up immediately.<br/>Liveness OK, Readiness NOT READY.
+    Worker->>Worker: application init, wire remaining #[consumes] clients, post_init, start
+    Worker->>Worker: check route authentication and attach application routes
 
     par Background: self-registration (retry with backoff)
         loop Until registered
-            Worker->>Dir: RegisterInstance(name, instance_id, rest_endpoint, openapi_spec_hash)
-            alt Flight Control not yet available
-                Dir-->>Worker: connection refused
-                Worker->>Worker: backoff, retry
+            Worker->>Dir: RegisterInstance(gear_name, instance_id, session_id, rest_endpoint_uri, openapi_spec_hash, reported_state)
+            alt Unavailable or outcome unknown
+                Worker->>Worker: backoff, retry same create attempt
             else registered
-                Dir-->>Worker: OK
+                Dir-->>Worker: lease_ttl_ms, lease
             end
         end
-    and Background: readiness probe of remote bindings
+        loop With a lease, every lease_ttl_ms / 3
+            Worker->>Dir: Heartbeat(gear_name, instance_id, lease, reported_state)
+            alt Registration confirmed absent
+                Dir-->>Worker: NOT_FOUND
+                Worker->>Worker: start a new registration attempt
+            else Another registration owns this instance
+                Dir-->>Worker: ALREADY_EXISTS
+                Worker->>Worker: stop mutating this registration
+            end
+        end
+    and Background: readiness probe of remote bindings, started during wiring
         loop Each discovery-bound dependency
             opt REST endpoint required
                 Worker->>Dir: ResolveRestService(gear_name)
-                Dir-->>Worker: REST endpoint or missing
+                Dir-->>Worker: REST endpoint and route_valid_for_ms, or missing
             end
             loop Each required gRPC service
                 Worker->>Dir: ResolveGrpcService(service_name)
-                Dir-->>Worker: gRPC endpoint or missing
+                Dir-->>Worker: gRPC endpoint and route_valid_for_ms, or missing
             end
             alt All required targets resolved
                 Worker->>Worker: Mark dependency resolved
@@ -1264,37 +1276,36 @@ sequenceDiagram
             end
         end
         Note over Worker: Discovery complete → re-evaluate startup,<br/>health and drain before reporting ready
-    and Background: heartbeat
-        loop Periodic
-            Worker->>Dir: Heartbeat(instance_id)
+    and Edge directory sync
+        loop Every sync_interval
+            Edge->>Dir: ListAllInstances()
+            Dir-->>Edge: instances[] (instance_id, gear_name, rest_endpoint_uri, openapi_spec_hash, state, route_valid_for_ms)
+            Edge->>Edge: measure each route cutoff from snapshot request start
+            opt Hash not in the edge's by-hash cache
+                Edge->>Worker: GET {rest_endpoint}/.well-known/openapi.json
+                Worker-->>Edge: OpenAPI document
+                Edge->>Edge: verify SHA-256 against openapi_spec_hash<br/>Cache by hash on success, retry on mismatch
+            end
+            Edge->>Edge: apply changed routes or refresh cutoffs for unchanged routes
         end
     end
 
-    Note over Edge: Directory-sync (every sync_interval)
-    loop Periodic
-        Edge->>Dir: ListAllInstances()
-        Dir-->>Edge: instances[] (instance_id, gear, rest_endpoint, openapi_spec_hash) — spec-less snapshot
-        opt Hash not in the edge's by-hash cache
-            Edge->>Worker: GET {rest_endpoint}/.well-known/openapi.json
-            Worker-->>Edge: openapi document
-            Edge->>Edge: verify SHA-256 == openapi_spec_hash; on mismatch keep old routes and retry next poll; else cache by hash
-        end
-        Edge->>Edge: register_routes(gear, instance_id) / prune by instance_id on ProxyRegistry
-    end
-
-    Note over Worker: Serving requests...
-    Worker->>Dir: DeregisterInstance(instance_id)
-    Note over Edge: next poll prunes the gear's routes
+    Note over Worker: Graceful shutdown
+    Worker->>Dir: Heartbeat(gear_name, instance_id, lease, Draining)
+    Worker->>Worker: drain in-flight requests
+    Worker->>Dir: DeregisterInstance(gear_name, instance_id, lease)
+    Note over Edge: successful poll withdraws drained or removed routes.<br/>Cached routes expire at their confirmed cutoffs
 ```
 
 **Description**: Flight Control spawns an OoP gear. The ToolKit runtime starts the HTTP server immediately (liveness
 OK), then runs three background tasks managed entirely by the runtime: (1) self-registration with the DirectoryService
-(REST endpoint + OpenAPI hash) via retry with exponential backoff, (2) a readiness probe for each discovery-bound
-remote dependency (the proxies are already installed and resolve per call), (3) heartbeat. Readiness
-also requires completed startup, acceptable health and no active drain. Local and static bindings need no discovery probe. Gear code does not
-participate — the developer only declares `#[toolkit::consumes]`. **Route exposure is decoupled from the worker**: the api-gateway edge independently polls `ListAllInstances` and
+(REST endpoint and OpenAPI hash) with exponential backoff, (2) readiness probes for discovery-bound dependencies,
+and (3) lease renewal. The proxies are already installed when the probes run and resolve their targets on calls.
+Local and static bindings add no discovery probes. Readiness also requires completed startup, acceptable health and
+no active drain. The gear declares its bindings with `#[toolkit::consumes]`. The api-gateway edge polls `ListAllInstances` and
 drives its `GatewayProvider` to register/prune reverse-proxy routes, so a worker never calls the gateway directly and
-route withdrawal happens on the edge's next poll after `DeregisterInstance`.
+route withdrawal follows a successful poll that observes drain or removal, with request-time validity bounded by the
+last confirmed cutoff.
 
 #### OoP gear Startup (K8s)
 
@@ -1309,29 +1320,35 @@ sequenceDiagram
     participant K8s as Kubernetes
     participant Pod as Gear Pod<br/>(ToolKit Runtime)
     participant Dir as DirectoryService<br/>(Flight Control Pod)
-    participant GWP as GatewayProvider (Kong)
+    participant Edge as api-gateway edge<br/>(GatewayProvider)
 
     K8s->>Pod: schedule pod
     Pod->>Pod: start HTTP server on :8080<br/>(/healthz=200, /readyz=503)
     Note over Pod: k8s liveness probe passes immediately
-    Pod->>Pod: init gears, wire #[consumes] clients, post_init, start
+    Pod->>Pod: application init, wire remaining #[consumes] clients, post_init, start
+    Pod->>Pod: check route authentication and attach application routes
 
     par Background: self-registration
         loop Until registered
-            Pod->>Dir: RegisterInstance(name, rest_endpoint, openapi_spec_hash)
-            Dir-->>Pod: OK (or retry if Flight Control not yet up)
+            Pod->>Dir: RegisterInstance(gear_name, instance_id, session_id, rest_endpoint_uri, openapi_spec_hash, reported_state)
+            alt Unavailable or outcome unknown
+                Pod->>Pod: retry same create attempt
+            else registered
+                Dir-->>Pod: lease_ttl_ms, lease
+            end
         end
-        Pod->>GWP: register_routes(gear, openapi, svc_url)
-        GWP->>GWP: Kong Admin API → create route/service
-    and Background: readiness probe of remote bindings
+        loop With a lease, every lease_ttl_ms / 3
+            Pod->>Dir: Heartbeat(gear_name, instance_id, lease, reported_state)
+        end
+    and Background: readiness probe of remote bindings, started during wiring
         loop Each discovery-bound dependency
             opt REST endpoint required
                 Pod->>Dir: ResolveRestService(gear_name)
-                Dir-->>Pod: REST endpoint or missing
+                Dir-->>Pod: REST endpoint and route_valid_for_ms, or missing
             end
             loop Each required gRPC service
                 Pod->>Dir: ResolveGrpcService(service_name)
-                Dir-->>Pod: gRPC endpoint or missing
+                Dir-->>Pod: gRPC endpoint and route_valid_for_ms, or missing
             end
             alt All required targets resolved
                 Pod->>Pod: Mark dependency resolved
@@ -1340,22 +1357,30 @@ sequenceDiagram
             end
         end
         Note over Pod: Discovery complete → re-evaluate startup,<br/>health and drain before reporting ready
+    and Kubernetes readiness
+        K8s->>Pod: GET /readyz
+        Pod-->>K8s: 503 until ready, then 200
+        Note over Pod: Ready pod receives traffic via k8s Service
+    and Edge directory sync
+        loop Every sync_interval
+            Edge->>Dir: ListAllInstances()
+            Dir-->>Edge: instances[] with OpenAPI hashes, state and route_valid_for_ms
+            Edge->>Edge: reconcile routes and refresh cutoffs as in the on-premise sequence
+        end
     end
-
-    Note over Pod: k8s readiness probe passes →<br/>pod receives traffic via k8s Service
 ```
 
 **Description**: In K8s, the pod starts its HTTP server immediately — liveness probe passes, but readiness probe returns
 503 during startup, while discovery targets remain unresolved, when health is unhealthy or during drain.
-ToolKit handles registration and discovery in the background. The normal Kubernetes Service sends traffic
-to ready endpoints. Direct callers may reach a pod earlier. When no serving instance exists, Directory may
-return a `Registered` instance or a `Quarantined` instance during the lease grace period. Handlers must guard their own domain prerequisites.
+ToolKit handles registration and discovery in the background. K8s DNS provides the Service address, and DirectoryService
+advertises gear metadata including REST endpoints and OpenAPI hashes. Lease renewal and recovery follow the same rules
+as on-premise. The Kubernetes Service normally sends traffic to ready endpoints. Direct callers may reach a pod earlier.
+When no serving instance exists, DirectoryService may return a `Registered` instance or a `Quarantined` instance during
+the lease grace period. Handlers must guard their own domain prerequisites.
 
-> **Variant shown: external gateway (Kong, P2).** This diagram illustrates the *external-gateway* path, where a
-> `KongGatewayProvider` adapter is driven directly to push routes to the Kong Admin API. For the **embedded-edge**
-> deployment actually implemented (built-in api-gateway as the k8s edge), route exposure is **directory-driven** exactly
-> as in the on-premise sequence above: the pod only self-registers with the DirectoryService, and the api-gateway edge
-> polls `ListAllInstances` to register/prune proxy routes. The pod never calls the provider in that model.
+The built-in edge follows the same directory polling, OpenAPI verification and route cutoff rules as the on-premise
+edge. An external gateway adapter may push routes directly to its gateway, such as through the Kong Admin API, and
+must enforce its own request-time cutoffs.
 
 #### OoP Plugin Call (P2)
 
@@ -1395,9 +1420,10 @@ from an in-process implementation — the host gear code is unchanged.
 
 ### 3.7 Database schemas & tables
 
-No new database tables. Flight Control's `service-discovery` uses DirectoryService (gRPC, in-memory registry) for
-service discovery state. Persistence and replication are decided in
-[ADR-0011](ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md) (shared backends not built yet).
+Flight Control's `service-discovery` serves directory reads from its local lease-based registry. It uses memory
+storage by default and can use a dedicated Kubernetes, PostgreSQL or Redis cache store for shared persistence.
+Each plugin owns its storage schema. See
+[ADR-0011](ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md).
 
 ### 3.8 Deployment Topology
 
@@ -1457,11 +1483,14 @@ service discovery state. Persistence and replication are decided in
 spawns, as Kubernetes does for pods in Profile 3:
 
 - It assigns the instance id and passes it in `TOOLKIT_INSTANCE_ID`; the child registers under it.
-- Any exit it did not request (exit code 0 included) is a crash. The host then deregisters every directory record
-  of that id at once, instead of leaving them until the lease expires, and the backend restarts the child under the
-  same id after an exponential backoff.
-- A stop requested by the backend, or host shutdown, is neither restarted nor reported as a failure, and does not
-  wait for the directory call. A failed `wait` on the child is not a crash: the child is killed before any report or
+- Any unrequested exit, including exit code 0, counts as a crash. Each process receives a fresh incarnation
+  ID while its configured Directory instance ID survives restart. The local Directory listener records the
+  exact leases granted to that incarnation before replying. Before restarting the child, the host closes the
+  leases from that incarnation, including registrations under additional gear names. Conditional removal
+  protects any successor that already holds the same Directory instance ID. If Directory cleanup cannot
+  complete within the supervisor's timeout, the outstanding records expire under their leases.
+- A requested stop or host shutdown reports confirmed process exit for the same lease cleanup, including after a
+  force kill. It does not consume restart budget. The supervisor bounds its wait for cleanup. A failed `wait` on the child is not a crash: the child is killed before any report or
   restart, so two processes never share one id.
 - Once `max_restarts` restarts fall within `window_secs` (failed respawns count), the child is given up: it stays
   down and an error is logged. Flight Control stays in rotation but reports itself degraded (ADR-0005): `/readyz`
@@ -2043,7 +2072,7 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 
 | Component | Role | State | Notes |
 |-----------|------|-------|-------|
-| service-discovery (DirectoryService) | Service registration + discovery | No DB; in-memory, lease-based registry (ADR-0011). Each record carries a lease renewed by register/heartbeat and a reported state; the observable state is derived at read time and a `stateful` sweeper drops records past `ttl + grace`. A heartbeat for an unknown instance returns `NOT_FOUND`, so a worker re-registers within one heartbeat after a restart. `lease.ttl`/`lease.grace` default to 30s. | Serves gRPC via grpc-hub; its REST surface (co-hosted on api-gateway) enables k8s-native discovery. **One per installation** — see below. |
+| service-discovery (DirectoryService) | Service registration + discovery | In-memory, lease-based read model with optional shared storage (ADR-0011). Each record carries a lease and reported state. The directory derives visibility at read time and hides the record at the confirmed lease deadline plus grace. Cleanup follows separately. `lease.ttl` and `lease.grace` default to 30 s. | Serves gRPC via grpc-hub; its REST surface (co-hosted on api-gateway) enables k8s-native discovery. **One per installation** — see below. |
 | grpc-hub | gRPC transport for the directory + platform-plane RPCs | Stateless. | Hosts the DirectoryService gRPC endpoint. |
 | api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) on one HTTP server | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. |
 | types-registry | GTS catalogue | Database-backed admission and reads; the legacy in-memory catalogue remains during migration. | System startup prepares registry seeds; application GTS publication waits for admission before application `init`. Legacy finalization runs after application `init`. |
@@ -2051,26 +2080,21 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 
 ##### One directory per installation
 
-The row above answers *restart* and not *duplication*, and the two are different
-questions. The registry is this process's own instance map — a `DashMap` in
-`GearManager`, with no store, no replication, no gossip and no quorum — and
-every worker is handed exactly one endpoint: `TOOLKIT_DIRECTORY_ENDPOINT` is a
-string, not a list, and there is no failover path.
+An installation has one logical directory. In memory mode, one process holds the registry in `GearManager`. In
+shared-storage mode, directory replicas use the same authoritative store and each maintains a local read model.
+Workers use one `TOOLKIT_DIRECTORY_ENDPOINT`, such as the Flight Control Service that routes to its replicas.
+See [ADR-0011](ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md#replicas-and-composition) for the
+replication and composition rules.
 
-So two `service-discovery` instances in one installation are two disjoint maps
-that never meet, and every consequence is silent rather than loud:
+Splitting an installation across independent directories causes these failures:
 
-* **The edge withdraws the other half's public routes.** api-gateway's
-  `compute_removals` treats an *empty* snapshot as a transient directory hiccup
-  and skips the prune. A second directory produces a **partial** snapshot, which
-  takes the ordinary filter path — so the routes belonging to gears registered
-  with the other directory are deregistered and the public API returns 404, with
-  no warning, because from the edge's point of view those gears legitimately
-  went away.
+* **The edge withdraws the other half's public routes.** A successful snapshot omits routes for gears registered
+  with the other directory, so the edge prunes them and those public APIs return 404. A successful empty snapshot
+  prunes all directory-driven routes.
 * **Readiness never arrives.** A gear whose dependency registered with the other
   directory stays at `503 {"state":"starting"}`. The re-registration loop is
   idempotent and unbounded, so it neither succeeds nor fails.
-* **Instance targeting answers wrongly rather than emptily.** A half-view yields
+* **Instance targeting misses registered shards.** A partial view yields
   a complete-looking ownership map over half the shards, and a non-match is
   specified as `Ok(empty)` — so a caller cannot tell "no such shard" from "that
   shard is registered with the other directory".
@@ -2079,7 +2103,8 @@ This cannot be enforced the way `MultipleRestHosts` and `MultipleGrpcHubs` are.
 Those work because a process can enumerate its own gears; no process can
 enumerate another, so an installation-wide claim has no runtime vantage point.
 The gear therefore states it — `#[toolkit::gear(one_per_installation = true)]` —
-and composition tooling refuses a topology that would deploy it twice.
+and composition tooling rejects a second application that holds the directory. Flight Control replica rollout and
+shared-storage-aware Gearbox validation are tracked in #5876.
 
 #### Runs outside Flight Control (OoP)
 
