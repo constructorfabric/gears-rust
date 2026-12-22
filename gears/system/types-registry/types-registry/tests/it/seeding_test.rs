@@ -68,8 +68,9 @@ async fn registry_with(
 
 fn dsn(dir: &common::TestDir) -> String {
     format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("seed.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("seed.db"))
+            .expect("SQLite test path is UTF-8")
     )
 }
 
@@ -81,9 +82,12 @@ async fn database(dir: &common::TestDir) -> Arc<DBProvider<DbError>> {
 /// tables: what the seeder actually submitted, request by request.
 async fn submitted_batches(dir: &common::TestDir) -> Vec<i64> {
     let path = dir.path().join("seed.db");
-    let db = Database::connect(format!("sqlite://{}?mode=ro", path.display()))
-        .await
-        .expect("open the seed database");
+    let db = Database::connect(format!(
+        "{}?mode=ro",
+        toolkit_db::sqlite_file_dsn(&path).expect("SQLite test path is UTF-8")
+    ))
+    .await
+    .expect("open the seed database");
     let rows = db
         .query_all_raw(Statement::from_string(
             db.get_database_backend(),

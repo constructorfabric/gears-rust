@@ -512,8 +512,8 @@ bss-money = { package = "cf-gears-bss-money", version = "0.2.1", path = "gears/b
 aws-lc-rs = "1.17"
 
 # settings-service
-settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.2.8", path = "gears/settings-service/settings-service-sdk" }
-settings-service = { package = "cf-gears-settings-service", version = "0.4.7", path = "gears/settings-service/settings-service" }
+settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.3.0", path = "gears/settings-service/settings-service-sdk" }
+settings-service = { package = "cf-gears-settings-service", version = "0.4.9", path = "gears/settings-service/settings-service" }
 
 # credstore
 credstore-sdk = { package = "cf-gears-credstore-sdk", version = "0.2.28", path = "gears/credstore/credstore-sdk" }
@@ -939,7 +939,7 @@ encoding_rs = "0.8"
 # PDF text through libpdfium, which file-parser's build.rs downloads (pinned build,
 # SHA-256 verified) and embeds. The `pdfium_NNNN` feature must be the highest one not
 # above that build: default features select a newer API and fail to bind.
-pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdfium_7881", "thread_safe"] }
+pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_7881", "thread_safe"] }
 # Build-time only: unpacking the pdfium archive in file-parser's build.rs.
 tar = { version = "0.4", default-features = false }
 # Content-based file type detection (ONNX model, embedded weights). Used
@@ -1005,7 +1005,6 @@ ignored-paths = ["**/tests/ui/**", "**/tests/trybuild/**"]
 # cargo-shear cannot trace usage through proc-macro expansion, so these appear unused.
 ignored = [
     "account-management",
-    "authn-resolver",
     "authz-resolver",
     "credstore",
     "grpc_hub",

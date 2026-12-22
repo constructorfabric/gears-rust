@@ -296,15 +296,37 @@ impl DirectoryClient for E2eDirectory {
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, i: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        i: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = i.session_id;
         self.registrations.lock().unwrap().push(i);
-        Ok(())
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
-    async fn deregister_instance(&self, _g: &str, _i: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        _g: &str,
+        _i: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.deregistered.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn send_heartbeat(&self, _g: &str, _i: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _g: &str,
+        _i: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }

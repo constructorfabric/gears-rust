@@ -1,3 +1,6 @@
+INDEX idx_bss_pricing_outbox_dl_open
+  ON bss_pricing_outbox_dead_letters
+  DDL CREATE INDEX idx_bss_pricing_outbox_dl_open ON bss_pricing_outbox_dead_letters (partition_id, status, failed_at)
 INDEX idx_bss_pricing_outbox_dl_status_deadline
   ON bss_pricing_outbox_dead_letters
   DDL CREATE INDEX idx_bss_pricing_outbox_dl_status_deadline ON bss_pricing_outbox_dead_letters (status, deadline)

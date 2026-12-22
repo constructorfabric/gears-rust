@@ -1,0 +1,33 @@
+# Tells a pull request author that a failed CI check also runs in a local git
+# hook, and how to turn the hooks on. Use it as a final `if: failure()` step.
+name: Git hooks hint
+description: >-
+  Annotate a failed check that the local git hooks also run, and point to
+  `sh .githooks/install.sh`.
+inputs:
+  check:
+    description: Display name of the failed check
+    required: true
+  hook:
+    description: Git hook that runs the same check (pre-commit or pre-push)
+    required: true
+  reproduce:
+    description: Local command that reproduces the check
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Print hint
+      shell: bash
+      env:
+        CHECK: ${{ inputs.check }}
+        HOOK: ${{ inputs.hook }}
+        REPRODUCE: ${{ inputs.reproduce }}
+      run: |
+        msg="$CHECK also runs in the $HOOK git hook. If it did not stop this push, the hooks are off in your clone. Turn them on once (no make needed; they then run on every git commit/push): \`sh .githooks/install.sh\`, then \`sh .githooks/doctor.sh\` lists missing tools. Reproduce: \`$REPRODUCE\`."
+        # Annotation messages are single-line; escape the characters GitHub reserves.
+        enc="${msg//'%'/%25}"
+        enc="${enc//$'\r'/%0D}"
+        enc="${enc//$'\n'/%0A}"
+        echo "::notice title=Catchable before push::$enc"
+        echo "$msg" >> "$GITHUB_STEP_SUMMARY"

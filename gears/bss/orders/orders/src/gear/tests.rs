@@ -938,7 +938,7 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
+    let registry = crate::infra::events::test_support::admitted_registry().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
         .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
@@ -989,6 +989,28 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     Ok(())
 }
 
+/// Polls `check` until it reports `want`, within `within`. Readiness is a polled signal: a
+/// probe can miss once on a busy host (the pool's connection acquire timing out) and pass on
+/// the next poll, so a single check right after a state change is flaky (#6442). The error
+/// carries the last full result, so a timeout names the failing check.
+async fn wait_for_status(
+    check: &dyn Healthcheck,
+    want: HealthcheckStatus,
+    within: std::time::Duration,
+) -> anyhow::Result<toolkit::HealthcheckResult> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let result = check.check().await;
+        if result.status == want {
+            return Ok(result);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("readiness did not reach {want:?} within {within:?}; last: {result:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// S2-12 readiness loss (DESIGN §3.8): losing the store makes the running instance **not
 /// ready** (code `orders-store-unavailable`) while its lifecycle task keeps running — traffic
 /// stops without any restart loop — and readiness returns once the store answers again.
@@ -1006,7 +1028,7 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
+    let registry = crate::infra::events::test_support::admitted_registry().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
         .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
@@ -1028,19 +1050,21 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     })
     .await?;
     let check = gear.healthcheck(&ctx).unwrap();
-    assert_eq!(check.check().await.status, HealthcheckStatus::Healthy);
+    // The producer is ready; the store probe may still miss once on a busy host.
+    wait_for_status(
+        &*check,
+        HealthcheckStatus::Healthy,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
     // The store goes away (the container is paused, so its port mapping survives and every
     // connection attempt times out): not ready, still running, nothing restarted.
     container.pause().await?;
-    let lost = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        loop {
-            let result = check.check().await;
-            if result.status == HealthcheckStatus::Unhealthy {
-                return result;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    })
+    let lost = wait_for_status(
+        &*check,
+        HealthcheckStatus::Unhealthy,
+        std::time::Duration::from_secs(20),
+    )
     .await?;
     assert_eq!(
         lost.code.as_deref(),
@@ -1055,17 +1079,12 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     assert_eq!(gear.producer_readiness(), ProducerReadiness::Ready);
     // The store returns: ready again without a restart.
     container.unpause().await?;
-    let back = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let result = check.check().await;
-            if result.status == HealthcheckStatus::Healthy {
-                return result;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    })
+    wait_for_status(
+        &*check,
+        HealthcheckStatus::Healthy,
+        std::time::Duration::from_secs(60),
+    )
     .await?;
-    assert_eq!(back.status, HealthcheckStatus::Healthy);
     assert!(!task.is_finished());
     cancel.cancel();
     tokio::time::timeout(std::time::Duration::from_secs(10), task).await???;

@@ -31,12 +31,6 @@ rest-server = ["toolkit-contract/rest-server", "dep:axum"]
 # Real OTEL propagation + client metrics in the generated REST clients.
 otel = ["rest-client", "toolkit-contract/otel"]
 
-# `#[toolkit::contract]` puts `#[::async_trait::async_trait]` on the traits it
-# generates; cargo-shear misses it because `--expand` expands that attribute
-# away before it scans.
-[package.metadata.cargo-shear]
-ignored = ["async-trait"]
-
 [dependencies]
 # Per ADR 0005 the trait boundary is `CanonicalError`; the SDK ships
 # `ResourceGroupError` as an opt-in `From<CanonicalError>` projection
@@ -77,7 +71,8 @@ toolkit-odata = { workspace = true }
 gts = { workspace = true }
 
 # ToolKit GTS — #[gts_type_schema(...)] wrapper that also submits to the
-# process-wide inventory consumed by types-registry at startup.
+# process-wide inventory consumed by types-registry at startup. Also ships
+# `PluginV1<P>`, the envelope of the membership-guard plugin spec.
 toolkit-gts = { workspace = true }
 
 # JSON Schema (required by struct_to_gts_schema)

@@ -96,8 +96,9 @@ async fn database(
     migrations: Vec<Box<dyn sea_orm_migration::MigrationTrait>>,
 ) -> toolkit_db::Db {
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("db.sqlite3").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("db.sqlite3"))
+            .expect("SQLite test path is UTF-8")
     );
     // The gears' database config sets `transaction_mode=immediate`; sqlx refuses it, so only the
     // toolkit pool gets it.

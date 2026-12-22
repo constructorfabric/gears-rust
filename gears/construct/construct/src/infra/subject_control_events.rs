@@ -19,10 +19,6 @@ fn names(categories: &BTreeSet<Category>) -> String {
 }
 
 impl SubjectControlEvents for LogSubjectControlEvents {
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "three log lines; the tracing macros count toward the complexity"
-    )]
     fn record(&self, event: SubjectControlEvent) {
         // @cpt-begin:cpt-cf-construct-algo-subject-control-log:p1:inst-log-event
         match event {

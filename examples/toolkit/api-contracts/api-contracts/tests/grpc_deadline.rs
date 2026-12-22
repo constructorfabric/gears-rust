@@ -242,9 +242,10 @@ async fn charge(client: &dyn PaymentApi) -> (CanonicalError, Duration) {
 }
 
 fn is_timeout(err: &CanonicalError) -> bool {
-    // `detail()` of an internal error is a fixed public text; the cause is in
-    // the diagnostic.
-    err.diagnostic() == Some(format!("timeout after {TIMEOUT:?}").as_str())
+    // A client timeout is `DeadlineExceeded` with the configured value in the
+    // detail.
+    matches!(err, CanonicalError::DeadlineExceeded { .. })
+        && err.detail().contains(&format!("{TIMEOUT:?}"))
 }
 
 #[tokio::test]

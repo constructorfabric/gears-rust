@@ -131,7 +131,7 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 
 - OoP Workers MUST run on Linux, macOS, or Windows. K8s Native profile requires Linux containers.
 - On-premise single-host communication uses UDS (Unix) or named pipes (Windows). Multi-host communication uses TCP and
-  requires mTLS (P2).
+  requires transport protection (P2; native TLS and mesh are proposed in ADR-0013, not on main).
 - K8s Native profile requires Kubernetes 1.26+ with DNS-based service discovery.
 - The built-in api-gateway is Axum-based and runs inside the Flight Control process. External gateways are configured via
   the GatewayProvider abstraction.
@@ -320,20 +320,19 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 1. Start the HTTP server immediately and serve liveness probe (`/healthz` → 200).
 2. In the background, retry registration with Flight Control (DirectoryService) using exponential backoff until
    successful. Re-register on connection loss.
-3. In the background, resolve all dependencies declared in the gear's `deps` via DirectoryService. Wire REST clients
-   into ClientHub as dependencies become available.
-4. Serve readiness probe (`/readyz`) returning 503 with unresolved dependency list until all critical `deps` are
-   resolved and the gear's registered healthcheck reports `Healthy`/`Degraded`; then 200.
-5. Serve diagnostics endpoint (`/health`) returning the full `HealthcheckReport` (`status` + per-component `components`),
-   `200` for `Healthy`/`Degraded` and `503` for `Unhealthy`.
-6. Gear developers MUST NOT write retry loops, health-check polling, or registration code. The `deps` declaration in
-   `#[toolkit::gear(deps = [...])]` is the only input required.
+3. Wire system and GTS publication clients in their earlier phases. In the default lifecycle, wire remaining application consumers after `init` and before `post_init`. Prefer a provider registration, including any provider-side transport override. Otherwise install a per-owner resolving proxy.
+4. Return 503 from `/readyz` during startup or drain, while discovery targets remain unresolved or if a check is unhealthy. Local registrations and static endpoints need no discovery probe. Return 200 for ready and degraded states.
+5. Serve the full health report on `/health`.
+6. Gear developers MUST NOT implement discovery retry loops, health polling or registration. The runtime owns these operations.
 
-Gears with no `deps` (e.g., service-discovery, types-registry) become ready immediately after `start()`.
+`#[toolkit::consumes]` adds no startup or drain ordering edge. Legacy `deps` still links the provider and orders startup and stop for gears that declare it. Eager providers register their implementation explicitly in `init`.
 
-- **Rationale**: Kubernetes-native — no init containers, no deployment ordering, no single point of failure. Gears
-  start independently and converge to ready state. Readiness probes gate traffic naturally. The same `deps` metadata
-  already used for topo-sort in Profile 1 drives readiness gating in Profiles 2 and 3.
+**Under review (#6285, #6286).** The [binding proposal](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings) allows a gear to acquire a handle and make a bounded async call during parallel application `init()`.
+HostRuntime SHALL publish each participating provider after its own required hooks,
+automatic wiring and authentication checks succeed. Missing required registrations
+fail startup. The process MAY still return 503 on `/readyz` while a completed peer serves.
+
+- **Rationale**: A handle may be available before its provider. Application contract cycles must be able to converge without a startup ordering cycle.
 - **Actors**: `cpt-cf-actor-oop-worker`
 
 #### Internal Gear Authentication
@@ -379,7 +378,7 @@ backends of it, so swapping does not change gear code.
 
 - [ ] `p1` - **ID**: `cpt-cf-fr-oop-lifecycle`
 
-OoP Workers MUST register their REST endpoint and OpenAPI spec with DirectoryService on startup and deregister on
+OoP Workers MUST register their REST endpoint and OpenAPI hash with DirectoryService on startup and deregister on
 graceful shutdown.
 
 Heartbeat-timeout reaping of unresponsive workers is enforced by the directory's instance lease (see
@@ -394,25 +393,45 @@ and it stops receiving traffic within a bounded time, in every profile, without 
 
 - [ ] `p1` - **ID**: `cpt-cf-fr-directory-liveness`
 
-Every registered instance MUST carry a **lease** that is renewed on registration and on every heartbeat. The directory
-MUST derive each instance's observable state from its lease and the state the instance reports about itself
+The directory MUST grant an initial **lease** when creating a registration and extend it on accepted heartbeats.
+It MUST return the existing acknowledgment when replaying the same create request without extending the lease.
+It MUST derive each instance's observable state from its lease and the state the instance reports about itself
 (`Starting` / `Serving` / `Draining`), computed at read time:
 
 - a valid lease reads as `Registered` (reported `Starting`), `Healthy` (reported `Serving`) or `Draining`;
 - a lease expired less than `grace` reads as `Quarantined` (missed heartbeats): not in the serving set, so not
   *preferred* for new traffic — routing falls back to it only when no instance is serving, rather than failing closed;
-- a lease expired `grace` or longer is not returned and MUST be reclaimed.
+- at the committed lease deadline plus `grace`, the instance MUST become invisible and its route validity MUST
+  end. Storage MUST close the expired session authoritatively and reclaim it separately.
 
-A heartbeat for an unknown instance MUST return `NOT_FOUND` so the worker re-registers within one heartbeat. A single
-per-process renewer (the `PresenceManager`) MUST renew the lease for every record the process registered — the OoP
-presence writer, grpc-hub's registrar, the REST advertiser and event-broker's role registration — and, during graceful
-drain, MUST report `Draining` for the whole drain window before deregistering. Lease `ttl` and `grace` are configurable
-and default to 30 s.
+Heartbeat and deregistration MUST carry the current registration lease. A heartbeat for a closed or absent session
+MUST return `NOT_FOUND` so the worker can re-register. An ownership conflict MUST stop recovery for that registration.
+A single renewer (the `PresenceManager`) MUST renew each record registered by the OoP presence writer, grpc-hub's
+registrar, the REST advertiser, or Event Broker's role registration. During graceful drain, it MUST report
+`Draining` through the drain window before deregistering. Lease `ttl` and `grace` are configurable and default to 30 s.
 
 - **Rationale**: In-memory registrations that never heartbeat, and crashed workers that never deregister, otherwise keep
   receiving traffic indefinitely. A lease makes liveness self-correcting and bounds the time a dead instance is routable
   without depending on k8s probes.
 - **Actors**: `cpt-cf-actor-oop-worker`, `cpt-cf-actor-flight-control`
+
+#### Directory Persistence and Replication
+
+- [ ] `p1` - **ID**: `cpt-cf-fr-directory-persistence`
+
+In deployments with multiple Flight Control replicas, DirectoryService MUST use shared persistent storage so all
+replicas expose a consistent directory and registrations survive process restarts. Service-discovery MUST support
+the in-memory backend for single-process deployments and configurable Kubernetes, PostgreSQL, and Redis cache
+backends for shared deployments. The shared backend MUST provide atomic compare-and-set operations for registration
+ownership and lease renewal. Replicas MUST consume cache changes, perform periodic full snapshots to recover missed
+events, and reclaim expired registrations and ownership claims. A steady-state heartbeat MUST issue one mutation
+and zero reads at the cache interface. Kubernetes uses two guarded writes to implement that mutation. Cache misses
+and compare-and-set conflicts MAY require reads. A restarted replica MUST rebuild its local read model from the
+shared snapshot before reporting ready.
+
+- **Rationale**: Replicated control-plane pods must not maintain divergent or process-local registrations. Persistent
+  shared storage allows restarts and replica scaling without losing directory state.
+- **Actors**: `cpt-cf-actor-flight-control`, `cpt-cf-actor-platform-op`
 
 #### Public vs. Internal API Distinction
 
@@ -654,7 +673,7 @@ Details body. The caller process MUST NOT crash.
 
 1. Platform operator configures the gear in the deployment manifest as OoP.
 2. Flight Control spawns the OoP Worker process.
-3. OoP Worker starts its HTTP server and registers with DirectoryService (REST endpoint + OpenAPI spec).
+3. OoP Worker starts its HTTP server and registers with DirectoryService (REST endpoint and OpenAPI hash).
 4. Flight Control's api-gateway adds reverse-proxy routes for the gear's public API.
 5. External clients access the gear through the gateway; other gears call it directly via ClientHub.
 
@@ -695,7 +714,11 @@ Details body. The caller process MUST NOT crash.
 
 **Alternative Flows**:
 
-- **Pod crashes**: K8s restarts the pod. GatewayProvider deregisters stale routes on health check failure.
+- **Pod crashes**: Kubernetes restarts the pod. During lease grace
+  (`cpt-cf-fr-directory-liveness`), the built-in edge can retain a `Quarantined` instance
+  if no instance of that gear is serving. If the entire Directory snapshot becomes empty,
+  the edge preserves routes for the first three consecutive empty polls. A replacement
+  pod may register before the edge prunes the routes.
 
 #### Inter-Gear Call Across Process Boundary
 
@@ -757,7 +780,8 @@ Details body. The caller process MUST NOT crash.
 ## 11. Assumptions
 
 - All OoP communication within a single host or k8s cluster occurs over a trusted network. Multi-host on-premise (P2)
-  will add mTLS.
+  needs transport protection; native TLS, mesh support and a secure profile are proposed separately (ADR-0013) and are
+  not on main. Tenant calls default to REST; gRPC is a supported opt-in only.
 - The existing `OperationBuilder` (type-state builder pattern with compile-time enforcement of handler + response +
   auth) already generates correct OpenAPI 3.x specs via `utoipa` and `OpenApiRegistryImpl.build_openapi()`. No major
   changes to OpenAPI generation are needed.

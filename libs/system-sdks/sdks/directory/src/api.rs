@@ -5,36 +5,59 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+use uuid::Uuid;
 
-/// Represents an endpoint where a service can be reached
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+/// Represents an endpoint where a service can be reached.
+#[derive(Clone, Debug, Default)]
 pub struct ServiceEndpoint {
     pub uri: String,
+    /// Exclusive monotonic cutoff for routing to this endpoint. Registration
+    /// inputs and static endpoints have no Directory cutoff.
+    pub route_valid_until: Option<std::time::Instant>,
+}
+
+impl PartialEq for ServiceEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri == other.uri
+    }
+}
+
+impl Eq for ServiceEndpoint {}
+
+impl std::hash::Hash for ServiceEndpoint {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.uri.hash(state);
+    }
 }
 
 impl ServiceEndpoint {
     pub fn new(uri: impl Into<String>) -> Self {
-        Self { uri: uri.into() }
+        Self {
+            uri: uri.into(),
+            route_valid_until: None,
+        }
+    }
+
+    /// Set the exclusive deadline after which this route is no longer valid.
+    #[must_use]
+    pub fn with_route_cutoff(mut self, cutoff: Option<std::time::Instant>) -> Self {
+        self.route_valid_until = cutoff;
+        self
     }
 
     #[must_use]
     pub fn http(host: &str, port: u16) -> Self {
-        Self {
-            uri: format!("{}://{}:{}", "http", host, port),
-        }
+        Self::new(format!("http://{host}:{port}"))
     }
 
     #[must_use]
     pub fn https(host: &str, port: u16) -> Self {
-        Self {
-            uri: format!("https://{host}:{port}"),
-        }
+        Self::new(format!("https://{host}:{port}"))
     }
 
     pub fn uds(path: impl AsRef<std::path::Path>) -> Self {
-        Self {
-            uri: format!("unix://{}", path.as_ref().display()),
-        }
+        Self::new(format!("unix://{}", path.as_ref().display()))
     }
 }
 
@@ -136,9 +159,58 @@ pub enum ReportedState {
     Draining,
 }
 
+/// Identity of one Directory registration. The caller session identifies
+/// create retries. The Directory nonce distinguishes leases even when a
+/// backend restart resets the generation counter and a create is replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationLease {
+    pub session_id: Uuid,
+    pub generation: u64,
+    pub lease_id: Uuid,
+}
+
+/// The create attempt is older than its allowed replay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryExpiredRegistrationSession;
+
+impl std::fmt::Display for DirectoryExpiredRegistrationSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("directory: registration session expired")
+    }
+}
+
+impl std::error::Error for DirectoryExpiredRegistrationSession {}
+
+/// Validate the freshness of a `UUIDv7` session before creating an absent
+/// registration. The returned deadline bounds how long the session receipt
+/// must be retained. Active registrations and their retries use the stored
+/// lease instead of checking the age of their session.
+///
+/// # Errors
+/// Returns an error when the UUID is invalid, expired or too far in the future.
+pub fn registration_session_expires_at(session_id: Uuid, now: SystemTime) -> Result<SystemTime> {
+    let invalid = || DirectoryInvalidArgument::new("invalid registration session");
+    if session_id.get_version_num() != 7 {
+        return Err(invalid().into());
+    }
+    let timestamp = session_id.get_timestamp().ok_or_else(invalid)?;
+    let (seconds, nanos) = timestamp.to_unix();
+    let created = SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
+    let expired = created + Duration::from_secs(3_600);
+    let skew = Duration::from_secs(5);
+    if created > now + skew {
+        return Err(invalid().into());
+    }
+    if now >= expired {
+        return Err(DirectoryExpiredRegistrationSession.into());
+    }
+    Ok(expired + skew)
+}
+
 /// Acknowledgement returned by a successful registration.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegisterAck {
+    pub lease: RegistrationLease,
     /// Lease TTL the directory granted, if it returned one. A new worker
     /// heartbeats every `lease_ttl / 3`; `None` means the directory returned no
     /// TTL and the worker falls back to its configured heartbeat interval.
@@ -264,9 +336,14 @@ impl ServiceInstanceInfo {
 }
 
 /// Information for registering a new gear instance
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RegisterInstanceInfo {
+    /// Client-generated identity for a create attempt. Retain it when retrying
+    /// after a lost response. Use a fresh ID after a confirmed lease expiry.
+    pub session_id: Uuid,
+    /// Proof of ownership for an update. A retried create leaves this unset.
+    pub lease: Option<RegistrationLease>,
     /// Gear name
     pub gear: String,
     /// Unique instance identifier
@@ -299,10 +376,19 @@ impl RegisterInstanceInfo {
     #[must_use]
     pub fn new(gear: impl Into<String>, instance_id: impl Into<String>) -> Self {
         Self {
+            session_id: Uuid::now_v7(),
             gear: gear.into(),
             instance_id: instance_id.into(),
             ..Self::default()
         }
+    }
+
+    /// Update the registration identified by this lease.
+    #[must_use]
+    pub fn with_lease(mut self, lease: RegistrationLease) -> Self {
+        self.session_id = lease.session_id;
+        self.lease = Some(lease);
+        self
     }
 
     /// Set the published gRPC services.
@@ -460,6 +546,19 @@ impl std::fmt::Display for DirectoryPermissionDenied {
 
 impl std::error::Error for DirectoryPermissionDenied {}
 
+/// A different registration owns the requested instance. A caller must
+/// stop mutating the instance rather than retry with a fresh session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryLeaseConflict;
+
+impl std::fmt::Display for DirectoryLeaseConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("directory: registration lease conflict")
+    }
+}
+
+impl std::error::Error for DirectoryLeaseConflict {}
+
 /// Sentinel error signalling "a gRPC service name in this registration is already
 /// owned by a *different* gear" (single-gear ownership is enforced atomically in
 /// `GearManager::register_instance`). The gRPC boundary logs the conflicting
@@ -592,46 +691,33 @@ pub trait DirectoryClient: Send + Sync {
     /// this snapshot.
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>>;
 
-    /// Register a new gear instance with the directory
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()>;
+    /// Create a registration, retry a create with the same session, or
+    /// update an existing registration using its lease.
+    async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck>;
 
-    /// Register a new gear instance and learn the lease TTL the directory
-    /// granted.
-    ///
-    /// The default delegates to [`register_instance`](Self::register_instance)
-    /// and reports no TTL, so existing implementations keep working unchanged;
-    /// the real clients (in-process and gRPC) override it to surface
-    /// `lease_ttl_ms`. Callers that need the lease to pace their heartbeats
-    /// (the presence loop) use this instead of `register_instance`.
-    async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
-        self.register_instance(info)
-            .await
-            .map(|()| RegisterAck::default())
+    /// Register and discard the lease, for callers that never renew or remove
+    /// the record. Long-lived registrars keep the acknowledgment.
+    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
+        self.register_with_lease(info).await.map(|_| ())
     }
 
-    /// Deregister a gear instance (for graceful shutdown)
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()>;
+    /// Deregister the exact registration identified by the lease.
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        lease: RegistrationLease,
+    ) -> Result<()>;
 
-    /// Send a heartbeat for a gear instance to indicate it's still alive
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()>;
-
-    /// Send a heartbeat carrying the state the instance reports about itself:
-    /// `Serving` in steady state, `Draining` while shutting down.
-    ///
-    /// The default ignores `reported` and delegates to
-    /// [`send_heartbeat`](Self::send_heartbeat), so existing implementations
-    /// keep working; the real clients override it to carry the state (and to
-    /// map an unknown instance onto [`DirectoryNotFound`]). `None` means the
-    /// caller does not report a state, which the directory reads as `Serving`.
+    /// Renew the registration and optionally update its reported state.
+    /// `None` reports `Serving`. Use `Draining` for graceful shutdown.
     async fn heartbeat(
         &self,
         gear: &str,
         instance_id: &str,
+        lease: RegistrationLease,
         reported: Option<ReportedState>,
-    ) -> Result<()> {
-        let _ = reported;
-        self.send_heartbeat(gear, instance_id).await
-    }
+    ) -> Result<()>;
 }
 
 #[cfg(test)]
@@ -675,6 +761,8 @@ mod tests {
     #[test]
     fn test_register_instance_info_with_rest() {
         let info = RegisterInstanceInfo {
+            session_id: Uuid::now_v7(),
+            lease: None,
             gear: "billing".to_owned(),
             instance_id: "instance1".to_owned(),
             grpc_services: vec![],
@@ -749,13 +837,35 @@ mod tests {
         async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
             Ok(self.instances.clone())
         }
-        async fn register_instance(&self, _info: RegisterInstanceInfo) -> Result<()> {
+        async fn register_with_lease(
+            &self,
+            info: RegisterInstanceInfo,
+        ) -> Result<super::RegisterAck> {
+            let session_id = info.session_id;
+            Ok(super::RegisterAck {
+                lease: super::RegistrationLease {
+                    session_id,
+                    generation: 1,
+                    lease_id: session_id,
+                },
+                lease_ttl: None,
+            })
+        }
+        async fn deregister_instance(
+            &self,
+            _gear: &str,
+            _instance_id: &str,
+            _lease: super::RegistrationLease,
+        ) -> Result<()> {
             Ok(())
         }
-        async fn deregister_instance(&self, _gear: &str, _instance_id: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn send_heartbeat(&self, _gear: &str, _instance_id: &str) -> Result<()> {
+        async fn heartbeat(
+            &self,
+            _gear: &str,
+            _instance_id: &str,
+            _lease: super::RegistrationLease,
+            _reported: Option<super::ReportedState>,
+        ) -> Result<()> {
             Ok(())
         }
     }

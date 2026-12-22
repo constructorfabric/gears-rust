@@ -82,7 +82,7 @@ Both rebuild every call error with fixed text, keeping only its category and `re
 nothing a peer wrote reaches the caller or its logs. A `200` success whose identity has a nil
 subject or tenant is `Internal`.
 
-The SDK classifies a local transport timeout as `DeadlineExceeded`. A gateway response with
+The SDK classifies a local HTTP request timeout as `DeadlineExceeded`. A gateway response with
 HTTP `502` or `504` and no recognised canonical Problem becomes `ServiceUnavailable`.
 This mapping applies only to the AuthN REST clients.
 
@@ -143,10 +143,13 @@ shared call for the others.
 | `cache.s2s.min_backoff` / `max_backoff` | `1s` / `60s` | min non-zero; min ≤ max ≤ 24h |
 | `cache.s2s.acquisition_timeout` | `30s` | non-zero, ≤ 24h |
 
-Both acquisition timeouts include directory discovery. Exceeding either budget returns
-`ServiceUnavailable`. If the HTTP timeout fires first, the caller gets `DeadlineExceeded`.
-For a `ClientTuning.timeout` above 30s, `AuthNResolverApiRestResolvingClient::new` raises the
-inbound budget to the HTTP timeout plus 5s for discovery, capped at 24h.
+Both acquisition budgets cover directory discovery and the HTTP request together.
+The directory lookup also has its own time limit equal to the HTTP timeout (30s by default).
+If the lookup or the acquisition times out, the SDK returns `ServiceUnavailable`.
+If the HTTP request itself times out first, the SDK returns `DeadlineExceeded`.
+For a `ClientTuning.timeout` above 30s, `AuthNResolverApiRestResolvingClient::new` sets the
+total inbound budget to the HTTP timeout plus a 5s margin, capped at 24h.
+If discovery takes longer than 5s, the HTTP request has less than its full timeout remaining.
 The S2S acquisition budget stays at 30s regardless of HTTP tuning.
 Use `with_options` to change it.
 

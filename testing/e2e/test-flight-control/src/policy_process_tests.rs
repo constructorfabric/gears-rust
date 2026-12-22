@@ -162,6 +162,35 @@ async fn gateway_endpoint(core: &mut Core) -> Result<Url> {
     .context("flight-control did not publish a gateway endpoint")?
 }
 
+/// Plugin-selection log lines as sorted, deduplicated `(message, instance, vendor)` tuples.
+fn selections(entries: &[Value]) -> Vec<(&str, &str, &str)> {
+    entries
+        .iter()
+        .filter_map(|event| {
+            let message = event["fields"]["message"].as_str()?;
+            let instance = event["fields"]["plugin_gts_id"].as_str()?;
+            let vendor = event["span"]["vendor"].as_str()?;
+            Some((message, instance, vendor))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Waits (up to `CALL`) until `expected` distinct selections are logged. The server's console
+/// writer is asynchronous, so lazily emitted selection lines can trail the HTTP response that
+/// triggered them. On timeout the last log is returned so the caller's assertion shows the diff.
+async fn log_with_selections(core: &Core, expected: usize) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + CALL;
+    loop {
+        let log = core.log()?;
+        if selections(&events(&log)).len() >= expected || tokio::time::Instant::now() >= deadline {
+            return Ok(log);
+        }
+        sleep(LOG_RECHECK).await;
+    }
+}
+
 fn gateway_route(base: &Url, route: &str) -> String {
     format!("{}{route}", base.as_str().trim_end_matches('/'))
 }
@@ -481,49 +510,34 @@ async fn the_default_policy_uses_the_shipped_hierarchy_without_fixture_grants() 
         };
         let actor_decision = gateway.evaluate(&actor, consume).await?;
         let peer_decision = gateway.evaluate(&peer, consume).await?;
-        let log = core.log()?;
+        let log = log_with_selections(&core, 3).await?;
         let entries = events(&log);
-        let selections = entries
-            .iter()
-            .filter_map(|event| {
-                let message = event["fields"]["message"].as_str()?;
-                let instance = event["fields"]["plugin_gts_id"].as_str()?;
-                let vendor = event["span"]["vendor"].as_str()?;
-                Some((message, instance, vendor))
-            })
-            .collect::<std::collections::BTreeSet<_>>();
+        let selections = selections(&entries);
         assert_eq!(
-            (
-                selections.into_iter().collect::<Vec<_>>(),
-                actor_decision,
-                peer_decision
-            ),
-            (
-                vec![
-                    (
-                        "Selected authn_resolver plugin instance",
-                        process_fixture::INSTANCE,
-                        VENDOR
-                    ),
-                    (
-                        "Selected authz_resolver plugin instance",
-                        SHIPPED_POLICY,
-                        "fixture-shipped"
-                    ),
-                    (
-                        "Selected tenant resolver plugin instance",
-                        STATIC_TR,
-                        "fixture-tenants"
-                    ),
-                ],
-                json!({"decision": true, "context": {"constraints": [{"predicates": [
-                    {"op": "in", "property": "owner_tenant_id", "values": [TC]}
-                ]}]}}),
-                json!({"decision": true, "context": {"constraints": [{"predicates": [
-                    {"op": "in", "property": "owner_tenant_id", "values": [TC]}
-                ]}]}}),
-            )
+            selections,
+            [
+                (
+                    "Selected authn_resolver plugin instance",
+                    process_fixture::INSTANCE,
+                    VENDOR
+                ),
+                (
+                    "Selected authz_resolver plugin instance",
+                    SHIPPED_POLICY,
+                    "fixture-shipped"
+                ),
+                (
+                    "Selected tenant resolver plugin instance",
+                    STATIC_TR,
+                    "fixture-tenants"
+                ),
+            ]
         );
+        let allowed = json!({"decision": true, "context": {"constraints": [{"predicates": [
+            {"op": "in", "property": "owner_tenant_id", "values": [TC]}
+        ]}]}});
+        assert_eq!(actor_decision, allowed, "actor decision");
+        assert_eq!(peer_decision, allowed, "peer decision");
         Ok(())
     })
     .await;
@@ -666,19 +680,11 @@ async fn the_selected_policy_preserves_hierarchy_and_narrows_topic_consumption()
                 {"op": "in", "property": "event_subject_type", "values": [SUBJECT]}
             ]}]}})
         );
-        let log = core.log()?;
+        let log = log_with_selections(&core, 3).await?;
         let entries = events(&log);
-        let selections = entries
-            .iter()
-            .filter_map(|event| {
-                let message = event["fields"]["message"].as_str()?;
-                let instance = event["fields"]["plugin_gts_id"].as_str()?;
-                let vendor = event["span"]["vendor"].as_str()?;
-                Some((message, instance, vendor))
-            })
-            .collect::<std::collections::BTreeSet<_>>();
+        let selections = selections(&entries);
         assert_eq!(
-            selections.into_iter().collect::<Vec<_>>(),
+            selections,
             [
                 (
                     "Selected authn_resolver plugin instance",

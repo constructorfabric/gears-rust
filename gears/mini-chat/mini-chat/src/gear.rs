@@ -55,10 +55,15 @@ pub const DEFAULT_URL_PREFIX: &str = "/mini-chat";
 
 /// The mini-chat gear: multi-tenant AI chat with SSE streaming.
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+#[toolkit::consumes(
+    contract = types_registry_sdk::PlatformTypesRegistryApi,
+    from = "types-registry"
+)]
 #[toolkit::gear(
     name = "mini-chat",
-    deps = [types_registry, authz_resolver, oagw],
+    deps = [authz_resolver, oagw],
     capabilities = [db, rest, stateful],
+    gts_publication(crates = [crate, mini_chat_sdk]),
 )]
 pub struct MiniChatGear {
     service: OnceLock<Arc<AppServices>>,
@@ -71,6 +76,9 @@ pub struct MiniChatGear {
     worker_cancel: Mutex<Option<CancellationToken>>,
     /// Handles to spawned background workers — joined during `stop()`.
     worker_handles: Mutex<Option<WorkerHandles>>,
+    /// The advisory summary model check spawned at the end of `start()`,
+    /// aborted and reaped by `stop()`.
+    summary_model_check: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Deferred outbox pipeline params — built in `init()`, started in `start()`.
     outbox_deferred: OnceLock<OutboxDeferred>,
 }
@@ -116,6 +124,7 @@ impl Default for MiniChatGear {
             worker_configs: OnceLock::new(),
             worker_cancel: Mutex::new(None),
             worker_handles: Mutex::new(None),
+            summary_model_check: Mutex::new(None),
             outbox_deferred: OnceLock::new(),
         }
     }
@@ -195,10 +204,9 @@ impl Gear for MiniChatGear {
             ));
         }
 
-        // `MiniChatModelPolicyPluginSpecV1` and `MiniChatAuditPluginSpecV1`
-        // schemas reach `types-registry` automatically through the
-        // `toolkit-gts` link-time inventory. No per-gear schema registration
-        // is needed here.
+        // The plugin specs (`mini-chat-sdk`) and the permission catalogue are
+        // published by the runtime from this gear's `gts_publication` crate
+        // collectors before any application `init`; nothing registers here.
 
         self.url_prefix
             .set(cfg.url_prefix)
@@ -551,11 +559,6 @@ impl RunnableCapability for MiniChatGear {
         // Start the outbox pipeline now that OAGW upstreams are registered.
         // Cleanup handlers can immediately call provider DELETE via OAGW.
         if let Some(od) = self.outbox_deferred.get() {
-            crate::infra::workers::thread_summary_worker::check_summary_model(
-                od.model_policy_gw.as_ref(),
-                &od.thread_summary_config,
-            )
-            .await;
             let outbox_db = od.db.db();
             let num_partitions = od.outbox_config.num_partitions;
             let max_cleanup_attempts = od.cleanup_config.max_attempts;
@@ -705,6 +708,19 @@ impl RunnableCapability for MiniChatGear {
         )?;
         self.store_worker_runtime(handles, worker_cancel).await?;
 
+        // Advisory, and on a cold start a plugin discovery: spawned once
+        // nothing in start() can fail any more; stop() aborts it.
+        if let Some(od) = self.outbox_deferred.get() {
+            let check = crate::infra::workers::thread_summary_worker::spawn_summary_model_check(
+                Arc::clone(&od.model_policy_gw) as _,
+                od.thread_summary_config.clone(),
+            );
+            *self
+                .summary_model_check
+                .lock()
+                .map_err(|e| anyhow::anyhow!("summary_model_check lock: {e}"))? = Some(check);
+        }
+
         Ok(())
     }
 
@@ -719,6 +735,20 @@ impl RunnableCapability for MiniChatGear {
             .take()
         {
             worker_cancel.cancel();
+        }
+
+        let summary_model_check = self
+            .summary_model_check
+            .lock()
+            .map_err(|e| anyhow::anyhow!("summary_model_check lock: {e}"))?
+            .take();
+        if let Some(check) = summary_model_check {
+            check.abort();
+            if let Err(e) = check.await
+                && !e.is_cancelled()
+            {
+                warn!(error = %e, "thread summary model check failed");
+            }
         }
 
         let workers = self
@@ -1074,6 +1104,26 @@ mod tests {
             aliases,
             HashMap::from([("azure".to_owned(), "azure_east".to_owned())])
         );
+    }
+
+    // stop() reaps the advisory summary model check, so no plugin discovery
+    // outlives the gear.
+    #[tokio::test]
+    async fn stop_aborts_the_summary_model_check() {
+        let gear = super::MiniChatGear::default();
+        let check = tokio::spawn(std::future::pending::<()>());
+        let reaped = check.abort_handle();
+        *gear.summary_model_check.lock().unwrap() = Some(check);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            toolkit::RunnableCapability::stop(&gear, tokio_util::sync::CancellationToken::new()),
+        )
+        .await
+        .expect("stop returns")
+        .expect("stop");
+
+        assert!(reaped.is_finished());
     }
 }
 

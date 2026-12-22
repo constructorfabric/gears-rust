@@ -7,14 +7,14 @@ use async_trait::async_trait;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::api::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryPermissionDenied,
-    InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo, ReportedState,
-    ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
+    DirectoryPermissionDenied, InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo,
+    RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
 };
-use crate::{ProtoInstanceState, ProtoReportedState};
+use crate::{ProtoInstanceState, ProtoRegistrationLease, ProtoReportedState};
 use std::collections::BTreeMap;
 use toolkit_transport_grpc::InternalAuthInterceptor;
 use toolkit_transport_grpc::client::{GrpcClientConfig, connect_lazy, connect_with_retry};
@@ -24,6 +24,14 @@ use crate::{
     InstanceInfo, ListAllInstancesRequest, ListInstancesRequest, RegisterInstanceRequest,
     ResolveGrpcServiceRequest, ResolveRestServiceRequest,
 };
+
+fn lease_to_proto(lease: RegistrationLease) -> ProtoRegistrationLease {
+    ProtoRegistrationLease {
+        session_id: lease.session_id.to_string(),
+        generation: lease.generation,
+        lease_id: lease.lease_id.to_string(),
+    }
+}
 
 /// Map a domain [`ReportedState`] onto the proto discriminant for the wire.
 fn reported_to_proto(reported: ReportedState) -> i32 {
@@ -64,9 +72,10 @@ fn lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
 /// Map a mutating RPC's `tonic::Status`, preserving the code in the message.
 ///
 /// A bare `"gRPC call failed"` hides whether the directory was unreachable
-/// (transient) or rejected the request permanently. The two permanent classes
+/// (transient) or rejected the request permanently. Permanent rejections
 /// are typed so a caller retrying a mutation (e.g. the presence loop) can stop
 /// rather than spin forever:
+/// - `AlreadyExists` → [`DirectoryLeaseConflict`] (the lease was superseded);
 /// - `InvalidArgument` → [`DirectoryInvalidArgument`] (malformed request);
 /// - `PermissionDenied` → [`DirectoryPermissionDenied`] (a permanent decision:
 ///   peer not authorized, namespace / trust domain not allowlisted, or a gRPC
@@ -82,6 +91,7 @@ fn lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
 /// - the transport-level transient codes (`Unavailable`, …).
 fn call_error(op: &str, status: &tonic::Status) -> anyhow::Error {
     match status.code() {
+        tonic::Code::AlreadyExists => DirectoryLeaseConflict.into(),
         tonic::Code::InvalidArgument => {
             DirectoryInvalidArgument::new(status.message().to_owned()).into()
         }
@@ -91,6 +101,9 @@ fn call_error(op: &str, status: &tonic::Status) -> anyhow::Error {
         code => anyhow::anyhow!("directory {op} failed: gRPC {code:?}: {}", status.message()),
     }
 }
+
+/// Profile 2 metadata associating a registration with a supervised process.
+pub const CHILD_INCARNATION_HEADER: &str = "x-toolkit-child-incarnation";
 
 /// gRPC client for Directory API
 ///
@@ -104,9 +117,17 @@ fn call_error(op: &str, status: &tonic::Status) -> anyhow::Error {
 ///   constructors for Profile-3 / shared-secret deployments)
 pub struct DirectoryGrpcClient {
     inner: DirectoryServiceClient<AuthedChannel>,
+    child_incarnation: Option<uuid::Uuid>,
 }
 
 impl DirectoryGrpcClient {
+    /// Associate registration RPCs with a locally supervised process.
+    #[must_use]
+    pub fn with_child_incarnation(mut self, incarnation: uuid::Uuid) -> Self {
+        self.child_incarnation = Some(incarnation);
+        self
+    }
+
     /// Connect to a directory service using default configuration with retries.
     ///
     /// Uses exponential backoff retry logic for reliable connection establishment.
@@ -248,6 +269,7 @@ impl DirectoryGrpcClient {
     ) -> Self {
         Self {
             inner: DirectoryServiceClient::with_interceptor(channel, interceptor),
+            child_incarnation: None,
         }
     }
 }
@@ -260,13 +282,19 @@ impl DirectoryClient for DirectoryGrpcClient {
             service_name: service_name.to_owned(),
         });
 
+        let started = Instant::now();
         let response = client
             .resolve_grpc_service(request)
             .await
             .map_err(|e| lookup_error(&format!("service {service_name}"), &e))?;
 
-        let proto_response = response.into_inner();
-        Ok(ServiceEndpoint::new(proto_response.endpoint_uri))
+        let proto = response.into_inner();
+        resolved_endpoint(
+            proto.endpoint_uri,
+            started,
+            proto.route_valid_for_ms,
+            service_name,
+        )
     }
 
     async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint> {
@@ -275,13 +303,19 @@ impl DirectoryClient for DirectoryGrpcClient {
             gear_name: gear_name.to_owned(),
         });
 
+        let started = Instant::now();
         let response = client
             .resolve_rest_service(request)
             .await
             .map_err(|e| lookup_error(&format!("gear {gear_name}"), &e))?;
 
-        let proto_response = response.into_inner();
-        Ok(ServiceEndpoint::new(proto_response.endpoint_uri))
+        let proto = response.into_inner();
+        resolved_endpoint(
+            proto.endpoint_uri,
+            started,
+            proto.route_valid_for_ms,
+            gear_name,
+        )
     }
 
     async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
@@ -291,6 +325,7 @@ impl DirectoryClient for DirectoryGrpcClient {
             match_labels: std::collections::HashMap::new(),
         });
 
+        let started = Instant::now();
         let response = client
             .list_instances(request)
             .await
@@ -300,7 +335,7 @@ impl DirectoryClient for DirectoryGrpcClient {
             .into_inner()
             .instances
             .into_iter()
-            .map(proto_instance_to_domain)
+            .map(|proto| proto_instance_to_domain(proto, started))
             .collect();
 
         Ok(instances)
@@ -331,6 +366,7 @@ impl DirectoryClient for DirectoryGrpcClient {
             match_labels,
         });
 
+        let started = Instant::now();
         let response = client
             .list_instances(request)
             .await
@@ -340,7 +376,7 @@ impl DirectoryClient for DirectoryGrpcClient {
             .into_inner()
             .instances
             .into_iter()
-            .map(proto_instance_to_domain)
+            .map(|proto| proto_instance_to_domain(proto, started))
             .filter(|i| selector.matches(&i.labels))
             .collect();
 
@@ -349,6 +385,7 @@ impl DirectoryClient for DirectoryGrpcClient {
 
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
         let mut client = self.inner.clone();
+        let started = Instant::now();
         let response = client
             .list_all_instances(tonic::Request::new(ListAllInstancesRequest {}))
             .await
@@ -358,14 +395,10 @@ impl DirectoryClient for DirectoryGrpcClient {
             .into_inner()
             .instances
             .into_iter()
-            .map(|proto| proto_instance_to_domain(proto).without_labels())
+            .map(|proto| proto_instance_to_domain(proto, started).without_labels())
             .collect();
 
         Ok(instances)
-    }
-
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
-        self.register_with_lease(info).await.map(|_| ())
     }
 
     async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
@@ -390,56 +423,67 @@ impl DirectoryClient for DirectoryGrpcClient {
             labels: info.labels.into_iter().collect(),
             reported_state: info.reported_state.map(reported_to_proto),
             openapi_spec_hash: info.openapi_spec_hash,
+            session_id: info.session_id.to_string(),
+            lease: info.lease.map(lease_to_proto),
         };
 
-        let gear_for_log = req.gear_name.clone();
-        let response = client
-            .register_instance(tonic::Request::new(req))
-            .await
-            .map_err(|e| call_error("register_instance", &e))?;
-
-        // A zero TTL means the directory returned none (e.g. an older server
-        // that answered Empty, which decodes as lease_ttl_ms = 0): the caller
-        // falls back to its configured heartbeat interval.
-        let lease_ttl_ms = response.into_inner().lease_ttl_ms;
-        if lease_ttl_ms == 0 {
-            // Unexpected in a co-versioned deployment; flag it rather than
-            // silently flapping on the fallback cadence.
-            tracing::warn!(
-                gear = %gear_for_log,
-                "directory granted no lease TTL on registration; using the fallback \
-                 heartbeat interval (expected only against a pre-lease DirectoryService)"
-            );
+        let mut req = tonic::Request::new(req);
+        if let Some(incarnation) = self.child_incarnation {
+            req.metadata_mut()
+                .insert(CHILD_INCARNATION_HEADER, incarnation.to_string().parse()?);
         }
+        let response = client
+            .register_instance(req)
+            .await
+            .map_err(|e| call_error("register_instance", &e))?
+            .into_inner();
+        let lease = response
+            .lease
+            .ok_or_else(|| anyhow::anyhow!("directory omitted the registration lease"))?;
+        let session_id = uuid::Uuid::parse_str(&lease.session_id)?;
+        let lease_id = uuid::Uuid::parse_str(&lease.lease_id)?;
+        anyhow::ensure!(
+            session_id == info.session_id && lease.generation > 0 && !lease_id.is_nil(),
+            "directory returned an invalid registration lease"
+        );
+        let lease_ttl_ms = response.lease_ttl_ms;
         Ok(RegisterAck {
+            lease: RegistrationLease {
+                session_id,
+                generation: lease.generation,
+                lease_id,
+            },
             lease_ttl: (lease_ttl_ms > 0).then(|| Duration::from_millis(lease_ttl_ms)),
         })
     }
 
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()> {
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        lease: RegistrationLease,
+    ) -> Result<()> {
         let mut client = self.inner.clone();
 
         let req = DeregisterInstanceRequest {
             gear_name: gear.to_owned(),
             instance_id: instance_id.to_owned(),
+            lease: Some(lease_to_proto(lease)),
         };
 
         client
             .deregister_instance(tonic::Request::new(req))
             .await
-            .map_err(|e| call_error("deregister_instance", &e))?;
+            .map_err(|e| mutation_error("deregister_instance", gear, instance_id, &e))?;
 
         Ok(())
-    }
-
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()> {
-        self.heartbeat(gear, instance_id, None).await
     }
 
     async fn heartbeat(
         &self,
         gear: &str,
         instance_id: &str,
+        lease: RegistrationLease,
         reported: Option<ReportedState>,
     ) -> Result<()> {
         let mut client = self.inner.clone();
@@ -447,6 +491,7 @@ impl DirectoryClient for DirectoryGrpcClient {
         let req = HeartbeatRequest {
             gear_name: gear.to_owned(),
             instance_id: instance_id.to_owned(),
+            lease: Some(lease_to_proto(lease)),
             reported_state: reported.map(reported_to_proto),
         };
 
@@ -466,28 +511,59 @@ impl DirectoryClient for DirectoryGrpcClient {
 /// loop re-registers after one heartbeat instead of waiting on a self-heal
 /// timer. Every other status falls through to [`call_error`].
 fn heartbeat_error(gear: &str, instance_id: &str, status: &tonic::Status) -> anyhow::Error {
+    mutation_error("heartbeat", gear, instance_id, status)
+}
+
+fn mutation_error(
+    op: &str,
+    gear: &str,
+    instance_id: &str,
+    status: &tonic::Status,
+) -> anyhow::Error {
     if status.code() == tonic::Code::NotFound {
         return DirectoryNotFound::new(format!("instance {gear}/{instance_id}")).into();
     }
-    call_error("heartbeat", status)
+    call_error(op, status)
+}
+
+fn resolved_endpoint(
+    uri: String,
+    started: Instant,
+    remaining_ms: Option<u64>,
+    resource: &str,
+) -> Result<ServiceEndpoint> {
+    let cutoff = route_cutoff(started, remaining_ms);
+    if Instant::now() >= cutoff {
+        return Err(DirectoryNotFound::new(resource).into());
+    }
+    Ok(ServiceEndpoint::new(uri).with_route_cutoff(Some(cutoff)))
+}
+
+fn route_cutoff(started: Instant, remaining_ms: Option<u64>) -> Instant {
+    started
+        .checked_add(Duration::from_millis(remaining_ms.unwrap_or_default()))
+        .unwrap_or(started)
 }
 
 /// Convert a proto `InstanceInfo` into the domain [`ServiceInstanceInfo`].
-fn proto_instance_to_domain(proto: InstanceInfo) -> ServiceInstanceInfo {
+fn proto_instance_to_domain(proto: InstanceInfo, started: Instant) -> ServiceInstanceInfo {
+    let cutoff = Some(route_cutoff(started, proto.route_valid_for_ms));
     ServiceInstanceInfo {
         gear: proto.gear_name,
         instance_id: proto.instance_id,
         endpoint: if proto.endpoint_uri.is_empty() {
             None
         } else {
-            Some(ServiceEndpoint::new(proto.endpoint_uri))
+            Some(ServiceEndpoint::new(proto.endpoint_uri).with_route_cutoff(cutoff))
         },
         version: if proto.version.is_empty() {
             None
         } else {
             Some(proto.version)
         },
-        rest_endpoint: proto.rest_endpoint_uri.map(ServiceEndpoint::new),
+        rest_endpoint: proto
+            .rest_endpoint_uri
+            .map(|uri| ServiceEndpoint::new(uri).with_route_cutoff(cutoff)),
         openapi_spec_hash: proto.openapi_spec_hash,
         // The `InstanceInfo` proto message carries no per-service gRPC
         // breakdown, so nothing to reconstruct over the OoP directory transport;
@@ -630,6 +706,18 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_grants_from_delayed_rest_and_grpc_replies_are_absent() {
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap();
+        for resource in ["gear billing", "service billing.Svc"] {
+            let error = resolved_endpoint("http://worker".to_owned(), started, Some(5), resource)
+                .unwrap_err();
+            assert!(error.is::<DirectoryNotFound>());
+        }
+    }
+
+    #[test]
     fn proto_instance_maps_all_fields_to_domain() {
         let proto = InstanceInfo {
             gear_name: "calc".to_owned(),
@@ -640,8 +728,9 @@ mod tests {
             openapi_spec_hash: Some("1a2b3c4d5e6f7a8b".to_owned()),
             labels: [("shard".to_owned(), "7".to_owned())].into_iter().collect(),
             state: ProtoInstanceState::Healthy as i32,
+            route_valid_for_ms: Some(1_000),
         };
-        let domain = proto_instance_to_domain(proto);
+        let domain = proto_instance_to_domain(proto, Instant::now());
         assert_eq!(domain.gear, "calc");
         assert_eq!(domain.state, InstanceState::Healthy);
         assert_eq!(domain.instance_id, "calc-1");
@@ -674,8 +763,9 @@ mod tests {
             openapi_spec_hash: None,
             labels: std::collections::HashMap::new(),
             state: ProtoInstanceState::Unspecified as i32,
+            route_valid_for_ms: Some(1_000),
         };
-        let domain = proto_instance_to_domain(proto);
+        let domain = proto_instance_to_domain(proto, Instant::now());
         // A non-empty proto endpoint_uri maps to `Some`.
         assert_eq!(
             domain.endpoint.as_ref().map(|e| e.uri.as_str()),
@@ -706,8 +796,9 @@ mod tests {
             openapi_spec_hash: None,
             labels: std::collections::HashMap::new(),
             state: ProtoInstanceState::Ready as i32,
+            route_valid_for_ms: Some(1_000),
         };
-        let domain = proto_instance_to_domain(proto);
+        let domain = proto_instance_to_domain(proto, Instant::now());
         assert!(
             domain.endpoint.is_none(),
             "an empty proto endpoint_uri must map to None"

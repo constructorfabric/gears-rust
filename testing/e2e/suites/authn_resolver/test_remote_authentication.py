@@ -29,6 +29,11 @@ def _readyz(cluster) -> dict:
     return get(cluster.url(WORKER), "/readyz")
 
 
+def _wait_for_known_bearer(cluster) -> None:
+    cluster.wait("the known bearer reaches the worker",
+                 lambda: get(cluster.base_url, WHOAMI, KNOWN_TOKEN)["status"] == 200)
+
+
 @pytest.mark.scenario("AUTHN-REM-001")
 def test_a_known_bearer_reaches_the_worker_as_the_subject_the_resolver_mapped(cluster):
     assert_response(get(cluster.base_url, WHOAMI, KNOWN_TOKEN), known_subject(), "whoami")
@@ -81,18 +86,15 @@ def test_a_worker_started_before_the_resolver_becomes_ready_when_it_registers(cl
     cluster.stop(RESOLVER)
     cluster.start(WORKER)
     try:
+        # The probe also returns 503 during application preparation, before discovery.
+        waiting_for_resolver = {
+            "status": 503,
+            "content_type": "application/json",
+            "body": {"state": "starting", "ready": False,
+                     "unresolved_deps": ["authn-resolver"]},
+        }
         cluster.wait("the worker reports authn-resolver unresolved",
-                     lambda: _readyz(cluster)["status"] == 503)
-        assert_response(
-            _readyz(cluster),
-            {
-                "status": 503,
-                "content_type": "application/json",
-                "body": {"state": "starting", "ready": False,
-                         "unresolved_deps": ["authn-resolver"]},
-            },
-            "the worker's readiness without a resolver",
-        )
+                     lambda: _readyz(cluster) == waiting_for_resolver)
     finally:
         cluster.start(RESOLVER)
 
@@ -103,13 +105,13 @@ def test_a_worker_started_before_the_resolver_becomes_ready_when_it_registers(cl
          "body": {"state": "ready", "ready": True}},
         "the worker's readiness with the resolver",
     )
-    cluster.wait("the known bearer reaches the worker",
-                 lambda: get(cluster.base_url, WHOAMI, KNOWN_TOKEN)["status"] == 200)
+    _wait_for_known_bearer(cluster)
     assert_response(get(cluster.base_url, WHOAMI, KNOWN_TOKEN), known_subject(), "whoami")
 
 
 @pytest.mark.scenario("AUTHN-REM-005")
 def test_a_stopped_resolver_makes_requests_unavailable_not_unauthenticated(cluster):
+    _wait_for_known_bearer(cluster)
     assert_response(get(cluster.base_url, WHOAMI, KNOWN_TOKEN), known_subject(), "whoami")
 
     cluster.stop(RESOLVER)
@@ -119,7 +121,6 @@ def test_a_stopped_resolver_makes_requests_unavailable_not_unauthenticated(clust
     finally:
         cluster.start(RESOLVER)
 
-    cluster.wait("the known bearer succeeds again",
-                 lambda: get(cluster.base_url, WHOAMI, KNOWN_TOKEN)["status"] == 200)
+    _wait_for_known_bearer(cluster)
     assert_response(get(cluster.base_url, WHOAMI, KNOWN_TOKEN), known_subject(),
                     "whoami after the restart")

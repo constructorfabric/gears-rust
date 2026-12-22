@@ -75,10 +75,6 @@ pub fn is_local_client_failure(error: &HttpError) -> bool {
 ///
 /// A request that never reached the `IdP` is `HttpClientUnavailable`, which
 /// the circuit breaker does not count; everything else is `IdpUnreachable`.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "the score comes from the expansion of three tracing macros"
-)]
 pub fn idp_get_error(
     error: &RetriedRequestError,
     endpoint: &'static str,

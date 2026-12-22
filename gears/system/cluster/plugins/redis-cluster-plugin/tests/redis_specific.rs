@@ -999,10 +999,30 @@ async fn rd_spec_014_sharded_pubsub_is_detected_but_not_used() {
     // Redis 6: neither the log line nor the commands.
     let (_guard, log) = common::scoped_capture(tracing::Level::DEBUG);
     let (_container, config) = common::start_redis_6().await;
+    let mut scoped = config.clone();
+    scoped.value_watch_notifications = true;
+    let result = RedisClusterPlugin::builder(scoped).build_and_start().await;
+    match result {
+        Err(ClusterError::InvalidConfig { reason }) => assert!(reason.contains("requires Redis 7")),
+        Err(err) => panic!("expected a version configuration error: {err}"),
+        Ok(handle) => {
+            handle.stop().await;
+            panic!("scoped watches must reject Redis 6 at startup");
+        }
+    }
     let handle = RedisClusterPlugin::builder(config)
         .build_and_start()
         .await
-        .expect("the plugin starts against Redis 6 - every command it issues predates 7");
+        .expect("the key-only plugin starts against Redis 6");
+    handle
+        .cache()
+        .put(PutRequest {
+            key: "key-only",
+            value: VALUE,
+            ttl: Ttl::Indefinite,
+        })
+        .await
+        .expect("legacy writes work on Redis 6");
     assert_eq!(
         common::count_occurrences(&log, logs::SHARDED_PUBSUB_AVAILABLE),
         0,

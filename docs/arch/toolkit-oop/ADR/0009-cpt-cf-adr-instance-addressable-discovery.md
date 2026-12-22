@@ -666,6 +666,18 @@ For the implementing change (reconcile against the landed edge directory rework 
 > including REST-only instances, and omits records with neither a gRPC nor REST
 > endpoint.
 
+## Proposed extension for Contracts 1.0
+
+The accepted rules above describe ordinary services and targeted lookup
+within a known gear. For a plugin ID whose publisher is unknown, the
+[scoped binding proposal](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#scopes-and-transport)
+adds an explicit cross-gear selector. Keep named lookup and the edge
+snapshot unchanged. Only a host-declared scoped gRPC service may have
+multiple authorized gear publishers. Reject unqualified calls to such a
+service because they could reach a different plugin.
+See [Directory semantics and rollout](../DESIGN.md#cross-gear-discovery-for-scoped-contracts).
+This extension awaits approval and implementation.
+
 ## Traceability
 
 - **PRD**: [PRD.md](../PRD.md)

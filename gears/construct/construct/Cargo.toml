@@ -51,9 +51,11 @@ cluster-sdk = { workspace = true }
 # edge, so the gear starts without a resolver.
 tenant-resolver-sdk = { workspace = true }
 
-# Record types: the types registry resolves a record's type and base types
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
+# Record types: the types registry resolves a record's type and base types,
+# read through its SDK (`TypesRegistryApi`), and the gear publishes its own
+# declarations through it. `rest-client`: the gear macros generate its
+# resolving clients.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 jsonschema = { workspace = true }
 
 anyhow = { workspace = true }
@@ -99,6 +101,8 @@ authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.1
 # needs no release of graph storage that has it.
 graph-storage = { package = "cf-gears-graph-storage", path = "../../graph-storage/graph-storage", features = ["test-support"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# tests/gts_publication.rs admits the manifest through the real registry.
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry", features = ["test-util"] }
 cluster-sdk = { workspace = true, features = ["test-util"] }
 toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
 tower = { workspace = true, features = ["util"] }
