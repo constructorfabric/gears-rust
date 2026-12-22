@@ -152,11 +152,16 @@ pub struct PricingPinnedPriceDto {
     pub keep_for_bound: bool,
     /// The window was ended explicitly rather than by a successor's start.
     pub closed_explicitly: bool,
-    /// A temporary price's return partner, or the price a return partner restores.
+    /// The pair as it stands now: of a temporary price its return, of a return its temporary price.
+    /// Unlike the money, it may change after the approval (D-566): a later unit may take the return
+    /// away, build another one, or keep a return for another temporary price that ends on that day.
     pub paired_price_id: Option<Uuid>,
+    /// The price whose money a return brings back; null for any other price.
     pub return_of_price_id: Option<Uuid>,
-    /// The approval unit that applied the price.
+    /// The approval unit that applied the price; null for a pair's return that its own unit
+    /// removed, which was never approved (D-566).
     pub approved_by_unit_id: Option<Uuid>,
+    /// When it was approved; null as `approved_by_unit_id` is.
     #[serde(with = "time::serde::rfc3339::option")]
     pub approved_at: Option<time::OffsetDateTime>,
     /// `cancelled` for a price cancelled before it started, the entry list's token (D-520): a

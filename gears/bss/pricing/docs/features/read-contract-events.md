@@ -161,7 +161,7 @@ Requirement: `cpt-cf-bss-pricing-fr-resolve`; PRD AC #18.
 
 - [x] `p1` - **ID**: `cpt-cf-bss-pricing-dod-price-read-forever`
 
-The public price-id read serves original approved money after closure, supersession or keep_for_bound, with the price's stored currency and currency_scale; a later change of the currency table changes neither (D-531). A cancelled price is served with its money as approved and says so: `status: cancelled` on REST, `state` `Cancelled` in the SDK (D-520). Tenant scope remains enforced and no retention deletes a pinned fact (spec §7.1).
+The public price-id read serves original approved money after closure, supersession or keep_for_bound, with the price's stored currency and currency_scale; a later change of the currency table changes neither (D-531). A cancelled price is served with its money as approved and says so: `status: cancelled` on REST, `state` `Cancelled` in the SDK (D-520). A pair's return that its own unit removed was never approved: it reads `cancelled` with the money it was written with and no approval (D-566). `paired_price_id` is the pair as it stands now, not a fixed fact: a later unit may change it on an approved temporary price and on its return (D-422, D-566). Tenant scope remains enforced and no retention deletes a pinned fact (spec §7.1).
 
 Requirement: `cpt-cf-bss-pricing-fr-price-read`; PRD AC #19.
 

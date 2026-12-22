@@ -99,8 +99,14 @@ pub struct Catalog {
     /// Who each `sku_for_write` call was made as: subject id, subject type and the tenant asked
     /// for, in call order.
     pub sku_readers: Mutex<Vec<Caller>>,
+    /// Opt-in: every dated SKU read is Products' 403, while the SKU heads still answer.
+    pub versions_denied: AtomicBool,
 }
 impl Catalog {
+    /// Refuse the dated SKU reads from now on, or answer them again (see `versions_denied`).
+    pub fn deny_versions(&self, denied: bool) {
+        self.versions_denied.store(denied, Ordering::SeqCst);
+    }
     /// Arm the dated reads (see `versions`) and add one published version of a declared SKU.
     pub fn version(
         &self,
@@ -476,6 +482,11 @@ impl ReferenceRegistryV1 for Catalog {
             tenant,
         ));
         self.read_denied(ctx, tenant, false)?;
+        if self.versions_denied.load(Ordering::SeqCst) {
+            return Err(SkuResource::permission_denied()
+                .with_reason("SKU_READ_DENIED")
+                .create());
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(Self::unavailable());
         }

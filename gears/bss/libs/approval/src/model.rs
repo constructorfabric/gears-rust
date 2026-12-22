@@ -174,6 +174,9 @@ pub enum ApprovalError {
         code: &'static str,
         field: String,
         detail: String,
+        /// Whether `detail` tells the caller why and what to do. A door that shows the code alone
+        /// for a refusal shows such a detail with it.
+        explains: bool,
     },
     #[error("apply refused: {code} — {detail}")]
     ApplyRefused { code: &'static str, detail: String },
