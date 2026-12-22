@@ -55,6 +55,10 @@ impl ServiceGrant {
             seen: parking_lot::Mutex::new(Vec::new()),
         })
     }
+    /// Forget previous requests when testing another invocation against the same policy.
+    pub fn clear(&self) {
+        self.seen.lock().clear();
+    }
     /// Every decision asked so far, in order: resource type, action, context tenant and mode.
     pub fn seen(&self) -> Vec<Decision> {
         self.asked()

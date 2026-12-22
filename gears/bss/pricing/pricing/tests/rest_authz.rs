@@ -92,8 +92,7 @@ async fn the_census_covers_every_route_the_routers_register() {
     assert_eq!(census::readers("authz::access_scope("), asks_the_pdp);
     assert_eq!(registered.len(), 59);
     assert_eq!(bss_pricing::authz::labels::ALL.len(), 7);
-    // D-526: the published pricing instances are exactly the twenty-two catalog permissions (D-555
-    // added acceptance `service_read`, D-567 plan and price `service_read`).
+    // D-526: the published pricing instances are exactly the catalog permissions.
     let permissions: std::collections::BTreeSet<String> = bss_pricing::gts_declarations()
         .into_iter()
         .map(|(id, _)| id)
@@ -103,7 +102,7 @@ async fn the_census_covers_every_route_the_routers_register() {
         .iter()
         .map(|p| p.id.to_string())
         .collect();
-    assert_eq!(catalog.len(), 22);
+    assert_eq!(catalog.len(), 23);
     assert!(
         catalog
             .iter()

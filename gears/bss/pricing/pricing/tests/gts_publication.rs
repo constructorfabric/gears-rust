@@ -67,7 +67,7 @@ async fn the_catalog_family_admits_under_concurrent_publication() {
         .expect("registry with platform bases");
     let pricing = manifest(&BssPricingGear::default());
     let products = manifest(&BssProductsGear::default());
-    assert_owns(pricing.documents(), bss_pricing::authz::labels::ALL, 22);
+    assert_owns(pricing.documents(), bss_pricing::authz::labels::ALL, 23);
     assert_owns(products.documents(), bss_products::authz::labels::ALL, 18);
 
     let (a, b) = tokio::join!(

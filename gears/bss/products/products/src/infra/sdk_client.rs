@@ -1,7 +1,7 @@
 //! Authorized SKU head reads for in-process consumers.
 use crate::{
     api::rest::{authz_error_to_canonical, repo_error_to_canonical},
-    authz::{access_scope, actions, resource_types},
+    authz::{access_scope, actions, resource_types, takes_service_read},
     infra::storage::repo,
 };
 use async_trait::async_trait;
@@ -17,6 +17,14 @@ use uuid::Uuid;
 struct SkuResource;
 
 /// Reads any SKU lifecycle, with PDP constraints applied by the repository.
+///
+/// **The service read (P-D-284).** A platform service subject ([`takes_service_read`]) whose
+/// tenant is not the named tenant is judged by the PDP once, on `sku × service_read` with the
+/// named tenant as the decision's context tenant, `RootOnly`, the named tenant the single target
+/// ([`crate::infra::sku_service_read::scope`]); the scope must hold that tenant, else 403. It is the permission the
+/// registry's SKU-head reads ask (P-D-283). Every other caller asks `sku:read` with no context
+/// tenant, so the PDP scopes it to its own tenant (P-D-265) and a SKU of another tenant is not
+/// found.
 pub struct LocalProductsClient {
     db: Db,
     enforcer: Arc<PolicyEnforcer>,
@@ -35,21 +43,28 @@ impl ProductsClient for LocalProductsClient {
         tenant_id: Uuid,
         sku_id: Uuid,
     ) -> Result<Sku, CanonicalError> {
-        let scope = access_scope(
-            &self.enforcer,
-            ctx,
-            &resource_types::SKU,
-            actions::READ,
-            None,
-        )
-        .await
-        .map_err(|e| {
-            authz_error_to_canonical(e, |reason| {
-                SkuResource::permission_denied()
-                    .with_reason(reason)
-                    .create()
-            })
-        })?;
+        // The subject type only chooses which question the PDP is asked; it grants nothing. A
+        // nil tenant, subject or subject tenant never takes the service path: it keeps the
+        // caller's own `read`, which cannot reach another tenant.
+        let scope = if takes_service_read(ctx, tenant_id) {
+            crate::infra::sku_service_read::scope(&self.enforcer, ctx, tenant_id).await?
+        } else {
+            access_scope(
+                &self.enforcer,
+                ctx,
+                &resource_types::SKU,
+                actions::READ,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                authz_error_to_canonical(e, |reason| {
+                    SkuResource::permission_denied()
+                        .with_reason(reason)
+                        .create()
+                })
+            })?
+        };
         let conn = self
             .db
             .conn()

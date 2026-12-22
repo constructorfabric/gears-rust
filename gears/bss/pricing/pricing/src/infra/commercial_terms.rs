@@ -78,6 +78,38 @@ impl CommercialTermsService {
         .await
         .map_err(errors::authorization)
     }
+    /// The gate of the acceptance command, `check` (D-572). A caller of the seller's catalog
+    /// tenant asks `create` there (D-523, D-506). A platform service subject of another tenant
+    /// asks `service_create`, decided with `tenant` as the context tenant, `RootOnly`, `tenant`
+    /// the single target ([`authz::service_access_scope`]); the scope must hold `tenant`. Any
+    /// other caller of another tenant keeps the `create` gate, which refuses it. The flag is true
+    /// on the service path.
+    pub(crate) async fn create_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+    ) -> Result<(AccessScope, bool), CanonicalError> {
+        if !authz::takes_service_read(ctx, tenant) {
+            let scope = self.scope(ctx, tenant, actions::CREATE, None).await?;
+            return Ok((scope, false));
+        }
+        if !crate::api::rest::authoring::support::authenticated(ctx) {
+            return Err(CanonicalError::unauthenticated()
+                .with_reason("AUTHENTICATION_REQUIRED")
+                .create());
+        }
+        let scope = authz::service_access_scope(
+            &self.enforcer,
+            ctx,
+            &resource_types::ACCEPTANCE,
+            actions::SERVICE_CREATE,
+            OwnerTenant(tenant),
+            None,
+        )
+        .await
+        .map_err(errors::authorization)?;
+        Ok((scope, true))
+    }
     /// The gate of a receipt read, `acceptance` and `check_fulfilment` (D-555). A caller of the
     /// catalog's tenant asks `read` there (D-523). A service principal of another tenant
     /// ([`authz::takes_service_read`], shared with the read contract's reads, D-567) asks
@@ -134,11 +166,14 @@ impl CommercialTermsService {
         wire::decode_acceptance(&row.receipt_json).map_err(errors::storage)
     }
     /// The deployment's seller hold policy (D-569). It is configuration, not catalog data, so
-    /// the gate is the collection-level `plan:read` with no resource id, in the caller's tenant. A
-    /// different catalog tenant is refused: a caller who may read a catalog may read the policy its holds
-    /// will follow. A refusal is the plan read's own ([`pricing_reads::plan_denied`]), as an
-    /// assessment's plan gate answers it. Nothing is stored or written; `observed_at` is the
-    /// service clock at the read.
+    /// the gate is the collection-level `plan:read` with no resource id, asked in `catalog`, else
+    /// in the caller's own tenant: a caller who may read a catalog may read the policy its holds
+    /// will follow. A platform service subject of another tenant asks `plan × service_read` there
+    /// instead, decided with `catalog` as the context tenant, `RootOnly`
+    /// ([`authz::service_access_scope`]), as its plan reads do (D-571); any other caller of
+    /// another tenant keeps the `read` gate, which refuses it. A refusal is the plan read's own
+    /// ([`pricing_reads::plan_denied`]), as an assessment's plan gate answers it. Nothing is
+    /// stored or written; `observed_at` is the service clock at the read.
     pub async fn hold_policy(
         &self,
         ctx: &SecurityContext,
@@ -150,15 +185,27 @@ impl CommercialTermsService {
                 .create());
         }
         let tenant = catalog.unwrap_or_else(|| ctx.subject_tenant_id());
-        authz::access_scope(
-            &self.enforcer,
-            ctx,
-            &resource_types::PLAN,
-            actions::READ,
-            Some(OwnerTenant(tenant)),
-            None,
-        )
-        .await
+        if authz::takes_service_read(ctx, tenant) {
+            authz::service_access_scope(
+                &self.enforcer,
+                ctx,
+                &resource_types::PLAN,
+                actions::SERVICE_READ,
+                OwnerTenant(tenant),
+                None,
+            )
+            .await
+        } else {
+            authz::access_scope(
+                &self.enforcer,
+                ctx,
+                &resource_types::PLAN,
+                actions::READ,
+                Some(OwnerTenant(tenant)),
+                None,
+            )
+            .await
+        }
         .map_err(pricing_reads::plan_denied)?;
         Ok(HoldPolicy::new(
             self.policy.version.get(),

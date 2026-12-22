@@ -47,12 +47,9 @@ impl PricingReadProvider {
     pub fn new(state: Arc<AuthoringState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
-    /// The `read` gate of a single-resource read at the caller's own tenant (D-523), for every
-    /// caller: the new-sale check's plan and price reads, and the fulfilment check's price reads
-    /// off its service path (on it, the receipt's scope reads them, D-555). The read contract's
-    /// own reads ask [`Self::contract_read_scope`] and [`Self::list_scope`], which add the
-    /// service read path (D-567). The checks' gates (`commercial_terms::check` and
-    /// `commercial_terms::fulfilment`) must stay on this one: D-567 does not change them.
+    /// Commercial checks use the plan service gate for a foreign platform service
+    /// subject (D-571). Their price reads are governed by the commercial path,
+    /// independently of the read contract's price service gate (D-567).
     pub(crate) async fn scope(
         &self,
         ctx: &SecurityContext,
@@ -61,6 +58,10 @@ impl PricingReadProvider {
         id: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
         authenticate(ctx)?;
+        if resource.name() == resource_types::PLAN.name() && authz::takes_service_read(ctx, tenant)
+        {
+            return self.service_scope(ctx, tenant, resource, Some(id)).await;
+        }
         self.read_gate(ctx, tenant, resource, Some(id)).await
     }
     /// `resource × read` in the caller's own tenant, with the resource's id when the read names
@@ -118,11 +119,19 @@ impl PricingReadProvider {
         batch_size: std::num::NonZeroUsize,
     ) -> Result<Vec<AccessScope>, CanonicalError> {
         authenticate(ctx)?;
+        // Keep the assessment batch limit even for cross-tenant service reads.
+        let action = if resource.name() == resource_types::PLAN.name()
+            && authz::takes_service_read(ctx, tenant)
+        {
+            actions::SERVICE_READ
+        } else {
+            actions::READ
+        };
         authz::access_scopes(
             &self.enforcer,
             ctx,
             resource,
-            actions::READ,
+            action,
             OwnerTenant(tenant),
             ids,
             batch_size,

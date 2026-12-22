@@ -280,12 +280,13 @@ impl HoldPolicy {
 /// Input of the hold-policy read.
 ///
 /// The policy is the deployment's, so the query only says in which catalog the read is
-/// authorized. `Default` names none: the caller's own tenant decides it. The caller-scoped gate
-/// refuses another tenant until a service read is available (D-569).
+/// authorized. `Default` names none: the caller's own tenant decides it. A catalog tenant other
+/// than the caller's is decided by the same gate in that tenant (D-569); a platform service
+/// subject homed elsewhere reads there the policy a sale of that seller follows (D-571).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HoldPolicyQuery {
-    /// The caller's tenant, also used when omitted. Another tenant is refused.
+    /// The catalog to authorize. Omission selects the caller's tenant.
     pub catalog: Option<crate::read::CatalogRef>,
 }
 

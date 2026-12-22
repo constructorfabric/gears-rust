@@ -78,9 +78,12 @@ impl CommercialTermsService {
     /// Assess a basket without admitting it (D-568). Authorized as `resolve` is: `plan:read` on
     /// each distinct named revision before any storage read, then `price:read` on each distinct
     /// resolved binding's price, each asked in the decision point's batch call; a refusal of
-    /// either fails the whole call. The live SKUs are read from Products as the caller, so
-    /// Products' refusal of the caller fails the call too. `acceptance:create` is never asked.
-    /// An invalid basket ([`validate_basket`]) is refused before the decision point is asked.
+    /// either fails the whole call. A platform service subject of another tenant asks
+    /// `plan × service_read` in the seller's tenant instead and no price read: its prices are
+    /// those that authorized resolution selected (D-571). The live SKUs are read from Products as
+    /// the caller, so Products' refusal of the caller fails the call too. `acceptance:create` is
+    /// never asked. An invalid basket ([`validate_basket`]) is refused before the decision point
+    /// is asked.
     pub async fn assess(
         &self,
         ctx: &SecurityContext,
@@ -173,9 +176,15 @@ impl CommercialTermsService {
                 .iter()
                 .flat_map(|a| a.bound.iter().map(|b| b.price.price_id)),
         );
-        self.authorize_price_ids(ctx, &reader, tenant, &prices)
-            .await
-            .map_err(read_failure)?;
+        self.authorize_price_ids(
+            ctx,
+            &reader,
+            tenant,
+            &prices,
+            crate::authz::takes_service_read(ctx, tenant),
+        )
+        .await
+        .map_err(read_failure)?;
         let wanted = distinct_ids(
             lines
                 .iter()
