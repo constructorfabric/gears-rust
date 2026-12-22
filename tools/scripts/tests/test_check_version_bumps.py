@@ -42,7 +42,7 @@ class VersionBumpsTest(unittest.TestCase):
 
     def commit(self):
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", "c")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "c")
 
     def crate(self, name, version, publish="", deps=""):
         self.write(f"crates/{name}/Cargo.toml", CRATE.format(name=name, version=version, publish=publish, deps=deps))
@@ -96,6 +96,21 @@ class VersionBumpsTest(unittest.TestCase):
         self.crate("fresh", "0.1.0")
         self.commit()
         self.assertEqual(self.run_check().returncode, 0)
+
+    def test_unreadable_base_manifest_is_an_error(self):
+        self.base()
+        blob = subprocess.run(
+            ["git", "rev-parse", "HEAD:crates/lib/Cargo.toml"],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.crate("lib", "0.4.10")
+        self.commit()
+        obj = self.repo / ".git" / "objects" / blob[:2] / blob[2:]
+        obj.chmod(0o644)  # git writes objects read-only; Windows refuses to delete those
+        obj.unlink()
+        res = self.run_check()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("No hand-made version bumps", res.stdout)
 
     def test_publish_false_bump_passes(self):
         self.base()

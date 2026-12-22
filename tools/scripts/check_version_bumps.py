@@ -47,11 +47,13 @@ def git(*args: str) -> str:
 
 
 def show(rev: str, path: str) -> Optional[str]:
-    """File content at `rev`, or None if the file does not exist there."""
-    result = subprocess.run(
-        ["git", "show", f"{rev}:{path}"], capture_output=True, text=True
-    )
-    return result.stdout if result.returncode == 0 else None
+    """File content at `rev`, or None if the file does not exist there.
+
+    Any other git failure raises: an unreadable manifest must not pass as a new crate.
+    """
+    if not git("ls-tree", "--name-only", "-z", rev, "--", path):
+        return None
+    return git("show", f"{rev}:{path}")
 
 
 def git_only_packages(rev: str) -> set:
