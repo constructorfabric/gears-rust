@@ -1,22 +1,27 @@
-//! [`RgTypeCatalog`] over the types registry's tenant API (`TypesRegistryApi`).
+//! [`RgTypeCatalog`] over the types registry's tenant API (`TypesRegistryApi`),
+//! and [`TenantDeletionTypes`] over its platform API (`PlatformTypesRegistryApi`).
 //!
-//! Forward the caller's `SecurityContext` and use the SDK's `ReadOptions`.
-//! The adapter reads directly from the registry until the SDK cache (T36).
+//! The catalog forwards the caller's `SecurityContext`; the tenant-deletion read
+//! has no caller and reads platform-wide. Both use the SDK's `ReadOptions` and
+//! read directly from the registry until the SDK cache (T36).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use resource_group_sdk::GROUP_TYPE_ID;
+use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::{
-    EntityField, FieldSelection, GtsTypeId, LifecycleStatus, Projection, ReadOptions, TypeSchema,
-    TypesRegistryApi, TypesRegistryApiExt,
+    EntityField, FieldSelection, GtsTypeId, LifecycleStatus, PlatformTypesRegistryApi,
+    PlatformTypesRegistryApiExt, Projection, ReadOptions, TypeSchema, TypesRegistryApi,
+    TypesRegistryApiExt,
 };
 
 use crate::domain::error::DomainError;
 use crate::domain::type_catalog::{
-    MembershipSchema, RgType, RgTypeCatalog, TypeUse, concrete_membership_type,
+    MembershipSchema, RgType, RgTypeCatalog, TenantDeletionTypes, TypeUse,
+    concrete_membership_type, exempts_tenant_deletion,
 };
 
 /// Production [`RgTypeCatalog`].
@@ -29,6 +34,99 @@ impl RegistryTypeCatalog {
     #[must_use]
     pub fn new(registry: Arc<dyn TypesRegistryApi>) -> Self {
         Self { registry }
+    }
+}
+
+/// Production [`TenantDeletionTypes`]: reads group-type traits platform-wide.
+///
+/// Platform-plane reads return global types only, which is what
+/// [`exempts_tenant_deletion`] honours: a tenant-owned type is never returned,
+/// so its groups block.
+pub struct PlatformTenantDeletionTypes {
+    registry: PlatformRegistrySource,
+}
+
+/// Where [`PlatformTenantDeletionTypes`] finds the platform API.
+enum PlatformRegistrySource {
+    /// Resolved from the `ClientHub` on every read, so RG's own `init` does not
+    /// depend on it: only the tenant-ownership read does, and it fails closed
+    /// while the API is missing.
+    Hub(Arc<ClientHub>),
+    /// Bound directly, for in-process fixtures.
+    Bound(Arc<dyn PlatformTypesRegistryApi>),
+}
+
+impl PlatformTenantDeletionTypes {
+    /// Read through the platform API the `hub` holds at the time of each read.
+    #[must_use]
+    pub fn from_hub(hub: Arc<ClientHub>) -> Self {
+        Self {
+            registry: PlatformRegistrySource::Hub(hub),
+        }
+    }
+
+    /// Read through `registry`.
+    #[must_use]
+    pub fn new(registry: Arc<dyn PlatformTypesRegistryApi>) -> Self {
+        Self {
+            registry: PlatformRegistrySource::Bound(registry),
+        }
+    }
+
+    fn registry(&self) -> Result<Arc<dyn PlatformTypesRegistryApi>, DomainError> {
+        match &self.registry {
+            PlatformRegistrySource::Bound(registry) => Ok(Arc::clone(registry)),
+            PlatformRegistrySource::Hub(hub) => {
+                hub.get::<dyn PlatformTypesRegistryApi>().map_err(|error| {
+                    DomainError::ServiceUnavailable {
+                        retry_after_seconds: None,
+                        message: format!("types-registry platform API unavailable: {error}"),
+                    }
+                })
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl TenantDeletionTypes for PlatformTenantDeletionTypes {
+    async fn exempt_from_tenant_deletion(
+        &self,
+        type_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, DomainError> {
+        // A stored identifier that no longer parses as a type identifier cannot
+        // be read, so it blocks: it is simply left out of the answer.
+        let stored_by_parsed: std::collections::HashMap<GtsTypeId, &String> = type_ids
+            .iter()
+            .filter_map(|stored| GtsTypeId::try_new(stored).ok().map(|id| (id, stored)))
+            .collect();
+        let ids: Vec<GtsTypeId> = stored_by_parsed.keys().cloned().collect();
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let schemas = self
+            .registry()?
+            .batch_get_type_schemas(
+                &PlatformSecurityContext::outbound_marker(),
+                &ids,
+                ReadOptions::default().with_projection(Projection::Select(FieldSelection::with(
+                    &[EntityField::EffectiveTraits],
+                ))),
+            )
+            .await
+            .map_err(|error| registry_failure(error, "group types of a tenant"))?;
+        Ok(schemas
+            .into_iter()
+            .filter_map(|(id, schema)| {
+                let schema = schema?;
+                // The registry answers for the identifier asked; anything else
+                // is not evidence about it. The answer names the identifier as
+                // stored, so the caller matches it against its own list.
+                (schema.type_id == id && exempts_tenant_deletion(&schema))
+                    .then(|| stored_by_parsed.get(&id).map(|stored| (*stored).clone()))
+                    .flatten()
+            })
+            .collect())
     }
 }
 

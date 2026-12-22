@@ -7,6 +7,7 @@ use crate::domain::planner::processing::{Changes, Managed};
 use crate::domain::profile::Category;
 use crate::domain::profile_read::{NodeDetails, OriginKind, ProfileView, StoredFact};
 use crate::domain::profile_schema::SchemaChange;
+use crate::domain::record_forget::{Forgotten, ForgottenRecord};
 use crate::domain::record_intake::IntakeOutcome;
 use crate::domain::review_queue::{
     Resolution, ReviewOutcome, ReviewRequest, ReviewStatus, ReviewText,
@@ -55,6 +56,58 @@ impl From<IntakeOutcome> for RecordOutcomeDto {
             IntakeOutcome::Repeat => OutcomeDto::Repeat,
         };
         Self { outcome }
+    }
+}
+
+/// One record the calling connector sent and now forgets: the subject it was about, and its provenance and version
+/// as the connector sent them.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct ForgottenRecordDto {
+    #[schema(value_type = String)]
+    pub subject_id: Uuid,
+    #[schema(max_length = 1024)]
+    pub provenance: String,
+    #[schema(max_length = 256)]
+    pub version: String,
+}
+
+impl From<ForgottenRecordDto> for ForgottenRecord {
+    fn from(record: ForgottenRecordDto) -> Self {
+        Self {
+            subject_id: record.subject_id,
+            provenance: record.provenance,
+            version: record.version,
+        }
+    }
+}
+
+/// The records the calling connector forgets, from 1 to 100.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct ForgetRecordsRequest {
+    pub records: Vec<ForgottenRecordDto>,
+}
+
+/// What forgetting the records did: facts removed, facts kept without the records among their sources, and facts
+/// under review kept without them.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct ForgottenDto {
+    pub removed: usize,
+    pub kept: usize,
+    pub under_review: usize,
+}
+
+impl From<Forgotten> for ForgottenDto {
+    fn from(forgotten: Forgotten) -> Self {
+        Self {
+            removed: forgotten.removed,
+            kept: forgotten.kept,
+            under_review: forgotten.under_review,
+        }
     }
 }
 
@@ -140,7 +193,7 @@ pub struct PatchSubjectSchemaRequest {
 /// The longest `message` a manage-facts call takes, in characters.
 pub const MESSAGE_LIMIT: usize = 4_000;
 /// The longest `conversation` a manage-facts call takes, in characters. It is sent again in every round of the agent
-/// loop, so it is bounded by the token cap over ten rounds.
+/// loop, so it is bounded by the token cap over the rounds.
 pub const CONVERSATION_LIMIT: usize = 16_000;
 
 /// What the subject told an agent, for the gear to decide on and store.
@@ -189,7 +242,7 @@ pub enum ManageOutcomeDto {
 #[toolkit_macros::api_dto(response)]
 pub struct ManageFactsResponse {
     pub outcome: ManageOutcomeDto,
-    /// Why nothing was stored: `no_change`, `timeout`, `under_review`, or a drop reason such as `personalization_off`. It never names
+    /// Why nothing was stored: `no_change`, `timeout`, `under_review`, `held` (a new entity is held as a candidate until more messages say it), or a drop reason such as `personalization_off`. It never names
     /// a blocked value.
     pub reason: Option<String>,
     pub added: usize,
@@ -711,9 +764,9 @@ impl TryFrom<ResolutionRequest> for Resolution {
     }
 }
 
-/// What a tenant administrator sends to add a fact, or to edit one: one
-/// property of the person types, as a fact names it, and its value. An edit
-/// keeps the fact's own property.
+/// What a tenant administrator sends to edit a fact: one property of the
+/// person types, as a fact names it, and its new value. An edit keeps the
+/// fact's own property and takes no links.
 #[derive(Debug)]
 #[toolkit_macros::api_dto(request)]
 #[serde(deny_unknown_fields)]
@@ -726,9 +779,61 @@ pub struct AdminFactRequest {
     pub value: serde_json::Value,
 }
 
+/// What a tenant administrator sends to add a fact: one property of the
+/// person types, its value, and links to facts the subject holds already.
+///
+/// Links are add-only for now: they are written when the fact is first
+/// added, and an edit or a fact held already takes none.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAddFactRequest {
+    /// The fact's property: its node's kind, such as `project`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
+    pub property: String,
+    /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
+    /// for a `project`. A node that needs an owner is not added here.
+    pub value: serde_json::Value,
+    /// Links from the new fact to facts the subject holds already.
+    #[serde(default)]
+    pub links: Vec<AdminLinkRequest>,
+}
+
+/// A link from a fact an administrator adds to a fact the subject holds already.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct AdminLinkRequest {
+    /// The link kind, such as `belongs_to`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
+    pub kind: String,
+    /// The id of the fact the link goes to.
+    #[schema(min_length = 1, max_length = 200)]
+    pub to: String,
+}
+
 /// The longest property name an administrator's body takes; every name of
 /// the person types is far shorter.
 const MAX_PROPERTY_CHARS: usize = 64;
+
+/// # Errors
+///
+/// A property name longer than 64 characters or of other characters than
+/// lower-case letters, digits and `_`, which no person type has.
+fn plausible_property(property: &str) -> Result<(), BodyMistake> {
+    let plausible = (1..=MAX_PROPERTY_CHARS).contains(&property.len())
+        && property
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if plausible {
+        Ok(())
+    } else {
+        Err(BodyMistake {
+            field: "property",
+            rule: "no person type has this property",
+        })
+    }
+}
 
 impl AdminFactRequest {
     /// The property and its value.
@@ -738,18 +843,22 @@ impl AdminFactRequest {
     /// A property name longer than 64 characters or of other characters
     /// than lower-case letters, digits and `_`, which no person type has.
     pub fn into_property(self) -> Result<(String, serde_json::Value), BodyMistake> {
-        let plausible = (1..=MAX_PROPERTY_CHARS).contains(&self.property.len())
-            && self
-                .property
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !plausible {
-            return Err(BodyMistake {
-                field: "property",
-                rule: "no person type has this property",
-            });
-        }
+        plausible_property(&self.property)?;
         Ok((self.property, self.value))
+    }
+}
+
+impl AdminAddFactRequest {
+    /// The property, its value and the links of the added fact.
+    ///
+    /// # Errors
+    ///
+    /// As [`AdminFactRequest::into_property`].
+    pub fn into_parts(
+        self,
+    ) -> Result<(String, serde_json::Value, Vec<AdminLinkRequest>), BodyMistake> {
+        plausible_property(&self.property)?;
+        Ok((self.property, self.value, self.links))
     }
 }
 

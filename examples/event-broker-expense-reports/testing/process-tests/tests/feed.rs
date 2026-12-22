@@ -5,8 +5,8 @@
 //! carries her own ready reports and her tenant's completions, never another
 //! user's ready report; each frame carries only ids and an `id` the page
 //! resumes from. Closing the feed deletes the two consumer groups it opened.
-//! A feed without a valid `since`, or for a caller whose tenant is the nil
-//! UUID, is refused before any broker call. While the broker cannot be
+//! A feed without a valid `since` is refused before any broker call, and a
+//! caller whose tenant is the nil UUID at authentication. While the broker cannot be
 //! reached, a feed gets the generic 503.
 //!
 //! A feed opened again with a `Last-Event-ID` frame id delivers exactly what
@@ -689,7 +689,11 @@ fn stored() -> (StatusCode, String) {
 /// its own that waits up to [`SWEEP_BOUND`] for SQLite's lock, closed before
 /// it returns.
 async fn feed_partition_bounds(event_log: &Path) -> Vec<Value> {
-    let dsn = format!("sqlite://{}?mode=ro", event_log.display());
+    let dsn = format!(
+        "{}?mode=ro",
+        toolkit_db::sqlite_file_dsn(event_log)
+            .unwrap_or_else(|error| panic!("SQLite test path is UTF-8: {error}"))
+    );
     let mut options = ConnectOptions::new(dsn.as_str());
     options
         .max_connections(1)
@@ -1104,7 +1108,7 @@ async fn closing_a_feed_deletes_both_its_groups() {
 /// A feed without `since`, with `since=yesterday` or with a `since` holding
 /// planted digits gets 400 naming `since` and its rule; no body holds the
 /// value sent, `instance` included (it is the path, without the query).
-/// Alice with a nil tenant gets 403 before any broker call. No refused feed
+/// Alice with a nil tenant gets 401, refused at authentication. No refused feed
 /// leaves a group at the broker, and no refused feed logs `feed opened`
 /// either.
 #[tokio::test(flavor = "multi_thread")]
@@ -1159,18 +1163,15 @@ async fn a_feed_without_a_valid_since_or_for_a_nil_caller_is_refused() {
             .refused_feed(&alice_without_tenant, "?since=2026-12-03T10:00:00.000Z")
             .await,
         (
-            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
             Some(json!({
-                "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.permission_denied.v1~",
-                "title": "Permission Denied",
-                "status": 403,
-                "detail": "You do not have permission to perform this operation",
+                "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
+                "title": "Unauthenticated",
+                "status": 401,
+                "detail": "Authentication required",
                 "instance": FEED_ROUTE,
                 "trace_id": TRACE_ID,
-                "context": {
-                    "reason": "the caller has no identity: its subject or tenant is the nil UUID",
-                    "resource_type": REPORT_RESOURCE,
-                },
+                "context": { "reason": "AUTHN_FAILED" },
             }))
         ),
         "Alice with a nil tenant"

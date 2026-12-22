@@ -21,3 +21,11 @@ dependencies:
     version: 0.1.0
     repository: "file://../../../examples/toolkit/api-contracts/deploy/helm/api-contracts-consumer"
     condition: api-contracts-consumer.enabled
+  - name: event-broker
+    version: 0.1.0
+    repository: "file://../../../gears/system/event-broker/deploy/helm/event-broker"
+    condition: event-broker.enabled
+  - name: cluster
+    version: 0.1.0
+    repository: "file://../../../gears/system/cluster/deploy/helm/cluster"
+    condition: cluster.enabled

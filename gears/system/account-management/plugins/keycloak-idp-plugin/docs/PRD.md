@@ -166,7 +166,7 @@ flowchart LR
 ### 3.1 Gear-Specific Environment Constraints
 
 - The deployment must provide a reachable Keycloak administration surface and the bootstrap admin client credentials. When the plugin is enabled, module initialization pre-warms the bootstrap admin token with a bounded retry budget and fails host initialization if the budget is exhausted; deployments that must start without Keycloak disable the plugin (`enabled: false`).
-- Operator realm bootstrap must provision the authentication profile of shared and adopted realms: required clients, client scopes, the protocol mappers that project the `tenant_id` and `user_type` claims, signing/session/token policy, and the realm-admin client with its secret.
+- Operator realm bootstrap must provision the authentication profile of shared and adopted realms: required clients, client scopes, the protocol mappers that project the `tenant_id` and `user_type` claims, signing/session/token policy, and the realm-admin client with its secret. On Keycloak 26.8.2 and later, that realm-admin client, and the bootstrap client in `master`, must also carry Keycloak's `kc-admin-api` client scope.
 - Account Management must provide the tenant context and replayed provider-owned metadata required to route existing-tenant operations.
 - The Credential Store must be available for operations that resolve adopted/created realm-admin secrets, for created-realm provisioning and teardown, and at initialization when a TLS CA bundle reference is configured.
 - The deployment must select one unambiguous active provider. Account Management's `idp.vendor` defaults to `cf`, which selects the built-in static echo plugin — it **MUST** be explicitly set to this plugin's configured vendor (default `keycloak`); otherwise Account Management selects another provider or, with `idp.required = false`, silently falls back to the no-op provider without any error from this plugin. Changing the provider while tenant metadata exists requires an explicit operator migration.
@@ -271,7 +271,7 @@ In `created` mode the plugin **MUST** probe the target realm name first — gene
 
 - [ ] `p1` - **ID**: `cpt-cf-keycloak-idp-plugin-fr-tenant-provision`
 
-The plugin **MUST** establish a stable, isolated provider-side identity boundary for each successfully provisioned tenant: a per-tenant group named `{tenant_id}` under the configured group root (default `/tenants`), created idempotently (an existing same-named group is reused). In `created` mode the plugin **MUST** additionally create the realm, create the realm-admin client, grant it exactly the required `realm-management` roles, and store the generated client secret in the Credential Store before reporting success. In `shared` mode with an operator-declared `admin_user_id`, the plugin **MUST** bind that user's `tenant_id`/`user_type` attributes idempotently and **MUST** reject a binding that would overwrite a different tenant's binding or a multi-valued attribute. The reported outcome **MUST** reflect only completed provider work.
+The plugin **MUST** establish a stable, isolated provider-side identity boundary for each successfully provisioned tenant: a per-tenant group named `{tenant_id}` under the configured group root (default `/tenants`), created idempotently (an existing same-named group is reused). In `created` mode the plugin **MUST** additionally create the realm, create the realm-admin client, attach Keycloak's `kc-admin-api` client scope to it as a default scope when the realm has that scope, grant it exactly the required `realm-management` roles, and store the generated client secret in the Credential Store before reporting success. In `shared` mode with an operator-declared `admin_user_id`, the plugin **MUST** bind that user's `tenant_id`/`user_type` attributes idempotently and **MUST** reject a binding that would overwrite a different tenant's binding or a multi-valued attribute. The reported outcome **MUST** reflect only completed provider work.
 
 - **Rationale**: Every identity operation needs a stable and isolated provider-side tenant boundary with unambiguous ownership.
 - **Actors**: `cpt-cf-keycloak-idp-plugin-actor-account-management`, `cpt-cf-keycloak-idp-plugin-actor-keycloak`, `cpt-cf-keycloak-idp-plugin-actor-credstore`
@@ -434,7 +434,7 @@ Successful rotation **MUST** preserve the account identity (client id, subject i
 
 - [ ] `p1` - **ID**: `cpt-cf-keycloak-idp-plugin-fr-service-account-list`
 
-Listing **MUST** return only accounts owned by the requested tenant (prefix plus ownership-marker check enforced client-side over the provider's search results) and **MUST** omit credentials. The listing reports each account's client id, enabled state, and attached client scopes as reported by the provider (including realm-default scopes). Listing is unpaginated by decision of the owning contract (service-account PRD §4.2 places pagination out of scope); adding it would require an SPI change owned by the service-account gear.
+Listing **MUST** return only accounts owned by the requested tenant (prefix plus ownership-marker check enforced client-side over the provider's search results) and **MUST** omit credentials. The listing reports each account's client id, enabled state, attached client scopes as reported by the provider (including realm-default scopes), and current subject id (the service-account user UUID). The subject id equals the one creation returned unless the service-account user was replaced in Keycloak since then. One unusual account **MUST NOT** hide the others: a client deleted while the listing runs is left out, and a client with service accounts switched off in Keycloak is listed without a subject id, because Keycloak keeps no service-account user for it. A client whose service-account user was deleted and whose user name another user then took is also listed without a subject id. A subject id that cannot be read for any other reason **MUST** fail the listing. Listing is unpaginated by decision of the owning contract (service-account PRD §4.2 places pagination out of scope); adding it would require an SPI change owned by the service-account gear.
 
 - **Rationale**: A bounded query contract prevents cross-tenant disclosure; today's consumer population per tenant is small enough for unpaginated listing.
 - **Actors**: `cpt-cf-keycloak-idp-plugin-actor-service-account-consumer`
@@ -481,7 +481,7 @@ The plugin **MUST** classify every failed service-account call into the `IdpServ
 
 - [ ] `p1` - **ID**: `cpt-cf-keycloak-idp-plugin-fr-administrator-credentials`
 
-The plugin **MUST** administer Keycloak through two confidential-client tiers with `client_credentials` grants: an operator-provisioned bootstrap admin (default `keycloak-idp-plugin-bootstrap` in `master`) for realm-level work, and a per-realm realm admin (default `keycloak-idp-plugin-realm-admin`) for tenant/user work. Realm-admin clients created by the plugin (created mode) **MUST** be granted exactly the least-privilege role set (`view-realm`, `view-clients`, `query-groups`, `manage-realm`, `manage-users`, `query-users`, `manage-clients`). Secrets **MUST** enter the process only through environment-expanded configuration (bootstrap, default shared realm) or the Credential Store (adopted/created realms). Operator secret rotation **MUST** converge without process restart. Administrator secrets and cached tokens **MUST NOT** appear in any log, metric, or debug output (mechanism in [DESIGN §3.6](./DESIGN.md#36-interactions--sequences)).
+The plugin **MUST** administer Keycloak through two confidential-client tiers with `client_credentials` grants: an operator-provisioned bootstrap admin (default `keycloak-idp-plugin-bootstrap` in `master`) for realm-level work, and a per-realm realm admin (default `keycloak-idp-plugin-realm-admin`) for tenant/user work. Realm-admin clients created by the plugin (created mode) **MUST** be granted exactly the least-privilege role set (`view-realm`, `view-clients`, `query-groups`, `manage-realm`, `manage-users`, `query-users`, `manage-clients`), and **MUST** get Keycloak's `kc-admin-api` client scope as a default scope where the realm has it: since Keycloak 26.8.2 the Admin REST API rejects a token without it. Secrets **MUST** enter the process only through environment-expanded configuration (bootstrap, default shared realm) or the Credential Store (adopted/created realms). Operator secret rotation **MUST** converge without process restart. Administrator secrets and cached tokens **MUST NOT** appear in any log, metric, or debug output (mechanism in [DESIGN §3.6](./DESIGN.md#36-interactions--sequences)).
 
 - **Rationale**: Provider administrator compromise can affect every identity in the authorized realm; tiered least privilege, typed secret custody, and reactive rotation bound that risk.
 - **Actors**: `cpt-cf-keycloak-idp-plugin-actor-platform-operator`, `cpt-cf-keycloak-idp-plugin-actor-keycloak`, `cpt-cf-keycloak-idp-plugin-actor-credstore`
@@ -757,7 +757,7 @@ When required dependencies meet their objectives, the plugin **MUST** support th
 **Main Flow**:
 1. Account Management requests tenant provisioning with created-realm intent.
 2. The plugin probes the target realm (`realm-{tenant_id}` for a child tenant, the operator-supplied name for a root target): absent → creates it with the ownership marker and allowlisted operator defaults; already ours → adopts idempotently.
-3. The plugin creates the realm-admin client and grants it the least-privilege role set.
+3. The plugin creates the realm-admin client, attaches `kc-admin-api` to it when the realm has that scope, and grants it the least-privilege role set.
 4. The plugin places the realm-admin secret in the Credential Store under the templated reference before reporting success, then ensures the tenant group under the new realm admin.
 5. The plugin returns metadata carrying the realm binding and secret reference.
 
@@ -816,7 +816,7 @@ Account Management sends the tenant context, user identifier, and partial update
 - The consuming platform module has authorized its caller and supplies the owning tenant id.
 
 **Main Flow**:
-1. The consumer calls `list`; the plugin returns the tenant's accounts (client id, enabled state, provider-reported scopes), enforcing ownership client-side and omitting every credential.
+1. The consumer calls `list`; the plugin returns the tenant's accounts (client id, subject id, enabled state, provider-reported scopes), enforcing ownership client-side and omitting every credential.
 2. The consumer calls `revoke` for an account; the plugin verifies ownership and deletes the client, preventing new token issuance.
 
 **Postconditions**:

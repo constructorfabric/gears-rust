@@ -55,11 +55,15 @@ impl Gear for StaticAuthZPlugin {
         info!(
             vendor = %cfg.vendor,
             priority = cfg.priority,
+            denied_subjects = cfg.denied_subjects.len(),
             "Loaded plugin configuration"
         );
         let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
-        let service: Arc<dyn AuthZResolverPluginClient> =
-            Arc::new(Service::new().with_batch_concurrency(batch_concurrency));
+        let service: Arc<dyn AuthZResolverPluginClient> = Arc::new(
+            Service::new()
+                .with_batch_concurrency(batch_concurrency)
+                .with_denied_subjects(cfg.denied_subjects.iter().copied()),
+        );
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

@@ -30,8 +30,10 @@ mod types;
 
 pub use error::GatewayError;
 pub use forward::{Forwarder, proxy_fallback};
-pub use provider::{GatewayProvider, InstanceSpec};
-pub use registry::{InstanceRoutes, ProxyRegistry, RouteMatch, RouteTemplate, RouteTimeout};
+pub use provider::{DirectoryRoute, GatewayProvider, InstanceSpec};
+pub use registry::{
+    InstanceRoutes, ProxyRegistry, ProxySelection, RouteMatch, RouteTemplate, RouteTimeout,
+};
 pub use toolkit_provider::ToolKitGatewayProvider;
 pub use types::{Endpoint, GearInstance, GearName, OpenApiSpec};
 

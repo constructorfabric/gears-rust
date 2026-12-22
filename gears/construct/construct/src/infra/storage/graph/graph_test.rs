@@ -170,7 +170,7 @@ fn cas_conflict() -> CanonicalError {
 
 /// Graph storage that does, per ingest, what the case scripts, and otherwise
 /// passes every call through.
-struct Scripted {
+pub(super) struct Scripted {
     inner: Arc<dyn GraphStorageClientV1>,
     ingests: Mutex<VecDeque<Ingest>>,
     ingest_calls: AtomicU32,
@@ -199,10 +199,12 @@ struct Scripted {
     extra_rows: Mutex<Vec<NodeRow>>,
     /// The cursor every node listing names for its next page.
     next_cursor: Mutex<Option<String>>,
+    /// Fails every edge delete.
+    pub(super) fail_edge_deletes: AtomicBool,
 }
 
 impl Scripted {
-    fn over(inner: Arc<dyn GraphStorageClientV1>) -> Arc<Self> {
+    pub(super) fn over(inner: Arc<dyn GraphStorageClientV1>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             ingests: Mutex::default(),
@@ -221,6 +223,7 @@ impl Scripted {
             listings: Mutex::default(),
             extra_rows: Mutex::default(),
             next_cursor: Mutex::default(),
+            fail_edge_deletes: AtomicBool::new(false),
         })
     }
 
@@ -328,6 +331,9 @@ impl GraphStorageClientV1 for Scripted {
         ctx: &SecurityContext,
         edge_key: &EdgeKey,
     ) -> Result<DeleteOutcome, CanonicalError> {
+        if self.fail_edge_deletes.load(Ordering::SeqCst) {
+            return Err(unavailable());
+        }
         self.inner.delete_edge(ctx, edge_key).await
     }
     async fn get_node(
@@ -463,7 +469,7 @@ impl Profiles {
     }
 
     /// A writer over the scripted graph storage; deletes go straight through.
-    fn scripted_writer(&self, scripted: &Arc<Scripted>) -> GraphPlanWriter {
+    pub(super) fn scripted_writer(&self, scripted: &Arc<Scripted>) -> GraphPlanWriter {
         Self::writer_with(
             Arc::clone(scripted) as Arc<dyn GraphStorageClientV1>,
             Arc::new(SoftDelete::new(Arc::clone(&self.client))),
@@ -613,6 +619,7 @@ async fn a_subject_without_a_profile_reads_empty() {
             facts: Vec::new(),
             links: Vec::new(),
             marks: Vec::new(),
+            candidates: Vec::new(),
         }
     );
 }
@@ -697,6 +704,109 @@ async fn a_removed_fact_is_gone_from_the_next_read() {
     assert_eq!(values(&profiles.read().await), skill_values(&["Go"]));
 }
 
+/// A plan of the record `provenance` on `version` that names the stored node `key` again and has no step.
+fn restating(profiles: &Profiles, version: u64, key: &str, provenance: &str) -> Plan {
+    let mut plan = profiles.plan(Some(version), Vec::new());
+    if let Origin::Connector { provenance: p, .. } = &mut plan.origin {
+        provenance.clone_into(p);
+    }
+    plan.restated = vec![FactKey(key.to_owned())];
+    plan
+}
+
+fn provenances(fact: &StoredFact) -> Vec<&str> {
+    fact.sources
+        .records
+        .iter()
+        .map(|record| record.provenance.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_record_that_names_a_fact_again_adds_itself_to_its_sources_and_changes_nothing_else() {
+    let profiles = Profiles::new();
+    let first = add_skill("Rust");
+    let key = key_of(&first);
+    profiles.given(None, vec![first]).await;
+    let before = profiles.stored().await.remove(0);
+    let writer = profiles.writer();
+
+    let again = restating(&profiles, 1, &key, "chat_engine/thread-42/msg-8");
+    let written = writer.write(&profiles.ctx, &again).await.unwrap();
+    let repeated = restating(&profiles, 2, &key, "chat_engine/thread-42/msg-8");
+    let repeated_written = writer.write(&profiles.ctx, &repeated).await.unwrap();
+
+    assert_eq!(written, Written::Stored);
+    assert_eq!(repeated_written, Written::Stored);
+    assert_eq!(
+        profiles.read().await.version,
+        Some(2),
+        "a record the node lists already writes nothing"
+    );
+    let after = profiles.stored().await.remove(0);
+    assert_eq!(
+        provenances(&after),
+        ["chat_engine/thread-42/msg-7", "chat_engine/thread-42/msg-8"]
+    );
+    assert!(!after.sources.person_mark);
+    assert_eq!(after.learned[..before.learned.len()], before.learned[..]);
+    assert_eq!(after.learned.len(), before.learned.len() + 1);
+    let unchanged = |fact: &StoredFact| (fact.value.clone(), fact.origin, fact.produced_at);
+    assert_eq!(unchanged(&after), unchanged(&before));
+}
+
+#[tokio::test]
+async fn a_step_on_a_fact_the_record_names_again_wins_over_adding_the_record() {
+    let profiles = Profiles::new();
+    let rust = add_skill("Rust");
+    let go = add_skill("Go");
+    let (rust_key, go_key) = (key_of(&rust), key_of(&go));
+    profiles.given(None, vec![rust, go]).await;
+    let mut plan = restating(&profiles, 1, &rust_key, "chat_engine/thread-42/msg-8");
+    plan.restated.push(FactKey(go_key.clone()));
+    plan.steps = vec![
+        remove(&rust_key),
+        Step {
+            entity_kind: "project".to_owned(),
+            change: Change::ReplaceEntity {
+                old: FactKey(go_key.clone()),
+                key: FactKey(go_key.clone()),
+                owner: None,
+                properties: vec![Property::new("project", skills("Golang"))],
+            },
+            confidence: Some(0.9),
+        },
+    ];
+
+    // The removed node stays in graph storage, so a write of it would show.
+    let broken = Profiles::writer_with(Arc::clone(&profiles.client), Arc::new(BrokenRemoval));
+
+    let written = broken.write(&profiles.ctx, &plan).await.unwrap();
+
+    assert_eq!(written, Written::Stored);
+    let removed = profiles
+        .client
+        .get_node(&profiles.ctx, &rust_key, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        removed.payload.unwrap()["learned"],
+        json!([{
+            "tool": "connector-a",
+            "message": "chat_engine/thread-42/msg-7",
+            "record": { "connector": "connector-a", "provenance": "chat_engine/thread-42/msg-7", "version": "v1" },
+        }]),
+        "the removed node is not written"
+    );
+    let stored = profiles.stored().await;
+    assert_eq!(stored.len(), 1, "the removed fact is not read");
+    assert_eq!(stored[0].value, skills("Golang"));
+    assert_eq!(
+        provenances(&stored[0]),
+        ["chat_engine/thread-42/msg-7", "chat_engine/thread-42/msg-8"]
+    );
+}
+
 #[tokio::test]
 async fn a_plan_built_on_an_older_profile_conflicts_and_stores_nothing() {
     let profiles = Profiles::new();
@@ -775,6 +885,7 @@ async fn a_root_written_outside_construct_refuses_every_write_as_a_defect() {
     let unchanged = Root {
         removals: BTreeSet::from([FactKey("construct:elsewhere".to_owned())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
     .payload(profiles.subject, &PayloadCounter, 1)
     .unwrap();
@@ -1063,6 +1174,7 @@ async fn a_listed_key_that_is_not_a_fact_of_the_root_is_never_deleted() {
     let planted = Root {
         removals: BTreeSet::from([FactKey(their_key.clone())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     }
     .payload(profiles.subject, &PayloadCounter, 2)
     .unwrap();
@@ -2981,4 +3093,86 @@ async fn a_plan_that_adds_an_entity_of_a_removed_kind_conflicts_so_that_it_is_pl
         .expect("a stale plan is a conflict, not an error");
 
     assert_eq!(written, Written::Conflict);
+}
+
+#[tokio::test]
+async fn a_plan_with_only_candidates_is_written_and_read_back_without_showing_them() {
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Rust")]).await;
+    let held = crate::domain::profile::Candidate {
+        kind: "project".to_owned(),
+        key: "orion".to_owned(),
+        value: json!({ "name": "Orion" }),
+        owner: None,
+        signals: vec!["agent/one".to_owned()],
+    };
+    let mut plan = profiles.plan(Some(1), Vec::new());
+    plan.candidates = Some(vec![held.clone()]);
+
+    let written = profiles
+        .writer()
+        .write(&profiles.ctx, &plan)
+        .await
+        .expect("the write runs");
+
+    assert_eq!(written, Written::Stored);
+    let profile = profiles.read().await;
+    assert_eq!(profile.version, Some(2));
+    assert_eq!(profile.candidates, vec![held]);
+    assert_eq!(values(&profile), skill_values(&["Rust"]));
+}
+
+fn held_project(name: &str, owner: Option<&str>) -> crate::domain::profile::Candidate {
+    crate::domain::profile::Candidate {
+        kind: "project".to_owned(),
+        key: name.to_lowercase(),
+        value: skills(name),
+        owner: owner.map(|owner| FactKey(owner.to_owned())),
+        signals: vec!["agent/one".to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn a_persons_forget_drops_the_candidate_of_the_same_name_and_owner_only() {
+    let profiles = Profiles::new();
+    let first = add_skill("Rust");
+    let old = key_of(&first);
+    profiles.given(None, vec![first]).await;
+    let same = held_project("Rust", None);
+    let other_owner = held_project("Rust", Some("another-owner"));
+    let mut hold = profiles.plan(Some(1), Vec::new());
+    hold.candidates = Some(vec![same, other_owner.clone()]);
+    assert_eq!(
+        profiles.writer().write(&profiles.ctx, &hold).await.unwrap(),
+        Written::Stored
+    );
+    let mut forget = profiles.plan(Some(2), vec![remove(&old)]);
+    forget.origin = Origin::Subject {
+        subject: profiles.subject,
+    };
+
+    let written = profiles
+        .writer()
+        .write(&profiles.ctx, &forget)
+        .await
+        .unwrap();
+
+    assert_eq!(written, Written::Stored);
+    assert_eq!(profiles.read().await.candidates, vec![other_owner]);
+}
+
+#[tokio::test]
+async fn a_removal_by_another_origin_leaves_the_candidates_alone() {
+    let profiles = Profiles::new();
+    let first = add_skill("Rust");
+    let old = key_of(&first);
+    profiles.given(None, vec![first]).await;
+    let kept = held_project("Rust", None);
+    let mut hold = profiles.plan(Some(1), Vec::new());
+    hold.candidates = Some(vec![kept.clone()]);
+    profiles.writer().write(&profiles.ctx, &hold).await.unwrap();
+
+    profiles.given(Some(2), vec![remove(&old)]).await;
+
+    assert_eq!(profiles.read().await.candidates, vec![kept]);
 }

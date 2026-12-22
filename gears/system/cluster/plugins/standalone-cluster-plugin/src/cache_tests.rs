@@ -3,6 +3,7 @@ use std::time::Duration;
 use cluster_sdk::cache::types::{PutRequest, Ttl};
 use cluster_sdk::{
     CacheConsistency, CacheEvent, CacheWatchEvent, ClusterCacheBackend, ClusterError,
+    MAX_WATCH_VALUE_BYTES,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +41,110 @@ async fn put_get_and_versioning() {
     };
     assert_eq!(entry.version, 2);
     assert_eq!(entry.value, b"b");
+}
+
+#[tokio::test]
+async fn opted_in_watch_receives_committed_selected_values_only() {
+    let cache = StandaloneCache::new();
+    let Ok(mut valued) = cache.watch_prefix_with_values("p/", "p/lease/").await else {
+        panic!("valued watch must establish");
+    };
+    let Ok(mut ordinary) = cache.watch_prefix("p/").await else {
+        panic!("ordinary watch must establish");
+    };
+
+    let key = "p/lease/a";
+    assert!(matches!(
+        cache
+            .put_if_absent(PutRequest {
+                key,
+                value: b"old",
+                ttl: Ttl::Indefinite
+            })
+            .await,
+        Ok(Some(_))
+    ));
+    assert!(
+        cache
+            .compare_and_swap(key, 1, b"new", Ttl::Indefinite)
+            .await
+            .is_ok()
+    );
+    assert!(
+        cache
+            .compare_and_swap_value(key, b"new", b"renewed", Ttl::Indefinite)
+            .await
+            .is_ok()
+    );
+
+    for (version, value) in [(1, &b"old"[..]), (2, &b"new"[..]), (3, &b"renewed"[..])] {
+        assert!(matches!(
+            valued.recv().await,
+            Some(CacheWatchEvent::ChangedWithValue { key: changed, entry })
+                if changed == key && entry.version == version && entry.value == value
+        ));
+        assert!(matches!(
+            ordinary.recv().await,
+            Some(CacheWatchEvent::Event(CacheEvent::Changed { key: changed })) if changed == key
+        ));
+    }
+
+    let oversized = vec![0; MAX_WATCH_VALUE_BYTES + 1];
+    for (key, value) in [("p/meta", &b"metadata"[..]), (key, oversized.as_slice())] {
+        assert!(
+            cache
+                .put(PutRequest {
+                    key,
+                    value,
+                    ttl: Ttl::Indefinite
+                })
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            valued.recv().await,
+            Some(CacheWatchEvent::Event(CacheEvent::Changed { key: changed })) if changed == key
+        ));
+    }
+    assert!(matches!(cache.delete(key).await, Ok(true)));
+    assert!(matches!(
+        valued.recv().await,
+        Some(CacheWatchEvent::Event(CacheEvent::Deleted { key: changed })) if changed == key
+    ));
+}
+
+#[tokio::test]
+async fn deadline_guarded_cas_does_not_mutate_or_notify_after_cutoff() {
+    let cache = StandaloneCache::new();
+    let key = "lease/standalone";
+    let ttl = Ttl::Indefinite;
+    assert!(
+        cache
+            .put(PutRequest {
+                key,
+                value: b"old",
+                ttl
+            })
+            .await
+            .is_ok()
+    );
+    let Ok(mut watch) = cache.watch_prefix_with_values("lease/", "lease/").await else {
+        panic!("watch must establish");
+    };
+    assert!(matches!(
+        cache.compare_and_swap_value_before(key, b"old", b"late", ttl, 0).await,
+        Err(ClusterError::CasConflict { current: Some(entry), .. })
+            if entry.version == 1 && entry.value == b"old"
+    ));
+    assert!(matches!(
+        cache.compare_and_swap_value_before(key, b"old", b"renewed", ttl, u64::MAX).await,
+        Ok(entry) if entry.version == 2 && entry.value == b"renewed"
+    ));
+    assert!(matches!(
+        watch.recv().await,
+        Some(CacheWatchEvent::ChangedWithValue { key: changed, entry })
+            if changed == key && entry.version == 2 && entry.value == b"renewed"
+    ));
 }
 
 #[tokio::test(start_paused = true)]

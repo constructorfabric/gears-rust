@@ -14,13 +14,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use cluster_sdk::cache::types::{PutRequest, Ttl};
 use cluster_sdk::{
     CacheConsistency, CacheEntry, CacheEvent, CacheFeatures, CacheWatch, CacheWatchEvent,
     CacheWatchSender, CacheWatchTrySendError, ClusterCacheBackend, ClusterError,
+    MAX_WATCH_VALUE_BYTES,
 };
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -56,14 +57,17 @@ impl Stored {
 /// The subscription kind a watcher matches keys against.
 enum WatchKind {
     Exact(String),
-    Prefix(String),
+    Prefix {
+        prefix: String,
+        value_prefix: Option<String>,
+    },
 }
 
 impl WatchKind {
     fn matches(&self, key: &str) -> bool {
         match self {
             Self::Exact(exact) => exact == key,
-            Self::Prefix(prefix) => key.starts_with(prefix.as_str()),
+            Self::Prefix { prefix, .. } => key.starts_with(prefix.as_str()),
         }
     }
 }
@@ -133,6 +137,66 @@ impl StandaloneCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn swap_value(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        deadline_unix_ms: Option<u64>,
+    ) -> Result<CacheEntry, ClusterError> {
+        // Overridden (not the default get-then-swap) for atomicity, per the
+        // trait doc's guidance for a backend with an atomic store. Guards on the
+        // exact bytes rather than the version so a delete-then-recreate (which
+        // resets the version to 1) cannot alias a successor's fresh claim — the
+        // lease steal relies on this.
+        let mut guard = self.lock();
+        let now = Instant::now();
+        if guard.shutting_down {
+            return Err(ClusterError::Shutdown);
+        }
+        let outcome = match guard.map.get(key) {
+            Some(stored) if !stored.is_expired(now) => {
+                let before_deadline = deadline_unix_ms.is_none_or(|deadline| {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .is_ok_and(|now| now.as_millis() < u128::from(deadline))
+                });
+                if before_deadline && stored.value.as_slice() == expected_value {
+                    let version = stored.version + 1;
+                    let stored = Stored {
+                        value: new_value.to_vec(),
+                        version,
+                        expires_at: ttl.as_duration().map(|d| now + d),
+                    };
+                    let entry = stored.entry();
+                    guard.map.insert(key.to_owned(), stored);
+                    Ok(entry)
+                } else {
+                    Err(ClusterError::CasConflict {
+                        key: key.to_owned(),
+                        current: Some(stored.entry()),
+                    })
+                }
+            }
+            _ => Err(ClusterError::CasConflict {
+                key: key.to_owned(),
+                current: None,
+            }),
+        };
+        if let Ok(entry) = &outcome {
+            Self::broadcast(
+                &mut guard,
+                key,
+                &CacheEvent::Changed {
+                    key: key.to_owned(),
+                },
+                Some((new_value, entry.version)),
+            );
+        }
+        outcome
+    }
+
     /// Closes every active watch terminally on graceful shutdown
     /// (`cpt-cf-clst-fr-shutdown-revoke`, DESIGN §3.13). Latches the
     /// shutting-down flag, then best-effort delivers a
@@ -172,8 +236,10 @@ impl StandaloneCache {
     /// the consumer knows to re-read. Because `try_send` never awaits, the lock
     /// is held for the whole pass and a slow consumer can never stall the write
     /// path of other writers on this cache (DESIGN §3.9 at-most-once delivery).
-    fn broadcast(&self, key: &str, event: &CacheEvent) {
-        let mut guard = self.lock();
+    fn broadcast(guard: &mut Inner, key: &str, event: &CacheEvent, value: Option<(&[u8], u64)>) {
+        // Publish while holding the mutation lock so a concurrent write cannot
+        // overtake a value that describes the preceding commit.
+        let value = value.filter(|(bytes, _)| bytes.len() <= MAX_WATCH_VALUE_BYTES);
         let mut dead = Vec::new();
         for watcher in guard.watchers.iter_mut().filter(|w| w.kind.matches(key)) {
             // Flush a pending lag notice first so the consumer re-reads before it
@@ -193,10 +259,23 @@ impl StandaloneCache {
                     }
                 }
             }
-            match watcher
-                .sender
-                .try_send(CacheWatchEvent::Event(event.clone()))
-            {
+            let event = match (&watcher.kind, value) {
+                (
+                    WatchKind::Prefix {
+                        value_prefix: Some(prefix),
+                        ..
+                    },
+                    Some((bytes, version)),
+                ) if key.starts_with(prefix.as_str()) => CacheWatchEvent::ChangedWithValue {
+                    key: key.to_owned(),
+                    entry: CacheEntry {
+                        value: bytes.to_vec(),
+                        version,
+                    },
+                },
+                _ => CacheWatchEvent::Event(event.clone()),
+            };
+            match watcher.sender.try_send(event) {
                 Ok(()) => {}
                 Err(CacheWatchTrySendError::Full) => watcher.dropped += 1,
                 Err(CacheWatchTrySendError::Closed) => dead.push(watcher.id),
@@ -210,21 +289,21 @@ impl StandaloneCache {
     /// Removes every expired entry and emits an `Expired` event for each.
     fn sweep_expired(&self) {
         let now = Instant::now();
-        let expired: Vec<String> = {
-            let mut guard = self.lock();
-            let keys: Vec<String> = guard
-                .map
-                .iter()
-                .filter(|(_, stored)| stored.is_expired(now))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in &keys {
-                guard.map.remove(key);
-            }
-            keys
-        };
+        let mut guard = self.lock();
+        let expired: Vec<String> = guard
+            .map
+            .iter()
+            .filter(|(_, stored)| stored.is_expired(now))
+            .map(|(key, _)| key.clone())
+            .collect();
         for key in expired {
-            self.broadcast(&key, &CacheEvent::Expired { key: key.clone() });
+            guard.map.remove(&key);
+            Self::broadcast(
+                &mut guard,
+                &key,
+                &CacheEvent::Expired { key: key.clone() },
+                None,
+            );
         }
     }
 
@@ -292,50 +371,49 @@ impl ClusterCacheBackend for StandaloneCache {
 
     async fn put(&self, req: PutRequest<'_>) -> Result<(), ClusterError> {
         let now = Instant::now();
-        {
-            let mut guard = self.lock();
-            if guard.shutting_down {
-                return Err(ClusterError::Shutdown);
-            }
-            let version = match guard.map.get(req.key) {
-                Some(stored) if !stored.is_expired(now) => stored.version + 1,
-                _ => 1,
-            };
-            guard.map.insert(
-                req.key.to_owned(),
-                Stored {
-                    value: req.value.to_vec(),
-                    version,
-                    expires_at: req.ttl.as_duration().map(|d| now + d),
-                },
-            );
+        let mut guard = self.lock();
+        if guard.shutting_down {
+            return Err(ClusterError::Shutdown);
         }
-        self.broadcast(
+        let version = match guard.map.get(req.key) {
+            Some(stored) if !stored.is_expired(now) => stored.version + 1,
+            _ => 1,
+        };
+        guard.map.insert(
+            req.key.to_owned(),
+            Stored {
+                value: req.value.to_vec(),
+                version,
+                expires_at: req.ttl.as_duration().map(|d| now + d),
+            },
+        );
+        Self::broadcast(
+            &mut guard,
             req.key,
             &CacheEvent::Changed {
                 key: req.key.to_owned(),
             },
+            Some((req.value, version)),
         );
         Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<bool, ClusterError> {
         let now = Instant::now();
-        let was_live = {
-            let mut guard = self.lock();
-            if guard.shutting_down {
-                return Err(ClusterError::Shutdown);
-            }
-            let live = matches!(guard.map.get(key), Some(stored) if !stored.is_expired(now));
-            guard.map.remove(key);
-            live
-        };
+        let mut guard = self.lock();
+        if guard.shutting_down {
+            return Err(ClusterError::Shutdown);
+        }
+        let was_live = matches!(guard.map.get(key), Some(stored) if !stored.is_expired(now));
+        guard.map.remove(key);
         if was_live {
-            self.broadcast(
+            Self::broadcast(
+                &mut guard,
                 key,
                 &CacheEvent::Deleted {
                     key: key.to_owned(),
                 },
+                None,
             );
         }
         Ok(was_live)
@@ -349,30 +427,30 @@ impl ClusterCacheBackend for StandaloneCache {
 
     async fn put_if_absent(&self, req: PutRequest<'_>) -> Result<Option<CacheEntry>, ClusterError> {
         let now = Instant::now();
-        let created = {
-            let mut guard = self.lock();
-            if guard.shutting_down {
-                return Err(ClusterError::Shutdown);
-            }
-            if matches!(guard.map.get(req.key), Some(stored) if !stored.is_expired(now)) {
-                None
-            } else {
-                let stored = Stored {
-                    value: req.value.to_vec(),
-                    version: 1,
-                    expires_at: req.ttl.as_duration().map(|d| now + d),
-                };
-                let entry = stored.entry();
-                guard.map.insert(req.key.to_owned(), stored);
-                Some(entry)
-            }
+        let mut guard = self.lock();
+        if guard.shutting_down {
+            return Err(ClusterError::Shutdown);
+        }
+        let created = if matches!(guard.map.get(req.key), Some(stored) if !stored.is_expired(now)) {
+            None
+        } else {
+            let stored = Stored {
+                value: req.value.to_vec(),
+                version: 1,
+                expires_at: req.ttl.as_duration().map(|d| now + d),
+            };
+            let entry = stored.entry();
+            guard.map.insert(req.key.to_owned(), stored);
+            Some(entry)
         };
-        if created.is_some() {
-            self.broadcast(
+        if let Some(entry) = &created {
+            Self::broadcast(
+                &mut guard,
                 req.key,
                 &CacheEvent::Changed {
                     key: req.key.to_owned(),
                 },
+                Some((req.value, entry.version)),
             );
         }
         Ok(created)
@@ -386,42 +464,42 @@ impl ClusterCacheBackend for StandaloneCache {
         ttl: Ttl,
     ) -> Result<CacheEntry, ClusterError> {
         let now = Instant::now();
-        let outcome = {
-            let mut guard = self.lock();
-            if guard.shutting_down {
-                return Err(ClusterError::Shutdown);
-            }
-            match guard.map.get(key) {
-                Some(stored) if !stored.is_expired(now) => {
-                    if stored.version == expected_version {
-                        let version = stored.version + 1;
-                        let stored = Stored {
-                            value: new_value.to_vec(),
-                            version,
-                            expires_at: ttl.as_duration().map(|d| now + d),
-                        };
-                        let entry = stored.entry();
-                        guard.map.insert(key.to_owned(), stored);
-                        Ok(entry)
-                    } else {
-                        Err(ClusterError::CasConflict {
-                            key: key.to_owned(),
-                            current: Some(stored.entry()),
-                        })
-                    }
+        let mut guard = self.lock();
+        if guard.shutting_down {
+            return Err(ClusterError::Shutdown);
+        }
+        let outcome = match guard.map.get(key) {
+            Some(stored) if !stored.is_expired(now) => {
+                if stored.version == expected_version {
+                    let version = stored.version + 1;
+                    let stored = Stored {
+                        value: new_value.to_vec(),
+                        version,
+                        expires_at: ttl.as_duration().map(|d| now + d),
+                    };
+                    let entry = stored.entry();
+                    guard.map.insert(key.to_owned(), stored);
+                    Ok(entry)
+                } else {
+                    Err(ClusterError::CasConflict {
+                        key: key.to_owned(),
+                        current: Some(stored.entry()),
+                    })
                 }
-                _ => Err(ClusterError::CasConflict {
-                    key: key.to_owned(),
-                    current: None,
-                }),
             }
+            _ => Err(ClusterError::CasConflict {
+                key: key.to_owned(),
+                current: None,
+            }),
         };
-        if outcome.is_ok() {
-            self.broadcast(
+        if let Ok(entry) = &outcome {
+            Self::broadcast(
+                &mut guard,
                 key,
                 &CacheEvent::Changed {
                     key: key.to_owned(),
                 },
+                Some((new_value, entry.version)),
             );
         }
         outcome
@@ -434,51 +512,18 @@ impl ClusterCacheBackend for StandaloneCache {
         new_value: &[u8],
         ttl: Ttl,
     ) -> Result<CacheEntry, ClusterError> {
-        // Overridden (not the default get-then-swap) for atomicity, per the
-        // trait doc's guidance for a backend with an atomic store. Guards on the
-        // exact bytes rather than the version so a delete-then-recreate (which
-        // resets the version to 1) cannot alias a successor's fresh claim — the
-        // lease steal relies on this.
-        let now = Instant::now();
-        let outcome = {
-            let mut guard = self.lock();
-            if guard.shutting_down {
-                return Err(ClusterError::Shutdown);
-            }
-            match guard.map.get(key) {
-                Some(stored) if !stored.is_expired(now) => {
-                    if stored.value.as_slice() == expected_value {
-                        let version = stored.version + 1;
-                        let stored = Stored {
-                            value: new_value.to_vec(),
-                            version,
-                            expires_at: ttl.as_duration().map(|d| now + d),
-                        };
-                        let entry = stored.entry();
-                        guard.map.insert(key.to_owned(), stored);
-                        Ok(entry)
-                    } else {
-                        Err(ClusterError::CasConflict {
-                            key: key.to_owned(),
-                            current: Some(stored.entry()),
-                        })
-                    }
-                }
-                _ => Err(ClusterError::CasConflict {
-                    key: key.to_owned(),
-                    current: None,
-                }),
-            }
-        };
-        if outcome.is_ok() {
-            self.broadcast(
-                key,
-                &CacheEvent::Changed {
-                    key: key.to_owned(),
-                },
-            );
-        }
-        outcome
+        self.swap_value(key, expected_value, new_value, ttl, None)
+    }
+
+    async fn compare_and_swap_value_before(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        deadline_unix_ms: u64,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.swap_value(key, expected_value, new_value, ttl, Some(deadline_unix_ms))
     }
 
     async fn compare_and_delete(
@@ -487,30 +532,30 @@ impl ClusterCacheBackend for StandaloneCache {
         expected_value: &[u8],
     ) -> Result<bool, ClusterError> {
         let now = Instant::now();
-        let deleted = {
-            let mut guard = self.lock();
-            if guard.shutting_down {
-                return Err(ClusterError::Shutdown);
+        let mut guard = self.lock();
+        if guard.shutting_down {
+            return Err(ClusterError::Shutdown);
+        }
+        let deleted = match guard.map.get(key) {
+            Some(stored)
+                if !stored.is_expired(now) && stored.value.as_slice() == expected_value =>
+            {
+                guard.map.remove(key);
+                true
             }
-            match guard.map.get(key) {
-                Some(stored)
-                    if !stored.is_expired(now) && stored.value.as_slice() == expected_value =>
-                {
-                    guard.map.remove(key);
-                    true
-                }
-                // A value mismatch or an absent/expired key is a safe no-op: a
-                // successor that re-claimed after our TTL lapsed wrote a different
-                // value, so its fresh claim is never wiped.
-                _ => false,
-            }
+            // A value mismatch or an absent/expired key is a safe no-op: a
+            // successor that re-claimed after our TTL lapsed wrote a different
+            // value, so its fresh claim is never wiped.
+            _ => false,
         };
         if deleted {
-            self.broadcast(
+            Self::broadcast(
+                &mut guard,
                 key,
                 &CacheEvent::Deleted {
                     key: key.to_owned(),
                 },
+                None,
             );
         }
         Ok(deleted)
@@ -521,7 +566,21 @@ impl ClusterCacheBackend for StandaloneCache {
     }
 
     async fn watch_prefix(&self, prefix: &str) -> Result<CacheWatch, ClusterError> {
-        self.register_watch(WatchKind::Prefix(prefix.to_owned()))
+        self.register_watch(WatchKind::Prefix {
+            prefix: prefix.to_owned(),
+            value_prefix: None,
+        })
+    }
+
+    async fn watch_prefix_with_values(
+        &self,
+        prefix: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        self.register_watch(WatchKind::Prefix {
+            prefix: prefix.to_owned(),
+            value_prefix: Some(value_prefix.to_owned()),
+        })
     }
 
     async fn scan_prefix(&self, prefix: &str) -> Result<Vec<String>, ClusterError> {

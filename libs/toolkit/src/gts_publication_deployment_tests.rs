@@ -30,6 +30,8 @@ struct RemoteRegistry {
     tunings: Mutex<Vec<ClientTuning>>,
     admitted: Mutex<Vec<String>>,
     base_admitted: Notify,
+    /// Signalled by a panicking publisher just before it panics.
+    panicking: Notify,
 }
 
 static REGISTRY: std::sync::LazyLock<Mutex<Option<Arc<RemoteRegistry>>>> =
@@ -80,6 +82,15 @@ fn backend(hub: &ClientHub) -> anyhow::Result<GtsPublicationBackend> {
                 for (id, document) in request.gts_manifest().documents() {
                     if document.get("refuse").is_some() {
                         anyhow::bail!("{id}: rejected");
+                    }
+                    if document.get("panic").is_some() {
+                        registry.panicking.notify_one();
+                        panic!("{id}: publisher bug");
+                    }
+                    if document.get("after_panic").is_some() {
+                        // Still pending when the sibling panics.
+                        registry.panicking.notified().await;
+                        tokio::task::yield_now().await;
                     }
                     if document.get("opaque_expire").is_some() {
                         // An adapter whose expiry carries no identifier.
@@ -146,6 +157,26 @@ fn refused() -> Vec<DeclarationSource> {
     )]
 }
 
+fn panicking() -> Vec<DeclarationSource> {
+    vec![DeclarationSource::new(
+        "t",
+        vec![(
+            "gts.cf.test.publication.panicking.v1~".to_owned(),
+            json!({"panic": true}).to_string(),
+        )],
+    )]
+}
+
+fn after_panic() -> Vec<DeclarationSource> {
+    vec![DeclarationSource::new(
+        "t",
+        vec![(
+            "gts.cf.test.publication.after_panic.v1~".to_owned(),
+            json!({"after_panic": true}).to_string(),
+        )],
+    )]
+}
+
 fn expiring() -> Vec<DeclarationSource> {
     vec![DeclarationSource::new(
         "t",
@@ -199,6 +230,8 @@ macro_rules! descriptor {
 descriptor!(DERIVED_PUB, "derived-publisher", derived);
 descriptor!(BASE_PUB, "base-publisher", base);
 descriptor!(REFUSED_PUB, "refused-publisher", refused);
+descriptor!(PANICKING_PUB, "panicking-publisher", panicking);
+descriptor!(AFTER_PANIC_PUB, "after-panic-publisher", after_panic);
 descriptor!(HANGING_PUB, "hanging-publisher", hanging);
 descriptor!(EXPIRING_PUB, "expiring-publisher", expiring);
 descriptor!(OPAQUE_PUB, "opaque-publisher", opaque_expiring);
@@ -529,6 +562,34 @@ async fn a_refusal_fails_the_job_and_names_the_publisher() {
     assert_eq!(*gear, "refused-publisher");
     assert!(
         message.contains("gts.cf.test.publication.refused.v1~"),
+        "{message}"
+    );
+}
+
+/// A panicking publisher fails the job like a refusal, naming the panic; a
+/// publisher still pending at the panic runs to completion.
+#[tokio::test]
+async fn a_panicking_publisher_fails_the_job_and_the_others_still_run() {
+    let _serial = SERIAL.lock().await;
+    let (report, _) = run(&[&PANICKING_PUB, &AFTER_PANIC_PUB], Duration::from_secs(10)).await;
+    let report = report.unwrap();
+
+    assert!(!report.succeeded());
+    assert_eq!(
+        report.publishers[1],
+        (
+            "after-panic-publisher",
+            GtsDeploymentOutcome::Published { documents: 1 }
+        )
+    );
+    let (gear, GtsDeploymentOutcome::Refused(message)) = &report.publishers[0] else {
+        panic!("{report}");
+    };
+    assert_eq!(*gear, "panicking-publisher");
+    assert!(
+        message.contains(
+            "GTS publisher panicked: gts.cf.test.publication.panicking.v1~: publisher bug"
+        ),
         "{message}"
     );
 }

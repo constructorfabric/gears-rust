@@ -72,6 +72,8 @@ check_ref() {
     # paths containing newlines are not supported
     changed=$(git -c core.quotePath=false diff --name-only "$base" "$sha")
     [ -n "$changed" ] || return 0
+    # deleted or renamed away (their old paths)
+    gone=$(git -c core.quotePath=false diff --name-status -M --diff-filter=DR "$base" "$sha" | awk -F '\t' '{print $2}')
 
     pkgs=""
     for f in $changed; do
@@ -90,7 +92,7 @@ $p"
     # on every push); CI is the gate
     tree_ok=1
     if [ "$sha" != "$(git rev-parse HEAD)" ]; then
-        echo "hook: skipping clippy and dylint: pushed $(git rev-parse --short "$sha") is not the checked-out HEAD (they check the working tree)"
+        echo "hook: skipping clippy, dylint and cfs: pushed $(git rev-parse --short "$sha") is not the checked-out HEAD (they check the working tree)"
         tree_ok=""
     elif [ -n "$(git status --porcelain --untracked-files=no -- '*.rs' '*Cargo.toml' Cargo.lock)" ]; then
         echo "hook: note: uncommitted Rust/Cargo changes; clippy and dylint check the working tree, not exactly the pushed commit"
@@ -107,7 +109,7 @@ $p"
     if [ -n "$tree_ok" ] && [ -z "$ws" ] && [ -n "$pkgs" ]; then
         reason=""
         if ! have jq; then
-            reason="jq not found (install: brew install jq / apt install jq)"
+            reason="jq not found (install: $(install_hint jq))"
         elif ! meta=$(cargo metadata --format-version 1 --locked --offline --all-features 2>/dev/null) ||
             ! out=$(printf '%s\n' "$meta" | jq -r --arg names "$pkgs" "$SELECT_JQ"); then
             reason="cargo metadata failed"
@@ -131,7 +133,7 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
 
     # clippy also surfaces compile errors; flags mirror CI (CLIPPY_FLAGS in .gears-dna/gears.mk)
     if [ -n "$tree_ok" ] && { [ -n "$sel" ] || [ -n "$ws" ] || [ -n "$unknown" ]; } \
-        && need clippy clippy "rustup component add clippy"; then
+        && need clippy cargo && need clippy clippy; then
         if [ -n "$ws" ] || [ -n "$unknown" ]; then
             step clippy
             cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf ||
@@ -148,35 +150,78 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
         fi
     fi
 
-    # Workspace-wide, as `make dylint` (cargo-gears has no CI-equivalent package filter). `make dylint`
+    # Workspace-wide, as `make dylint`. Not narrowed with -P/--include-dependents: those resolve features
+    # per package and rebuild more than a warm workspace run (18-core Mac, cargo-gears 0.0.10: a changed
+    # leaf crate 3 s workspace-wide vs 32 s with -P; changed toolkit 14 s vs 61 s; cold 110 s). `make dylint`
     # also lints OAGW with -F cluster: do that when OAGW is affected (or unknown, from its changed files).
     if [ -n "$tree_ok" ] \
         && printf '%s\n' "$changed" | grep -Eq '(\.rs|(^|/)Cargo\.toml)$|^(Cargo\.lock|clippy\.toml|rust-toolchain\.toml|\.cargo/config(\.toml)?)$' \
-        && need dylint cargo-gears "cargo install --locked cargo-gears"; then
+        && need dylint cargo-gears; then
         step dylint
-        cargo gears lint --dylint || fail dylint "run: cargo gears lint --dylint (everything: make dylint)"
-        oagw=""
-        if [ -n "$ws" ] || printf '%s\n' "$sel" | grep -qx 'cf-gears-oagw'; then
-            oagw=1
-        elif [ -n "$unknown" ]; then
-            oagw_dir=$(dirname "$(git grep -l 'name = "cf-gears-oagw"' -- '*Cargo.toml' | head -n 1)")
-            for f in $changed; do
-                case $f in "$oagw_dir"/*) oagw=1 ;; esac
-            done
-        fi
-        if [ -n "$oagw" ]; then
-            step dylint-oagw-cluster
-            cargo gears lint --dylint -P cf-gears-oagw -F cluster ||
-                fail dylint "run: cargo gears lint --dylint -P cf-gears-oagw -F cluster (everything: make dylint)"
+        if problem=$(gears_dylint_problem) && [ -n "$problem" ]; then
+            # dylint would fail on its driver build, not on the code: say why instead
+            printf '%s\n' "$problem" | sed 's/^/hook: dylint: /'
+            fail dylint "fix the setup above (check: make doctor)"
+        else
+            cargo gears lint --dylint || fail dylint "run: cargo gears lint --dylint (everything: make dylint)"
+            oagw=""
+            if [ -n "$ws" ] || printf '%s\n' "$sel" | grep -qx 'cf-gears-oagw'; then
+                oagw=1
+            elif [ -n "$unknown" ]; then
+                oagw_dir=$(dirname "$(git grep -l 'name = "cf-gears-oagw"' -- '*Cargo.toml' | head -n 1)")
+                for f in $changed; do
+                    case $f in "$oagw_dir"/*) oagw=1 ;; esac
+                done
+            fi
+            if [ -n "$oagw" ]; then
+                step dylint-oagw-cluster
+                cargo gears lint --dylint -P cf-gears-oagw -F cluster ||
+                    fail dylint "run: cargo gears lint --dylint -P cf-gears-oagw -F cluster (everything: make dylint)"
+            fi
         fi
     fi
 
-    # the script needs jq, bash >= 4 (mapfile) and grep -P; macOS ships bash 3.2 and BSD grep
-    if need forbidden-words jq "brew install jq / apt install jq" \
-        && need forbidden-words "bash>=4" "brew install bash" \
-        && need forbidden-words "grep -P" "brew install grep"; then
+    # Markdown links must point at files in the pushed commit (pre-commit only warns: a target may come
+    # in a later commit). The .md files are read from the pushed commit, not the disk. Checked: the changed
+    # .md files; when files were deleted or renamed away, every tracked .md (as `make lychee`): a link to
+    # them may be percent-encoded, relative or to their directory, so it cannot be found by name.
+    if printf '%s\n' "$changed" | grep -q '\.md$' || [ -n "$gone" ]; then
+        if [ -n "$gone" ]; then
+            mdp=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | grep '\.md$' | grep -v '^docs/web-docs/' || true)
+        else
+            mdp=$(printf '%s\n' "$changed" | grep '\.md$' | grep -v '^docs/web-docs/' || true)
+        fi
+    else
+        mdp=""
+    fi
+    if [ -n "$mdp" ] && need md-links lychee; then
+        set --
+        for f in $mdp; do set -- "$@" "$f"; done
+        step md-links
+        mlt_ok=1
+        bad=$(git -c core.quotePath=false ls-tree -r --name-only "$sha" | missing_link_targets "$sha" "$@") || mlt_ok=""
+        if [ -z "$mlt_ok" ]; then
+            fail md-links "lychee --dump failed (see above): fix it, or skip the check: GEARS_HOOKS_SKIP=md-links"
+        fi
+        if [ -n "$bad" ]; then
+            printf 'links to files that are not in the pushed commit (untracked, ignored or deleted):\n%s\n' "$bad"
+            fail md-links "git add and commit the linked files, or fix the links"
+        fi
+    fi
+
+    # CFS artifacts (in pre-push, not pre-commit: ~5 s on every docs edit). `cfs validate` only: `make cfs-validate`
+    # runs `cfs init --yes` first, which rewrites files. Checks the working tree, so only when the push is HEAD.
+    if [ -n "$tree_ok" ] \
+        && printf '%s\n' "$changed" | grep -Eq '^(\.cf-studio/|\.cf-studio-kit\.toml$|studio-kit-gears/.*\.md$|docs/.*\.md$|gears/.*/docs/.*\.md$|libs/.*/docs/.*\.md$)' \
+        && need cfs cfs; then
+        step cfs
+        cfs validate || fail cfs "run: cfs validate and fix the reported artifacts"
+    fi
+
+    # plain perl (ships with macOS, Linux and Git for Windows), same script as CI
+    if need forbidden-words "perl JSON::PP"; then
         step forbidden-words
-        .github/scripts/check-forbidden-words.sh "$base" "$sha" ||
+        perl .github/scripts/check-forbidden-words.pl "$base" "$sha" ||
             fail forbidden-words "remove the forbidden words reported above"
     fi
 }

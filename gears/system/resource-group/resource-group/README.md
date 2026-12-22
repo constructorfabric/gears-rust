@@ -11,7 +11,8 @@ The `cf-gears-resource-group` gear provides:
 - **Memberships** — `(resource_type, resource_id)` links to groups
 - **OData listing** — filterable, cursor-paginated reads for groups and memberships
 - **AuthZ enforcement** — every mutation and read goes through `PolicyEnforcer` from `cf-gears-authz-resolver-sdk`
-- **ClientHub integration** — registers `ResourceGroupClient` (full surface) and `ResourceGroupReadHierarchy` (narrow read-only) for in-process consumers
+- **Contracts over `local` and `rest`** — provides `ResourceGroupApi` (full surface, tenant plane; alias `ResourceGroupClient`) and `PlatformResourceGroupReadApi` (narrow unscoped reads, platform plane), wired into ClientHub and served over REST for out-of-process consumers
+- **In-process tenant-lifecycle traits** — registers `ResourceGroupTenantOwnership` (un-gated tenant-delete ownership read) and `ResourceGroupTenantCleanup` (un-gated tenant hard-delete cleanup) in ClientHub, in-process only today and never on the tenant plane
 
 The gear owns its database schema via `DatabaseCapability` and exposes a REST surface via `RestApiCapability`.
 
@@ -21,7 +22,7 @@ The gear owns its database schema via `DatabaseCapability` and exposes a REST su
 Consumer Gear
     │
     ▼
-ResourceGroupClient / ResourceGroupReadHierarchy  (SDK traits, ClientHub)
+ResourceGroupApi / PlatformResourceGroupReadApi  (SDK contracts: ClientHub or REST client)
     │
     ▼
 cf-gears-resource-group  (this crate — services, repos, REST handlers)
@@ -43,7 +44,7 @@ RG publishes its SDK's base schemas. Owners publish derived group schemas and
 member resource types through `gts_publication` before application initialization.
 Dynamic publishers use Types Registry's platform API.
 
-- Derive group types from `gts.cf.core.rg.group.v1~`. Constrain the
+- Derive group types from `gts.cf.core.rg.group.v2~`. Constrain the
   `parent_type` payload field, which receives the actual parent's GTS type or
   `null` at the root. Use `x-gts-type-ref` for parent families.
 - Derive a membership schema from `gts.cf.core.rg.group_membership.v1~`.
@@ -66,6 +67,32 @@ keys used for reads and cleanup. It rejects legacy membership identifiers over
 2600 UTF-8 bytes. Registries with the earlier `membership_type` payload field
 also need a schema migration. See [upgrade steps](../docs/DESIGN.md#upgrading-resource-group).
 
+## Membership Guards
+
+Another gear can veto membership additions without RG knowing why (for example,
+RBAC refusing to let a caller indirectly grant roles by adding a user to a group
+that holds them). The gear implements
+`resource_group_sdk::MembershipGuardV1`, publishes a
+`PluginV1<MembershipGuardSpecV1>` instance
+(`gts.cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~<instance>`)
+through its gear's `gts_publication(...)`, and in `init` binds the guard in
+`ClientHub` as a scoped client under the instance id. Contract, in short (full
+text in the SDK's `membership_guard` module docs):
+
+- The guard set is fixed at start-up: the guards published by the gears of
+  resource-group's process, resolved to their clients in resource-group's
+  `post_init`. A published guard without a client fails start-up. A guard must
+  run in resource-group's process; nothing is looked up per change.
+- Every guard is consulted on every `add_membership`, concurrently, with the
+  caller's `SecurityContext`, after RG's own authorization and validation and
+  before anything is written (never inside the DB transaction). All must
+  admit; the first guard in instance-id order that does not admit decides. No
+  guards means admit.
+- A refusal is HTTP 403 whose problem reason is the guard's `reason` code; the
+  guard's `detail` is logged only. A guard that cannot decide or times out
+  fails closed as 503; a panicking guard is a 500.
+- Removal and listing are not guarded.
+
 ## Configuration
 
 ```yaml
@@ -75,9 +102,9 @@ gears:
       # GTS type-path prefixes that make an RG type a tenant type
       # (`tenant_id = group.id`, tenant-root uniqueness). A type is a tenant
       # type when its code starts with ANY of the entries.
-      # Default: [TENANT_GROUP_TYPE_ID] = ["gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~"]
+      # Default: [TENANT_GROUP_TYPE_ID] = ["gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~"]
       tenant_type_paths:
-        - "gts.cf.core.rg.group.v1~acme.core._.tenant.v1~"
+        - "gts.cf.core.rg.group.v2~acme.core._.tenant.v1~"
 ```
 
 Entries must be canonical (trimmed, lowercase). `rg-tr-plugin`'s `tenant_types`
@@ -98,15 +125,25 @@ let group = rg.get_group(&ctx, group_id).await?;
 For read-only consumers (e.g. AuthZ plugin, tenant-resolver RG plugin):
 
 ```rust
-use resource_group_sdk::ResourceGroupReadHierarchy;
+use resource_group_sdk::PlatformResourceGroupReadApi;
+use toolkit_security::PlatformSecurityContext;
 
-let read = hub.get::<dyn ResourceGroupReadHierarchy>()?;
-let descendants = read.get_group_descendants(&ctx, group_id, &query).await?;
+let read = hub.get::<dyn PlatformResourceGroupReadApi>()?;
+let descendants = read
+    .get_group_descendants(&PlatformSecurityContext::outbound_marker(), group_id, &query)
+    .await?;
 ```
 
 ## REST API
 
-The gear registers REST routes for groups, hierarchy traversal, and memberships. See the generated OpenAPI document for the full surface, including force-cascade deletion.
+The gear registers REST routes for groups, hierarchy traversal, and memberships
+under `/resource-group/v1` (tenant plane, bearer-authenticated, authorized per
+caller), and the platform reads under `/resource-group/v1/platform` (internal,
+authenticated by the platform internal credential, unscoped). The SDK's REST
+projections bind both contracts to these routes, so the generated clients
+(`rest-client` feature) call RG from another process. See the generated OpenAPI
+document and [DESIGN §3.3](../docs/DESIGN.md#33-api-contracts) for the full
+surface, including cascade deletion and removal by type family.
 
 ## Testing
 
