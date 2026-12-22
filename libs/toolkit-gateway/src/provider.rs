@@ -18,6 +18,14 @@ pub struct InstanceSpec<'a> {
     pub endpoint: Endpoint,
 }
 
+/// A route the latest Directory snapshot still allows the edge to use.
+pub struct DirectoryRoute {
+    pub instance: GearInstance,
+    pub endpoint: Endpoint,
+    /// Exclusive cutoff from the last successful Directory response.
+    pub valid_until: Option<std::time::Instant>,
+}
+
 /// Abstraction over an edge gateway that can register and deregister a gear's
 /// externally-visible (public) routes.
 ///
@@ -75,6 +83,11 @@ pub trait GatewayProvider: Send + Sync {
     /// A provider that keeps no local view of its registrations may return an
     /// empty list, in which case the loop never prunes on its behalf.
     fn registered_instances(&self) -> Vec<GearInstance>;
+
+    /// Replaces the confirmed routes and their request-time cutoffs. The
+    /// built-in provider enforces these before forwarding. External providers
+    /// may enforce equivalent cutoffs using their own forwarding controls.
+    fn update_directory_routes(&self, _routes: Vec<DirectoryRoute>) {}
 
     /// Reconciles a full directory snapshot: registers (or replaces) every
     /// instance in `instances` and deregisters every instance in `removals`.

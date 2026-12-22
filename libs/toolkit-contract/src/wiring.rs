@@ -404,7 +404,7 @@ impl ClientTuning {
             });
         }
         cfg = cfg
-            .with_require_tls(self.effective_require_tls())
+            .with_resolved_require_tls(self.effective_require_tls(), self.require_tls)
             .with_local_plaintext(self.allows_local_plaintext())
             .with_local_only(self.local_only());
         let bundle = match &self.client_tls {

@@ -263,8 +263,17 @@ pub struct OopHttpConfig {
     /// slow dependencies. Mirrors the `api-gateway` `healthcheck_timeout_ms`.
     #[serde(default = "default_healthcheck_timeout_ms")]
     pub healthcheck_timeout_ms: u64,
-    /// Optional limits for request bodies and response creation on published gear routes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Limits for request bodies and response creation on published gear routes. On by
+    /// default (16 MiB, 30 s); a partial map fills missing fields from the defaults.
+    ///
+    /// For a slow route, set the deadline on its operation with `.request_timeout(..)` or
+    /// `.no_request_timeout()`; the body cap stays in force. `{enabled: false}` removes the
+    /// global body cap as well as the global deadline; only routes that declare their own
+    /// body limit keep one. `None` here means disabled.
+    #[serde(
+        default = "crate::runtime::request_limits_config::default_value",
+        with = "crate::runtime::request_limits_config"
+    )]
     pub request_limits: Option<crate::runtime::OopRequestLimits>,
     /// Base URL other services use to reach this instance (registered as the
     /// instance's REST endpoint). Defaults to `http://<listen_addr>` (`https`

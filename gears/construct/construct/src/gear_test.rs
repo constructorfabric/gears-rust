@@ -294,6 +294,7 @@ async fn router_of(
     assert!(gear.admin_facts.set(pipeline.admin_facts).is_ok());
     assert!(gear.manage.set(pipeline.manage).is_ok());
     assert!(gear.erasure.set(pipeline.erasure).is_ok());
+    assert!(gear.record_forget.set(pipeline.record_forget).is_ok());
     let ctx = GearCtx::new(
         ConstructGear::MODULE_NAME,
         Uuid::new_v4(),

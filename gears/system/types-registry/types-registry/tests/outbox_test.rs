@@ -23,6 +23,7 @@ use types_registry::domain::registry_service::{EntityKey, RegistryService};
 use types_registry::infra::outbox::{AdmissionHandler, OutboxDispatch};
 use types_registry::infra::storage::repo::OperationRepo;
 
+#[path = "it/common/mod.rs"]
 mod common;
 use common::{await_delivery, metrics, stores, test_db_with_outbox};
 
@@ -1102,8 +1103,9 @@ async fn a_rejected_message_lands_in_a_dead_letter_row_that_names_the_reason() {
 
     let provider: DBProvider<DbError> = DBProvider::new(db.db());
     let outbox = Arc::clone(handle.outbox());
-    // Enqueue does not wake the sequencer; thread the flush handle out of the
-    // transaction and flush it once the foreign record is durable.
+    // In a toolkit transaction the enqueue's wake fires at the transaction's commit, so
+    // the fire below is a spent no-op; on a connection the caller still threads the
+    // handle out of the transaction and fires it by hand.
     let wake = provider
         .transaction(move |tx| {
             let outbox = Arc::clone(&outbox);

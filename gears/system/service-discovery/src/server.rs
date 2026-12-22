@@ -6,15 +6,18 @@ use std::sync::Arc;
 
 use tonic::{Extensions, Request, Response, Status};
 
+#[cfg(test)]
+use cf_system_sdks::directory::DirectoryServiceServer;
 use cf_system_sdks::directory::labels::is_valid_label_segment;
 use cf_system_sdks::directory::{
-    DeregisterInstanceRequest, DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound,
-    DirectoryService, DirectoryServiceNameConflict, DirectoryServiceServer, HeartbeatRequest,
-    InstanceInfo, InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
-    ListInstancesRequest, ListInstancesResponse, ProtoInstanceState, ProtoReportedState,
-    RegisterInstanceInfo, RegisterInstanceRequest, RegisterInstanceResponse, ReportedState,
-    ResolveGrpcServiceRequest, ResolveGrpcServiceResponse, ResolveRestServiceRequest,
-    ResolveRestServiceResponse, ServiceEndpoint, ServiceInstanceInfo,
+    DeregisterInstanceRequest, DirectoryClient, DirectoryExclusionsUnsupported,
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound, DirectoryService,
+    DirectoryServiceNameConflict, EndpointExclusions, HeartbeatRequest, InstanceInfo,
+    InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
+    ListInstancesRequest, ListInstancesResponse, ProtoInstanceState, ProtoRegistrationLease,
+    ProtoReportedState, RegisterInstanceInfo, RegisterInstanceRequest, RegisterInstanceResponse,
+    RegistrationLease, ReportedState, ResolveGrpcServiceRequest, ResolveGrpcServiceResponse,
+    ResolveRestServiceRequest, ResolveRestServiceResponse, ServiceEndpoint, ServiceInstanceInfo,
 };
 use std::collections::BTreeMap;
 use toolkit_security::{PlatformAuthEnforced, PlatformSecurityContext};
@@ -32,11 +35,28 @@ use crate::domain::authz::{RegistrationPolicy, registration_authorized};
 fn lookup_status(err: &anyhow::Error) -> Status {
     if err.downcast_ref::<DirectoryNotFound>().is_some() {
         Status::not_found(err.to_string())
+    } else if err.downcast_ref::<DirectoryLeaseConflict>().is_some() {
+        Status::already_exists(err.to_string())
     } else if err.downcast_ref::<DirectoryInvalidArgument>().is_some() {
         Status::invalid_argument(err.to_string())
+    } else if err
+        .downcast_ref::<DirectoryExclusionsUnsupported>()
+        .is_some()
+    {
+        Status::unimplemented(err.to_string())
     } else {
         Status::internal(err.to_string())
     }
+}
+
+/// The exclusions a resolve request asks for, or `None` for an ordinary lookup.
+fn requested_exclusions(uris: Vec<String>) -> Result<Option<EndpointExclusions>, Status> {
+    if uris.is_empty() {
+        return Ok(None);
+    }
+    EndpointExclusions::new(uris)
+        .map(Some)
+        .map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
 /// gRPC service implementation of Directory Service.
@@ -58,6 +78,7 @@ fn lookup_status(err: &anyhow::Error) -> Status {
 pub struct DirectoryServiceImpl {
     api: Arc<dyn DirectoryClient>,
     policy: Arc<RegistrationPolicy>,
+    child_tracker: Option<Arc<toolkit::runtime::ChildRegistrationTracker>>,
 }
 
 impl DirectoryServiceImpl {
@@ -71,6 +92,7 @@ impl DirectoryServiceImpl {
         Self {
             api,
             policy: Arc::new(RegistrationPolicy::default()),
+            child_tracker: None,
         }
     }
 
@@ -78,6 +100,15 @@ impl DirectoryServiceImpl {
     #[must_use]
     pub fn with_policy(mut self, policy: RegistrationPolicy) -> Self {
         self.policy = Arc::new(policy);
+        self
+    }
+
+    /// Record acknowledged leases for host-local cleanup of supervised children.
+    pub(crate) fn with_child_tracker(
+        mut self,
+        tracker: Option<Arc<toolkit::runtime::ChildRegistrationTracker>>,
+    ) -> Self {
+        self.child_tracker = tracker;
         self
     }
 
@@ -185,17 +216,27 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<ResolveGrpcServiceRequest>,
     ) -> Result<Response<ResolveGrpcServiceResponse>, Status> {
-        let service_name = request.into_inner().service_name;
+        let ResolveGrpcServiceRequest {
+            service_name,
+            exclude_uris,
+        } = request.into_inner();
         validate_lookup_name("service_name", &service_name)?;
+        let excluded = requested_exclusions(exclude_uris)?;
 
-        let endpoint = self
-            .api
-            .resolve_grpc_service(&service_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let endpoint = match &excluded {
+            Some(excluded) => {
+                self.api
+                    .resolve_grpc_service_excluding(&service_name, excluded)
+                    .await
+            }
+            None => self.api.resolve_grpc_service(&service_name).await,
+        }
+        .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(ResolveGrpcServiceResponse {
             endpoint_uri: endpoint.uri,
+            route_valid_for_ms: route_valid_for_ms(endpoint.route_valid_until),
+            exclusions_applied: excluded.is_some(),
         }))
     }
 
@@ -203,17 +244,27 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<ResolveRestServiceRequest>,
     ) -> Result<Response<ResolveRestServiceResponse>, Status> {
-        let gear_name = request.into_inner().gear_name;
+        let ResolveRestServiceRequest {
+            gear_name,
+            exclude_uris,
+        } = request.into_inner();
         validate_lookup_name("gear_name", &gear_name)?;
+        let excluded = requested_exclusions(exclude_uris)?;
 
-        let endpoint = self
-            .api
-            .resolve_rest_service(&gear_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let endpoint = match &excluded {
+            Some(excluded) => {
+                self.api
+                    .resolve_rest_service_excluding(&gear_name, excluded)
+                    .await
+            }
+            None => self.api.resolve_rest_service(&gear_name).await,
+        }
+        .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(ResolveRestServiceResponse {
             endpoint_uri: endpoint.uri,
+            route_valid_for_ms: route_valid_for_ms(endpoint.route_valid_until),
+            exclusions_applied: excluded.is_some(),
         }))
     }
 
@@ -287,13 +338,20 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<RegisterInstanceRequest>,
     ) -> Result<Response<RegisterInstanceResponse>, Status> {
-        let (_metadata, extensions, req) = request.into_parts();
+        let (metadata, extensions, req) = request.into_parts();
 
         validate_identity(&req.gear_name, &req.instance_id)?;
         // Authorize the peer over the gear it claims *after* the name is screened
         // (so the comparison is against a well-formed name) but *before* any
         // state is written.
         self.authorize_registration(&extensions, &req.gear_name, RegistrationOp::Register)?;
+        let session_id = parse_session_id(&req.session_id)?;
+        let lease = req.lease.as_ref().map(parse_lease).transpose()?;
+        if lease.is_some_and(|lease| lease.session_id != session_id) {
+            return Err(Status::invalid_argument(
+                "registration session does not match lease",
+            ));
+        }
         validate_labels(&req.labels)?;
         for (idx, svc) in req.grpc_services.iter().enumerate() {
             // Identify the service by index, never by interpolating the
@@ -327,6 +385,8 @@ impl DirectoryService for DirectoryServiceImpl {
         let mut info = RegisterInstanceInfo::new(req.gear_name, req.instance_id)
             .with_grpc_services(grpc_services)
             .with_labels(req.labels.into_iter().collect());
+        info.session_id = session_id;
+        info.lease = lease;
         if !req.version.is_empty() {
             info = info.with_version(req.version);
         }
@@ -346,17 +406,41 @@ impl DirectoryService for DirectoryServiceImpl {
         // a conflict maps to a static status whose code reflects whether it is
         // recoverable (see `register_status`). The granted lease TTL is returned
         // so new workers can pace their heartbeats at `lease_ttl_ms / 3`.
-        let ack = self
-            .api
-            .register_with_lease(info)
-            .await
-            .map_err(|e| Self::register_status(&gear_name, &e))?;
+        let incarnation = metadata
+            .get(cf_system_sdks::directory::CHILD_INCARNATION_HEADER)
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                    .ok_or_else(|| Status::invalid_argument("invalid supervised child incarnation"))
+            })
+            .transpose()?;
+        let ack = match (incarnation, &self.child_tracker) {
+            (Some(incarnation), Some(tracker)) => {
+                tracker.register(self.api.as_ref(), incarnation, info).await
+            }
+            (Some(_), None) => {
+                return Err(Status::failed_precondition(
+                    "supervised child tracking unavailable",
+                ));
+            }
+            (None, _) => self.api.register_with_lease(info).await,
+        }
+        .map_err(|e| Self::register_status(&gear_name, &e))?;
 
         let lease_ttl_ms = ack
             .lease_ttl
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or_default();
-        Ok(Response::new(RegisterInstanceResponse { lease_ttl_ms }))
+        Ok(Response::new(RegisterInstanceResponse {
+            lease_ttl_ms,
+            lease: Some(ProtoRegistrationLease {
+                session_id: ack.lease.session_id.to_string(),
+                generation: ack.lease.generation,
+                lease_id: ack.lease.lease_id.to_string(),
+            }),
+        }))
     }
 
     async fn deregister_instance(
@@ -368,7 +452,11 @@ impl DirectoryService for DirectoryServiceImpl {
         validate_identity(&req.gear_name, &req.instance_id)?;
         self.authorize_registration(&extensions, &req.gear_name, RegistrationOp::Deregister)?;
         self.api
-            .deregister_instance(&req.gear_name, &req.instance_id)
+            .deregister_instance(
+                &req.gear_name,
+                &req.instance_id,
+                required_lease(req.lease.as_ref())?,
+            )
             .await
             .map_err(|e| lookup_status(&e))?;
 
@@ -386,12 +474,44 @@ impl DirectoryService for DirectoryServiceImpl {
         // (`DirectoryNotFound`), so the worker re-registers after one heartbeat.
         let reported = proto_reported_to_domain(req.reported_state);
         self.api
-            .heartbeat(&req.gear_name, &req.instance_id, reported)
+            .heartbeat(
+                &req.gear_name,
+                &req.instance_id,
+                required_lease(req.lease.as_ref())?,
+                reported,
+            )
             .await
             .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(()))
     }
+}
+
+fn parse_session_id(value: &str) -> Result<uuid::Uuid, Status> {
+    uuid::Uuid::parse_str(value)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| Status::invalid_argument("missing or invalid registration session"))
+}
+
+fn parse_lease(lease: &ProtoRegistrationLease) -> Result<RegistrationLease, Status> {
+    if lease.generation == 0 {
+        return Err(Status::invalid_argument(
+            "registration generation must be nonzero",
+        ));
+    }
+    Ok(RegistrationLease {
+        session_id: parse_session_id(&lease.session_id)?,
+        generation: lease.generation,
+        lease_id: uuid::Uuid::parse_str(&lease.lease_id)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| Status::invalid_argument("missing or invalid lease ID"))?,
+    })
+}
+
+fn required_lease(lease: Option<&ProtoRegistrationLease>) -> Result<RegistrationLease, Status> {
+    parse_lease(lease.ok_or_else(|| Status::invalid_argument("registration lease is required"))?)
 }
 
 /// Map the proto `reported_state` (an `optional ReportedState` carried as
@@ -408,8 +528,25 @@ fn proto_reported_to_domain(reported: Option<i32>) -> Option<ReportedState> {
 }
 
 /// Convert a domain [`ServiceInstanceInfo`] into the proto `InstanceInfo`.
+fn route_valid_for_ms(cutoff: Option<std::time::Instant>) -> Option<u64> {
+    cutoff.map(|cutoff| {
+        u64::try_from(
+            cutoff
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or_default()
+    })
+}
+
 fn domain_instance_to_proto(i: ServiceInstanceInfo) -> InstanceInfo {
+    let cutoff = i
+        .rest_endpoint
+        .as_ref()
+        .or(i.endpoint.as_ref())
+        .and_then(|endpoint| endpoint.route_valid_until);
     InstanceInfo {
+        route_valid_for_ms: route_valid_for_ms(cutoff),
         gear_name: i.gear,
         instance_id: i.instance_id,
         endpoint_uri: i.endpoint.map(|ep| ep.uri).unwrap_or_default(),
@@ -586,12 +723,18 @@ fn validate_identity(gear_name: &str, instance_id: &str) -> Result<(), Status> {
 /// `grpc-hub`'s `InternalAuthGrpcLayer`; the registration RPCs additionally
 /// *authorize* the authenticated peer against the gear it claims (see
 /// [`RegistrationPolicy`] / [`registration_authorized`]).
+#[cfg(test)]
 pub fn make_directory_service(
     api: Arc<dyn DirectoryClient>,
     policy: RegistrationPolicy,
 ) -> DirectoryServiceServer<DirectoryServiceImpl> {
     DirectoryServiceServer::new(DirectoryServiceImpl::new(api).with_policy(policy))
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "server_exclusions_tests.rs"]
+mod exclusions_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -669,11 +812,55 @@ mod tests {
 
     fn register_req(gear: &str) -> RegisterInstanceRequest {
         RegisterInstanceRequest {
+            session_id: Uuid::now_v7().to_string(),
             gear_name: gear.to_owned(),
             instance_id: Uuid::new_v4().to_string(),
             rest_endpoint_uri: Some(format!("http://{gear}:8080")),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn registration_mutations_require_the_issued_lease() {
+        let svc = service();
+        let req = register_req("lease-worker");
+        let gear_name = req.gear_name.clone();
+        let instance_id = req.instance_id.clone();
+        let registered = svc
+            .register_instance(Request::new(req))
+            .await
+            .unwrap()
+            .into_inner();
+        let error = svc
+            .heartbeat(Request::new(HeartbeatRequest {
+                gear_name: gear_name.clone(),
+                instance_id: instance_id.clone(),
+                lease: None,
+                reported_state: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let error = svc
+            .deregister_instance(Request::new(DeregisterInstanceRequest {
+                gear_name: gear_name.clone(),
+                instance_id: instance_id.clone(),
+                lease: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let mut lease = registered.lease.unwrap();
+        lease.generation += 1;
+        let error = svc
+            .deregister_instance(Request::new(DeregisterInstanceRequest {
+                gear_name,
+                instance_id,
+                lease: Some(lease),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::AlreadyExists);
     }
 
     #[tokio::test]
@@ -686,6 +873,7 @@ mod tests {
             .collect();
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 labels: many,
@@ -700,6 +888,7 @@ mod tests {
             [("shard".to_owned(), "x".repeat(MAX_LABEL_VALUE_LEN + 1))].into();
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 labels: long,
@@ -716,6 +905,7 @@ mod tests {
         )]
         .into();
         svc.register_instance(Request::new(RegisterInstanceRequest {
+            session_id: Uuid::now_v7().to_string(),
             gear_name: "billing".to_owned(),
             instance_id: Uuid::new_v4().to_string(),
             labels: at_limit,
@@ -732,6 +922,7 @@ mod tests {
         // Control/whitespace character in a gRPC endpoint URI.
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 grpc_services: vec![GrpcServiceEndpoint {
@@ -747,6 +938,7 @@ mod tests {
         // Empty REST endpoint URI.
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 rest_endpoint_uri: Some(String::new()),
@@ -842,6 +1034,7 @@ mod tests {
         let svc = service();
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 rest_endpoint_uri: Some("ftp://billing:21".to_owned()),
@@ -875,6 +1068,7 @@ mod tests {
         let svc = service();
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 rest_endpoint_uri: Some("http://billing:8080".to_owned()),
@@ -890,6 +1084,7 @@ mod tests {
     async fn list_all_instances_omits_labels() {
         let svc = service();
         svc.register_instance(Request::new(RegisterInstanceRequest {
+            session_id: Uuid::now_v7().to_string(),
             gear_name: "billing".to_owned(),
             instance_id: Uuid::new_v4().to_string(),
             rest_endpoint_uri: Some("http://billing:8080".to_owned()),
@@ -918,6 +1113,7 @@ mod tests {
 
         // Register a gear with a REST endpoint and an OpenAPI spec hash.
         svc.register_instance(Request::new(RegisterInstanceRequest {
+            session_id: Uuid::now_v7().to_string(),
             gear_name: "billing".to_owned(),
             instance_id: Uuid::new_v4().to_string(),
             grpc_services: vec![GrpcServiceEndpoint {
@@ -936,6 +1132,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -969,6 +1166,7 @@ mod tests {
         let status = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "missing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1041,6 +1239,7 @@ mod tests {
 
         for (gear, port) in [("billing", 8080u16), ("catalog", 8081u16)] {
             svc.register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: gear.to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 grpc_services: vec![],
@@ -1287,14 +1486,18 @@ mod tests {
         let svc = service();
         let instance_id = Uuid::new_v4().to_string();
 
-        svc.register_instance(Request::new(RegisterInstanceRequest {
-            gear_name: "billing".to_owned(),
-            instance_id: instance_id.clone(),
-            rest_endpoint_uri: Some("http://billing:8080".to_owned()),
-            ..Default::default()
-        }))
-        .await
-        .unwrap();
+        let lease = svc
+            .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
+                gear_name: "billing".to_owned(),
+                instance_id: instance_id.clone(),
+                rest_endpoint_uri: Some("http://billing:8080".to_owned()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .lease;
 
         let state_of = |svc: &DirectoryServiceImpl| {
             let svc = svc.clone();
@@ -1318,6 +1521,7 @@ mod tests {
         );
 
         svc.heartbeat(Request::new(HeartbeatRequest {
+            lease: lease.clone(),
             gear_name: "billing".to_owned(),
             instance_id,
             reported_state: None,
@@ -1339,6 +1543,7 @@ mod tests {
         // Non-UUID instance_id.
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: "not-a-uuid".to_owned(),
                 ..Default::default()
@@ -1350,6 +1555,7 @@ mod tests {
         // Empty gear name.
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: String::new(),
                 instance_id: Uuid::new_v4().to_string(),
                 ..Default::default()
@@ -1366,6 +1572,7 @@ mod tests {
         // reflected into the returned Status).
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 labels: [("shard".to_owned(), "1\r\n2".to_owned())].into(),
@@ -1385,6 +1592,7 @@ mod tests {
         let svc = service();
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "bad\r\nname".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 ..Default::default()
@@ -1403,6 +1611,7 @@ mod tests {
         let svc = service();
         let err = svc
             .register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 grpc_services: vec![GrpcServiceEndpoint {
@@ -1430,6 +1639,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "bad\r\nname".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1439,6 +1649,7 @@ mod tests {
         let grpc = svc
             .resolve_grpc_service(Request::new(ResolveGrpcServiceRequest {
                 service_name: "bad\r\nservice".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1463,6 +1674,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1502,6 +1714,7 @@ mod tests {
         // Two instances of the same gear on different shards, both with specs.
         for shard in ["1", "2"] {
             svc.register_instance(Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "ingest".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 version: "1.0.0".to_owned(),
@@ -1714,6 +1927,7 @@ mod tests {
         // run against a live entry rather than an empty directory.
         svc.register_instance(with_identity(
             Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "billing".to_owned(),
                 instance_id: owner_instance.clone(),
                 rest_endpoint_uri: Some(owner_endpoint.to_owned()),
@@ -1728,6 +1942,7 @@ mod tests {
         let reg = svc
             .register_instance(with_identity(
                 Request::new(RegisterInstanceRequest {
+                    session_id: Uuid::now_v7().to_string(),
                     gear_name: "billing".to_owned(),
                     instance_id: owner_instance.clone(),
                     rest_endpoint_uri: Some("http://attacker:8080".to_owned()),
@@ -1746,6 +1961,7 @@ mod tests {
         let dereg = svc
             .deregister_instance(with_identity(
                 Request::new(DeregisterInstanceRequest {
+                    lease: None,
                     gear_name: "billing".to_owned(),
                     instance_id: owner_instance.clone(),
                 }),
@@ -1758,6 +1974,7 @@ mod tests {
         let hb = svc
             .heartbeat(with_identity(
                 Request::new(HeartbeatRequest {
+                    lease: None,
                     gear_name: "billing".to_owned(),
                     instance_id: owner_instance.clone(),
                     reported_state: None,
@@ -1810,6 +2027,7 @@ mod tests {
         let err = svc
             .register_instance(with_identity(
                 Request::new(RegisterInstanceRequest {
+                    session_id: Uuid::now_v7().to_string(),
                     gear_name: "billing".to_owned(),
                     instance_id: Uuid::new_v4().to_string(),
                     rest_endpoint_uri: Some("http://attacker:8080".to_owned()),
@@ -1825,6 +2043,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1843,20 +2062,25 @@ mod tests {
         let svc = service();
         let instance_id = Uuid::new_v4().to_string();
 
-        svc.register_instance(with_identity(
-            Request::new(RegisterInstanceRequest {
-                gear_name: "billing".to_owned(),
-                instance_id: instance_id.clone(),
-                rest_endpoint_uri: Some("http://billing:8080".to_owned()),
-                ..Default::default()
-            }),
-            sa_identity("billing"),
-        ))
-        .await
-        .expect("own-gear register must be allowed");
+        let lease = svc
+            .register_instance(with_identity(
+                Request::new(RegisterInstanceRequest {
+                    session_id: Uuid::now_v7().to_string(),
+                    gear_name: "billing".to_owned(),
+                    instance_id: instance_id.clone(),
+                    rest_endpoint_uri: Some("http://billing:8080".to_owned()),
+                    ..Default::default()
+                }),
+                sa_identity("billing"),
+            ))
+            .await
+            .expect("own-gear register must be allowed")
+            .into_inner()
+            .lease;
 
         svc.heartbeat(with_identity(
             Request::new(HeartbeatRequest {
+                lease: lease.clone(),
                 gear_name: "billing".to_owned(),
                 instance_id: instance_id.clone(),
                 reported_state: None,
@@ -1868,6 +2092,7 @@ mod tests {
 
         svc.deregister_instance(with_identity(
             Request::new(DeregisterInstanceRequest {
+                lease,
                 gear_name: "billing".to_owned(),
                 instance_id,
             }),
@@ -1880,6 +2105,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1893,20 +2119,25 @@ mod tests {
         let svc = service_with_registrars(&["flight-control"]);
         let instance_id = Uuid::new_v4().to_string();
 
-        svc.register_instance(with_identity(
-            Request::new(RegisterInstanceRequest {
-                gear_name: "billing".to_owned(),
-                instance_id: instance_id.clone(),
-                rest_endpoint_uri: Some("http://billing:8080".to_owned()),
-                ..Default::default()
-            }),
-            sa_identity("flight-control"),
-        ))
-        .await
-        .expect("a trusted registrar may register any gear");
+        let lease = svc
+            .register_instance(with_identity(
+                Request::new(RegisterInstanceRequest {
+                    session_id: Uuid::now_v7().to_string(),
+                    gear_name: "billing".to_owned(),
+                    instance_id: instance_id.clone(),
+                    rest_endpoint_uri: Some("http://billing:8080".to_owned()),
+                    ..Default::default()
+                }),
+                sa_identity("flight-control"),
+            ))
+            .await
+            .expect("a trusted registrar may register any gear")
+            .into_inner()
+            .lease;
 
         svc.heartbeat(with_identity(
             Request::new(HeartbeatRequest {
+                lease: lease.clone(),
                 gear_name: "billing".to_owned(),
                 instance_id: instance_id.clone(),
                 reported_state: None,
@@ -1918,6 +2149,7 @@ mod tests {
 
         svc.deregister_instance(with_identity(
             Request::new(DeregisterInstanceRequest {
+                lease,
                 gear_name: "billing".to_owned(),
                 instance_id,
             }),
@@ -1947,6 +2179,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -2048,6 +2281,7 @@ mod tests {
         // authz-resolver claims its service name first (unowned -> allowed).
         svc.register_instance(with_identity(
             Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "authz-resolver".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 grpc_services: grpc("cf.authz.v1.AuthzService", "http://authz-resolver:9000"),
@@ -2064,6 +2298,7 @@ mod tests {
         let err = svc
             .register_instance(with_identity(
                 Request::new(RegisterInstanceRequest {
+                    session_id: Uuid::now_v7().to_string(),
                     gear_name: "evil".to_owned(),
                     instance_id: Uuid::new_v4().to_string(),
                     grpc_services: grpc("cf.authz.v1.AuthzService", "http://evil:9000"),
@@ -2087,6 +2322,7 @@ mod tests {
         // The owning gear may register another instance under the same name.
         svc.register_instance(with_identity(
             Request::new(RegisterInstanceRequest {
+                session_id: Uuid::now_v7().to_string(),
                 gear_name: "authz-resolver".to_owned(),
                 instance_id: Uuid::new_v4().to_string(),
                 grpc_services: grpc("cf.authz.v1.AuthzService", "http://authz-resolver-2:9000"),

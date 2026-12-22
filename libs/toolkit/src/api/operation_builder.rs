@@ -16,7 +16,7 @@ use crate::api::api_dto;
 use axum::{Router, handler::Handler, routing::MethodRouter};
 use http::Method;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::time::Duration;
 use toolkit_canonical_errors::problem;
@@ -325,16 +325,21 @@ pub enum ResponseSchema {
     Ref { schema_name: String },
     /// Inline array whose items `$ref` the named item component.
     Array { items_schema_name: String },
+    /// Inline `{type: null}`: the body is the JSON literal `null`, which is
+    /// what a handler returning `Json(())` writes.
+    Null,
 }
 
 impl ResponseSchema {
     /// The component name this response ultimately references: the type itself
-    /// for [`Self::Ref`], the item type for [`Self::Array`].
+    /// for [`Self::Ref`], the item type for [`Self::Array`], none for
+    /// [`Self::Null`].
     #[must_use]
-    pub fn schema_name(&self) -> &str {
+    pub fn schema_name(&self) -> Option<&str> {
         match self {
-            Self::Ref { schema_name } => schema_name,
-            Self::Array { items_schema_name } => items_schema_name,
+            Self::Ref { schema_name } => Some(schema_name),
+            Self::Array { items_schema_name } => Some(items_schema_name),
+            Self::Null => None,
         }
     }
 }
@@ -399,7 +404,7 @@ impl ResponseSpec {
     /// For an array response this is the **item** component, not the array.
     #[must_use]
     pub fn schema_name(&self) -> Option<&str> {
-        self.schema.as_ref().map(ResponseSchema::schema_name)
+        self.schema.as_ref().and_then(ResponseSchema::schema_name)
     }
 }
 
@@ -516,6 +521,8 @@ pub struct OperationSpec {
     pub license_requirement: Option<LicenseReqSpec>,
     /// Per-route request deadline; see [`RouteTimeout`]. `Inherit` by default.
     pub request_timeout: RouteTimeout,
+    /// Transport limit for this operation. `None` inherits the gateway default.
+    pub max_request_body: Option<usize>,
 }
 
 impl OperationSpec {
@@ -802,6 +809,7 @@ impl<S> OperationBuilder<Missing, Missing, S, AuthNotSet> {
                 vendor_extensions: VendorExtensions::default(),
                 license_requirement: None,
                 request_timeout: RouteTimeout::Inherit,
+                max_request_body: None,
             },
             method_router: (), // no router in Missing state
             _has_handler: PhantomData,
@@ -885,6 +893,24 @@ where
     /// deadline would truncate.
     pub fn no_request_timeout(mut self) -> Self {
         self.spec.request_timeout = RouteTimeout::Disabled;
+        self
+    }
+
+    /// Set the transport body limit in bytes for this method and path on the
+    /// in-process API gateway. A limit above `defaults.body_limit_bytes` takes
+    /// effect only up to `defaults.max_body_limit_bytes`, which the operator sets.
+    /// Out-of-process gears ignore it: only `oop_http.request_limits`, if
+    /// configured, limits their request bodies.
+    ///
+    /// A handler that reads the body with `Json`, `Bytes` or `Multipart` must
+    /// also raise the extractor limit with [`Self::body_limit`], or it still
+    /// answers 413 at the gateway default. A handler that streams the body
+    /// needs only this limit. This method does not add the 413 response to the
+    /// `OpenAPI` document: call [`Self::error_413`], which [`Self::body_limit`]
+    /// already does. For a long upload, also set [`Self::request_timeout`] or
+    /// [`Self::no_request_timeout`].
+    pub fn max_request_body(mut self, bytes: usize) -> Self {
+        self.spec.max_request_body = Some(bytes);
         self
     }
 
@@ -1593,6 +1619,35 @@ where
         }
     }
 
+    /// Add a JSON response whose body is the literal `null` (transitions from
+    /// Missing to Present).
+    ///
+    /// Use it for a handler that returns `Json(())`: the response has a body,
+    /// so [`Self::no_content_response`] does not describe it, and the
+    /// free-form object of [`Self::json_response`] excludes `null`.
+    pub fn json_null_response(
+        mut self,
+        status: http::StatusCode,
+        description: impl Into<String>,
+    ) -> OperationBuilder<H, Present, S, A, L> {
+        self.spec.responses.push(ResponseSpec {
+            status: status.as_u16(),
+            content_type: "application/json",
+            description: description.into(),
+            schema: Some(ResponseSchema::Null),
+            headers: Vec::new(),
+        });
+        OperationBuilder {
+            spec: self.spec,
+            method_router: self.method_router,
+            _has_handler: self._has_handler,
+            _has_response: PhantomData::<Present>,
+            _state: self._state,
+            _auth_state: self._auth_state,
+            _license_state: self._license_state,
+        }
+    }
+
     /// Add a JSON response with a registered schema (transitions from Missing to Present).
     pub fn json_response_with_schema<T>(
         mut self,
@@ -1881,6 +1936,22 @@ where
             content_type: "",
             description: description.into(),
             schema: None,
+            headers: Vec::new(),
+        });
+        self
+    }
+
+    /// Add a JSON response whose body is the literal `null` (additional).
+    pub fn json_null_response(
+        mut self,
+        status: http::StatusCode,
+        description: impl Into<String>,
+    ) -> Self {
+        self.spec.upsert_response(ResponseSpec {
+            status: status.as_u16(),
+            content_type: "application/json",
+            description: description.into(),
+            schema: Some(ResponseSchema::Null),
             headers: Vec::new(),
         });
         self
@@ -2300,14 +2371,40 @@ where
     /// Limit the request body of this route to `bytes` and document `413`.
     ///
     /// Applies [`axum::extract::DefaultBodyLimit`] to this route only, which
-    /// overrides the gateway-wide body limit for body extractors such as
-    /// `Json`; an over-limit body is rejected with `413 Payload Too Large`.
-    /// Call it after the handler is set.
+    /// sets the extractor limit for `Json`, `Bytes`, and `Multipart`. An
+    /// extractor that exceeds this limit returns HTTP 413. The transport limit
+    /// is configured separately via [`Self::max_request_body`], and the smaller
+    /// of the two applies.
+    /// Call this method after setting the handler.
     pub fn body_limit(mut self, bytes: usize, registry: &dyn OpenApiRegistry) -> Self {
         self.method_router = self
             .method_router
             .layer(axum::extract::DefaultBodyLimit::max(bytes));
         self.error_413(registry)
+    }
+
+    /// Generated `#[toolkit::rest_contract]` routes apply [`Self::body_limit`]
+    /// and document [`RestRouteOptions::problem_status`] responses using
+    /// the shared `Problem` schema.
+    pub fn route_options(
+        self,
+        operation: &str,
+        options: &RestRouteOptions,
+        registry: &dyn OpenApiRegistry,
+    ) -> Self {
+        let builder = match options.body_limit_for(operation) {
+            Some(bytes) => self.body_limit(bytes, registry),
+            None => self,
+        };
+        options
+            .problem_statuses_for(operation)
+            .fold(builder, |builder, status| {
+                builder.problem_response(
+                    registry,
+                    status,
+                    status.canonical_reason().unwrap_or("Error"),
+                )
+            })
     }
 }
 
@@ -2320,6 +2417,7 @@ where
 #[derive(Debug, Clone, Default)]
 pub struct RestRouteOptions {
     body_limits: BTreeMap<String, usize>,
+    problem_statuses: BTreeMap<String, BTreeSet<u16>>,
 }
 
 impl RestRouteOptions {
@@ -2337,16 +2435,45 @@ impl RestRouteOptions {
         self.body_limits.get(operation).copied()
     }
 
+    /// Document an extra `4xx` or `5xx` `application/problem+json` response
+    /// beyond [`OperationBuilder::standard_errors`]. Repeated statuses appear
+    /// once. This affects documentation only.
+    #[must_use]
+    pub fn problem_status(mut self, operation: &str, status: http::StatusCode) -> Self {
+        self.problem_statuses
+            .entry(operation.to_owned())
+            .or_default()
+            .insert(status.as_u16());
+        self
+    }
+
+    /// The extra Problem statuses configured for `operation`, ascending.
+    pub fn problem_statuses_for(
+        &self,
+        operation: &str,
+    ) -> impl Iterator<Item = http::StatusCode> + '_ {
+        self.problem_statuses
+            .get(operation)
+            .into_iter()
+            .flatten()
+            .filter_map(|status| http::StatusCode::from_u16(*status).ok())
+    }
+
     /// Check that every configured operation is in `known`: a typo would
-    /// otherwise silently leave a route without its limit.
+    /// otherwise silently leave a route without its limit or its documented
+    /// statuses.
     ///
     /// # Errors
     ///
     /// [`UnknownOperations`] naming every configured operation not in `known`.
     pub fn check_operations(&self, known: &[&str]) -> Result<(), UnknownOperations> {
-        let unknown: Vec<String> = self
+        let configured: BTreeSet<&String> = self
             .body_limits
             .keys()
+            .chain(self.problem_statuses.keys())
+            .collect();
+        let unknown: Vec<String> = configured
+            .into_iter()
             .filter(|op| !known.contains(&op.as_str()))
             .cloned()
             .collect();

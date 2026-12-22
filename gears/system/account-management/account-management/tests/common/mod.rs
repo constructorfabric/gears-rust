@@ -1238,6 +1238,7 @@ impl IdpPluginClient for FakeIdpPlugin {
                             true,
                             p.scopes.clone(),
                         )
+                        .with_subject_id(fake_subject_id(&p.client_id))
                     })
                     .collect()
             })
@@ -1259,8 +1260,12 @@ fn fake_credentials(client_id: &str) -> IdpServiceAccountCredentials {
         client_id.to_owned(),
         secrecy::SecretString::from(FAKE_CLIENT_SECRET.to_owned()),
         "https://idp.test/realms/test/protocol/openid-connect/token".to_owned(),
-        Uuid::new_v5(&Uuid::NAMESPACE_DNS, client_id.as_bytes()),
+        fake_subject_id(client_id),
     )
+}
+
+fn fake_subject_id(client_id: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, client_id.as_bytes())
 }
 
 /// Shared `Arc<dyn IdpPluginClient>` handle for the test router.

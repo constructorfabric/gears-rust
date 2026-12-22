@@ -1,5 +1,5 @@
 use toolkit_auth::TokenError;
-use toolkit_security::SecurityContext;
+use toolkit_security::{AuthNError, SecurityContext};
 use uuid::{Uuid, uuid};
 
 use super::{SignInFailure, TokenIssuer, WorkerIdentityError, WorkerSignIn};
@@ -74,6 +74,17 @@ fn an_unreadable_ca_file_is_named_without_its_content() {
             assert!(!text.contains(secret_bytes), "{text}");
         }
     }
+}
+
+#[test]
+fn resolver_failures_are_distinct_from_rejected_tokens_and_drop_peer_text() {
+    let kinds = [
+        AuthNError::InvalidToken,
+        AuthNError::Unavailable,
+        AuthNError::Other("private detail".to_owned()),
+    ]
+    .map(|error| SignInFailure::from(error).to_string());
+    assert_eq!(kinds, ["not-accepted", "authn-unavailable", "authn-failed"]);
 }
 
 #[test]

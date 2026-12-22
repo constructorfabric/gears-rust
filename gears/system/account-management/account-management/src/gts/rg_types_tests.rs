@@ -17,9 +17,9 @@ use account_management_sdk::gts::{USER_GROUP_RG_TYPE_CODE, USER_RESOURCE_TYPE};
 
 use super::USER_MEMBERSHIP_SCHEMA;
 
-const RG_BASE: &str = toolkit_gts::gts_id!("cf.core.rg.group.v1~");
+const RG_BASE: &str = toolkit_gts::gts_id!("cf.core.rg.group.v2~");
 const DERIVED_USER_GROUP: &str = toolkit_gts::gts_id!(
-    "cf.core.rg.group.v1~cf.core.am.user_group.v1~cf.test.am.custom_group.v1~"
+    "cf.core.rg.group.v2~cf.core.am.user_group.v1~cf.test.am.custom_group.v1~"
 );
 const DERIVED_USER: &str = toolkit_gts::gts_id!("cf.core.am.user.v1~cf.test.am.custom_user.v1~");
 

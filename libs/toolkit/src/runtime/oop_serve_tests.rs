@@ -304,15 +304,37 @@ impl DirectoryClient for E2eDirectory {
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, i: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        i: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = i.session_id;
         self.registrations.lock().unwrap().push(i);
-        Ok(())
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
-    async fn deregister_instance(&self, _g: &str, _i: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        _g: &str,
+        _i: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.deregistered.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn send_heartbeat(&self, _g: &str, _i: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _g: &str,
+        _i: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -372,6 +394,7 @@ async fn e2e_startup_readiness_transition_and_graceful_shutdown() {
         version: Some("1.0.0".to_owned()),
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -467,6 +490,7 @@ async fn attach_forwards_configured_labels_to_directory_registration() {
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -530,6 +554,7 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
         version: None,
         advertise_uri: "http://127.0.0.1:0".to_owned(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -568,6 +593,66 @@ async fn ephemeral_listen_port_updates_advertise_uri() {
     assert!(result.is_ok(), "server shutdown should succeed: {result:?}");
 }
 
+/// A caller-bound listener is served as is, with no bind in between. An
+/// advertised port equal to the requested one is rewritten to the listener's;
+/// any other (a load balancer's) is kept.
+#[tokio::test]
+async fn a_caller_bound_listener_is_served() {
+    for (requested, advertised, expected) in [
+        ("127.0.0.1:0", "http://127.0.0.1:0", None),
+        (
+            "127.0.0.1:0",
+            "http://lb.example:8443",
+            Some("http://lb.example:8443"),
+        ),
+    ] {
+        let readiness = readiness(Vec::<String>::new());
+        let cancel = CancellationToken::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let held = listener.local_addr().expect("an address");
+        let options = OopServeOptions::new(
+            "held-gear".to_owned(),
+            "i-1".to_owned(),
+            advertised.to_owned(),
+            requested.parse().unwrap(),
+            Arc::new(E2eDirectory::default()),
+        )
+        .with_listener(listener);
+
+        let server = super::OopHttpServer::start(readiness, options, cancel.clone())
+            .await
+            .expect("server should serve the held listener");
+
+        assert_eq!(server.options().listen_addr, held);
+        let expected = expected.map_or_else(|| format!("http://{held}/"), str::to_owned);
+        assert_eq!(
+            url::Url::parse(&server.options().advertise_uri).unwrap(),
+            url::Url::parse(&expected).unwrap(),
+            "{advertised}"
+        );
+        let mut stream = tokio::net::TcpStream::connect(held)
+            .await
+            .expect("the held port answers");
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("a request");
+        let mut response = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+            .await
+            .expect("a response");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), server.join())
+            .await
+            .expect("server should shut down promptly after cancel");
+        assert!(result.is_ok(), "server shutdown should succeed: {result:?}");
+    }
+}
+
 #[tokio::test]
 async fn user_advertise_uri_is_not_overwritten_by_ephemeral_bind_port() {
     let readiness = readiness(Vec::<String>::new());
@@ -579,6 +664,7 @@ async fn user_advertise_uri_is_not_overwritten_by_ephemeral_bind_port() {
         version: None,
         advertise_uri: "http://load-balancer.example.com:8080".to_owned(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -629,6 +715,7 @@ async fn gear_handler_receives_connect_info_through_fallback() {
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -1314,6 +1401,52 @@ async fn an_installed_tenant_authenticator_wins_over_auth_disabled() {
     );
 }
 
+/// Out of process a route's declared body limit is not applied, so start-up says so for
+/// that route only.
+#[test]
+#[tracing_test::traced_test]
+fn a_declared_route_body_limit_is_reported_out_of_process() {
+    use crate::api::{OpenApiRegistryImpl, OperationBuilder};
+
+    async fn ok() -> &'static str {
+        "ok"
+    }
+
+    let registry = OpenApiRegistryImpl::new();
+    let router: Router = OperationBuilder::post("/axis/v1/upload")
+        .operation_id("axis.upload")
+        .authenticated()
+        .no_license_required()
+        .max_request_body(4096)
+        .handler(ok)
+        .text_response(StatusCode::OK, "OK", "text/plain")
+        .register(Router::new(), &registry);
+    let _router = OperationBuilder::post("/axis/v1/plain")
+        .operation_id("axis.plain")
+        .authenticated()
+        .no_license_required()
+        .handler(ok)
+        .text_response(StatusCode::OK, "OK", "text/plain")
+        .register(router, &registry);
+
+    let _policy = OopRoutePolicy::from_specs(registry.operation_specs.iter());
+
+    logs_assert(|lines: &[&str]| {
+        let warned: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("route body limit is not applied out of process"))
+            .collect();
+        match warned.as_slice() {
+            [line] if line.contains("/axis/v1/upload") && line.contains("declared_bytes=4096") => {
+                Ok(())
+            }
+            other => Err(format!(
+                "one warning for /axis/v1/upload expected, got {other:?}"
+            )),
+        }
+    });
+}
+
 /// A worker refuses to start serving tenant operations it cannot check, and says why.
 /// Platform operations without an internal authenticator start: each request fails
 /// closed (`platform_routes_fail_closed_without_an_authenticator`).
@@ -1452,6 +1585,54 @@ fn request_limits_require_positive_bytes_and_duration() {
         (minimal.body_limit_bytes(), minimal.request_timeout()),
         (1, Duration::from_nanos(1))
     );
+}
+
+#[test]
+fn request_limits_from_parts_fills_missing_parts_from_the_defaults() {
+    use crate::runtime::{OopRequestLimits, OopRequestLimitsError};
+
+    let default = OopRequestLimits::default();
+    assert_eq!(
+        (default.body_limit_bytes(), default.request_timeout()),
+        (16 * 1024 * 1024, Duration::from_secs(30))
+    );
+    assert_eq!(OopRequestLimits::from_parts(None, None), Ok(default));
+    let secs = Duration::from_secs(5);
+    let body = OopRequestLimits::from_parts(Some(7), None).unwrap();
+    assert_eq!(
+        (body.body_limit_bytes(), body.request_timeout()),
+        (7, default.request_timeout())
+    );
+    let time = OopRequestLimits::from_parts(None, Some(secs)).unwrap();
+    assert_eq!(
+        (time.body_limit_bytes(), time.request_timeout()),
+        (default.body_limit_bytes(), secs)
+    );
+    assert_eq!(
+        OopRequestLimits::from_parts(Some(0), None),
+        Err(OopRequestLimitsError::BodyLimitZero)
+    );
+    assert_eq!(
+        OopRequestLimits::from_parts(None, Some(Duration::ZERO)),
+        Err(OopRequestLimitsError::RequestTimeoutZero)
+    );
+}
+
+#[test]
+fn request_limits_deserialize_from_a_map_only() {
+    use crate::runtime::OopRequestLimits;
+
+    let parse = serde_json::from_value::<OopRequestLimits>;
+    assert_eq!(
+        parse(serde_json::json!({"body_limit_bytes":7})).unwrap(),
+        OopRequestLimits::from_parts(Some(7), None).unwrap()
+    );
+    for sequence in [serde_json::json!([]), serde_json::json!([7, "5s"])] {
+        assert_eq!(
+            parse(sequence).unwrap_err().to_string(),
+            "invalid type: sequence, expected a map with optional `body_limit_bytes` and `request_timeout`"
+        );
+    }
 }
 
 mod request_limits {
@@ -1737,46 +1918,195 @@ mod request_limits {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn omitted_limits_preserve_existing_body_and_wait_behavior() {
-        const DEFAULT: usize = 2 * 1024 * 1024;
+    async fn default_limits_apply_when_nothing_is_configured() {
+        use crate::runtime::{DEFAULT_OOP_BODY_LIMIT_BYTES, DEFAULT_OOP_REQUEST_TIMEOUT};
+
         let options = options();
-        assert_eq!(options.request_limits, None);
+        assert_eq!(options.request_limits, Some(OopRequestLimits::default()));
+        assert_eq!(DEFAULT_OOP_BODY_LIMIT_BYTES, 16 * 1024 * 1024);
+        assert_eq!(DEFAULT_OOP_REQUEST_TIMEOUT, Duration::from_secs(30));
+
         let calls = Arc::new(AtomicUsize::new(0));
         let router = upload_app(Arc::clone(&calls), &options);
-        let oversize = upload(Bytes::from(vec![b'x'; DEFAULT + 1]), true);
-        assert_eq!(
-            problem(send(router.clone(), oversize).await).await,
-            (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "application/problem+json".parse().unwrap(),
-                json!({
-                    "type":"about:blank", "title":"Payload Too Large", "status":413,
-                    "detail":"Payload Too Large", "instance":"/upload", "trace_id":TRACE_ID,
-                    "context":{}
-                })
-            )
-        );
+        // Declared and chunked bodies one byte over the cap are refused before the handler.
+        for declared in [true, false] {
+            let oversize = upload(
+                Bytes::from(vec![b'x'; DEFAULT_OOP_BODY_LIMIT_BYTES + 1]),
+                declared,
+            );
+            let (status, content_type, body) = problem(send(router.clone(), oversize).await).await;
+            assert_eq!(
+                (status, content_type, body["status"].clone()),
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "application/problem+json".parse().unwrap(),
+                    json!(413)
+                ),
+                "declared={declared}"
+            );
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let exact = Bytes::from(vec![b'x'; DEFAULT]);
+        let exact = Bytes::from(vec![b'x'; DEFAULT_OOP_BODY_LIMIT_BYTES]);
         assert_eq!(
             read(send(router, upload(exact.clone(), true)).await).await,
             (StatusCode::OK, exact)
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+        let guard = drain();
+        let held = Arc::new(HeldRequest::default());
+        let mut pending =
+            Box::pin(slow_app(&held, guard.clone(), &options).oneshot(slow_request()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        bounded(held.entered.notified()).await;
+        advance(
+            DEFAULT_OOP_REQUEST_TIMEOUT
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        )
+        .await;
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        advance(Duration::from_millis(1)).await;
+        let response = timeout(BOUND, pending)
+            .await
+            .expect("default deadline")
+            .unwrap();
+        let (status, content_type, body) = problem(response).await;
+        assert_eq!(
+            (
+                status,
+                content_type,
+                body["title"].clone(),
+                body["detail"].clone()
+            ),
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "application/problem+json".parse().unwrap(),
+                json!("Deadline Exceeded"),
+                json!("Request exceeded 30s timeout")
+            )
+        );
+        assert_eq!(
+            (guard.in_flight(), held.dropped.load(Ordering::SeqCst)),
+            (0, true)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_limits_remove_the_body_cap_and_the_global_deadline() {
+        use crate::runtime::{DEFAULT_OOP_BODY_LIMIT_BYTES, DEFAULT_OOP_REQUEST_TIMEOUT};
+
+        let options = options().without_request_limits();
+        assert_eq!(options.request_limits, None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = upload_app(Arc::clone(&calls), &options);
+        // Above both the default cap and Axum's 2 MiB extractor default.
+        for declared in [true, false] {
+            let big = Bytes::from(vec![b'x'; DEFAULT_OOP_BODY_LIMIT_BYTES + 1]);
+            assert_eq!(
+                read(send(router.clone(), upload(big.clone(), declared)).await).await,
+                (StatusCode::OK, big),
+                "declared={declared}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let held = Arc::new(HeldRequest::default());
+        let mut pending = Box::pin(slow_app(&held, drain(), &options).oneshot(slow_request()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        bounded(held.entered.notified()).await;
+        advance(DEFAULT_OOP_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        held.release.notify_one();
+        assert_eq!(
+            read(bounded(pending).await.unwrap()).await,
+            (StatusCode::OK, Bytes::from_static(b"released")),
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_limits_keep_body_caps_declared_by_operations() {
+        use crate::api::{OpenApiRegistryImpl, OperationBuilder};
+
+        const ROUTE_CAP: usize = 4;
+        let options = options().without_request_limits();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = OpenApiRegistryImpl::new();
+        let seen = Arc::clone(&calls);
+        let gear = OperationBuilder::post("/upload")
+            .anonymous()
+            .handler(move |body: Bytes| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    body
+                }
+            })
+            .text_response(StatusCode::OK, "OK", "text/plain")
+            .body_limit(ROUTE_CAP, &registry)
+            .register(Router::new(), &registry);
+        let policy = OopRoutePolicy::from_specs(registry.operation_specs.iter());
+        let router = layer_gear_router(gear, policy, options.tenant_plane(), drain(), &options);
+
+        for declared in [true, false] {
+            calls.store(0, Ordering::SeqCst);
+            let oversize = upload(Bytes::from(vec![b'x'; ROUTE_CAP + 1]), declared);
+            let (status, _) = read(send(router.clone(), oversize).await).await;
+            assert_eq!(
+                (status, calls.load(Ordering::SeqCst)),
+                (StatusCode::PAYLOAD_TOO_LARGE, 0),
+                "declared={declared}"
+            );
+            let exact = Bytes::from(vec![b'x'; ROUTE_CAP]);
+            assert_eq!(
+                read(send(router.clone(), upload(exact.clone(), declared)).await).await,
+                (StatusCode::OK, exact),
+                "declared={declared}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_limits_keep_deadlines_declared_by_operations() {
+        use crate::runtime::DEFAULT_OOP_REQUEST_TIMEOUT;
+
+        let options = options().without_request_limits();
         let held = std::array::from_fn(|_| Arc::new(HeldRequest::default()));
         let (gear, policy) = deadline_routes(&held);
         let router = layer_gear_router(gear, policy, options.tenant_plane(), drain(), &options);
-        let [custom, ..] = &held;
-        let incoming = request(Method::GET, "/limits/demo")
-            .body(Body::empty())
-            .unwrap();
-        let mut pending = Box::pin(router.oneshot(incoming));
+        let [custom, _, inherited, ..] = &held;
+
+        // `Custom(4s)` still expires.
+        let mut pending = Box::pin(
+            router.clone().oneshot(
+                request(Method::GET, "/limits/demo")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
         assert!(futures_util::poll!(&mut pending).is_pending());
         bounded(custom.entered.notified()).await;
-        advance(Duration::from_millis(4_001)).await;
+        advance(Duration::from_millis(3_999)).await;
         assert!(futures_util::poll!(&mut pending).is_pending());
-        custom.release.notify_one();
+        advance(Duration::from_millis(1)).await;
+        let response = timeout(BOUND, pending)
+            .await
+            .expect("declared deadline")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        // A route that declares nothing has no deadline.
+        let mut pending = Box::pin(
+            router.oneshot(
+                request(Method::PUT, "/limits/demo")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        bounded(inherited.entered.notified()).await;
+        advance(DEFAULT_OOP_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        inherited.release.notify_one();
         assert_eq!(
             read(bounded(pending).await.unwrap()).await,
             (StatusCode::OK, Bytes::from_static(b"released")),

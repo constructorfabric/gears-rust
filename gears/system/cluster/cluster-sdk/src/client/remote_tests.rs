@@ -434,7 +434,9 @@ impl http_body::Body for Frames {
     }
 }
 
-fn resolving_channel(resolver: Arc<CountingResolver>) -> Arc<super::ResolvingChannel> {
+fn resolving_channel(
+    resolver: Arc<dyn toolkit::discovery::EndpointResolver>,
+) -> Arc<super::ResolvingChannel> {
     Arc::new(super::ResolvingChannel {
         resolver,
         target: toolkit::discovery::ResolveTarget::grpc(crate::wiring::CLUSTER_GEAR, "cluster"),
@@ -474,7 +476,7 @@ async fn a_body_that_fails_while_streaming_drops_the_cached_address_once() {
     );
     let body = super::InvalidatingBody::wrap(
         tonic::body::Body::new(frames),
-        resolving_channel(Arc::clone(&resolver)),
+        resolving_channel(resolver.clone()),
     );
 
     assert_eq!(drain(body).await, 2, "the error frames reach the caller");
@@ -488,7 +490,7 @@ async fn a_body_that_ends_cleanly_keeps_the_cached_address() {
     let frames = Frames([Ok(bytes::Bytes::from_static(b"item"))].into());
     let body = super::InvalidatingBody::wrap(
         tonic::body::Body::new(frames),
-        resolving_channel(Arc::clone(&resolver)),
+        resolving_channel(resolver.clone()),
     );
 
     assert_eq!(drain(body).await, 0);
@@ -673,4 +675,36 @@ async fn an_https_address_from_the_directory_connects_over_mtls() {
     let call = tokio::spawn(async move { client.descriptor("orders").await });
     listener.assert_mtls_connection().await;
     call.abort();
+}
+
+/// A directory that takes every lookup and never answers.
+struct StalledDirectory;
+
+#[async_trait::async_trait]
+impl toolkit::discovery::EndpointResolver for StalledDirectory {
+    async fn resolve_endpoint(
+        &self,
+        _gear: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        std::future::pending().await
+    }
+
+    async fn resolve_grpc_endpoint(
+        &self,
+        _service: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        std::future::pending().await
+    }
+}
+
+/// No RPC deadline covers the lookup, so it has a bound of its own.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_directory_lookup_fails_the_rpc_as_unavailable() {
+    let channel = resolving_channel(Arc::new(StalledDirectory));
+    let started = tokio::time::Instant::now();
+
+    let status = channel.channel().await.expect_err("nothing was resolved");
+
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(started.elapsed(), super::CONNECT_TIMEOUT);
 }

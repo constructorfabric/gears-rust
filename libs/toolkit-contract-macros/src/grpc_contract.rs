@@ -722,10 +722,12 @@ fn generate_one_shot_unary_method(
                 #skip_marker
                 #attach_metadata
                 let mut __client = self.inner.clone();
-                let __response = __client
-                    .#rpc_method_ident(__request)
-                    .await
-                    .map_err(|__s| #support::grpc::map_call_status(&__s, self.config.timeout))?;
+                // Bounded end to end (headers, message, trailers) by the
+                // per-attempt deadline, not only up to the headers.
+                let __deadline = #support::grpc::BoundedCall::begin(&mut __request, self.config.timeout);
+                let __response = __deadline
+                    .run(__client.#rpc_method_ident(__request))
+                    .await?;
                 // Fallible conversion: a `via_string`-bearing response type has no
                 // infallible `From<Proto>` (a malformed field would otherwise let a
                 // peer take this process down with one bad response), so decode
@@ -812,10 +814,11 @@ fn generate_retryable_unary_method(
                     let mut __request = ::tonic::Request::new((*__proto).clone());
                     #skip_marker
                     #attach_metadata
-                    let __response = __client
-                        .#rpc_method_ident(__request)
-                        .await
-                        .map_err(|__s| #support::grpc::map_call_status(&__s, self.config.timeout))?;
+                    // See the one-shot arm: the deadline covers the whole call.
+                    let __deadline = #support::grpc::BoundedCall::begin(&mut __request, self.config.timeout);
+                    let __response = __deadline
+                        .run(__client.#rpc_method_ident(__request))
+                        .await?;
                     // See the one-shot arm: a panicking decode here would blow
                     // up inside the retry loop rather than returning an error.
                     let __decoded = <#ok_ty as #support::grpc_repr::TryFromProto<_>>::try_from_proto_wire(
@@ -931,21 +934,22 @@ fn generate_streaming_client_method(
     // attach credentials, then await the response *headers*. That await is the
     // open — tonic's client call is `async fn(..) -> Result<Response<Streaming<T>>,
     // Status>`, so a server that returns a `Status` before its first message
-    // fails exactly here, and so does the channel's per-call timeout.
+    // fails exactly here, and so does the attempt deadline. The deadline covers
+    // channel readiness and the headers; it is gone once the stream is open.
     let open_call = quote! {
         let __proto: _ = ::std::convert::From::from(__body_owned);
         #[allow(unused_mut)]
         let mut __request = ::tonic::Request::new(__proto);
         #skip_marker
         #attach_metadata
-        let __response = __client
-            .#rpc_method_ident(__request)
-            .await
-            .map_err(|__s| -> #err_ty {
-                ::std::convert::From::from(
-                    #support::grpc::map_call_status(&__s, __call_timeout),
-                )
-            })?;
+        let __deadline = #support::grpc::BoundedCall::begin(&mut __request, __call_timeout);
+        let __opened = __deadline.run(__client.#rpc_method_ident(__request)).await;
+        // An open that timed out waiting for readiness leaves the breaker's
+        // permit in the client. Release it before the error is yielded: the
+        // consumer may keep the stream without polling it again.
+        ::std::mem::drop(__client);
+        let __response =
+            __opened.map_err(|__e| -> #err_ty { ::std::convert::From::from(__e) })?;
         let mut __stream = __response.into_inner();
     };
 
@@ -1270,20 +1274,38 @@ mod tests {
     }
 
     #[test]
-    fn unary_status_mapping_knows_the_configured_timeout() {
-        let body = method_bodies(
+    fn a_unary_call_is_bounded_end_to_end_by_the_configured_timeout() {
+        for method in [
+            quote! { async fn get_thing(&self, id: String) -> Result<Resp, Err>; },
             quote! {
-                pub trait FooApiGrpc: FooApi {
-                    async fn get_thing(&self, id: String) -> Result<Resp, Err>;
-                }
+                #[retryable]
+                #[idempotency_level(Idempotent)]
+                async fn get_thing(&self, id: String) -> Result<Resp, Err>;
             },
-            "get_thing",
-        );
-        assert!(body.contains("map_call_status"), "{body}");
+        ] {
+            let body = method_bodies(
+                quote! {
+                    pub trait FooApiGrpc: FooApi {
+                        #method
+                    }
+                },
+                "get_thing",
+            );
+            assert!(
+                body.contains(
+                    "grpc :: BoundedCall :: begin (& mut __request , self . config . timeout)"
+                ),
+                "{body}"
+            );
+            assert!(
+                body.contains(". run (__client . get_thing (__request))"),
+                "{body}"
+            );
+        }
     }
 
     #[test]
-    fn stream_open_status_mapping_knows_the_configured_timeout() {
+    fn a_stream_open_is_bounded_by_the_configured_timeout() {
         for method in [
             quote! { #[streaming] fn items(&self, id: String) -> Result<Resp, Err>; },
             quote! { #[streaming(open = fallible)] async fn items(&self, id: String) -> Result<Resp, Err>; },
@@ -1297,7 +1319,15 @@ mod tests {
                 "items",
             );
             assert!(
-                body.contains("map_call_status (& __s , __call_timeout)"),
+                body.contains("let __call_timeout = self . config . timeout ;"),
+                "{body}"
+            );
+            assert!(
+                body.contains("grpc :: BoundedCall :: begin (& mut __request , __call_timeout)"),
+                "{body}"
+            );
+            assert!(
+                body.contains(". run (__client . items (__request))"),
                 "{body}"
             );
         }

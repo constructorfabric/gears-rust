@@ -122,8 +122,11 @@ held for review (`needs_review`) and left out of resolution until an
 administrator corrects it: its tenant reads what it inherits, or the Schema
 Default, in the meantime. A narrower type at a new major therefore
 changes what such a tenant reads. The Schema Default of a `secret` setting
-is a placeholder and no credential: a tenant with nothing to inherit gets
-`SecretNotConfigured` where it resolves the secret.
+is a placeholder and no credential: a tenant with nothing to inherit
+resolves the secret to the **empty string**, successfully, and must check for
+it before using the result as a credential (`resolve_secret`).
+`SecretNotConfigured` is the other case — a credential was set and is gone
+from the store.
 
 ## Traits
 
@@ -148,6 +151,46 @@ Both return `Result<_, CanonicalError>` on the wire; `SettingsError` is the
 typed projection a consumer matches on — `Unavailable`, `Retired`, `NotFound`,
 `SecretNotConfigured`, `Unauthorized`, `Other` — per
 [ADR 0005](../../../docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md).
+
+## Consumer activation
+
+`SettingsActivationClient` — for a consumer that has *materialized* a setting (a
+pool sized by it, a socket bound from it) and must re-apply it when it changes:
+
+- `subscribe(ctx, keys, tenant, handler)` registers the calling gear for exact
+  keys at one tenant and returns a `SubscriptionHandle` at once. Every outcome
+  is a per-key `KeyState`: `Registered` with the fresh value to materialize
+  from, `Pending` (the SDK retries with backoff while the handle lives and warns
+  each minute), or `Refused` (terminal). `subscribe` fails only for invalid
+  input, or with `Unavailable` once the gear has stopped. Dropping a handle stops its retries and unsubscribes nothing;
+  `unsubscribe()` is explicit, and it deletes a key's subscription only when no
+  other live handle of the gear in the process still holds it.
+- `subscribe_subtree(ctx, keys, tenant, handler)` registers the gear for the
+  tenant **and the tenants below it** — what a gear that serves many tenants
+  calls, once, at the top of what it serves. The handle holds one tenant
+  interest. It also hears every change *written* at a tenant below its own:
+  the bundle's `tenant` is then the tenant the change was written at, the value
+  is re-read there, and the outcome is reported for that tenant. The tenants
+  that inherit such a change get no bundle of their own. Nothing is heard of a
+  self-managed tenant below, or of the tenants under one. A key the process
+  already subscribes to in a way that overlaps is `Refused`
+  (`RefusedReason::Overlap`).
+- On a change the handler's `on_change` receives a `ChangeBundle`: the keys that
+  changed at the bundle's tenant, each **re-read fresh** by the SDK (`Freshness::Fresh`
+  on `get_effective` bypasses the replica's cache), with the `change_ref` that
+  names the change. It returns one `ActivationOutcome` per key; the SDK reports
+  them. A key delivered without a `change_ref` — the value a registration
+  that committed late read — owes no report and the SDK sends none; a consumer
+  that reports by itself reports every delivery that carries one, repeats
+  included. A consumer that finishes later calls `report_outcome` itself. Reacting
+  must be idempotent: a repeat is delivered until it is reported, or until the
+  service calls the instance silent — no report within
+  `activation_report_timeout_seconds`, its last deliveries spent — after which
+  no repeat comes, and a late report still settles the change.
+- `ActivationOutcome` carries the applied value, encoded by the SDK
+  (`canonical`: RFC 8785, and a salted SHA-256 for a secret that the SDK
+  computes from the plaintext the consumer applied); a failure carries a
+  `detail` that must be free of values and secrets.
 
 ## Value-type catalogue
 

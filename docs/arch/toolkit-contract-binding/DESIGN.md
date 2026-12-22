@@ -1,5 +1,10 @@
 # Technical Design — ToolKit Contract Binding
 
+**Changing a gear?** Start with [before and after examples](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#developer-experience-and-migration-examples).
+For SDK authoring and server choices, see [contract authoring and publication](#contract-authoring-and-publication).
+For the proposed startup sequence and failure rules, see [lazy binding](#lazy-binding-prototype).
+For a gear using `get()` on main, see [current wiring](#current-consumer-wiring).
+
 ## 1. Architecture Overview
 
 ### 1.1 Architectural Vision
@@ -38,7 +43,7 @@ Consumers always depend on the base trait (`Arc<dyn NotificationBackend>`). Whet
                v                              v
   ┌─────────────────────┐       ┌──────────────────────────────────┐
   │  In-process plugin  │       │  REST client (feature-gated)     │
-  │  (inventory reg.)   │       │  + OpenAPI spec function         │
+  │  (inventory reg.)   │       │  + route registration (OpenAPI)  │
   └─────────────────────┘       │  + SSE stream support            │
                                 │  + Retry with backoff            │
                                 └──────────────────────────────────┘
@@ -154,17 +159,17 @@ The four-type segregation encodes this asymmetry in the type system. A migration
 | `cpt-cf-binding-fr-contract-types` | Four contract types (Api, Embedded, Backend, Extension) encode operational semantics in the trait name suffix. The name IS the contract. |
 | `cpt-cf-binding-fr-naming-convention` | Every trait ends with its contract type suffix. Transport projections append `Rest` or `Grpc`. Hard rules enforced by convention and future lint. |
 | `cpt-cf-binding-fr-rest-client-gen` | `#[toolkit::rest_contract]` generates a `{Trait}Client` struct implementing both the base trait (HTTP dispatch) and the transport trait (default delegation). |
-| `cpt-cf-binding-fr-openapi-gen` | The macro generates an `{trait}_openapi_spec()` function returning a valid OpenAPI 3.1 spec with endpoint paths, HTTP methods, and JSON schemas (via `schemars`). |
+| `cpt-cf-binding-fr-openapi-gen` | Generated `register_<trait>_routes()` registers routes through `OperationBuilder` into the shared `OpenApiRegistry`, except `#[server_manual]` methods, which need explicit route and OpenAPI registration. The spec stays at `/.well-known/openapi.json`, and no per-trait spec function is emitted. |
 | `cpt-cf-binding-fr-sse-streaming` | Methods annotated with `#[streaming]` generate framing-aware client code: the framing's `Accept` header and its parser into a typed `Stream`. The framing is selected by the marker's argument — `#[streaming]` / `#[streaming(sse)]` is `text/event-stream`, `#[streaming(multipart_mixed)]` is `multipart/mixed` with one JSON item per part. A `#[streaming] async fn` additionally makes the *open* a distinct, fallible operation returning `Result<Stream, E>`. **Under `sse`, only the default (`message`) channel carries typed items**: `done` terminates the stream, `error` is decoded as a `Problem`, and every other named `event:` kind is deliberately ignored, so that a server's `ping`-style keepalive does not surface as a spurious item or a decode error. A protocol that carries its *frame kind* in the `event:` line consequently cannot be read by the generated SSE client at all — for such a protocol the generated client is **`multipart/mixed`-only**, and the frame union belongs in the method's item type (a `#[serde(tag = "…")]` enum), not in the framing. |
-| `cpt-cf-binding-fr-retryable` | Methods annotated with `#[retryable]` generate retry logic with exponential backoff. Retry policy configured via `ClientConfig`. |
-| `cpt-cf-binding-fr-contract-error` | `#[derive(ContractError)]` generates Problem Details conversion with `error_code` (UPPER_SNAKE_CASE from variant name) and `error_domain` (from attribute). Round-trip serialization preserves the original variant **only where the contract method's declared error type is the `ContractError` enum itself** (with a `#[contract_error(fallback)]` variant, which is what generates the total `From<TransportError>`). Declaring `CanonicalError` and relying on the `Problem` round-trip does **not** work: `CanonicalError` has no field for `error_code`, `error_domain` or `context["data"]`, so the domain identity is stripped in both directions — and for the categories whose context type has required fields (`FailedPrecondition`, `ResourceExhausted`, `InvalidArgument`, `Aborted`) the *category* is lost too, a `400` arriving as `Internal` / `500`. Branch on a typed payload ⇒ declare the enum. |
+| `cpt-cf-binding-fr-retryable` | Standalone projections use explicit `#[retryable]`. The [combined proposal](#retry-eligibility-and-endpoint-replacement) derives eligibility from idempotency. Client policy comes from `ClientConfig`. |
+| `cpt-cf-binding-fr-contract-error` | `#[derive(ContractError)]` generates Problem Details conversion with an explicit per-variant `#[error_code("…")]` and `#[error_domain("…")]`. Round-trip serialization preserves the original variant **only where the contract method's declared error type is the `ContractError` enum itself** (with a `#[contract_error(fallback)]` variant, which is what generates the total `From<TransportError>`). Declaring `CanonicalError` and relying on the `Problem` round-trip does **not** work: `CanonicalError` has no field for `error_code`, `error_domain` or `context["data"]`, so the domain identity is stripped in both directions — and for the categories whose context type has required fields (`FailedPrecondition`, `ResourceExhausted`, `InvalidArgument`, `Aborted`) the *category* is lost too, a `400` arriving as `Internal` / `500`. Branch on a typed payload ⇒ declare the enum. |
 | `cpt-cf-binding-fr-problem-details` | Runtime provides the `Problem` struct (`toolkit_canonical_errors`) for the RFC 9457 wire format with `error_code` and `error_domain` extension fields. |
 | `cpt-cf-binding-fr-client-config` | Runtime provides `ClientConfig` carrying base URL, timeout, and retry policy. Generated clients accept `ClientConfig` for construction. |
 | `cpt-cf-binding-fr-feature-gated` | REST client and its dependencies (`toolkit-http` through `toolkit-contract/runtime-client`) are behind a `rest-client` feature flag. SDK crates without the feature compile with no HTTP dependencies. |
 | `cpt-cf-binding-fr-directory-contract` | Service directory trait defined for GTS ID resolution and OpenAPI validation at registration. Implementation out of scope (cluster work). |
-| `cpt-cf-binding-fr-openapi-validation` | Directory fetches `/.well-known/openapi.json` from remote services and validates endpoint presence, HTTP methods, and content types before registration. |
-| `cpt-cf-binding-fr-clienthub-fallback` | ClientHub supports fallback resolution: compile-time registration takes priority, REST proxy instantiated from directory when no compile-time plugin exists. |
-| `cpt-cf-binding-fr-proxy-wiring` | Gear lifecycle includes a proxy wiring phase after plugin discovery and before post-init. REST proxies instantiated only for traits with no compile-time registration. |
+| `cpt-cf-binding-fr-openapi-validation` | Target design: the directory fetches `/.well-known/openapi.json` and validates endpoints, methods and content types before registration. Deferred with the directory workstream; not on main. |
+| `cpt-cf-binding-fr-clienthub-fallback` | `#[toolkit::consumes]` wiring binds the owner's ClientHub view to the co-located implementation when one is registered, otherwise to a per-owner discovery-resolving client (REST by default, gRPC opt-in). See §3 "Current consumer wiring". |
+| `cpt-cf-binding-fr-proxy-wiring` | HostRuntime wires remaining application consumers after `init` and before `post_init`. Providers that must be visible earlier wire themselves explicitly in `init`. |
 | `cpt-cf-binding-fr-consumer-agnostic` | Consumer code is binding-mode-agnostic. `hub.get::<dyn NotificationBackend>()` works identically whether backed by a compile-time plugin or a REST proxy. |
 | `cpt-cf-binding-fr-versioning` | `#[non_exhaustive]` on request/response structs. Default trait methods for new methods. Breaking changes require new major version. |
 
@@ -191,8 +196,8 @@ The four-type segregation encodes this asymmetry in the type system. A migration
          v
   ┌──────────────────────┐
   │  ClientHub           │  binding-mode agnostic resolution
-  │  (fallback: compile  │
-  │   → REST proxy)      │
+  │  (per-owner view:    │
+  │   local → remote)    │
   └──────┬───────────────┘
          │
     ┌────┴────────────────────────────────────┐
@@ -209,7 +214,7 @@ The four-type segregation encodes this asymmetry in the type system. A migration
                                  ┌─────────────────────────────┐
                                  │ Remote service              │
                                  │ /.well-known/openapi.json   │
-                                 │ validated by directory      │
+                                 │ resolved via directory      │
                                  └─────────────────────────────┘
 ```
 
@@ -322,21 +327,15 @@ All HTTP dependencies (`toolkit-http`, enabled through `toolkit-contract/rest-cl
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-constraint-rfc9457-errors`
 
-All error responses from generated REST clients use RFC 9457 Problem Details with the `error_code` and `error_domain` extension fields. `error_code` is UPPER_SNAKE_CASE derived from the Rust enum variant name. `error_domain` is a dot-separated gear namespace. Round-trip serialization preserves the original error variant.
+All error responses from generated REST clients use RFC 9457 Problem Details with the `error_code` and `error_domain` extension fields. `error_code` is declared explicitly per variant with `#[error_code("…")]`, so renames are wire-stable. `error_domain` is a dot-separated gear namespace. Typed round trips preserve the variant when the contract declares the corresponding `ContractError` enum with a transport fallback. A generic `CanonicalError` can lose domain information.
 
-#### No Server Generation
+#### Generated and Manual Server Routes
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-constraint-no-server-gen`
 
-> **OBSOLETE / SUPERSEDED (do not treat as current).** This constraint is
-> superseded by decision **D7** (`cpt-cf-binding-decision-server-codegen`) and
-> **ADR-0003** (`cpt-cf-binding-adr-projection-server-gen`): the macro now *does*
-> generate a server-side `register_<trait>_routes()` function from the same
-> binding IR. The paragraph below is retained only for historical context.
-> Remote services in other languages may still implement the contract manually —
-> server generation is additive and per-method opt-out via `#[server_manual]`.
-
-Only the client is generated from the transport projection. Remote services implement their REST endpoints independently. The generated OpenAPI spec serves as the conformance contract validated by the directory. This preserves server flexibility -- services may extend the API, support version coexistence, and use any HTTP framework.
+Decision D7 and ADR-0003 define server generation. The projection macro generates
+`register_<trait>_routes()` from the same binding IR as the client. A method marked
+`#[server_manual]` needs a hand-written route. Other languages can implement the contract independently.
 
 #### Async Trait Strategy
 
@@ -361,7 +360,7 @@ Every method on a remote-capable contract (Api, Backend, and their `*Rest`/`*Grp
 > - **Tenant plane** (`SecurityContext`) is fully wired: the client forwards the raw bearer token as a *sensitive* `Authorization: Bearer` header, and the full context is never serialized onto the wire.
 > - **Platform plane** (`PlatformSecurityContext` → `X-ToolKit-Internal-Token`) is fully wired over **both REST and gRPC**: `PlatformSecurityContext` is recognized as a plane marker and excluded from the wire payload, and the generated client attaches the internal token — sourced from the process's bootstrap-selected `InternalCredential` via a runtime `InternalTokenProvider` on `ClientConfig`, **never** from the argument (which carries no secret). The credential is threaded in below the contract layer by `#[toolkit::provides]` from `GearCtx::internal_token_provider()`. The call is **permissive**: with no credential configured (`InternalCredential::None`, Profile 1 / in-process) the client attaches nothing, and the requirement is enforced server-side.
 
-**The context type is the plane marker.** `SecurityContext` and `PlatformSecurityContext` are distinct types (per the [two-plane model](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md)), so plane selection is a compile-time property of the signature. The macro maps the type to its carrier: `&SecurityContext` → `Authorization: Bearer <jwt>`; `&PlatformSecurityContext` → `X-ToolKit-Internal-Token` (mTLS+SPIFFE next phase, [ADR-0006](../toolkit-oop/ADR/0006-cpt-cf-adr-platform-plane-auth.md)). A method takes exactly one. The client forwards the tenant bearer token but does **not** source the platform secret *from the argument* — the runtime injects it below the contract layer.
+**The context type is the plane marker.** `SecurityContext` and `PlatformSecurityContext` are distinct types (per the [two-plane model](../toolkit-oop/ADR/0008-cpt-cf-adr-two-plane-auth.md)), so plane selection is a compile-time property of the signature. The macro maps the type to its carrier: `&SecurityContext` → `Authorization: Bearer <jwt>`; `&PlatformSecurityContext` → `X-ToolKit-Internal-Token` (mTLS+SPIFFE next phase, [ADR-0006](../toolkit-oop/ADR/0006-cpt-cf-adr-platform-plane-auth.md); encryption between processes, native TLS or a mesh, is a separate concern: [ADR-0013](../toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)). A method takes exactly one. The client forwards the tenant bearer token but does **not** source the platform secret *from the argument* — the runtime injects it below the contract layer.
 
 ```rust
 // Remote-capable, tenant plane — SecurityContext required.
@@ -401,9 +400,631 @@ Local contracts (Embedded, Extension) do not require `SecurityContext` because t
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-constraint-openapi-well-known`
 
-Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. The service directory fetches and validates this spec at registration time. This is the single integration point between the generated contract and the remote implementation.
+Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. Registration-time conformance checks are deferred. A successful discovery lookup does not prove that the expected route exists.
 
 ## 3. Key Decisions
+
+### Contract authoring and publication
+
+**Proposal for #6467.** Follow [one invoice call](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
+from the SDK to the consumer. [D7](#d7-server-side-route-registration-via-operationbuilder)
+describes the existing standalone API. The new form is opt-in. The two
+experiments ran separately. Their integration needs the checks below.
+
+| Owner | Writes | ToolKit supplies |
+|---|---|---|
+| SDK | Base method, idempotency, HTTP verb and path, SDK models, exceptions to defaults | Base trait, REST projection, binding metadata and client |
+| Provider | Local implementation, factory and `expose = [rest]`. Supply a registrar only for custom projections | Provider wiring, automatic REST capability and registration of routes and OpenAPI |
+| Consumer | SDK dependency, `#[consumes]`, `bind()` and a typed call | Local or resolving handle with the consumer's settings |
+| Host | Composition, transport, credentials and lifecycle choices | Publication gates, discovery and bounded waits |
+
+#### From one declaration to HTTP
+
+Expand the combined declaration into a transport-free base and the same
+projection machinery used by standalone clients. A local-only SDK build
+must work without router dependencies. Keep server dependencies behind
+`rest-server`. Preserve public module paths, aliases and mock implementations.
+
+- Bind path placeholders by name. Decode the declared query, body and typed
+  OData inputs. Use SDK request and response types directly where the JSON
+  representation matches. Preserve serde names, schema names and nullable
+  fields. Use an explicit adapter when the public shapes differ.
+- In generated mode use `OperationBuilder` for the handler and the shared
+  OpenAPI registry. With `openapi_docs`, the first two doc paragraphs give
+  the summary and description. Set tags, parameter descriptions and error
+  lists once per projection. For example, `errors(400, 404, 500)` sets the
+  default and `error_set(list, 400, 500)` defines a reusable replacement.
+  A method uses `#[rest(errors(list))]` or an explicit list. This documents
+  responses. Domain error mapping and middleware still determine the wire
+  response. Pin published operation IDs when names change.
+- With `server = manual` generate the client and HTTP metadata. The provider
+  registers every operation and schema itself, including error responses,
+  auth plane, limits and middleware. Reject generated OpenAPI options and
+  per-method server settings in this mode. Use it for custom dispatch, response
+  headers, streaming or unsupported extraction. No method hooks or automatic
+  fallback. Existing standalone projections retain their explicit markers.
+- gRPC stays opt-in under [ADR-0008](ADR/0008-cpt-cf-binding-adr-grpc-projection.md).
+  Keep the separate protobuf mapping, generated client and hand-written
+  tonic service. They share the base and lifecycle rules. HTTP metadata
+  cannot describe protobuf compatibility or stream framing.
+
+#### Retry eligibility and endpoint replacement
+
+| Combined REST method | Client retry eligibility | Resolver replay |
+|---|---|---|
+| Unary `SafeRead` | On by default, `#[no_retry]` disables it | At most one eligible replay |
+| Unary `IdempotentWrite` | Explicit `#[retryable]` requires server-side deduplication | Never |
+| `NonIdempotentWrite` or stream | Reject `#[retryable]` | Never |
+
+Preserve explicit retry semantics for standalone projections. Compare attempt
+counts before migrating. A retry marker permits the configured client policy.
+It never grants the resolver permission to replay a write. In a resolving
+client, use one shared attempt budget and deadline. A replacement read consumes
+the retry allowance. Disable nested retries on that path. Require a replayable
+request, a confirmed connection failure and a different serving endpoint.
+A timeout or cancellation cannot trigger failover. Test dispatch counts with
+both layers enabled, including zero retries under `#[no_retry]`.
+
+#### Register several contracts and publish safely
+
+Use `#[provides]` for two independent decisions. `transports` controls
+which outbound client the configuration can select. `expose = [rest]`
+asks the host to mount incoming HTTP routes. Apply it to the whole list
+or only to individual entries. Without it, preserve the current behavior,
+including any hand-written `RestApiCapability`. No listener opens just
+because a gear links the SDK or enables a client feature.
+
+1. For each exposed contract, require a concrete provider with an
+   unconditional local factory and an available server registrar. Reject
+   unsupported protocols, missing server support and conditional or manual
+   wiring with a diagnostic. Leave those providers on explicit registration.
+2. Resolve a typed registrar for the contract and projection. Generated
+   projections provide it with `rest-server`. A custom provider supplies
+   the same interface for the whole projection. Keep the registrar's module
+   path private to the implementation. The prototype looks up
+   `rest::register_<contract>_rest_routes` by convention. Production code
+   must also work with aliases, re-exports and versioned modules.
+3. Build the local service once during provider wiring. Retain it by
+   provider and contract type. Share it with the provider's own SDK calls.
+   Even if `clients.provides` selects a remote client, mount only the
+   retained local service. Looking up the outbound client could send an
+   incoming request back to the same endpoint.
+4. Compose one REST capability per gear. Run the selected registrars
+   against the same router and OpenAPI registry in deterministic order.
+   Append any explicit capability for disjoint routes and preserve its
+   health check and directory advertisement policy. Each route has one
+   owner. Reject duplicate method/path pairs and operation IDs before
+   publication, including collisions with manual routes.
+
+Prepare routes privately. Follow the [provider lifecycle](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#provider-lifecycle)
+for both server modes. A prepared router does not authorize dispatch.
+After the provider's required hooks and wiring succeed, expose only ready
+targets with their required authentication. Advertise a remote endpoint
+only once it can serve. Verify failed setup, missing authentication and
+partial registration on a shared listener. An unrelated provider can still
+be starting. Process readiness remains a separate check.
+
+#### Resource Group provider example
+
+The gear author opts in once for the two REST contracts from [#6476](https://github.com/constructorfabric/gears-rust/pull/6476). This
+excerpt omits consumer declarations and the struct body.
+
+```rust
+#[toolkit::gear(
+    name = "resource-group",
+    capabilities = [db],
+    gts_publication(crates = [resource_group_sdk]),
+)]
+#[toolkit::provides(
+    contract = [
+        resource_group_sdk::ResourceGroupApi(local = Self::build_api),
+        resource_group_sdk::PlatformResourceGroupReadApi(local = Self::build_platform_reads),
+    ],
+    transports = [local, rest],
+    expose = [rest],
+)]
+pub struct ResourceGroup { /* service state */ }
+```
+
+The host mounts **17 operations**. The gear declares only
+its database capability. Its REST capability follows from `expose`.
+The SDK defines the shared request and response types. The gear keeps
+its business logic, authorization and any custom HTTP behavior.
+
+| Contract | Audience | Operations | Target registrar |
+|---|---|---:|---|
+| `ResourceGroupApi` | Tenant | 12 | Provider supplies the complete tenant registrar |
+| `PlatformResourceGroupReadApi` | Internal | 5 | Generated |
+
+Tenant deletion stays outside this declaration. Keep the ownership check
+and cleanup in process until [#6534](https://github.com/constructorfabric/gears-rust/issues/6534).
+That issue proposes a synchronous internal ownership check for soft deletion
+and a tenant-erased event for hard deletion. Resource Group consumes the
+event idempotently. Never expose a cleanup endpoint. Only the ownership
+check would add an HTTP operation, bringing the total to 18.
+
+The isolated prototype registered 19 operations on 15 paths, including two
+experimental tenant lifecycle endpoints. It matched its own OpenAPI baseline
+and kept inbound requests local under an outbound override. Those results
+do not establish compatibility with the 17-operation release baseline.
+See the [migration checks](#resource-group-migration-and-release-checks).
+
+#### REST compatibility checks
+
+The first generator change must cover the cases below. Test the new form
+against the existing declarations in fixtures before migrating individual
+gears. A successful expansion alone cannot establish compatible HTTP behavior.
+
+| Case | What must remain observable |
+|---|---|
+| Provider exposure | With no `expose`, publish no additional routes. Exercise a list with only one exposed entry, parallel versions, a local-only client and a remote override. Verify that a missing registrar or duplicate route fails before publication. |
+| API Contracts v1 | Separate SSE and multipart clients. Preserve the request Accept header, response media type, boundary handling, stream items and errors on open, including a missing boundary after HTTP 200. Keep the gRPC projection working. |
+| API Contracts v2 | Generate both unary handlers. Preserve explicit retry for the keyed charge and the existing invoice read policy. |
+| License Enforcement | Preserve all 32 methods including the two lists. Derive the query from the SDK type and retain typed filter and order descriptions for grants and packs. |
+| Quota Resolver | Keep the single tenant operation custom with the existing rate-limit zone after authentication. Check the security context and gateway policy. Register the platform contract separately. |
+| AuthN, AuthZ and License Resolver | Use `#[no_retry]` when converting `authenticate`, `evaluate`, `evaluate_batch` and both `is_licensed` methods. Count calls. Preserve the AuthN client exports, error handling and TLS settings. |
+| Quota Enforcement | Mount all three projections on the same host. Verify distinct routes, operation IDs, access policies and client options. |
+
+**Streaming.** The client must be able to select multipart independently
+of server generation. Reject an unsupported framing at compile time. Never
+silently choose SSE for a declared multipart feed. A transport-specific
+selector in the combined declaration belongs to the emitted REST projection.
+Keep the stream's immediate or fallible open semantics on the base. This
+does not add generated streaming handlers.
+
+**Compatibility gate.** Exercise local-only, client, server and combined
+feature builds. Compile existing implementations, mocks and third-party-style
+imports. Reject partial `#[server_manual]` in the new form and server metadata
+in custom mode. Keep standalone declarations working. Compare captured
+requests, attempt counts, negative responses and the published spec. Include
+HTTP 429 and 504, timeouts and Retry-After on 503. A new resolver policy must
+not multiply client retries. Merge compatible generator work separately
+from examples and per-gear conversions.
+
+#### OData compatibility matrix
+
+**Required in the first generator PR.** For each operation record what the
+server accepts, what it executes and what it documents. These can differ.
+Derive the client encoding and generated route from the same operation
+description. Apply the same tests to a custom registrar. Keep existing
+standalone APIs and full-result calls compatible.
+
+| Area | Behavior to preserve and test |
+|---|---|
+| Query decoding | Use the shared [HTTP extractor](../../../libs/toolkit/src/api/odata.rs) for plain and composite queries. Decode SDK-specific parameters alongside OData in one public query argument. Preserve names, escaping, defaults, duplicate and unknown parameter handling, validation order and HTTP 400 problem bodies. |
+| Expressions | Round-trip `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `and`, `or`, `not`, precedence and grouping. Cover nested paths, null, UUIDs, timestamps, Unicode and escaped quotes. Retain per-field types, nullability, operator restrictions and length, depth and node limits. |
+| Functions | Preserve each field's allowlist. On Resource Group, exercise `contains`, `startswith` and `endswith` on names. Expect 400 for `contains(id,'x')`. The parser can forward `length`, `concat`, `substring` and `tolower` even though this service rejects them. Preserve Event Broker's own evaluator and Graph Storage's dynamic payload paths. |
+| Ordering and paging | Preserve `$orderby` fields, directions, tie breakers, defaults and page limits. Standard clients send `limit` and `cursor`. Preserve extractor aliases `$top` and `$skiptoken`. Omit explicit order when following a cursor. Reject conflicting spellings, raw cursor plus order, invalid cursors, zero limits and unsupported options such as `$skip` under the shared rules. Compare both cursor directions and reject changed filters where the cursor binds them. |
+| Mixed queries | Exercise both License Enforcement lists using `ListQuery`, including permitted and denied `include_subtree`. Preserve Account Management's `recursive`, Types Registry's `pattern` and `depth`, and Usage Collector metadata keys. Keep each operation's rules for which arguments bind a cursor. |
+| Response selection | Compare absent, empty, unknown and repeated selections against each existing endpoint. Preserve [selection helper](../../../libs/toolkit/src/api/select.rs) behavior where used, including case-insensitive keys, whole objects, dotted paths and arrays. Check omitted keys versus explicit null, row order, page metadata, single-object reads, ETags, conditional GET and empty 304 responses where supported. Apply access rules before selecting fields. |
+| OpenAPI | Compare names, types, descriptions, defaults, constraints, documented aliases, extra parameters, schemas and errors. Declare filter, order and select independently. Preserve `x-odata-filter` and `x-odata-orderby` with distinct field sets, as in License Enforcement, and Usage Collector's documented `$top`. Advertise only the published options. |
+
+#### Model Registry field selection
+
+[Option A at the call site](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#typed-field-selection)
+adds a typed result to an existing operation. It creates no route, operation
+ID, discovery identity or OpenAPI schema per consumer.
+
+1. **SDK author.** Define the public response mapping once. Generate a typed
+   field descriptor from selectable entries in that mapping. For example,
+   `ModelFields::name` reads `entry.model.name` locally and uses JSON key
+   `name`. The public name, wire path, Rust type and nullability must agree.
+   Explicitly map nested shapes and renamed fields before exposing them.
+2. **Consumer.** Derive `Projection` on a named result struct. The derive
+   emits the field list, typed local accessors and a partial response decoder.
+   Reject unknown names, incompatible types and empty projections at compile
+   time. Reject an additional raw `$select` on this call as invalid input
+   before dispatch. Preserve the caller's query and existing raw API behavior.
+3. **Binding.** Generate a generic extension such as `ModelListExt` over an
+   object-safe operation that accepts a validated field list. The binding
+   must retain the selected local or REST implementation through lazy handles
+   and resolving proxies. Dispatch before fetching a full page. Use the same
+   caller context, deadline, retry policy and authorization as the original
+   call. A local-only build needs no HTTP router. Keep the existing SDK
+   trait, return types and mock requirements unchanged.
+4. **Local.** Compute the same normalized filter hash as the HTTP extractor
+   before paging. Map the authorized SDK results in memory and preserve
+   `page_info`. This path makes no promise of fewer database reads.
+5. **REST.** Add the derived `$select` to a copy of the query. Keep the
+   filter, ordering and paging rules above. Decode selected keys directly
+   into the requested shape. Ignore extra fields. Reject malformed values and missing
+   selected keys by default. Accept explicit null only on nullable fields.
+   Decode an omitted key as `None` only where the wire mapping explicitly
+   encodes `None` by omission, as for Model Registry's `info.base_url`.
+   Test omitted, null and present values against local results. Reject a
+   missing required parent even if its child allows omission. Never fill
+   missing full-model fields with defaults or retry with a wider selection.
+   Keep the same rules for selected single objects without a page wrapper.
+
+**Evidence and remaining work.** A local prototype called the existing
+Model Registry router from a second process using a generated HTTP client
+and a test identity. Three result types covered 15 flat fields. Two filtered
+pages matched the local SDK including cursors after aligning filter hashes.
+The OpenAPI snapshot matched byte for byte across 12 operations. The
+prototype used an explicit adapter choice, a hand-written field map and a
+client binding for one list. Generating the mapping, integrating ClientHub
+and mapping nested `info` and `approval` remain implementation work.
+
+**Release checks.** Run the same consumer against both bindings, including
+a resolving client. Capture actual queries and response keys. Test invalid
+derives, conflicting selections and malformed partial responses. Compare
+full and selected reads in Model Registry, Types Registry and CredStore
+where supported. Include Resource Group as a control that returns full
+rows even for an unknown selected field. Preserve its existing behavior.
+Run old and new clients against both server versions with real credentials
+and released binaries before switching a gear. If the mapping cannot
+preserve an operation, keep its existing client path and the whole REST
+projection's custom registrar.
+
+#### Resource Group migration and release checks
+
+Freeze the 17 operations from #6476 before switching registration.
+Keep the public twelve-method `ResourceGroupApi` and its custom tenant
+registrar. Generate the five platform reads. Switch these two contracts
+to `expose = [rest]` and remove their previous mount calls in the same
+migration PR. Keep the existing lifecycle until the host is ready.
+Check the assembled router and OpenAPI for the absence of a tenant cleanup
+endpoint. If #6534 has already added the platform ownership check, include
+it in the baseline and verify its authentication and absence at the edge.
+
+The experimental split generated 16 of 19 handlers. The remaining three
+needed a creation Location header, force-delete dispatch and byte-length
+validation. Keeping the public trait required two server views, repeated
+signatures and route option forwarding. The tenant module shrank from 503
+to 456 lines. The views add no discovery identities. Reserve separate public
+contracts for APIs with independent consumers or versioning.
+
+1. Compile SDK consumers, existing implementations and mocks across the
+   client/server feature matrix. Check full method coverage, HTTP bindings
+   and operation IDs against the composed router. Compare the full OpenAPI
+   snapshot, including policy metadata.
+2. Run old client against new server and the reverse. Exercise every baseline route,
+   both auth planes, OData, response headers, JSON nulls, error bodies and
+   actual request counts. Keep raw and middleware tests for malformed PUT
+   on update (400) and a missing name (422). The generated variant changed
+   plain text to Problem Details and changed the normalized problem type
+   from `about:blank` to `invalid_argument` despite identical OpenAPI.
+3. The custom tenant candidate passed 16 mixed-version scenarios locally
+   with a common ToolKit build. Repeat with released binaries, production
+   authentication and the startup matrix before rollout. Keep the previous
+   registrar available in the prior release for rollback. Never mount both.
+
+#### Integration with startup and protected transport
+
+Enable individual publication only when the full path from factory to
+authenticated dispatch works. Before preparing a router early, check for
+providers such as AuthZ Resolver that resolve their own service with `get()`
+during REST setup. Use a private local service or retain legacy ordering.
+Check the RG and TR plugin lookups before moving their providers. A lazy
+handle cannot stand in for a required registration. Verify remote tenant deletion only once #6534 provides the ownership
+check and cleanup event. Recheck the full AM and TR split after moving the hierarchy plugin
+and testing required and optional root configurations.
+
+Follow [the ADR-0013 rollout in #6471](https://github.com/constructorfabric/gears-rust/pull/6471)
+for both server modes. Check effective `require_tls` on custom clients and
+every replacement endpoint. Verify Directory and proxy addresses, static
+REST and gRPC addresses, FIPS clients using Kubernetes DNS, internal Flight
+Control routes and the GTS job against new connections. A listener switch
+can interrupt calls. A TLS failure never authorizes replay or downgrade.
+Test native enforcement before enabling the secure profile in a native
+deployment. Test declared mesh protection separately. Tenant and platform
+authentication still apply in either case.
+
+### Lazy binding prototype
+
+**Under review in [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
+(#6286, implementation #6285).** The following model is opt-in. The [existing path](#current-consumer-wiring)
+remains the default for unmodified deployments.
+
+#### What changes for a gear author
+
+```diff
+-// The provider must have registered before this line.
+-let payments = ctx.client_hub().get::<dyn PaymentApiV2>()?;
++// In init(), acquire a handle even if the provider is still starting.
++let payments = ctx.client_hub().bind::<dyn PaymentApiV2>()?;
+ // The call stays the same in embedded and remote deployments.
+ let invoice = payments.get_invoice(caller, invoice_id).await?;
+```
+
+Keep the SDK declaration on the consumer. On the provider, keep `#[provides]`
+and the factory. Remove the manual `wire_*` call when the contract is eligible
+for automatic wiring. Keep setup work in `init()`. If no hooks remain, write
+`impl Gear for MyGear {}`. The host supplies the default no-op hook.
+
+#### What the host enables
+
+These options belong to the PoC host. Gear authors do not set them.
+
+| Host configuration | What a caller can rely on |
+|---|---|
+| Existing sequential lifecycle | Eager wiring keeps its current phases. A lazy handle alone cannot make a later provider run |
+| `with_parallel_application_init()` | The prototype prepares proxies for absent application providers and gives async calls in application `init()` a waiting budget. A remote host can still hold routes behind its process barrier |
+| `with_individual_publication(...)` | Also enables parallel init on that host. Selected providers can finish and publish independently. Enable this on the serving side for calls that must progress before its process barrier |
+
+An in-process gear without a matching `#[provides]` declaration does not qualify
+for the early remote-proxy step. Check its registration path before migrating.
+The implicit waiting budget ends when `init()` returns. It does not cover
+`post_init()` or `start()`.
+
+#### How a one-way startup call works
+
+A and B consume each other's contracts. A needs one read during startup. B only
+stores a handle to A. This example starts A first, the case that an eager lookup
+cannot handle without ordering.
+
+```text
+HostRuntime          A                             B
+prepare plans        handle available on bind      handle available on bind
+start eligible work  init()                        init()
+                     bind(B) returns               bind(A) returns
+                     read B, wait                  finish required hooks
+                                                   wire enabled contracts
+                                                   publish B
+                     read completes <------------- B can serve
+                     finish required hooks
+                     wire and publish A
+check process gates  /readyz can become 200 when all checks pass
+```
+
+If B finishes first, the read can proceed immediately. If C needs A during
+`C.init()`, the same sequence unblocks C after A. If B also requires a call to
+A before B can finish, neither can publish. The deadline bounds the wait.
+An unhandled error fails startup. A retained legacy edge delaying A until B finishes also blocks a required call from B to A. The host does not promise a tie-break order
+or attempt to infer cycles from application code.
+
+#### Plan and resolve the target
+
+1. Preserve system bootstrap and GTS admission. Before application initialization,
+   use `#[consumes]` and the concrete `#[provides]` registrations to plan each
+   eligible demand. Key it by consumer, contract `TypeId` and optional scope.
+   A declaration alone does not activate a binding.
+2. On the first `bind()` in that consumer's hub view, install a forwarding handle.
+   When the named application provider declares the contract locally, resolve its
+   registration [according to the owning gear](#route-calls-by-the-owning-gear). A disabled conditional local contract must not
+   silently select a remote provider.
+3. For an absent provider, prepare the consumer's resolving proxy before its
+   initializer can call it. REST resolves by gear and gRPC by versioned service.
+   A static override stays pinned. These rules describe named dependencies.
+   For a plugin chosen at call time, use [scoped binding](#select-an-instance-of-the-same-contract).
+
+4. The generated handle uses weak references. Holding handles in both directions
+   does not keep either target alive. Consumer proxies retain separate transport
+   settings and credentials even when their resolver is shared.
+
+The prototype generates the forwarding adapter in `#[contract]`. It uses
+`LazyLocalDemand` for consumption and `ProviderRegistration` for publication.
+Handwritten traits and contracts without the required conversion from
+`CanonicalError` retain their existing wiring. System providers remain eager.
+
+#### Publish each provider independently
+
+Independent initializers can run concurrently. A retained `deps` edge still gates
+its dependent. Start newly eligible work without waiting for unrelated peers.
+The host owns the in-flight work and stops pending initialization on failure or
+cancellation. A failed startup discards its hub.
+
+[ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#provider-lifecycle)
+distinguishes handle acquisition, private construction and publication.
+Caller A can acquire its handle before, during or after provider B's startup.
+Only B's hooks, automatic wiring and publication have a fixed order.
+
+| Stage | What the host can expose |
+|---|---|
+| A acquires a handle | Resolve the declared binding plan. Returning a handle neither constructs B nor makes B callable. |
+| B prepares its implementation | Run B's `init()`, `post_init()` and `start()` in order. Keep any service state created by those hooks private. Other completed providers may serve. |
+| The host publishes B | After the hooks succeed, run automatic wiring. A local factory may return prepared state or create the implementation here. Publish B's registrations together after all required wiring succeeds. Install and advertise each remote surface only with its required authentication in place. |
+| A later peer fails | Abort startup and withdraw serving state. Already executed calls may have changed state |
+
+Stage all of B's automatic registrations privately. Validate required
+targets against the staged set before exposing any of them to hub lookups
+or waking waiting handles. On failure discard the set and abort startup.
+This boundary covers one provider. It does not delay a completed peer.
+Direct `ClientHub::register` is immediately visible and cannot implement
+this staging by itself.
+
+Automatic wiring runs in HostRuntime. Calling `Gear::init()` directly does not
+run it. Evaluate conditional factories against initialized state. A registration
+from the same owner can satisfy the step. Factories needing temporary inputs can
+opt out with `auto_wire = false`. Check required targets after wiring. A missing
+required registration fails startup. A missing discovered endpoint is a separate
+readiness condition.
+
+Individual publication changes the meaning of the old process-wide `post_init`
+barrier. Only opt in providers whose hooks can finish independently. Do not mix
+early manual registrations into this guarantee. Retain the existing barriers
+for legacy gears. The PoC selects the participating surfaces explicitly and
+restricts individual OoP publication to authenticated loopback hosts. Production
+listener isolation and TLS integration still require verification.
+
+#### Route calls by the owning gear
+
+Select the provider record by contract and optional scope. For automatic
+`#[provides]` wiring with a local factory and explicit scoped wiring with
+both targets, store the local instance and configured client together.
+Use the gear identity of the ClientHub view obtained from
+`GearCtx`, independent of the request identity. Passing a handle to another
+gear preserves its original binding. Keep domain and authorization checks.
+
+| After B publishes | Default | B sets `clients.provides` to REST or gRPC |
+|---|---|---|
+| B's own view | Local service | Same local service |
+| Generated incoming REST handler, if exposed | Local service | Same local service |
+| Another gear's view or the process hub | Local service | Configured transport client |
+
+Apply the rule to `get`, `try_get`, `try_get_local` and declared `bind`
+handles, including handles acquired before publication. Keep the usual
+`#[consumes]` requirement for ordinary binding. For peers, `try_get_local` checks
+the provider slot and can still return a transport client. Keep eager
+and lazy selections separate by owner in weak caches. Retire both targets
+and invalidate cached selections together on removal or replacement.
+
+Run the local factory once during wiring even with an override and no
+`expose`. Audit factories for new startup costs and side effects. If local
+service is required by default routing, exposure or a required self-binding,
+failure aborts startup. If only optional self-access needs it, log a warning
+and keep the configured transport for peers. B's lookup remains unavailable
+and must never fall back to a proxy. Single-client registrations, contracts
+without a local implementation and absent providers keep their existing
+routing.
+
+The prototype verified the split for REST and gRPC and reused the same
+local instance for incoming REST. It published one contract record at a
+time. Staging multiple contracts together remains implementation work.
+
+#### Select an instance of the same contract
+
+**Proposed for Contracts 1.0 (Option B).** Keep `from` and `bind()` for
+fixed dependencies. A gear can also consume a contract whose providers
+have different gear names. Omit `from` only when the contract supplies a
+typed adapter for dynamic binding. Reject unsupported omissions at compile
+time. The adapter defines the stable contract key, scope encoding and
+supported transports. Use the consumer's transport policy and credentials.
+No provider name is needed to configure a dynamic lookup.
+
+For example, the [rate aggregator](../../../gears/bss/rate-provider/rate-provider/src/infra/discovery.rs)
+chooses a plugin instance from Types Registry by vendor and priority.
+Its GTS instance ID identifies a source without telling us which gear
+hosts it. The [consumer declaration and call](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#scopes-and-transport)
+use the same Rust interface for local, REST and gRPC calls.
+
+| Lookup | Selection |
+|---|---|
+| `get_scoped` or `try_get_scoped` | Read only the exact published provider entry. Apply the owner rule. A miss returns an error or `None`. |
+| `bind_scoped` with a named provider | Require both scope and provider to match. Retain the original gear view across cache invalidation. |
+| `bind_scoped` with an explicit consumer proxy | Use only its configured endpoint. Direct lookups cannot see this proxy. |
+| `bind_scoped` without an explicit binding | Create a handle using the typed adapter. Resolve each call as described below. |
+
+1. Check the exact contract and scope in the caller's gear view. For a
+   published provider, the owner uses its local implementation and peers
+   use the provider-selected client. Legacy single-client entries still
+   share that client. A known local provider awaiting publication, a failed
+   factory or a missing required local target cannot trigger remote fallback.
+2. Only for an absent registration with remote discovery enabled, ask
+   [Directory for the exact contract and scope](../toolkit-oop/DESIGN.md#cross-gear-discovery-for-scoped-contracts).
+   Use the configured transport. Require exactly one eligible target.
+   Never fall back to another scope, transport or ordinary client.
+3. Apply the existing deadline, retry and authorization rules to the chosen
+   source. Only the gear may select another plugin after failure. Obtaining
+   a handle early creates no startup edge to every plugin and changes no
+   publication phase. The gear defines readiness when no source is available
+   (plugin policy in #6191 and #6179).
+
+Key handles by consumer, contract and scope. Reject duplicate strict
+registrations. Legacy `register_scoped` replaces the entry and invalidates
+cached targets. If caching addresses, isolate selectors, protocols, gRPC
+service names and consumer settings. Recheck local ownership before reuse.
+
+**What the prototype verified.** Two processes ran
+`bss-rate-provider-ecb-plugin` and `bss-rate-provider-http-json-plugin`.
+Selecting their respective IDs returned `ecb` and `bank-x` over both REST
+and the same test gRPC service (`fixture.Rates`). Each uncached lookup used
+one Directory call. After ECB deregistration the aggregator selected
+`bank-x`. Unknown and duplicate eligible sources failed closed.
+The test used a SQLite-backed Types Registry, a gRPC Directory, hand-written
+transport adapters, an explicitly installed factory and synthetic quotes.
+It did not test generated BSS clients, production authentication or a
+replicated Directory.
+
+#### Readiness and Directory
+
+A shared listener may serve B while A's routes remain unavailable. Install the
+appropriate authenticator before exposing each surface. A process can return
+503 on `/readyz` during this interval. Waiting for the entire process to become
+ready would deadlock a caller that needs B to finish its own startup.
+
+- **Contract availability** concerns a particular provider. Do not advertise
+  unfinished operations to break a mutual wait.
+- **Discovery** supplies a candidate address. Ordinary lookup prefers serving
+  instances and retains the [startup fallback](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#discovery-and-readiness).
+  The host prompts lease renewal when startup completes and after a registration
+  that was still reporting `Starting`. A stale `Healthy` lease can outlive a process.
+- **Process readiness** combines lifecycle, initial discovery gates and health.
+  Local and static targets need no Directory probe. A first successful resolution
+  cannot prove continued reachability. Continue resolving calls after startup.
+- **Domain readiness** belongs to the provider. For example, an AM hierarchy read
+  must guard a required local root even if the service has a Directory entry.
+
+#### Waiting and recovery
+
+Async bound calls in parallel `init()` inherit cancellation and an absolute
+deadline in the current task. A call cap or nested deadline may shorten the
+remaining budget. Explicit scopes use `with_binding_deadline`. Spawned work
+needs its own propagation. Without a waiting scope a missing local target
+returns `BINDING_PENDING`. Synchronous methods and immediate stream opens do
+not wait for local registration.
+
+A caller still waiting for the local target or proxy installation has not dispatched.
+Once the operation enters the remote proxy, even a timeout during discovery
+may be reported conservatively as an unknown outcome. Never authorize a retry
+from that error alone.
+
+1. Reuse an address for a safe read only while its topology watch is confirmed
+   and the cache entry is fresh. Invalidate the affected REST gear or gRPC service
+   on change. Reset on a history gap. With an unavailable watch, resolve safe
+   reads on demand. A typed absence can be awaited within budget. A Directory
+   backend error ends recovery.
+2. A confirmed socket disconnect on an eligible unary `SafeRead` can trigger
+   one replacement lookup sequence. The request must be replayable by the
+   generated client. This policy is opt-in and does not stack with explicit
+   SDK retries. Application failures, status codes alone, TLS failures, writes
+   and streams do not qualify.
+3. Temporarily exclude the failing URI on that route. Ask Directory for a
+   different serving address and require acknowledgement of filtering. An old
+   server can answer ordinary discovery but cannot authorize this replay.
+   Directory supports this through the
+   [filtered lookups](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
+   A late failure from an excluded URI must not evict the replacement.
+4. Concurrent retries share the filtered lookup within one resolver, route
+   generation and exclusion set. Each caller retains its deadline. If the task
+   doing the lookup is cancelled, another waiter can take over. Share a brief
+   negative result or backend error too, so waiters do not queue separate RPCs.
+5. Reapply the consumer's TLS and authentication policy to the new endpoint.
+   Never downgrade to plaintext. A second disconnect ends this request. A later
+   independent call can prefer another replica or use a recovered original URI.
+
+The PoC uses a 1.5 s cache TTL, up to 750 ms for rediscovery inside the call
+budget, and up to 16 failed URIs per route for 5 s. A filtered result can be
+shared for 50 ms on success or 15 ms on absence or error. These are experimental
+settings. There is no cross-process coordination of lookups.
+
+#### Verification matrix
+
+Run the following checks on generated clients. Exercise startup in embedded and
+split hosts, then run transport failures over REST and supported gRPC paths.
+
+| Scenario | Required observation |
+|---|---|
+| B pauses in `post_init()` or `start()` | A can hold a handle. B can use prepared private state. Observe zero dispatches to B until publication. Fail either hook and verify no publication. |
+| B selects an outbound REST or gRPC override | B's lookups, declared handles and incoming handler share one local instance with zero outbound calls. Peer and process views use the configured transport. Repeat with both cache orders and after replacement. |
+| Same trait, separate aggregator and source scopes | Test REST/REST, REST/gRPC, gRPC/REST and gRPC/gRPC. Count calls per endpoint. Removing the source must fail the single-source fetch without rerouting it to the aggregator. |
+| Dynamic scope across two gears | Exercise both sources over REST and a shared gRPC service name. Reject unknown, ambiguous, unhealthy and wrong-service matches. Verify that only the aggregator switches sources after removal. |
+| Scoped handles | Test owner and peer in both cache orders, removal, replacement, failed local construction and isolation of explicit remote proxies. |
+| Local factory fails under an override | Optional self-access fails without remote fallback while peers retain their client. Exposure or required local access fails startup. |
+| B stages two contracts and the second blocks then fails | No view or waiting handle can reach the first. Verify both become visible together on success. |
+| Legacy provider registers explicitly in `init()` | Its existing lookup in `post_init()` still works. Verify consumed proxies are also installed before that hook. |
+| Cyclic handles, one-way read and C → A → B | Both start orders converge when providers succeed within budget |
+| Mutual waits or cancellation | Bounded exit without publishing an unfinished provider |
+| Delayed or failed hooks, shared listener | No call reaches an unfinished gear. A completed peer can serve with AuthN while the process is unready |
+| Mixed legacy and migrated consumers | Eager lookup, conditional wiring, settings isolation and shutdown still work |
+| Concurrent disconnects | Exercise both one shared binding and distinct consumer proxies. Count discovery RPCs separately from dispatches |
+| B1 then B2 die with valid leases | Two independent reads can recover via B2 then B3. No third dispatch for one read |
+| Restart on the same address | No automatic replay to the same URI. A new call on the same handle can succeed |
+| Directory stalls past cache expiry | The caller deadline can end lookup with zero provider dispatches |
+| Provider stalls on an open connection | One dispatch, unknown outcome, no replay. A new read works after recovery |
+
+The last two experiments pause and resume processes. They do not simulate every
+network partition. Verify credential rotation, replicated discovery, deployment
+policy and per-gear business invariants separately before production rollout.
+
+### Current consumer wiring
+
+Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) (accepted):
+
+- `#[toolkit::consumes]` generates a `ConsumerRegistration`. HostRuntime wires system and GTS publication clients early, then remaining consumers after application `init` and before `post_init`. A shared provider registration, including a provider-selected transport client, wins (`WireOutcome::Local`); otherwise the owner gets its own resolving client (`Remote` over REST by default, `RemoteGrpc` when declared `transport = grpc`) with its own `clients.consumes` tuning, including `require_tls`. The batch shares the discovery resolver unless overridden. The process supplies platform credentials. Unregistered owners use the process-wide hub. Consumers use `get()`/`try_get()` unchanged.
+- Only discovery-bound remote dependencies add discovery gates to `/readyz`. Local and static-endpoint (`endpoint`/`grpc_endpoint`) bindings are resolved at wiring time.
+- `#[toolkit::consumes]` adds no startup or drain edges. Legacy `#[toolkit::gear(deps = [...])]` still links the provider and orders initialization.
+- An eager provider that must be visible before consumer wiring registers its implementation directly or calls its generated `wire_*` methods explicitly in `init`.
 
 ### D1: Two-Layer Trait Architecture
 
@@ -439,13 +1060,18 @@ Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. The se
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-decision-default-delegation`
 
+In the [combined proposal](#contract-authoring-and-publication), the macro
+writes the REST redeclaration described below. The same separation applies
+after expansion. Authors can retain separate source files for standalone
+projections.
+
 **Decision**: The contract and its protocol projection are **two distinct Rust traits** in the SDK crate. The base trait (e.g., `NotificationBackend`) carries the domain contract with zero transport annotations. The protocol projection (e.g., `NotificationBackendRest`) **extends** the base via a `: Base` supertrait bound and redeclares each method with protocol-specific annotations (`#[post]`, `#[streaming]`, `#[retryable]`). The `#[toolkit::rest_contract]` macro converts the redeclared methods into default methods that delegate to the base trait via fully-qualified call syntax: `Base::method(self, ...)`. The generated REST client provides a single HTTP dispatch implementation of the base trait; the projection trait's empty impl picks up the delegating defaults.
 
 **Why two traits, not one**:
 
 1. **The contract is the domain, the projection is the wire format**. A compile-time plugin or an in-process implementation depends only on the base trait. It does not import `reqwest`, `axum`, or any transport crate. The base trait is what consumers write against (`Arc<dyn NotificationBackend>`). Mixing HTTP path annotations and streaming markers into the domain trait would pollute the plugin author's world with transport they don't care about.
 
-2. **The projection is protocol-specific**. Multiple projections can coexist on the same base: `NotificationBackendRest` (HTTP), `NotificationBackendGrpc` (protobuf, future). Each lives in its own file, feature-gated independently. Adding a projection is non-breaking — it introduces a new trait extending the existing base, leaves the base untouched, and generates its own client struct.
+2. **The projection is protocol-specific**. Multiple projections can coexist on the same base: `NotificationBackendRest` (HTTP), `NotificationBackendGrpc` (protobuf). Standalone projections can live in separate files with independent feature gates. Adding a projection is non-breaking — it introduces a new trait extending the existing base, leaves the base untouched, and generates its own client struct.
 
 3. **Compile-time enforcement, not runtime convention**. Because the projection uses `: Base` as a supertrait, the Rust trait system enforces that implementors of the projection also implement the base. Because each method is redeclared, the compiler verifies that parameter types, return types, and error types in the projection match the base exactly. Drift between the two is impossible — the code will not compile.
 
@@ -620,7 +1246,9 @@ See `libs/toolkit-contract-macros/src/contract_error.rs` and `libs/toolkit-contr
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-decision-openapi-well-known`
 
-**Decision**: Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. The service directory validates this spec at registration time by checking endpoint presence, HTTP methods, and content types against the expected contract spec generated by the macro.
+**Decision**: Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. The deferred registration check would validate endpoint presence, HTTP methods, and content types against the expected contract spec generated by the macro.
+
+**Status**: Serving at the well-known path is shipped; registration-time validation is deferred with the directory workstream.
 
 **Rationale**: A single, predictable discovery point for the contract spec. Validation at registration time catches mismatches before any request is routed, not at runtime when the first call fails. The generated spec serves as a minimum conformance contract -- remote services may extend the API with additional endpoints.
 
@@ -724,8 +1352,8 @@ impl RestApiCapability for MyGear {
 | `cf-gears-toolkit-contract-macros` | proc-macro | `#[toolkit::rest_contract]` -- generates REST client struct, server route registration functions (`register_<name>_routes()`, `register_<name>_routes_with()`), HTTP binding IR, SSE streaming, retryable methods. There is no per-trait OpenAPI spec function: the route registration function registers each operation into the `OpenApiRegistry` it is given, through `OperationBuilder`. `#[derive(ContractError)]` -- generates Problem Details conversion with `error_code` + `error_domain`. Method annotations: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[streaming]`, `#[retryable]`. |
 | `toolkit-contract` (package `cf-gears-toolkit-contract`), `runtime` module | lib | No separate runtime crate. `libs/toolkit-contract/src/runtime/`, behind the `runtime-client` feature (which `rest-client` enables): `ClientConfig` (base URL, timeout, retry policy) and `RetryConfig` in `runtime::config`, `retry_with_backoff` (exponential backoff) in `runtime::retry`, the SSE stream parser (byte stream to typed events) in `runtime::sse`. HTTP goes through `toolkit-http`. The crate root re-exports `Problem` from `toolkit_canonical_errors` (feature `canonical-errors`, `libs/toolkit-contract/src/lib.rs`). |
 | Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits (unconditional, so both `rest-client` and `rest-server` builds see them; the generated client and the route registration function carry their own feature gates). Feature-gated: `rest-client` enables `toolkit-contract/rest-client` (HTTP via `toolkit-http`) and the generated REST client. `rest-server` feature enables server route registration function (`register_<name>_routes()`) and `OperationBuilder`, `axum`, `utoipa` dependencies. Without features, only the base trait is available. |
-| `cf-toolkit` (modified) | lib | ClientHub: fallback resolution (compile-time first, then REST proxy from directory). Gear lifecycle: new proxy wiring phase after plugin discovery, before post-init. |
-| `cf-toolkit-macros` (modified) | proc-macro | Alignment with ADR-0004 (PR #1380) gear/plugin declaration macros. |
+| `cf-toolkit` (modified) | lib | ClientHub per-owner views; HostRuntime wiring for remaining application consumers after `init`, before `post_init`; discovery-driven resolving clients and `/readyz` gating (ADR-0004). |
+| `cf-toolkit-macros` (modified) | proc-macro | `#[toolkit::consumes]` and `#[toolkit::provides]` (ADR-0004), aligned with the gear/plugin declaration macros (PR #1380). |
 
 ### SDK Crate Layout (per gear)
 
@@ -754,7 +1382,7 @@ Contract integrity is enforced at multiple levels, from compile-time through to 
 | 2. Macro-time | `cargo build` | Duplicate `(verb, path)` detection; missing HTTP verb on a projection method. The macro cannot check coverage against the base — it does not see the base trait's method set at expansion time | Two methods bound to the same route; an unannotated projection method |
 | 2b. Coverage | `cargo test` (opt-in) | `#[rest_contract(require_full_coverage)]` emits a test running `validate_http_binding` against the base `Contract` IR | Base trait methods with no REST binding, `version` ↔ `base_path` drift |
 | 3. Test-time | `cargo test` | Round-trip tests for `ContractError` (serialize to Problem Details, deserialize back, assert variant match) | Error code drift, serialization schema changes, lost context fields |
-| 4. Registration-time | Service boot | Directory fetches `/.well-known/openapi.json` and validates endpoint presence, HTTP methods, content types against the expected spec | Missing endpoints on remote services, wrong HTTP methods, content type mismatches |
+| 4. Registration-time (deferred, not on main) | Service boot | Directory fetches `/.well-known/openapi.json` and validates endpoint presence, HTTP methods, content types against the expected spec | Missing endpoints on remote services, wrong HTTP methods, content type mismatches |
 | 5. Design-time | Architecture | Naming convention (suffix = operational semantics), structural enforcement (no projection = local-only) | Architectural misuse (calling a remote contract in a transaction, adding a projection to an Extension) |
 
 ## 6. Risks / Trade-offs
@@ -775,7 +1403,7 @@ The `#[toolkit::rest_contract]` macro must parse trait definitions, generate cli
 
 OpenAPI schema generation requires `schemars` as a dependency on all request/response types. This adds a transitive dependency tree.
 
-**Mitigation**: Feature-gated behind `rest-client`. Compile-time-only consumers never pull in `schemars`. The dependency is paid only by crates that actually generate or consume OpenAPI specs.
+**Mitigation**: Accepted cost. `schemars` and `utoipa` are not gated, because the same DTOs serve the server-side registry and local callers; only the HTTP transport stack is behind `rest-client`.
 
 ### [Trade-off] Four Types Add Naming Ceremony
 
@@ -791,7 +1419,7 @@ The REST projection generates `register_<trait>_routes()` for the methods it can
 
 ### [Trade-off] gRPC Projection Is Client-Only
 
-REST and gRPC projections are both supported. `#[toolkit::grpc_contract]` ([ADR-0008](./ADR/0008-cpt-cf-binding-adr-grpc-projection.md), `libs/toolkit-contract-macros/src/grpc_contract.rs`) generates the gRPC client and resolving client; the server side is hand-written.
+REST and gRPC projections are both supported. REST is the default for tenant-plane calls; gRPC is an explicit opt-in (`#[toolkit::consumes(.., transport = grpc)]`). `#[toolkit::grpc_contract]` ([ADR-0008](./ADR/0008-cpt-cf-binding-adr-grpc-projection.md), `libs/toolkit-contract-macros/src/grpc_contract.rs`) generates the gRPC client and resolving client; the server side is hand-written.
 
 **Justification**: The two-layer architecture is transport-agnostic by design: the gRPC projection was added without changes to base traits, consumers, or the contract type system.
 

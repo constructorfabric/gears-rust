@@ -1480,4 +1480,95 @@ mod tests {
             "Inner service future should NOT have completed"
         );
     }
+
+    /// A full buffer fails fast with `Overloaded` instead of waiting (#6701).
+    ///
+    /// `tower::buffer::Buffer` is a bounded channel in front of a worker task.
+    /// The worker takes a request off the channel and only then polls the
+    /// inner service; while that service is not ready, the worker holds the
+    /// request and its channel slot is free again. So with capacity 1 the
+    /// buffer is full once request 1 is held by the worker and request 2 sits
+    /// in the channel, and request 3 must get `Overloaded`.
+    ///
+    /// The inner service is never ready and signals when the worker first
+    /// polls it, so every step is driven by state, not by timing. The
+    /// timeouts only stop a broken build from hanging.
+    #[tokio::test]
+    async fn test_buffer_overflow_returns_overloaded() {
+        use crate::response::ResponseBody;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tower::Service;
+
+        /// Never ready; signals `polled` each time the buffer worker polls it.
+        #[derive(Clone)]
+        struct NeverReadyService {
+            polled: Arc<tokio::sync::Notify>,
+        }
+
+        impl Service<http::Request<Full<Bytes>>> for NeverReadyService {
+            type Response = http::Response<ResponseBody>;
+            type Error = HttpError;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                self.polled.notify_one();
+                Poll::Pending
+            }
+
+            fn call(&mut self, _: http::Request<Full<Bytes>>) -> Self::Future {
+                unreachable!("the service never reports ready, so it is never called")
+            }
+        }
+
+        let polled = Arc::new(tokio::sync::Notify::new());
+        // No retry and no concurrency limit: `LoadShed` would otherwise answer
+        // request 1 itself with `Overloaded` instead of letting it reach the
+        // worker. The https:// URLs pass scheme validation with and without
+        // `fips`; no connection is made.
+        let client = HttpClientBuilder::new()
+            .retry(None)
+            .concurrency_limit(None)
+            .buffer_capacity(1)
+            .build_with_inner_service(
+                NeverReadyService {
+                    polled: Arc::clone(&polled),
+                }
+                .boxed_clone(),
+            );
+
+        // Request 1: the worker takes it and waits on the inner service.
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.get("https://fake/first").send().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), polled.notified())
+            .await
+            .expect("the buffer worker should take request 1 and poll the inner service");
+
+        // Request 2: one poll reserves the free channel slot and sends the
+        // request into it, then waits for a response that never comes.
+        let second = client.get("https://fake/second").send();
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            result = &mut second => panic!("request 2 should wait in the buffer, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        // Request 3: the buffer is full, so it must fail at once.
+        let third = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get("https://fake/third").send(),
+        )
+        .await
+        .expect("a request to a full buffer must not wait");
+        assert!(
+            matches!(third, Err(HttpError::Overloaded)),
+            "expected Overloaded from a full buffer, got {third:?}"
+        );
+
+        first.abort();
+    }
 }

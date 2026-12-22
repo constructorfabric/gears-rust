@@ -40,7 +40,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CI_PREINSTALLED_TOOLS: nextest
   # The one cargo-gears pin for CI; gears.mk reads it from the environment too.
-  CARGO_GEARS_VERSION: 0.0.8
+  CARGO_GEARS_VERSION: 0.0.10
   # Pinned nightly toolchain used by the coverage job. Independent of the pin in
   # shear-nightly.yml — they happen to match today but need not.
   RUSTUP_TOOLCHAIN_NIGHTLY: nightly-2026-08-21
@@ -59,6 +59,7 @@ jobs:
     outputs:
       rust:   ${{ steps.filter.outputs.rust }}
       fips:   ${{ steps.filter.outputs.fips }}
+      fips_consumers: ${{ steps.filter.outputs.fips_consumers }}
       magika: ${{ steps.filter.outputs.magika }}
       onnx_embedding: ${{ steps.filter.outputs.onnx_embedding }}
       graph_storage: ${{ steps.filter.outputs.graph_storage }}
@@ -91,6 +92,7 @@ jobs:
               - 'tools/scripts/tests/test_crypto_facade.py'
               - 'tools/scripts/check_tonic_tls.py'
               - 'tools/scripts/tests/test_tonic_tls.py'
+              - 'tools/scripts/tests/test_ci_filters.py'
               # Input to `make check-release-config` in the repo-checks job: a config-only
               # edit must still get the release configuration validated.
               - 'release-plz.toml'
@@ -116,6 +118,30 @@ jobs:
               - 'libs/toolkit-contract/**'
               - 'libs/toolkit-contract-macros/**'
               - 'libs/rustls-*/**'
+              # Native FIPS consumers the job builds and tests ("Check FIPS
+              # sidecar configuration", "Test native FIPS consumers"): without
+              # them a change here plus Cargo.lock loses the macOS lane, and a
+              # source-only change skips FIPS entirely. signed_url/ and
+              # content/hash.rs and content/hash_mode.rs (with hash_tests.rs and
+              # hash_mode_tests.rs) use the native crypto provider; their tests
+              # run via `--lib`. Other file-storage sources are `fips_consumers`.
+              - 'gears/file-storage/file-storage/Cargo.toml'
+              - 'gears/file-storage/file-storage/src/bin/**'
+              - 'gears/file-storage/file-storage/src/infra/signed_url/**'
+              - 'gears/file-storage/file-storage/src/infra/content/hash.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_mode.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_tests.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_mode_tests.rs'
+              - 'gears/credstore/credstore/Cargo.toml'
+              - 'gears/credstore/credstore/src/domain/secret/fence.rs'
+            # Any file-storage source: test-fips runs the crate's whole `--lib`
+            # under `toolkit/fips`, and SHA-256 / signed-URL callers sit all over
+            # the crate (domain/, infra/backend/, bin/). Matched alone, it runs
+            # only the Linux leg and only the file-storage commands: no macOS
+            # runner (scarce), no `make test-fips`. The nightly macOS FIPS run of
+            # file-storage is tracked separately.
+            fips_consumers:
+              - 'gears/file-storage/file-storage/src/**/*.rs'
             magika:
               - 'gears/file-parser/**'
             onnx_embedding:
@@ -259,8 +285,8 @@ jobs:
           shared-key: pr-clippy-${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      # Database image tags are pinned in libs/test-containers (docs/TESTING.md
-      # 4.4). A fixture that constructs a container any other way re-introduces
+      # Database image tags are pinned in libs/test-containers
+      # (docs/toolkit_unified_system/15_testing_and_ci.md 4.4). A fixture that constructs a container any other way re-introduces
       # the transitive pin through Cargo.lock that issue #4616 removed: a
       # dependency bump then moves the database under every test with nothing in
       # the diff to show it.
@@ -289,6 +315,14 @@ jobs:
       # their code (E0308, DE0904, clippy::...) when the command fails.
       - name: cargo clippy
         run: tools/scripts/with_rust_annotations.sh make clippy
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Clippy
+          hook: pre-push
+          reproduce: make clippy
 
   # Python checks of repo files. They need no Rust toolchain, so they run in
   # their own short job.
@@ -494,6 +528,10 @@ jobs:
         # test binary -- see gears-rust.mk.
         run: tools/scripts/with_rust_annotations.sh make test-cluster-k8s
 
+      - name: Test service-discovery shared storage (k3s)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-service-discovery-k8s
+
       - name: Test resource-group (pg smoke, integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # Fail if Docker is unreachable instead of letting the suite skip itself
@@ -599,6 +637,10 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=cluster-redis
 
+      - name: Test service-discovery shared storage (PostgreSQL, Redis)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=service-discovery-storage
+
       - name: Test durable-execution (PostgreSQL and subprocess recovery)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-durable-execution-pg
@@ -606,6 +648,12 @@ jobs:
       - name: Test toolkit-db (sqlite integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-sqlite
+
+      # The other toolkit-db lanes turn `otel` on, so only this one runs the build
+      # without the outbox metrics.
+      - name: Test toolkit-db (sqlite integration, without otel)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-sqlite-no-otel
 
       - name: Test toolkit-db (pg integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
@@ -651,6 +699,7 @@ jobs:
       !cancelled()
       && (needs.changes.result != 'success'
       || needs.changes.outputs.fips == 'true'
+      || needs.changes.outputs.fips_consumers == 'true'
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
@@ -659,8 +708,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        # macOS lane on PRs only when FIPS code changed (filter `fips`): hosted
+        # macOS runners are scarce and the lane found no macOS-only failure in
+        # PRs where only `deps`/`ci` matched (gears-rust#6540). Push to main,
+        # workflow_dispatch and a failed `changes` job keep all three OSes.
+        # Only `fips_consumers` matched (a PR or a push): the Linux leg alone.
+        os: >-
+          ${{ fromJSON(
+                (needs.changes.result != 'success'
+                 || github.event_name == 'workflow_dispatch'
+                 || needs.changes.outputs.fips == 'true'
+                 || (github.event_name != 'pull_request'
+                     && (needs.changes.outputs.deps == 'true'
+                         || needs.changes.outputs.ci == 'true')))
+                && '["ubuntu-latest","macos-latest","windows-latest"]'
+                || (needs.changes.outputs.deps == 'true'
+                    || needs.changes.outputs.ci == 'true')
+                && '["ubuntu-latest","windows-latest"]'
+                || '["ubuntu-latest"]') }}
     env:
+      # `consumers`: only `fips_consumers` matched. Then the job runs just the
+      # file-storage commands; everything else keeps the full set.
+      FIPS_SCOPE: >-
+        ${{ (needs.changes.result != 'success'
+             || github.event_name == 'workflow_dispatch'
+             || needs.changes.outputs.fips == 'true'
+             || needs.changes.outputs.deps == 'true'
+             || needs.changes.outputs.ci == 'true')
+            && 'full' || 'consumers' }}
       RUSTFLAGS: "-C debuginfo=0"
       # macos-latest is macOS 26, which has no corecrypto FIPS certificate yet
       # and is not in SUPPORTED_OE_MACOS_MAJOR. Remove when it is (#5676).
@@ -764,7 +839,7 @@ jobs:
       # Linux: aws-lc-fips path via the existing make target
       # (cf-gears-toolkit + cf-gears-toolkit-http, bootstrap + fips).
       - name: FIPS tests (Linux / aws-lc-fips)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.FIPS_SCOPE == 'full'
         shell: bash
         run: make test-fips
 
@@ -800,7 +875,9 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p cf-gears-file-storage --features toolkit/fips --lib --bin sidecar
-          cargo test --locked -p cf-gears-credstore --features toolkit-security/fips --lib domain::secret::fence
+          if [ "$FIPS_SCOPE" = full ]; then
+            cargo test --locked -p cf-gears-credstore --features toolkit-security/fips --lib domain::secret::fence
+          fi
 
   # The gear's whole suite against a real PostgreSQL with pgvector, and its
   # own coverage floor, in one pass.
@@ -1389,6 +1466,17 @@ jobs:
           large-packages: true
           swap-storage: true
 
+      # The instrumented test binaries of the whole workspace outgrow what the
+      # step above frees: the runner died with "No space left on device" three
+      # times in a row. Drop what the build does not use and show the room left.
+      - name: Free more disk space
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /opt/microsoft /usr/local/.ghcup
+          sudo docker image prune --all --force || true
+          df -h /
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1455,6 +1543,9 @@ jobs:
       #   7. The quota-enforcement storage plugin's PostgreSQL suites. These
       #      live behind `#![cfg(feature = "postgres")]`. Keep in sync with
       #      the `quota-enforcement-pg` lane of `make test-integration`.
+      #   8. The service-discovery shared-storage and recovery suites.
+      #   9. The service-discovery unit suite in an isolated build with no
+      #      storage features, so it covers the featureless image's startup.
       #
       # The per-binary k3s loop (one container per binary, cleaned between —
       # nextest's process-per-test would start ~70 of them) lives in the
@@ -1532,6 +1623,17 @@ jobs:
           compact_profraw
           fresh_report
           "$W" cargo llvm-cov nextest --no-report -p cf-gears-quota-enforcement-storage-plugin --features postgres
+          # Pass 8: service-discovery shared-storage and recovery suites.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --features integration \
+            -E 'test(/postgres_shared_directory$|redis_shared_directory$|redis_directory_|real_postgres_gears_recover_after_a_change_feed_disconnect$/)'
+          # Pass 9: service-discovery with the same storage features as the
+          # standard Flight Control image. Workspace feature unification can
+          # enable shared backends and compile out the featureless stub.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --no-default-features --lib
           # Merge into the single report that gets uploaded.
           compact_profraw
           cargo llvm-cov report --lcov --output-path lcov.info
@@ -1614,17 +1716,13 @@ jobs:
         with:
           version: ${{ env.CARGO_GEARS_VERSION }}
 
-      # rust-lang/rust-clippy renamed `master` to `main`, but dylint (up to 6.2.0) clones it and
-      # checks out `master`, so building the dylint driver fails. Serve that clone from a local
-      # mirror whose default branch `master` is `main`. Remove once dylint checks out `main`.
-      - name: Work around dylint's hard-coded rust-clippy `master`
-        shell: bash
-        run: |
-          mirror="$RUNNER_TEMP/rust-clippy.git"
-          git clone --bare --quiet https://github.com/rust-lang/rust-clippy "$mirror"
-          git -C "$mirror" branch -f master main
-          git -C "$mirror" symbolic-ref HEAD refs/heads/master
-          git config --global url."file://$mirror".insteadOf https://github.com/rust-lang/rust-clippy
-
       - name: Run architecture lints
         run: tools/scripts/with_rust_annotations.sh make dylint
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Architecture lints (dylint)
+          hook: pre-push
+          reproduce: make dylint

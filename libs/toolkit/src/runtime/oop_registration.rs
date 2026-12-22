@@ -20,7 +20,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use cf_system_sdks::directory::{
-    DirectoryInvalidArgument, DirectoryPermissionDenied, RegisterInstanceInfo,
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryPermissionDenied,
+    RegisterInstanceInfo,
 };
 
 use crate::runtime::PresenceManager;
@@ -61,6 +62,9 @@ enum RejectionKind {
 fn classify_rejection(err: &anyhow::Error) -> RejectionKind {
     if err.is::<DirectoryInvalidArgument>() {
         return RejectionKind::Permanent(Some("Check its configured labels and endpoint URIs"));
+    }
+    if err.is::<DirectoryLeaseConflict>() {
+        return RejectionKind::Permanent(None);
     }
     if err.is::<DirectoryPermissionDenied>() {
         return RejectionKind::Permanent(Some(

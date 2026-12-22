@@ -12,7 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 use cf_system_sdks::directory::{
-    DIRECTORY_SERVICE_NAME, DirectoryClient as _, DirectoryGrpcClient, RegisterInstanceInfo,
+    DIRECTORY_SERVICE_NAME, DeregisterInstanceRequest, DirectoryClient as _, DirectoryGrpcClient,
+    DirectoryService, DirectoryServiceServer, HeartbeatRequest, ListAllInstancesRequest,
+    ListAllInstancesResponse, ListInstancesRequest, ListInstancesResponse, ProtoRegistrationLease,
+    RegisterInstanceInfo, RegisterInstanceRequest, RegisterInstanceResponse,
+    ResolveGrpcServiceRequest, ResolveGrpcServiceResponse, ResolveRestServiceRequest,
+    ResolveRestServiceResponse,
 };
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SerialNumber};
 use rustls::pki_types::ServerName;
@@ -172,31 +177,77 @@ pub fn echo_installer(calls: &Arc<AtomicUsize>) -> RegisterGrpcServiceFn {
     }
 }
 
-/// A `DirectoryService` that accepts every call with an empty message, which
-/// a protobuf client decodes as a default response; counts its calls.
+/// A `DirectoryService` that grants every registration a lease of the caller's
+/// session and refuses any other call; counts all of its calls.
 #[derive(Clone)]
 struct AcceptingDirectory(Arc<AtomicUsize>);
 
-impl NamedService for AcceptingDirectory {
-    const NAME: &'static str = DIRECTORY_SERVICE_NAME;
+impl AcceptingDirectory {
+    /// Counts a call this test does not expect and refuses it.
+    fn refuse<T>(&self) -> Result<tonic::Response<T>, tonic::Status> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(tonic::Status::unimplemented("only registration is served"))
+    }
 }
 
-impl tower::Service<http::Request<Body>> for AcceptingDirectory {
-    type Response = http::Response<Body>;
-    type Error = Infallible;
-    type Future =
-        Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+#[tonic::async_trait]
+impl DirectoryService for AcceptingDirectory {
+    async fn register_instance(
+        &self,
+        request: tonic::Request<RegisterInstanceRequest>,
+    ) -> Result<tonic::Response<RegisterInstanceResponse>, tonic::Status> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let session_id = request.into_inner().session_id;
+        Ok(tonic::Response::new(RegisterInstanceResponse {
+            lease_ttl_ms: 30_000,
+            lease: Some(ProtoRegistrationLease {
+                lease_id: session_id.clone(),
+                session_id,
+                generation: 1,
+            }),
+        }))
     }
 
-    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            let mut grpc = tonic::server::Grpc::new(RawBytes);
-            Ok(grpc.unary(Reply(Vec::new()), req).await)
-        })
+    async fn deregister_instance(
+        &self,
+        _request: tonic::Request<DeregisterInstanceRequest>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        self.refuse()
+    }
+
+    async fn heartbeat(
+        &self,
+        _request: tonic::Request<HeartbeatRequest>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        self.refuse()
+    }
+
+    async fn resolve_grpc_service(
+        &self,
+        _request: tonic::Request<ResolveGrpcServiceRequest>,
+    ) -> Result<tonic::Response<ResolveGrpcServiceResponse>, tonic::Status> {
+        self.refuse()
+    }
+
+    async fn resolve_rest_service(
+        &self,
+        _request: tonic::Request<ResolveRestServiceRequest>,
+    ) -> Result<tonic::Response<ResolveRestServiceResponse>, tonic::Status> {
+        self.refuse()
+    }
+
+    async fn list_instances(
+        &self,
+        _request: tonic::Request<ListInstancesRequest>,
+    ) -> Result<tonic::Response<ListInstancesResponse>, tonic::Status> {
+        self.refuse()
+    }
+
+    async fn list_all_instances(
+        &self,
+        _request: tonic::Request<ListAllInstancesRequest>,
+    ) -> Result<tonic::Response<ListAllInstancesResponse>, tonic::Status> {
+        self.refuse()
     }
 }
 
@@ -206,7 +257,7 @@ fn directory_installer(calls: &Arc<AtomicUsize>) -> RegisterGrpcServiceFn {
     RegisterGrpcServiceFn {
         service_name: DIRECTORY_SERVICE_NAME,
         register: Box::new(move |routes| {
-            routes.add_service(directory.clone());
+            routes.add_service(DirectoryServiceServer::new(directory.clone()));
         }),
     }
 }

@@ -126,7 +126,11 @@ Every query carries `catalog: CatalogRef { tenant_id }`. This is the target cata
 assertion of permission or a replacement for the caller's tenant. The provider authenticates the
 context and obtains PDP constraints for `plan:read` (resolve/current revision) or `price:read`.
 The gate checks the explicit catalog tenant against those constraints; unknown/nonapproved/foreign
-price IDs disclose no price. A system-looking subject has no authorization bypass. Configured PDP
+price IDs disclose no price. A platform service subject homed in another tenant takes the service
+read path on every read of the contract instead (D-567): one decision on `plan:service_read`
+(`resolve`, `current_revision` and the two plan lists) or `price:service_read` (`price`) with the
+catalog tenant as the decision's context tenant, whose scope must hold that tenant; a list names no
+resource id, and its scope narrows the list as `plan:read`'s does. A system-looking subject has no authorization bypass. Configured PDP
 or Products unavailability remains 503; definite Products denials retain their canonical error.
 
 `ResolveQuery` names revision, date, optional item and `PricePin { item_id, dimension_value,
@@ -343,7 +347,8 @@ validation, then serializable generation recheck and receipt commit. New resolut
 plan/price read grants. Exact authorized replay never consults live dependencies or refreshes TTL.
 
 The snapshot records all revision/price generations and the local inputs used to project bindings.
-Recheck covers entries, policies, dimensions and settings too. A local change rolls back and uses
+Recheck covers entries, policies and dimensions too. The tenant settings are not local: they are
+read once from the Settings Service with the detached reads and are not rechecked (D-557). A local change rolls back and uses
 the G2 bounded capture loop; repeated change returns ResolutionChanged. Server time is sampled only
 after rechecking command/business uniqueness and generations in the final transaction. A revision
 becoming due during provider work forces recapture. Price windows are UTC and half-open; temporary

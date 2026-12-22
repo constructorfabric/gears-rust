@@ -335,8 +335,13 @@ impl Default for ApiGatewayConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Defaults {
-    /// Global request body size limit in bytes
+    /// Default transport and extractor body limits in bytes.
     pub body_limit_bytes: usize,
+
+    /// Maximum transport body limit an operation can declare. Unset, it is
+    /// `body_limit_bytes`, so no operation can raise its limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_limit_bytes: Option<usize>,
 
     /// Deadline for producing a response, as a humantime duration (`"30s"`,
     /// `"2m"`, `"1500ms"`). A request whose handler has not returned a
@@ -365,6 +370,7 @@ impl Default for Defaults {
     fn default() -> Self {
         Self {
             body_limit_bytes: default_body_limit_bytes(),
+            max_body_limit_bytes: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_request_timeout: None,
         }
@@ -376,13 +382,25 @@ impl Defaults {
     ///
     /// A zero `request_timeout` would fail every request with 504 before its
     /// handler could run, so it is refused at startup. There is deliberately no
-    /// upper bound unless `max_request_timeout` is configured. When set, the
-    /// cap must be at least as large as the default deadline.
+    /// upper bound on operation deadlines unless `max_request_timeout` is
+    /// configured. Operation body limits cannot exceed `body_limit_bytes`
+    /// unless `max_body_limit_bytes` is configured. A configured cap must be at
+    /// least as large as its default.
     ///
     /// # Errors
-    /// Returns a human-readable description when the default is zero or the
-    /// maximum is below the default.
+    /// Returns an error if `request_timeout` is zero, if `max_request_timeout`
+    /// is shorter than `request_timeout`, or if `max_body_limit_bytes` is
+    /// smaller than `body_limit_bytes`.
     pub fn validate(&self) -> Result<(), String> {
+        if self
+            .max_body_limit_bytes
+            .is_some_and(|max| max < self.body_limit_bytes)
+        {
+            return Err(
+                "invalid api_gateway configuration: `defaults.max_body_limit_bytes` must be greater than or equal to `defaults.body_limit_bytes`"
+                    .to_owned(),
+            );
+        }
         if self.request_timeout.is_zero() {
             return Err(
                 "invalid api_gateway configuration: `defaults.request_timeout` must be greater \

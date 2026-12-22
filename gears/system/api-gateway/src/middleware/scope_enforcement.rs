@@ -208,7 +208,6 @@ pub async fn scope_enforcement_middleware(
     // Use the concrete URI path for glob pattern matching (not MatchedPath which
     // returns the route template like "/{*path}" for catch-all routes).
     let path = req.uri().path();
-    let path = common::resolve_path(&req, path);
     let method = req.method().as_str();
 
     // Get SecurityContext from request extensions (populated by auth middleware)
@@ -216,7 +215,7 @@ pub async fn scope_enforcement_middleware(
         // No SecurityContext means auth middleware didn't run or request is unauthenticated.
         // If the path matches a protected route, reject with 401 Unauthorized.
         // Otherwise, let it pass through for public/unprotected routes.
-        if state.rules.matches_protected_route(&path, method) {
+        if state.rules.matches_protected_route(path, method) {
             tracing::warn!(
                 path = %path,
                 method = %method,
@@ -239,7 +238,7 @@ pub async fn scope_enforcement_middleware(
     // Check scopes
     if let Err(canonical) = state
         .rules
-        .check(&path, method, security_context.token_scopes())
+        .check(path, method, security_context.token_scopes())
     {
         // `instance` / `trace_id` are filled by the canonical error
         // middleware (`toolkit::api::canonical_error_middleware`) on the

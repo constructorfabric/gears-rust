@@ -31,7 +31,9 @@ integration = []
 
 [dependencies]
 # SDK - public API, models, and errors
-resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.4.2", path = "../resource-group-sdk", features = ["odata"] }
+# `rest-client`: the REST clients `#[toolkit::provides]` wires when the
+# provider is configured remote; `rest-server`: the generated route registration.
+resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.4.2", path = "../resource-group-sdk", features = ["odata", "rest-client", "rest-server"] }
 
 # Core dependencies
 anyhow = { workspace = true }
@@ -59,6 +61,10 @@ uuid = { workspace = true }
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 
+# Membership-guard dispatch: per-guard timeouts and panic containment
+tokio = { workspace = true, features = ["time"] }
+futures = { workspace = true }
+
 # Error handling
 thiserror = { workspace = true }
 
@@ -72,6 +78,7 @@ types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # Local dependencies
 toolkit = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
+toolkit-contract = { workspace = true, features = ["runtime-client", "rest-server"] }
 toolkit-db = { workspace = true, features = ["sqlite", "pg"] }
 toolkit-gts = { workspace = true }
 toolkit-db-macros = { workspace = true }
@@ -81,7 +88,7 @@ toolkit-macros = { workspace = true }
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 # "test-support" enables `connect_db_with_metric_callback` and
@@ -97,10 +104,14 @@ toolkit-db = { workspace = true, features = ["sqlite", "pg", "test-support"] }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
 # Database images are pinned centrally; `Postgres::default()` would take its
-# tag from testcontainers-modules (see docs/TESTING.md 4.4).
+# tag from testcontainers-modules (see docs/toolkit_unified_system/15_testing_and_ci.md 4.4).
 test-containers = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
+# tests/rest_contract_test.rs: the production route-auth stack and the
+# credentials the generated REST clients carry.
+toolkit-http-middleware = { workspace = true }
+secrecy = { workspace = true }
 # Enable the SDK `test-util` feature so integration-test fakes can build the
 # canonical-error envelopes via `types_registry_sdk::testing`.
 types-registry-sdk = { workspace = true, features = ["test-util"] }

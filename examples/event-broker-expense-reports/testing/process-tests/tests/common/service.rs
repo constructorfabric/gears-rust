@@ -108,7 +108,7 @@ const LIVE_BUSY_BOUND: Duration = Duration::from_secs(5);
 /// The SQLite file several service processes of one test use as the reports
 /// database.
 ///
-/// A test passes [`Self::dsn`] as `REPORTS_DATABASE_URL` in the [`Changes`] of
+/// A test passes [`Self::config_dsn`] as `REPORTS_DATABASE_URL` in the [`Changes`] of
 /// every process that must share it, and declares this value before those
 /// processes, so it is dropped after them. Dropping it removes the file's
 /// directory. The test itself reads and writes the file
@@ -136,9 +136,18 @@ impl ReportsDatabase {
         Self { directory }
     }
 
-    /// The DSN of the file, as toolkit-db takes a gear's `dsn`.
+    /// The DSN of the file for the test's own direct connections: percent-escaped as sqlx
+    /// reads it. A process's `REPORTS_DATABASE_URL` takes [`Self::config_dsn`] instead.
     pub fn dsn(&self) -> String {
         Self::dsn_in(self.directory.path())
+    }
+
+    /// The DSN of the file as toolkit-db takes a gear's `dsn`: `sqlite://`, the raw path and
+    /// `?mode=rwc`. Gear config does not percent-decode, so it must not carry
+    /// [`Self::dsn`]'s escapes, which would name another file when the directory has a `%` or
+    /// `#`. A `?` in the directory cannot be written in a DSN at all.
+    pub fn config_dsn(&self) -> String {
+        Self::config_dsn_in(self.directory.path())
     }
 
     /// `text`, a UUID, as a value to bind to a `?` of this file's statements:
@@ -154,10 +163,10 @@ impl ReportsDatabase {
     }
 
     /// The [`Changes`] that point a process at the file: only
-    /// `REPORTS_DATABASE_URL`, set to [`Self::dsn`].
+    /// `REPORTS_DATABASE_URL`, set to [`Self::config_dsn`].
     pub fn changes(&self) -> Changes {
         Changes {
-            env: vec![(REPORTS_DATABASE_VARIABLE, self.dsn())],
+            env: vec![(REPORTS_DATABASE_VARIABLE, self.config_dsn())],
             unset: Vec::new(),
             line_edits: Vec::new(),
         }
@@ -326,8 +335,19 @@ impl ReportsDatabase {
     /// drops the query and creates the file when it is missing.
     fn dsn_in(directory: &Path) -> String {
         format!(
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&directory.join(REPORTS_DATABASE_FILE))
+                .unwrap_or_else(|error| panic!("SQLite test path is UTF-8: {error}"))
+        )
+    }
+
+    /// The gear-config DSN of [`REPORTS_DATABASE_FILE`] in `directory`: see [`Self::config_dsn`].
+    fn config_dsn_in(directory: &Path) -> String {
+        let file = directory.join(REPORTS_DATABASE_FILE);
+        format!(
             "sqlite://{}?mode=rwc",
-            directory.join(REPORTS_DATABASE_FILE).display()
+            file.to_str()
+                .unwrap_or_else(|| panic!("SQLite test path is UTF-8: {}", file.display()))
         )
     }
 }
@@ -773,7 +793,7 @@ impl Service {
             .env("APP__LOGGING__DEFAULT__CONSOLE_FORMAT", "json")
             .env(
                 REPORTS_DATABASE_VARIABLE,
-                ReportsDatabase::dsn_in(home.path()),
+                ReportsDatabase::config_dsn_in(home.path()),
             )
             .envs(
                 changes
@@ -955,7 +975,7 @@ impl Service {
             )
             .env(
                 REPORTS_DATABASE_VARIABLE,
-                ReportsDatabase::dsn_in(home.path()),
+                ReportsDatabase::config_dsn_in(home.path()),
             );
         if role == Role::Worker {
             command.env(REPLICA_ID_VARIABLE, WORKER_REPLICA_ID);

@@ -31,6 +31,8 @@ pub(super) enum Answer {
     HoldUntil(Arc<Notify>),
     Refuse,
     Expire,
+    /// The publisher's future panics.
+    Panic,
 }
 
 /// A hub-registered fake registry, answering per publisher name.
@@ -106,6 +108,7 @@ fn fake_backend(hub: &ClientHub) -> anyhow::Result<GtsPublicationBackend> {
                     }
                     Answer::Refuse => anyhow::bail!("rejected"),
                     Answer::Expire => Err(crate::gts_publication::GtsPublicationExpired.into()),
+                    Answer::Panic => panic!("publisher bug"),
                 }
             }
         },
@@ -450,12 +453,14 @@ async fn a_pending_publication_holds_back_the_whole_application_group() {
     );
 }
 
-/// Refusal/expiry stops infrastructure and returns without a shutdown signal.
+/// Refusal, expiry or a publisher panic stops infrastructure and returns
+/// without a shutdown signal.
 #[tokio::test]
 async fn failed_publication_stops_the_process_without_a_shutdown_signal() {
     for (answer, cause) in [
         (Answer::Refuse, "GTS publication refused"),
         (Answer::Expire, "budget ran out before admission"),
+        (Answer::Panic, "a: GTS publisher panicked: publisher bug"),
     ] {
         let events: Events = Arc::default();
         let mut builder = RegistryBuilder::default();

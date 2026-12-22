@@ -232,9 +232,10 @@ pub struct HostRuntime {
     /// published by `service-discovery`'s init), published in `client_hub` so
     /// every in-process registrar renews through one manager.
     presence: parking_lot::Mutex<Option<Arc<PresenceManager>>>,
-    /// Gears whose `start` the runtime called: the ones the stop phase stops,
-    /// on shutdown and after a failed startup alike.
+    /// Gears whose `start` the runtime called. Used to identify the running gRPC hub.
     start_called: parking_lot::Mutex<HashSet<&'static str>>,
+    /// Successfully initialized gears that opted into cleanup before `start`.
+    stop_after_init: parking_lot::Mutex<HashSet<&'static str>>,
     /// Consumer registrations already wired, by address: the registry
     /// clients are wired early, the rest after application `init`, each once.
     wired: parking_lot::Mutex<HashSet<usize>>,
@@ -266,6 +267,7 @@ pub struct HostRuntime {
     db_options: DbOptions,
     /// `OoP` gear spawn configuration and backend
     oop_options: Option<OopSpawnOptions>,
+    child_tracker: Arc<super::ChildRegistrationTracker>,
     /// Maximum time allowed for graceful shutdown before hard-stop signal is sent.
     shutdown_deadline: std::time::Duration,
     /// Per-gear deadline for context construction and [`Gear::init`](crate::contracts::Gear::init).
@@ -295,6 +297,10 @@ impl HostRuntime {
         // phase runs.
         let dep_checker = Arc::new(super::readiness::DependencyChecker::new());
         client_hub.register::<super::readiness::DependencyChecker>(dep_checker.clone());
+        let child_tracker = Arc::new(super::ChildRegistrationTracker::default());
+        if oop_options.is_some() {
+            client_hub.register(Arc::clone(&child_tracker));
+        }
 
         let owned = cancel.child_token();
         let owned_on_drop = owned.clone().drop_guard();
@@ -331,6 +337,7 @@ impl HostRuntime {
             advertiser: Arc::new(RestAdvertiser::new(instance_id, &owned)),
             presence: parking_lot::Mutex::new(None),
             start_called: parking_lot::Mutex::new(HashSet::new()),
+            stop_after_init: parking_lot::Mutex::new(HashSet::new()),
             wired: parking_lot::Mutex::new(HashSet::new()),
             pending_targets: PendingTargets::default(),
             #[cfg(test)]
@@ -342,6 +349,7 @@ impl HostRuntime {
             cancel,
             db_options,
             oop_options,
+            child_tracker,
             shutdown_deadline: DEFAULT_SHUTDOWN_DEADLINE,
             init_deadline: DEFAULT_INIT_DEADLINE,
         }
@@ -651,6 +659,13 @@ impl HostRuntime {
             }
             tracing::info!(gear = entry.name, "Initializing a gear...");
             self.init_gear(entry).await?;
+            if entry
+                .caps
+                .query::<RunnableCap>()
+                .is_some_and(|gear| gear.stop_after_init())
+            {
+                self.stop_after_init.lock().insert(entry.name);
+            }
             tracing::info!(gear = entry.name, "Initialized a gear.");
         }
 
@@ -1314,7 +1329,7 @@ impl HostRuntime {
     }
 
     /// Await all manifests' admission concurrently, then store them for application contexts.
-    /// Backend binding errors fail startup. Refusal or expiry returns
+    /// Backend binding errors fail startup. Refusal, expiry or a publisher panic returns
     /// [`AppStartup::Failed`] without application `init` or a startup retry.
     async fn run_gts_publication_barrier(
         &self,
@@ -1646,8 +1661,8 @@ impl HostRuntime {
         }
     }
 
-    /// STOP phase: stop all started gears: the application group, then the
-    /// system group, each in reverse order.
+    /// STOP phase: stop started gears and initialized gears that opted into cleanup.
+    /// Stop the application group first, then the system group, each in reverse order.
     ///
     /// # Two-Phase Shutdown Contract
     ///
@@ -1690,8 +1705,9 @@ impl HostRuntime {
             .chain(self.registry.gears().iter().rev().filter(|e| e.is_system()));
         for e in in_reverse {
             let gear_name = e.name;
-            // Only a gear whose `start` was called has anything to stop.
-            if !self.start_called.lock().contains(gear_name) {
+            let started = self.start_called.lock().remove(gear_name);
+            let stop_after_init = self.stop_after_init.lock().remove(gear_name);
+            if !started && !stop_after_init {
                 continue;
             }
 
@@ -1748,7 +1764,7 @@ impl HostRuntime {
 
     /// End a pending preparation, the runtime's own tasks and the gRPC
     /// batches, stop and join the spawned children, then
-    /// stop every started gear. Runs after a failed startup as at shutdown;
+    /// stop every gear with pending cleanup. Runs after a failed startup as at shutdown;
     /// it never cancels the caller's token.
     async fn shut_down(&self) -> Result<(), RegistryError> {
         self.dep_checker.set_draining(true);
@@ -1831,12 +1847,11 @@ impl HostRuntime {
         // Wait for grpc_hub to publish its endpoint (it runs async in start phase)
         let directory_endpoint = self.wait_for_grpc_hub_endpoint().await;
 
-        // A crashed child's records leave the directory at once, and a child
-        // given up reports the host degraded on `/readyz`, still in rotation.
         oop_opts
             .backend
             .observe_children(Arc::new(super::oop_children::HostChildObserver::new(
                 Arc::clone(&self.client_hub),
+                Arc::clone(&self.child_tracker),
                 Arc::clone(&self.dep_checker),
             )));
 
@@ -2003,7 +2018,7 @@ impl HostRuntime {
             };
 
             let presence = self.ensure_presence(&dir);
-            self.advertiser.enable(presence, dir, endpoint);
+            self.advertiser.enable(presence, endpoint);
         }
         for gear in rest_gears {
             self.advertiser.advertise(gear).await;
@@ -2113,8 +2128,7 @@ impl HostRuntime {
             return Ok(());
         }
 
-        // A startup that fails leaves no started gear running:
-        // gears started so far are stopped before the error returns.
+        // Stop gears with pending cleanup before returning any startup error.
         let outcome = match self.run_startup_phases().await {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -2877,6 +2891,99 @@ mod tests {
         // Gear order is: a=0, b=1, c=2
         // Stop order should be: c=0, b=1, a=2
         assert_eq!(stop_order.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn stop_phase_cleans_up_only_started_or_opted_in_initialized_gears() {
+        struct InitCleanupTracker {
+            opt_in: bool,
+            fail_init: bool,
+            stop_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Gear for InitCleanupTracker {
+            async fn init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
+                anyhow::ensure!(!self.fail_init, "test init failure");
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl RunnableCapability for InitCleanupTracker {
+            fn stop_after_init(&self) -> bool {
+                self.opt_in
+            }
+
+            async fn start(&self, _cancel: CancellationToken) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn stop(&self, _deadline: CancellationToken) -> anyhow::Result<()> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut builder = RegistryBuilder::default();
+        let trackers = [
+            ("started", true, false, 1),
+            ("initialized", true, false, 1),
+            ("legacy", false, false, 0),
+            ("failed", true, true, 0),
+        ]
+        .map(|(name, opt_in, fail_init, expected)| {
+            let tracker = Arc::new(InitCleanupTracker {
+                opt_in,
+                fail_init,
+                stop_calls: AtomicUsize::new(0),
+            });
+            builder.register_core_with_meta(name, &[], tracker.clone());
+            builder.register_stateful_with_meta(name, tracker.clone());
+            (name, tracker, expected)
+        });
+        let runtime = HostRuntime::new(
+            builder.build_topo_sorted().unwrap(),
+            Arc::new(EmptyConfigProvider),
+            DbOptions::None,
+            Arc::new(ClientHub::new()),
+            CancellationToken::new(),
+            Uuid::new_v4(),
+            None,
+        );
+        let entry = |name| {
+            runtime
+                .registry
+                .gears()
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+        };
+
+        runtime
+            .run_init_phase_for(&[entry("started"), entry("initialized"), entry("legacy")])
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .run_init_phase_for(&[entry("failed")])
+                .await
+                .is_err()
+        );
+        runtime
+            .run_start_phase_for(&[entry("started")])
+            .await
+            .unwrap();
+        runtime.run_stop_phase().await.unwrap();
+        runtime.run_stop_phase().await.unwrap();
+
+        for (name, tracker, expected) in trackers {
+            assert_eq!(
+                tracker.stop_calls.load(Ordering::SeqCst),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

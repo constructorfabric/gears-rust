@@ -8,8 +8,9 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::{
-    ConfigSource, ContextResolver, ContextSelection, Environment, Flags, MAX_LOCAL_READ_BYTES,
-    ReadCappedError, ResolveError, ResolvedContext, SettingOrigin, StdoutKind, read_capped,
+    ConfigSource, ContextResolver, ContextSelection, DEFAULT_FILE, Environment, Flags,
+    MAX_LOCAL_READ_BYTES, ReadCappedError, ResolveError, ResolvedContext, SettingOrigin,
+    StdoutKind, read_capped,
 };
 use crate::exit::ExitCode;
 use crate::identity::IdentitySource;
@@ -737,10 +738,17 @@ fn selection_cases(fx: &Fixture) -> Vec<Case> {
             label: "file: a default file that cannot be read is a usage error",
             env: bare_env(&env_only).with_config_dir(fx.dir.path().join("directory-config")),
             flags: Flags::default(),
+            // The path is joined as the resolver joins it, so the separators
+            // match on Windows too. Opening a directory as a file fails with
+            // `IsADirectory` on Unix and `PermissionDenied` on Windows.
             expected: Err(ResolveError::ConfigUnreadable {
-                path: fx.dir.path().join(DIRECTORY_AS_DEFAULT_FILE),
+                path: fx.dir.path().join("directory-config").join(DEFAULT_FILE),
                 from: ConfigSource::Default,
-                kind: ErrorKind::IsADirectory,
+                kind: if cfg!(windows) {
+                    ErrorKind::PermissionDenied
+                } else {
+                    ErrorKind::IsADirectory
+                },
             }),
         },
         Case {

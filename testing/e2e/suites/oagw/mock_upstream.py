@@ -805,6 +805,24 @@ async def _handle(method: str, target: str, headers: dict, body: bytes, writer: 
             _json_response({"error": "busy"}, status=503), {"Retry-After": "120"},
         ))
 
+    # GET /throttled — 429 with the upstream's own Retry-After.
+    elif method == "GET" and path == "/throttled":
+        writer.write(_with_headers(
+            _json_response({"error": "rate_limited"}, status=429), {"Retry-After": "30"},
+        ))
+
+    # GET /blob/{n} — 400 with an n-byte body (byte i is i % 251), at most
+    # 1 MiB: a refusal whose body size a test picks.
+    elif method == "GET" and (m := re.fullmatch(r"/blob/(\d+)", path)) and int(m.group(1)) <= 1 << 20:
+        blob = bytes(i % 251 for i in range(int(m.group(1))))
+        writer.write((
+            "HTTP/1.1 400 Bad Request\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            f"Content-Length: {len(blob)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + blob)
+
     # GET /challenge — 401 with the upstream's own WWW-Authenticate.
     elif method == "GET" and path == "/challenge":
         writer.write(_with_headers(

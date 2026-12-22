@@ -23,6 +23,19 @@ oop_http:
   listen_addr: "127.0.0.1:9092"
   advertise_uri: "http://127.0.0.1:9092"
   allow_loopback_advertise: true
+  # Platform-plane workload credential (shared with flight-control): the AuthN
+  # plugin instance is published to and read from flight-control's types
+  # registry, found in the directory.
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+  # Explicit; these are also the defaults. For one slow route, set the deadline on its operation
+  # (`.request_timeout(..)` or `.no_request_timeout()`); the body cap then stays in force.
+  # `request_limits: {enabled: false}` removes not only the deadline but also the body cap, on every
+  # route that does not declare its own body limit.
+  request_limits:
+    body_limit_bytes: 16777216
+    request_timeout: 30s
   # TLS on this listener (ADR-0013, docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md
   # "TLS on the OoP listener"). Off here. To turn it on, define the bundle in a top-level
   # `tls.bundles` section, switch advertise_uri to https://, and point probes at a plaintext
@@ -30,13 +43,6 @@ oop_http:
   # tls:
   #   bundle: internal          # tls.bundles.internal: certificate, private_key, ca
   #   client_auth: required     # none (default) | optional | required (needs `ca`)
-
-database:
-  servers:
-    sqlite:
-      engine: "sqlite"
-      params:
-        busy_timeout: "5000"
 
 gears:
   api-contracts:
@@ -63,7 +69,7 @@ gears:
         secret: "oop-e2e-internal-token"
       internal_auth_enforcement: permissive
 
-  # Embedded tenant-plane authn stack, over the registry database below.
+  # Embedded tenant-plane authn stack, over flight-control's types registry.
   authn-resolver:
     config:
       vendor: "constructorfabric"
@@ -97,10 +103,3 @@ gears:
             subject_tenant_id: "bbbbbbbb-0000-4000-8000-00000000000b"
             subject_type: "gts.cf.core.security.subject_user.v1~"
             token_scopes: ["*"]
-
-  # Database-backed catalogue for AuthN plugin publication and selection.
-  types-registry:
-    database:
-      server: "sqlite"
-      file: "types_registry.db"
-    config: {}

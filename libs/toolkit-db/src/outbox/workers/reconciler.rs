@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::super::core::Outbox;
+use super::super::metrics::Worker;
 use super::super::prioritizer::SharedPrioritizer;
 use super::super::store::OutboxStore;
 use crate::Db;
@@ -35,6 +36,7 @@ pub async fn reconcile_dirty(outbox: &Outbox, db: &Db, prioritizer: &SharedPrior
         Ok(rows) => rows,
         Err(e) => {
             warn!(error = %e, "cold reconciler: failed to discover dirty partitions");
+            outbox.metrics().worker_error(Worker::Reconciler);
             return;
         }
     };

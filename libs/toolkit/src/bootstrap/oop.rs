@@ -51,7 +51,6 @@ use figment::{Figment, providers::Serialized};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -531,7 +530,7 @@ fn merge_json_objects(target: &mut serde_json::Value, source: &serde_json::Value
 /// Runs an out-of-process gear under the process signal token.
 ///
 /// HTTP-serving gears manage directory presence through the serving lifecycle.
-/// Without HTTP configuration, a heartbeat maintains externally registered instances.
+/// Without HTTP configuration, host registrars manage their own leases.
 /// Both modes use a lazy directory connection so a temporarily unavailable directory
 /// does not block startup.
 ///
@@ -585,12 +584,6 @@ pub async fn run_oop_with_options(opts: OopRunOptions) -> Result<()> {
         run_oop_serving(run_options, serve).await
     } else {
         info!("Starting gear lifecycle (legacy gRPC-only)");
-        start_legacy_heartbeat(
-            connected.directory,
-            &opts,
-            connected.run_options.instance_id,
-            &cancel,
-        );
         run(connected.run_options).await
     };
     report_runtime_result(&result);
@@ -923,34 +916,6 @@ fn prepare(
     }))
 }
 
-fn start_legacy_heartbeat(
-    directory: Arc<dyn DirectoryClient>,
-    opts: &OopRunOptions,
-    instance_id: Uuid,
-    cancel: &CancellationToken,
-) {
-    let heartbeat_gear = opts.gear_name.clone();
-    let instance = instance_id.to_string();
-    let heartbeat_interval = Duration::from_secs(opts.heartbeat_interval_secs.max(1));
-    let cancel = cancel.child_token();
-    tokio::spawn(async move {
-        info!(interval_secs = ?heartbeat_interval, "Starting legacy heartbeat loop");
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => {
-                    info!("Heartbeat loop stopping due to cancellation");
-                    break;
-                }
-                () = sleep(heartbeat_interval) => {
-                    if let Err(error) = directory.send_heartbeat(&heartbeat_gear, &instance).await {
-                        warn!(%error, "Failed to send heartbeat, will retry");
-                    }
-                }
-            }
-        }
-    });
-}
-
 fn report_runtime_result<E: std::fmt::Display>(result: &Result<(), E>) {
     if let Err(error) = result {
         error!(%error, "Gear runtime failed");
@@ -1041,6 +1006,7 @@ async fn build_oop_serve_options(
         version,
         advertise_uri,
         listen_addr,
+        listener: None,
         probe_bind_addr,
         drain_timeout: Duration::from_secs(cfg.drain_timeout_secs),
         heartbeat_interval,
@@ -1111,8 +1077,20 @@ async fn build_directory_client(
     // ahead of a credential failure and no credential is ever built for it.
     // The lazy client performs no connection, only URI validation; it is
     // reused as-is on the no-credential path.
+    let incarnation = std::env::var_os(crate::runtime::TOOLKIT_CHILD_INCARNATION_ENV)
+        .map(|raw| Uuid::parse_str(&raw.to_string_lossy()))
+        .transpose()
+        .context("invalid supervised child incarnation")?;
+    let with_incarnation = |client: DirectoryGrpcClient| match incarnation {
+        Some(id) => client.with_child_incarnation(id),
+        None => client,
+    };
     let disabled = toolkit_transport_grpc::InternalAuthInterceptor::disabled();
-    let client = super::directory_client::lazy_directory_client(directory_endpoint, tls, disabled)?;
+    let client = with_incarnation(super::directory_client::lazy_directory_client(
+        directory_endpoint,
+        tls,
+        disabled,
+    )?);
 
     let Some(cfg) = internal_auth_cfg else {
         return Ok((client, None));
@@ -1129,7 +1107,7 @@ async fn build_directory_client(
     // the endpoint was already validated above.
     let client =
         super::directory_client::lazy_directory_client(directory_endpoint, tls, interceptor)?;
-    Ok((client, Some(provider)))
+    Ok((with_incarnation(client), Some(provider)))
 }
 
 /// Derive a default advertise URI from the bind address: `https` when the
