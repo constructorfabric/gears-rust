@@ -768,9 +768,10 @@ impl LeasedMessageHandler for WebhookHandler {
 ```
 
 **Idempotency is required.** Leased processing provides at-least-once
-delivery. If the lease expires before the ack transaction, the message is
-re-delivered. The `Idempotency-Key` header (derived from `partition_id`
-and `seq`) also enables `HttpClient` retry for POST/PATCH requests.
+delivery. If the lease expires and another worker takes the partition before
+the ack transaction, the message is re-delivered. The `Idempotency-Key`
+header (derived from `partition_id` and `seq`) also enables `HttpClient`
+retry for POST/PATCH requests.
 
 ### Handler makes multiple sequential calls
 
@@ -927,6 +928,12 @@ Outbox::builder(db)
 
 The headroom reserves time for the ack DB round-trip after the handler
 finishes. It is a fixed cost (not a percentage of the lease).
+
+If the ack fails or the handler panics, the message is handled again only
+once the lease has ended, so a long lease also means a slow recovery. If
+the worker that held the lease retries before that, it is refused and waits
+until about 2 s after the end to be sure; another instance can take the
+partition without that extra wait.
 
 ### Error mapping: HTTP status -> MessageResult
 
