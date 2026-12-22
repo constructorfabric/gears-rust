@@ -24550,6 +24550,11 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "subject_id": {
+            "description": "The account's subject id (`sub` of issued tokens): the id to\nassign a role to. A role assigned to `client_id` never applies.\nAbsent, never `null`, when the provider has no subject for this\naccount: nothing can be granted to it, but it can still be revoked.",
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [
