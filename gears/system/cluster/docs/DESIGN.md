@@ -257,7 +257,17 @@ There is no root `Cluster` trait. Each primitive is split into a public-API faca
 
 - [x] `p1` - **ID**: `cpt-cf-clst-principle-lightweight-notifications`
 
-Cache watch events carry only the key and event type (`Changed`, `Deleted`, `Expired`) — no value payload. Consumers call `cache.get(key)` for the current value. This avoids stale-value issues, maps cleanly to all backends (Redis keyspace notifications carry no value, Postgres NOTIFY has 8KB limit), and keeps events fixed-size. Reliable messaging belongs in the event broker.
+Standard cache watch events carry only the key and event type (`Changed`, `Deleted`, `Expired`) — no value payload. Consumers call `cache.get(key)` for the current value. This avoids stale-value issues, maps cleanly to all backends (Redis keyspace notifications carry no value, Postgres NOTIFY has 8KB limit), and keeps events fixed-size. Reliable messaging belongs in the event broker.
+
+In-process consumers of `ClusterCacheBackend` can opt into `watch_prefix_with_values` with a separate prefix
+for the values they need. The provider can attach a committed cache entry of up to 4096 value bytes as
+`ChangedWithValue`. `compare_and_swap_value_with_notification` lets providers carry the entry in the same atomic
+write. Providers may fall back to key-only events. Consumers must order the supplied entries according to their
+data model and continue to recover on `Lagged` and `Reset`. The standard watch and the gRPC watch remain key-only.
+
+`compare_and_swap_value_before` additionally requires backend evidence that the mutation was accepted strictly before
+the supplied Unix-millisecond cutoff. Accepted writes have the same opt-in watch behavior. The default returns
+`Unsupported` before any mutation, including on backends that only implement an ordinary atomic value CAS.
 
 #### Version-Based Optimistic Concurrency
 
@@ -660,6 +670,7 @@ All three watches yield events via union enums of the same shape (per ADR-003).
 ```rust
 enum CacheWatchEvent {
     Event(CacheEvent),                // a cache mutation; consumer calls cache.get(key) for value
+    ChangedWithValue { key: String, entry: CacheEntry }, // opt-in prefix watch only
     Lagged { dropped: u64 },          // watcher fell behind; treat watched keys as stale, re-read
     Reset,                            // subscription re-established (reconnect, compaction); re-read
     Closed(ClusterError),             // terminal — watch is no longer usable
@@ -858,7 +869,13 @@ Periodically lists keys under the prefix, diffs against the previous list, and e
 
 Enumeration is provided by `ClusterCacheBackend::scan_prefix(prefix) -> Vec<String>`, a defaulted (returns `Unsupported`) additive extension to the cache contract so existing backends keep compiling and opt in by override (see ADR-010). The polyfill lists keys via `scan_prefix`, then issues one `get` per key to read its version for change detection (the `N + 1` round-trips above); a `scan_prefix` error closes the synthesized watch with a terminal `Closed`. Because the polyfill emits full backend keys like a native `watch_prefix`, `ScopedCacheBackend` strips the scope prefix from them on the read path, so scoping composes with the polyfill.
 
-**No exact-watch polyfill — watchless backends degrade, they do not synthesize.** The polyfill above exists for `watch_prefix` because prefix-watch is a **membership feed**: value-less, and interesting only for "which keys under here exist," which a poll-and-diff of `scan_prefix` reproduces faithfully. Exact `watch` is the opposite — a **complete, edge-precise, per-key-ordered feed** (`cpt-cf-clst-nfr-watch-delivery`, ADR-003): every mutation yields an event, `Changed` before `Deleted` in order (SC-CACHE-012), at-most-once (SC-CACHE-015), with `Deleted` distinct from `Expired` (SC-CACHE-010). A polled exact-watch cannot meet that contract — a `put` then `delete` inside one poll interval collapses to a single observed `Deleted` (missing the `Changed`, so ordering is vacuous), and a `get` transition to absent cannot tell an explicit delete from a TTL reap. Such a feed would be a *weaker capability wearing the same type* — the softer sibling of the "channel that never fires" `watch_mode: disabled` avoids (§4.3, redis). So a backend that cannot serve exact watch declares `features().watch == false` and returns `Err(Unsupported { feature: "watch" })`, and its consumers **degrade** rather than receive a synthetic feed.
+`PollingPrefixWatch::spawn_with_values(cache, prefix, value_prefix, interval)` can attach a
+bounded entry to changes under `value_prefix`. The diff compares retained values as well as
+versions, so it detects an observed replacement that reuses a version with different bytes.
+Postgres uses the same scan plus one `get` per key per interval. A consumer can apply the
+received entry without a second `get`.
+
+**No exact-watch polyfill — watchless backends degrade, they do not synthesize.** The polyfill above exists for `watch_prefix` because its default prefix watch tracks observed membership and version changes, which a poll-and-diff of `scan_prefix` can approximate. Exact `watch` is the opposite — a **complete, edge-precise, per-key-ordered feed** (`cpt-cf-clst-nfr-watch-delivery`, ADR-003): every mutation yields an event, `Changed` before `Deleted` in order (SC-CACHE-012), at-most-once (SC-CACHE-015), with `Deleted` distinct from `Expired` (SC-CACHE-010). A polled exact-watch cannot meet that contract — a `put` then `delete` inside one poll interval collapses to a single observed `Deleted` (missing the `Changed`, so ordering is vacuous), and a `get` transition to absent cannot tell an explicit delete from a TTL reap. Such a feed would be a *weaker capability wearing the same type* — the softer sibling of the "channel that never fires" `watch_mode: disabled` avoids (§4.3, redis). So a backend that cannot serve exact watch declares `features().watch == false` and returns `Err(Unsupported { feature: "watch" })`, and its consumers **degrade** rather than receive a synthetic feed.
 
 This costs nothing real because the only exact-key watchers are the CAS default backends (`CasBasedLeaderElectionBackend`, `CasBasedDistributedLockBackend`, §3.10–§3.11), and both already own a correctness-preserving fallback — timer-driven renewal and TTL-bounded polling of `try_acquire` — and use the watch purely as a latency optimization. On a watchless cache they fall back to that path (the lock's poll runs the same `try_acquire` retry a watch event would trigger — just on a bounded, geometrically backed-off cadence, capped near a second, rather than reactively on each event; the back-off keeps a lock held to its full TTL from turning a handful of waiters into thousands of CAS writes on one key, at the cost of up to ~1s of extra release-detection latency in the degraded mode), warned once at construction. A polyfill would wrap a background `get`-poll in a channel the lock then `select!`s on: strictly more machinery to deliver a signal the consumer's own poll already produces. **If** a future consumer ever wants best-effort exact-key reactivity and does *not* already poll, the move is a distinct best-effort contract (a `watch_best_effort()`, or `CacheCapability::Watch → {Native, Polled}`) plus a shared `PollingKeyWatch` helper — never overloading `watch()`, whose conformance is the complete flavor. `CacheFeatures.watch` and `CacheCapability::Watch` are both `#[non_exhaustive]`, which keeps that path open without a break.
 

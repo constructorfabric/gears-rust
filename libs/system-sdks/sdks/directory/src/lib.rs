@@ -11,9 +11,11 @@ mod grpc;
 pub mod labels;
 
 pub use api::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryPermissionDenied,
+    DirectoryClient, DirectoryExpiredRegistrationSession, DirectoryInvalidArgument,
+    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
     DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck,
-    RegisterInstanceInfo, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
+    RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
+    registration_session_expires_at,
 };
 #[cfg(feature = "grpc")]
 pub use grpc::*;

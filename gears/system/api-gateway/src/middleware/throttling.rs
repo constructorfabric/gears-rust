@@ -670,11 +670,7 @@ pub async fn throttling_no_auth_middleware(
 
 async fn enforce(inner: &ThrottlingInner, req: Request, next: Next) -> Response {
     let method = req.method().clone();
-    let path = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or_else(|| req.uri().path().to_owned(), |p| p.as_str().to_owned());
-    let path = common::resolve_path(&req, path.as_str());
+    let path = common::policy_path(&req);
     let key = (method, path);
 
     let Some(entry) = inner.routes.get(&key) else {

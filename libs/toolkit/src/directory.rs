@@ -20,9 +20,10 @@ pub fn openapi_spec_hash(spec: &[u8]) -> String {
 }
 
 pub use cf_system_sdks::directory::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryPermissionDenied,
-    DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck,
-    RegisterInstanceInfo, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
+    DirectoryPermissionDenied, DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState,
+    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
+    ServiceEndpoint, ServiceInstanceInfo,
 };
 
 use crate::runtime::{
@@ -91,33 +92,41 @@ pub fn instance_from_registration(info: RegisterInstanceInfo, instance_id: Uuid)
 /// Project a stored [`GearInstance`] onto the SDK's [`ServiceInstanceInfo`],
 /// with its current observable state.
 #[must_use]
-pub fn project_instance(instance: &GearInstance) -> ServiceInstanceInfo {
+pub fn project_instance(
+    manager: &crate::runtime::GearManager,
+    instance: &GearInstance,
+) -> Option<ServiceInstanceInfo> {
+    let cutoff = Some(manager.confirmed_route_cutoff(instance)?);
     let endpoint = instance
         .grpc_services
         .values()
         .next()
         .or(instance.rest_endpoint.as_ref())
-        .map(|endpoint| ServiceEndpoint::new(endpoint.uri.clone()));
+        .map(|endpoint| ServiceEndpoint::new(endpoint.uri.clone()).with_route_cutoff(cutoff));
 
-    ServiceInstanceInfo::new(&instance.gear, instance.instance_id.to_string())
-        .with_endpoint(endpoint)
-        .with_version(instance.version.clone())
-        .with_rest_endpoint(
-            instance
-                .rest_endpoint
-                .as_ref()
-                .map(|endpoint| ServiceEndpoint::new(endpoint.uri.clone())),
-        )
-        .with_openapi_spec_hash(instance.openapi_spec_hash.clone())
-        .with_grpc_services(
-            instance
-                .grpc_services
-                .iter()
-                .map(|(name, endpoint)| (name.clone(), ServiceEndpoint::new(endpoint.uri.clone())))
-                .collect(),
-        )
-        .with_labels(instance.labels.clone())
-        .with_state(instance.state().into())
+    Some(
+        ServiceInstanceInfo::new(&instance.gear, instance.instance_id.to_string())
+            .with_endpoint(endpoint)
+            .with_version(instance.version.clone())
+            .with_rest_endpoint(instance.rest_endpoint.as_ref().map(|endpoint| {
+                ServiceEndpoint::new(endpoint.uri.clone()).with_route_cutoff(cutoff)
+            }))
+            .with_openapi_spec_hash(instance.openapi_spec_hash.clone())
+            .with_grpc_services(
+                instance
+                    .grpc_services
+                    .iter()
+                    .map(|(name, endpoint)| {
+                        (
+                            name.clone(),
+                            ServiceEndpoint::new(endpoint.uri.clone()).with_route_cutoff(cutoff),
+                        )
+                    })
+                    .collect(),
+            )
+            .with_labels(instance.labels.clone())
+            .with_state(instance.state().into()),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -128,8 +137,8 @@ pub mod test_support {
     use uuid::Uuid;
 
     use super::{
-        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryServiceNameConflict,
-        LabelSelector, RegisterAck, RegisterInstanceInfo, ReportedState, ServiceEndpoint,
+        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, LabelSelector, RegisterAck,
+        RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint,
         ServiceInstanceInfo, instance_from_registration, project_instance,
     };
     use crate::runtime::GearManager;
@@ -155,23 +164,25 @@ pub mod test_support {
         })
     }
 
-    fn not_found(gear: &str, instance_id: &str) -> anyhow::Error {
-        DirectoryNotFound::new(format!("instance {gear}/{instance_id}")).into()
-    }
-
     #[async_trait]
     impl DirectoryClient for ManagerDirectoryClient {
         async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint> {
             self.0
                 .pick_service_round_robin(service_name)
-                .map(|(_, _, endpoint)| ServiceEndpoint::new(endpoint.uri))
+                .and_then(|(_, instance, endpoint)| {
+                    let cutoff = self.0.confirmed_route_cutoff(&instance)?;
+                    Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+                })
                 .ok_or_else(|| DirectoryNotFound::new(format!("service {service_name}")).into())
         }
 
         async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint> {
             self.0
-                .pick_rest_endpoint_round_robin(gear_name)
-                .map(|endpoint| ServiceEndpoint::new(endpoint.uri))
+                .pick_rest_route_round_robin(gear_name)
+                .and_then(|(instance, endpoint)| {
+                    let cutoff = self.0.confirmed_route_cutoff(&instance)?;
+                    Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+                })
                 .ok_or_else(|| DirectoryNotFound::new(format!("gear {gear_name}")).into())
         }
 
@@ -180,7 +191,7 @@ pub mod test_support {
                 .0
                 .instances_of(gear)
                 .iter()
-                .map(|instance| project_instance(instance))
+                .filter_map(|instance| project_instance(&self.0, instance))
                 .collect())
         }
 
@@ -193,7 +204,7 @@ pub mod test_support {
                 .0
                 .instances_of(gear)
                 .iter()
-                .map(|instance| project_instance(instance))
+                .filter_map(|instance| project_instance(&self.0, instance))
                 .filter(|instance| selector.matches(&instance.labels))
                 .collect())
         }
@@ -204,58 +215,56 @@ pub mod test_support {
                 .all_instances()
                 .iter()
                 .filter_map(|instance| {
-                    let info = project_instance(instance);
+                    let info = project_instance(&self.0, instance)?;
                     info.endpoint.is_some().then(|| info.without_labels())
                 })
                 .collect())
         }
 
-        async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
+        async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
             cf_system_sdks::directory::validate_labels(&info.labels).map_err(|error| {
                 anyhow::Error::from(DirectoryInvalidArgument::new(error.to_string()))
             })?;
             let id = registration_id(&info.instance_id)?;
+            let session_id = info.session_id;
+            let lease = info.lease;
+            self.0.register_leased(
+                Arc::new(instance_from_registration(info, id)),
+                session_id,
+                lease,
+            )
+        }
+
+        async fn deregister_instance(
+            &self,
+            gear: &str,
+            instance_id: &str,
+            lease: RegistrationLease,
+        ) -> Result<()> {
             self.0
-                .register_instance(Arc::new(instance_from_registration(info, id)))
-                .map_err(|conflict| DirectoryServiceNameConflict::from(conflict).into())
-        }
-
-        async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
-            self.register_instance(info).await?;
-            Ok(RegisterAck {
-                lease_ttl: Some(self.0.lease_ttl()),
-            })
-        }
-
-        async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()> {
-            let id = registration_id(instance_id)?;
-            self.0.deregister(gear, id);
-            Ok(())
-        }
-
-        async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()> {
-            self.heartbeat(gear, instance_id, None).await
+                .deregister_leased(gear, registration_id(instance_id)?, lease)
         }
 
         async fn heartbeat(
             &self,
             gear: &str,
             instance_id: &str,
+            lease: RegistrationLease,
             reported: Option<ReportedState>,
         ) -> Result<()> {
-            let id = registration_id(instance_id)?;
-            if self.0.heartbeat(gear, id, reported.map(Into::into)) {
-                Ok(())
-            } else {
-                Err(not_found(gear, instance_id))
-            }
+            self.0.heartbeat_leased(
+                gear,
+                registration_id(instance_id)?,
+                lease,
+                reported.map(Into::into),
+            )
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DirectoryClient, DirectoryInvalidArgument, openapi_spec_hash};
+    use super::{DirectoryClient, DirectoryInvalidArgument, RegistrationLease, openapi_spec_hash};
     use crate::directory::test_support::ManagerDirectoryClient;
     use crate::runtime::GearManager;
     use std::sync::Arc;
@@ -269,16 +278,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_loss_after_selection_prevents_export_of_endpoint_validity() {
+        use crate::runtime::{Endpoint, GearInstance};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        let manager = Arc::new(GearManager::new());
+        let client = ManagerDirectoryClient::new(Arc::clone(&manager));
+        manager
+            .upsert_record(
+                Arc::new(
+                    GearInstance::new("worker", uuid::Uuid::now_v7())
+                        .with_rest_endpoint(Endpoint::http("worker", 8080))
+                        .with_grpc_service("worker.Svc", Endpoint::http("worker", 8081)),
+                ),
+                SystemTime::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let check = Arc::clone(&calls);
+        manager
+            .set_directory_clock_check(Arc::new(move || check.fetch_add(1, Ordering::SeqCst) == 0));
+        assert!(client.resolve_rest_service("worker").await.is_err());
+        calls.store(0, Ordering::SeqCst);
+        assert!(client.resolve_grpc_service("worker.Svc").await.is_err());
+        calls.store(0, Ordering::SeqCst);
+        assert!(client.list_all_instances().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn manager_directory_client_uses_directory_invalid_argument_for_bad_request_ids() {
         let client = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
 
+        let lease = RegistrationLease {
+            session_id: uuid::Uuid::new_v4(),
+            lease_id: uuid::Uuid::new_v4(),
+            generation: 1,
+        };
         assert!(matches!(
-            client.deregister_instance("gear", "not-a-uuid").await,
+            client.deregister_instance("gear", "not-a-uuid", lease).await,
             Err(error) if error.is::<DirectoryInvalidArgument>()
         ));
         assert!(matches!(
-            client.heartbeat("gear", "not-a-uuid", None).await,
+            client.heartbeat("gear", "not-a-uuid", lease, None).await,
             Err(error) if error.is::<DirectoryInvalidArgument>()
         ));
+    }
+    #[tokio::test]
+    async fn direct_directory_rejects_all_stale_actions_after_replacement() {
+        use super::{DirectoryLeaseConflict, RegisterInstanceInfo, ReportedState, ServiceEndpoint};
+
+        let directory = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
+        let id = uuid::Uuid::now_v7().to_string();
+        let initial = RegisterInstanceInfo::new("worker", &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://old"));
+        let old = directory
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
+        assert_eq!(
+            directory
+                .register_with_lease(initial.clone())
+                .await
+                .unwrap()
+                .lease,
+            old
+        );
+
+        directory
+            .deregister_instance("worker", &id, old)
+            .await
+            .unwrap();
+        let successor = RegisterInstanceInfo::new("worker", &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://new"))
+            .with_reported_state(ReportedState::Serving);
+        let current = directory
+            .register_with_lease(successor)
+            .await
+            .unwrap()
+            .lease;
+        assert!(current.generation > old.generation);
+        for result in [
+            directory
+                .register_with_lease(initial.clone())
+                .await
+                .map(|_| ()),
+            directory
+                .register_with_lease(initial.with_lease(old))
+                .await
+                .map(|_| ()),
+            directory.heartbeat("worker", &id, old, None).await,
+            directory
+                .heartbeat("worker", &id, old, Some(ReportedState::Draining))
+                .await,
+            directory.deregister_instance("worker", &id, old).await,
+        ] {
+            assert!(result.unwrap_err().is::<DirectoryLeaseConflict>());
+        }
+        assert_eq!(
+            directory.resolve_rest_service("worker").await.unwrap().uri,
+            "http://new"
+        );
+        let records = directory.list_instances("worker").await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].state.is_serving());
+    }
+
+    #[tokio::test]
+    async fn direct_directory_restart_does_not_reissue_the_same_lease() {
+        use super::{DirectoryLeaseConflict, RegisterInstanceInfo};
+        let initial = RegisterInstanceInfo::new("worker", uuid::Uuid::now_v7().to_string());
+        let client = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
+        let old = client
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
+        let restarted = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
+        let replayed = restarted
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
+        assert_eq!(old.generation, replayed.generation);
+        assert_ne!(old.lease_id, replayed.lease_id);
+        assert!(
+            restarted
+                .heartbeat("worker", &initial.instance_id, old, None)
+                .await
+                .unwrap_err()
+                .is::<DirectoryLeaseConflict>()
+        );
     }
 }

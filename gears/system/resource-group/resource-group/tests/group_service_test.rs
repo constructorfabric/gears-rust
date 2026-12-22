@@ -3630,6 +3630,12 @@ impl RgMetricsPort for EscalationRecorder {
         self.isolation_escalations.fetch_add(1, Ordering::SeqCst);
     }
     fn metadata_validation_duration(&self, _operation: Operation, _seconds: f64) {}
+    fn membership_guard_outcome(
+        &self,
+        _guard: &str,
+        _outcome: resource_group::domain::metrics::GuardOutcome,
+    ) {
+    }
 }
 
 #[tokio::test]

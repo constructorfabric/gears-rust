@@ -502,6 +502,31 @@ predicates (`eq`, `ne`, `gt`, `ge`, `lt`, `le` with an integer) and `type`
 predicates (`eq`, `ne`, `in`). Any other shape (`or`, `not`, `in` on depth) is
 refused with 400 on the tenant and the platform routes, never ignored.
 
+Add membership also consults the membership guards (below).
+
+**Membership guards.** RG is generic: it does not know what a membership grants
+elsewhere. A gear that needs a say (for example RBAC, when a group holds roles)
+implements `MembershipGuardV1`, publishes a
+`PluginV1<MembershipGuardSpecV1>` instance
+(`gts.cf.toolkit.plugins.plugin.v1~cf.core.rg.membership_guard.v1~...`) and
+binds it in `init` as the scoped `ClientHub` client of the instance. The guard set
+is fixed at start-up: RG's `init` takes the guard instances the gears of its process
+published through `gts_publication(...)` (admitted before any application `init`;
+see `GearCtx::admitted_plugin_instance_ids`), and RG's `post_init`, which runs after
+every application `init`, resolves each to its scoped client. A published guard
+without a client fails start-up. A guard must run in RG's process; one published or
+bound elsewhere is never consulted, and the types registry is not read per change.
+On every add, after authorization and validation and before the write transaction
+opens, RG calls every guard concurrently with
+`check(ctx, MembershipChange::Add { tenant_id, group_id, group_type, resource_type,
+resource_id })` and the caller's `SecurityContext`, each under a timeout, so a check
+takes at most one timeout. The first guard in instance-id order that does not admit
+decides: a refusal returns 403 with the guard's `reason` as the problem reason (its
+`detail` is only logged); a guard that cannot decide or times out returns 503 (fail
+closed); a panicking guard returns 500. No published guards admits. Retiring a guard
+means removing its gear and restarting.
+Removal and listing are unguarded. See the SDK `membership_guard` module.
+
 The [OpenAPI document](openapi.yaml) and [SDK traits](rust-traits.md) describe the
 transport and Rust boundaries respectively.
 

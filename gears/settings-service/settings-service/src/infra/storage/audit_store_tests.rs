@@ -1328,6 +1328,16 @@ fn an_activation_record_with_an_unknown_outcome_is_an_integrity_error_never_a_gu
     );
 }
 
+/// Append one record, for the tests that do not depend on the order of the
+/// stored instants. Those that do write through [`db_with`].
+async fn append(db: &DBProvider<DbError>, record: AuditRecord) {
+    let conn = db.conn().expect("connection");
+    AuditStore::default()
+        .append(&conn, &AccessScope::allow_all(), record)
+        .await
+        .expect("append");
+}
+
 fn activation(tenant: Uuid, change: Uuid, subscriber: &str) -> AuditRecord {
     AuditRecord::new(
         KEY,

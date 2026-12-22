@@ -252,9 +252,9 @@ arriving at this backend routinely looks like
 subdomains: lowercase alphanumerics, `-` and `.`, first and last characters
 alphanumeric, ≤253 characters. `/` is not permitted; uppercase is not permitted.
 
-A lossy transform is not an option. If `a/b` and `a-b` both mapped to `a-b`, two
-unrelated consumers would silently share one lock. The mapping must therefore be
-**injective**, and it is made so by carrying a hash of the *original* name:
+If `a/b` and `a-b` mapped to the same object, two unrelated consumers would
+silently share one lock. The mapping carries a hash of the original
+coordination name to distinguish names that produce the same slug:
 
 ```rust
 /// `<prefix>-<seg>-<slug>-<hash>`
@@ -268,12 +268,12 @@ fn lease_name(prefix: &str, seg: Seg, name: &str) -> String;
 
 Three properties, in the order they matter:
 
-- **Injective up to a 64-bit collision.** The slug is decorative; the hash carries
-  the identity. 16 hex characters is 64 bits — a collision needs ~5 × 10⁹ distinct
-  coordination names in one namespace before reaching a 10⁻⁹ probability. 16
-  characters out of a 253-character budget is cheap insurance for a mapping whose
-  failure mode is two consumers sharing a lock, which is why the hash is not
-  trimmed to 8 or 10.
+- **Disambiguates slugs for a fixed prefix and primitive.** The 64-bit hash
+  suffix distinguishes different coordination names with the same slug, subject
+  to hash collisions. It covers the coordination name alone. For long names,
+  truncation can produce the same complete object name under different
+  `lease_prefix` values. Use separate Kubernetes namespaces for strict
+  isolation between deployments.
 - **Stable across processes and restarts.** SHA-256 of the name string, nothing
   else — no host, no PID, no time. Two instances computing a name for the same
   election arrive at the same Lease, which is the entire point.
@@ -1326,27 +1326,31 @@ a stale read.
 
 | Operation | Kubernetes | Round trips (uncontended) |
 |---|---|---|
-| `get(key)` | `GET K`; `404` → `None`; `spec.expiresAt` in the past → `None` (§6.2) | 1 |
+| `get(key)` | `GET K`; object-level `404` → `None`; an expired entry requires a guarded `DELETE` before reporting absence (§6.2) | 1 for live or missing keys |
 | `contains(key)` | Same as `get`, discarding the value. There is no cheaper existence probe — no `HEAD` on a named object, and a metadata-only `GET` still costs a quorum read | 1 |
 | `put(req)` | `CREATE K` with `version: 1` → on `409 AlreadyExists`, `GET` then guarded `PUT` with `version: prev + 1` | 1 on create, 2 on overwrite |
 | `put_if_absent(req)` | `CREATE K` with `version: 1` → `Some(entry)`; `409 AlreadyExists` → `GET` to distinguish a *live* entry (→ `Ok(None)`) from an expired-but-unswept one (→ guarded `DELETE` on `rV`+`uid`, then re-create) so it agrees with the read path (§6.2) | 1 on create, 2 on a live key, 4 on an expired-object reclaim |
 | `compare_and_swap(key, expected, value, ttl)` | `GET K`; `spec.version != expected` → `CasConflict { key, current: Some(entry) }` from that same read, **no write**; equal → guarded `PUT` with `version: expected + 1` | 2 |
+| `compare_and_swap_value(key, expected_value, value, ttl)` | On a matching live hint, a resource-version-guarded `PUT`; on a miss or rejected hint, `GET` and compare the bytes before attempting a guarded `PUT` | 1 with a current hint, 2 with no hint |
+| `compare_and_swap_value_before(key, expected_value, value, ttl, deadline_unix_ms)` | Records a unique prepare annotation with the old spec intact. A timely acknowledgment authorizes a guarded confirm using that exact object version. | 2 with a current hint, 3 with no hint |
 | `compare_and_delete(key, expected_value)` | `GET K`; value mismatch or absent → `Ok(false)`, **no write**; match → `DELETE K` with `Preconditions { rV, uid }` | 2 |
 | `delete(key)` | `DELETE K`; `404` → `Ok(false)`, else `Ok(true)` | 1 |
 | `watch(key)` / `watch_prefix(prefix)` | Registration against the single shared cache watcher — **no request at all** (§6.3) | 0 |
 | `scan_prefix(prefix)` | Paginated `LIST` with the cache label selector, prefix-matched client-side (§6.4) | ⌈n/500⌉ |
 
-Five things in that table are worth drawing out, because each is a decision rather
-than a transcription:
-
+- **A value CAS can reuse a previous API response.** Recent successful reads and
+  writes populate a per-backend LRU of up to 4096 objects, each at most 8 KiB
+  serialized. For a live object whose value equals the expected bytes, the API
+  server checks the object's `resourceVersion` on the guarded `PUT`. Hints never
+  answer reads or determine absence. A rejected hint falls back to one authoritative
+  read, which allows the caller's expected value to match even when an intervening
+  update changed only the object version. A successful response refreshes the
+  hint for the next renewal.
 - **`put_if_absent`'s create is atomic, but "already exists" must be reconciled
   against read-path expiry.** The `CREATE` either succeeds (one round trip, the hot
   path) or returns `409 AlreadyExists` — there is no read-then-create window. But
-  "exists" at the API-object level is not the same as "present": an object past its
-  `expiresAt` that the sweeper has not yet removed reads as *absent* from
-  `get`/`contains`/`compare_and_swap` (§6.2), so reporting it present here would make
-  `put_if_absent` the one method that disagrees, and would stall a CAS-based leader
-  election's failover claim until the sweep landed. So a `409 AlreadyExists` is
+  A past deadline makes an object eligible for reclamation (§6.2). This lets the
+  next CAS-based leader claim the key without waiting for the sweeper. So a `409 AlreadyExists` is
   followed by a `GET`: a live entry yields `Ok(None)`; an expired one is reclaimed
   with a guarded `DELETE` (on `rV`+`uid`, so it can never remove an object revived
   under the same name) and re-created. Kubernetes has no conditional-upsert
@@ -1393,21 +1397,56 @@ write `version: prev + 1`. That matters: the API server treats an identical-spec
 "a mutating op strictly increases the version" invariant. Ours differs on every
 write by construction.
 
+Directory uses `compare_and_swap_value_before` for deadline-guarded renewal. Its acceptance rule and clock margin
+are defined in
+[ToolKit OoP ADR-0011](../../../../../../docs/arch/toolkit-oop/ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md).
+Prepare changes only the Kubernetes resource version and an annotation. It keeps the committed value, cache
+version and expiry visible to readers. The live watch suppresses annotation-only prepares. Relists still expose the
+committed spec. Confirm clears the annotation, increments the cache version and writes the new expiry measured
+from the start of the operation. Ordinary value writes clear any abandoned annotation.
+
+The prepare acknowledgment must match the attempt and UID and provide a new resource version before the cutoff
+minus the clock margin. An ambiguous prepare cannot be recovered as proof by reading the annotation. Confirm
+competes with all guarded writes and deletes on the prepared resource version. A timeout can leave a committed
+confirm, which the caller can resolve by reading the committed value. The original request budget covers both
+phases and the fallback read.
+
+The plugin compares wall time with monotonic time from startup. A wall clock step or accumulated drift over
+250 ms latches deadline clock trust off for that process. Startup retries a clock sample interrupted for 250 ms or
+longer. The cache reports a startup error if it cannot establish a baseline within three attempts. An interrupted
+sample during operation can temporarily reject deadline operations without latching. Loss of trust prevents prepare,
+publication of a newly acknowledged prepare,
+and physical TTL deletion. Restart the process after restoring synchronization. External time synchronization is
+required before startup and covers absolute skew that a process-local comparison cannot observe.
+
 ### 6.2 TTL: Enforced on Read, Reclaimed by a Deadline-Armed Sweeper
 
 Kubernetes has no object TTL for arbitrary resources — `ttlSecondsAfterFinished` is
 Job-specific and the TTL-after-finished controller does not generalise. So TTL is
-this plugin's to implement, in two independent halves.
+implemented by the cache plugin.
 
-**The read path is authoritative.** `get`, `contains`, and `scan_prefix` treat an
-entry whose `spec.expiresAt` has passed as **absent**. Correctness therefore does
-not depend on any sweep having run: an entry is expired the instant its deadline
-passes, from every reader's point of view, whether or not the object still exists.
+**Expiry is fenced before readers report absence.** When `get`, `contains`, or a
+conditional mutation reads an expired object, it tries to delete that object with
+its `resourceVersion` and UID as preconditions. If the delete wins, a renewal
+against the previous resource version cannot succeed. If the delete loses, the
+operation re-reads the key. A terminating object already has a deletion timestamp
+and a new resource version. It reads as absent while finalizers defer physical
+removal, and `put_if_absent` waits within its retry budget for the name to become
+available. Readers return errors for API failures or exhausted retries.
 
-**The sweeper reclaims and notifies.** It maintains a min-heap of
-`(deadline, key, rV, uid)` fed entirely by the shared cache watcher's stream
-(§6.3) — so it costs **no reads of its own** — and arms a single timer at the
-nearest deadline. When the timer fires it issues a guarded `DELETE` per due entry.
+**Ordinary CAS checks expiry immediately before dispatch.** The client caps its wait
+at the previous deadline. Kubernetes checks `resourceVersion` at commit. A request
+sent while the entry was live can commit after its old TTL elapses if no expiry
+delete or other write has advanced the resource version. A timeout leaves the
+write outcome unknown, including when no reader or sweeper intervenes. If a reader
+loses its guarded expiry delete to the write, it re-reads the new version. Once
+the reader's delete wins and it reports absence, the old resource version is fenced.
+Directory renewals use the separate proof of timely acceptance in §6.1.
+
+**The sweeper reclaims and notifies.** It maintains a per-key deadline heap fed by
+the shared cache watcher's stream and local writes, with a timer at the nearest
+deadline. For each due key it reads the current object and tries a guarded delete
+when the deadline has passed.
 The deletion produces a watch event, which is how subscribers learn the entry
 expired (§6.3 covers the `Expired`-vs-`Deleted` distinction).
 
@@ -1466,7 +1505,12 @@ never filtered. `SC-CACHE-011` advances an hour to assert exactly that.
 `cluster.cf-gears.io/managed-by=cf-gears-cluster,cluster.cf-gears.io/primitive=cache`.
 Every `watch(key)` and `watch_prefix(prefix)` is an in-process registration against
 that one stream, which is why both cost zero requests (§6.1) and why N subscribers
-cost one connection.
+cost one connection. `watch_prefix_with_values(prefix, value_prefix)` uses the
+same stream. Live, decodable `Apply` and `InitApply` entries at or below the
+SDK's byte limit include their committed cache value for opted-in subscribers
+whose value prefix also matches. Other subscribers and larger, expired or
+terminating entries use key-only events. Delivery of deletes, expiry, reset and
+lag signals is the same for both subscriptions.
 
 Event mapping, all keyed off the `cluster.cf-gears.io/name` annotation so
 subscribers see original keys rather than mapped object names:
@@ -1507,8 +1551,11 @@ SDK's watch machinery, uniformly with every other backend.
 ### 6.4 `scan_prefix`
 
 A paginated `LIST` (`ListParams::default().limit(500)`, every page followed) with
-the same label selector as §6.3, then client-side: drop expired entries, match the
-`cluster.cf-gears.io/name` annotation against the prefix, return the original keys.
+the same label selector as §6.3. The plugin matches the
+`cluster.cf-gears.io/name` annotation against the prefix and returns matching
+keys. Before omitting an expired match, the scan fences it with a guarded
+delete. If a delete loses a race, the scan takes a fresh paginated snapshot
+within its retry budget.
 
 It would be cheaper to answer from the watcher's in-memory index — zero requests
 instead of ⌈n/500⌉ — and that is deliberately not done. The index is
@@ -1601,8 +1648,11 @@ are namespaced:
   a plugin newer than the installed CRD fails at boot with an actionable message
   rather than on a consumer's first `put`.
 - **Namespaces still isolate the data.** Entries are namespaced and every read is
-  namespace-scoped, so two deployments sharing the CRD share no keys. `lease_prefix`
-  isolates further within one namespace (§12).
+  namespace-scoped, so two deployments sharing the CRD share no keys. Within a namespace,
+  watch, scan, and cleanup operations accept an object only when its name matches the
+  configured `lease_prefix` and annotated key (§2.2). Long keys can map to the same
+  object name across different prefixes. Use dedicated namespaces with namespace RBAC
+  when deployments require strict isolation.
 
 ### 6.8 What the Cache Is Not For
 

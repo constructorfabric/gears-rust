@@ -43,6 +43,7 @@ message ResolveGrpcServiceRequest {
 
 message ResolveGrpcServiceResponse {
   string endpoint_uri = 1;
+  optional uint64 route_valid_for_ms = 2;
 }
 
 message ResolveRestServiceRequest {
@@ -51,6 +52,7 @@ message ResolveRestServiceRequest {
 
 message ResolveRestServiceResponse {
   string endpoint_uri = 1;
+  optional uint64 route_valid_for_ms = 2;
 }
 
 message ListInstancesRequest {
@@ -91,6 +93,9 @@ message InstanceInfo {
   optional string openapi_spec_hash = 7;
   map<string, string> labels = 8;
   InstanceState state = 9;
+  // Remaining confirmed route lifetime. Consumers measure it from the start
+  // of their request so network delay never extends the server cutoff.
+  optional uint64 route_valid_for_ms = 10;
 }
 
 message ListInstancesResponse {
@@ -129,21 +134,30 @@ message RegisterInstanceRequest {
   // returns it in `InstanceInfo.openapi_spec_hash`; the edge fetches and
   // verifies the document against it. Unset when the gear publishes no document.
   optional string openapi_spec_hash = 9;
+  // Required UUID. Repeat the same ID when the outcome of a create is unknown.
+  string session_id = 10;
+  // Required for metadata updates. Omitted on create and its retries.
+  RegistrationLease lease = 11;
 }
 
-// Response to RegisterInstance. Replaces google.protobuf.Empty; an empty
-// message and one carrying an unknown field decode the same way, so old clients
-// that expected Empty are unaffected.
+message RegistrationLease {
+  string session_id = 1;
+  uint64 generation = 2;
+  string lease_id = 3;
+}
+
 message RegisterInstanceResponse {
   // The lease TTL the directory granted, in milliseconds. New workers heartbeat
   // every lease_ttl_ms / 3; 0 means the directory returned no TTL and the
   // worker falls back to its configured heartbeat interval.
   uint64 lease_ttl_ms = 1;
+  RegistrationLease lease = 2;
 }
 
 message DeregisterInstanceRequest {
   string gear_name = 1;
   string instance_id = 2;
+  RegistrationLease lease = 3;
 }
 
 message HeartbeatRequest {
@@ -153,4 +167,5 @@ message HeartbeatRequest {
   // read as SERVING, preserving today's behaviour for workers that only
   // heartbeat. A draining worker sends DRAINING here.
   optional ReportedState reported_state = 3;
+  RegistrationLease lease = 4;
 }

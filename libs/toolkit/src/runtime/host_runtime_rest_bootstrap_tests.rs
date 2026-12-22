@@ -208,11 +208,27 @@ struct Directory(Arc<State>);
 
 #[async_trait]
 impl DirectoryClient for Directory {
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = info.session_id;
         self.0.record(format!("advertise:{}", info.gear));
-        Ok(())
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
-    async fn deregister_instance(&self, gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.0.record(format!("deregister:{gear}"));
         Ok(())
     }
@@ -228,7 +244,13 @@ impl DirectoryClient for Directory {
     async fn resolve_rest_service(&self, _name: &str) -> anyhow::Result<ServiceEndpoint> {
         anyhow::bail!("unused")
     }
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
