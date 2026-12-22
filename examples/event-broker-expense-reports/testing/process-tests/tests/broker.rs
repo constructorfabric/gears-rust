@@ -300,10 +300,10 @@ async fn the_committed_broker_configuration_passes_check() {
 
 /// The broker's `run`, started after both jobs and with the policy running,
 /// registers in the Directory as `event-broker`: flight-control lists it once,
-/// out of process, with the one instance the registration names, healthy. It
-/// reaches the registry and the PDP by their static endpoints, coordinates
-/// through a cluster in its own process, and the harness sets only the named
-/// variables on it.
+/// out of process, with the binary's own version and the one instance the
+/// registration names, healthy. It reaches the registry and the PDP by their
+/// static endpoints, coordinates through a cluster in its own process, and the
+/// harness sets only the named variables on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_event_broker_registers_in_the_directory_as_event_broker() {
     let binaries = Binaries::from_env();
@@ -350,17 +350,18 @@ async fn the_event_broker_registers_in_the_directory_as_event_broker() {
     let [event_broker] = listed[..] else {
         panic!("one event-broker in {gears}");
     };
+    let version = Broker::version(&binaries).await;
     assert_eq!(
         *event_broker,
         json!({
             "name": "event-broker",
-            "version": "0.5.2",
+            "version": version,
             "capabilities": [],
             "dependencies": [],
             "deployment_mode": "out_of_process",
             "instances": [{
                 "instance_id": instance,
-                "version": "0.5.2",
+                "version": version,
                 "state": "healthy",
                 "grpc_services": {},
             }],
