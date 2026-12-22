@@ -168,7 +168,7 @@ impl Instruments {
             lease_lost: counter(
                 names::LEASE_LOST,
                 "{lease}",
-                "Leases that expired before the ack; their messages are delivered again.",
+                "Leases that expired before the ack and that another processor took; their messages are delivered again.",
             ),
             worker_errors: counter(
                 names::WORKER_ERRORS,
@@ -814,7 +814,7 @@ impl QueueMetrics {
         }
     }
 
-    /// The lease ran out before the ack: the batch is delivered again.
+    /// Another processor took the lease after it ran out: the batch is delivered again.
     pub fn lease_lost(&self) {
         self.instruments()
             .lease_lost

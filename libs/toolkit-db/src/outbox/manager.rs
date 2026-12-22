@@ -22,7 +22,7 @@ use super::workers::sequencer::{Sequencer, SequencerReport};
 use super::workers::vacuum::{CollectableTraces, VacuumReport, VacuumTask};
 use crate::Db;
 use toolkit_taskward::{
-    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, PanicPolicy, TaskSet,
+    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, ErrorPolicy, PanicPolicy, TaskSet,
     TracingListener, WorkerBuilder, poker,
 };
 
@@ -479,7 +479,8 @@ impl OutboxBuilder {
                     },
                 ))
                 .listener(TracingListener)
-                .on_panic(PanicPolicy::CatchAndRetry);
+                .on_panic(PanicPolicy::CatchAndRetry)
+                .on_error(ErrorPolicy::Retry);
             builder = outbox.metrics().listen_vacuum(builder);
 
             builder = register_stats(
@@ -495,6 +496,18 @@ impl OutboxBuilder {
             let worker = builder.build(vacuum);
             ctx.task_set.spawn(&name, worker.run());
         }
+    }
+
+    /// A failed pass holds the worker back about 100 ms, doubling up to 30 s,
+    /// until a pass succeeds; `ErrorPolicy::Retry` then runs it again.
+    fn retrying_bulkhead(name: &str) -> Bulkhead {
+        Bulkhead::new(
+            name,
+            BulkheadConfig {
+                semaphore: ConcurrencyLimit::Unlimited,
+                backoff: BackoffConfig::default(),
+            },
+        )
     }
 
     /// Spawn the trace sweeper, on its own clock and nudged by the vacuum.
@@ -519,7 +532,9 @@ impl OutboxBuilder {
             .notifier(poker_notify)
             .notifier(ctx.start.subscribe())
             .listener(TracingListener)
-            .on_panic(PanicPolicy::CatchAndRetry);
+            .bulkhead(Self::retrying_bulkhead(name))
+            .on_panic(PanicPolicy::CatchAndRetry)
+            .on_error(ErrorPolicy::Retry);
         let builder = outbox.metrics().listen(builder, Worker::TraceSweeper);
         let builder = register_stats(builder, ctx.stats_registry.as_ref(), name, count_payload());
         ctx.task_set.spawn(name, builder.build(sweeper).run());
@@ -548,7 +563,9 @@ impl OutboxBuilder {
             .notifier(outbox.trace_mailbox().registry().arrivals())
             .notifier(ctx.start.subscribe())
             .listener(TracingListener)
-            .on_panic(PanicPolicy::CatchAndRetry);
+            .bulkhead(Self::retrying_bulkhead(name))
+            .on_panic(PanicPolicy::CatchAndRetry)
+            .on_error(ErrorPolicy::Retry);
         let builder = outbox.metrics().listen(builder, Worker::Notifier);
         let builder = register_stats(builder, ctx.stats_registry.as_ref(), name, count_payload());
         ctx.task_set.spawn(name, builder.build(notifier).run());
