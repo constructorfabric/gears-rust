@@ -146,12 +146,9 @@ pub fn resolve_instances(
     validate_cross_gear_selector(selector)?;
     let policy = manager.scoped_contracts();
     Ok(manager
-        .all_instances()
+        .snapshot_matching(selector)
         .iter()
-        .filter(|instance| {
-            selector.matches(&instance.labels)
-                && policy.check_claim(&instance.gear, &instance.labels).is_ok()
-        })
+        .filter(|instance| policy.check_claim(&instance.gear, &instance.labels).is_ok())
         .filter_map(|instance| project_instance(manager, instance))
         .collect())
 }
@@ -442,6 +439,79 @@ mod tests {
         assert!(empty.unwrap_err().is::<DirectoryInvalidArgument>());
         let unqualified = client.resolve_grpc_service(SERVICE).await;
         assert!(unqualified.unwrap_err().is::<DirectoryScopeRequired>());
+    }
+
+    /// The clock check runs between the snapshot and the projection of the
+    /// second record. Here it moves that record to another scope, so it also
+    /// deadlocks if the lookup still holds a guard on the records.
+    #[test]
+    fn cross_gear_lookup_never_pairs_an_old_scope_with_a_renewed_lease() {
+        use super::{InstanceState, ScopedContract, ScopedTransport, resolve_instances};
+        use crate::runtime::{Endpoint, GearInstance, ReportedState, ScopedContractPolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let grace = Duration::from_secs(10);
+        let manager = Arc::new(GearManager::new().with_lease_policy(grace, grace));
+        let scopes = ["gts:old", "gts:new"].map(str::to_owned).to_vec();
+        manager.set_scoped_contracts(Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract(
+                    "billing.Rates.v1",
+                    None,
+                    &[("ecb".to_owned(), scopes)].into(),
+                )
+                .unwrap(),
+        ));
+        let [old, new] = ["gts:old", "gts:new"]
+            .map(|scope| ScopedContract::new("billing.Rates.v1", scope).unwrap());
+        let record = |id, host: &str, claim: &ScopedContract, state| {
+            Arc::new(
+                GearInstance::new("ecb", id)
+                    .with_rest_endpoint(Endpoint::http(host, 8080))
+                    .with_labels(claim.labels())
+                    .with_reported_state(state),
+            )
+        };
+        let [first, moved] = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
+        for id in [first, moved] {
+            manager
+                .register_instance(record(id, "old", &old, ReportedState::Starting))
+                .unwrap();
+        }
+        let old_cutoff = manager.instances_of("ecb")[1].route_cutoff();
+
+        manager.set_lease_policy(Duration::from_mins(5), grace);
+        let update = record(moved, "new", &new, ReportedState::Serving);
+        let calls = AtomicUsize::new(0);
+        let weak = Arc::downgrade(&manager);
+        manager.set_directory_clock_check(Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                let manager = weak.upgrade().unwrap();
+                manager.register_instance(Arc::clone(&update)).unwrap();
+            }
+            true
+        }));
+
+        let found = resolve_instances(&manager, &old.selector()).unwrap();
+        let stale = found
+            .iter()
+            .find(|instance| instance.instance_id == moved.to_string())
+            .unwrap();
+        assert_eq!(stale.state, InstanceState::Registered);
+        let endpoint = stale.rest_endpoint.as_ref().unwrap();
+        assert_eq!(endpoint.uri, "http://old:8080");
+        assert_eq!(endpoint.route_valid_until, Some(old_cutoff));
+        assert!(old.select(found, ScopedTransport::Rest).is_err());
+
+        // The next lookup sees the complete update.
+        let left = resolve_instances(&manager, &old.selector()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].instance_id, first.to_string());
+        let found = resolve_instances(&manager, &new.selector()).unwrap();
+        let target = new.select(found, ScopedTransport::Rest).unwrap();
+        assert_eq!(target.endpoint.uri, "http://new:8080");
+        assert!(target.endpoint.route_valid_until > Some(old_cutoff));
     }
 
     #[tokio::test]

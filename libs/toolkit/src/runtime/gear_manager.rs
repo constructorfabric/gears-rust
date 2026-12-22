@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::directory::{
     DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
-    DirectoryServiceNameConflict, EndpointExclusions, RegisterAck, RegistrationLease,
+    DirectoryServiceNameConflict, EndpointExclusions, LabelSelector, RegisterAck,
+    RegistrationLease,
 };
 use crate::runtime::{ScopedClaimError, ScopedContractPolicy};
 
@@ -1339,6 +1340,33 @@ impl GearManager {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// Copy the currently-observable instances whose labels match `selector`,
+    /// across all gears.
+    ///
+    /// A merge shares its lease state with the record it supersedes, so a
+    /// record from [`all_instances`](Self::all_instances) can show old labels
+    /// with a renewed lease. Each copy here has its own lease state. Writers
+    /// replace a record and renew its lease under one write guard on the gear's
+    /// entry, and the copy is taken under the read guard, so its labels,
+    /// endpoints, state and cutoff belong together. No guard is held on return.
+    pub(crate) fn snapshot_matching(&self, selector: &LabelSelector) -> Vec<GearInstance> {
+        if !self.directory_clock_is_usable() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut matching = Vec::new();
+        for entry in &self.inner {
+            for instance in entry.value() {
+                if selector.matches(&instance.labels) {
+                    let state = instance.inner.read().clone();
+                    matching.push(instance.with_runtime(Arc::new(parking_lot::RwLock::new(state))));
+                }
+            }
+        }
+        matching.retain(|instance| instance.observed_state_at(now).is_some());
+        matching
     }
 
     /// Remove records whose lease expired more than `grace` ago, returning the
