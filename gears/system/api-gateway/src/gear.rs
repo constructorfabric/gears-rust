@@ -1665,7 +1665,9 @@ mod tests {
 
     #[test]
     fn enrich_openapi_adds_zone_limits_by_zone_name() {
-        use crate::config::{KeyConfig, KeyType, RateLimitZone, RateSpec, RetryAfter};
+        use toolkit_http_middleware::throttling::{
+            KeyConfig, KeyType, RateLimitZone, RateSpec, RetryAfter,
+        };
         use utoipa::openapi::extensions::Extensions;
         use utoipa::openapi::path::OperationBuilder;
         use utoipa::openapi::{HttpMethod, OpenApiBuilder, PathItem, PathsBuilder};

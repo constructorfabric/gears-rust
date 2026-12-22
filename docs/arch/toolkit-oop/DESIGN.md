@@ -729,6 +729,13 @@ rebuilds the full context (including the bearer token) from it.
   host's `DynBearerAuthenticator` (`toolkit-security`; the AuthN SDK's adapter over `AuthNResolverApi::authenticate()`,
   in process or through the remote resolver), then inserts the reconstructed `SecurityContext` into request extensions.
   One code path; no `x-secctx-bin` decode.
+- The check is `authenticate_tenant_bearer`, the same function the API Gateway calls, so a refused bearer gets the
+  same answer at both hops: `401` `MISSING_BEARER` with `WWW-Authenticate: Bearer realm="api"`; `401`
+  `INVALID_BEARER` or `AUTHN_FAILED` with `Bearer error="invalid_token"`; `503` with `Retry-After: 5` when AuthN is
+  unavailable and `500` for any other AuthN failure, neither with a challenge. Platform-plane, mixed-credential and
+  configuration refusals carry no challenge. Each AuthN outcome is logged once: the `OoP` listener logs a rejected
+  bearer or an unavailable backend at `warn` and any other failure at `error`; the gateway logs the resolver's
+  rejection reason and failure category instead.
 - `encode_bin` / `decode_bin` remain for in-process gRPC metadata only (Profile 1).
 
 ##### Responsibility boundaries
