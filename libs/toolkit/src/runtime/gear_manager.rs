@@ -514,8 +514,11 @@ impl GearManager {
     /// configured publisher may advertise it at the same time, no other gear
     /// may, and it can no longer be resolved by name alone. A pin from
     /// [`set_grpc_service_owners`](Self::set_grpc_service_owners) ends the
-    /// sharing: only the pinned gear may register the service, once no other
-    /// publisher still advertises it.
+    /// sharing: only the pinned gear may register the service. When it registers
+    /// directly with this manager, it also waits until no other publisher still
+    /// holds the service. A replicated deployment must set the same pins on
+    /// every replica: each one refuses and hides other publishers, but the
+    /// pinned gear does not wait for their records to leave shared storage.
     ///
     /// Install it before the first registration. Records already stored are
     /// not checked again.
