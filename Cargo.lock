@@ -6939,7 +6939,6 @@ dependencies = [
 name = "event-broker-expense-reports-process-tests"
 version = "0.1.0"
 dependencies = [
- "cf-gears-event-broker-sdk",
  "cf-gears-toolkit-contract",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-security",

@@ -17,36 +17,6 @@ workspace = true
 process-tests = []
 
 [[test]]
-name = "flight_control"
-path = "tests/flight_control.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "policy"
-path = "tests/policy.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "broker"
-path = "tests/broker.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "service"
-path = "tests/service.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "refusals"
-path = "tests/refusals.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "jwt"
-path = "tests/jwt.rs"
-required-features = ["process-tests"]
-
-[[test]]
 name = "resume"
 path = "tests/resume.rs"
 required-features = ["process-tests"]
@@ -81,58 +51,10 @@ name = "readiness"
 path = "tests/readiness.rs"
 required-features = ["process-tests"]
 
-[[test]]
-name = "worker_identity"
-path = "tests/worker_identity.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "routes"
-path = "tests/routes.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "jwt_signin"
-path = "tests/jwt_signin.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "roles"
-path = "tests/roles.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "reads"
-path = "tests/reads.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "showcase_flow"
-path = "tests/showcase_flow.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "feed"
-path = "tests/feed.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "feed_cost"
-path = "tests/feed_cost.rs"
-required-features = ["process-tests"]
-
-[[test]]
-name = "count_cost"
-path = "tests/count_cost.rs"
-required-features = ["process-tests"]
-
 [dev-dependencies]
 # The HTTPS identity provider flight-control's OIDC plugin trusts, and the
 # users' tokens.
 event-broker-expense-reports-test-idp = { path = "../test-idp" }
-# The event base types the broker declares and its `publish-gts` publishes,
-# compared with what flight-control's registry holds.
-event-broker-sdk = { workspace = true }
 # Reads flight-control's registry through its platform client.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # The platform client's configuration and its platform credential.

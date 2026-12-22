@@ -279,10 +279,6 @@ Occasional warnings that are expected:
   reconciler` warning right after a report commit: a failed commit dropped a
   combined wake here. Harmless in this example: no row was committed and
   nothing waits.
-- The submit timing `WARNING: ... p95 ... is above ... ms` line: expected on
-  today's event broker until its ingest outbox pacing changes
-  (constructorfabric/gears-rust#6222); the measurement lines around it appear
-  in every run of the latency test.
 - A failed feed open logs `feed closed; consumers stopped, groups deleted`
   without a preceding `feed opened`: the close path cleans up what the open
   had already built.
