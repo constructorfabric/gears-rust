@@ -623,6 +623,16 @@ async fn key_by_region(f: &AcceptanceFixture, entry: Uuid) {
 /// selects the `eu` cell and its market is in `eu`. Products answers each SKU's version as it
 /// answers the fixture's own.
 async fn plan_with(f: &AcceptanceFixture, code: &str, regions: &[bool]) -> Built {
+    build_plan(f, code, regions, None).await.0
+}
+
+/// Insert any legacy item before publication, alongside the priced items.
+async fn build_plan(
+    f: &AcceptanceFixture,
+    code: &str,
+    regions: &[bool],
+    legacy_sku: Option<Uuid>,
+) -> (Built, Option<Uuid>) {
     let book = plan_support::book_in(&f.fixture, code, "EUR").await;
     let (plan, revision) = plan_support::plan(&f.fixture, code, book).await;
     let mut skus = Vec::new();
@@ -657,6 +667,15 @@ async fn plan_with(f: &AcceptanceFixture, code: &str, regions: &[bool]) -> Built
         f.catalog.version(sku, 3, "2026-09-01", content);
         skus.push(sku);
     }
+    let legacy_item = if let Some(sku) = legacy_sku {
+        Some(
+            plan_support::item(&f.fixture, revision, sku, None, "included")
+                .await
+                .id,
+        )
+    } else {
+        None
+    };
     plan_support::publish(&f.fixture, plan_support::id_of(&plan["id"]), revision).await;
     let resolved = f
         .read
@@ -695,11 +714,14 @@ async fn plan_with(f: &AcceptanceFixture, code: &str, regions: &[bool]) -> Built
         q.market.region = Some("eu".into());
     }
     q.resolved_bindings_digest = selected_bindings_digest(&resolved, &q.selections).unwrap();
-    Built {
-        line: line(code, &q),
-        query: q,
-        skus,
-    }
+    (
+        Built {
+            line: line(code, &q),
+            query: q,
+            skus,
+        },
+        legacy_item,
+    )
 }
 
 /// `check`'s refusal of `q`, as its commercial reason, or its precondition type when it has none.
@@ -1357,10 +1379,10 @@ async fn a_bad_live_head_does_not_poison_an_independent_line() {
 async fn an_entryless_item_is_reported_without_changing_acceptance() {
     let f = AcceptanceFixture::new().await;
     let sku = f.catalog.sku(bss_products_sdk::models::SkuType::Usage);
-    let item =
-        plan_support::item(&f.fixture, f.query.plan_revision_id, sku, None, "included").await;
-    let a = assess(&f, vec![line("a", &f.query)]).await.unwrap();
-    let mut omitted = a.results.iter().filter(|r| r.item_id == Some(item.id));
+    let (built, legacy_item) = build_plan(&f, "a", &[false], Some(sku)).await;
+    let item = legacy_item.unwrap();
+    let a = assess(&f, vec![built.line]).await.unwrap();
+    let mut omitted = a.results.iter().filter(|r| r.item_id == Some(item));
     assert_eq!(
         omitted.next().unwrap().verdict,
         V::Failed(R::IncompleteSelection)
@@ -1369,6 +1391,6 @@ async fn an_entryless_item_is_reported_without_changing_acceptance() {
     assert_eq!(verdict(&a, "a", P::EligibilityRules), V::Passed);
     assert_eq!(
         digests(&a),
-        vec![("a".to_owned(), f.query.resolved_bindings_digest)]
+        vec![("a".to_owned(), built.query.resolved_bindings_digest)]
     );
 }
