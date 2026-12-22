@@ -1165,9 +1165,8 @@ async fn a_calls_reads_follow_the_baskets_distinct_facts_not_its_lines() {
     assert_eq!(f.catalog.reads() - heads, 4);
 }
 
-/// Once Products does not answer, no further Products call is made in the call: the first SKU
-/// version read fails, and every later line that needs Products is answered as the outage
-/// without asking.
+/// Dated reads can already be in flight when the outage is observed. No live
+/// reads should follow, and every affected line must report the outage.
 #[tokio::test]
 async fn after_products_does_not_answer_later_lines_ask_it_nothing() {
     let f = AcceptanceFixture::new().await;
@@ -1185,7 +1184,7 @@ async fn after_products_does_not_answer_later_lines_ask_it_nothing() {
     )
     .await
     .unwrap();
-    assert_eq!(f.catalog.calls() - calls, 1, "one Products call, the first");
+    assert!((1..=3).contains(&(f.catalog.calls() - calls)));
     let unavailable = V::Unevaluable(U::DependencyUnavailable);
     for key in ["a", "bravo", "charlie"] {
         assert_eq!(verdict(&a, key, P::EligibilityRules), unavailable, "{key}");
@@ -1217,11 +1216,14 @@ async fn a_basket_outside_its_bounds_is_refused() {
         plan_support::entry_support::counting_enforcer_for(f.ctx.subject_tenant_id());
     let provider = PricingAssessmentProvider::new(f.service_with(enforcer));
     let long = "x".repeat(bss_pricing_sdk::assessment::ASSESSMENT_TEXT_MAX + 1);
+    let mut region = line("region", &f.query);
+    region.market.region = Some(long.clone());
     let mut wide = line("wide", &f.query);
     wide.selections[0].dimension_value = Some(long.clone());
     for (lines, reason) in [
         (vec![line(&long, &f.query)], "ASSESSMENT_LINE_KEY_TOO_LONG"),
         (vec![wide], "ASSESSMENT_DIMENSION_TOO_LONG"),
+        (vec![region], "ASSESSMENT_REGION_TOO_LONG"),
         (keyed(ASSESSMENT_LINES_MAX + 1), "ASSESSMENT_LINES_TOO_MANY"),
         (vec![crowded], "ASSESSMENT_SELECTIONS_TOO_MANY"),
         (
@@ -1274,22 +1276,53 @@ async fn repeated_revision_on_one_date_has_constant_read_cost() {
     let catalog = std::sync::Arc::new(plan_support::Catalog::default());
     let fixture = plan_support::Fixture::on(db, tenant, dsn, catalog.clone()).await;
     let f = AcceptanceFixture::on(fixture, catalog).await;
+    // Publish another revision in a different plan that reuses the same price.
+    // The dimension dictionary and the final visibility check are shared.
+    let first = f.resolved().await;
+    let binding = first.cells[0].binding.as_ref().unwrap();
+    let revision = bss_pricing::infra::storage::repo::plan_revision_repo::find(
+        &f.fixture.db.conn().unwrap(),
+        &plan_support::scope(&f.fixture),
+        tenant,
+        f.query.plan_revision_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (plan, second) = plan_support::plan(&f.fixture, "shared", revision.book_id).await;
+    let item = plan_support::item(
+        &f.fixture,
+        second,
+        binding.sku_id,
+        Some(binding.price_book_entry_id),
+        "paid",
+    )
+    .await;
+    let plan_id = plan_support::id_of(&plan["id"]);
+    plan_support::publish(&f.fixture, plan_id, second).await;
+    let mut shared = line("shared", &f.query);
+    shared.plan_id = plan_id;
+    shared.plan_revision_id = second;
+    shared.selections[0].item_id = item.id;
     let mut counts = vec![];
     for n in [1, 4] {
         recorder.clear();
-        let lines = (0..n).map(|i| line(&i.to_string(), &f.query)).collect();
+        let mut lines: Vec<_> = (0..n).map(|i| line(&i.to_string(), &f.query)).collect();
+        lines.push(shared.clone());
         let a = assess(&f, lines).await.unwrap();
-        assert_eq!(a.resolved_lines.len(), n);
-        let events = recorder.events();
-        let reads = events
+        assert_eq!(a.resolved_lines.len(), n + 1);
+        let mut reads = std::collections::BTreeMap::new();
+        for table in recorder
+            .events()
             .iter()
-            .filter(|e| {
-                e.table
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with("pricing_"))
-            })
-            .count();
-        assert!(reads > 0);
+            .filter_map(|e| e.table.as_deref())
+            .filter(|t| t.starts_with("pricing_"))
+        {
+            *reads.entry(table.to_owned()).or_insert(0usize) += 1;
+        }
+        assert_eq!(reads["pricing_plan_revision"], 4, "{reads:?}");
+        assert_eq!(reads["pricing_dimension_key"], 1, "{reads:?}");
+        assert_eq!(reads["pricing_price"], 3, "{reads:?}");
         counts.push(reads);
     }
     assert_eq!(counts[0], counts[1]);
@@ -1299,6 +1332,15 @@ async fn repeated_revision_on_one_date_has_constant_read_cost() {
 async fn refusal_of_pricings_own_sku_reader_is_internal() {
     let f = AcceptanceFixture::new().await;
     f.catalog.foreign_owner.store(true, Ordering::SeqCst);
+    assert_eq!(f.try_resolved().await.unwrap_err().status_code(), 500);
+    assert_eq!(
+        f.sellability
+            .check(&f.ctx, f.query.clone(), f.meta.clone())
+            .await
+            .unwrap_err()
+            .status_code(),
+        500
+    );
     let e = assess(&f, vec![line("a", &f.query)]).await.unwrap_err();
     assert_eq!(e.status_code(), 500);
 }
@@ -1328,6 +1370,7 @@ async fn an_outage_after_a_resolution_skips_the_live_read() {
         (second, first)
     };
     *f.catalog.unavailable_version.lock().unwrap() = Some(late.skus[0]);
+    let singles = f.catalog.reads();
     let before = f.catalog.batch_reads.load(Ordering::SeqCst);
     let key = early.line.line_key.clone();
     let a = assess(&f, vec![early.line, late.line]).await.unwrap();
@@ -1338,6 +1381,7 @@ async fn an_outage_after_a_resolution_skips_the_live_read() {
         V::Unevaluable(U::DependencyUnavailable)
     );
     assert_eq!(f.catalog.batch_reads.load(Ordering::SeqCst), before);
+    assert_eq!(f.catalog.reads(), singles);
 }
 
 /// A missing head leaves a gap in the batch. Its fallback must not hide
@@ -1381,6 +1425,12 @@ async fn an_entryless_item_is_reported_without_changing_acceptance() {
     let sku = f.catalog.sku(bss_products_sdk::models::SkuType::Usage);
     let (built, legacy_item) = build_plan(&f, "a", &[false], Some(sku)).await;
     let item = legacy_item.unwrap();
+    // The optional diagnostic for an unpriced legacy item is independent of the
+    // selection that admission accepts and the digest it checks.
+    f.sellability
+        .check(&f.ctx, built.query.clone(), f.meta.clone())
+        .await
+        .unwrap();
     let a = assess(&f, vec![built.line]).await.unwrap();
     let mut omitted = a.results.iter().filter(|r| r.item_id == Some(item));
     assert_eq!(
@@ -1393,4 +1443,66 @@ async fn an_entryless_item_is_reported_without_changing_acceptance() {
         digests(&a),
         vec![("a".to_owned(), built.query.resolved_bindings_digest)]
     );
+}
+
+/// The local date is representable but normalization would cross the UTC boundary.
+#[tokio::test]
+async fn activation_and_anchor_outside_utc_range_are_invalid_arguments() {
+    let f = AcceptanceFixture::new().await;
+    let beyond =
+        time::PrimitiveDateTime::MAX.assume_offset(time::UtcOffset::from_hms(-1, 0, 0).unwrap());
+    let mut sale = f.query.clone();
+    sale.start_at = beyond;
+    let assessment = assess(&f, vec![line("bad-start", &sale)])
+        .await
+        .unwrap_err();
+    let start = f
+        .sellability
+        .check(&f.ctx, sale, f.meta.clone())
+        .await
+        .unwrap_err();
+    let mut sale = f.query.clone();
+    sale.billing_terms.anchor_at = beyond;
+    let anchor = f
+        .sellability
+        .check(&f.ctx, sale, f.meta.clone())
+        .await
+        .unwrap_err();
+    for (error, reason) in [
+        (assessment, "START_AT_OUT_OF_RANGE"),
+        (start, "START_AT_OUT_OF_RANGE"),
+        (anchor, "ANCHOR_OUT_OF_RANGE"),
+    ] {
+        assert_eq!(error.status_code(), 400);
+        assert_eq!(
+            toolkit_canonical_errors::Problem::from(error).context["field_violations"][0]["reason"],
+            reason
+        );
+    }
+}
+
+/// Legacy catalog facts can resolve a cell and still prevent a sale.
+#[tokio::test]
+async fn catalog_rules_fail_the_slot_even_when_it_resolves() {
+    for reason in [R::UnsupportedModel, R::IncompleteCommercialInputs] {
+        let f = AcceptanceFixture::new().await;
+        if reason == R::UnsupportedModel {
+            f.execute("UPDATE pricing_price_book_entry SET model='package'")
+                .await;
+            f.execute(r#"UPDATE pricing_price SET price_json='{"package_size":"10","package_price":"5"}'"#).await;
+        } else {
+            f.execute("UPDATE pricing_price_book_entry SET charge_kind='one_time', usage_policy_id=NULL, usage_policy_version=NULL, usage_policy_digest=NULL, usage_sku_version=NULL").await;
+            let mut versions = f.catalog.versions.lock().unwrap();
+            for v in versions.as_mut().unwrap().values_mut().flatten() {
+                v.content.unit = None;
+                v.content.r#type = bss_products_sdk::models::SkuType::OneTime;
+            }
+        }
+        let answer = assess(&f, vec![line("legacy", &f.query)]).await.unwrap();
+        assert_eq!(answer.resolved_lines.len(), 1);
+        assert_eq!(
+            verdicts(&answer, "legacy", P::DimensionMarket),
+            vec![V::Failed(reason)]
+        );
+    }
 }

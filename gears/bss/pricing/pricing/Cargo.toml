@@ -19,6 +19,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+futures-util = { workspace = true }
 bss-pricing-sdk = { workspace = true }
 utoipa = { workspace = true, features = ["time"] }
 toolkit-db-macros = { workspace = true }

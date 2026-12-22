@@ -13,7 +13,7 @@ use crate::{
         resolve::{self, ItemResolution, Pin, ResolveContext},
     },
     infra::{
-        reference_registry, reference_ticker, reference_work,
+        product_reads::Products,
         storage::{
             RepoError,
             entity::{plan_revision, price, price_book, price_book_entry},
@@ -197,7 +197,7 @@ pub type DimensionRows = Vec<crate::infra::storage::entity::dimension_key::Model
 
 /// Continue from the revision already read under the caller's scope. Assessment
 /// can treat an absent revision as a verdict without querying it a second time.
-pub async fn read_revision_at(
+pub(super) async fn read_revision_at(
     tx: &impl DBRunner,
     tenant: Uuid,
     revision: plan_revision::Model,
@@ -206,6 +206,9 @@ pub async fn read_revision_at(
     today: Date,
     dimensions_cache: &mut Option<DimensionRows>,
 ) -> Result<ReadSnapshot, DoorError> {
+    if revision.tenant_id != tenant {
+        return Err(plan_missing("plan_revision").into());
+    }
     let id = revision.id;
     let children = AccessScope::for_tenant(tenant);
     let plan = plan_repo::find(tx, &children, tenant, revision.plan_id)
@@ -345,28 +348,14 @@ pub async fn read_revision_at(
     // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-2
 }
 
-/// Normalize the dated registry lookup before the caller applies its own
-/// failure policy. An unknown SKU has no version on the requested date.
-pub async fn dated_version(
-    registry: &dyn bss_products_sdk::ReferenceRegistryV1,
-    actor: &SecurityContext,
-    tenant: Uuid,
-    sku: Uuid,
-    date: Date,
-) -> Result<Option<SkuVersion>, CanonicalError> {
-    match registry.sku_version_as_of(actor, tenant, sku, date).await {
-        Err(error) if error.status_code() == 404 => Ok(None),
-        answer => answer,
-    }
-}
-
 /// D-421: each SKU version as of `date`, one read per distinct SKU, through the detached
 /// registry as pricing's system actor for `tenant` (D-424). REST resolve and
 /// `PricingReadV1::resolve` both call this, and only after the caller passed `plan:read` and
 /// the revision was found in the caller's tenant. The caller's context is not forwarded:
 /// Products trusts this actor, not the consumer. A SKU Products does not know (404) has no version.
 /// # Errors
-/// Any other definite refusal as Products gave it; 503 `REGISTRY_UNAVAILABLE` when Products
+/// A system actor denial becomes an internal error. Other definite refusals pass
+/// through unchanged. Returns 503 `REGISTRY_UNAVAILABLE` when Products
 /// cannot answer.
 async fn versions_as_of(
     hub: &toolkit::ClientHub,
@@ -375,21 +364,12 @@ async fn versions_as_of(
     date: Date,
 ) -> Result<BTreeMap<Uuid, SkuVersion>, CanonicalError> {
     let wanted: BTreeSet<Uuid> = skus.into_iter().collect();
+    let keys: Vec<_> = wanted.into_iter().map(|id| (date, id)).collect();
+    let answers = Products::admission().versions(hub, tenant, &keys).await?;
     let mut found = BTreeMap::new();
-    if wanted.is_empty() {
-        return Ok(found);
-    }
-    let registry =
-        reference_registry::resolve(hub).map_err(|e| support::registry_unavailable(&e))?;
-    let actor = reference_ticker::system_actor(tenant)?;
-    for sku in wanted {
-        match dated_version(registry.as_ref(), &actor, tenant, sku, date).await {
-            Ok(Some(version)) => {
-                found.insert(sku, version);
-            }
-            Ok(None) => {}
-            Err(error) if reference_work::definite_refusal(&error) => return Err(error),
-            Err(error) => return Err(support::registry_unavailable(&error)),
+    for ((_, id), version) in answers {
+        if let Some(version) = version? {
+            found.insert(id, version);
         }
     }
     Ok(found)

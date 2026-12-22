@@ -29,6 +29,7 @@ pub struct CommercialTermsService {
     enforcer: Arc<PolicyEnforcer>,
     clock: Arc<dyn Clock>,
     policy: SellerHoldPolicy,
+    limits: crate::config::CommercialReads,
 }
 impl CommercialTermsService {
     /// Attach runtime dependencies. Gear startup validates the policy first.
@@ -44,7 +45,15 @@ impl CommercialTermsService {
             enforcer,
             clock,
             policy,
+            limits: crate::config::CommercialReads::default(),
         }
+    }
+
+    /// Configure Products wait time and the batch size supported by this deployment.
+    #[must_use]
+    pub fn with_read_limits(mut self, limits: crate::config::CommercialReads) -> Self {
+        self.limits = limits;
+        self
     }
     pub(crate) async fn scope(
         &self,
@@ -123,8 +132,8 @@ impl CommercialTermsService {
         wire::decode_acceptance(&row.receipt_json).map_err(errors::storage)
     }
     /// The deployment's seller hold policy (D-569). It is configuration, not catalog data, so
-    /// the gate is the collection-level `plan:read` with no resource id, asked in `catalog`, else
-    /// in the caller's own tenant: a caller who may read a catalog may read the policy its holds
+    /// the gate is the collection-level `plan:read` with no resource id, in the caller's tenant. A
+    /// different catalog tenant is refused: a caller who may read a catalog may read the policy its holds
     /// will follow. A refusal is the plan read's own ([`pricing_reads::plan_denied`]), as an
     /// assessment's plan gate answers it. Nothing is stored or written; `observed_at` is the
     /// service clock at the read.

@@ -1266,23 +1266,105 @@ async fn postgres_search_matches_the_served_book() {
     )
     .await;
     let c = census_on(f, 1).await;
+    check_served_books(&c).await;
+}
+
+#[tokio::test]
+async fn sqlite_search_matches_the_served_book() {
+    check_served_books(&census(1).await).await;
+}
+
+/// A historical book label takes precedence. Walk nested references in all
+/// supported UUID spellings and ignore malformed or unrelated members.
+async fn check_served_books(c: &Census) {
     let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let book = Uuid::parse_str(&c.book).unwrap();
     let ids = c
         .stored_with(vec![
-            ("plan_revision", now, json!({"items":[{"book_id":c.book}]})),
+            (
+                "plan_revision",
+                now,
+                json!({"items":[{"book_id":c.book.to_uppercase()}]}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":book.simple().to_string()}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":book.braced().to_string()}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":book.urn().to_string()}),
+            ),
             ("plan_revision", now, json!({"other_id":c.book})),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":c.book,"book":{"name":"Archived"}}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":"bad","nested":{"book_id":c.book,"book":null}}),
+            ),
         ])
         .await;
-    for text in ["standARD", "EUR"] {
-        assert_eq!(
-            searched(
-                &c,
-                Some(text),
-                bss_approvals_sdk::SortField::SubmittedAt,
-                Order::Asc
-            )
-            .await,
-            (vec![ids[0]], 1)
-        );
+    // Compare the Rust enrichment with both SQL paths (page and counts).
+    let page = c
+        .source
+        .page(
+            &c.f.ctx,
+            &SourcePageQuery {
+                narrowing: SourceNarrowing::default(),
+                sort: bss_approvals_sdk::SortField::SubmittedAt,
+                order: Order::Asc,
+                limit: 50,
+                after: None,
+                impact: false,
+            },
+        )
+        .await
+        .unwrap();
+    let snapshot = |i: usize| {
+        &page
+            .units
+            .iter()
+            .find(|unit| unit.id == ids[i])
+            .unwrap()
+            .snapshot
+    };
+    assert_eq!(snapshot(0)["items"][0]["book"]["currency"], "EUR");
+    for i in 1..4 {
+        assert_eq!(snapshot(i)["book"]["currency"], "EUR");
     }
+    assert_eq!(snapshot(5)["book"]["name"], "Archived");
+    assert!(snapshot(6)["nested"]["book"].is_null());
+    for text in ["standARD", "EUR"] {
+        let (mut found, total) = searched(
+            c,
+            Some(text),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc,
+        )
+        .await;
+        found.sort_unstable();
+        let mut expected = ids[..4].to_vec();
+        expected.sort_unstable();
+        assert_eq!((found, total), (expected, 4));
+    }
+    assert_eq!(
+        searched(
+            c,
+            Some("Archived"),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc
+        )
+        .await,
+        (vec![ids[5]], 1)
+    );
 }

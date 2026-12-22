@@ -54,7 +54,7 @@ pub const ASSESSMENT_LINES_MAX: usize = 200;
 /// this many items, so no line `check` could accept is refused.
 pub const ASSESSMENT_SELECTIONS_MAX: usize = 200;
 
-/// Maximum Unicode scalar values echoed per correlation key or selected dimension.
+/// Maximum Unicode scalar values per correlation key, region or selected dimension.
 pub const ASSESSMENT_TEXT_MAX: usize = 256;
 
 /// A basket to assess, for one seller catalog.
@@ -227,9 +227,25 @@ impl ResolvedLine {
     /// Capture the selected bindings and digest from one observation.
     #[must_use]
     pub fn new(line: &AssessmentLineQuery, digest: Digest, bindings: Vec<AcceptedBinding>) -> Self {
+        Self::from_parts(
+            line.line_key.clone(),
+            line.plan_revision_id,
+            digest,
+            bindings,
+        )
+    }
+
+    /// Build the response from its identity and resolution without requiring an input basket.
+    #[must_use]
+    pub fn from_parts(
+        line_key: String,
+        plan_revision_id: Uuid,
+        digest: Digest,
+        bindings: Vec<AcceptedBinding>,
+    ) -> Self {
         Self {
-            line_key: line.line_key.clone(),
-            plan_revision_id: line.plan_revision_id,
+            line_key,
+            plan_revision_id,
             digest,
             bindings,
         }
@@ -269,7 +285,7 @@ impl HoldPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HoldPolicyQuery {
-    /// The seller catalog's tenant the read is authorized in; `None` is the caller's own tenant.
+    /// The caller's tenant, also used when omitted. Another tenant is refused.
     pub catalog: Option<crate::read::CatalogRef>,
 }
 
@@ -294,6 +310,9 @@ pub trait PricingAssessmentV1: Send + Sync {
     /// and Products judges that read. A refusal of any of them fails the whole call. A basket
     /// over [`ASSESSMENT_LINES_MAX`] lines, a line over [`ASSESSMENT_SELECTIONS_MAX`] selections
     /// or a repeated `line_key` is refused before any of them is asked.
+    /// Text over [`ASSESSMENT_TEXT_MAX`] characters is refused with `ASSESSMENT_LINE_KEY_TOO_LONG`,
+    /// `ASSESSMENT_REGION_TOO_LONG` or `ASSESSMENT_DIMENSION_TOO_LONG`. An activation outside
+    /// the representable UTC range is refused with `START_AT_OUT_OF_RANGE`.
     async fn assess(
         &self,
         ctx: &toolkit_security::SecurityContext,
@@ -301,8 +320,7 @@ pub trait PricingAssessmentV1: Send + Sync {
     ) -> Result<BasketAssessment, toolkit_canonical_errors::CanonicalError>;
 
     /// `SafeRead`: the configured seller hold policy (D-569). The caller needs the
-    /// collection-level `plan:read` in the tenant the query names, else its own; without it the
-    /// read is refused as a plan read is.
+    /// collection-level `plan:read` in its own tenant. A different catalog tenant is refused.
     async fn hold_policy(
         &self,
         ctx: &toolkit_security::SecurityContext,

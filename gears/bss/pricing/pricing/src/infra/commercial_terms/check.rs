@@ -223,7 +223,13 @@ impl CommercialTermsService {
             return Ok(());
         }
         let scopes = reader
-            .scopes(ctx, tenant, &resource_types::PRICE, prices)
+            .scopes(
+                ctx,
+                tenant,
+                &resource_types::PRICE,
+                prices,
+                self.limits.pdp_batch_size,
+            )
             .await?;
         let conn = self.state.db.conn()?;
         if scopes.len() != prices.len() {
@@ -257,9 +263,9 @@ impl CommercialTermsService {
         bindings: &[AcceptedBinding],
     ) -> Result<Vec<bss_products_sdk::models::Sku>, CanonicalError> {
         let ids: Vec<_> = bindings.iter().map(|b| b.sku_id).collect();
-        let mut products = super::assess::Products::admission();
-        let by_id = self
-            .read_live_skus(ctx, tenant, &ids, &mut products)
+        let mut products = crate::infra::product_reads::Products::admission();
+        let by_id = products
+            .live(&self.state.hub, ctx, tenant, &ids)
             .await
             .map_err(errors::products)?;
         ids.iter()

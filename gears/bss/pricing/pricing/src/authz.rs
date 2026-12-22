@@ -317,20 +317,12 @@ async fn scope_in(
     target_held(ctx, rt, action, resource_id, owner_tenant_id, scope)
 }
 
-/// Match the default resolver `batch.max_items`. `MAX_BATCH_ITEMS` only limits decoding.
-const PDP_BATCH_SIZE: usize = 100;
-
-/// [`access_scope`] for many resources of one type at once: one scope per id of `ids`, in order,
-/// each decided as [`access_scope`] decides it with `owner_tenant_id` and that id. The decisions
-/// are asked in batches of at most `PDP_BATCH_SIZE` through the enforcer's
-/// `deny_on_first_deny` batch call, so a basket of many resources costs one PDP round trip per
-/// batch rather than one per resource. An empty `ids` asks nothing.
+/// Check each id within the deployment's resolver limit. Execute every check in
+/// the current batch so each denial retains its id. Stop before the next batch
+/// on the first refusal and never return a partial list of grants.
 ///
 /// # Errors
-///
-/// As [`access_scope`], for the first id the PDP denies or whose scope does not hold
-/// `owner_tenant_id`; the whole call is refused. The batch call does not say which id was
-/// denied, so the diagnostic includes the candidate ids.
+/// As [`access_scope`] for each id, including the owner constraint.
 pub async fn access_scopes(
     enforcer: &PolicyEnforcer,
     ctx: &SecurityContext,
@@ -338,10 +330,11 @@ pub async fn access_scopes(
     action: &str,
     owner_tenant_id: OwnerTenant,
     ids: &[Uuid],
+    batch_size: std::num::NonZeroUsize,
 ) -> Result<Vec<AccessScope>, AuthzError> {
     let owner = Some(owner_tenant_id.0);
     let mut scopes = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(PDP_BATCH_SIZE) {
+    for chunk in ids.chunks(batch_size.get().min(authz_resolver_sdk::MAX_BATCH_ITEMS)) {
         let checks: Vec<AccessCheck<'_>> = chunk
             .iter()
             .map(|id| AccessCheck {
@@ -352,13 +345,20 @@ pub async fn access_scopes(
             })
             .collect();
         let granted = enforcer
-            .access_scope_deny_on_first_deny(ctx, &checks)
+            .access_scope_execute_all(ctx, &checks)
             .await
-            .map_err(|e| {
-                tracing::warn!(resource_ids = ?chunk, action, "pricing authorization batch failed");
-                enforcer_failure(ctx, rt, action, None, owner, &e)
+            .map_err(|error| {
+                tracing::warn!(
+                    target: "pricing.authz.batch",
+                    subject_id = %ctx.subject_id(), resource_type = %rt.name(), action,
+                    owner_tenant_id = ?owner, resource_ids = ?chunk, %error,
+                    "pricing authorization batch failed"
+                );
+                evaluation_failure(&error)
             })?;
-        for (id, scope) in chunk.iter().zip(granted) {
+        for (id, result) in chunk.iter().zip(granted) {
+            let scope = result
+                .map_err(|e| enforcer_failure(ctx, rt, action, Some(*id), owner, &e.into()))?;
             scopes.push(target_held(ctx, rt, action, Some(*id), owner, scope)?);
         }
     }
@@ -452,11 +452,17 @@ fn enforcer_failure(
                 "constraint_compilation_failed".to_owned(),
             )))
         }
-        authz_resolver_sdk::EnforcerError::EvaluationFailed(_) => evaluation_failure(e),
+        authz_resolver_sdk::EnforcerError::EvaluationFailed(error) => {
+            tracing::warn!(target: "pricing.authz.evaluation", subject_id = %ctx.subject_id(),
+                resource_type = %rt.name(), action, ?resource_id, ?owner_tenant_id, %error,
+                "pricing authorization evaluation failed");
+            evaluation_failure(error)
+        }
         unknown => {
             tracing::error!(
                 target: "pricing.authz.internal",
-                error = %unknown,
+                subject_id = %ctx.subject_id(), resource_type = %rt.name(), action,
+                ?resource_id, ?owner_tenant_id, error = %unknown,
                 "authz failed with an unknown outcome"
             );
             AuthzError::Internal("authorization failed with an unknown outcome".to_owned())
@@ -464,12 +470,11 @@ fn enforcer_failure(
     }
 }
 
-/// Only the transport failures classified by the SDK are transient.
-fn evaluation_failure(error: &authz_resolver_sdk::EnforcerError) -> AuthzError {
-    if error.is_pdp_unavailable() {
+/// Rate limiting, transport outages and timeouts can recover on retry.
+fn evaluation_failure(error: &toolkit_canonical_errors::CanonicalError) -> AuthzError {
+    if matches!(error.status_code(), 429 | 503 | 504) {
         return AuthzError::Unavailable(error.to_string());
     }
-    tracing::error!(%error, "pricing authorization evaluation failed");
     AuthzError::Internal("authorization evaluation failed".to_owned())
 }
 

@@ -6,7 +6,7 @@ use bss_pricing_sdk::{
     digest::{billing_terms_digest, money_digest, policy_digest, template_digest, terms_digest},
     numeric,
     read::{AcceptedBinding, BindingSelection, ChargeKind, PriceModel, ResolvedBindings},
-    terms::{BillingAnchor, BillingCycle, RatingWindow, Rounding, TermsSource},
+    terms::{BillingAnchor, BillingCycle, BillingTerms, RatingWindow, Rounding, TermsSource},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, Month, Time, UtcOffset};
@@ -310,7 +310,7 @@ pub fn validate_binding_market(market: &Market, b: &AcceptedBinding) -> Result<(
     Ok(())
 }
 fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
-    validate_catalog_binding(&q.market, b, Some(q))
+    validate_catalog_binding(&q.market, b, Some(&q.billing_terms))
 }
 
 /// Assessment has no billing terms. Keep admission's rule order while checking
@@ -320,7 +320,7 @@ fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleErr
 pub fn validate_catalog_binding(
     market: &Market,
     b: &AcceptedBinding,
-    sale: Option<&NewSaleQuery>,
+    sale: Option<&BillingTerms>,
 ) -> Result<(), RuleError> {
     if b.price_book_entry_id.is_nil() || b.price_book_entry_id != b.price.price_book_entry_id {
         return Err(R::BindingEntryMismatch.into());
@@ -332,7 +332,7 @@ pub fn validate_catalog_binding(
     Ok(())
 }
 fn validate_model_and_policy(
-    sale: Option<&NewSaleQuery>,
+    sale: Option<&BillingTerms>,
     b: &AcceptedBinding,
 ) -> Result<(), RuleError> {
     let scalar = matches!(
@@ -348,8 +348,7 @@ fn validate_model_and_policy(
                 return Err(R::UnsupportedTerms.into());
             }
             if b.kind == ChargeKind::Recurring {
-                if sale.is_some_and(|q| b.recurring_period.as_ref() != Some(&q.billing_terms.cycle))
-                {
+                if sale.is_some_and(|q| b.recurring_period.as_ref() != Some(&q.cycle)) {
                     return Err(R::BillingCycleMismatch.into());
                 }
             } else if b.recurring_period.is_some() {
@@ -383,9 +382,9 @@ fn validate_model_and_policy(
             }
             let Some(q) = sale else { return Ok(()) };
             let hourly = matches!(p.content.rating_window, RatingWindow::CalendarHour { .. });
-            let at = q.billing_terms.anchor_at.to_offset(UtcOffset::UTC);
+            let at = q.anchor_at.to_offset(UtcOffset::UTC);
             if hourly
-                && q.billing_terms.anchor == BillingAnchor::SubscriptionStart
+                && q.anchor == BillingAnchor::SubscriptionStart
                 && (at.minute() != 0 || at.second() != 0 || at.nanosecond() != 0)
             {
                 return Err(R::UnalignedBillingAnchor.into());

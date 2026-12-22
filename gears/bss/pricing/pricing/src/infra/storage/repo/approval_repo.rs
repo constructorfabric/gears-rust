@@ -571,53 +571,102 @@ pub struct UnitListFilter {
 fn named_book(backend: sea_orm::DbBackend, tenant: Uuid, text: &str) -> Expr {
     use crate::infra::storage::entity::price_book as book;
     use sea_orm::sea_query::{Alias, Func, Query};
+    use sea_orm::{QuerySelect, QueryTrait};
     let snapshot = Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot));
     let id = Expr::col((book::Entity, book::Column::Id));
-    let mut books = Query::select();
-    books
-        .expr(Expr::val(1))
-        .from(book::Entity)
-        .and_where(Expr::col((book::Entity, book::Column::TenantId)).eq(tenant))
-        .cond_where(super::text_like_any(
-            text,
-            backend,
-            [
-                book::Column::Code,
-                book::Column::Name,
-                book::Column::Currency,
-            ]
-            .map(|c| Expr::col((book::Entity, c))),
-        ));
+    // Compile exactly the enrichment scope before embedding the query in EXISTS.
+    let mut books = book::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::for_tenant(tenant))
+        .into_inner()
+        .select_only()
+        .column(book::Column::Id)
+        .into_query();
+    books.cond_where(super::text_like_any(
+        text,
+        backend,
+        [
+            book::Column::Code,
+            book::Column::Name,
+            book::Column::Currency,
+        ]
+        .map(|c| Expr::col((book::Entity, c))),
+    ));
     let mut refs = Query::select();
     refs.expr(Expr::val(1));
     let alias = Alias::new("book_ref");
-    if backend == sea_orm::DbBackend::Postgres {
-        // Compare JSON strings directly. Casting arbitrary snapshot text to UUID
-        // would make malformed historical values fail the whole inbox read.
+    // Visit objects once per unit, outside the book lookup. The snapshot wins
+    // when it already contains a book member, including an explicit null.
+    let (raw, canonical) = if backend == sea_orm::DbBackend::Postgres {
         refs.from_function(
             Func::cust("jsonb_path_query")
                 .arg(snapshot)
-                .arg(Expr::val("lax $.**.book_id").cast_as("jsonpath")),
+                .arg(Expr::val(r#"strict $.** ? (@.type() == "object")"#).cast_as("jsonpath")),
             alias.clone(),
         )
-        .and_where(Expr::col(alias).eq(Func::cust("to_jsonb").arg(id)));
-        books.and_where(Expr::exists(refs.take()));
-        Expr::exists(books.take())
+        .and_where(Expr::cust_with_expr(
+            "NOT jsonb_exists($1, 'book')",
+            Expr::col(alias.clone()),
+        ));
+        (
+            Expr::cust_with_expr("jsonb_extract_path_text($1, 'book_id')", Expr::col(alias)),
+            Expr::cust_with_expr("CAST($1 AS text)", id),
+        )
     } else {
-        // SQLite stores UUIDs as blobs and the snapshot uses hyphenated strings.
         refs.from_function(Func::cust("json_tree").arg(snapshot), alias.clone())
-            .and_where(Expr::col((alias.clone(), Alias::new("key"))).eq("book_id"))
-            .and_where(Expr::col((alias.clone(), Alias::new("type"))).eq("text"));
-        // Walk the snapshot once per unit. Only book references need a tenant lookup.
-        books.and_where(
-            Expr::expr(Func::lower(Func::cust("hex").arg(id))).eq(Func::cust("replace")
-                .arg(Expr::col((alias, Alias::new("value"))))
-                .arg("-")
-                .arg("")),
+            .and_where(Expr::col((alias, Alias::new("type"))).eq("object"));
+        // Guard JSON functions even if SQLite reorders predicates. A string
+        // leaf's value may be arbitrary text, not a JSON document.
+        let object = Expr::cust("CASE WHEN book_ref.type = 'object' THEN book_ref.value END");
+        refs.and_where(Expr::cust_with_expr(
+            "json_type(?, '$.book') IS NULL",
+            object.clone(),
+        ));
+        let hex = Expr::expr(Func::lower(Func::cust("hex").arg(id)));
+        let formatted = Expr::cust_with_exprs(
+            "substr(?,1,8)||'-'||substr(?,9,4)||'-'||substr(?,13,4)||'-'||substr(?,17,4)||'-'||substr(?,21)",
+            [hex.clone(), hex.clone(), hex.clone(), hex.clone(), hex],
         );
-        refs.and_where(Expr::exists(books.take()));
-        Expr::exists(refs.take())
-    }
+        (
+            Expr::cust_with_expr("json_extract(?, '$.book_id')", object),
+            formatted,
+        )
+    };
+    // Compare text rather than casting historical values to UUID. Match the
+    // simple, hyphenated, braced and URN forms accepted by the Rust walker.
+    let wrap = |pg, sqlite| {
+        Expr::cust_with_expr(
+            if backend == sea_orm::DbBackend::Postgres {
+                pg
+            } else {
+                sqlite
+            },
+            canonical.clone(),
+        )
+    };
+    let folded = Expr::expr(Func::lower(raw.clone()));
+    books.cond_where(
+        Condition::any()
+            .add(folded.clone().eq(canonical.clone()))
+            .add(
+                folded.clone().eq(Func::cust("replace")
+                    .arg(canonical.clone())
+                    .arg("-")
+                    .arg("")),
+            )
+            .add(
+                folded
+                    .clone()
+                    .eq(wrap("'{' || $1 || '}'", "'{' || ? || '}'")),
+            )
+            .add(
+                Condition::all()
+                    .add(Expr::expr(Func::cust("substr").arg(raw).arg(1).arg(9)).eq("urn:uuid:"))
+                    .add(folded.eq(wrap("'urn:uuid:' || $1", "'urn:uuid:' || ?"))),
+            ),
+    );
+    refs.and_where(Expr::exists(books.take()));
+    Expr::exists(refs.take())
 }
 
 impl UnitListFilter {

@@ -33,7 +33,7 @@ use crate::{
     },
     infra::{
         pricing_reads::{self, ReadSnapshot},
-        reference_registry, reference_ticker,
+        product_reads::{Products, VersionReads, denies_caller},
         reference_work::definite_refusal,
         storage::repo::plan_revision_repo,
     },
@@ -65,10 +65,6 @@ const _: () = assert!(ASSESSMENT_SELECTIONS_MAX == MAX_ITEMS);
 /// One distinct stored fact of a basket: a revision as judged on one day. Lines that share it
 /// share its read, its resolution and its SKU versions.
 type Key = (Uuid, time::Date);
-
-/// Each distinct (judged date, SKU) version read of a call: the version, `None` when Products
-/// serves none on that date, or the read's error.
-type VersionReads = BTreeMap<(time::Date, Uuid), Result<Option<SkuVersion>, CanonicalError>>;
 
 /// One distinct revision and day as the read transaction needs it.
 #[derive(Clone)]
@@ -110,7 +106,13 @@ impl CommercialTermsService {
             .copied()
             .zip(
                 reader
-                    .scopes(ctx, tenant, &resource_types::PLAN, &revisions)
+                    .scopes(
+                        ctx,
+                        tenant,
+                        &resource_types::PLAN,
+                        &revisions,
+                        self.limits.pdp_batch_size,
+                    )
                     .await?,
             )
             .collect();
@@ -131,9 +133,17 @@ impl CommercialTermsService {
             .filter(|a| a.eligibility.is_none())
             .map(|a| a.key)
             .collect();
-        let mut products = Products::new();
+        let mut products = Products::assessment(std::time::Duration::from_millis(
+            self.limits.products_timeout_ms.get().into(),
+        ));
         let resolutions = self
-            .resolve_revisions(tenant, &mut stored, &needed, &mut products)
+            .resolve_revisions(
+                query.assessment_id,
+                tenant,
+                &mut stored,
+                &needed,
+                &mut products,
+            )
             .await?;
         let days = |a: &Assessed<'_>| [today, a.judged_on];
         for a in lines.iter_mut().filter(|a| a.eligibility.is_none()) {
@@ -151,7 +161,7 @@ impl CommercialTermsService {
                 }
                 Some(Resolution::Fault(source, error)) => {
                     let cause =
-                        call.cause(&a.line.line_key, a.line.plan_revision_id, source, error)?;
+                        call.cause(&a.line.line_key, a.line.plan_revision_id, *source, error)?;
                     a.unresolved(cause, book_valid);
                     a.answer.omitted(a.line, snapshot);
                 }
@@ -172,9 +182,7 @@ impl CommercialTermsService {
                 .flat_map(|a| a.awaiting_products().unwrap_or_default())
                 .map(|b| b.sku_id),
         );
-        let live = self
-            .read_live_skus(ctx, tenant, &wanted, &mut products)
-            .await?;
+        let live = products.live(&self.state.hub, ctx, tenant, &wanted).await?;
         let mut assessment = BasketAssessment::new(query.assessment_id, observed_at);
         for mut a in lines {
             {
@@ -266,6 +274,7 @@ impl CommercialTermsService {
     /// Pricing's own fault in the projection (a corrupt row), which fails the call.
     async fn resolve_revisions(
         &self,
+        assessment_id: Uuid,
         tenant: Uuid,
         stored: &mut BTreeMap<Key, Option<ReadSnapshot>>,
         needed: &BTreeSet<Key>,
@@ -287,12 +296,18 @@ impl CommercialTermsService {
                     .or_default()
                     .extend(snapshot.resolved.iter().map(|r| r.sku_id)),
                 Err(error) => {
-                    resolutions.insert(*key, Resolution::Fault("price matrix", error));
+                    resolutions.insert(*key, Resolution::Fault(Dependency::Matrix, error));
                 }
             }
         }
         let versions = match &settings {
-            Ok(_) => self.read_versions(tenant, &skus_by_day, products).await?,
+            Ok(_) => {
+                let keys: Vec<_> = skus_by_day
+                    .into_iter()
+                    .flat_map(|(day, ids)| ids.into_iter().map(move |id| (day, id)))
+                    .collect();
+                products.versions(&self.state.hub, tenant, &keys).await?
+            }
             Err(_) => BTreeMap::new(),
         };
         for key in needed {
@@ -303,9 +318,11 @@ impl CommercialTermsService {
                 continue;
             };
             let resolution = match &settings {
-                Err(error) => Resolution::Fault("tenant settings", error.clone()),
+                Err(error) => Resolution::Fault(Dependency::Settings, error.clone()),
                 Ok(settings) => match versions_of(snapshot, key.1, &versions) {
-                    Err(VersionFault::Dependency(error)) => Resolution::Fault("products", error),
+                    Err(VersionFault::Dependency(error)) => {
+                        Resolution::Fault(Dependency::Products, error)
+                    }
                     Err(VersionFault::Missing) => {
                         return Err(invariant("a SKU version was not read"));
                     }
@@ -316,7 +333,7 @@ impl CommercialTermsService {
                             // The catalog's own data is not enough for a sale: `check` refuses
                             // the line for it, so it is a failed predicate, not a fault.
                             Err(error) if incomplete_inputs(&error) => {
-                                tracing::warn!(revision = %key.0, error = %error, diagnostic = ?error.diagnostic(), "incomplete commercial inputs");
+                                tracing::warn!(%assessment_id, seller_tenant_id = %tenant, revision = %key.0, error = %error, diagnostic = ?error.diagnostic(), "incomplete commercial inputs");
                                 Resolution::Incomplete
                             }
                             // A corrupt stored row is Pricing's own failure to read: it fails
@@ -330,117 +347,6 @@ impl CommercialTermsService {
         }
         Ok(resolutions)
     }
-
-    /// Each wanted SKU's version as of each day, as Pricing's system actor (D-424): one read per
-    /// distinct SKU and day. A SKU Products does not know (404) has no version. After Products
-    /// fails to answer, the remaining SKUs are answered with that failure without a call.
-    async fn read_versions(
-        &self,
-        tenant: Uuid,
-        wanted: &BTreeMap<time::Date, BTreeSet<Uuid>>,
-        products: &mut Products,
-    ) -> Result<VersionReads, CanonicalError> {
-        let mut answers = BTreeMap::new();
-        let mut every: Vec<(time::Date, Uuid)> = Vec::new();
-        for (day, skus) in wanted {
-            every.extend(skus.iter().map(|sku| (*day, *sku)));
-        }
-        let reads = reference_registry::resolve(&self.state.hub)
-            .map_err(|e| products.unanswered(&e))
-            .and_then(|registry| Ok((registry, reference_ticker::system_actor(tenant)?)));
-        let (registry, actor) = match reads {
-            Ok(reads) => reads,
-            Err(error) => {
-                return Ok(every
-                    .into_iter()
-                    .map(|at| (at, Err(error.clone())))
-                    .collect());
-            }
-        };
-        for (day, sku) in every {
-            let answer = if let Some(down) = &products.down {
-                Err(down.clone())
-            } else {
-                match products
-                    .read(pricing_reads::dated_version(
-                        registry.as_ref(),
-                        &actor,
-                        tenant,
-                        sku,
-                        day,
-                    ))
-                    .await
-                {
-                    Ok(version) => Ok(version),
-                    Err(error) if denies_caller(&error) => {
-                        tracing::error!(%tenant, %sku, %error, "Products refused Pricing's system actor");
-                        return Err(invariant("Pricing could not read SKU versions"));
-                    }
-                    Err(error) if definite_refusal(&error) => Err(error),
-                    Err(error) => Err(products.unanswered(&error)),
-                }
-            };
-            answers.insert((day, sku), answer);
-        }
-        Ok(answers)
-    }
-
-    /// Read live SKUs as the caller in the catalog tenant.
-    /// Fill gaps individually, including when a bad row prevents decoding the batch.
-    /// Shared outages stop further reads. Admission propagates the first failure.
-    /// # Errors
-    /// Products' refusal of the caller (401, 403), which fails the whole call as it fails
-    /// `check`.
-    pub(super) async fn read_live_skus(
-        &self,
-        ctx: &SecurityContext,
-        tenant: Uuid,
-        wanted: &[Uuid],
-        products: &mut Products,
-    ) -> Result<BTreeMap<Uuid, Result<Sku, CanonicalError>>, CanonicalError> {
-        let mut live = BTreeMap::new();
-        if wanted.is_empty() {
-            return Ok(live);
-        }
-        if let Some(down) = &products.down {
-            return Ok(wanted.iter().map(|id| (*id, Err(down.clone()))).collect());
-        }
-        let registry = match reference_registry::resolve(&self.state.hub) {
-            Ok(registry) => registry,
-            Err(error) => {
-                let error = products.answered(error)?;
-                return Ok(wanted.iter().map(|id| (*id, Err(error.clone()))).collect());
-            }
-        };
-        match products
-            .read(registry.skus_for_write(ctx, tenant, wanted))
-            .await
-        {
-            Ok(found) => live.extend(found.into_iter().map(|sku| (sku.id, Ok(sku)))),
-            Err(error) => {
-                // A batch error cannot identify the corrupt row. Classify it first so
-                // authorization and admission errors escape, and outages latch below.
-                products.answered(error)?;
-            }
-        }
-        for id in wanted {
-            if live.contains_key(id) {
-                continue;
-            }
-            let answer = match &products.down {
-                Some(down) => Err(down.clone()),
-                None => match products
-                    .read(registry.sku_for_write(ctx, tenant, *id))
-                    .await
-                {
-                    Ok(sku) => Ok(sku),
-                    Err(error) => Err(products.answered(error)?),
-                },
-            };
-            live.insert(*id, answer);
-        }
-        Ok(live)
-    }
 }
 
 /// The call an assessed line belongs to, named in the logs of a line's dependency fault.
@@ -453,10 +359,18 @@ struct Call {
     faults: BTreeMap<FaultKey, Fault>,
 }
 
+/// A stable label for aggregating faults across lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Dependency {
+    Matrix,
+    Settings,
+    Products,
+}
+
 /// What makes two lines' dependency faults the same fault: the dependency and its error.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct FaultKey {
-    dependency: &'static str,
+    dependency: Dependency,
     status: u16,
     error: String,
 }
@@ -492,7 +406,7 @@ impl Call {
         &mut self,
         line_key: &str,
         revision: Uuid,
-        dependency: &'static str,
+        dependency: Dependency,
         error: &CanonicalError,
     ) -> Result<U, CanonicalError> {
         if denies_caller(error) {
@@ -507,7 +421,7 @@ impl Call {
             assessment_id = %self.assessment_id,
             line_key = %line_key,
             plan_revision_id = %revision,
-            dependency,
+            ?dependency,
             status = error.status_code(),
             ?cause,
             "pricing assessment left a line's dependent predicates unevaluable"
@@ -537,7 +451,7 @@ impl Call {
             tracing::warn!(
                 assessment_id = %self.assessment_id,
                 seller_tenant_id = %self.tenant,
-                dependency = key.dependency,
+                dependency = ?key.dependency,
                 status = key.status,
                 error = %key.error,
                 diagnostic = %fault.diagnostic,
@@ -548,64 +462,6 @@ impl Call {
                 "pricing assessment left lines' dependent predicates unevaluable"
             );
         }
-    }
-}
-
-/// A basket shares its Products deadline and any outage across all dependent lines.
-pub(super) struct Products {
-    deadline: Option<tokio::time::Instant>,
-    /// The first failure to answer, which every later Products read of the call takes.
-    down: Option<CanonicalError>,
-}
-
-impl Products {
-    /// All Products requests share the basket budget (Orders D-94).
-    fn new() -> Self {
-        Self {
-            deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
-            down: None,
-        }
-    }
-
-    /// Admission stops at the first fault and uses its own request budget.
-    pub(super) fn admission() -> Self {
-        Self {
-            deadline: None,
-            down: None,
-        }
-    }
-
-    async fn read<T>(
-        &self,
-        request: impl Future<Output = Result<T, CanonicalError>>,
-    ) -> Result<T, CanonicalError> {
-        let Some(deadline) = self.deadline else {
-            return request.await;
-        };
-        if tokio::time::Instant::now() >= deadline {
-            return Err(support::unavailable());
-        }
-        tokio::time::timeout_at(deadline, request)
-            .await
-            .unwrap_or_else(|_| Err(support::unavailable()))
-    }
-
-    // Preserve the original diagnostic until Call reports it. A corrupt row
-    // says nothing about the availability of other SKUs.
-    fn unanswered(&mut self, error: &CanonicalError) -> CanonicalError {
-        if matches!(error.status_code(), 429 | 503 | 504)
-            || (error.status_code() == 409 && !definite_refusal(error))
-        {
-            self.down.get_or_insert_with(|| error.clone());
-        }
-        error.clone()
-    }
-
-    fn answered(&mut self, error: CanonicalError) -> Result<CanonicalError, CanonicalError> {
-        if self.deadline.is_none() || denies_caller(&error) {
-            return Err(error);
-        }
-        Ok(self.unanswered(&error))
     }
 }
 
@@ -620,7 +476,7 @@ enum Resolution {
     /// The catalog's data is not enough for a sale (`INCOMPLETE_COMMERCIAL_INPUTS`).
     Incomplete,
     /// A dependency's error while resolving: the matrix, the tenant settings or a SKU version.
-    Fault(&'static str, CanonicalError),
+    Fault(Dependency, CanonicalError),
 }
 
 /// What decides a line's `eligibility-rules` once its revision is judged.
@@ -818,7 +674,12 @@ fn judge_live(
     }
     if let Some(error) = missing {
         return call
-            .cause(&a.line.line_key, a.line.plan_revision_id, "products", error)
+            .cause(
+                &a.line.line_key,
+                a.line.plan_revision_id,
+                Dependency::Products,
+                error,
+            )
             .map(V::Unevaluable);
     }
     Ok(if complete {
@@ -849,7 +710,9 @@ fn price_verdict(
 /// line, and no `line_key` twice, since the key is the only link from a result to its line.
 /// # Errors
 /// `invalid_argument` on `lines`: `ASSESSMENT_LINES_TOO_MANY`, `ASSESSMENT_SELECTIONS_TOO_MANY`
-/// or `ASSESSMENT_LINE_KEY_REPEATED`, the first that applies.
+/// `ASSESSMENT_LINE_KEY_TOO_LONG`, `ASSESSMENT_REGION_TOO_LONG`, `ASSESSMENT_DIMENSION_TOO_LONG`
+/// or `ASSESSMENT_LINE_KEY_REPEATED`. Date normalization in [`judged_on`] can also refuse
+/// `START_AT_OUT_OF_RANGE`.
 fn validate_basket(lines: &[AssessmentLineQuery]) -> Result<(), CanonicalError> {
     if lines.len() > ASSESSMENT_LINES_MAX {
         return Err(pricing_reads::plan_invalid(
@@ -871,6 +734,17 @@ fn validate_basket(lines: &[AssessmentLineQuery]) -> Result<(), CanonicalError> 
             return Err(pricing_reads::plan_invalid(
                 "lines",
                 "ASSESSMENT_LINE_KEY_TOO_LONG",
+            ));
+        }
+        if line
+            .market
+            .region
+            .as_ref()
+            .is_some_and(|r| r.chars().count() > ASSESSMENT_TEXT_MAX)
+        {
+            return Err(pricing_reads::plan_invalid(
+                "lines",
+                "ASSESSMENT_REGION_TOO_LONG",
             ));
         }
         if line.selections.iter().any(|s| {
@@ -951,12 +825,6 @@ fn judged_on(line: &AssessmentLineQuery, today: time::Date) -> Result<time::Date
             .map(time::OffsetDateTime::date)
             .ok_or_else(|| pricing_reads::plan_invalid("lines", "START_AT_OUT_OF_RANGE"))
     })
-}
-
-/// Whether an error refuses the caller rather than the line: not authenticated, or not allowed
-/// to see something the line needs.
-fn denies_caller(error: &CanonicalError) -> bool {
-    matches!(error.status_code(), 401 | 403)
 }
 
 /// Pricing's own failure to read, as an assessment answers it. Unlike `check`, an assessment pins
@@ -1113,7 +981,7 @@ mod tests {
         let error = support::unavailable();
         for (line, revision) in [("first", first), ("second", Uuid::now_v7())] {
             assert!(matches!(
-                call.cause(line, revision, "products", &error),
+                call.cause(line, revision, Dependency::Products, &error),
                 Ok(U::DependencyUnavailable)
             ));
         }
@@ -1121,20 +989,5 @@ mod tests {
         assert!(call.faults.values().any(|fault| fault.lines == 2
             && fault.first_line_key == "first"
             && fault.first_plan_revision_id == first));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_a_shared_outage_stops_later_products_reads() {
-        let mut products = Products::new();
-        let corrupt = invariant("bad SKU");
-        products.unanswered(&corrupt);
-        assert!(products.down.is_none());
-        let blocked = std::future::pending::<Result<(), CanonicalError>>();
-        let Err(timeout) = products.read(blocked).await else {
-            panic!("read must time out")
-        };
-        products.unanswered(&timeout);
-        assert!(products.down.is_some());
-        assert!(products.read(async { Ok(()) }).await.is_err());
     }
 }

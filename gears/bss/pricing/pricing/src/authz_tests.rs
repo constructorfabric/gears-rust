@@ -20,7 +20,7 @@ use super::{
 
 /// Allows under `In([tenant])` and records the tenant mode of every request it is asked.
 struct RecordingResolver {
-    deny_second: bool,
+    deny_at: Option<usize>,
     tenant: Uuid,
     modes: Mutex<Vec<Option<TenantMode>>>,
 }
@@ -36,7 +36,7 @@ impl AuthZResolverApi for RecordingResolver {
             .lock()
             .unwrap()
             .push(request.context.tenant_context.map(|tc| tc.mode));
-        if self.deny_second && self.modes.lock().unwrap().len() == 2 {
+        if self.deny_at == Some(self.modes.lock().unwrap().len()) {
             return Ok(EvaluationResponse {
                 decision: false,
                 context: EvaluationResponseContext {
@@ -48,15 +48,20 @@ impl AuthZResolverApi for RecordingResolver {
                 },
             });
         }
+        let mut predicates = vec![Predicate::In(InPredicate::new(
+            pep_properties::OWNER_TENANT_ID,
+            vec![self.tenant],
+        ))];
+        if let Some(id) = request.resource.id {
+            predicates.push(Predicate::In(InPredicate::new(
+                pep_properties::RESOURCE_ID,
+                vec![id],
+            )));
+        }
         Ok(EvaluationResponse {
             decision: true,
             context: EvaluationResponseContext {
-                constraints: vec![Constraint {
-                    predicates: vec![Predicate::In(InPredicate::new(
-                        pep_properties::OWNER_TENANT_ID,
-                        vec![self.tenant],
-                    ))],
-                }],
+                constraints: vec![Constraint { predicates }],
                 deny_reason: None,
             },
         })
@@ -88,7 +93,7 @@ fn ctx_for(tenant: Uuid) -> SecurityContext {
 async fn every_request_asks_for_the_callers_tenant_only() {
     let tenant = Uuid::now_v7();
     let resolver = Arc::new(RecordingResolver {
-        deny_second: false,
+        deny_at: None,
         tenant,
         modes: Mutex::new(Vec::new()),
     });
@@ -323,7 +328,7 @@ fn service_subjects_are_the_two_platform_service_types() {
 async fn a_large_basket_keeps_each_scope_and_checks_the_owner() {
     let tenant = Uuid::now_v7();
     let resolver = Arc::new(RecordingResolver {
-        deny_second: false,
+        deny_at: None,
         tenant,
         modes: Mutex::default(),
     });
@@ -337,10 +342,14 @@ async fn a_large_basket_keeps_each_scope_and_checks_the_owner() {
         actions::READ,
         OwnerTenant(tenant),
         &ids,
+        crate::config::CommercialReads::default().pdp_batch_size,
     )
     .await
     .unwrap();
     assert_eq!(scopes.len(), ids.len());
+    for (id, scope) in ids.iter().zip(scopes) {
+        assert!(scope.contains_uuid(pep_properties::RESOURCE_ID, *id));
+    }
     assert_eq!(resolver.modes.lock().unwrap().len(), ids.len());
     assert!(matches!(
         super::access_scopes(
@@ -349,11 +358,15 @@ async fn a_large_basket_keeps_each_scope_and_checks_the_owner() {
             &resource_types::PRICE,
             actions::READ,
             OwnerTenant(Uuid::now_v7()),
-            &ids
+            &ids,
+            std::num::NonZeroUsize::new(8).unwrap()
         )
         .await,
         Err(super::AuthzError::Denied(_))
     ));
+    // The smaller deployment limit bounds the work done before the first
+    // batch reveals the tenant mismatch.
+    assert_eq!(resolver.modes.lock().unwrap().len(), ids.len() + 8);
 }
 
 /// Single and batch decisions use the same conversion. A malformed decision
@@ -386,12 +399,12 @@ fn evaluation_errors_keep_the_sdk_availability_boundary() {
 async fn a_denied_id_refuses_the_entire_batch() {
     let tenant = Uuid::now_v7();
     let resolver = Arc::new(RecordingResolver {
-        deny_second: true,
+        deny_at: Some(102),
         tenant,
         modes: Mutex::default(),
     });
     let enforcer = PolicyEnforcer::new(resolver);
-    let ids = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let ids: Vec<_> = (0..103).map(|_| Uuid::now_v7()).collect();
     let result = super::access_scopes(
         &enforcer,
         &ctx_for(tenant),
@@ -399,7 +412,8 @@ async fn a_denied_id_refuses_the_entire_batch() {
         actions::READ,
         OwnerTenant(tenant),
         &ids,
+        crate::config::CommercialReads::default().pdp_batch_size,
     )
     .await;
-    assert!(matches!(result, Err(super::AuthzError::Denied(_))));
+    assert!(matches!(result, Err(super::AuthzError::Denied(d)) if d.resource_id == Some(ids[101])));
 }

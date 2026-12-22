@@ -83,6 +83,7 @@ impl PricingReadProvider {
         tenant: Uuid,
         resource: &ResourceType,
         ids: &[Uuid],
+        batch_size: std::num::NonZeroUsize,
     ) -> Result<Vec<AccessScope>, CanonicalError> {
         authenticate(ctx)?;
         authz::access_scopes(
@@ -92,6 +93,7 @@ impl PricingReadProvider {
             actions::READ,
             OwnerTenant(tenant),
             ids,
+            batch_size,
         )
         .await
         .map_err(|e| {

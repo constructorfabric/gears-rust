@@ -37,8 +37,12 @@ async fn read_on_task<T: Send + 'static>(
         .map_err(|e| unfinished(&e))?
 }
 
-/// A read task that did not finish (it panicked or was cancelled) is an unavailable registry.
+/// A panicking row read is an internal fault. Cancellation leaves availability unknown.
 fn unfinished(error: &tokio::task::JoinError) -> CanonicalError {
+    if error.is_panic() {
+        tracing::error!("bss-pricing: Products registry read panicked");
+        return CanonicalError::internal("Products registry read panicked").create();
+    }
     tracing::warn!(%error, "bss-pricing: a Products registry read did not finish");
     CanonicalError::service_unavailable()
         .with_detail("REGISTRY_UNAVAILABLE: Products reference registry is unavailable")
@@ -115,6 +119,13 @@ impl ReferenceRegistryV1 for Detached {
 mod tests {
     use super::read_on_task;
     use std::time::Duration;
+
+    #[tokio::test]
+    #[allow(clippy::panic, reason = "exercise a panicking registry implementation")]
+    async fn a_panicking_row_is_not_a_registry_outage() {
+        let result = read_on_task::<()>(async { panic!("bad row") }).await;
+        assert!(matches!(result, Err(error) if error.status_code() == 500));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn timing_out_a_read_drops_the_products_future() {
