@@ -1,15 +1,28 @@
 use crate::odata_filters::{CompareOperator, Expr, ParseError, Value};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
+use std::cell::Cell;
 use std::str::FromStr;
 use uuid::Uuid;
+
+/// The deepest nesting of a filter: parentheses, function arguments, lists, and
+/// `not`. So `not (` is two levels. The parser and every reader of the AST are recursive, so without a
+/// limit a short filter from a client can overflow the stack, which aborts the
+/// whole process.
+pub const MAX_NESTING: usize = 100;
+
+/// The most `and` and `or` operators of a filter. A chain of them needs no
+/// nesting in the text, but each one makes the AST a level deeper.
+pub const MAX_LOGICAL_OPERATORS: usize = 1000;
 
 /// Parses an `OData` v4 `$filter` expression string into an `Expr` AST.
 ///
 /// A result containing the parsed `Expr` on success, or an `Error` on failure.
 ///
 /// # Errors
-/// Returns `ParseError::Parsing` if the filter string is malformed.
+/// Returns `ParseError::Parsing` if the filter string is malformed, if its
+/// expressions are nested deeper than 100 levels (`not (` is two), or if it has more than 1000
+/// `and` and `or` operators.
 ///
 /// ```rust,ignore
 /// use toolkit_odata::odata_filters::parse_str;
@@ -18,10 +31,24 @@ use uuid::Uuid;
 /// let result = parse_str(filter).expect("valid filter tree");
 /// ```
 pub fn parse_str(query: impl AsRef<str>) -> Result<Expr, ParseError> {
-    match odata_filter::parse_str(query.as_ref().trim()) {
+    match odata_filter::parse_str(query.as_ref().trim(), &Cell::new(0)) {
         Ok(expr) => expr,
         Err(error) => Err(ParseError::Parsing(error.to_string())),
     }
+}
+
+/// Adds the operators of one chain to the operators of the whole filter.
+/// Called before the chain becomes a tree, so the depth of the AST is bounded. The
+/// code that reads the AST needs its own stack for each level. In a debug build,
+/// the conversion into a database condition can overflow the stack earlier.
+fn count_operators(total: &Cell<usize>, chain: usize) -> Result<(), ParseError> {
+    total.set(total.get().saturating_add(chain));
+    if total.get() > MAX_LOGICAL_OPERATORS {
+        return Err(ParseError::Parsing(format!(
+            "more than {MAX_LOGICAL_OPERATORS} `and` and `or` operators"
+        )));
+    }
+    Ok(())
 }
 
 enum AfterValueExpr {
@@ -32,52 +59,73 @@ enum AfterValueExpr {
 
 peg::parser! {
     /// Parses `OData` v4 `$filter` expressions.
-    grammar odata_filter() for str {
-        use super::{Expr, CompareOperator, Value, ParseError};
+    grammar odata_filter(operators: &Cell<usize>) for str {
+        use super::{Expr, CompareOperator, MAX_NESTING, Value, ParseError, count_operators};
 
         /// Entry point for parsing a filter expression string.
         pub(super) rule parse_str() -> Result<Expr, ParseError>
-            = filter()
+            = filter(0)
+
+        /// Refuses an expression that is nested too deep. Every rule that can
+        /// contain itself passes its own depth on, and a nested one gets `depth + 1`.
+        rule nesting(depth: usize)
+            = {? if depth > MAX_NESTING { Err("an expression with fewer nested levels") } else { Ok(()) } }
 
         /// Parses a filter expression (alias for `or_expr`).
-        rule filter() -> Result<Expr, ParseError>
-            = or_expr()
+        rule filter(depth: usize) -> Result<Expr, ParseError>
+            = or_expr(depth)
 
         /// Parses a left-associative chain of `and_expr` separated by "or".
-        rule or_expr() -> Result<Expr, ParseError>
-            = l:and_expr() rest:(_ "or" _ r:and_expr() { r })* {
+        rule or_expr(depth: usize) -> Result<Expr, ParseError>
+            = l:and_expr(depth) rest:(_ "or" word_end() _ r:and_expr(depth) { r })* {
+                count_operators(operators, rest.len())?;
                 rest.into_iter().fold(l, |acc, r| Ok(Expr::Or(Box::new(acc?), Box::new(r?))))
             }
 
         /// Parses a left-associative chain of `unary_expr` separated by "and".
-        rule and_expr() -> Result<Expr, ParseError>
-            = l:unary_expr() rest:(_ "and" _ r:unary_expr() { r })* {
+        rule and_expr(depth: usize) -> Result<Expr, ParseError>
+            = l:unary_expr(depth) rest:(_ "and" word_end() _ r:unary_expr(depth) { r })* {
+                count_operators(operators, rest.len())?;
                 rest.into_iter().fold(l, |acc, r| Ok(Expr::And(Box::new(acc?), Box::new(r?))))
             }
 
         /// Parses "not" prefix or falls through to a primary expression.
-        rule unary_expr() -> Result<Expr, ParseError>
-            = "not" _ e:unary_expr() { Ok(Expr::Not(Box::new(e?))) }
-            / any_expr()
+        rule unary_expr(depth: usize) -> Result<Expr, ParseError>
+            = nesting(depth) e:unary_expr_inside(depth) { e }
+
+        rule unary_expr_inside(depth: usize) -> Result<Expr, ParseError>
+            = not_keyword() _ e:unary_expr(depth + 1) { Ok(Expr::Not(Box::new(e?))) }
+            / !not_keyword() e:any_expr(depth) { e }
+
+        /// Matches the whole word `not`, so `notes` is a property. After it there is
+        /// no other way to read the text: if `not(...)` was tried again as a call of
+        /// a function, each level would double the time to refuse a wrong filter.
+        rule not_keyword()
+            = "not" word_end()
+
+        /// The end of a keyword. Without it, the start of a longer name is taken for
+        /// the keyword, for example `null` in `nullable`.
+        rule word_end()
+            = !['a'..='z'|'A'..='Z'|'_'|'0'..='9']
 
         /// Parses any expression, including grouped expressions and value expressions.
-        rule any_expr() -> Result<Expr, ParseError>
-            = "(" _ e:filter() _ ")" { e }
-            / l:value_expr() _ r:after_value_expr() { Ok(match r? {
+        rule any_expr(depth: usize) -> Result<Expr, ParseError>
+            = "(" _ e:filter(depth + 1) _ ")" { e }
+            / l:value_expr(depth) _ r:after_value_expr(depth) { Ok(match r? {
                 AfterValueExpr::Compare(op, r) => Expr::Compare(Box::new(l?), op, r),
                 AfterValueExpr::In(r) => Expr::In(Box::new(l?), r),
                 AfterValueExpr::End => l?,
             }) }
 
         /// Parses an expression that comes after a value.
-        rule after_value_expr() -> Result<AfterValueExpr, ParseError>
-            = op:comparison_op() _ r:value_expr() { Ok(AfterValueExpr::Compare(op, Box::new(r?))) }
-            / "in" _ "(" _ r:filter_list() _ ")" { Ok(AfterValueExpr::In(r?)) }
+        rule after_value_expr(depth: usize) -> Result<AfterValueExpr, ParseError>
+            = op:comparison_op() _ r:value_expr(depth) { Ok(AfterValueExpr::Compare(op, Box::new(r?))) }
+            / "in" _ "(" _ r:filter_list(depth + 1) _ ")" { Ok(AfterValueExpr::In(r?)) }
             / { Ok(AfterValueExpr::End) }
 
         /// Parses a value expression, which can be a function call, a value, or a property path.
-        rule value_expr() -> Result<Expr, ParseError>
-            = function_call()
+        rule value_expr(depth: usize) -> Result<Expr, ParseError>
+            = function_call(depth)
             / v:value() { Ok(Expr::Value(v?)) }
             / p:property_path() { Ok(Expr::Identifier(p)) }
 
@@ -91,8 +139,8 @@ peg::parser! {
             / "le" { CompareOperator::LessOrEqual }
 
         /// Parses a function call with a name and arguments.
-        rule function_call() -> Result<Expr, ParseError>
-            = f:identifier() _ "(" _ l:filter_list() _ ")" { Ok(Expr::Function(f, l?)) }
+        rule function_call(depth: usize) -> Result<Expr, ParseError>
+            = f:identifier() _ "(" _ l:filter_list(depth + 1) _ ")" { Ok(Expr::Function(f, l?)) }
 
         /// Parses an OData property path (e.g., `hierarchy/depth`, `address/city`).
         /// OData 4.01 ABNF §5.1.1.15 — property paths use `/` as segment separator:
@@ -122,8 +170,8 @@ peg::parser! {
 
         /// Parses a boolean value.
         rule bool_value() -> Value
-            = ['t'|'T']['r'|'R']['u'|'U']['e'|'E'] { Value::Bool(true) }
-            / ['f'|'F']['a'|'A']['l'|'L']['s'|'S']['e'|'E'] { Value::Bool(false) }
+            = ['t'|'T']['r'|'R']['u'|'U']['e'|'E'] word_end() { Value::Bool(true) }
+            / ['f'|'F']['a'|'A']['l'|'L']['s'|'S']['e'|'E'] word_end() { Value::Bool(false) }
 
         /// Parses a numeric value.
         rule number_value() -> Result<Value, ParseError>
@@ -188,15 +236,15 @@ peg::parser! {
 
         /// Parses a null value.
         rule null_value() -> Value
-            = ['n'|'N']['u'|'U']['l'|'L']['l'|'L'] { Value::Null }
+            = ['n'|'N']['u'|'U']['l'|'L']['l'|'L'] word_end() { Value::Null }
 
         /// Parses a list of value expressions separated by commas.
-        rule value_list() -> Result<Vec<Expr>, ParseError>
-            = v:value_expr() ** ( _ "," _ ) { v.into_iter().collect() }
+        rule value_list(depth: usize) -> Result<Vec<Expr>, ParseError>
+            = v:value_expr(depth) ** ( _ "," _ ) { v.into_iter().collect() }
 
         /// Parses a list of filter expressions separated by commas.
-        rule filter_list() -> Result<Vec<Expr>, ParseError>
-            = v:filter() ** ( _ "," _ ) { v.into_iter().collect() }
+        rule filter_list(depth: usize) -> Result<Vec<Expr>, ParseError>
+            = v:filter(depth) ** ( _ "," _ ) { v.into_iter().collect() }
 
         /// Matches zero or more whitespace characters.
         rule _()
