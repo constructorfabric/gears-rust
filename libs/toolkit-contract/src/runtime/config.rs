@@ -190,9 +190,9 @@ pub struct ClientConfig {
     /// Set this when a resolved endpoint may cross an untrusted network. Read by
     /// both the REST and gRPC transports.
     pub require_tls: bool,
-    // Preserve an explicit opt-out through ClientTuning::apply_to. A client
-    // with a stricter default cannot infer it from the effective bool.
-    plaintext_opt_in: bool,
+    // Why `require_tls` has its value: a client with a stricter default cannot
+    // infer an explicit opt-out from the effective bool.
+    tls_policy: TlsPolicy,
     /// Maximum *idle* keep-alive connections retained **per upstream host**
     /// (active in-flight requests are not capped). Defaults to 128; raise via
     /// [`ClientTuning`](crate::wiring::ClientTuning) for higher concurrency.
@@ -259,14 +259,24 @@ pub struct ClientConfig {
     /// host name (`localhost` included). Set under
     /// `tls.between_processes: native` (ADR-0013 "Exemptions") only while
     /// `require_tls` is unset and the build default does not require TLS. An
-    /// explicit `require_tls: true` or the FIPS-build default refuses every
-    /// plaintext endpoint, loopback included, in every mode.
+    /// explicit `require_tls: true`, the FIPS-build default or the client's own
+    /// default ([`Self::with_tls_required_by_default`]) refuses every plaintext
+    /// endpoint, loopback included, in every mode.
     pub allow_local_plaintext: bool,
 
     /// A TLS setting that could not be resolved (an undefined bundle name).
     /// Building the client fails with it instead of running without the
     /// bundle.
     tls_error: Option<String>,
+}
+
+/// What the caller and the client itself decided about plaintext.
+#[derive(Clone, Copy, Debug, Default)]
+struct TlsPolicy {
+    /// The caller explicitly opted into plaintext (`require_tls: false`).
+    plaintext_opt_in: bool,
+    /// The client requires TLS on its own, whatever the build and the mode.
+    required_by_client: bool,
 }
 
 impl ClientConfig {
@@ -280,7 +290,7 @@ impl ClientConfig {
             retry: RetryConfig::default(),
             stream_reconnect: ReconnectConfig::default(),
             require_tls: default_require_tls(),
-            plaintext_opt_in: false,
+            tls_policy: TlsPolicy::default(),
             // `build_default_http_client` always sets these on the builder, so
             // toolkit-http's own defaults (32/90s/100) never apply here.
             pool_max_idle_per_host: 128,
@@ -306,11 +316,12 @@ impl ClientConfig {
     }
 
     /// Allow plaintext to local endpoints although TLS is required. See
-    /// [`Self::allow_local_plaintext`].
+    /// [`Self::allow_local_plaintext`]. A client that requires TLS on its own
+    /// ([`Self::with_tls_required_by_default`]) does not get this exemption.
     #[must_use]
     pub fn with_local_plaintext(mut self, allow: bool) -> Self {
         self.allow_local_plaintext = allow;
-        self
+        self.keep_client_tls_default()
     }
 
     /// Make building this client fail with `error`: a TLS setting could not
@@ -365,8 +376,8 @@ impl ClientConfig {
     #[must_use]
     pub fn with_require_tls(mut self, require_tls: bool) -> Self {
         self.require_tls = require_tls;
-        self.plaintext_opt_in = !require_tls;
-        self
+        self.tls_policy.plaintext_opt_in = !require_tls;
+        self.keep_client_tls_default()
     }
 
     /// Set [`Self::require_tls`] to `effective`, the value a client tuning
@@ -380,17 +391,30 @@ impl ClientConfig {
         explicit: Option<bool>,
     ) -> Self {
         self.require_tls = effective;
-        self.plaintext_opt_in = !effective && explicit == Some(false);
-        self
+        self.tls_policy.plaintext_opt_in = !effective && explicit == Some(false);
+        self.keep_client_tls_default()
     }
 
     /// Require TLS for this client unless the caller explicitly opted into
     /// HTTP with `with_require_tls(false)` or the equivalent wiring setting.
     /// Assigning the public `require_tls` field alone cannot express that opt-out.
+    ///
+    /// Without that opt-out the requirement holds for every endpoint: it also
+    /// drops the local exemption of `native`
+    /// ([`Self::allow_local_plaintext`]; ADR-0013 "Exemptions"). The order of
+    /// this call and the other setters does not matter.
     #[must_use]
     pub fn with_tls_required_by_default(mut self) -> Self {
-        if !self.plaintext_opt_in {
+        self.tls_policy.required_by_client = true;
+        self.keep_client_tls_default()
+    }
+
+    /// Re-apply [`Self::with_tls_required_by_default`] after a setter changed
+    /// one of the values it governs.
+    fn keep_client_tls_default(mut self) -> Self {
+        if self.tls_policy.required_by_client && !self.tls_policy.plaintext_opt_in {
             self.require_tls = true;
+            self.allow_local_plaintext = false;
         }
         self
     }

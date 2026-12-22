@@ -11,7 +11,6 @@ use super::super::prioritizer::SharedPrioritizer;
 use super::super::store::OutboxStore;
 use super::super::types::{OutboxError, SequencerConfig};
 use crate::Db;
-use crate::contention::is_retryable_contention;
 use toolkit_taskward::{Directive, WorkerAction};
 
 /// Report emitted by a sequencer execution cycle.
@@ -270,24 +269,16 @@ impl WorkerAction for Sequencer {
                 }))
             }
             Err(PartitionError::Db(e)) => {
-                let backend = self.db.sea_internal().get_database_backend();
-                if matches!(&e, OutboxError::Database(db_err) if is_retryable_contention(backend, db_err))
-                {
-                    // Transient lock contention — safe to retry immediately.
-                    tracing::debug!(
-                        partition_id = pid,
-                        "sequencer: lock contention, retrying partition"
-                    );
-                    guard.skipped();
-                    self.shared_prioritizer.push_dirty(pid);
-                    return Ok(Directive::Proceed(SequencerReport {
-                        partition_id: pid,
-                        rows_claimed: 0,
-                    }));
-                }
-                warn!(partition_id = pid, error = %e, "sequencer partition error");
+                warn!(
+                    partition_id = pid,
+                    error = %e,
+                    "sequencer could not move a partition's new messages into their delivery \
+                     order; that partition is tried again after a short cooldown"
+                );
                 self.outbox.metrics().worker_error(Worker::Sequencer);
                 guard.error();
+                // Other partitions may be ready; this one cools down in the
+                // prioritizer and the next would-idle pass sleeps until it is due.
                 Ok(Directive::Proceed(SequencerReport {
                     partition_id: pid,
                     rows_claimed: 0,
