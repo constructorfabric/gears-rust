@@ -83,10 +83,9 @@ impl DirectoryClient for LocalDirectoryClient {
         excluded: &EndpointExclusions,
     ) -> Result<ServiceEndpoint> {
         self.manager
-            .pick_service_excluding(service_name, excluded)
-            .and_then(|(_, instance, endpoint)| {
-                let cutoff = self.manager.confirmed_route_cutoff(&instance)?;
-                Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+            .resolve_service_excluding(service_name, excluded)
+            .map(|(endpoint, cutoff)| {
+                ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
             })
             .ok_or_else(|| {
                 DirectoryNotFound::new(format!("alternative endpoint for service {service_name}"))
@@ -100,10 +99,9 @@ impl DirectoryClient for LocalDirectoryClient {
         excluded: &EndpointExclusions,
     ) -> Result<ServiceEndpoint> {
         self.manager
-            .pick_rest_route_excluding(gear_name, excluded)
-            .and_then(|(instance, endpoint)| {
-                let cutoff = self.manager.confirmed_route_cutoff(&instance)?;
-                Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+            .resolve_rest_route_excluding(gear_name, excluded)
+            .map(|(endpoint, cutoff)| {
+                ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
             })
             .ok_or_else(|| {
                 DirectoryNotFound::new(format!("alternative endpoint for gear {gear_name}")).into()

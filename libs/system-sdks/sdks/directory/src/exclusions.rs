@@ -32,9 +32,10 @@ impl EndpointAddress {
         let host = authority.host();
         let port = match authority.port_u16() {
             Some(port) => port,
-            // `host:` and an out-of-range port also report no port. Only an
-            // authority that ends with its host uses the default.
-            None if authority.as_str().ends_with(host) => default_port,
+            // An empty, non-numeric or out-of-range port also reports no port.
+            // Only an authority that is just a host, after any userinfo, uses
+            // the default.
+            None if authority.as_str().rsplit('@').next() == Some(host) => default_port,
             None => return None,
         };
         let bare = host
@@ -150,6 +151,9 @@ mod tests {
             ("http://worker:8080", "https://worker:8080"),
             ("http://worker", "http://worker:80"),
             ("https://worker", "https://worker:443"),
+            ("http://user@worker", "http://worker:80"),
+            ("http://[::1]", "http://[::1]:80"),
+            ("https://[::1]/api", "https://[::1]:443"),
             ("http://[::1]:8080", "http://[0:0:0:0:0:0:0:1]:8080"),
             ("http://10.0.0.1:8080", "http://[::ffff:10.0.0.1]:8080"),
         ] {
@@ -180,6 +184,22 @@ mod tests {
             "http://worker:99999",
         ] {
             assert!(exclusions.excludes(unknown), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_port_is_never_read_as_the_default_port() {
+        // In the first three, the port text ends with the host text.
+        for malformed in [
+            "http://a:a",
+            "http://9:99999",
+            "http://user@a:a",
+            "http://a:",
+            "http://[::1]:",
+            "http://[::1]:99999",
+        ] {
+            assert_eq!(EndpointAddress::parse(malformed), None, "{malformed}");
+            assert!(EndpointExclusions::new([malformed]).is_err(), "{malformed}");
         }
     }
 

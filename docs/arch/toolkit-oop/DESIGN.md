@@ -1062,8 +1062,9 @@ Key design decisions:
 `GetOpenApiSpec` and `RegisterInstanceRequest.openapi_spec` were removed (ADR-0011): the directory never stores OpenAPI documents, only the `openapi_spec_hash`.
 
 **Failed-address exclusions.** `ResolveRestService` and `ResolveGrpcService` accept up to 16 failed endpoints in
-`exclude_uris = 2`. A nonempty list restricts the result to a `Ready` or `Healthy` instance at another host and port
-and sets `exclusions_applied = 3` in the response. `route_valid_for_ms = 2` is unchanged. Without the acknowledgement,
+`exclude_uris = 2`. A nonempty list restricts the result to a `Ready` or `Healthy` instance whose (host, effective port)
+pair differs from every excluded pair. A different host or a different port is enough. The response then sets
+`exclusions_applied = 3`. `route_valid_for_ms = 2` is unchanged. For an endpoint returned without the acknowledgement,
 the client returns `DirectoryExclusionsUnsupported`, so a response from an older server cannot authorize a replay.
 Selection stays within the requested gear or service and does not change service ownership or label lookups. See the
 [SDK contract](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).

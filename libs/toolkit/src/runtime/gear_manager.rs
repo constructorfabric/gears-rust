@@ -11,6 +11,10 @@ use crate::directory::{
     DirectoryServiceNameConflict, EndpointExclusions, RegisterAck, RegistrationLease,
 };
 
+/// How many picks one filtered lookup may make. Each further pick requires that
+/// the previous one changed between its selection and its confirmation.
+const MAX_ALTERNATIVE_PICKS: usize = 4;
+
 /// Represents an endpoint where a gear instance can be reached
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Endpoint {
@@ -1155,6 +1159,87 @@ impl GearManager {
         (Instant::now() < cutoff).then_some(cutoff)
     }
 
+    /// Resolve a gRPC service to a serving endpoint at an address that is not
+    /// in `excluded`, with its confirmed lease cutoff. Selects as
+    /// [`pick_service_excluding`](Self::pick_service_excluding) does.
+    #[must_use]
+    pub fn resolve_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Endpoint, Instant)> {
+        self.first_confirmed_alternative(Some(service_name), || {
+            self.pick_service_excluding(service_name, excluded)
+                .map(|(_, instance, endpoint)| (instance, endpoint))
+        })
+    }
+
+    /// Resolve a gear to a serving REST endpoint at an address that is not in
+    /// `excluded`, with its confirmed lease cutoff. Selects as
+    /// [`pick_rest_route_excluding`](Self::pick_rest_route_excluding) does.
+    #[must_use]
+    pub fn resolve_rest_route_excluding(
+        &self,
+        gear: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Endpoint, Instant)> {
+        self.first_confirmed_alternative(None, || self.pick_rest_route_excluding(gear, excluded))
+    }
+
+    /// Return the first pick whose cutoff can be confirmed.
+    ///
+    /// The pick holds no guard, so its instance can drain, leave or move before
+    /// the confirmation. Another instance may still serve, so select again from
+    /// the current records rather than report that there is no alternative.
+    fn first_confirmed_alternative(
+        &self,
+        service_name: Option<&str>,
+        mut pick: impl FnMut() -> Option<(Arc<GearInstance>, Endpoint)>,
+    ) -> Option<(Endpoint, Instant)> {
+        for _ in 0..MAX_ALTERNATIVE_PICKS {
+            let (instance, endpoint) = pick()?;
+            if let Some(cutoff) = self.confirmed_alternative_cutoff(&instance, service_name) {
+                return Some((endpoint, cutoff));
+            }
+        }
+        None
+    }
+
+    /// Confirm the cutoff of a filtered pick, or `None` if the stored record no
+    /// longer serves the picked endpoint: that of gRPC service `service_name`,
+    /// or the REST endpoint when `None`.
+    ///
+    /// A merge that moves an endpoint shares its lease state with the record it
+    /// supersedes, so a pick made before it would otherwise read the renewed
+    /// lease. Writers replace the record and renew its lease under one write
+    /// guard on the gear's entry. Holding the read guard here keeps the
+    /// endpoint, state and cutoff from one registration.
+    fn confirmed_alternative_cutoff(
+        &self,
+        picked: &GearInstance,
+        service_name: Option<&str>,
+    ) -> Option<Instant> {
+        let records = self.inner.get(&picked.gear)?;
+        let current = records
+            .iter()
+            .find(|inst| inst.instance_id == picked.instance_id)?;
+        let unchanged = match service_name {
+            Some(name) => current.grpc_services.get(name) == picked.grpc_services.get(name),
+            None => current.rest_endpoint == picked.rest_endpoint,
+        };
+        if !unchanged || !Self::is_serving_at(current, Instant::now()) {
+            return None;
+        }
+        self.confirmed_route_cutoff(current)
+    }
+
+    fn is_serving_at(instance: &GearInstance, now: Instant) -> bool {
+        matches!(
+            instance.observed_state_at(now),
+            Some(InstanceState::Healthy | InstanceState::Ready)
+        )
+    }
+
     /// Get all currently-observable instances of a specific gear.
     ///
     /// A record whose lease expired past its grace window is filtered out: it
@@ -1311,12 +1396,7 @@ impl GearManager {
         let now = Instant::now();
         candidates
             .into_iter()
-            .filter(|inst| {
-                matches!(
-                    inst.observed_state_at(now),
-                    Some(InstanceState::Healthy | InstanceState::Ready)
-                )
-            })
+            .filter(|inst| Self::is_serving_at(inst, now))
             .collect()
     }
 

@@ -206,3 +206,152 @@ fn a_lookup_overtaken_by_removal_does_not_recreate_the_filtered_rotation() {
     assert_eq!(dir.next_filtered_index(SERVICE, &candidates), 0);
     assert!(dir.rr_counters.is_empty());
 }
+
+#[test]
+fn a_superseded_pick_cannot_use_the_renewed_lease() {
+    let dir = GearManager::new();
+    let id = add(&dir, "old", Some(ReportedState::Serving));
+    let unrelated = excluding(&["http://gone:8080"]);
+    let pick = || {
+        let (rest, _) = dir.pick_rest_route_excluding(GEAR, &unrelated).unwrap();
+        let (_, grpc, _) = dir.pick_service_excluding(SERVICE, &unrelated).unwrap();
+        (rest, grpc)
+    };
+    let merge = |instance: GearInstance| dir.register_instance(Arc::new(instance)).unwrap();
+    let rest_cutoff = |picked: &GearInstance| dir.confirmed_alternative_cutoff(picked, None);
+    let grpc_cutoff =
+        |picked: &GearInstance| dir.confirmed_alternative_cutoff(picked, Some(SERVICE));
+
+    // A renewal that leaves the endpoints alone keeps the pick usable.
+    let (rest, grpc) = pick();
+    merge(GearInstance::new(GEAR, id));
+    assert_eq!(rest_cutoff(&rest), Some(rest.route_cutoff()));
+    assert_eq!(grpc_cutoff(&grpc), Some(grpc.route_cutoff()));
+
+    // The merge moves only REST. The old record sees the renewed lease.
+    let before = rest.route_cutoff();
+    merge(GearInstance::new(GEAR, id).with_rest_endpoint(Endpoint::http("new", 8080)));
+    assert!(rest.route_cutoff() > before);
+    assert_eq!(rest_cutoff(&rest), None);
+    assert!(grpc_cutoff(&grpc).is_some());
+
+    // The merge moves only gRPC.
+    let (rest, grpc) = pick();
+    merge(GearInstance::new(GEAR, id).with_grpc_service(SERVICE, Endpoint::http("new", 9000)));
+    assert!(rest_cutoff(&rest).is_some());
+    assert_eq!(grpc_cutoff(&grpc), None);
+
+    // The endpoints are current, but the instance stopped serving or left.
+    let (rest, grpc) = pick();
+    assert!(dir.heartbeat(GEAR, id, Some(ReportedState::Draining)));
+    assert_eq!((rest_cutoff(&rest), grpc_cutoff(&grpc)), (None, None));
+    assert!(dir.heartbeat(GEAR, id, None));
+    assert!(rest_cutoff(&rest).is_some());
+    dir.deregister(GEAR, id);
+    assert_eq!((rest_cutoff(&rest), grpc_cutoff(&grpc)), (None, None));
+}
+
+/// Resolve through the real selection and confirmation of a transport, REST
+/// when `service_name` is `None`, and run `interfere` on every picked instance
+/// before it is confirmed.
+fn resolve_with_interference(
+    dir: &GearManager,
+    excluded: &EndpointExclusions,
+    service_name: Option<&str>,
+    mut interfere: impl FnMut(Uuid),
+) -> Option<(Endpoint, Instant)> {
+    dir.first_confirmed_alternative(service_name, || {
+        let (instance, endpoint) = match service_name {
+            Some(name) => dir
+                .pick_service_excluding(name, excluded)
+                .map(|(_, instance, endpoint)| (instance, endpoint)),
+            None => dir.pick_rest_route_excluding(GEAR, excluded),
+        }?;
+        interfere(instance.instance_id);
+        Some((instance, endpoint))
+    })
+}
+
+fn move_to(dir: &GearManager, id: Uuid, host: &str) {
+    dir.register_instance(Arc::new(
+        GearInstance::new(GEAR, id)
+            .with_rest_endpoint(Endpoint::http(host, 8080))
+            .with_grpc_service(SERVICE, Endpoint::http(host, 9000)),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn an_invalidated_pick_falls_back_to_the_remaining_alternative() {
+    type Change = fn(&GearManager, Uuid);
+    let drain: Change = |dir, id| {
+        assert!(dir.heartbeat(GEAR, id, Some(ReportedState::Draining)));
+    };
+    let leave: Change = |dir, id| dir.deregister(GEAR, id);
+    let move_to_failed: Change = |dir, id| move_to(dir, id, "a");
+    let changes = [drain, leave, move_to_failed];
+
+    let excluded = excluding(&["http://a:8080", "http://a:9000"]);
+    for change in changes {
+        for (service_name, port) in [(None, 8080), (Some(SERVICE), 9000)] {
+            let dir = GearManager::new();
+            add(&dir, "a", Some(ReportedState::Serving));
+            let alternatives =
+                ["b", "c"].map(|host| (add(&dir, host, Some(ReportedState::Serving)), host));
+
+            let mut lost = None;
+            let (endpoint, _) = resolve_with_interference(&dir, &excluded, service_name, |id| {
+                if lost.is_none() {
+                    lost = Some(id);
+                    change(&dir, id);
+                }
+            })
+            .unwrap();
+
+            let (_, remaining) = alternatives
+                .into_iter()
+                .find(|(id, _)| Some(*id) != lost)
+                .unwrap();
+            assert_eq!(endpoint, Endpoint::http(remaining, port));
+            // The extra pick leaves ordinary balancing alone.
+            assert!(!dir.rr_counters.contains_key("rest:worker"));
+            assert!(!dir.rr_counters.contains_key(SERVICE));
+        }
+    }
+}
+
+#[test]
+fn a_filtered_lookup_follows_a_moved_pick_but_not_forever() {
+    let unrelated = excluding(&["http://gone:8080"]);
+    for service_name in [None, Some(SERVICE)] {
+        let dir = GearManager::new();
+        let id = add(&dir, "b0", Some(ReportedState::Serving));
+
+        // The only alternative moves once: its new address is the answer.
+        let mut moved = false;
+        let (endpoint, _) = resolve_with_interference(&dir, &unrelated, service_name, |id| {
+            if !moved {
+                moved = true;
+                move_to(&dir, id, "b1");
+            }
+        })
+        .unwrap();
+        assert!(endpoint.uri.starts_with("http://b1:"));
+
+        // It moves before every confirmation: the lookup gives up.
+        let mut picks = 0;
+        let resolved = resolve_with_interference(&dir, &unrelated, service_name, |id| {
+            picks += 1;
+            move_to(&dir, id, &format!("c{picks}"));
+        });
+        assert!(resolved.is_none());
+        assert_eq!(picks, MAX_ALTERNATIVE_PICKS);
+
+        // Nothing is left to pick.
+        dir.deregister(GEAR, id);
+        let resolved = resolve_with_interference(&dir, &unrelated, service_name, |_| {
+            panic!("there is no alternative to pick")
+        });
+        assert!(resolved.is_none());
+    }
+}

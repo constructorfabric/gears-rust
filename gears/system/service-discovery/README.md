@@ -283,8 +283,9 @@ instance at another address and sets `exclusions_applied`. It returns
 request only. They change neither the registry nor the ordinary rotation.
 
 Upgrade all directory replicas before enabling a client feature that depends on
-filtered lookups. Until then a request that reaches an older replica is not
-acknowledged, and the client reports it as unsupported. See the
+filtered lookups. An older replica ignores the exclusions. If it returns an
+endpoint, the response is not acknowledged and the client reports the lookup as
+unsupported. If it returns `NOT_FOUND`, the client still reports not found. See the
 [client contract](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
 
 ### `lease`
