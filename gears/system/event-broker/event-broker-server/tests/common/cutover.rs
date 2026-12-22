@@ -1,6 +1,7 @@
 //! Owns the loopback processes used by the executable cutover tests.
 
 use std::fs::{self, File};
+#[cfg(feature = "e2e-flight-control")]
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
