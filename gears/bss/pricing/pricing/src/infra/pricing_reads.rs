@@ -350,9 +350,11 @@ pub(super) async fn read_revision_at(
 
 /// D-421: each SKU version as of `date`, one read per distinct SKU, through the detached
 /// registry as pricing's system actor for `tenant` (D-424). REST resolve and
-/// `PricingReadV1::resolve` both call this, and only after the caller passed `plan:read` and
-/// the revision was found in the caller's tenant. The caller's context is not forwarded:
-/// Products trusts this actor, not the consumer. A SKU Products does not know (404) has no version.
+/// `PricingReadV1::resolve` both call this, and only after the caller passed its plan gate in
+/// `tenant` and the revision was found there: `plan:read` in the caller's own tenant, or, for a
+/// platform service principal of another tenant, `plan:service_read` in the catalog's (D-567).
+/// The caller's context is not forwarded: Products trusts this actor, not the consumer. A SKU
+/// Products does not know (404) has no version.
 /// # Errors
 /// A system actor denial becomes an internal error. Other definite refusals pass
 /// through unchanged. Returns 503 `REGISTRY_UNAVAILABLE` when Products
@@ -500,7 +502,8 @@ async fn snapshot(
     .map_err(|e| read_failure(e, plan_conflict))
 }
 /// Finish a snapshot: the matrix, then the tenant settings and each SKU version as pricing's
-/// system actor (D-424). `ctx` is the caller who already passed `plan:read`. It is not the
+/// system actor for `tenant` (D-424). `ctx` is the caller who already passed its plan gate in
+/// `tenant` (`plan:read`, or `plan:service_read` on the service read path, D-567). It is not the
 /// Products subject. Called outside any transaction: the Settings Service's reader cannot answer
 /// inside one (D-557). A purchase assessment takes the same steps itself
 /// ([`resolve_matrix`], then [`project_inputs`]), reading the settings once per call and each SKU

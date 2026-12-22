@@ -296,6 +296,8 @@ pub struct ReadFixture {
     pub price_query: PriceQuery,
     pub resolve_query: ResolveQuery,
     pub fixture: Fixture,
+    /// Products as the fixture's reads see it: who read each SKU version is recorded there.
+    pub catalog: Arc<Catalog>,
 }
 impl ReadFixture {
     pub async fn new() -> Self {
@@ -323,29 +325,32 @@ impl ReadFixture {
         content.billing_timing = Some(BillingTiming::Arrears);
         catalog.version(sku, 1, "2026-09-01", content);
         let ctx = fixture.ctx.clone();
-        let catalog = CatalogRef {
+        let catalog_ref = CatalogRef {
             tenant_id: ctx.subject_tenant_id(),
         };
         let provider = PricingReadProvider::new(
             fixture.state.clone(),
-            Arc::new(plan_support::entry_support::enforcer_for(catalog.tenant_id)),
+            Arc::new(plan_support::entry_support::enforcer_for(
+                catalog_ref.tenant_id,
+            )),
         );
         Self {
             provider,
             ctx,
             denied_ctx: plan_support::holding(&fixture, "denied"),
             price_query: PriceQuery {
-                catalog: catalog.clone(),
+                catalog: catalog_ref.clone(),
                 price_id,
             },
             resolve_query: ResolveQuery {
-                catalog,
+                catalog: catalog_ref,
                 revision_id,
                 date: date("2026-09-15"),
                 item_id: None,
                 pins: vec![],
             },
             fixture,
+            catalog,
         }
     }
 }
