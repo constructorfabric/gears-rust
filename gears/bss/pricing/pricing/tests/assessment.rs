@@ -1335,3 +1335,40 @@ async fn a_known_unsellable_sku_wins_over_a_missing_sibling_in_either_order() {
         pair.line.selections.reverse();
     }
 }
+
+/// A corrupt head prevents decoding the whole batch, but only its own line depends on it.
+#[tokio::test]
+async fn a_bad_live_head_does_not_poison_an_independent_line() {
+    let f = AcceptanceFixture::new().await;
+    let bad = plan_with(&f, "bad", &[false]).await;
+    *f.catalog.corrupt_head.lock().unwrap() = Some(bad.skus[0]);
+    let a = assess(&f, vec![bad.line, line("good", &f.query)])
+        .await
+        .unwrap();
+    assert_eq!(
+        verdict(&a, "bad", P::EligibilityRules),
+        V::Unevaluable(U::DependencyUnavailable)
+    );
+    assert_eq!(verdict(&a, "good", P::EligibilityRules), V::Passed);
+}
+
+/// A legacy revision may contain an item with no price entry and thus no resolved cell.
+#[tokio::test]
+async fn an_entryless_item_is_reported_without_changing_acceptance() {
+    let f = AcceptanceFixture::new().await;
+    let sku = f.catalog.sku(bss_products_sdk::models::SkuType::Usage);
+    let item =
+        plan_support::item(&f.fixture, f.query.plan_revision_id, sku, None, "included").await;
+    let a = assess(&f, vec![line("a", &f.query)]).await.unwrap();
+    let mut omitted = a.results.iter().filter(|r| r.item_id == Some(item.id));
+    assert_eq!(
+        omitted.next().unwrap().verdict,
+        V::Failed(R::IncompleteSelection)
+    );
+    assert!(omitted.next().is_none());
+    assert_eq!(verdict(&a, "a", P::EligibilityRules), V::Passed);
+    assert_eq!(
+        digests(&a),
+        vec![("a".to_owned(), f.query.resolved_bindings_digest)]
+    );
+}

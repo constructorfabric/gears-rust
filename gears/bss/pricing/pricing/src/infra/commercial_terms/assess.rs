@@ -10,8 +10,8 @@
 //! A call's cost follows the basket's distinct facts, not its lines: the plan and price
 //! decisions are asked in batches, each distinct revision is read and resolved once per judged
 //! day, the tenant settings once, each SKU version once per SKU and day, and the live SKUs in one
-//! batch read for every line. Once Products fails to answer, no further Products call is made in
-//! the call: every later line that needs Products is answered as Products' outage.
+//! shared batch. A shared Products outage stops further reads for the basket. Row-specific
+//! errors affect only the lines that depend on those rows.
 use super::{
     CommercialTermsService,
     check::{book_sells_on, judge_skus, price_on_sale, revision_available_on, selected},
@@ -385,9 +385,9 @@ impl CommercialTermsService {
         Ok(answers)
     }
 
-    /// The live SKU of each wanted id, read from Products as the caller in the catalog tenant:
-    /// one batch read, then a single read for each id the batch left out. After Products fails to
-    /// answer, the remaining ids are answered with that failure without a call.
+    /// Read live SKUs as the caller in the catalog tenant.
+    /// Fill gaps individually, including when a bad row prevents decoding the batch.
+    /// Shared outages stop further reads. Admission propagates the first failure.
     /// # Errors
     /// Products' refusal of the caller (401, 403), which fails the whole call as it fails
     /// `check`.
@@ -418,8 +418,9 @@ impl CommercialTermsService {
         {
             Ok(found) => live.extend(found.into_iter().map(|sku| (sku.id, Ok(sku)))),
             Err(error) => {
-                let error = products.answered(error)?;
-                return Ok(wanted.iter().map(|id| (*id, Err(error.clone()))).collect());
+                // A batch error cannot identify the corrupt row. Classify it first so
+                // authorization and admission errors escape, and outages latch below.
+                products.answered(error)?;
             }
         }
         for id in wanted {
@@ -550,7 +551,7 @@ impl Call {
     }
 }
 
-/// Products as one call has seen it: once it fails to answer, it is not asked again in the call.
+/// A basket shares its Products deadline and any outage across all dependent lines.
 pub(super) struct Products {
     deadline: Option<tokio::time::Instant>,
     /// The first failure to answer, which every later Products read of the call takes.
@@ -753,12 +754,8 @@ impl<'q> Assessed<'q> {
             self.answer
                 .slot(Some(s.item_id), s.dimension_value.clone(), verdict);
         }
-        // An item no selection names has no requested cell, so its result carries no dimension
-        // value; no requested slot shares its item, so the key stays unique.
-        for item in rules.unselected() {
-            self.answer
-                .slot(Some(item), None, V::Failed(R::IncompleteSelection));
-        }
+        // Legacy items without entries have no resolved cells but still belong to the revision.
+        self.answer.omitted(self.line, snapshot);
         // `selected` folds the same per-slot rules the results above came from, so a digest is
         // answered exactly when `check` would accept the line's selection.
         if let Ok(selected) = selected(self.line.plan_id, &self.line.selections, resolved) {

@@ -107,6 +107,8 @@ pub struct Catalog {
     /// Opt-in: SKUs whose head read fails as Products not answering (503), while every other
     /// read answers. Empty (the default) fails none.
     pub unavailable_heads: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// A malformed head fails both the batch containing it and its individual read.
+    pub corrupt_head: Mutex<Option<Uuid>>,
     /// Every `skus_for_write` (batch) call, answered or not. Each id it reads is also counted in
     /// `reads`, as the trait's default reads them one by one.
     pub batch_reads: AtomicUsize,
@@ -442,6 +444,9 @@ impl ReferenceRegistryV1 for Catalog {
         if self.down.load(Ordering::SeqCst) || self.unavailable_heads.lock().unwrap().contains(&id)
         {
             return Err(Self::unavailable());
+        }
+        if *self.corrupt_head.lock().unwrap() == Some(id) {
+            return Err(CanonicalError::internal("invalid SKU head").create());
         }
         if self.absent_heads.lock().unwrap().contains(&id) {
             return Err(SkuResource::not_found("SKU not found")

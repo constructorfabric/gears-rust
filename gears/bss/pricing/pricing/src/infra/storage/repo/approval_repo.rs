@@ -573,31 +573,6 @@ fn named_book(backend: sea_orm::DbBackend, tenant: Uuid, text: &str) -> Expr {
     use sea_orm::sea_query::{Alias, Func, Query};
     let snapshot = Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot));
     let id = Expr::col((book::Entity, book::Column::Id));
-    let mut refs = Query::select();
-    refs.expr(Expr::val(1));
-    let alias = Alias::new("book_ref");
-    if backend == sea_orm::DbBackend::Postgres {
-        // Compare JSON strings directly. Casting arbitrary snapshot text to UUID
-        // would make malformed historical values fail the whole inbox read.
-        refs.from_function(
-            Func::cust("jsonb_path_query")
-                .arg(snapshot)
-                .arg(Expr::val("lax $.**.book_id").cast_as("jsonpath")),
-            alias.clone(),
-        )
-        .and_where(Expr::col(alias).eq(Func::cust("to_jsonb").arg(id)));
-    } else {
-        // SQLite stores UUIDs as blobs and the snapshot uses hyphenated strings.
-        refs.from_function(Func::cust("json_tree").arg(snapshot), alias.clone())
-            .and_where(Expr::col((alias.clone(), Alias::new("key"))).eq("book_id"))
-            .and_where(Expr::col((alias.clone(), Alias::new("type"))).eq("text"))
-            .and_where(
-                Expr::expr(Func::lower(Func::cust("hex").arg(id))).eq(Func::cust("replace")
-                    .arg(Expr::col((alias, Alias::new("value"))))
-                    .arg("-")
-                    .arg("")),
-            );
-    }
     let mut books = Query::select();
     books
         .expr(Expr::val(1))
@@ -612,9 +587,37 @@ fn named_book(backend: sea_orm::DbBackend, tenant: Uuid, text: &str) -> Expr {
                 book::Column::Currency,
             ]
             .map(|c| Expr::col((book::Entity, c))),
-        ))
-        .and_where(Expr::exists(refs.take()));
-    Expr::exists(books.take())
+        ));
+    let mut refs = Query::select();
+    refs.expr(Expr::val(1));
+    let alias = Alias::new("book_ref");
+    if backend == sea_orm::DbBackend::Postgres {
+        // Compare JSON strings directly. Casting arbitrary snapshot text to UUID
+        // would make malformed historical values fail the whole inbox read.
+        refs.from_function(
+            Func::cust("jsonb_path_query")
+                .arg(snapshot)
+                .arg(Expr::val("lax $.**.book_id").cast_as("jsonpath")),
+            alias.clone(),
+        )
+        .and_where(Expr::col(alias).eq(Func::cust("to_jsonb").arg(id)));
+        books.and_where(Expr::exists(refs.take()));
+        Expr::exists(books.take())
+    } else {
+        // SQLite stores UUIDs as blobs and the snapshot uses hyphenated strings.
+        refs.from_function(Func::cust("json_tree").arg(snapshot), alias.clone())
+            .and_where(Expr::col((alias.clone(), Alias::new("key"))).eq("book_id"))
+            .and_where(Expr::col((alias.clone(), Alias::new("type"))).eq("text"));
+        // Walk the snapshot once per unit. Only book references need a tenant lookup.
+        books.and_where(
+            Expr::expr(Func::lower(Func::cust("hex").arg(id))).eq(Func::cust("replace")
+                .arg(Expr::col((alias, Alias::new("value"))))
+                .arg("-")
+                .arg("")),
+        );
+        refs.and_where(Expr::exists(books.take()));
+        Expr::exists(refs.take())
+    }
 }
 
 impl UnitListFilter {

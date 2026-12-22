@@ -370,18 +370,7 @@ async fn ask_page(
         impact: prepared.impact,
     };
     match source.page(ctx, &query).await {
-        // A page out of the asked order would make the merge skip or repeat units: the source
-        // broke its contract (it ignored `sort`, say), so it is treated as not answering.
-        Ok(page) if !merge::in_order(query.sort, query.order, after, &page.units) => {
-            tracing::warn!(
-                source = %name,
-                sort = ?query.sort,
-                order = ?query.order,
-                "bss-approvals: source page is not in the asked order; treated as unavailable"
-            );
-            Ok(Ask::Unavailable)
-        }
-        Ok(page) => Ok(Ask::Ready(page)),
+        Ok(page) => Ok(checked_page(name, &query, page)),
         Err(err) if is_forbidden(&err) => {
             tracing::warn!(source = %name, error = %err, "bss-approvals: source forbidden");
             Ok(Ask::Forbidden)
@@ -392,6 +381,20 @@ async fn ask_page(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Merging a misordered page could skip or repeat units. Treat that source as unavailable.
+fn checked_page(name: &str, query: &SourcePageQuery, page: SourcePage) -> Ask {
+    if merge::in_order(query.sort, query.order, query.after, &page.units) {
+        return Ask::Ready(page);
+    }
+    tracing::warn!(
+        source = %name,
+        sort = ?query.sort,
+        order = ?query.order,
+        "bss-approvals: source page is not in the asked order; treated as unavailable"
+    );
+    Ask::Unavailable
 }
 
 enum AskCount {
