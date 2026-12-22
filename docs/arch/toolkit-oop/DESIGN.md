@@ -1958,7 +1958,7 @@ Regardless of edge mode, the following is always true:
 
 ### Cross-gear discovery for scoped contracts
 
-**Extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#proposed-extension-for-contracts-10)**
+**Extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#extension-for-contracts-10)**
 ([#6844](https://github.com/constructorfabric/gears-rust/issues/6844), part of #6336).
 The Directory behavior below is implemented. The consumer binding that uses
 it (`bind_scoped`) remains a
@@ -1997,7 +1997,9 @@ snapshot `list_all_instances()` still omits labels.
   matches with an unexpired route. It requires `rest_endpoint` for REST or
   the exact versioned service in `grpc_services` for gRPC, and never
   substitutes the primary endpoint. Zero or several eligible targets are an
-  error. Normal transport authentication and authorization still apply to
+  error. Two serving instances of one provider count as several, so a
+  provider runs one replica per scope and does not overlap the old and new
+  instance during an update. Normal transport authentication and authorization still apply to
   the call. Each endpoint serves one logical instance of the contract until
   request-level dispatch is defined.
 - **gRPC ownership.** A service named in `scoped_contracts` may be advertised

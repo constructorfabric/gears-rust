@@ -277,17 +277,26 @@ gears:
 - These registrations need an authenticated platform peer even where the listener
   does not enforce authentication. Use per-gear identities. A peer in
   `trusted_registrars`, including a shared-secret peer, can claim every
-  configured scope.
+  configured scope. A publisher without credentials is answered
+  `UNAUTHENTICATED` and keeps retrying, because a rotated token can become
+  valid again.
 - A `grpc_service_owners` entry or a compiled-in provider still restricts the
   service to that one gear. An entry that names a gear outside `publishers` fails
   at startup.
 - Two serving instances with the same scope leave no single target, and the lookup
-  fails. This includes two replicas of one provider that register separately.
+  fails. This includes two replicas of one provider that register separately,
+  and the old and new pod of a rolling update while both are serving. Run one
+  replica per scope and replace it with the `Recreate` strategy, or drain the
+  old instance before the new one reports serving.
+- A refused claim is logged with `reason = "scoped_claim_denied"`, the contract
+  key and the encoded scope. The encoded scope is the UUIDv5 described in the
+  design, so compare it with `ScopedContract::labels` for the configured string.
 - Give every replica that shares storage the same value, and set it before the
-  publishers start. A publisher whose first registration is refused stops
-  registering until it restarts. If it already holds a lease and only a later
-  update is refused, for example one that adds the labels, it keeps the lease and
-  retries the update at each renewal. It then recovers once the claim is allowed.
+  publishers start. A publisher whose first registration is refused as
+  unauthorized stops registering until it restarts. If it already holds a lease
+  and only a later update is refused, for example one that adds the labels, it
+  keeps the lease and retries the update at each renewal. It then recovers once
+  the claim is allowed.
 - Before downgrading to a version without this setting, stop all but one publisher
   of each service, remove the setting and wait for the janitor (30 seconds).
 

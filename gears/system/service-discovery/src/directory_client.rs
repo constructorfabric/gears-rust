@@ -13,7 +13,6 @@ use toolkit::directory::{
     LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
     ServiceEndpoint, ServiceInstanceInfo,
 };
-use toolkit::runtime::ScopedClaimError;
 use uuid::Uuid;
 
 /// [`DirectoryClient`] for a replica sharing a [`DirectoryBackend`]: writes go
@@ -147,7 +146,7 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         manager
             .scoped_contracts()
             .check_claim(&instance.gear, &instance.labels)
-            .map_err(ScopedClaimError::into_directory_error)?;
+            .map_err(|error| error.into_directory_error(&instance.labels))?;
         manager
             .check_pinned_grpc_service_ownership(&instance)
             .map_err(conflict_error)?;

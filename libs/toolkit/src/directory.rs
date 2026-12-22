@@ -26,8 +26,10 @@ pub use cf_system_sdks::directory::{
     GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo,
     RegistrationLease, ReportedState, SCOPED_CONTRACT_LABEL, SCOPED_SCOPE_LABEL, ScopedContract,
     ScopedTarget, ScopedTransport, ServiceEndpoint, ServiceInstanceInfo, encode_scope,
-    validate_cross_gear_selector, validate_grpc_services,
 };
+// Used by the directory implementations; not part of the supported surface.
+#[doc(hidden)]
+pub use cf_system_sdks::directory::{validate_cross_gear_selector, validate_grpc_services};
 
 use crate::runtime::{
     Endpoint, GearInstance, GrpcServiceNameConflict, InstanceState as RuntimeInstanceState,

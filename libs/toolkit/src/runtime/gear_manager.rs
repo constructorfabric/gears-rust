@@ -11,7 +11,7 @@ use crate::directory::{
     DirectoryServiceNameConflict, EndpointExclusions, LabelSelector, RegisterAck,
     RegistrationLease,
 };
-use crate::runtime::{ScopedClaimError, ScopedContractPolicy};
+use crate::runtime::ScopedContractPolicy;
 
 /// How many picks one filtered lookup may make. Each further pick requires that
 /// the previous one changed between its selection and its confirmation.
@@ -596,11 +596,17 @@ impl GearManager {
         let mut owners = self.service_owners.write();
         let scoped = self.scoped_contracts();
         for (service_name, gear) in authoritative {
-            if scoped
-                .service_publishers(&service_name)
-                .iter()
-                .any(|publisher| *publisher != gear)
-            {
+            if !scoped.is_scoped_service(&service_name) {
+                // Not shared: the pin below is the whole rule.
+            } else if !scoped.allows_service(&service_name, &gear) {
+                tracing::error!(
+                    service = %service_name,
+                    compiled_owner = %gear,
+                    "grpc-service-owners: a scoped service is compiled into this process by a gear \
+                     that is not one of its configured publishers, so no gear can publish it; add \
+                     the gear to scoped_contracts or remove the contract"
+                );
+            } else if scoped.service_publishers(&service_name).len() > 1 {
                 tracing::warn!(
                     service = %service_name,
                     compiled_owner = %gear,
@@ -684,7 +690,7 @@ impl GearManager {
         self.scoped_contracts
             .read()
             .check_claim(&instance.gear, &instance.labels)
-            .map_err(ScopedClaimError::into_directory_error)?;
+            .map_err(|error| error.into_directory_error(&instance.labels))?;
         let now = Instant::now();
         let live = self.live_record(&instance.gear, instance.instance_id, now);
         let ttl = self.lease_ttl();

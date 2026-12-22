@@ -64,12 +64,25 @@ impl std::fmt::Display for ScopedClaimError {
 // Deliberately not a `std::error::Error`: `?` would wrap it as an opaque
 // `anyhow::Error`, and registrars retry those. Use `into_directory_error`.
 impl ScopedClaimError {
-    /// The typed, permanent directory error a registrar receives.
+    /// The typed, permanent directory error a registrar receives for the
+    /// claim in `labels`.
+    ///
+    /// A refusal names the claimed contract and encoded scope. The policy is
+    /// configured with complete scope strings, so an operator needs the
+    /// encoded value to find the entry that is missing or misspelled.
     #[must_use]
-    pub fn into_directory_error(self) -> anyhow::Error {
+    pub fn into_directory_error(self, labels: &BTreeMap<String, String>) -> anyhow::Error {
         match self {
             Self::Incomplete => DirectoryInvalidArgument::new(self.to_string()).into(),
-            Self::Unauthorized => DirectoryPermissionDenied::new(self.to_string()).into(),
+            Self::Unauthorized => {
+                let label = |key: &str| labels.get(key).map_or("", String::as_str);
+                DirectoryPermissionDenied::new(format!(
+                    "{self}: contract '{}', encoded scope '{}'",
+                    label(SCOPED_CONTRACT_LABEL),
+                    label(SCOPED_SCOPE_LABEL)
+                ))
+                .into()
+            }
         }
     }
 }
@@ -284,10 +297,16 @@ mod tests {
 
     #[test]
     fn claim_errors_are_permanent_for_a_registrar() {
-        let incomplete = ScopedClaimError::Incomplete.into_directory_error();
+        let labels = claim(CONTRACT, "gts:ecb");
+        let incomplete = ScopedClaimError::Incomplete.into_directory_error(&labels);
         assert!(incomplete.is::<DirectoryInvalidArgument>());
-        let unauthorized = ScopedClaimError::Unauthorized.into_directory_error();
-        assert!(unauthorized.is::<DirectoryPermissionDenied>());
+        let unauthorized = ScopedClaimError::Unauthorized.into_directory_error(&labels);
+        let denied = unauthorized
+            .downcast_ref::<DirectoryPermissionDenied>()
+            .unwrap();
+        // The operator can match the refusal to a configured scope.
+        assert!(denied.message.contains(CONTRACT));
+        assert!(denied.message.contains(&labels[SCOPED_SCOPE_LABEL]));
     }
 
     #[test]

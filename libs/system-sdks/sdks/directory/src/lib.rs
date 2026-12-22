@@ -31,6 +31,9 @@ pub use labels::{
 };
 pub use scoped::{
     DirectoryAmbiguousTarget, SCOPED_CONTRACT_LABEL, SCOPED_SCOPE_LABEL, ScopedContract,
-    ScopedTarget, ScopedTransport, encode_scope, validate_cross_gear_selector,
-    validate_grpc_services,
+    ScopedTarget, ScopedTransport, encode_scope,
 };
+// Shared by the directory implementations in this repository. Not part of the
+// supported SDK surface.
+#[doc(hidden)]
+pub use scoped::{validate_cross_gear_selector, validate_grpc_services};
