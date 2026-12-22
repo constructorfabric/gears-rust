@@ -20,11 +20,13 @@ pub fn openapi_spec_hash(spec: &[u8]) -> String {
 }
 
 pub use cf_system_sdks::directory::{
-    DirectoryClient, DirectoryExclusionsUnsupported, DirectoryInvalidArgument,
-    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
-    DirectoryServiceNameConflict, EndpointExclusions, GrpcServiceInfo, InstanceState,
-    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
-    ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryAmbiguousTarget, DirectoryClient, DirectoryExclusionsUnsupported,
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
+    DirectoryScopeRequired, DirectoryServiceNameConflict, DirectoryUnsupported, EndpointExclusions,
+    GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo,
+    RegistrationLease, ReportedState, SCOPED_CONTRACT_LABEL, SCOPED_SCOPE_LABEL, ScopedContract,
+    ScopedTarget, ScopedTransport, ServiceEndpoint, ServiceInstanceInfo, encode_scope,
+    validate_cross_gear_selector, validate_grpc_services,
 };
 
 use crate::runtime::{
@@ -130,6 +132,30 @@ pub fn project_instance(
     )
 }
 
+/// Answer [`DirectoryClient::resolve_instances`] from the runtime read model.
+///
+/// A record whose scoped claim the current policy does not allow is omitted. A
+/// shared store can hold one written by a replica without this policy.
+///
+/// # Errors
+/// Returns [`DirectoryInvalidArgument`] for an empty or malformed selector.
+pub fn resolve_instances(
+    manager: &crate::runtime::GearManager,
+    selector: &LabelSelector,
+) -> Result<Vec<ServiceInstanceInfo>, DirectoryInvalidArgument> {
+    validate_cross_gear_selector(selector)?;
+    let policy = manager.scoped_contracts();
+    Ok(manager
+        .all_instances()
+        .iter()
+        .filter(|instance| {
+            selector.matches(&instance.labels)
+                && policy.check_claim(&instance.gear, &instance.labels).is_ok()
+        })
+        .filter_map(|instance| project_instance(manager, instance))
+        .collect())
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use anyhow::Result;
@@ -138,9 +164,10 @@ pub mod test_support {
     use uuid::Uuid;
 
     use super::{
-        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, EndpointExclusions,
-        LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
-        ServiceEndpoint, ServiceInstanceInfo, instance_from_registration, project_instance,
+        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryScopeRequired,
+        EndpointExclusions, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+        ReportedState, ServiceEndpoint, ServiceInstanceInfo, instance_from_registration,
+        project_instance, validate_grpc_services,
     };
     use crate::runtime::GearManager;
 
@@ -168,6 +195,9 @@ pub mod test_support {
     #[async_trait]
     impl DirectoryClient for ManagerDirectoryClient {
         async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint> {
+            if self.0.scoped_contracts().is_scoped_service(service_name) {
+                return Err(DirectoryScopeRequired::new(service_name).into());
+            }
             self.0
                 .pick_service_round_robin(service_name)
                 .and_then(|(_, instance, endpoint)| {
@@ -192,6 +222,9 @@ pub mod test_support {
             service_name: &str,
             excluded: &EndpointExclusions,
         ) -> Result<ServiceEndpoint> {
+            if self.0.scoped_contracts().is_scoped_service(service_name) {
+                return Err(DirectoryScopeRequired::new(service_name).into());
+            }
             self.0
                 .resolve_service_excluding(service_name, excluded)
                 .map(|(endpoint, cutoff)| {
@@ -244,6 +277,13 @@ pub mod test_support {
                 .collect())
         }
 
+        async fn resolve_instances(
+            &self,
+            selector: &LabelSelector,
+        ) -> Result<Vec<ServiceInstanceInfo>> {
+            Ok(super::resolve_instances(&self.0, selector)?)
+        }
+
         async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
             Ok(self
                 .0
@@ -260,6 +300,7 @@ pub mod test_support {
             cf_system_sdks::directory::validate_labels(&info.labels).map_err(|error| {
                 anyhow::Error::from(DirectoryInvalidArgument::new(error.to_string()))
             })?;
+            validate_grpc_services(&info.grpc_services)?;
             let id = registration_id(&info.instance_id)?;
             let session_id = info.session_id;
             let lease = info.lease;
@@ -340,6 +381,67 @@ mod tests {
         assert!(client.resolve_grpc_service("worker.Svc").await.is_err());
         calls.store(0, Ordering::SeqCst);
         assert!(client.list_all_instances().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cross_gear_lookup_returns_authorized_claims_only() {
+        use super::{
+            DirectoryScopeRequired, LabelSelector, RegisterInstanceInfo, ReportedState,
+            ScopedContract, ScopedTransport, ServiceEndpoint,
+        };
+        use crate::runtime::{Endpoint, GearInstance, ScopedContractPolicy};
+        use std::time::{Duration, SystemTime};
+
+        const SERVICE: &str = "billing.v1.Rates";
+        let manager = Arc::new(GearManager::new());
+        let publishers = [("ecb".to_owned(), vec!["gts:ecb".to_owned()])].into();
+        manager.set_scoped_contracts(Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract("billing.Rates.v1", Some(SERVICE), &publishers)
+                .unwrap(),
+        ));
+        let client = ManagerDirectoryClient::new(Arc::clone(&manager));
+        let claim = ScopedContract::new("billing.Rates.v1", "gts:ecb").unwrap();
+        client
+            .register_instance(
+                RegisterInstanceInfo::new("ecb", uuid::Uuid::now_v7().to_string())
+                    .with_rest_endpoint(ServiceEndpoint::new("http://ecb:8080"))
+                    .with_grpc_services(vec![(
+                        SERVICE.to_owned(),
+                        ServiceEndpoint::new("http://ecb:9000"),
+                    )])
+                    .with_labels(claim.labels())
+                    .with_reported_state(ReportedState::Serving),
+            )
+            .await
+            .unwrap();
+        // A store shared with a replica that lacks the policy can deliver a
+        // record claiming a scope its gear may not publish.
+        manager
+            .upsert_record(
+                Arc::new(
+                    GearInstance::new("intruder", uuid::Uuid::now_v7())
+                        .with_rest_endpoint(Endpoint::http("intruder", 8080))
+                        .with_labels(claim.labels())
+                        .with_reported_state(crate::runtime::ReportedState::Serving),
+                ),
+                SystemTime::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let rest = claim.resolve(&client, ScopedTransport::Rest).await.unwrap();
+        assert_eq!(rest.endpoint.uri, "http://ecb:8080");
+        assert!(rest.endpoint.route_valid_until.is_some());
+        let grpc = ScopedTransport::Grpc {
+            service_name: SERVICE,
+        };
+        let grpc = claim.resolve(&client, grpc).await.unwrap();
+        assert_eq!(grpc.endpoint.uri, "http://ecb:9000");
+
+        let empty = client.resolve_instances(&LabelSelector::new()).await;
+        assert!(empty.unwrap_err().is::<DirectoryInvalidArgument>());
+        let unqualified = client.resolve_grpc_service(SERVICE).await;
+        assert!(unqualified.unwrap_err().is::<DirectoryScopeRequired>());
     }
 
     #[tokio::test]

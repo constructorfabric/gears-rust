@@ -10,6 +10,7 @@ mod oop_serve;
 mod presence_manager;
 mod readiness;
 mod runner;
+mod scoped_contracts;
 mod system_context;
 
 /// Shutdown signal handling utilities
@@ -57,4 +58,5 @@ pub use runner::run_oop_serving;
 pub use runner::{
     ClientRegistration, OopGearSpawnConfig, OopSpawnOptions, RunOptions, ShutdownOptions, run,
 };
+pub use scoped_contracts::{InvalidScopedContract, ScopedClaimError, ScopedContractPolicy};
 pub use system_context::SystemContext;

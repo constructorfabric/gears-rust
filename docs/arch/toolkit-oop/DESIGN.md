@@ -1958,45 +1958,64 @@ Regardless of edge mode, the following is always true:
 
 ### Cross-gear discovery for scoped contracts
 
-**Proposed extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#proposed-extension-for-contracts-10)**
+**Extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#proposed-extension-for-contracts-10)**
 ([#6844](https://github.com/constructorfabric/gears-rust/issues/6844), part of #6336).
-`resolve_by_labels(gear, selector)` needs a gear name. The edge snapshot
-`list_all_instances()` omits labels. Keep both APIs unchanged.
+The Directory behavior below is implemented. The consumer binding that uses
+it (`bind_scoped`) remains a
+[proposal](../toolkit-contract-binding/DESIGN.md#select-an-instance-of-the-same-contract).
+`resolve_by_labels(gear, selector)` still needs a gear name, and the edge
+snapshot `list_all_instances()` still omits labels.
 
-- **Lookup.** Add `DirectoryClient::resolve_instances(&LabelSelector)`
-  locally and remotely. One request returns all exact matches across gears,
-  including state and endpoints. The prototype scans Directory records on
-  the server. One network call does not imply constant lookup cost.
-- **Wire format.** Add `bool all_gears = 3` to `ListInstancesRequest`.
-  Require an empty gear name and nonempty validated `match_labels` when
-  true. Otherwise require a gear name and preserve named filtering.
-  Add `repeated GrpcServiceEndpoint grpc_services = 10` to `InstanceInfo`.
-  Preserve the service-to-endpoint map on registration, renewal and
-  reconciliation. Reject conflicting entries for one service.
-- **Identity.** Publishers and consumers must agree on a versioned contract
-  key and deterministic label encoding for the entire scope. For example,
-  the prototype pairs `contract=rate-provider-v1` with `rate-source` set
-  to UUIDv5 over the bytes of `scope.as_str()` (including `gts:`) in
-  `NAMESPACE_OID`. Raw GTS IDs can exceed label limits. Finalize and test
-  the encoding before rollout. Authenticate publishers and authorize their
-  contract and scope claims. Labels grant no access to the target.
-- **Selection.** The client verifies the selector, keeps only `Ready` or
-  `Healthy` matches and requires `rest_endpoint` for REST or the exact
-  versioned service in `grpc_services` for gRPC. A primary endpoint may
-  belong to another service or protocol. Never substitute it. Fail on
-  zero or multiple eligible records. Require normal transport authentication
-  and authorization. Each endpoint serves one logical instance of that
-  contract until request-level dispatch is defined.
-- **gRPC ownership.** Preserve ordinary single-gear ownership. Only an
-  explicit host policy may allow several named publishers for one scoped
-  service. Existing ownership pins still restrict this set. Reject
-  `resolve_grpc_service(name)` for scoped services. Enforce the policy
-  atomically across competing registrations, including shared storage.
-- **Rollout.** Upgrade Directory authorities first. Verify old named clients
-  against new servers and new clients against old servers. Require support
-  before enabling scoped publishers or clients. Unsupported requests and
-  absent service metadata must fail closed. Never retry as an unfiltered
-  scan or unqualified service lookup.
+- **Lookup.** `DirectoryClient::resolve_instances(&LabelSelector)` returns
+  every match across gears in one request, including state and endpoints.
+  An empty selector is an invalid argument. The Directory scans its records,
+  so one network call does not imply constant lookup cost. Records whose
+  reserved labels the policy does not allow are left out.
+- **Wire format.** `ListInstancesRequest.all_gears` (field 3) requires an
+  empty gear name and a nonempty valid `match_labels`. Without it a gear
+  name is required, as before. `InstanceInfo.grpc_services` (field 11)
+  carries the endpoint of each gRPC service. Field 10 is
+  `route_valid_for_ms`, whose cutoff also applies to these endpoints. The
+  map survives partial registration, renewal and reconciliation.
+  Conflicting endpoints for one service are rejected. The edge snapshot
+  omits the map.
+- **Identity.** A publisher advertises two reserved labels.
+  `toolkit.contract` is the versioned contract key, for example
+  `bss.ledger.RateProvider.v1`. `toolkit.scope` is the lowercase hyphenated
+  UUIDv5, in `NAMESPACE_OID`, of the complete scope string including its
+  kind prefix (`gts:`). Raw GTS IDs can exceed the label limits. The SDK
+  type `ScopedContract` builds the labels and the selector. A different
+  encoding needs new label keys. An instance claims one scope.
+- **Authorization.** `scoped_contracts` in the
+  [service-discovery configuration](../../../gears/system/service-discovery/README.md#scoped_contracts)
+  lists the gears that may publish each contract, and their scopes. Labels
+  alone grant nothing: a claim outside this list is `PERMISSION_DENIED`, and
+  the default list is empty. A registration over the network that claims a
+  scope or advertises a scoped service needs an authenticated platform
+  identity, even on a listener that does not enforce authentication.
+- **Selection.** `ScopedContract::resolve` keeps `Ready` or `Healthy`
+  matches with an unexpired route. It requires `rest_endpoint` for REST or
+  the exact versioned service in `grpc_services` for gRPC, and never
+  substitutes the primary endpoint. Zero or several eligible targets are an
+  error. Normal transport authentication and authorization still apply to
+  the call. Each endpoint serves one logical instance of the contract until
+  request-level dispatch is defined.
+- **gRPC ownership.** A service named in `scoped_contracts` may be advertised
+  by the listed gears at the same time. Every other service keeps one owner,
+  and ownership pins still restrict a scoped one.
+  `resolve_grpc_service(name)` answers `FAILED_PRECONDITION` for a scoped
+  service. Replicas with shared storage use a
+  [shared claim](ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md#grpc-service-name-ownership-across-replicas).
+- **Rollout.** Upgrade all Directory replicas, then give all of them the same
+  `scoped_contracts`, then start scoped publishers and consumers. A
+  publisher whose first registration is refused stops registering and needs a
+  restart. One that already holds a lease keeps it and retries a refused
+  update at each renewal, so it recovers once the claim is allowed. An older
+  Directory rejects `all_gears` because the gear name is empty, and the
+  client reports `DirectoryUnsupported`. A replica without the policy hides
+  a shared service. No client retries as an unfiltered scan or an
+  unqualified service lookup. Before a downgrade, remove `scoped_contracts`
+  and let at most one gear advertise each service.
 
 ## 4. Additional context
 

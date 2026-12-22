@@ -209,6 +209,8 @@ knob to keep in sync, and it never reads another gear's config:
   act on any gear while an honest per-gear token holder is bound to its own.
 - **Marker absent** (Profile 1 / in-process, enforcement disabled) —
   authorization is skipped (fails open); the process boundary is the trust root.
+  [Scoped contracts](#scoped_contracts) are the exception: they always need an
+  authenticated peer.
 
 ### `trusted_registrars`
 
@@ -246,6 +248,50 @@ authoritative mapping overrides any conflicting entry here). Keys are validated 
 startup against the same rule that advertised names must satisfy, so a malformed pin
 fails loudly rather than silently matching nothing. Empty by default; names absent
 everywhere keep first-registration ownership.
+
+### `scoped_contracts`
+
+Lets several gears publish the same contract, each for its own scopes, for
+example two rate-provider plugins with different GTS IDs. Empty by default: no
+gRPC service is shared and no gear may claim a scope.
+
+```yaml
+gears:
+  service-discovery:
+    config:
+      scoped_contracts:
+        bss.ledger.RateProvider.v1:            # versioned contract key
+          grpc_service: bss.ledger.v1.RateProvider  # omit for REST only
+          publishers:                          # gear -> complete scope strings
+            bss-rate-provider-ecb-plugin:
+              - "gts:gts.cf.toolkit.plugins.plugin.v1~cf.bss.rate_provider_source.plugin.v1~cf.bss.rate_provider_ecb.plugin.v1"
+            bss-rate-provider-http-json-plugin:
+              - "gts:gts.cf.toolkit.plugins.plugin.v1~cf.bss.rate_provider_source.plugin.v1~cf.bss.rate_provider_http_json.plugin.v1"
+```
+
+- A publisher advertises the labels from `ScopedContract::labels`. The
+  directory refuses a claim that this list does not allow.
+- A gear outside `publishers` cannot advertise `grpc_service`, and
+  `ResolveGrpcService` refuses that name because it does not say which publisher
+  to use. Consumers use `ScopedContract::resolve`.
+- These registrations need an authenticated platform peer even where the listener
+  does not enforce authentication. Use per-gear identities. A peer in
+  `trusted_registrars`, including a shared-secret peer, can claim every
+  configured scope.
+- A `grpc_service_owners` entry or a compiled-in provider still restricts the
+  service to that one gear. An entry that names a gear outside `publishers` fails
+  at startup.
+- Two serving instances with the same scope leave no single target, and the lookup
+  fails. This includes two replicas of one provider that register separately.
+- Give every replica that shares storage the same value, and set it before the
+  publishers start. A publisher whose first registration is refused stops
+  registering until it restarts. If it already holds a lease and only a later
+  update is refused, for example one that adds the labels, it keeps the lease and
+  retries the update at each renewal. It then recovers once the claim is allowed.
+- Before downgrading to a version without this setting, stop all but one publisher
+  of each service, remove the setting and wait for the janitor (30 seconds).
+
+See the [design](../../../docs/arch/toolkit-oop/DESIGN.md#cross-gear-discovery-for-scoped-contracts).
 
 ## Registration lifecycle
 

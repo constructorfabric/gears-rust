@@ -163,6 +163,10 @@ impl toolkit::Gear for ServiceDiscoveryGear {
         cfg.lease
             .validate()
             .context("invalid service-discovery lease configuration")?;
+        let scoped = Arc::new(
+            cfg.scoped_contract_policy()
+                .context("invalid service-discovery scoped contract configuration")?,
+        );
         self.policy
             .set(RegistrationPolicy {
                 trusted_registrars: cfg.trusted_registrars.into_iter().collect(),
@@ -207,6 +211,7 @@ impl toolkit::Gear for ServiceDiscoveryGear {
             }
         }
         manager.set_grpc_service_owners(cfg.grpc_service_owners);
+        manager.set_scoped_contracts(Arc::clone(&scoped));
 
         let gears_service = Arc::new(GearsService::new(&registry, Arc::clone(&manager)));
         self.gears_service
@@ -214,7 +219,7 @@ impl toolkit::Gear for ServiceDiscoveryGear {
             .map_err(|_| anyhow::anyhow!("GearsService already set (init called twice?)"))?;
 
         if let Some((backend, handle)) =
-            build_selected_backend(cfg.storage, manager.lease_grace()).await?
+            build_selected_backend(cfg.storage, manager.lease_grace(), scoped).await?
         {
             if self.directory_backend.set(backend).is_err() {
                 handle.stop().await;
@@ -303,6 +308,11 @@ impl GrpcServiceCapability for ServiceDiscoveryGear {
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("registration policy not initialized"))?;
+        let scoped = self
+            .gear_manager
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("GearManager not wired into ServiceDiscoveryGear"))?
+            .scoped_contracts();
 
         let tracker = ctx
             .client_hub()
@@ -311,6 +321,7 @@ impl GrpcServiceCapability for ServiceDiscoveryGear {
         let directory_svc = cf_system_sdks::directory::DirectoryServiceServer::new(
             server::DirectoryServiceImpl::new(api)
                 .with_policy(policy)
+                .with_scoped_contracts(scoped)
                 .with_child_tracker(tracker),
         );
 
@@ -1827,6 +1838,20 @@ mod tests {
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9000)),
             ))
             .expect("the configured owner must be admitted");
+    }
+
+    #[tokio::test]
+    async fn init_rejects_an_unusable_scoped_contract() {
+        let error = init_with_config(serde_json::json!({
+            "scoped_contracts": { "billing.Rates.v1": { "publishers": {} } }
+        }))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("billing.Rates.v1"),
+            "expected the error to name the contract, got {error:#}"
+        );
     }
 
     #[tokio::test]

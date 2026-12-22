@@ -32,6 +32,7 @@ After an endpoint fails, build an `EndpointExclusions` from the failed URIs
 |---|---|
 | `Ok(endpoint)` | The Directory applied the exclusions. The endpoint is serving and at another address. |
 | `DirectoryNotFound` | There is no serving alternative. |
+| `DirectoryScopeRequired` | Several gears share the gRPC service. Resolve it by [contract and scope](#scoped-contracts). |
 | `DirectoryExclusionsUnsupported` | The implementation or server did not acknowledge the exclusions. |
 | Any other error | The lookup failed. |
 
@@ -50,6 +51,31 @@ acknowledgement unset. The gRPC client then returns
 `DirectoryExclusionsUnsupported`. Ordinary lookups work between old and new
 peers in both directions. A custom `DirectoryClient` keeps compiling and
 reports filtered lookups as unsupported until it overrides both methods.
+
+## Scoped contracts
+
+Several gears can publish one contract, each for its own scope, such as a GTS
+plugin ID. A consumer that does not know the gear name looks the scope up:
+
+```rust,ignore
+let source = ScopedContract::new("bss.ledger.RateProvider.v1", "gts:<instance ID>")?;
+let target = source
+    .resolve(
+        directory.as_ref(),
+        ScopedTransport::Grpc { service_name: "bss.ledger.v1.RateProvider" },
+    )
+    .await?;
+```
+
+`resolve` makes one directory request and returns the only serving target.
+It fails with `DirectoryNotFound` for no target, `DirectoryAmbiguousTarget` for
+several, and `DirectoryUnsupported` for a directory without this lookup. A
+publisher adds `source.labels()` to its registration, and the directory must
+[allow the claim](../../../../gears/system/service-discovery/README.md#scoped_contracts).
+`resolve_grpc_service` fails with `DirectoryScopeRequired` for a shared service.
+
+Custom `DirectoryClient` implementations report `DirectoryUnsupported` from
+`resolve_instances` unless they override it. A wrapper needs to forward it.
 
 ## Migration
 

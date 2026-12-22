@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 
 use crate::api::{
     DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
-    DirectoryPermissionDenied, InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo,
-    RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryPermissionDenied, DirectoryScopeRequired, DirectoryUnsupported, InstanceState,
+    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
+    ServiceEndpoint, ServiceInstanceInfo,
 };
 use crate::exclusions::{DirectoryExclusionsUnsupported, EndpointExclusions};
+use crate::scoped::validate_cross_gear_selector;
 use crate::{ProtoInstanceState, ProtoRegistrationLease, ProtoReportedState};
 use std::collections::BTreeMap;
 use toolkit_transport_grpc::InternalAuthInterceptor;
@@ -68,6 +70,13 @@ fn lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
             status.message()
         ),
     }
+}
+
+/// Rebuild [`DirectoryScopeRequired`] from an ordinary or filtered gRPC service
+/// lookup. The directory answers only a scoped service with this code.
+fn scope_required(service_name: &str, status: &tonic::Status) -> Option<anyhow::Error> {
+    (status.code() == tonic::Code::FailedPrecondition)
+        .then(|| DirectoryScopeRequired::new(service_name).into())
 }
 
 /// Map a filtered lookup's `tonic::Status`. A server whose Directory cannot
@@ -309,10 +318,10 @@ impl DirectoryClient for DirectoryGrpcClient {
         });
 
         let started = Instant::now();
-        let response = client
-            .resolve_grpc_service(request)
-            .await
-            .map_err(|e| lookup_error(&format!("service {service_name}"), &e))?;
+        let response = client.resolve_grpc_service(request).await.map_err(|e| {
+            scope_required(service_name, &e)
+                .unwrap_or_else(|| lookup_error(&format!("service {service_name}"), &e))
+        })?;
 
         let proto = response.into_inner();
         resolved_endpoint(
@@ -361,7 +370,10 @@ impl DirectoryClient for DirectoryGrpcClient {
         let proto = client
             .resolve_grpc_service(request)
             .await
-            .map_err(|e| filtered_lookup_error(&resource, &e))?
+            .map_err(|e| {
+                scope_required(service_name, &e)
+                    .unwrap_or_else(|| filtered_lookup_error(&resource, &e))
+            })?
             .into_inner();
         check_exclusions(excluded, proto.exclusions_applied, &proto.endpoint_uri)?;
         resolved_endpoint(
@@ -404,6 +416,7 @@ impl DirectoryClient for DirectoryGrpcClient {
         let request = tonic::Request::new(ListInstancesRequest {
             gear_name: gear.to_owned(),
             match_labels: std::collections::HashMap::new(),
+            all_gears: false,
         });
 
         let started = Instant::now();
@@ -445,6 +458,7 @@ impl DirectoryClient for DirectoryGrpcClient {
         let request = tonic::Request::new(ListInstancesRequest {
             gear_name: gear.to_owned(),
             match_labels,
+            all_gears: false,
         });
 
         let started = Instant::now();
@@ -462,6 +476,43 @@ impl DirectoryClient for DirectoryGrpcClient {
             .collect();
 
         Ok(instances)
+    }
+
+    async fn resolve_instances(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<ServiceInstanceInfo>> {
+        // cancel-safe: the single await is a read-only unary RPC.
+        validate_cross_gear_selector(selector)?;
+        let mut client = self.inner.clone();
+        let request = tonic::Request::new(ListInstancesRequest {
+            gear_name: String::new(),
+            match_labels: selector.match_labels.clone().into_iter().collect(),
+            all_gears: true,
+        });
+
+        let started = Instant::now();
+        let response =
+            client
+                .list_instances(request)
+                .await
+                .map_err(|status| match status.code() {
+                    // The selector already passed the rules a supporting
+                    // directory applies. An older one ignores `all_gears` and
+                    // rejects the empty gear name.
+                    tonic::Code::InvalidArgument | tonic::Code::Unimplemented => {
+                        DirectoryUnsupported::new("cross-gear instance lookup").into()
+                    }
+                    _ => lookup_error("instances across gears", &status),
+                })?;
+
+        Ok(response
+            .into_inner()
+            .instances
+            .into_iter()
+            .map(|proto| proto_instance_to_domain(proto, started))
+            .filter(|instance| selector.matches(&instance.labels))
+            .collect())
     }
 
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
@@ -646,15 +697,18 @@ fn proto_instance_to_domain(proto: InstanceInfo, started: Instant) -> ServiceIns
             .rest_endpoint_uri
             .map(|uri| ServiceEndpoint::new(uri).with_route_cutoff(cutoff)),
         openapi_spec_hash: proto.openapi_spec_hash,
-        // The `InstanceInfo` proto message carries no per-service gRPC
-        // breakdown, so nothing to reconstruct over the OoP directory transport;
-        // only the in-process `LocalDirectoryClient` populates this (from the
-        // live `GearInstance`). No consumer reads `grpc_services` off a
-        // gRPC-obtained instance today — a single gRPC endpoint is available via
-        // the primary `endpoint`. When a label-targeted gRPC client needs the
-        // full per-service map remotely (the TopologyView work), add a
-        // `repeated GrpcServiceEndpoint grpc_services` field to `InstanceInfo`.
-        grpc_services: Vec::new(),
+        // Empty from a directory that predates the field. Callers treat a
+        // missing service as unavailable instead of using `endpoint`.
+        grpc_services: proto
+            .grpc_services
+            .into_iter()
+            .map(|service| {
+                (
+                    service.service_name,
+                    ServiceEndpoint::new(service.endpoint_uri).with_route_cutoff(cutoff),
+                )
+            })
+            .collect(),
         // Stable addressing labels cross the wire (ordering is normalized into a
         // BTreeMap for deterministic selector matching).
         labels: proto.labels.into_iter().collect::<BTreeMap<_, _>>(),
@@ -896,8 +950,22 @@ mod tests {
             labels: [("shard".to_owned(), "7".to_owned())].into_iter().collect(),
             state: ProtoInstanceState::Healthy as i32,
             route_valid_for_ms: Some(1_000),
+            grpc_services: vec![GrpcServiceEndpoint {
+                service_name: "calc.v1.Calc".to_owned(),
+                endpoint_uri: "http://calc:9000".to_owned(),
+            }],
         };
-        let domain = proto_instance_to_domain(proto, Instant::now());
+        let started = Instant::now();
+        let domain = proto_instance_to_domain(proto, started);
+        // Each service keeps its own endpoint and shares the record's cutoff.
+        assert_eq!(domain.grpc_services.len(), 1);
+        let (service, endpoint) = &domain.grpc_services[0];
+        assert_eq!(service, "calc.v1.Calc");
+        assert_eq!(endpoint.uri, "http://calc:9000");
+        assert_eq!(
+            endpoint.route_valid_until,
+            Some(started + Duration::from_secs(1))
+        );
         assert_eq!(domain.gear, "calc");
         assert_eq!(domain.state, InstanceState::Healthy);
         assert_eq!(domain.instance_id, "calc-1");
@@ -931,6 +999,7 @@ mod tests {
             labels: std::collections::HashMap::new(),
             state: ProtoInstanceState::Unspecified as i32,
             route_valid_for_ms: Some(1_000),
+            grpc_services: Vec::new(),
         };
         let domain = proto_instance_to_domain(proto, Instant::now());
         // A non-empty proto endpoint_uri maps to `Some`.
@@ -964,12 +1033,78 @@ mod tests {
             labels: std::collections::HashMap::new(),
             state: ProtoInstanceState::Ready as i32,
             route_valid_for_ms: Some(1_000),
+            grpc_services: Vec::new(),
         };
         let domain = proto_instance_to_domain(proto, Instant::now());
         assert!(
             domain.endpoint.is_none(),
             "an empty proto endpoint_uri must map to None"
         );
+    }
+
+    /// The messages as generated before `all_gears` and `grpc_services`.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyListInstancesRequest {
+        #[prost(string, tag = "1")]
+        gear_name: String,
+        #[prost(map = "string, string", tag = "2")]
+        match_labels: std::collections::HashMap<String, String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyInstanceInfo {
+        #[prost(string, tag = "1")]
+        gear_name: String,
+        #[prost(string, tag = "3")]
+        endpoint_uri: String,
+        #[prost(uint64, optional, tag = "10")]
+        route_valid_for_ms: Option<u64>,
+    }
+
+    #[test]
+    fn wire_messages_stay_compatible_with_older_peers() {
+        use prost::Message;
+
+        // An old client's named request keeps its meaning on a new directory.
+        let old_request = LegacyListInstancesRequest {
+            gear_name: "billing".to_owned(),
+            match_labels: [("shard".to_owned(), "7".to_owned())].into(),
+        };
+        let decoded = ListInstancesRequest::decode(old_request.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.gear_name, "billing");
+        assert!(!decoded.all_gears);
+
+        // An old directory reads a cross-gear request as one without a gear
+        // name, which it rejects.
+        let new_request = ListInstancesRequest {
+            gear_name: String::new(),
+            match_labels: [("shard".to_owned(), "7".to_owned())].into(),
+            all_gears: true,
+        };
+        let seen =
+            LegacyListInstancesRequest::decode(new_request.encode_to_vec().as_slice()).unwrap();
+        assert!(seen.gear_name.is_empty());
+
+        // Field 10 keeps carrying the route lifetime for old readers.
+        let info = InstanceInfo {
+            gear_name: "billing".to_owned(),
+            endpoint_uri: "http://billing:9000".to_owned(),
+            route_valid_for_ms: Some(1_234),
+            grpc_services: vec![GrpcServiceEndpoint {
+                service_name: "billing.v1.Billing".to_owned(),
+                endpoint_uri: "http://billing:9000".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let old_info = LegacyInstanceInfo::decode(info.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old_info.route_valid_for_ms, Some(1_234));
+        assert_eq!(old_info.endpoint_uri, "http://billing:9000");
+
+        // A new client reads an old record as one without service endpoints.
+        let restored = InstanceInfo::decode(old_info.encode_to_vec().as_slice()).unwrap();
+        let domain = proto_instance_to_domain(restored, Instant::now());
+        assert!(domain.endpoint.is_some());
+        assert!(domain.grpc_services.is_empty());
     }
 
     #[test]

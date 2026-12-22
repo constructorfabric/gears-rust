@@ -13,6 +13,7 @@ use toolkit::directory::{
     LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
     ServiceEndpoint, ServiceInstanceInfo,
 };
+use toolkit::runtime::ScopedClaimError;
 use uuid::Uuid;
 
 /// [`DirectoryClient`] for a replica sharing a [`DirectoryBackend`]: writes go
@@ -116,6 +117,13 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         self.local.resolve_by_labels(gear, selector).await
     }
 
+    async fn resolve_instances(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<ServiceInstanceInfo>> {
+        self.local.resolve_instances(selector).await
+    }
+
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
         self.local.list_all_instances().await
     }
@@ -136,6 +144,10 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         }
         let instance = Arc::new(registered_instance(info)?);
         let manager = self.replica.manager();
+        manager
+            .scoped_contracts()
+            .check_claim(&instance.gear, &instance.labels)
+            .map_err(ScopedClaimError::into_directory_error)?;
         manager
             .check_pinned_grpc_service_ownership(&instance)
             .map_err(conflict_error)?;

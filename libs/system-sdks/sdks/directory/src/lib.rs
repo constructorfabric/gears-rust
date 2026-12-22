@@ -10,13 +10,14 @@ mod exclusions;
 #[cfg(feature = "grpc")]
 mod grpc;
 pub mod labels;
+mod scoped;
 
 pub use api::{
     DirectoryClient, DirectoryExpiredRegistrationSession, DirectoryInvalidArgument,
-    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
-    DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck,
-    RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
-    registration_session_expires_at,
+    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied, DirectoryScopeRequired,
+    DirectoryServiceNameConflict, DirectoryUnsupported, GrpcServiceInfo, InstanceState,
+    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
+    ServiceEndpoint, ServiceInstanceInfo, registration_session_expires_at,
 };
 pub use exclusions::{
     DirectoryExclusionsUnsupported, EndpointExclusions, MAX_EXCLUDED_ENDPOINTS,
@@ -27,4 +28,9 @@ pub use grpc::*;
 pub use labels::{
     LabelValidationError, MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS, validate_labels,
     validate_selector,
+};
+pub use scoped::{
+    DirectoryAmbiguousTarget, SCOPED_CONTRACT_LABEL, SCOPED_SCOPE_LABEL, ScopedContract,
+    ScopedTarget, ScopedTransport, encode_scope, validate_cross_gear_selector,
+    validate_grpc_services,
 };

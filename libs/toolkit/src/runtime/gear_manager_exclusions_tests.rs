@@ -129,6 +129,53 @@ fn a_pinned_service_has_no_alternative_outside_its_owner() {
 }
 
 #[test]
+fn a_scoped_service_is_selected_by_scope_and_never_by_name() {
+    use crate::directory::{ScopedContract, ScopedTransport, resolve_instances};
+
+    const CONTRACT: &str = "worker.Svc.v1";
+    let dir = GearManager::new();
+    let publishers = ["ecb", "bank"]
+        .map(|gear| (gear.to_owned(), vec![format!("gts:{gear}")]))
+        .into();
+    dir.set_scoped_contracts(Arc::new(
+        ScopedContractPolicy::default()
+            .with_contract(CONTRACT, Some(SERVICE), &publishers)
+            .unwrap(),
+    ));
+    let claim = |gear: &str| ScopedContract::new(CONTRACT, &format!("gts:{gear}")).unwrap();
+    let excluded = excluding(&["http://ecb:9000"]);
+
+    // The refusal does not depend on how many providers are registered.
+    for gear in ["ecb", "bank"] {
+        dir.register_instance(Arc::new(
+            GearInstance::new(gear, Uuid::new_v4())
+                .with_grpc_service(SERVICE, Endpoint::http(gear, 9000))
+                .with_grpc_service(format!("{gear}.Own"), Endpoint::http(gear, 9000))
+                .with_labels(claim(gear).labels())
+                .with_reported_state(ReportedState::Serving),
+        ))
+        .unwrap();
+        assert!(dir.pick_service_round_robin(SERVICE).is_none());
+        assert!(dir.pick_service_excluding(SERVICE, &excluded).is_none());
+    }
+
+    // Unscoped names of the same instances still resolve on both paths.
+    assert!(dir.pick_service_round_robin("bank.Own").is_some());
+    assert!(dir.pick_service_excluding("bank.Own", &excluded).is_some());
+
+    let transport = ScopedTransport::Grpc {
+        service_name: SERVICE,
+    };
+    for gear in ["ecb", "bank"] {
+        let instances = resolve_instances(&dir, &claim(gear).selector()).unwrap();
+        let target = claim(gear).select(instances, transport).unwrap();
+        assert_eq!(target.gear, gear);
+        assert_eq!(target.endpoint.uri, format!("http://{gear}:9000"));
+        assert!(target.endpoint.route_valid_until.is_some());
+    }
+}
+
+#[test]
 fn filtered_picks_require_a_usable_directory_clock() {
     let dir = GearManager::new();
     add(&dir, "a", Some(ReportedState::Serving));

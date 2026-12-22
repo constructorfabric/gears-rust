@@ -37,6 +37,9 @@ pub mod domain;
 mod lease_acceptance_model;
 mod local_directory_client;
 mod replica;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod scoped_contract_tests;
 mod server;
 
 // === RE-EXPORTS ===

@@ -247,9 +247,11 @@ pub struct ServiceInstanceInfo {
     ///
     /// Kept as an ordered list rather than a map so it round-trips a repeated
     /// proto field without reordering; service names are unique per instance.
-    /// Carried back by `list_instances` so a subsequent `register_instance`
-    /// (which replaces the entry wholesale) can augment — rather than clobber —
-    /// the previously-registered gRPC services when adding a REST endpoint.
+    /// Returned by `list_instances`, `resolve_by_labels` and
+    /// `resolve_instances` on every transport. Empty when the directory that
+    /// answered predates per-service endpoints. Treat a missing service as
+    /// unavailable: [`endpoint`](Self::endpoint) can belong to another service
+    /// or to REST.
     pub grpc_services: Vec<(String, ServiceEndpoint)>,
     /// Stable addressing labels published by this instance (k8s `matchLabels`
     /// style). Used by [`DirectoryClient::resolve_by_labels`] to select shards
@@ -595,6 +597,58 @@ impl std::fmt::Display for DirectoryServiceNameConflict {
 
 impl std::error::Error for DirectoryServiceNameConflict {}
 
+/// Sentinel error: the gRPC service is shared by several gears, one per scope,
+/// so its name alone does not identify a provider. Resolve it by contract and
+/// scope through [`DirectoryClient::resolve_instances`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryScopeRequired {
+    /// The scoped gRPC service name.
+    pub service_name: String,
+}
+
+impl DirectoryScopeRequired {
+    pub fn new(service_name: impl Into<String>) -> Self {
+        Self {
+            service_name: service_name.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DirectoryScopeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "directory: gRPC service '{}' is scoped and cannot be resolved by name alone",
+            self.service_name
+        )
+    }
+}
+
+impl std::error::Error for DirectoryScopeRequired {}
+
+/// Sentinel error: the directory that answered, or this client, does not
+/// support the operation. Never retry it as a wider or unqualified lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryUnsupported {
+    /// The unsupported operation.
+    pub operation: &'static str,
+}
+
+impl DirectoryUnsupported {
+    #[must_use]
+    pub fn new(operation: &'static str) -> Self {
+        Self { operation }
+    }
+}
+
+impl std::fmt::Display for DirectoryUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "directory: {} is not supported", self.operation)
+    }
+}
+
+impl std::error::Error for DirectoryUnsupported {}
+
 /// Directory API trait for service discovery and instance management
 ///
 /// This trait defines the contract for interacting with the gear directory.
@@ -603,7 +657,10 @@ impl std::error::Error for DirectoryServiceNameConflict {}
 /// - A gRPC client for out-of-process gears
 #[async_trait]
 pub trait DirectoryClient: Send + Sync {
-    /// Resolve a gRPC service by its logical name to an endpoint
+    /// Resolve a gRPC service by its logical name to an endpoint.
+    ///
+    /// Fails with [`DirectoryScopeRequired`] for a service the directory is
+    /// configured to share between gears: any of them could be returned.
     async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint>;
 
     /// Resolve a REST endpoint (HTTP base URL) for a gear by its name.
@@ -623,6 +680,8 @@ pub trait DirectoryClient: Send + Sync {
     ///
     /// # Errors
     /// - [`DirectoryNotFound`] when there is no serving alternative.
+    /// - [`DirectoryScopeRequired`] for a service shared between gears, as in
+    ///   [`resolve_grpc_service`](Self::resolve_grpc_service).
     /// - [`DirectoryExclusionsUnsupported`] when the implementation or the
     ///   remote server does not acknowledge exclusions. The default body
     ///   returns it, so an implementation without support fails closed.
@@ -710,6 +769,35 @@ pub trait DirectoryClient: Send + Sync {
             .into_iter()
             .filter(|i| selector.matches(&i.labels))
             .collect())
+    }
+
+    /// Resolve instances across **every** gear whose labels satisfy
+    /// `selector`, in one directory request.
+    ///
+    /// Use this when the publishing gear is unknown. The selector must not be
+    /// empty. Matching, health and endpoint rules are those of
+    /// [`resolve_by_labels`](Self::resolve_by_labels): every exact match is
+    /// returned with its live state, per-service gRPC endpoints and route
+    /// cutoff, whether or not it is serving.
+    ///
+    /// Labels are published by the instance and grant no authority. The
+    /// directory verifies only the scoped-contract claim
+    /// ([`SCOPED_CONTRACT_LABEL`](crate::SCOPED_CONTRACT_LABEL) with
+    /// [`SCOPED_SCOPE_LABEL`](crate::SCOPED_SCOPE_LABEL)) against its
+    /// configured publishers. To pick the one serving target of a scoped
+    /// contract, use [`ScopedContract::resolve`](crate::ScopedContract::resolve).
+    ///
+    /// # Errors
+    /// Fails with [`DirectoryInvalidArgument`] for an empty or malformed
+    /// selector and with [`DirectoryUnsupported`] when the directory cannot
+    /// answer. The default body is unsupported because the other lookups
+    /// cannot express this query: the cross-gear snapshot carries no labels.
+    async fn resolve_instances(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<ServiceInstanceInfo>> {
+        crate::scoped::validate_cross_gear_selector(selector)?;
+        Err(DirectoryUnsupported::new("cross-gear instance lookup").into())
     }
 
     /// List every service instance across all registered gears.
@@ -957,5 +1045,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cross_gear_lookup_fails_closed_without_an_implementation() {
+        let dir = StaticDirectory {
+            instances: vec![instance("a", &[("shard", "7")])],
+        };
+        let unsupported = dir
+            .resolve_instances(&LabelSelector::new().with("shard", "7"))
+            .await
+            .unwrap_err();
+        assert!(unsupported.is::<DirectoryUnsupported>());
+        let empty = dir
+            .resolve_instances(&LabelSelector::new())
+            .await
+            .unwrap_err();
+        assert!(empty.is::<DirectoryInvalidArgument>());
     }
 }

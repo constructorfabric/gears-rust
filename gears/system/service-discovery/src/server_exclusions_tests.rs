@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use cf_system_sdks::directory::{DirectoryGrpcClient, MAX_EXCLUDED_ENDPOINTS};
+use cf_system_sdks::directory::{
+    DirectoryGrpcClient, MAX_EXCLUDED_ENDPOINTS, ScopedContract, ScopedTransport,
+};
 use tonic::transport::{Server, server::TcpIncoming};
 use toolkit::runtime::{
     Endpoint, GearInstance, GearManager, ReportedState as RuntimeReportedState,
@@ -198,6 +200,78 @@ async fn filtered_lookups_return_a_serving_alternative_in_process() {
 async fn filtered_lookups_return_a_serving_alternative_over_the_wire() {
     let service = DirectoryServiceImpl::new(local(&Arc::new(GearManager::new())));
     exercise_filtered_lookups(&connect(service).await).await;
+}
+
+/// A service shared between gears is refused by name on the ordinary and the
+/// filtered path with the same typed error, and still resolves by scope.
+#[tokio::test]
+async fn a_scoped_service_needs_a_scope_on_every_path() {
+    const CONTRACT: &str = "worker.Svc.v1";
+    let claim = |gear: &str| ScopedContract::new(CONTRACT, &format!("gts:{gear}")).unwrap();
+    let publishers = ["ecb", "bank"]
+        .map(|gear| (gear.to_owned(), vec![format!("gts:{gear}")]))
+        .into();
+    let policy = Arc::new(
+        ScopedContractPolicy::default()
+            .with_contract(CONTRACT, Some(SERVICE), &publishers)
+            .unwrap(),
+    );
+    let manager = || {
+        let manager = Arc::new(GearManager::new());
+        manager.set_scoped_contracts(Arc::clone(&policy));
+        manager
+    };
+
+    let in_process = local(&manager());
+    let replicated: Arc<dyn DirectoryClient> = Arc::new(ReplicatedDirectoryClient::new(
+        Arc::new(DirectoryReplica::new(manager())),
+        Arc::new(MemoryDirectoryBackend::default().with_scoped_contracts(Arc::clone(&policy))),
+    ));
+    // The wire client only reads: publishing a scope needs an authenticated peer.
+    for store in [&in_process, &replicated] {
+        for gear in ["ecb", "bank"] {
+            store
+                .register_instance(
+                    RegisterInstanceInfo::new(gear, Uuid::new_v4().to_string())
+                        .with_grpc_services(vec![(
+                            SERVICE.to_owned(),
+                            ServiceEndpoint::http(gear, 9000),
+                        )])
+                        .with_labels(claim(gear).labels())
+                        .with_reported_state(ReportedState::Serving),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let service = DirectoryServiceImpl::new(Arc::clone(&in_process)).with_scoped_contracts(policy);
+    let remote = connect(service).await;
+
+    let ecb_failed = excluding(&["http://ecb:9000"]);
+    let transport = ScopedTransport::Grpc {
+        service_name: SERVICE,
+    };
+    for client in [
+        in_process.as_ref(),
+        replicated.as_ref(),
+        &remote as &dyn DirectoryClient,
+    ] {
+        for result in [
+            client.resolve_grpc_service(SERVICE).await,
+            client
+                .resolve_grpc_service_excluding(SERVICE, &ecb_failed)
+                .await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.is::<DirectoryScopeRequired>(), "{error:?}");
+        }
+        for gear in ["ecb", "bank"] {
+            let target = claim(gear).resolve(client, transport).await.unwrap();
+            assert_eq!(target.gear, gear);
+            assert_eq!(target.endpoint.uri, format!("http://{gear}:9000"));
+            assert_keeps_route_cutoff(&target.endpoint);
+        }
+    }
 }
 
 #[tokio::test]
