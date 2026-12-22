@@ -67,13 +67,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # The md-links cases run the real lychee. No version, as in docs.yml: the latest one this
-      # install-action revision knows, so it moves with the dependabot bumps of install-action
-      # (whose PRs run these tests) and stays the same as the docs link check.
+      # The md-links cases run the real lychee, pinned so the tests do not change under us.
+      # Bump by hand (dependabot does not move it); 0.24.0 has misnamed release assets.
       - name: Install lychee
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: lychee
+          tool: lychee@0.24.2
 
       - name: Check lychee
         shell: bash
