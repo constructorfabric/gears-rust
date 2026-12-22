@@ -31,15 +31,22 @@ use super::metrics::names::{
 use super::metrics::{GaugeSampler, Worker};
 use super::prioritizer::SharedPrioritizer;
 use super::statements::{GAUGE_COUNT_CAP, OutboxStatements};
+use super::store::OutboxStore;
+use super::strategy::{
+    LeasedStrategy, PassOutcome, ProcessContext, ProcessResult, ProcessingStrategy as _,
+};
 use super::tables::OutboxTables;
-use super::types::OutboxConfig;
+use super::types::{OutboxConfig, OutboxError};
+#[cfg(feature = "sqlite")]
+use super::workers::processor::{PartitionProcessor, ProcessorReport};
 use super::workers::reconciler::reconcile_dirty;
 use super::workers::sequencer::{Sequencer, SequencerReport};
 use super::workers::vacuum::{CollectableTraces, VacuumReport, VacuumTask};
 use super::{
-    Batch, HandlerResult, LeasedHandler, LeasedMessageHandler, MessageResult, Outbox, OutboxHandle,
-    OutboxMessage, Partitions, Record, Records, TransactionalMessageHandler, Wake, WorkerTuning,
-    in_transaction, outbox_migrations, outbox_migrations_with_prefix,
+    Batch, HandlerResult, LeaseConfig, LeasedHandler, LeasedMessageHandler, MessageResult, Outbox,
+    OutboxHandle, OutboxMessage, Partitions, Record, Records, TransactionalHandler,
+    TransactionalMessageHandler, Wake, WorkerTuning, in_transaction, outbox_migrations,
+    outbox_migrations_with_prefix,
 };
 use crate::Db;
 use crate::migration_runner::run_migrations_for_testing;
@@ -58,6 +65,11 @@ const PREFIX: &str = "toolkit_outbox";
 /// Hang guard for joining a worker the test has cancelled: a stopped worker
 /// returns within its stop grace, so reaching this bound is a bug.
 const JOIN_BOUND: Duration = Duration::from_secs(10);
+
+/// Deadline of a wait for the passes a worker runs after a failure: far above
+/// the first few waits of its backoff, so a worker that runs its failed pass
+/// again gets there, and one that waits for a wake that never comes does not.
+const BOUND: Duration = Duration::from_secs(40);
 
 // ======================================================================
 // Reading the metrics back
@@ -325,6 +337,15 @@ impl TestDb {
             DbBackend::Postgres => format!("now() - INTERVAL '{secs} seconds'"),
             DbBackend::MySql => format!("NOW(6) - INTERVAL {secs} SECOND"),
             _ => format!("datetime('now', '-{secs} seconds')"),
+        }
+    }
+
+    /// The database's clock, `secs` seconds ahead, as SQL.
+    fn ahead(&self, secs: u32) -> String {
+        match self.backend() {
+            DbBackend::Postgres => format!("now() + INTERVAL '{secs} seconds'"),
+            DbBackend::MySql => format!("NOW(6) + INTERVAL {secs} SECOND"),
+            _ => format!("datetime('now', '+{secs} seconds')"),
         }
     }
 
@@ -727,14 +748,15 @@ async fn every_metric(db: TestDb) {
         5,
         "three, the one whose lease was lost, and the one after it"
     );
-    // A retry's soft sleep ends at any wakeup its processor gets, so the
-    // retried call may run more than once; each run counts both messages.
-    let retried_calls = s.histogram(HANDLER_DURATION, &retry).0;
-    assert!(retried_calls >= 1);
+    assert_eq!(
+        s.histogram(HANDLER_DURATION, &retry).0,
+        1,
+        "no wakeup ends the wait after a retry"
+    );
     assert_eq!(
         s.count(HANDLED, &retry),
-        2 * retried_calls,
-        "each retried call held two messages"
+        2,
+        "the retried call held two messages"
     );
     assert_eq!(s.count(HANDLED, &reject), 1);
     assert_eq!(s.count(DEAD_LETTERED, &orders), 1);
@@ -874,6 +896,7 @@ async fn transactional_results(db: TestDb) {
     assert_eq!(s.count(ENQUEUED, &ledger), 4);
     assert_eq!(s.count(HANDLED, &ok), 2);
     assert_eq!(s.count(HANDLED, &reject), 1);
+    assert_eq!(s.count(HANDLED, &retry), 1);
     assert_eq!(s.count(DEAD_LETTERED, &ledger), 1);
     assert_eq!(s.delivered(&ledger).0, 2);
     assert_eq!(
@@ -884,22 +907,16 @@ async fn transactional_results(db: TestDb) {
     assert_eq!(s.count(DEAD_LETTERS, &ledger), 1);
     assert_eq!(s.count(RETRYING_PARTITIONS, &ledger), 1);
     assert_eq!(s.count(LEASE_LOST, &ledger), 0);
-    // One call of two messages (partition 0) and one per call of one.
-    let calls = [&ok, &retry, &reject]
-        .iter()
-        .map(|result| s.histogram(HANDLER_DURATION, *result).0)
-        .sum::<u64>();
+    // One call of two messages (partition 0) and two calls of one.
     let (batches, messages, largest) = s.histogram(BATCH_SIZE, &ledger);
-    assert_eq!(batches, calls, "one batch size per handler call");
+    assert_eq!(batches, 3, "one batch size per handler call");
     assert!(
         (largest - 2.0).abs() < f64::EPSILON,
         "largest batch {largest}"
     );
-    #[allow(clippy::cast_precision_loss, reason = "small test counts")]
-    let expected = (calls + 1) as f64;
     assert!(
-        (messages - expected).abs() < f64::EPSILON,
-        "{messages} messages in {calls} calls"
+        (messages - 4.0).abs() < f64::EPSILON,
+        "{messages} messages in {batches} calls"
     );
     handle.stop().await;
 }
@@ -1711,9 +1728,7 @@ async fn no_provider_no_queries(db: TestDb) {
 
 /// Counts the sequencer passes that end in the error arm for one partition.
 /// With the outgoing table renamed away every pass on that partition ends
-/// there, and the arm answers `Proceed` with no rows claimed; the other
-/// `Proceed` with no rows, a lock-contention retry, cannot occur with one
-/// sequencer and no other writer.
+/// there, and the arm answers `Proceed` with no rows claimed.
 struct FailedSequencerPasses {
     partition_id: i64,
     passes: Arc<AtomicU64>,
@@ -1749,9 +1764,6 @@ async fn absorbed_worker_errors(db: TestDb) {
             .unwrap()
             .discard();
     }
-    let errors = |s: &Snapshot, worker: &str| {
-        s.count(WORKER_ERRORS, &[("outbox", PREFIX), ("worker", worker)])
-    };
     let rename = |table: &str, from: &str, to: &str| {
         format!("ALTER TABLE {PREFIX}_{table}{from} RENAME TO {PREFIX}_{table}{to}")
     };
@@ -1783,7 +1795,9 @@ async fn absorbed_worker_errors(db: TestDb) {
     prioritizer.push_dirty(a);
     prioritizer.wake_sequencers();
     recorder
-        .wait_for(Duration::from_secs(10), |s| errors(s, "sequencer") >= 1)
+        .wait_for(Duration::from_secs(10), |s| {
+            worker_errors(s, "sequencer") >= 1
+        })
         .await;
     // Stop the worker first: with no pass running, the failed passes and the
     // counted errors are final and can be compared.
@@ -1794,13 +1808,13 @@ async fn absorbed_worker_errors(db: TestDb) {
         .unwrap();
     let passes = failed_passes.load(Ordering::SeqCst);
     assert!(passes >= 1);
-    assert_eq!(errors(&recorder.read(), "sequencer"), passes);
+    assert_eq!(worker_errors(&recorder.read(), "sequencer"), passes);
     db.exec(&rename("outgoing", "_away", "")).await;
 
     // The reconciler counts a failed discovery itself.
     db.exec(&rename("incoming", "", "_away")).await;
     reconcile_dirty(&outbox, &db.db, &prioritizer).await;
-    assert_eq!(errors(&recorder.read(), "reconciler"), 1);
+    assert_eq!(worker_errors(&recorder.read(), "reconciler"), 1);
     db.exec(&rename("incoming", "_away", "")).await;
 
     // The vacuum, as the outbox runs it: two partitions fail to drain in one
@@ -1831,15 +1845,15 @@ async fn absorbed_worker_errors(db: TestDb) {
     let vacuuming = tokio::spawn(worker.run());
     poke.notify_one();
     recorder
-        .wait_for(Duration::from_secs(10), |s| errors(s, "vacuum") >= 2)
+        .wait_for(Duration::from_secs(10), |s| worker_errors(s, "vacuum") >= 2)
         .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let s = recorder.read();
-    assert_eq!(errors(&s, "vacuum"), 2, "one pass, two partitions");
+    assert_eq!(worker_errors(&s, "vacuum"), 2, "one pass, two partitions");
     db.exec(&rename("processor", "_away", "")).await;
 
     for worker in ["processor", "sampler", "notifier"] {
-        assert_eq!(errors(&s, worker), 0, "{worker}");
+        assert_eq!(worker_errors(&s, worker), 0, "{worker}");
     }
     cancel.cancel();
     vacuuming.await.unwrap();
@@ -1864,9 +1878,6 @@ async fn failing_workers_are_counted(db: TestDb) {
     handle.first_reconcile_pass().await;
     let outbox = handle.outbox();
     let conn = db.db.conn().unwrap();
-    let errors = |s: &Snapshot, worker: &str| {
-        s.count(WORKER_ERRORS, &[("outbox", PREFIX), ("worker", worker)])
-    };
     let away =
         |table: &str| format!("ALTER TABLE {PREFIX}_{table} RENAME TO {PREFIX}_{table}_away");
 
@@ -1875,16 +1886,16 @@ async fn failing_workers_are_counted(db: TestDb) {
     // retry reporter only while somebody follows the retry states.
     let mut waiting = outbox.subscribe("t-1").unwrap();
     let s = recorder
-        .wait_for(WITHIN, |s| errors(s, "notifier") >= 1)
+        .wait_for(WITHIN, |s| worker_errors(s, "notifier") >= 1)
         .await;
     assert_eq!(
-        errors(&s, "retry_reporter"),
+        worker_errors(&s, "retry_reporter"),
         0,
         "nobody follows the retries"
     );
     let following = tokio::spawn(async move { waiting.next().await });
     recorder
-        .wait_for(WITHIN, |s| errors(s, "retry_reporter") >= 1)
+        .wait_for(WITHIN, |s| worker_errors(s, "retry_reporter") >= 1)
         .await;
 
     // The vacuum nudges the trace sweeper when it has deleted a message.
@@ -1895,19 +1906,1175 @@ async fn failing_workers_are_counted(db: TestDb) {
         .fire();
     let s = recorder
         .wait_for(WITHIN, |s| {
-            errors(s, "trace_sweeper") >= 1 && s.count(VACUUMED, &[("outbox", PREFIX)]) >= 1
+            worker_errors(s, "trace_sweeper") >= 1 && s.count(VACUUMED, &[("outbox", PREFIX)]) >= 1
         })
         .await;
     assert_eq!(s.count(VACUUMED, &[("outbox", PREFIX)]), 1, "one message");
-    assert_eq!(errors(&s, "processor"), 0);
+    assert_eq!(worker_errors(&s, "processor"), 0);
 
     db.exec(&away("processor")).await;
     recorder
-        .wait_for(WITHIN, |s| errors(s, "processor") >= 1)
+        .wait_for(WITHIN, |s| worker_errors(s, "processor") >= 1)
         .await;
 
     following.abort();
     handle.stop().await;
+}
+
+/// The handler kinds a queue registers, one check each.
+#[derive(Debug, Clone, Copy)]
+enum HandlerKind {
+    BatchTransactional,
+    TransactionalMessage,
+    LeasedBatch,
+    LeasedMessage,
+}
+
+/// A per-message handler that passes every payload on, for the leased and the
+/// transactional registration. The test holds the receiver until it has
+/// stopped the outbox, so a send does not fail.
+struct Forward(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl LeasedMessageHandler for Forward {
+    async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
+        self.0.send(msg.payload.clone()).unwrap();
+        MessageResult::Ok
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionalMessageHandler for Forward {
+    async fn handle(&self, _txn: &DatabaseExecutor<'_>, msg: &OutboxMessage) -> HandlerResult {
+        self.0.send(msg.payload.clone()).unwrap();
+        HandlerResult::Success
+    }
+}
+
+/// The batch counterpart of [`Forward`].
+struct ForwardBatch(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl LeasedHandler for ForwardBatch {
+    async fn handle(&self, batch: &mut Batch<'_>) -> HandlerResult {
+        while let Some(payload) = batch.next_msg().map(|msg| msg.payload.clone()) {
+            self.0.send(payload).unwrap();
+            batch.ack();
+        }
+        HandlerResult::Success
+    }
+}
+
+#[async_trait::async_trait]
+impl TransactionalHandler for ForwardBatch {
+    async fn handle(&self, _txn: &DatabaseExecutor<'_>, msgs: &[OutboxMessage]) -> HandlerResult {
+        for msg in msgs {
+            self.0.send(msg.payload.clone()).unwrap();
+        }
+        HandlerResult::Success
+    }
+}
+
+/// The failure count of `worker` in a snapshot.
+fn worker_errors(s: &Snapshot, worker: &str) -> u64 {
+    s.count(WORKER_ERRORS, &[("outbox", PREFIX), ("worker", worker)])
+}
+
+/// A processor pass that fails runs again after its backoff, with no new
+/// message and no idle poll, and delivers the message once the table is back.
+///
+/// One message is enqueued, the message body table is renamed away, and only
+/// then is the sequencer woken. Every kind fails where it reads the body,
+/// inside the transaction that read the partition's state or took its lease,
+/// so a failed pass holds no lease. A processor that waits for a wake after a
+/// failure runs at most two failed passes here: one for the sequencer's
+/// notification of the new message, one for the start signal if it was not
+/// used yet. Its idle poll is an hour away. So the wait asks for three.
+async fn a_failed_processor_pass_is_retried(db: TestDb, kind: HandlerKind) {
+    let recorder = Recorder::new();
+    let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    let queue = Outbox::builder(db.db.clone())
+        .meter_provider(recorder.provider())
+        .gauge_interval(Duration::ZERO)
+        .processor_tuning(processor_tuning().idle_interval(Duration::from_hours(1)))
+        .queue("r", Partitions::of(1));
+    let builder = match kind {
+        HandlerKind::BatchTransactional => queue.batch_transactional(ForwardBatch(delivered)),
+        HandlerKind::TransactionalMessage => queue.transactional(Forward(delivered)),
+        HandlerKind::LeasedBatch => queue.leased(ForwardBatch(delivered)).done(),
+        HandlerKind::LeasedMessage => queue.leased(Forward(delivered)).done(),
+    };
+    let handle = builder.start().await.unwrap();
+    handle.first_reconcile_pass().await;
+    let conn = db.db.conn().unwrap();
+
+    let wake = handle
+        .outbox()
+        .enqueue(&conn, record("r", 0, "only"))
+        .await
+        .unwrap();
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_body RENAME TO {PREFIX}_body_away"
+    ))
+    .await;
+    wake.fire();
+    recorder
+        .wait_for(BOUND, |s| worker_errors(s, "processor") >= 3)
+        .await;
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_body_away RENAME TO {PREFIX}_body"
+    ))
+    .await;
+
+    let first = tokio::time::timeout(BOUND, deliveries.recv())
+        .await
+        .expect("the message is delivered once the table is back");
+    assert_eq!(first, Some(b"only".to_vec()));
+    // Stopped, so no pass is left to deliver the message a second time.
+    handle.stop().await;
+    let second = deliveries.try_recv();
+    assert!(
+        matches!(
+            second,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty
+                | tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ),
+        "{second:?}"
+    );
+}
+
+/// A notifier pass that fails runs again after its backoff, with no new
+/// subscription.
+///
+/// The trace table is renamed away after start, then a subscription is taken.
+/// A notifier that waits for a wake after a failure runs at most two failed
+/// passes here: one for the subscription, one for the start signal if it was
+/// not used yet. It has no timer. So the wait asks for three. The subscription
+/// is held to the end: with nobody waiting the notifier reads nothing.
+async fn a_failed_notifier_pass_is_retried(db: TestDb) {
+    let recorder = Recorder::new();
+    let handle = Outbox::builder(db.db.clone())
+        .meter_provider(recorder.provider())
+        .gauge_interval(Duration::ZERO)
+        .queue("n", Partitions::of(1))
+        .leased(Handler(Script::new(&db.db)))
+        .start()
+        .await
+        .unwrap();
+    handle.first_reconcile_pass().await;
+
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_trace RENAME TO {PREFIX}_trace_away"
+    ))
+    .await;
+    let waiting = handle.outbox().subscribe("t-1").unwrap();
+    recorder
+        .wait_for(BOUND, |s| worker_errors(s, "notifier") >= 3)
+        .await;
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_trace_away RENAME TO {PREFIX}_trace"
+    ))
+    .await;
+
+    drop(waiting);
+    handle.stop().await;
+}
+
+/// A trace sweeper pass that fails runs again after its backoff, with no
+/// further nudge from the vacuum.
+///
+/// The trace table is renamed away after start, then one untraced message is
+/// enqueued and delivered; its ack does not read the trace table. The vacuum
+/// deletes it and nudges the sweeper once. A sweeper that waits for a wake
+/// after a failure runs at most two failed passes here: one for that nudge,
+/// one for the start signal if it was not used yet. Its own timer is five
+/// minutes away. So the wait asks for three.
+async fn a_failed_trace_sweeper_pass_is_retried(db: TestDb) {
+    let recorder = Recorder::new();
+    let handle = Outbox::builder(db.db.clone())
+        .meter_provider(recorder.provider())
+        .gauge_interval(Duration::ZERO)
+        .vacuum_tuning(WorkerTuning::vacuum().idle_interval(Duration::from_millis(100)))
+        .queue("s", Partitions::of(1))
+        .leased(Handler(Script::new(&db.db)))
+        .start()
+        .await
+        .unwrap();
+    handle.first_reconcile_pass().await;
+    let conn = db.db.conn().unwrap();
+
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_trace RENAME TO {PREFIX}_trace_away"
+    ))
+    .await;
+    handle
+        .outbox()
+        .enqueue(&conn, record("s", 0, "ok"))
+        .await
+        .unwrap()
+        .fire();
+    recorder
+        .wait_for(BOUND, |s| worker_errors(s, "trace_sweeper") >= 3)
+        .await;
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_trace_away RENAME TO {PREFIX}_trace"
+    ))
+    .await;
+
+    handle.stop().await;
+}
+
+/// A vacuum pass that fails runs again after its backoff, with no idle poll,
+/// and deletes the handled message once the table is back.
+///
+/// The table that the vacuum reads first is renamed away before the start, so
+/// the pass that the start signal wakes fails. Nothing else wakes the vacuum:
+/// its idle poll is an hour away. A vacuum that waits for a wake after a
+/// failure runs one failed pass here. The wait asks for three, so a retry
+/// that fails is retried too. The first waits, about 0.5, 1 and 2 s, are far
+/// below [`BOUND`].
+///
+/// The outbox starts without a queue, because registering one writes to the
+/// renamed table. The partition is registered before.
+async fn a_failed_vacuum_pass_is_retried(db: TestDb) {
+    let recorder = Recorder::new();
+    let registered = sampled_outbox(&db, &recorder, &[("v", 1)]).await;
+    let [partition] = registered.partition_ids_for_queue("v")[..] else {
+        panic!("one partition");
+    };
+    db.outgoing(partition, 1, 0, 0).await;
+    db.exec(&format!(
+        "UPDATE {PREFIX}_processor SET processed_seq = 1 WHERE partition_id = {partition}"
+    ))
+    .await;
+    db.exec(&format!(
+        "UPDATE {PREFIX}_vacuum_counter SET counter = 1 WHERE partition_id = {partition}"
+    ))
+    .await;
+    rename_table(&db, "vacuum_counter", "vacuum_counter_away").await;
+
+    let handle = Outbox::builder(db.db.clone())
+        .meter_provider(recorder.provider())
+        .gauge_interval(Duration::ZERO)
+        .vacuum_tuning(WorkerTuning::vacuum().idle_interval(Duration::from_hours(1)))
+        .start()
+        .await
+        .unwrap();
+    recorder
+        .wait_for(BOUND, |s| worker_errors(s, "vacuum") >= 3)
+        .await;
+    rename_table(&db, "vacuum_counter_away", "vacuum_counter").await;
+
+    let s = recorder
+        .wait_for(BOUND, |s| s.count(VACUUMED, &[("outbox", PREFIX)]) >= 1)
+        .await;
+    assert_eq!(s.count(VACUUMED, &[("outbox", PREFIX)]), 1, "one message");
+    handle.stop().await;
+}
+
+/// One handler call.
+#[derive(Debug)]
+struct Call {
+    /// The label of the handler.
+    label: &'static str,
+    payload: Vec<u8>,
+    /// The failed deliveries of the message before this one.
+    attempts: i16,
+    /// When the call began.
+    at: Instant,
+}
+
+/// Records every call and answers `Retry` to its first `retries` calls, then
+/// `Ok`.
+struct RetryFirst {
+    label: &'static str,
+    retries: AtomicU64,
+    calls: tokio::sync::mpsc::UnboundedSender<Call>,
+}
+
+#[async_trait::async_trait]
+impl LeasedMessageHandler for RetryFirst {
+    async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
+        self.calls
+            .send(Call {
+                label: self.label,
+                payload: msg.payload.clone(),
+                attempts: msg.attempts,
+                at: Instant::now(),
+            })
+            .unwrap();
+        let retry = self
+            .retries
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if retry {
+            MessageResult::Retry
+        } else {
+            MessageResult::Ok
+        }
+    }
+}
+
+/// Records every call as [`RetryFirst`] does, and panics in the first one.
+struct PanicFirst {
+    recording: RetryFirst,
+    panicked: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl LeasedMessageHandler for PanicFirst {
+    async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
+        let result = LeasedMessageHandler::handle(&self.recording, msg).await;
+        assert!(
+            self.panicked.swap(true, Ordering::SeqCst),
+            "the first call panics"
+        );
+        result
+    }
+}
+
+/// The calls of the [`RetryFirst`] handlers of one test, in order. A wait of
+/// the processor starts after the call that asked for it began, so the gap
+/// between two calls is never shorter than the wait between them.
+struct Calls {
+    sender: tokio::sync::mpsc::UnboundedSender<Call>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Call>,
+    seen: Vec<Call>,
+}
+
+impl Calls {
+    fn new() -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            sender,
+            receiver,
+            seen: Vec::new(),
+        }
+    }
+
+    fn handler(&self, label: &'static str, retries: u64) -> RetryFirst {
+        RetryFirst {
+            label,
+            retries: AtomicU64::new(retries),
+            calls: self.sender.clone(),
+        }
+    }
+
+    /// Waits until the handlers have been called `count` times.
+    async fn wait_for(&mut self, count: usize) {
+        while self.seen.len() < count {
+            let call = tokio::time::timeout(BOUND, self.receiver.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no call after {:?}", self.seen))
+                .unwrap();
+            self.seen.push(call);
+        }
+    }
+
+    /// The label and payload of every call so far.
+    fn all(&mut self) -> Vec<(&str, &str)> {
+        while let Ok(call) = self.receiver.try_recv() {
+            self.seen.push(call);
+        }
+        self.seen
+            .iter()
+            .map(|call| (call.label, std::str::from_utf8(&call.payload).unwrap()))
+            .collect()
+    }
+
+    /// The time between two calls, counted from 1.
+    fn gap(&self, from: usize, to: usize) -> Duration {
+        self.seen[to - 1].at - self.seen[from - 1].at
+    }
+}
+
+/// An outbox over the one partition of queue `r`, past its first reconcile
+/// pass.
+async fn start_retry_first(db: &TestDb, tuning: WorkerTuning, handler: RetryFirst) -> OutboxHandle {
+    let handle = Outbox::builder(db.db.clone())
+        .processor_tuning(tuning)
+        .sequencer_tuning(sequencer_tuning())
+        .queue("r", Partitions::of(1))
+        .leased(handler)
+        .done()
+        .start()
+        .await
+        .unwrap();
+    handle.first_reconcile_pass().await;
+    handle
+}
+
+async fn publish(db: &TestDb, handle: &OutboxHandle, payload: &str) {
+    let conn = db.db.conn().unwrap();
+    handle
+        .outbox()
+        .enqueue(&conn, record("r", 0, payload))
+        .await
+        .unwrap()
+        .fire();
+}
+
+/// A message published while its partition waits out a handler `Retry` does
+/// not call the handler: the retried message is called again after the whole
+/// wait, and the new one after it.
+async fn a_publish_during_a_retry_wait(db: TestDb) {
+    let wait = Duration::from_secs(2);
+    let mut calls = Calls::new();
+    let tuning = processor_tuning()
+        .retry_base(wait)
+        .retry_max(wait)
+        .idle_interval(Duration::from_hours(1));
+    let handle = start_retry_first(&db, tuning, calls.handler("one", 1)).await;
+
+    publish(&db, &handle, "a").await;
+    calls.wait_for(1).await;
+    publish(&db, &handle, "b").await;
+    calls.wait_for(3).await;
+    handle.stop().await;
+
+    assert_eq!(calls.all(), [("one", "a"), ("one", "a"), ("one", "b")]);
+    assert!(calls.gap(1, 2) >= wait, "{:?}", calls.gap(1, 2));
+}
+
+/// The idle poll ticks all through the wait after a handler `Retry` and does
+/// not end it.
+#[cfg(feature = "sqlite")]
+async fn an_idle_poll_during_a_retry_wait(db: TestDb) {
+    let wait = Duration::from_secs(2);
+    let mut calls = Calls::new();
+    let tuning = processor_tuning()
+        .retry_base(wait)
+        .retry_max(wait)
+        .idle_interval(Duration::from_millis(10));
+    let handle = start_retry_first(&db, tuning, calls.handler("one", 1)).await;
+
+    publish(&db, &handle, "a").await;
+    calls.wait_for(2).await;
+    handle.stop().await;
+
+    assert_eq!(calls.all(), [("one", "a"), ("one", "a")]);
+    assert!(calls.gap(1, 2) >= wait, "{:?}", calls.gap(1, 2));
+}
+
+/// Waits until the only partition's processor row meets `condition`.
+async fn wait_for_processor_row(db: &TestDb, condition: &str) {
+    let sql = format!("SELECT COUNT(*) FROM {PREFIX}_processor WHERE {condition}");
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let row = db
+            .db
+            .sea_internal()
+            .query_one_raw(Statement::from_string(db.backend(), sql.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        if row.try_get_by_index::<i64>(0).unwrap() == 1 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never {condition}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A pass that another holder's lease turns away is no answer of the handler:
+/// the next `Retry` waits the next step of the curve, not the first one.
+///
+/// The waits are 1, 2 and 4 s. Another holder takes the lease 100 ms into the
+/// second one, after two idle polls, and keeps it for 3 s. So the pass due at
+/// 2 s is refused, and the third call comes with an idle poll after the lease
+/// is free.
+#[cfg(feature = "sqlite")]
+async fn a_refused_lease_during_a_retry_streak(db: TestDb) {
+    let held = Duration::from_secs(3);
+    let mut calls = Calls::new();
+    let tuning = processor_tuning()
+        .retry_base(Duration::from_secs(1))
+        .retry_max(Duration::from_secs(10))
+        .idle_interval(Duration::from_millis(50));
+    let handle = start_retry_first(&db, tuning, calls.handler("one", 3)).await;
+
+    publish(&db, &handle, "a").await;
+    calls.wait_for(2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The processor frees its lease when it stores the `Retry`.
+    wait_for_processor_row(&db, "locked_by IS NULL").await;
+    db.exec(&format!(
+        "UPDATE {PREFIX}_processor \
+         SET locked_by = 'thief', locked_until = datetime('now', '+1 hour')"
+    ))
+    .await;
+    tokio::time::sleep(held).await;
+    db.exec(&format!(
+        "UPDATE {PREFIX}_processor SET locked_by = NULL, locked_until = NULL"
+    ))
+    .await;
+    calls.wait_for(4).await;
+    handle.stop().await;
+
+    assert_eq!(
+        calls.all(),
+        [("one", "a"), ("one", "a"), ("one", "a"), ("one", "a")]
+    );
+    assert!(calls.gap(2, 3) >= held, "{:?}", calls.gap(2, 3));
+    assert!(
+        calls.gap(3, 4) >= Duration::from_secs(4),
+        "{:?}",
+        calls.gap(3, 4)
+    );
+}
+
+/// A message waits out the handler `Retry` of the one before it, even when
+/// another instance has delivered that one and nothing blocks the partition
+/// any more. This is a known cost, not a goal: the instance that waits does
+/// not learn of the delivery. `retry_max` bounds the wait.
+///
+/// `b` is published only after the other instance has acked `a`, so that
+/// instance does not see it: its one pass is the start signal's, and its idle
+/// poll is an hour away.
+#[cfg(feature = "sqlite")]
+async fn a_publish_after_a_peer_delivered_the_head(db: TestDb) {
+    let wait = Duration::from_secs(5);
+    let mut calls = Calls::new();
+    let tuning = processor_tuning()
+        .retry_base(wait)
+        .retry_max(wait)
+        .idle_interval(Duration::from_hours(1));
+    let one = start_retry_first(&db, tuning.clone(), calls.handler("one", 1)).await;
+
+    publish(&db, &one, "a").await;
+    calls.wait_for(1).await;
+    // The other instance's only pass must find the lease free.
+    wait_for_processor_row(&db, "locked_by IS NULL").await;
+    let two = start_retry_first(&db, tuning, calls.handler("two", 0)).await;
+    wait_for_processor_row(&db, "processed_seq > 0").await;
+    publish(&db, &one, "b").await;
+    calls.wait_for(3).await;
+    one.stop().await;
+    two.stop().await;
+
+    assert_eq!(calls.all(), [("one", "a"), ("two", "a"), ("one", "b")]);
+    assert!(calls.gap(1, 3) >= wait, "{:?}", calls.gap(1, 3));
+}
+
+/// The lease of the tests that wait for one to end.
+const SHORT_LEASE: LeaseConfig = LeaseConfig {
+    duration: Duration::from_secs(3),
+    headroom: Duration::from_secs(1),
+};
+
+/// An outbox over the one partition of queue `r`, leased for [`SHORT_LEASE`],
+/// past its first reconcile pass.
+async fn start_short_lease(
+    db: &TestDb,
+    recorder: &Recorder,
+    idle_interval: Duration,
+    handler: impl LeasedMessageHandler + 'static,
+) -> OutboxHandle {
+    let handle = Outbox::builder(db.db.clone())
+        .meter_provider(recorder.provider())
+        .gauge_interval(Duration::ZERO)
+        .processor_tuning(WorkerTuning::processor_default().idle_interval(idle_interval))
+        .sequencer_tuning(sequencer_tuning())
+        .queue("r", Partitions::of(1))
+        .leased(handler)
+        .lease(SHORT_LEASE)
+        .done()
+        .start()
+        .await
+        .unwrap();
+    handle.first_reconcile_pass().await;
+    handle
+}
+
+async fn rename_table(db: &TestDb, from: &str, to: &str) {
+    db.exec(&format!(
+        "ALTER TABLE {PREFIX}_{from} RENAME TO {PREFIX}_{to}"
+    ))
+    .await;
+}
+
+/// Makes every ack that moves the cursor fail and roll back: its transaction
+/// then counts the message for the vacuum, in the table renamed away here.
+/// Taking the lease, reading and handling do not need that table.
+async fn break_acks(db: &TestDb) {
+    rename_table(db, "vacuum_counter", "vacuum_counter_away").await;
+}
+
+async fn mend_acks(db: &TestDb) {
+    rename_table(db, "vacuum_counter_away", "vacuum_counter").await;
+}
+
+/// A leased pass whose ack fails keeps its lease. The message is handled again
+/// once that lease has ended, with no new message and no idle poll.
+async fn an_ack_that_fails_once(db: TestDb) {
+    let recorder = Recorder::new();
+    let mut calls = Calls::new();
+    let handle = start_short_lease(
+        &db,
+        &recorder,
+        Duration::from_hours(1),
+        calls.handler("one", 0),
+    )
+    .await;
+
+    break_acks(&db).await;
+    publish(&db, &handle, "a").await;
+    recorder
+        .wait_for(BOUND, |s| worker_errors(s, "processor") >= 1)
+        .await;
+    assert_eq!(calls.all(), [("one", "a")]);
+    wait_for_processor_row(&db, "processed_seq = 0 AND locked_by IS NOT NULL").await;
+    mend_acks(&db).await;
+    calls.wait_for(2).await;
+    wait_for_processor_row(&db, "processed_seq > 0").await;
+    handle.stop().await;
+
+    assert_eq!(calls.all(), [("one", "a"), ("one", "a")]);
+    assert!(
+        calls.gap(1, 2) >= SHORT_LEASE.duration,
+        "{:?}",
+        calls.gap(1, 2)
+    );
+}
+
+/// While every ack fails, neither the idle poll nor a new message brings a
+/// second handler call within one lease, and each failed ack uses up one
+/// attempt.
+///
+/// The first message heads every batch, because the cursor never moves, so its
+/// calls are the passes.
+async fn acks_that_keep_failing(db: TestDb) {
+    let recorder = Recorder::new();
+    let mut calls = Calls::new();
+    let handle = start_short_lease(
+        &db,
+        &recorder,
+        Duration::from_millis(100),
+        calls.handler("one", 0),
+    )
+    .await;
+
+    break_acks(&db).await;
+    publish(&db, &handle, "first").await;
+    let end = Instant::now() + Duration::from_secs(16);
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        publish(&db, &handle, "later").await;
+    }
+    handle.stop().await;
+
+    // Moves the calls not read yet into `seen`.
+    calls.all();
+    let passes: Vec<&Call> = calls
+        .seen
+        .iter()
+        .filter(|call| call.payload == b"first")
+        .collect();
+    assert!((2..=4).contains(&passes.len()), "{passes:?}");
+    for (attempts, pass) in (0..).zip(&passes) {
+        assert_eq!(pass.attempts, attempts, "{passes:?}");
+    }
+    for pair in passes.windows(2) {
+        let gap = pair[1].at - pair[0].at;
+        assert!(gap >= SHORT_LEASE.duration, "{gap:?}: {passes:?}");
+    }
+}
+
+/// A handler that panics leaves the lease held, as a failed ack does. The
+/// message is handled again once that lease has ended, with no new message and
+/// no idle poll.
+async fn a_handler_that_panics_once(db: TestDb) {
+    let recorder = Recorder::new();
+    let mut calls = Calls::new();
+    let handler = PanicFirst {
+        recording: calls.handler("one", 0),
+        panicked: AtomicBool::new(false),
+    };
+    let handle = start_short_lease(&db, &recorder, Duration::from_hours(1), handler).await;
+
+    publish(&db, &handle, "a").await;
+    calls.wait_for(2).await;
+    wait_for_processor_row(&db, "processed_seq > 0").await;
+    handle.stop().await;
+
+    assert_eq!(calls.all(), [("one", "a"), ("one", "a")]);
+    assert!(
+        calls.gap(1, 2) >= SHORT_LEASE.duration,
+        "{:?}",
+        calls.gap(1, 2)
+    );
+}
+
+/// The one partition of queue `r`, each of its passes made by the test: no
+/// outbox runs.
+struct Bench {
+    db: TestDb,
+    outbox: Arc<Outbox>,
+    partition_id: i64,
+    cancel: CancellationToken,
+}
+
+impl Bench {
+    async fn new(db: TestDb) -> Self {
+        let outbox = sampled_outbox(&db, &Recorder::new(), &[("r", 1)]).await;
+        let [partition_id] = outbox.partition_ids_for_queue("r")[..] else {
+            panic!("one partition");
+        };
+        Self {
+            db,
+            outbox,
+            partition_id,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Enqueues and sequences a message.
+    async fn publish(&self, payload: &str) {
+        let conn = self.db.db.conn().unwrap();
+        self.outbox
+            .enqueue(&conn, record("r", 0, payload))
+            .await
+            .unwrap()
+            .discard();
+        let prioritizer = Arc::new(SharedPrioritizer::new());
+        prioritizer.push_dirty(self.partition_id);
+        let sequenced = Sequencer::new(
+            OutboxConfig::default().sequencer,
+            Arc::clone(&self.outbox),
+            self.db.db.clone(),
+            prioritizer,
+        )
+        .execute(&self.cancel)
+        .await
+        .unwrap();
+        assert_eq!(
+            *sequenced.payload(),
+            SequencerReport {
+                partition_id: self.partition_id,
+                rows_claimed: 1,
+            }
+        );
+    }
+
+    async fn pass(&self, strategy: &mut LeasedStrategy) -> Result<PassOutcome, OutboxError> {
+        let ctx = ProcessContext {
+            db: &self.db.db,
+            store: OutboxStore::new(self.outbox.statements()),
+            partition_id: self.partition_id,
+            trace_mailbox: &self.outbox.trace_mailbox(),
+            cancel: &self.cancel,
+            stop_grace: Duration::from_secs(1),
+            metrics: &self
+                .outbox
+                .metrics()
+                .partition_or_unregistered(self.partition_id),
+        };
+        strategy.process(&ctx, 1).await
+    }
+
+    /// Writes a lease of `holder` that ends in `secs` seconds.
+    async fn hold_lease(&self, holder: &str, secs: u32) {
+        self.db
+            .exec(&format!(
+                "UPDATE {PREFIX}_processor SET locked_by = '{holder}', locked_until = {}",
+                self.db.ahead(secs)
+            ))
+            .await;
+    }
+
+    async fn free_lease(&self) {
+        self.db
+            .exec(&format!(
+                "UPDATE {PREFIX}_processor SET locked_by = NULL, locked_until = NULL"
+            ))
+            .await;
+    }
+}
+
+fn leased(
+    worker_id: &str,
+    lease: LeaseConfig,
+    handler: impl LeasedHandler + 'static,
+) -> LeasedStrategy {
+    LeasedStrategy::new(Arc::new(handler), worker_id.to_owned(), lease)
+}
+
+/// The outcome of a pass over one message whose result is stored.
+fn processed(handler_result: HandlerResult, processed: u32) -> PassOutcome {
+    PassOutcome::Processed(ProcessResult {
+        count: 1,
+        handler_result,
+        processed_count: Some(processed),
+    })
+}
+
+/// A failed ack keeps the partition from other workers no longer than the
+/// lease: a peer takes it then, and the worker whose ack failed finds nothing
+/// left. Once its own lease has surely ended, that worker does not wait out a
+/// refusal any more: the lease in its way is a peer's.
+async fn a_peer_after_a_failed_ack(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", SHORT_LEASE, calls.handler("one", 0));
+    let mut two = leased("two", SHORT_LEASE, calls.handler("two", 0));
+    bench.publish("a").await;
+
+    break_acks(&bench.db).await;
+    // Before the pass, so that a slow pass can only lengthen the wait.
+    let started = Instant::now();
+    let error = bench.pass(&mut one).await.unwrap_err();
+    let failed = Instant::now();
+    assert!(matches!(error, OutboxError::Database(_)), "{error:?}");
+    mend_acks(&bench.db).await;
+    let taken = tokio::time::timeout(BOUND, async {
+        loop {
+            match bench.pass(&mut two).await.unwrap() {
+                PassOutcome::NothingToDo => tokio::time::sleep(Duration::from_millis(100)).await,
+                outcome => break outcome,
+            }
+        }
+    })
+    .await
+    .expect("the lease of the failed pass ends");
+    let waited = started.elapsed();
+
+    assert_eq!(taken, processed(HandlerResult::Success, 1));
+    assert!(waited >= Duration::from_secs(2), "{waited:?}");
+    assert_eq!(calls.all(), [("one", "a"), ("two", "a")]);
+
+    bench.hold_lease("peer", 3600).await;
+    // The 3 s lease and the 2 s a worker adds to it, counted from before `failed`.
+    tokio::time::sleep(Duration::from_secs(5).saturating_sub(failed.elapsed())).await;
+    let refused = bench.pass(&mut one).await.unwrap();
+    bench.free_lease().await;
+    assert_eq!(refused, PassOutcome::NothingToDo);
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    assert_eq!(calls.all(), [("one", "a"), ("two", "a")]);
+}
+
+/// A worker whose acquire was committed, but answered with an error, waits for
+/// that lease to end and then handles the message.
+///
+/// Nothing here can lose the answer of a commit, so a commit that fails stands
+/// in for it: a trigger breaks a deferred foreign key, which `SQLite` checks
+/// only at `COMMIT`. The test then writes the row that a commit with a lost
+/// answer leaves. That row expires after 3 s, before the 6 s lease the worker
+/// counts with, so the row outlives the wait only if the run stalls for more
+/// than 4 s in between.
+#[cfg(feature = "sqlite")]
+async fn an_acquire_with_a_lost_answer(db: TestDb) {
+    let lease = LeaseConfig {
+        duration: Duration::from_secs(6),
+        headroom: Duration::from_secs(1),
+    };
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", lease, calls.handler("one", 0));
+    bench.publish("a").await;
+
+    for sql in FK_PROBE {
+        bench.db.exec(sql).await;
+    }
+    bench
+        .db
+        .exec(&format!(
+            "CREATE TRIGGER {PREFIX}_commit_fails AFTER UPDATE ON {PREFIX}_processor \
+             BEGIN INSERT INTO commit_child (parent_id) VALUES (999); END"
+        ))
+        .await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("FOREIGN KEY constraint failed"),
+        "{error:?}"
+    );
+    bench
+        .db
+        .exec(&format!("DROP TRIGGER {PREFIX}_commit_fails"))
+        .await;
+    bench.hold_lease("one", 3).await;
+
+    let refused = bench.pass(&mut one).await.unwrap();
+    let PassOutcome::OwnLeaseHeld(left) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        left > Duration::ZERO && left <= Duration::from_secs(8),
+        "{left:?}"
+    );
+    tokio::time::sleep(left).await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        processed(HandlerResult::Success, 1)
+    );
+    assert_eq!(calls.all(), [("one", "a")]);
+}
+
+/// A pass whose read fails after the acquire holds no lease: the acquire is
+/// rolled back. A peer's lease found by the next pass is not taken for this
+/// worker's own, also when an earlier failed ack had left one to remember.
+async fn a_read_that_fails_after_the_acquire(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+    bench.publish("a").await;
+
+    rename_table(&bench.db, "body", "body_away").await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(matches!(error, OutboxError::Database(_)), "{error:?}");
+    bench.hold_lease("peer", 3600).await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    bench.free_lease().await;
+    rename_table(&bench.db, "body_away", "body").await;
+
+    // A failed ack leaves a lease to remember. It is freed here, which stands
+    // in for its end.
+    break_acks(&bench.db).await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(matches!(error, OutboxError::Database(_)), "{error:?}");
+    mend_acks(&bench.db).await;
+    bench.free_lease().await;
+    rename_table(&bench.db, "body", "body_away").await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(matches!(error, OutboxError::Database(_)), "{error:?}");
+    bench.hold_lease("peer", 3600).await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    bench.free_lease().await;
+    rename_table(&bench.db, "body_away", "body").await;
+
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        processed(HandlerResult::Success, 1)
+    );
+    assert_eq!(calls.all(), [("one", "a"), ("one", "a")]);
+}
+
+/// A lease another worker holds is not waited out: the pass has nothing to do,
+/// whether this worker never held the partition or gave its own lease back or
+/// lost it before.
+async fn a_lease_of_a_peer(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let script = Script::new(&bench.db.db);
+    let worker = || leased("one", SHORT_LEASE, Handler(Arc::clone(&script)));
+
+    bench.hold_lease("peer", 3600).await;
+    let fresh = bench.pass(&mut worker()).await.unwrap();
+    bench.free_lease().await;
+    assert_eq!(fresh, PassOutcome::NothingToDo);
+
+    // How the worker's own pass ended, and what the next one came to with the
+    // peer's lease in place.
+    let mut seen = Vec::new();
+    for payload in [
+        None,
+        Some("ok"),
+        Some("reject"),
+        Some("steal"),
+        Some("retry"),
+    ] {
+        if let Some(payload) = payload {
+            bench.publish(payload).await;
+        }
+        let mut one = worker();
+        let own = bench.pass(&mut one).await.unwrap();
+        bench.hold_lease("peer", 3600).await;
+        let refused = bench.pass(&mut one).await.unwrap();
+        bench.free_lease().await;
+        // The stolen message is still the head; it must go before the next one.
+        if payload == Some("steal") {
+            assert_eq!(
+                bench.pass(&mut one).await.unwrap(),
+                processed(HandlerResult::Success, 1)
+            );
+        }
+        seen.push((payload, own, refused));
+    }
+    assert_eq!(
+        seen,
+        [
+            (None, PassOutcome::NothingToDo, PassOutcome::NothingToDo),
+            (
+                Some("ok"),
+                processed(HandlerResult::Success, 1),
+                PassOutcome::NothingToDo
+            ),
+            (
+                Some("reject"),
+                processed(HandlerResult::Success, 1),
+                PassOutcome::NothingToDo
+            ),
+            (
+                Some("steal"),
+                PassOutcome::NothingToDo,
+                PassOutcome::NothingToDo
+            ),
+            (
+                Some("retry"),
+                processed(
+                    HandlerResult::Retry {
+                        reason: "message handler returned Retry".to_owned(),
+                    },
+                    0
+                ),
+                PassOutcome::NothingToDo
+            ),
+        ]
+    );
+}
+
+/// Answers `Ok` to the second delivery of a message and `Retry` to the others.
+#[cfg(feature = "sqlite")]
+struct OkSecond;
+
+#[cfg(feature = "sqlite")]
+#[async_trait::async_trait]
+impl LeasedMessageHandler for OkSecond {
+    async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
+        if msg.attempts == 1 {
+            MessageResult::Ok
+        } else {
+            MessageResult::Retry
+        }
+    }
+}
+
+/// The processor answers a pass refused by its own lease with `Backoff`, the
+/// one wait no wake ends, and that pass leaves the handler's `Retry` streak
+/// alone: the `Retry` before it waits 1 s, the one after it 2 s.
+#[cfg(feature = "sqlite")]
+async fn a_processor_refused_by_its_own_lease(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let partition_id = bench.partition_id;
+    let mut processor = PartitionProcessor::new(
+        leased("one", SHORT_LEASE, OkSecond),
+        partition_id,
+        WorkerTuning::processor_default().retry_base(Duration::from_secs(1)),
+        bench.db.db.clone(),
+        &bench.outbox,
+    );
+    let retried = ProcessorReport {
+        partition_id,
+        messages_processed: 1,
+        handler_result: HandlerResult::Retry {
+            reason: "message handler returned Retry".to_owned(),
+        },
+    };
+    bench.publish("a").await;
+
+    assert_eq!(
+        processor.execute(&bench.cancel).await.unwrap(),
+        Directive::Backoff(Duration::from_secs(1), retried.clone())
+    );
+    break_acks(&bench.db).await;
+    let error = processor.execute(&bench.cancel).await.unwrap_err();
+    assert!(matches!(error, OutboxError::Database(_)), "{error:?}");
+    mend_acks(&bench.db).await;
+
+    let refused = processor.execute(&bench.cancel).await.unwrap();
+    let Directive::Backoff(left, report) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        left > Duration::ZERO && left <= Duration::from_secs(5),
+        "{left:?}"
+    );
+    assert_eq!(
+        report,
+        ProcessorReport {
+            partition_id,
+            messages_processed: 0,
+            handler_result: HandlerResult::Success,
+        }
+    );
+    tokio::time::sleep(left).await;
+    assert_eq!(
+        processor.execute(&bench.cancel).await.unwrap(),
+        Directive::Backoff(Duration::from_secs(2), retried)
+    );
+}
+
+/// Lock contention in a sequencer pass is a partition error like any other:
+/// it is counted, and the partition cools down before it is tried again.
+///
+/// Lock contention is recognised by its message text
+/// (`contention::is_retryable_contention`), so a trigger that raises `SQLite`'s
+/// busy message stands in for a real busy lock, which needs a database file
+/// and a second connection holding the write lock. Claiming the partition's
+/// new messages deletes them from the incoming table, where the trigger fires.
+#[cfg(feature = "sqlite")]
+async fn sequencer_lock_contention(db: TestDb) {
+    let recorder = Recorder::new();
+    let outbox = sampled_outbox(&db, &recorder, &[("c", 1)]).await;
+    let [partition] = outbox.partition_ids_for_queue("c")[..] else {
+        panic!("one partition");
+    };
+    let conn = db.db.conn().unwrap();
+    outbox
+        .enqueue(&conn, record("c", 0, "x"))
+        .await
+        .unwrap()
+        .discard();
+    let prioritizer = Arc::new(SharedPrioritizer::new());
+    let mut sequencer = Sequencer::new(
+        OutboxConfig::default().sequencer,
+        Arc::clone(&outbox),
+        db.db.clone(),
+        Arc::clone(&prioritizer),
+    );
+    let cancel = CancellationToken::new();
+
+    db.exec(&format!(
+        "CREATE TRIGGER {PREFIX}_busy BEFORE DELETE ON {PREFIX}_incoming \
+         BEGIN SELECT RAISE(ABORT, 'database is locked (code: 5)'); END"
+    ))
+    .await;
+    prioritizer.push_dirty(partition);
+    let failed = sequencer.execute(&cancel).await.unwrap();
+    assert_eq!(
+        failed,
+        Directive::Proceed(SequencerReport {
+            partition_id: partition,
+            rows_claimed: 0,
+        })
+    );
+    assert_eq!(worker_errors(&recorder.read(), "sequencer"), 1);
+    // Cooling: pending, and not eligible yet. A partition put back without a
+    // cooldown would be eligible at once.
+    let Some((cooling, wait)) = prioritizer.next_deferred() else {
+        panic!("the partition is pending");
+    };
+    assert_eq!(cooling, partition);
+    assert!(wait > Duration::ZERO, "the partition is eligible at once");
+
+    db.exec(&format!("DROP TRIGGER {PREFIX}_busy")).await;
+    let claimed = tokio::time::timeout(BOUND, async {
+        loop {
+            match sequencer.execute(&cancel).await.unwrap() {
+                Directive::Sleep(wait, _) => tokio::time::sleep(wait).await,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the partition is tried again once it has cooled down");
+    assert_eq!(
+        claimed,
+        Directive::Proceed(SequencerReport {
+            partition_id: partition,
+            rows_claimed: 1,
+        })
+    );
+    assert_eq!(worker_errors(&recorder.read(), "sequencer"), 1);
 }
 
 /// A drain that fails after its first chunk reports the messages of that chunk:
@@ -2769,6 +3936,122 @@ mod on_sqlite {
     }
 
     #[tokio::test]
+    async fn a_failed_batch_transactional_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(
+            sqlite("retried_batch_transactional").await,
+            HandlerKind::BatchTransactional,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_transactional_message_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(
+            sqlite("retried_transactional_message").await,
+            HandlerKind::TransactionalMessage,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_leased_batch_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(
+            sqlite("retried_leased_batch").await,
+            HandlerKind::LeasedBatch,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_leased_message_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(
+            sqlite("retried_leased_message").await,
+            HandlerKind::LeasedMessage,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_notifier_pass_runs_again_without_a_wakeup() {
+        a_failed_notifier_pass_is_retried(sqlite("retried_notifier").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_trace_sweeper_pass_runs_again_without_a_wakeup() {
+        a_failed_trace_sweeper_pass_is_retried(sqlite("retried_trace_sweeper").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_vacuum_pass_runs_again_without_a_wakeup() {
+        a_failed_vacuum_pass_is_retried(sqlite("retried_vacuum").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_publish_during_a_handler_retry_wait_does_not_call_the_handler() {
+        a_publish_during_a_retry_wait(sqlite("retry_wait_publish").await).await;
+    }
+
+    #[tokio::test]
+    async fn the_idle_poll_does_not_shorten_a_handler_retry_wait() {
+        an_idle_poll_during_a_retry_wait(sqlite("retry_wait_poll").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_lease_does_not_restart_the_handler_backoff() {
+        a_refused_lease_during_a_retry_streak(sqlite("retry_refused_lease").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_message_published_after_a_peer_delivered_the_head_is_delivered_when_the_wait_ends() {
+        a_publish_after_a_peer_delivered_the_head(sqlite("retry_wait_peer").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_ack_is_retried_when_the_own_lease_ends() {
+        an_ack_that_fails_once(sqlite("own_lease_failed_ack").await).await;
+    }
+
+    #[tokio::test]
+    async fn the_handler_is_called_at_most_once_per_lease_while_acks_fail() {
+        acks_that_keep_failing(sqlite("own_lease_failing_acks").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_is_retried_when_the_own_lease_ends() {
+        a_handler_that_panics_once(sqlite("own_lease_panic").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_take_the_partition_after_a_failed_ack() {
+        a_peer_after_a_failed_ack(sqlite("own_lease_peer").await).await;
+    }
+
+    #[tokio::test]
+    async fn an_acquire_with_a_lost_commit_answer_does_not_strand_the_partition() {
+        an_acquire_with_a_lost_answer(sqlite("own_lease_lost_answer").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_does_not_leave_an_own_lease_behind() {
+        a_read_that_fails_after_the_acquire(sqlite("own_lease_failed_read").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_lease_held_by_a_peer_still_ends_the_pass_idle() {
+        a_lease_of_a_peer(sqlite("peer_lease").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_pass_refused_by_the_workers_own_lease_waits_without_heeding_wakes() {
+        a_processor_refused_by_its_own_lease(sqlite("own_lease_refusal").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_lock_contention_error_in_the_sequencer_is_counted_and_cools_the_partition() {
+        sequencer_lock_contention(sqlite("sequencer_contention").await).await;
+    }
+
+    #[tokio::test]
     async fn a_message_another_instance_handles_is_measured_from_the_row() {
         another_instance_measures_from_the_row(sqlite("other_instance").await).await;
     }
@@ -2934,6 +4217,77 @@ mod on_postgres {
     #[tokio::test]
     async fn a_failed_drain_counts_the_chunks_it_committed() {
         a_failed_drain_counts_its_chunks(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_transactional_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(postgres().await, HandlerKind::BatchTransactional).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_transactional_message_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(postgres().await, HandlerKind::TransactionalMessage)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_leased_batch_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(postgres().await, HandlerKind::LeasedBatch).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_leased_message_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(postgres().await, HandlerKind::LeasedMessage).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_notifier_pass_runs_again_without_a_wakeup() {
+        a_failed_notifier_pass_is_retried(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_trace_sweeper_pass_runs_again_without_a_wakeup() {
+        a_failed_trace_sweeper_pass_is_retried(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_vacuum_pass_runs_again_without_a_wakeup() {
+        a_failed_vacuum_pass_is_retried(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_publish_during_a_handler_retry_wait_does_not_call_the_handler() {
+        a_publish_during_a_retry_wait(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_ack_is_retried_when_the_own_lease_ends() {
+        an_ack_that_fails_once(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn the_handler_is_called_at_most_once_per_lease_while_acks_fail() {
+        acks_that_keep_failing(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_is_retried_when_the_own_lease_ends() {
+        a_handler_that_panics_once(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_take_the_partition_after_a_failed_ack() {
+        a_peer_after_a_failed_ack(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_does_not_leave_an_own_lease_behind() {
+        a_read_that_fails_after_the_acquire(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_lease_held_by_a_peer_still_ends_the_pass_idle() {
+        a_lease_of_a_peer(postgres().await).await;
     }
 
     #[tokio::test]
@@ -3144,6 +4498,76 @@ mod on_mysql {
     #[tokio::test]
     async fn a_failed_drain_counts_the_chunks_it_committed() {
         a_failed_drain_counts_its_chunks(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_transactional_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(mysql().await, HandlerKind::BatchTransactional).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_transactional_message_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(mysql().await, HandlerKind::TransactionalMessage).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_leased_batch_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(mysql().await, HandlerKind::LeasedBatch).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_leased_message_pass_is_retried_without_a_new_message() {
+        a_failed_processor_pass_is_retried(mysql().await, HandlerKind::LeasedMessage).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_notifier_pass_runs_again_without_a_wakeup() {
+        a_failed_notifier_pass_is_retried(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_trace_sweeper_pass_runs_again_without_a_wakeup() {
+        a_failed_trace_sweeper_pass_is_retried(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_vacuum_pass_runs_again_without_a_wakeup() {
+        a_failed_vacuum_pass_is_retried(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_publish_during_a_handler_retry_wait_does_not_call_the_handler() {
+        a_publish_during_a_retry_wait(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_ack_is_retried_when_the_own_lease_ends() {
+        an_ack_that_fails_once(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn the_handler_is_called_at_most_once_per_lease_while_acks_fail() {
+        acks_that_keep_failing(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_handler_is_retried_when_the_own_lease_ends() {
+        a_handler_that_panics_once(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_take_the_partition_after_a_failed_ack() {
+        a_peer_after_a_failed_ack(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_does_not_leave_an_own_lease_behind() {
+        a_read_that_fails_after_the_acquire(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_lease_held_by_a_peer_still_ends_the_pass_idle() {
+        a_lease_of_a_peer(mysql().await).await;
     }
 
     #[tokio::test]

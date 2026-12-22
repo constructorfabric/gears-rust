@@ -29,7 +29,9 @@ use super::handler::{
 use super::prioritizer::SharedPrioritizer;
 use super::record::{Record, Records};
 use super::store::OutboxStore;
-use super::strategy::{LeasedStrategy, ProcessContext, ProcessingStrategy, TransactionalStrategy};
+use super::strategy::{
+    LeasedStrategy, PassOutcome, ProcessContext, ProcessingStrategy, TransactionalStrategy,
+};
 use super::subscription::TraceMailbox;
 use super::tables::OutboxTables;
 use super::trace::TraceState;
@@ -2766,7 +2768,7 @@ async fn run_transactional(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = TransactionalStrategy::new(Box::new(handler));
+    let mut strategy = TransactionalStrategy::new(Box::new(handler));
     let tables = OutboxTables::default();
     let statements = super::statements::OutboxStatements::new(backend, &tables);
     let trace_mailbox = TraceMailbox::new(
@@ -2782,7 +2784,10 @@ async fn run_transactional(
         stop_grace: Duration::from_secs(1),
         metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 #[tokio::test]
@@ -2894,7 +2899,7 @@ async fn run_leased(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -2917,7 +2922,10 @@ async fn run_leased(
         stop_grace: Duration::from_secs(1),
         metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Like `run_leased`, but drives the ack against a caller-supplied trace mailbox so a
@@ -2935,7 +2943,7 @@ async fn run_leased_sharing_trace_mailbox(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -2954,7 +2962,10 @@ async fn run_leased_sharing_trace_mailbox(
         stop_grace: Duration::from_secs(1),
         metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Like `run_leased`, but under a caller-supplied cancellation token, so a test
@@ -2970,7 +2981,7 @@ async fn run_leased_under(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -2993,7 +3004,10 @@ async fn run_leased_under(
         stop_grace: Duration::from_secs(1),
         metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Steals the partition lease while the handler runs, so the ack that follows

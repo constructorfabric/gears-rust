@@ -44,11 +44,8 @@ use crate::infra::metrics::{IngestMetrics, NO_BACKEND, RetryCause};
 /// on the instance without the lease can still wait its whole hold and be
 /// answered 202, and its event is stored up to a minute later.
 ///
-/// The timer ticks on its own schedule, and a tick also ends a retry pause
-/// (until toolkit-db stops that). An interval no shorter than the longest
-/// pause, a minute, cuts a pause by at most one interval; a shorter one would
-/// retry a failing backend at the interval. The cost is one short pass per
-/// idle partition, interval and instance.
+/// The timer ticks on its own schedule and does not end a retry pause. The cost
+/// is one short pass per idle partition, interval and instance.
 const IDLE_INTERVAL: Duration = Duration::from_mins(1);
 
 /// The processor tuning of the ingest outbox: the default, without its pause
@@ -753,14 +750,6 @@ mod tests {
             self.0.send(msg.seq).unwrap();
             MessageResult::Ok
         }
-    }
-
-    /// An idle tick also ends a retry pause, so the interval is no shorter
-    /// than the longest pause: a pause is then cut by at most one interval.
-    #[test]
-    fn the_idle_interval_is_no_shorter_than_the_longest_retry_pause() {
-        let tuning = processor_tuning();
-        assert!(tuning.idle_interval >= tuning.retry_max);
     }
 
     /// Another instance holds the partition's lease, as a row in the database
