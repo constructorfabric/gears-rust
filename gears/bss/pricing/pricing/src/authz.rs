@@ -317,9 +317,12 @@ async fn scope_in(
     target_held(ctx, rt, action, resource_id, owner_tenant_id, scope)
 }
 
+/// Match the default resolver `batch.max_items`. `MAX_BATCH_ITEMS` only limits decoding.
+const PDP_BATCH_SIZE: usize = 100;
+
 /// [`access_scope`] for many resources of one type at once: one scope per id of `ids`, in order,
 /// each decided as [`access_scope`] decides it with `owner_tenant_id` and that id. The decisions
-/// are asked in batches of at most [`authz_resolver_sdk::MAX_BATCH_ITEMS`] through the enforcer's
+/// are asked in batches of at most `PDP_BATCH_SIZE` through the enforcer's
 /// `deny_on_first_deny` batch call, so a basket of many resources costs one PDP round trip per
 /// batch rather than one per resource. An empty `ids` asks nothing.
 ///
@@ -327,7 +330,7 @@ async fn scope_in(
 ///
 /// As [`access_scope`], for the first id the PDP denies or whose scope does not hold
 /// `owner_tenant_id`; the whole call is refused. The batch call does not say which id was
-/// denied, so the denial record names no resource id.
+/// denied, so the diagnostic includes the candidate ids.
 pub async fn access_scopes(
     enforcer: &PolicyEnforcer,
     ctx: &SecurityContext,
@@ -338,7 +341,7 @@ pub async fn access_scopes(
 ) -> Result<Vec<AccessScope>, AuthzError> {
     let owner = Some(owner_tenant_id.0);
     let mut scopes = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(authz_resolver_sdk::MAX_BATCH_ITEMS) {
+    for chunk in ids.chunks(PDP_BATCH_SIZE) {
         let checks: Vec<AccessCheck<'_>> = chunk
             .iter()
             .map(|id| AccessCheck {
@@ -351,7 +354,10 @@ pub async fn access_scopes(
         let granted = enforcer
             .access_scope_deny_on_first_deny(ctx, &checks)
             .await
-            .map_err(|e| enforcer_failure(ctx, rt, action, None, owner, &e))?;
+            .map_err(|e| {
+                tracing::warn!(resource_ids = ?chunk, action, "pricing authorization batch failed");
+                enforcer_failure(ctx, rt, action, None, owner, &e)
+            })?;
         for (id, scope) in chunk.iter().zip(granted) {
             scopes.push(target_held(ctx, rt, action, Some(*id), owner, scope)?);
         }
@@ -446,9 +452,7 @@ fn enforcer_failure(
                 "constraint_compilation_failed".to_owned(),
             )))
         }
-        authz_resolver_sdk::EnforcerError::EvaluationFailed(_) => {
-            AuthzError::Unavailable(e.to_string())
-        }
+        authz_resolver_sdk::EnforcerError::EvaluationFailed(_) => evaluation_failure(e),
         unknown => {
             tracing::error!(
                 target: "pricing.authz.internal",
@@ -458,6 +462,15 @@ fn enforcer_failure(
             AuthzError::Internal("authorization failed with an unknown outcome".to_owned())
         }
     }
+}
+
+/// Only the transport failures classified by the SDK are transient.
+fn evaluation_failure(error: &authz_resolver_sdk::EnforcerError) -> AuthzError {
+    if error.is_pdp_unavailable() {
+        return AuthzError::Unavailable(error.to_string());
+    }
+    tracing::error!(%error, "pricing authorization evaluation failed");
+    AuthzError::Internal("authorization evaluation failed".to_owned())
 }
 
 /// Write paths anchor to a target tenant: the degraded flat-`In` PDP decision does NOT

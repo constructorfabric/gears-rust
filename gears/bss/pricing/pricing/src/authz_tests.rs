@@ -20,6 +20,7 @@ use super::{
 
 /// Allows under `In([tenant])` and records the tenant mode of every request it is asked.
 struct RecordingResolver {
+    deny_second: bool,
     tenant: Uuid,
     modes: Mutex<Vec<Option<TenantMode>>>,
 }
@@ -35,6 +36,18 @@ impl AuthZResolverApi for RecordingResolver {
             .lock()
             .unwrap()
             .push(request.context.tenant_context.map(|tc| tc.mode));
+        if self.deny_second && self.modes.lock().unwrap().len() == 2 {
+            return Ok(EvaluationResponse {
+                decision: false,
+                context: EvaluationResponseContext {
+                    constraints: Vec::new(),
+                    deny_reason: Some(authz_resolver_sdk::DenyReason {
+                        error_code: "NO_READ".to_owned(),
+                        details: None,
+                    }),
+                },
+            });
+        }
         Ok(EvaluationResponse {
             decision: true,
             context: EvaluationResponseContext {
@@ -54,6 +67,7 @@ impl AuthZResolverApi for RecordingResolver {
         ctx: PlatformSecurityContext,
         req: authz_resolver_sdk::EvaluationBatchRequest,
     ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        assert!(req.evaluations.len() <= 100);
         authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
@@ -74,6 +88,7 @@ fn ctx_for(tenant: Uuid) -> SecurityContext {
 async fn every_request_asks_for_the_callers_tenant_only() {
     let tenant = Uuid::now_v7();
     let resolver = Arc::new(RecordingResolver {
+        deny_second: false,
         tenant,
         modes: Mutex::new(Vec::new()),
     });
@@ -301,4 +316,90 @@ fn service_subjects_are_the_two_platform_service_types() {
         .expect("authed SecurityContext must build");
     assert!(is_service_subject(&pre_rename));
     assert!(!is_service_subject(&ctx_for(tenant)));
+}
+
+/// The resolver's default request limit is below the decoder's hard cap.
+#[tokio::test]
+async fn a_large_basket_keeps_each_scope_and_checks_the_owner() {
+    let tenant = Uuid::now_v7();
+    let resolver = Arc::new(RecordingResolver {
+        deny_second: false,
+        tenant,
+        modes: Mutex::default(),
+    });
+    let enforcer = PolicyEnforcer::new(resolver.clone());
+    let ids: Vec<_> = (0..201).map(|_| Uuid::now_v7()).collect();
+    let ctx = ctx_for(tenant);
+    let scopes = super::access_scopes(
+        &enforcer,
+        &ctx,
+        &resource_types::PRICE,
+        actions::READ,
+        OwnerTenant(tenant),
+        &ids,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scopes.len(), ids.len());
+    assert_eq!(resolver.modes.lock().unwrap().len(), ids.len());
+    assert!(matches!(
+        super::access_scopes(
+            &enforcer,
+            &ctx,
+            &resource_types::PRICE,
+            actions::READ,
+            OwnerTenant(Uuid::now_v7()),
+            &ids
+        )
+        .await,
+        Err(super::AuthzError::Denied(_))
+    ));
+}
+
+/// Single and batch decisions use the same conversion. A malformed decision
+/// cannot be repaired by retrying against a healthy resolver.
+#[test]
+fn evaluation_errors_keep_the_sdk_availability_boundary() {
+    let ctx = ctx_for(Uuid::now_v7());
+    let classify = |error| {
+        super::enforcer_failure(
+            &ctx,
+            &resource_types::PRICE,
+            actions::READ,
+            None,
+            None,
+            &authz_resolver_sdk::EnforcerError::EvaluationFailed(error),
+        )
+    };
+    assert!(matches!(
+        classify(CanonicalError::internal("malformed batch").create()),
+        super::AuthzError::Internal(_)
+    ));
+    assert!(matches!(
+        classify(CanonicalError::service_unavailable().create()),
+        super::AuthzError::Unavailable(_)
+    ));
+}
+
+/// A positive prefix cannot grant access to a partially denied basket.
+#[tokio::test]
+async fn a_denied_id_refuses_the_entire_batch() {
+    let tenant = Uuid::now_v7();
+    let resolver = Arc::new(RecordingResolver {
+        deny_second: true,
+        tenant,
+        modes: Mutex::default(),
+    });
+    let enforcer = PolicyEnforcer::new(resolver);
+    let ids = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let result = super::access_scopes(
+        &enforcer,
+        &ctx_for(tenant),
+        &resource_types::PRICE,
+        actions::READ,
+        OwnerTenant(tenant),
+        &ids,
+    )
+    .await;
+    assert!(matches!(result, Err(super::AuthzError::Denied(_))));
 }

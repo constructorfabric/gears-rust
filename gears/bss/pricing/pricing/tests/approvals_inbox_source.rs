@@ -6,6 +6,7 @@
 //! error layer.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 mod entry_support;
+mod pg_support;
 
 use axum::{
     Extension, Router,
@@ -78,7 +79,10 @@ struct Census {
 }
 
 async fn census(quorum: u32) -> Census {
-    let f = Fixture::new(Arc::new(Script::default())).await;
+    census_on(Fixture::new(Arc::new(Script::default())).await, quorum).await
+}
+
+async fn census_on(f: Fixture, quorum: u32) -> Census {
     let tenant = f.ctx.subject_tenant_id();
     let (book, _) = f.book().await;
     let book = book["id"].as_str().unwrap().to_owned();
@@ -1053,6 +1057,35 @@ async fn the_page_and_the_counts_read_fixed_statements() {
             "the page reads in its transaction"
         );
         statements.push(reads.len());
+        // Searching must keep the page and the related rows in the same read transaction.
+        recorder.clear();
+        c.source
+            .page(
+                &c.f.ctx,
+                &SourcePageQuery {
+                    narrowing: SourceNarrowing {
+                        q: Some("absent".into()),
+                        ..SourceNarrowing::default()
+                    },
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
+                    order: Order::Desc,
+                    limit: 200,
+                    after: None,
+                    impact: true,
+                },
+            )
+            .await
+            .unwrap();
+        let events = recorder.events();
+        let searched: Vec<_> = events
+            .iter()
+            .filter(|q| {
+                q.table
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("pricing_"))
+            })
+            .collect();
+        assert!(!searched.is_empty() && searched.iter().all(|q| q.in_tx));
         recorder.clear();
         c.source
             .counts(&c.f.ctx, &SourceNarrowing::default())
@@ -1139,7 +1172,7 @@ async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the
             (
                 "plan_revision",
                 at(1),
-                json!({"items": [{"label": "GOLDEN"}]}),
+                json!({"items": [{"label": "GOLDEN", "book_id": c.book}]}),
             ),
             // A key, a number and a boolean are not searched.
             (
@@ -1157,6 +1190,8 @@ async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the
     for (q, expected) in [
         ("gold", vec![gold, plan_revision]),
         ("GoLd PLAN", vec![gold]),
+        ("StANDARD", vec![plan_revision]),
+        ("EUR", vec![plan_revision]),
         ("42", vec![]),
         // `%`, `_` and `\` are matched literally, never as wildcards.
         ("100%", vec![literal]),
@@ -1215,5 +1250,39 @@ async fn escalates_at_is_served_as_the_submitted_order_with_every_key_null() {
         assert_eq!(n, 5);
         assert_eq!(submitted.len(), 5);
         assert_eq!(escalating, submitted, "{order:?}");
+    }
+}
+
+/// PostgreSQL uses JSON path and native UUIDs for the same nested reference.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn postgres_search_matches_the_served_book() {
+    let pg = pg_support::Pg::applied().await;
+    let f = Fixture::on(
+        toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await),
+        Uuid::new_v4(),
+        entry_support::TestDsn::of(pg.url(true)),
+        Arc::new(Script::default()),
+    )
+    .await;
+    let c = census_on(f, 1).await;
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let ids = c
+        .stored_with(vec![
+            ("plan_revision", now, json!({"items":[{"book_id":c.book}]})),
+            ("plan_revision", now, json!({"other_id":c.book})),
+        ])
+        .await;
+    for text in ["standARD", "EUR"] {
+        assert_eq!(
+            searched(
+                &c,
+                Some(text),
+                bss_approvals_sdk::SortField::SubmittedAt,
+                Order::Asc
+            )
+            .await,
+            (vec![ids[0]], 1)
+        );
     }
 }

@@ -565,6 +565,58 @@ pub struct UnitListFilter {
     /// gear's own list and counts doors take no `q`.
     pub text: Option<String>,
 }
+/// Match the book identity that `name_books` adds to the served snapshot. Correlate
+/// only `book_id` values, including nested items. The tenant predicate mirrors the
+/// enrichment read and EXISTS keeps duplicate references from multiplying counts.
+fn named_book(backend: sea_orm::DbBackend, tenant: Uuid, text: &str) -> Expr {
+    use crate::infra::storage::entity::price_book as book;
+    use sea_orm::sea_query::{Alias, Func, Query};
+    let snapshot = Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot));
+    let id = Expr::col((book::Entity, book::Column::Id));
+    let mut refs = Query::select();
+    refs.expr(Expr::val(1));
+    let alias = Alias::new("book_ref");
+    if backend == sea_orm::DbBackend::Postgres {
+        // Compare JSON strings directly. Casting arbitrary snapshot text to UUID
+        // would make malformed historical values fail the whole inbox read.
+        refs.from_function(
+            Func::cust("jsonb_path_query")
+                .arg(snapshot)
+                .arg(Expr::val("lax $.**.book_id").cast_as("jsonpath")),
+            alias.clone(),
+        )
+        .and_where(Expr::col(alias).eq(Func::cust("to_jsonb").arg(id)));
+    } else {
+        // SQLite stores UUIDs as blobs and the snapshot uses hyphenated strings.
+        refs.from_function(Func::cust("json_tree").arg(snapshot), alias.clone())
+            .and_where(Expr::col((alias.clone(), Alias::new("key"))).eq("book_id"))
+            .and_where(Expr::col((alias.clone(), Alias::new("type"))).eq("text"))
+            .and_where(
+                Expr::expr(Func::lower(Func::cust("hex").arg(id))).eq(Func::cust("replace")
+                    .arg(Expr::col((alias, Alias::new("value"))))
+                    .arg("-")
+                    .arg("")),
+            );
+    }
+    let mut books = Query::select();
+    books
+        .expr(Expr::val(1))
+        .from(book::Entity)
+        .and_where(Expr::col((book::Entity, book::Column::TenantId)).eq(tenant))
+        .cond_where(super::text_like_any(
+            text,
+            backend,
+            [
+                book::Column::Code,
+                book::Column::Name,
+                book::Column::Currency,
+            ]
+            .map(|c| Expr::col((book::Entity, c))),
+        ))
+        .and_where(Expr::exists(refs.take()));
+    Expr::exists(books.take())
+}
+
 impl UnitListFilter {
     /// The tenant's units this narrowing keeps: the one condition the list's page and the counts
     /// read by, so the two cannot count different sets (D-470). `backend` spells the snapshot
@@ -572,11 +624,15 @@ impl UnitListFilter {
     fn condition(&self, tenant_id: Uuid, backend: sea_orm::DbBackend) -> Condition {
         let mut c = Condition::all().add(approval_unit::Column::TenantId.eq(tenant_id));
         if let Some(text) = self.text.as_deref() {
-            c = c.add(bss_approval::search::snapshot_contains(
-                backend,
-                Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot)),
-                text,
-            ));
+            c = c.add(
+                Condition::any()
+                    .add(named_book(backend, tenant_id, text))
+                    .add(bss_approval::search::snapshot_contains(
+                        backend,
+                        Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot)),
+                        text,
+                    )),
+            );
         }
         if let Some(s) = self.state {
             c = c.add(approval_unit::Column::State.eq(s.as_str()));

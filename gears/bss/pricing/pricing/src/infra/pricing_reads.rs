@@ -186,10 +186,28 @@ pub async fn read_stored_at(
     today: Date,
 ) -> Result<ReadSnapshot, DoorError> {
     // @cpt-begin:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-2
-    let children = AccessScope::for_tenant(tenant);
     let revision = plan_revision_repo::find(tx, scope, tenant, id)
         .await?
         .ok_or_else(|| plan_missing("plan_revision"))?;
+    read_revision_at(tx, tenant, revision, item, date, today, &mut None).await
+}
+
+/// Cached only inside a single tenant's read transaction, including its retry boundary.
+pub type DimensionRows = Vec<crate::infra::storage::entity::dimension_key::Model>;
+
+/// Continue from the revision already read under the caller's scope. Assessment
+/// can treat an absent revision as a verdict without querying it a second time.
+pub async fn read_revision_at(
+    tx: &impl DBRunner,
+    tenant: Uuid,
+    revision: plan_revision::Model,
+    item: Option<Uuid>,
+    date: Date,
+    today: Date,
+    dimensions_cache: &mut Option<DimensionRows>,
+) -> Result<ReadSnapshot, DoorError> {
+    let id = revision.id;
+    let children = AccessScope::for_tenant(tenant);
     let plan = plan_repo::find(tx, &children, tenant, revision.plan_id)
         .await?
         .ok_or_else(|| corrupt(format!("revision {id} has no plan")))?;
@@ -220,8 +238,11 @@ pub async fn read_stored_at(
         .await?
         .ok_or_else(|| corrupt(format!("revision {id} has no book")))?;
     let mut registry = BTreeMap::new();
-    let dimension_rows = dimension_repo::list(tx, &children, tenant).await?;
-    for d in &dimension_rows {
+    let dimension_rows = match dimensions_cache {
+        Some(rows) => rows,
+        None => dimensions_cache.insert(dimension_repo::list(tx, &children, tenant).await?),
+    };
+    for d in dimension_rows.iter() {
         let values: Vec<String> = serde_json::from_value(d.values.clone())
             .map_err(|_| corrupt(format!("dimension {} values", d.key)))?;
         registry.insert(d.key.clone(), values);
@@ -305,7 +326,7 @@ pub async fn read_stored_at(
             items: item_rows,
             entries: entry_rows,
             book: book.clone(),
-            dimensions: dimension_rows,
+            dimensions: dimension_rows.clone(),
         },
         policies,
         revision,
@@ -322,6 +343,21 @@ pub async fn read_stored_at(
         inputs: BTreeMap::new(),
     })
     // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-2
+}
+
+/// Normalize the dated registry lookup before the caller applies its own
+/// failure policy. An unknown SKU has no version on the requested date.
+pub async fn dated_version(
+    registry: &dyn bss_products_sdk::ReferenceRegistryV1,
+    actor: &SecurityContext,
+    tenant: Uuid,
+    sku: Uuid,
+    date: Date,
+) -> Result<Option<SkuVersion>, CanonicalError> {
+    match registry.sku_version_as_of(actor, tenant, sku, date).await {
+        Err(error) if error.status_code() == 404 => Ok(None),
+        answer => answer,
+    }
 }
 
 /// D-421: each SKU version as of `date`, one read per distinct SKU, through the detached
@@ -347,12 +383,11 @@ async fn versions_as_of(
         reference_registry::resolve(hub).map_err(|e| support::registry_unavailable(&e))?;
     let actor = reference_ticker::system_actor(tenant)?;
     for sku in wanted {
-        match registry.sku_version_as_of(&actor, tenant, sku, date).await {
+        match dated_version(registry.as_ref(), &actor, tenant, sku, date).await {
             Ok(Some(version)) => {
                 found.insert(sku, version);
             }
             Ok(None) => {}
-            Err(error) if error.status_code() == 404 => {}
             Err(error) if reference_work::definite_refusal(&error) => return Err(error),
             Err(error) => return Err(support::registry_unavailable(&error)),
         }

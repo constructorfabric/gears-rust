@@ -32,6 +32,8 @@ impl PricingAssessmentV1 for PricingAssessmentProvider {
         ctx: &SecurityContext,
         query: HoldPolicyQuery,
     ) -> Result<HoldPolicy, CanonicalError> {
-        self.service.hold_policy(ctx, query.catalog_tenant_id).await
+        self.service
+            .hold_policy(ctx, query.catalog.map(|c| c.tenant_id))
+            .await
     }
 }

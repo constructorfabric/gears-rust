@@ -19,14 +19,14 @@ use uuid::Uuid;
 pub struct AssessmentLineQuery {
     /// Caller-chosen correlation key, echoed on every result of this line. Unique within the
     /// basket: a repeated key is refused with `invalid_argument` `ASSESSMENT_LINE_KEY_REPEATED`
-    /// on `lines`.
+    /// on `lines`. At most [`ASSESSMENT_TEXT_MAX`] characters.
     pub line_key: String,
     /// Plan the line buys.
     pub plan_id: Uuid,
     /// Plan revision the line buys.
     pub plan_revision_id: Uuid,
     /// Exactly one requested cell per item, as `NewSaleQuery::selections`; at most
-    /// [`ASSESSMENT_SELECTIONS_MAX`].
+    /// [`ASSESSMENT_SELECTIONS_MAX`]. Each dimension value is bounded by [`ASSESSMENT_TEXT_MAX`].
     pub selections: Vec<BindingSelection>,
     /// Requested quantity. Not judged by an assessment.
     pub quantity: Decimal,
@@ -53,6 +53,9 @@ pub const ASSESSMENT_LINES_MAX: usize = 200;
 /// read. A complete selection names each item of the revision once, and a revision holds at most
 /// this many items, so no line `check` could accept is refused.
 pub const ASSESSMENT_SELECTIONS_MAX: usize = 200;
+
+/// Maximum Unicode scalar values echoed per correlation key or selected dimension.
+pub const ASSESSMENT_TEXT_MAX: usize = 256;
 
 /// A basket to assess, for one seller catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,9 +178,12 @@ pub struct AssessmentResult {
 
 /// The selected bindings of one fully resolved line and their digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LineDigest {
+#[non_exhaustive]
+pub struct ResolvedLine {
     /// [`AssessmentLineQuery::line_key`] of the line.
     pub line_key: String,
+    /// Revision observed when projecting these bindings.
+    pub plan_revision_id: Uuid,
     /// The digest `SellabilityV1::check` compares, as `NewSaleQuery::resolved_bindings_digest`.
     pub digest: Digest,
     /// The bindings the digest was computed over: one per selection, in the line's selection
@@ -188,9 +194,11 @@ pub struct LineDigest {
 }
 
 /// The assessment of a basket: every applicable result of every line, never first-error. A
-/// dependency's fault on one line makes that line's dependent predicates `Unevaluable`; only an
+/// dependency fault leaves affected predicates `Unevaluable`. A Products outage stops further
+/// Products reads for this basket, so it can affect other lines too. Only an
 /// authorization refusal, an invalid basket or Pricing's own failure to read fails the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BasketAssessment {
     /// Echo of [`BasketAssessmentQuery::assessment_id`].
     pub assessment_id: Uuid,
@@ -200,11 +208,12 @@ pub struct BasketAssessment {
     pub results: Vec<AssessmentResult>,
     /// Per line whose selection resolved completely, in line order: the selected bindings and
     /// their digest.
-    pub resolved_bindings_digests: Vec<LineDigest>,
+    pub resolved_lines: Vec<ResolvedLine>,
 }
 
 /// The deployment's seller hold policy (D-506): what `NewSaleQuery::hold_policy_version` must name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HoldPolicy {
     /// Policy version.
     pub version: u64,
@@ -214,16 +223,54 @@ pub struct HoldPolicy {
     pub observed_at: time::OffsetDateTime,
 }
 
+impl ResolvedLine {
+    /// Capture the selected bindings and digest from one observation.
+    #[must_use]
+    pub fn new(line: &AssessmentLineQuery, digest: Digest, bindings: Vec<AcceptedBinding>) -> Self {
+        Self {
+            line_key: line.line_key.clone(),
+            plan_revision_id: line.plan_revision_id,
+            digest,
+            bindings,
+        }
+    }
+}
+
+impl BasketAssessment {
+    /// Begin the response before appending each line's results in input order.
+    #[must_use]
+    pub fn new(assessment_id: Uuid, observed_at: time::OffsetDateTime) -> Self {
+        Self {
+            assessment_id,
+            observed_at,
+            results: Vec::new(),
+            resolved_lines: Vec::new(),
+        }
+    }
+}
+
+impl HoldPolicy {
+    /// Record the deployed policy and the instant at which it was read.
+    #[must_use]
+    pub fn new(version: u64, duration_seconds: u32, observed_at: time::OffsetDateTime) -> Self {
+        Self {
+            version,
+            duration_seconds,
+            observed_at,
+        }
+    }
+}
+
 /// Input of the hold-policy read.
 ///
 /// The policy is the deployment's, so the query only says in which catalog the read is
-/// authorized. `Default` names none: the caller's own tenant decides it. A catalog tenant other
-/// than the caller's is decided by the same gate in that tenant (D-569).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// authorized. `Default` names none: the caller's own tenant decides it. The caller-scoped gate
+/// refuses another tenant until a service read is available (D-569).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HoldPolicyQuery {
     /// The seller catalog's tenant the read is authorized in; `None` is the caller's own tenant.
-    pub catalog_tenant_id: Option<Uuid>,
+    pub catalog: Option<crate::read::CatalogRef>,
 }
 
 impl HoldPolicyQuery {
@@ -231,7 +278,7 @@ impl HoldPolicyQuery {
     #[must_use]
     pub fn in_catalog(tenant: Uuid) -> Self {
         Self {
-            catalog_tenant_id: Some(tenant),
+            catalog: Some(crate::read::CatalogRef { tenant_id: tenant }),
         }
     }
 }

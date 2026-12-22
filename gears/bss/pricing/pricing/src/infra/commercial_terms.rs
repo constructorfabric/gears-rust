@@ -149,10 +149,10 @@ impl CommercialTermsService {
         )
         .await
         .map_err(pricing_reads::plan_denied)?;
-        Ok(HoldPolicy {
-            version: self.policy.version.get(),
-            duration_seconds: self.policy.duration_seconds.get(),
-            observed_at: self.clock.now(),
-        })
+        Ok(HoldPolicy::new(
+            self.policy.version.get(),
+            self.policy.duration_seconds.get(),
+            self.clock.now(),
+        ))
     }
 }

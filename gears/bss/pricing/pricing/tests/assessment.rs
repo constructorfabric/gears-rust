@@ -14,7 +14,7 @@ use bss_pricing_sdk::{
     assessment::{
         ASSESSMENT_LINES_MAX, ASSESSMENT_SELECTIONS_MAX, AssessmentLineQuery,
         AssessmentPredicate as P, AssessmentVerdict as V, BasketAssessment, BasketAssessmentQuery,
-        LineDigest, PricingAssessmentV1, UnevaluableCause as U,
+        PricingAssessmentV1, ResolvedLine, UnevaluableCause as U,
     },
     digest::selected_bindings_digest,
     read::{CatalogRef, PricingReadV1, ResolveQuery},
@@ -64,7 +64,7 @@ fn verdicts(a: &BasketAssessment, key: &str, predicate: P) -> Vec<V> {
 
 /// Each line's digest, by its key, in line order.
 fn digests(a: &BasketAssessment) -> Vec<(String, bss_pricing_sdk::Digest)> {
-    a.resolved_bindings_digests
+    a.resolved_lines
         .iter()
         .map(|d| (d.line_key.clone(), d.digest))
         .collect()
@@ -100,12 +100,15 @@ async fn a_sellable_basket_passes_every_predicate_with_the_digest_check_accepts(
         assert_eq!(slot.verdict, V::Passed);
     }
     assert_eq!(a.observed_at, *f.clock.0.lock());
-    assert_eq!(a.resolved_bindings_digests.len(), 1);
-    let LineDigest {
+    assert_eq!(a.resolved_lines.len(), 1);
+    let ResolvedLine {
         line_key,
         digest,
         bindings,
-    } = a.resolved_bindings_digests[0].clone();
+        plan_revision_id,
+        ..
+    } = a.resolved_lines[0].clone();
+    assert_eq!(plan_revision_id, f.query.plan_revision_id);
     assert_eq!(line_key, "a");
     assert_eq!(digest, f.query.resolved_bindings_digest);
     // The bindings the digest was computed over are the resolution's selected cells.
@@ -253,7 +256,7 @@ async fn independent_failures_are_all_reported() {
     );
     // Every slot of the two known lines resolved, so both carry a digest.
     let keys: Vec<_> = a
-        .resolved_bindings_digests
+        .resolved_lines
         .iter()
         .map(|d| d.line_key.as_str())
         .collect();
@@ -273,7 +276,7 @@ async fn products_not_answering_leaves_the_products_predicates_unevaluable() {
         vec![unavailable.clone()]
     );
     assert_eq!(verdict(&a, "a", P::EligibilityRules), unavailable);
-    assert!(a.resolved_bindings_digests.is_empty());
+    assert!(a.resolved_lines.is_empty());
 }
 
 #[tokio::test]
@@ -377,7 +380,7 @@ async fn a_line_without_selections_fails_each_revision_item_and_has_no_digest() 
         verdict(&a, "q", P::EligibilityRules),
         V::Unevaluable(U::PrerequisiteNotMet)
     );
-    assert!(a.resolved_bindings_digests.is_empty());
+    assert!(a.resolved_lines.is_empty());
 }
 
 #[tokio::test]
@@ -397,7 +400,7 @@ async fn a_revision_of_another_plan_is_not_available() {
         verdicts(&a, "q", P::DimensionMarket),
         vec![prerequisite; q.selections.len()]
     );
-    assert!(a.resolved_bindings_digests.is_empty());
+    assert!(a.resolved_lines.is_empty());
 }
 
 /// An activation with an offset near midnight is judged on its UTC day by both `assess` and
@@ -444,7 +447,7 @@ async fn an_offset_activation_is_judged_on_the_same_day_as_check() {
                 digests(&a),
                 vec![("q".to_owned(), receipt.query.resolved_bindings_digest)]
             );
-            assert_eq!(a.resolved_bindings_digests[0].bindings, receipt.bindings);
+            assert_eq!(a.resolved_lines[0].bindings, receipt.bindings);
         }
     }
 }
@@ -505,7 +508,7 @@ async fn slot_results_answer_the_lines_distinct_selections_and_its_unselected_it
         vec![(Some(held), V::Failed(R::IncompleteSelection))],
         "a slot named twice is answered once"
     );
-    assert!(a.resolved_bindings_digests.is_empty());
+    assert!(a.resolved_lines.is_empty());
 }
 
 /// A revision that is not in effect on the judged day fails `revision-available` with
@@ -564,7 +567,7 @@ async fn a_revision_not_in_effect_fails_not_sellable_where_check_refuses_with_th
         let prerequisite = V::Unevaluable(U::PrerequisiteNotMet);
         assert_eq!(verdict(&a, "q", P::MarketConsistency), prerequisite);
         assert_eq!(verdict(&a, "q", P::EligibilityRules), prerequisite);
-        assert!(a.resolved_bindings_digests.is_empty());
+        assert!(a.resolved_lines.is_empty());
     }
     assert_eq!(f.counts().await, (0, 0, 0));
 }
@@ -771,7 +774,7 @@ async fn incomplete_catalog_data_fails_the_slots_as_check_refuses_the_line() {
         verdict(&a, "second", P::EligibilityRules),
         V::Unevaluable(U::PrerequisiteNotMet)
     );
-    assert!(a.resolved_bindings_digests.is_empty());
+    assert!(a.resolved_lines.is_empty());
 }
 
 /// A corrupt stored price is Pricing's own failure to read: it fails the whole call, as it fails
@@ -940,7 +943,7 @@ async fn an_unresolved_slot_leaves_eligibility_unevaluable_even_when_the_others_
         verdict(&a, "q", P::EligibilityRules),
         V::Unevaluable(U::PrerequisiteNotMet)
     );
-    assert!(a.resolved_bindings_digests.is_empty());
+    assert!(a.resolved_lines.is_empty());
 }
 
 /// `check` folds a line's slots so an incomplete selection wins over a changed resolution, in
@@ -1091,6 +1094,8 @@ async fn a_calls_reads_follow_the_baskets_distinct_facts_not_its_lines() {
     ];
     let mut c2 = charlie.line.clone();
     c2.line_key = "c2".into();
+    c2.selections.reverse();
+    let expected: Vec<_> = c2.selections.iter().map(|s| s.item_id).collect();
     lines.push(c2);
     let (enforcer, pdp) =
         plan_support::entry_support::counting_enforcer_for(f.ctx.subject_tenant_id());
@@ -1116,7 +1121,15 @@ async fn a_calls_reads_follow_the_baskets_distinct_facts_not_its_lines() {
         "{:?}",
         a.results
     );
-    assert_eq!(a.resolved_bindings_digests.len(), 6);
+    assert_eq!(a.resolved_lines.len(), 6);
+    assert_eq!(
+        a.resolved_lines[5]
+            .bindings
+            .iter()
+            .map(|b| b.item_id)
+            .collect::<Vec<_>>(),
+        expected
+    );
     // (single decisions, batch calls, decisions in them): three revisions, then four prices.
     assert_eq!(pdp.counts(), (0, 2, 3 + 4));
     assert_eq!(f.fixture.settings().bulk_reads().len() - settings, 1);
@@ -1181,7 +1194,12 @@ async fn a_basket_outside_its_bounds_is_refused() {
     let (enforcer, pdp) =
         plan_support::entry_support::counting_enforcer_for(f.ctx.subject_tenant_id());
     let provider = PricingAssessmentProvider::new(f.service_with(enforcer));
+    let long = "x".repeat(bss_pricing_sdk::assessment::ASSESSMENT_TEXT_MAX + 1);
+    let mut wide = line("wide", &f.query);
+    wide.selections[0].dimension_value = Some(long.clone());
     for (lines, reason) in [
+        (vec![line(&long, &f.query)], "ASSESSMENT_LINE_KEY_TOO_LONG"),
+        (vec![wide], "ASSESSMENT_DIMENSION_TOO_LONG"),
         (keyed(ASSESSMENT_LINES_MAX + 1), "ASSESSMENT_LINES_TOO_MANY"),
         (vec![crowded], "ASSESSMENT_SELECTIONS_TOO_MANY"),
         (
@@ -1209,5 +1227,111 @@ async fn a_basket_outside_its_bounds_is_refused() {
     assert_eq!(pdp.counts(), (0, 0, 0), "nothing was asked");
     // At the line bound, with distinct keys, the basket is assessed whole.
     let a = assess(&f, keyed(ASSESSMENT_LINES_MAX)).await.unwrap();
-    assert_eq!(a.resolved_bindings_digests.len(), ASSESSMENT_LINES_MAX);
+    assert_eq!(a.resolved_lines.len(), ASSESSMENT_LINES_MAX);
+}
+
+#[tokio::test]
+async fn settings_outage_preserves_the_revision_verdict() {
+    use bss_pricing::infra::tenant_settings::doubles::Failure;
+    let f = AcceptanceFixture::new().await;
+    f.fixture.settings().fail_reads(Some(Failure::Unavailable));
+    let a = assess(&f, vec![line("a", &f.query)]).await.unwrap();
+    assert_eq!(verdict(&a, "a", P::RevisionAvailable), V::Passed);
+    assert_eq!(
+        verdict(&a, "a", P::EligibilityRules),
+        V::Unevaluable(U::DependencyUnavailable)
+    );
+    assert!(a.resolved_lines.is_empty());
+}
+
+/// Repeating a line under a fresh correlation key must not repeat the SQL
+/// used to read its revision, items, dimensions or bound prices.
+#[tokio::test]
+async fn repeated_revision_on_one_date_has_constant_read_cost() {
+    let (db, recorder, tenant, dsn) = plan_support::entry_support::recorded_db().await;
+    let catalog = std::sync::Arc::new(plan_support::Catalog::default());
+    let fixture = plan_support::Fixture::on(db, tenant, dsn, catalog.clone()).await;
+    let f = AcceptanceFixture::on(fixture, catalog).await;
+    let mut counts = vec![];
+    for n in [1, 4] {
+        recorder.clear();
+        let lines = (0..n).map(|i| line(&i.to_string(), &f.query)).collect();
+        let a = assess(&f, lines).await.unwrap();
+        assert_eq!(a.resolved_lines.len(), n);
+        let events = recorder.events();
+        let reads = events
+            .iter()
+            .filter(|e| {
+                e.table
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("pricing_"))
+            })
+            .count();
+        assert!(reads > 0);
+        counts.push(reads);
+    }
+    assert_eq!(counts[0], counts[1]);
+}
+
+#[tokio::test]
+async fn refusal_of_pricings_own_sku_reader_is_internal() {
+    let f = AcceptanceFixture::new().await;
+    f.catalog.foreign_owner.store(true, Ordering::SeqCst);
+    let e = assess(&f, vec![line("a", &f.query)]).await.unwrap_err();
+    assert_eq!(e.status_code(), 500);
+}
+
+#[tokio::test]
+async fn an_omitted_item_is_known_even_during_an_outage() {
+    let f = AcceptanceFixture::new().await;
+    let mut basket = plan_with(&f, "pair", &[false, false]).await.line;
+    let omitted = basket.selections.pop().unwrap();
+    f.catalog.down.store(true, Ordering::SeqCst);
+    let a = assess(&f, vec![basket]).await.unwrap();
+    assert!(
+        a.results.iter().any(|r| r.item_id == Some(omitted.item_id)
+            && r.verdict == V::Failed(R::IncompleteSelection))
+    );
+}
+
+#[tokio::test]
+async fn an_outage_after_a_resolution_skips_the_live_read() {
+    let f = AcceptanceFixture::new().await;
+    let first = plan_with(&f, "first", &[false]).await;
+    let second = plan_with(&f, "second", &[false]).await;
+    // Dated reads for a day proceed by SKU id.
+    let (early, late) = if first.skus[0] < second.skus[0] {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    *f.catalog.unavailable_version.lock().unwrap() = Some(late.skus[0]);
+    let before = f.catalog.batch_reads.load(Ordering::SeqCst);
+    let key = early.line.line_key.clone();
+    let a = assess(&f, vec![early.line, late.line]).await.unwrap();
+    assert_eq!(a.resolved_lines.len(), 1);
+    assert_eq!(a.resolved_lines[0].line_key, key);
+    assert_eq!(
+        verdict(&a, &key, P::EligibilityRules),
+        V::Unevaluable(U::DependencyUnavailable)
+    );
+    assert_eq!(f.catalog.batch_reads.load(Ordering::SeqCst), before);
+}
+
+/// A missing head leaves a gap in the batch. Its fallback must not hide
+/// a definite refusal already present in the other live observations.
+#[tokio::test]
+async fn a_known_unsellable_sku_wins_over_a_missing_sibling_in_either_order() {
+    let f = AcceptanceFixture::new().await;
+    let mut pair = plan_with(&f, "pair", &[false, false]).await;
+    f.catalog.absent_heads.lock().unwrap().insert(pair.skus[0]);
+    f.catalog.unsellable.lock().unwrap().insert(pair.skus[1]);
+    for _ in 0..2 {
+        let a = assess(&f, vec![pair.line.clone()]).await.unwrap();
+        assert_eq!(
+            verdict(&a, "pair", P::EligibilityRules),
+            V::Failed(R::NotSellable)
+        );
+        pair.line.selections.reverse();
+    }
 }

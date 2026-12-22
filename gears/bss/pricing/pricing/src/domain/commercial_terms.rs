@@ -310,16 +310,31 @@ pub fn validate_binding_market(market: &Market, b: &AcceptedBinding) -> Result<(
     Ok(())
 }
 fn validate_binding(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
+    validate_catalog_binding(&q.market, b, Some(q))
+}
+
+/// Assessment has no billing terms. Keep admission's rule order while checking
+/// every catalog fact even when the buyer has yet to choose a cycle and anchor.
+/// # Errors
+/// Returns the first invalid binding fact in admission order.
+pub fn validate_catalog_binding(
+    market: &Market,
+    b: &AcceptedBinding,
+    sale: Option<&NewSaleQuery>,
+) -> Result<(), RuleError> {
     if b.price_book_entry_id.is_nil() || b.price_book_entry_id != b.price.price_book_entry_id {
         return Err(R::BindingEntryMismatch.into());
     }
-    validate_binding_market(&q.market, b)?;
-    validate_model_and_policy(q, b)?;
+    validate_binding_market(market, b)?;
+    validate_model_and_policy(sale, b)?;
     validate_money(b)?;
     validate_invoice(b)?;
     Ok(())
 }
-fn validate_model_and_policy(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<(), RuleError> {
+fn validate_model_and_policy(
+    sale: Option<&NewSaleQuery>,
+    b: &AcceptedBinding,
+) -> Result<(), RuleError> {
     let scalar = matches!(
         b.price.model,
         PriceModel::Flat { .. } | PriceModel::PerUnit { .. }
@@ -333,7 +348,8 @@ fn validate_model_and_policy(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<()
                 return Err(R::UnsupportedTerms.into());
             }
             if b.kind == ChargeKind::Recurring {
-                if b.recurring_period.as_ref() != Some(&q.billing_terms.cycle) {
+                if sale.is_some_and(|q| b.recurring_period.as_ref() != Some(&q.billing_terms.cycle))
+                {
                     return Err(R::BillingCycleMismatch.into());
                 }
             } else if b.recurring_period.is_some() {
@@ -365,6 +381,7 @@ fn validate_model_and_policy(q: &NewSaleQuery, b: &AcceptedBinding) -> Result<()
             {
                 return Err(R::MeterPolicyMismatch.into());
             }
+            let Some(q) = sale else { return Ok(()) };
             let hourly = matches!(p.content.rating_window, RatingWindow::CalendarHour { .. });
             let at = q.billing_terms.anchor_at.to_offset(UtcOffset::UTC);
             if hourly

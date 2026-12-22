@@ -16,7 +16,6 @@ use crate::{
     infra::{
         meter_semantics, plan_revisions,
         pricing_reads::{self, ReadSnapshot},
-        reference_registry,
         storage::{
             RepoError,
             entity::{acceptance, commercial_command, price},
@@ -35,10 +34,7 @@ use bss_pricing_sdk::{
     digest::{request_digest, selected_bindings_digest, terms_digest},
     read::{AcceptedBinding, BindingSelection, ResolvedBindings},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_security::SecurityContext;
@@ -69,11 +65,17 @@ impl CommercialTermsService {
             .scope(ctx, tenant, &resource_types::PLAN, query.plan_revision_id)
             .await?;
         crate::api::rest::preconditions::validate_idempotency_key(&meta.idempotency_key)?;
-        query.start_at = query.start_at.to_offset(time::UtcOffset::UTC);
+        query.start_at = query
+            .start_at
+            .checked_to_offset(time::UtcOffset::UTC)
+            .ok_or_else(|| pricing_reads::plan_invalid("start_at", "START_AT_OUT_OF_RANGE"))?;
         query.billing_terms.anchor_at = query
             .billing_terms
             .anchor_at
-            .to_offset(time::UtcOffset::UTC);
+            .checked_to_offset(time::UtcOffset::UTC)
+            .ok_or_else(|| {
+                pricing_reads::plan_invalid("billing_terms.anchor_at", "ANCHOR_OUT_OF_RANGE")
+            })?;
         let request = Arc::new(Request {
             scope,
             plan_scope,
@@ -199,21 +201,51 @@ impl CommercialTermsService {
         tenant: Uuid,
         bindings: &[AcceptedBinding],
     ) -> Result<(), DoorError> {
-        let db = self.state.db.db();
         let mut asked = BTreeSet::new();
-        for binding in bindings {
-            if !asked.insert(binding.price.price_id) {
-                continue;
+        let prices: Vec<_> = bindings
+            .iter()
+            .map(|b| b.price.price_id)
+            .filter(|id| asked.insert(*id))
+            .collect();
+        self.authorize_price_ids(ctx, reader, tenant, &prices).await
+    }
+
+    /// Check visibility of distinct price ids for both admission and assessment.
+    /// Each scope applies only to the ids for which the resolver granted it.
+    pub(super) async fn authorize_price_ids(
+        &self,
+        ctx: &SecurityContext,
+        reader: &PricingReadProvider,
+        tenant: Uuid,
+        prices: &[Uuid],
+    ) -> Result<(), DoorError> {
+        if prices.is_empty() {
+            return Ok(());
+        }
+        let scopes = reader
+            .scopes(ctx, tenant, &resource_types::PRICE, prices)
+            .await?;
+        let conn = self.state.db.conn()?;
+        if scopes.len() != prices.len() {
+            return Err(CanonicalError::internal("missing price scope")
+                .create()
+                .into());
+        }
+        // Group only equal scopes. Never let a grant for one id widen another.
+        let mut start = 0;
+        for group in scopes.chunk_by(|a, b| a == b) {
+            let ids = &prices[start..start + group.len()];
+            start += group.len();
+            for chunk in ids.chunks(500) {
+                let found = price_repo::find_many(&conn, &group[0], tenant, chunk).await?;
+                if found.len() != chunk.len() {
+                    return Err(CanonicalError::from(R::PermissionDenied).into());
+                }
             }
-            let price_scope = reader
-                .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
-                .await?;
-            price_repo::find(&db.conn()?, &price_scope, tenant, binding.price.price_id)
-                .await?
-                .ok_or_else(|| CanonicalError::from(R::PermissionDenied))?;
         }
         Ok(())
     }
+
     /// The live SKU of each binding, in binding order, read from Products as the caller in the
     /// catalog tenant: one batch read, then a single read for any SKU the batch left out.
     /// # Errors
@@ -224,26 +256,21 @@ impl CommercialTermsService {
         tenant: Uuid,
         bindings: &[AcceptedBinding],
     ) -> Result<Vec<bss_products_sdk::models::Sku>, CanonicalError> {
-        let registry = reference_registry::resolve(&self.state.hub)
-            .map_err(|e| support::registry_unavailable(&e))?;
-        let ids: Vec<Uuid> = bindings.iter().map(|b| b.sku_id).collect();
-        let found = registry
-            .skus_for_write(ctx, tenant, &ids)
+        let ids: Vec<_> = bindings.iter().map(|b| b.sku_id).collect();
+        let mut products = super::assess::Products::admission();
+        let by_id = self
+            .read_live_skus(ctx, tenant, &ids, &mut products)
             .await
             .map_err(errors::products)?;
-        let by_id: BTreeMap<Uuid, bss_products_sdk::models::Sku> =
-            found.into_iter().map(|sku| (sku.id, sku)).collect();
-        let mut skus = Vec::with_capacity(bindings.len());
-        for b in bindings {
-            skus.push(match by_id.get(&b.sku_id).cloned() {
-                Some(sku) => sku,
-                None => registry
-                    .sku_for_write(ctx, tenant, b.sku_id)
-                    .await
-                    .map_err(errors::products)?,
-            });
-        }
-        Ok(skus)
+        ids.iter()
+            .map(|id| {
+                by_id
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| CanonicalError::internal("missing live SKU").create())?
+                    .map_err(errors::products)
+            })
+            .collect()
     }
     async fn observe(
         &self,

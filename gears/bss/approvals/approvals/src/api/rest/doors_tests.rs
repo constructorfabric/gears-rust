@@ -31,6 +31,8 @@ enum Mode {
     Reject,
     /// Serves its page in the reverse of the asked order, as a source that ignores `sort` would.
     Unsorted,
+    /// Always returns the first page, even on continuation.
+    IgnoreAfter,
 }
 
 struct Fake {
@@ -61,7 +63,7 @@ impl Fake {
 
     fn mode_error(&self) -> Result<(), CanonicalError> {
         match *self.mode.lock().unwrap() {
-            Mode::Serve | Mode::Unsorted => Ok(()),
+            Mode::Serve | Mode::Unsorted | Mode::IgnoreAfter => Ok(()),
             Mode::Forbidden => Err(error::forbidden()),
             Mode::Unavailable => Err(CanonicalError::service_unavailable().create()),
             Mode::Reject => Err(ODataError::InvalidFilter("state".into()).into()),
@@ -91,7 +93,12 @@ impl ApprovalSourceV1 for Fake {
                 .filter(|unit| keeps(unit, &q.narrowing))
                 .cloned()
                 .collect();
-            let (mut units, has_more) = page_after(&kept, q.sort, q.order, q.limit, q.after);
+            let after = if *self.mode.lock().unwrap() == Mode::IgnoreAfter {
+                None
+            } else {
+                q.after
+            };
+            let (mut units, has_more) = page_after(&kept, q.sort, q.order, q.limit, after);
             if *self.mode.lock().unwrap() == Mode::Unsorted {
                 units.reverse();
             }
@@ -1778,4 +1785,25 @@ async fn a_source_page_out_of_the_asked_order_is_reported_unavailable() {
     assert_eq!(items[0]["source"], "pricing");
     assert_eq!(page["sources"][1]["name"], "products");
     assert_eq!(page["sources"][1]["status"], "unavailable");
+}
+
+#[tokio::test]
+async fn a_repeated_first_page_marks_the_source_unavailable() {
+    let source = Arc::new(Fake::serving(vec![
+        test_support::unit("pricing", 1, 1),
+        test_support::unit("pricing", 2, 2),
+    ]));
+    *source.mode.lock().unwrap() = Mode::IgnoreAfter;
+    let app = inbox(&["pricing"], &[("pricing", source)]);
+    let path = "/bss-approvals/v1/approval-units?limit=1";
+    let first = get_json(&app, path, StatusCode::OK).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    // With no other healthy source the inbox fails closed instead of
+    // delivering the same unit a second time.
+    get_json(
+        &app,
+        &format!("{path}&cursor={cursor}"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
 }

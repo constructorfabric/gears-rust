@@ -61,6 +61,8 @@ pub struct Entry {
 pub struct Catalog {
     pub skus: Mutex<BTreeMap<Uuid, Entry>>,
     pub down: AtomicBool,
+    /// Fail only a selected dated read, so a basket can observe a later outage.
+    pub unavailable_version: Mutex<Option<Uuid>>,
     pub contended: AtomicBool,
     /// Every `sku_for_write` call, answered or not.
     pub reads: AtomicUsize,
@@ -517,7 +519,8 @@ impl ReferenceRegistryV1 for Catalog {
             tenant,
         ));
         self.read_denied(ctx, tenant, false)?;
-        if self.down.load(Ordering::SeqCst) {
+        if self.down.load(Ordering::SeqCst) || *self.unavailable_version.lock().unwrap() == Some(id)
+        {
             return Err(Self::unavailable());
         }
         let versions = self.versions.lock().unwrap();

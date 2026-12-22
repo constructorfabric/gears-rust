@@ -26,7 +26,7 @@ use crate::{
     domain::{
         RuleError,
         commercial_terms::{
-            SlotRules, validate_binding_market, validate_book_market, validate_price_on_sale,
+            SlotRules, validate_book_market, validate_catalog_binding, validate_price_on_sale,
             validate_revision_on_sale,
         },
         plan::{MAX_ITEMS, RevisionState},
@@ -35,15 +35,15 @@ use crate::{
         pricing_reads::{self, ReadSnapshot},
         reference_registry, reference_ticker,
         reference_work::definite_refusal,
-        storage::repo::{plan_revision_repo, price_repo},
+        storage::repo::plan_revision_repo,
     },
 };
 use bss_pricing_sdk::{
     acceptance::CommercialReason as R,
     assessment::{
-        ASSESSMENT_LINES_MAX, ASSESSMENT_SELECTIONS_MAX, AssessmentLineQuery,
+        ASSESSMENT_LINES_MAX, ASSESSMENT_SELECTIONS_MAX, ASSESSMENT_TEXT_MAX, AssessmentLineQuery,
         AssessmentPredicate as P, AssessmentResult, AssessmentVerdict as V, BasketAssessment,
-        BasketAssessmentQuery, LineDigest, UnevaluableCause as U,
+        BasketAssessmentQuery, ResolvedLine, UnevaluableCause as U,
     },
     digest::selected_bindings_digest,
     read::{AcceptedBinding, BindingSelection, ResolvedBindings},
@@ -119,8 +119,8 @@ impl CommercialTermsService {
         let mut lines: Vec<Assessed<'_>> = query
             .lines
             .iter()
-            .map(|line| Assessed::new(line, judged_on(line, today)))
-            .collect();
+            .map(|line| Ok(Assessed::new(line, judged_on(line, today)?)))
+            .collect::<Result<_, CanonicalError>>()?;
         let mut stored = self.read_revisions(tenant, &scopes, &lines, today).await?;
         // The revision facts of each line; only a line whose revision passed is resolved.
         for a in &mut lines {
@@ -131,30 +131,41 @@ impl CommercialTermsService {
             .filter(|a| a.eligibility.is_none())
             .map(|a| a.key)
             .collect();
-        let mut products = Products::default();
+        let mut products = Products::new();
         let resolutions = self
             .resolve_revisions(tenant, &mut stored, &needed, &mut products)
             .await?;
         let days = |a: &Assessed<'_>| [today, a.judged_on];
         for a in lines.iter_mut().filter(|a| a.eligibility.is_none()) {
             let Some(snapshot) = stored.get(&a.key).and_then(Option::as_ref) else {
-                continue;
+                return Err(invariant("missing assessed revision"));
             };
             let book_valid = book_sells_on(snapshot, days(a));
             match resolutions.get(&a.key) {
                 Some(Resolution::Resolved(resolved)) => {
                     a.judge_slots(snapshot, resolved, days(a), book_valid)?;
                 }
-                Some(Resolution::Incomplete) => a.incomplete(book_valid),
-                Some(Resolution::Fault(error)) => {
-                    let cause = call.cause(a.line, "catalog resolution", error)?;
-                    a.unresolved(cause, book_valid);
+                Some(Resolution::Incomplete) => {
+                    a.incomplete(book_valid);
+                    a.answer.omitted(a.line, snapshot);
                 }
-                None => a.unresolved(U::PrerequisiteNotMet, book_valid),
+                Some(Resolution::Fault(source, error)) => {
+                    let cause =
+                        call.cause(&a.line.line_key, a.line.plan_revision_id, source, error)?;
+                    a.unresolved(cause, book_valid);
+                    a.answer.omitted(a.line, snapshot);
+                }
+                None => return Err(invariant("missing assessment resolution")),
             }
         }
-        self.authorize_assessed_prices(ctx, &reader, tenant, &lines)
-            .await?;
+        let prices = distinct_ids(
+            lines
+                .iter()
+                .flat_map(|a| a.bound.iter().map(|b| b.price.price_id)),
+        );
+        self.authorize_price_ids(ctx, &reader, tenant, &prices)
+            .await
+            .map_err(read_failure)?;
         let wanted = distinct_ids(
             lines
                 .iter()
@@ -164,14 +175,13 @@ impl CommercialTermsService {
         let live = self
             .read_live_skus(ctx, tenant, &wanted, &mut products)
             .await?;
-        let mut assessment = BasketAssessment {
-            assessment_id: query.assessment_id,
-            observed_at,
-            results: Vec::new(),
-            resolved_bindings_digests: Vec::new(),
-        };
+        let mut assessment = BasketAssessment::new(query.assessment_id, observed_at);
         for mut a in lines {
-            if let Some(eligibility) = a.eligibility.take() {
+            {
+                let eligibility = a
+                    .eligibility
+                    .take()
+                    .ok_or_else(|| invariant("missing eligibility verdict"))?;
                 let verdict = match eligibility {
                     Eligibility::Decided(verdict) => verdict,
                     Eligibility::Products { bindings, complete } => {
@@ -185,9 +195,9 @@ impl CommercialTermsService {
                 a.answer.verdict(P::EligibilityRules, verdict);
             }
             assessment.results.append(&mut a.answer.results);
-            assessment.resolved_bindings_digests.extend(a.digest);
+            assessment.resolved_lines.extend(a.digest);
         }
-        call.report();
+
         Ok(assessment)
     }
 
@@ -206,12 +216,17 @@ impl CommercialTermsService {
             lines
                 .iter()
                 .filter(|a| seen.insert(a.key))
-                .map(|a| Wanted {
-                    scope: scopes[&a.line.plan_revision_id].clone(),
-                    revision_id: a.line.plan_revision_id,
-                    judged_on: a.judged_on,
+                .map(|a| {
+                    Ok(Wanted {
+                        scope: scopes
+                            .get(&a.line.plan_revision_id)
+                            .ok_or_else(|| invariant("missing revision scope"))?
+                            .clone(),
+                        revision_id: a.line.plan_revision_id,
+                        judged_on: a.judged_on,
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, CanonicalError>>()?,
         );
         let db = self.state.db.db();
         let read = wanted.clone();
@@ -223,8 +238,11 @@ impl CommercialTermsService {
                     let wanted = wanted.clone();
                     Box::pin(async move {
                         let mut stored = Vec::with_capacity(wanted.len());
+                        let mut dimensions = None;
                         for w in wanted.iter() {
-                            stored.push(stored_revision(tx, tenant, w, today).await?);
+                            stored.push(
+                                stored_revision(tx, tenant, w, today, &mut dimensions).await?,
+                            );
                         }
                         Ok(stored)
                     })
@@ -269,12 +287,12 @@ impl CommercialTermsService {
                     .or_default()
                     .extend(snapshot.resolved.iter().map(|r| r.sku_id)),
                 Err(error) => {
-                    resolutions.insert(*key, Resolution::Fault(error));
+                    resolutions.insert(*key, Resolution::Fault("price matrix", error));
                 }
             }
         }
         let versions = match &settings {
-            Ok(_) => self.read_versions(tenant, &skus_by_day, products).await,
+            Ok(_) => self.read_versions(tenant, &skus_by_day, products).await?,
             Err(_) => BTreeMap::new(),
         };
         for key in needed {
@@ -285,16 +303,22 @@ impl CommercialTermsService {
                 continue;
             };
             let resolution = match &settings {
-                Err(error) => Resolution::Fault(error.clone()),
+                Err(error) => Resolution::Fault("tenant settings", error.clone()),
                 Ok(settings) => match versions_of(snapshot, key.1, &versions) {
-                    Err(error) => Resolution::Fault(error),
+                    Err(VersionFault::Dependency(error)) => Resolution::Fault("products", error),
+                    Err(VersionFault::Missing) => {
+                        return Err(invariant("a SKU version was not read"));
+                    }
                     Ok(of_key) => {
                         pricing_reads::project_inputs(snapshot, of_key, &settings.defaults);
                         match project_resolution(snapshot) {
                             Ok(resolved) => Resolution::Resolved(resolved),
                             // The catalog's own data is not enough for a sale: `check` refuses
                             // the line for it, so it is a failed predicate, not a fault.
-                            Err(error) if incomplete_inputs(&error) => Resolution::Incomplete,
+                            Err(error) if incomplete_inputs(&error) => {
+                                tracing::warn!(revision = %key.0, error = %error, diagnostic = ?error.diagnostic(), "incomplete commercial inputs");
+                                Resolution::Incomplete
+                            }
                             // A corrupt stored row is Pricing's own failure to read: it fails
                             // the call, as a corrupt row read in the transaction does.
                             Err(error) => return Err(error),
@@ -315,7 +339,7 @@ impl CommercialTermsService {
         tenant: Uuid,
         wanted: &BTreeMap<time::Date, BTreeSet<Uuid>>,
         products: &mut Products,
-    ) -> VersionReads {
+    ) -> Result<VersionReads, CanonicalError> {
         let mut answers = BTreeMap::new();
         let mut every: Vec<(time::Date, Uuid)> = Vec::new();
         for (day, skus) in wanted {
@@ -327,61 +351,38 @@ impl CommercialTermsService {
         let (registry, actor) = match reads {
             Ok(reads) => reads,
             Err(error) => {
-                return every
+                return Ok(every
                     .into_iter()
                     .map(|at| (at, Err(error.clone())))
-                    .collect();
+                    .collect());
             }
         };
         for (day, sku) in every {
             let answer = if let Some(down) = &products.down {
                 Err(down.clone())
             } else {
-                match registry.sku_version_as_of(&actor, tenant, sku, day).await {
+                match products
+                    .read(pricing_reads::dated_version(
+                        registry.as_ref(),
+                        &actor,
+                        tenant,
+                        sku,
+                        day,
+                    ))
+                    .await
+                {
                     Ok(version) => Ok(version),
-                    Err(error) if error.status_code() == 404 => Ok(None),
+                    Err(error) if denies_caller(&error) => {
+                        tracing::error!(%tenant, %sku, %error, "Products refused Pricing's system actor");
+                        return Err(invariant("Pricing could not read SKU versions"));
+                    }
                     Err(error) if definite_refusal(&error) => Err(error),
                     Err(error) => Err(products.unanswered(&error)),
                 }
             };
             answers.insert((day, sku), answer);
         }
-        answers
-    }
-
-    /// `price:read` on each distinct price the basket's resolved lines bind, asked in the
-    /// decision point's batch call, each price then visible in its scope. A price several lines
-    /// bind is asked once; the first refusal fails the whole call.
-    async fn authorize_assessed_prices(
-        &self,
-        ctx: &SecurityContext,
-        reader: &PricingReadProvider,
-        tenant: Uuid,
-        lines: &[Assessed<'_>],
-    ) -> Result<(), CanonicalError> {
-        let prices = distinct_ids(
-            lines
-                .iter()
-                .flat_map(|a| a.bound.iter().map(|b| b.price.price_id)),
-        );
-        if prices.is_empty() {
-            return Ok(());
-        }
-        let scopes = reader
-            .scopes(ctx, tenant, &resource_types::PRICE, &prices)
-            .await?;
-        let conn = self
-            .state
-            .db
-            .conn()
-            .map_err(|e| read_failure(DoorError::from(e)))?;
-        for (price, scope) in prices.iter().zip(&scopes) {
-            price_repo::find(&conn, scope, tenant, *price)
-                .await
-                .map_err(|e| read_failure(DoorError::Repo(e)))?
-                .ok_or_else(|| CanonicalError::from(R::PermissionDenied))?;
-        }
-        Ok(())
+        Ok(answers)
     }
 
     /// The live SKU of each wanted id, read from Products as the caller in the catalog tenant:
@@ -390,7 +391,7 @@ impl CommercialTermsService {
     /// # Errors
     /// Products' refusal of the caller (401, 403), which fails the whole call as it fails
     /// `check`.
-    async fn read_live_skus(
+    pub(super) async fn read_live_skus(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
@@ -407,14 +408,17 @@ impl CommercialTermsService {
         let registry = match reference_registry::resolve(&self.state.hub) {
             Ok(registry) => registry,
             Err(error) => {
-                let error = products.unanswered(&error);
+                let error = products.answered(error)?;
                 return Ok(wanted.iter().map(|id| (*id, Err(error.clone()))).collect());
             }
         };
-        match registry.skus_for_write(ctx, tenant, wanted).await {
+        match products
+            .read(registry.skus_for_write(ctx, tenant, wanted))
+            .await
+        {
             Ok(found) => live.extend(found.into_iter().map(|sku| (sku.id, Ok(sku)))),
             Err(error) => {
-                let error = products.answered(errors::products(error))?;
+                let error = products.answered(error)?;
                 return Ok(wanted.iter().map(|id| (*id, Err(error.clone()))).collect());
             }
         }
@@ -424,9 +428,12 @@ impl CommercialTermsService {
             }
             let answer = match &products.down {
                 Some(down) => Err(down.clone()),
-                None => match registry.sku_for_write(ctx, tenant, *id).await {
+                None => match products
+                    .read(registry.sku_for_write(ctx, tenant, *id))
+                    .await
+                {
                     Ok(sku) => Ok(sku),
-                    Err(error) => Err(products.answered(errors::products(error))?),
+                    Err(error) => Err(products.answered(error)?),
                 },
             };
             live.insert(*id, answer);
@@ -464,6 +471,13 @@ struct Fault {
     first_plan_revision_id: Uuid,
 }
 
+// Report accumulated faults even when a later gate refuses the call.
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
 impl Call {
     /// The cause a dependency's error on one line's read leaves the line's dependent predicates
     /// with: a definite refusal is [`U::DependencyRefused`], anything else (an outage, a timeout,
@@ -475,7 +489,8 @@ impl Call {
     /// which fails the whole call as it fails `check`.
     fn cause(
         &mut self,
-        line: &AssessmentLineQuery,
+        line_key: &str,
+        revision: Uuid,
         dependency: &'static str,
         error: &CanonicalError,
     ) -> Result<U, CanonicalError> {
@@ -489,8 +504,8 @@ impl Call {
         };
         tracing::debug!(
             assessment_id = %self.assessment_id,
-            line_key = %line.line_key,
-            plan_revision_id = %line.plan_revision_id,
+            line_key = %line_key,
+            plan_revision_id = %revision,
             dependency,
             status = error.status_code(),
             ?cause,
@@ -507,8 +522,8 @@ impl Call {
                 cause,
                 diagnostic: error.diagnostic().unwrap_or_default().to_owned(),
                 lines: 0,
-                first_line_key: line.line_key.clone(),
-                first_plan_revision_id: line.plan_revision_id,
+                first_line_key: line_key.to_owned(),
+                first_plan_revision_id: revision,
             })
             .lines += 1;
         Ok(cause)
@@ -536,33 +551,65 @@ impl Call {
 }
 
 /// Products as one call has seen it: once it fails to answer, it is not asked again in the call.
-#[derive(Default)]
-struct Products {
+pub(super) struct Products {
+    deadline: Option<tokio::time::Instant>,
     /// The first failure to answer, which every later Products read of the call takes.
     down: Option<CanonicalError>,
 }
 
 impl Products {
-    /// An error that is no answer from Products (an outage, a timeout, rate limiting,
-    /// contention), as the call keeps it: the registry's unavailability, noted as the call's.
-    fn unanswered(&mut self, error: &CanonicalError) -> CanonicalError {
-        let error = support::registry_unavailable(error);
-        self.down.get_or_insert_with(|| error.clone());
-        error
+    /// All Products requests share the basket budget (Orders D-94).
+    fn new() -> Self {
+        Self {
+            deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
+            down: None,
+        }
     }
 
-    /// An error Products answered (already classified by [`errors::products`]): a refusal of the
-    /// caller fails the call; an unavailability is noted as the call's; a definite refusal of
-    /// the read stays the read's own.
-    fn answered(&mut self, error: CanonicalError) -> Result<CanonicalError, CanonicalError> {
-        if denies_caller(&error) {
-            return Err(error);
+    /// Admission stops at the first fault and uses its own request budget.
+    pub(super) fn admission() -> Self {
+        Self {
+            deadline: None,
+            down: None,
         }
-        if !definite_refusal(&error) {
+    }
+
+    async fn read<T>(
+        &self,
+        request: impl Future<Output = Result<T, CanonicalError>>,
+    ) -> Result<T, CanonicalError> {
+        let Some(deadline) = self.deadline else {
+            return request.await;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(support::unavailable());
+        }
+        tokio::time::timeout_at(deadline, request)
+            .await
+            .unwrap_or_else(|_| Err(support::unavailable()))
+    }
+
+    // Preserve the original diagnostic until Call reports it. A corrupt row
+    // says nothing about the availability of other SKUs.
+    fn unanswered(&mut self, error: &CanonicalError) -> CanonicalError {
+        if matches!(error.status_code(), 429 | 503 | 504)
+            || (error.status_code() == 409 && !definite_refusal(error))
+        {
             self.down.get_or_insert_with(|| error.clone());
         }
-        Ok(error)
+        error.clone()
     }
+
+    fn answered(&mut self, error: CanonicalError) -> Result<CanonicalError, CanonicalError> {
+        if self.deadline.is_none() || denies_caller(&error) {
+            return Err(error);
+        }
+        Ok(self.unanswered(&error))
+    }
+}
+
+fn invariant(message: &'static str) -> CanonicalError {
+    CanonicalError::internal(message).create()
 }
 
 /// How one distinct revision and day resolved.
@@ -572,7 +619,7 @@ enum Resolution {
     /// The catalog's data is not enough for a sale (`INCOMPLETE_COMMERCIAL_INPUTS`).
     Incomplete,
     /// A dependency's error while resolving: the matrix, the tenant settings or a SKU version.
-    Fault(CanonicalError),
+    Fault(&'static str, CanonicalError),
 }
 
 /// What decides a line's `eligibility-rules` once its revision is judged.
@@ -599,7 +646,7 @@ struct Assessed<'q> {
     eligibility: Option<Eligibility>,
     /// The bindings the line's requested slots resolved to, whose prices are authorized.
     bound: Vec<AcceptedBinding>,
-    digest: Option<LineDigest>,
+    digest: Option<ResolvedLine>,
 }
 
 impl<'q> Assessed<'q> {
@@ -694,7 +741,8 @@ impl<'q> Assessed<'q> {
                     V::Failed(reason)
                 }
                 Ok(binding) => {
-                    let verdict = match validate_binding_market(&self.line.market, &binding) {
+                    let verdict = match validate_catalog_binding(&self.line.market, &binding, None)
+                    {
                         Ok(()) => price_verdict(snapshot, &binding, days)?,
                         Err(refusal) => refused(refusal)?,
                     };
@@ -714,11 +762,11 @@ impl<'q> Assessed<'q> {
         // `selected` folds the same per-slot rules the results above came from, so a digest is
         // answered exactly when `check` would accept the line's selection.
         if let Ok(selected) = selected(self.line.plan_id, &self.line.selections, resolved) {
-            self.digest = Some(LineDigest {
-                line_key: self.line.line_key.clone(),
-                digest: selected_bindings_digest(resolved, &self.line.selections)?,
-                bindings: selected,
-            });
+            self.digest = Some(ResolvedLine::new(
+                self.line,
+                selected_bindings_digest(resolved, &self.line.selections)?,
+                selected,
+            ));
         }
         self.bound.clone_from(&bindings);
         // D-524: the book sells today and on the judged day, judged before any live SKU.
@@ -752,22 +800,35 @@ fn judge_live(
     complete: bool,
     live: &BTreeMap<Uuid, Result<Sku, CanonicalError>>,
 ) -> Result<V, CanonicalError> {
-    let mut skus = Vec::with_capacity(bindings.len());
-    for b in bindings {
-        match live.get(&b.sku_id) {
-            Some(Ok(sku)) => skus.push(sku.clone()),
-            Some(Err(error)) => return call.cause(a.line, "products", error).map(V::Unevaluable),
-            None => {
-                return Err(CanonicalError::internal("a live SKU was not read").create());
+    // A missing head prevents a pass, but it cannot undo a refusal from
+    // another head. Inspect every available observation before using the
+    // first dependency error in selection order.
+    let mut missing = None;
+    for binding in bindings {
+        match live.get(&binding.sku_id) {
+            Some(Ok(sku)) => {
+                if let Err(refusal) =
+                    judge_skus(snapshot, true, std::slice::from_ref(sku), a.judged_on, true)
+                {
+                    return refused(refusal);
+                }
             }
+            Some(Err(error)) => {
+                missing.get_or_insert(error);
+            }
+            None => return Err(invariant("a live SKU was not read")),
         }
     }
-    // The revision is current: `revision-available` passed before eligibility is judged.
-    match judge_skus(snapshot, true, &skus, a.judged_on, true) {
-        Ok(()) if complete => Ok(V::Passed),
-        Ok(()) => Ok(V::Unevaluable(U::PrerequisiteNotMet)),
-        Err(refusal) => refused(refusal),
+    if let Some(error) = missing {
+        return call
+            .cause(&a.line.line_key, a.line.plan_revision_id, "products", error)
+            .map(V::Unevaluable);
     }
+    Ok(if complete {
+        V::Passed
+    } else {
+        V::Unevaluable(U::PrerequisiteNotMet)
+    })
 }
 
 /// The price rule of one resolved binding on `days` ([`validate_price_on_sale`]), as `check`
@@ -808,6 +869,24 @@ fn validate_basket(lines: &[AssessmentLineQuery]) -> Result<(), CanonicalError> 
             "ASSESSMENT_SELECTIONS_TOO_MANY",
         ));
     }
+    for line in lines {
+        if line.line_key.chars().count() > ASSESSMENT_TEXT_MAX {
+            return Err(pricing_reads::plan_invalid(
+                "lines",
+                "ASSESSMENT_LINE_KEY_TOO_LONG",
+            ));
+        }
+        if line.selections.iter().any(|s| {
+            s.dimension_value
+                .as_ref()
+                .is_some_and(|v| v.chars().count() > ASSESSMENT_TEXT_MAX)
+        }) {
+            return Err(pricing_reads::plan_invalid(
+                "lines",
+                "ASSESSMENT_DIMENSION_TOO_LONG",
+            ));
+        }
+    }
     let mut keys = BTreeSet::new();
     if !lines.iter().all(|l| keys.insert(l.line_key.as_str())) {
         return Err(pricing_reads::plan_invalid(
@@ -818,6 +897,13 @@ fn validate_basket(lines: &[AssessmentLineQuery]) -> Result<(), CanonicalError> 
     Ok(())
 }
 
+/// A missing map entry is a broken read invariant. A failed lookup is a
+/// dependency verdict for the lines needing this SKU.
+enum VersionFault {
+    Missing,
+    Dependency(CanonicalError),
+}
+
 /// The SKU versions one revision's matrix needs on `day`, taken from the call's reads.
 /// # Errors
 /// The first SKU's read error, in SKU order, as `check`'s one read per SKU meets it.
@@ -825,7 +911,7 @@ fn versions_of(
     snapshot: &ReadSnapshot,
     day: time::Date,
     versions: &VersionReads,
-) -> Result<BTreeMap<Uuid, SkuVersion>, CanonicalError> {
+) -> Result<BTreeMap<Uuid, SkuVersion>, VersionFault> {
     let skus: BTreeSet<Uuid> = snapshot.resolved.iter().map(|r| r.sku_id).collect();
     let mut of_key = BTreeMap::new();
     for sku in skus {
@@ -834,9 +920,9 @@ fn versions_of(
                 of_key.insert(sku, version.clone());
             }
             Some(Ok(None)) => {}
-            Some(Err(error)) => return Err(error.clone()),
+            Some(Err(error)) => return Err(VersionFault::Dependency(error.clone())),
             None => {
-                return Err(CanonicalError::internal("a SKU version was not read").create());
+                return Err(VersionFault::Missing);
             }
         }
     }
@@ -849,7 +935,7 @@ fn incomplete_inputs(error: &CanonicalError) -> bool {
     matches!(
         error,
         CanonicalError::FailedPrecondition { ctx, .. }
-            if ctx.violations.iter().any(|v| v.type_ == "INCOMPLETE_COMMERCIAL_INPUTS")
+            if ctx.violations.iter().any(|v| v.type_ == R::IncompleteCommercialInputs.code())
     )
 }
 
@@ -862,9 +948,12 @@ fn distinct_ids(ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
 /// The day a line is judged on: its activation's UTC date, else today. `check` normalizes
 /// `start_at` to UTC before it takes any date of it, so both judge an offset activation on the
 /// same day.
-fn judged_on(line: &AssessmentLineQuery, today: time::Date) -> time::Date {
-    line.start_at
-        .map_or(today, |at| at.to_offset(time::UtcOffset::UTC).date())
+fn judged_on(line: &AssessmentLineQuery, today: time::Date) -> Result<time::Date, CanonicalError> {
+    line.start_at.map_or(Ok(today), |at| {
+        at.checked_to_offset(time::UtcOffset::UTC)
+            .map(time::OffsetDateTime::date)
+            .ok_or_else(|| pricing_reads::plan_invalid("lines", "START_AT_OUT_OF_RANGE"))
+    })
 }
 
 /// Whether an error refuses the caller rather than the line: not authenticated, or not allowed
@@ -890,21 +979,20 @@ async fn stored_revision(
     tenant: Uuid,
     w: &Wanted,
     today: time::Date,
+    dimensions: &mut Option<pricing_reads::DimensionRows>,
 ) -> Result<Option<ReadSnapshot>, DoorError> {
-    if plan_revision_repo::find(tx, &w.scope, tenant, w.revision_id)
-        .await?
-        .is_none()
-    {
+    let Some(revision) = plan_revision_repo::find(tx, &w.scope, tenant, w.revision_id).await?
+    else {
         return Ok(None);
-    }
-    match pricing_reads::read_stored_at(
+    };
+    match pricing_reads::read_revision_at(
         tx,
-        &w.scope,
         tenant,
-        w.revision_id,
+        revision,
         None,
         w.judged_on,
         today,
+        dimensions,
     )
     .await
     {
@@ -985,8 +1073,18 @@ impl Answer {
         });
     }
 
-    /// One `dimension-market` per distinct requested slot, all `verdict`. The revision's items
-    /// are not known before it resolves, so an unselected item has no result.
+    /// A visible revision already tells us which items were omitted, even
+    /// when an external dependency prevents projecting its bindings.
+    fn omitted(&mut self, line: &AssessmentLineQuery, snapshot: &ReadSnapshot) {
+        let selected: BTreeSet<_> = line.selections.iter().map(|s| s.item_id).collect();
+        for item in &snapshot.context.items {
+            if !selected.contains(&item.id) {
+                self.slot(Some(item.id), None, V::Failed(R::IncompleteSelection));
+            }
+        }
+    }
+
+    /// One verdict for each distinct requested slot.
     fn slots_answered(&mut self, line: &AssessmentLineQuery, verdict: &V) {
         for s in distinct(&line.selections) {
             self.slot(Some(s.item_id), s.dimension_value.clone(), verdict.clone());
@@ -1001,4 +1099,45 @@ fn distinct(selections: &[BindingSelection]) -> Vec<&BindingSelection> {
         .iter()
         .filter(|s| seen.insert((s.item_id, s.dimension_value.clone())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_fault_records_the_first_line_and_affected_count() {
+        let mut call = Call {
+            assessment_id: Uuid::now_v7(),
+            tenant: Uuid::now_v7(),
+            faults: BTreeMap::new(),
+        };
+        let first = Uuid::now_v7();
+        let error = support::unavailable();
+        for (line, revision) in [("first", first), ("second", Uuid::now_v7())] {
+            assert!(matches!(
+                call.cause(line, revision, "products", &error),
+                Ok(U::DependencyUnavailable)
+            ));
+        }
+        assert_eq!(call.faults.len(), 1);
+        assert!(call.faults.values().any(|fault| fault.lines == 2
+            && fault.first_line_key == "first"
+            && fault.first_plan_revision_id == first));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_shared_outage_stops_later_products_reads() {
+        let mut products = Products::new();
+        let corrupt = invariant("bad SKU");
+        products.unanswered(&corrupt);
+        assert!(products.down.is_none());
+        let blocked = std::future::pending::<Result<(), CanonicalError>>();
+        let Err(timeout) = products.read(blocked).await else {
+            panic!("read must time out")
+        };
+        products.unanswered(&timeout);
+        assert!(products.down.is_some());
+        assert!(products.read(async { Ok(()) }).await.is_err());
+    }
 }
