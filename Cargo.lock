@@ -4414,14 +4414,12 @@ dependencies = [
  "fnv",
  "futures-util",
  "gts",
- "hex",
  "http",
  "inventory",
  "jsonschema 0.60.2",
  "opentelemetry",
  "opentelemetry_sdk",
  "regex",
- "ryu",
  "sea-orm",
  "sea-orm-migration",
  "secrecy",
@@ -4440,7 +4438,6 @@ dependencies = [
  "tracing-test",
  "utoipa",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
