@@ -78,9 +78,11 @@ T-D-73).
   - At a binding's `ends_on` inside the period, Rating resolves again on that date with the same
     pins for the rest of the period (D-397, D-425). `effective_to` is never a slice point.
   - An uncovered cell fails closed (`price_uncovered`) and is never priced at zero.
-  - Rating calls as the system subject `bss-rating.system`, with pricing `plan:read` for resolve
-    and `price:read` for the pinned read (D-424), and a `SecurityContext` built per work item for
-    its seller tenant (`subject_tenant_id` = `CatalogRef.tenant_id`; pricing D-523).
+  - Rating calls as its service principal, a platform service subject homed at the platform root
+    (as Orders D-194), naming the work item's seller tenant as `CatalogRef.tenant_id`, with pricing
+    `plan:service_read` for resolve and `price:service_read` for the pinned read, decided in the
+    seller's tenant (pricing D-567, D-424). *Amended 2026-12-21*: in place of `bss-rating.system`
+    with a `SecurityContext` built per work item for its seller tenant (pricing D-523).
 - **Binding of record.** The binding of record is stored verbatim, in insert-only
   `bss_rating__pricing_binding`. It holds:
   - `(revision_id, date, pins)`;
