@@ -344,7 +344,7 @@ The following sections keep the runtime procedures of these namespaces — their
                     -- 14 §3.6; no pins on the fact → pending(pins_unavailable);
                     -- Pricing 503 / unavailable → pending(pricing_unavailable)
                     -- the rater re-derives (binding, engine) under the child lock and restarts on mismatch
-  PricingBindingStore.ensure(tenant, binding_digest)       -- resolve as bss-rating.system for subject tenant = seller, plan:read;
+  PricingBindingStore.ensure(tenant, binding_digest)       -- resolve as Rating's service principal, catalog = seller, plan:service_read;
                                                            -- AcceptedBindings stored verbatim
   DerivedDeclarationStore.ensure(tenant, meter)            -- usage bindings; Products read (R-31)
   SubscriptionVersionStore.ensure(tenant, subscription_id, latest)
@@ -385,7 +385,7 @@ The following sections keep the runtime procedures of these namespaces — their
        loop:
          stored = newest bss_rating__pricing_resolve row of (revision_id, date, item_id, pins)
          stored and (fresh_from is none or stored.fetched_on ≥ fresh_from) → r = stored; skip the call
-         r = PricingReadV1.resolve(ctx = per-work-item context of the seller tenant (D-523),
+         r = PricingReadV1.resolve(ctx = Rating's service principal (D-567),
                 ResolveQuery{catalog: {tenant_id = seller},
                 revision_id, date, item_id, pins})                             -- T-D-73, D-424
              503 REGISTRY_UNAVAILABLE / unavailable → pending(pricing_unavailable), retry
