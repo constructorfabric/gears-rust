@@ -651,6 +651,53 @@ async fn a_hook_failing_the_repeated_tenant_erased_holds_the_hard_delete_back() 
     );
 }
 
+/// A hook that fails the repeated `TenantErased` terminally parks the
+/// tenant for an operator, before its cleanup runs. The repeat goes out as
+/// AM's system actor, not as the caller who erased the tenant.
+#[tokio::test]
+async fn a_terminal_failure_of_the_repeated_tenant_erased_parks_the_tenant() {
+    use crate::domain::system_actor::AM_SYSTEM_ACTOR_UUID;
+
+    let repo = Arc::new(FakeTenantRepo::with_root(ROOT));
+    let notifier = RecordingNotifier::answering(
+        repo.clone(),
+        vec![
+            Ok(()),
+            Err(PrincipalLifecycleHookError::Terminal {
+                detail: "usage store rejects the tenant".to_owned(),
+            }),
+        ],
+    );
+    let svc = service(repo.clone(), mock_enforcer(), 0).with_principal_lifecycle(notifier.clone());
+    svc.register_hard_delete_hook(recording_cleanup(&notifier));
+    create_child(&svc).await;
+    svc.delete_tenant(&ctx(), CHILD).await.expect("soft delete");
+    svc.erase_tenant(&ctx(), CHILD).await.expect("erase");
+
+    let result = svc.hard_delete_batch(64).await;
+
+    assert_eq!((result.cleaned, result.deferred, result.failed), (0, 0, 1));
+    assert_eq!(
+        notifier.steps(),
+        vec![Step::Event(PrincipalLifecycleEvent::TenantErased { tenant_id: CHILD }); 2],
+        "no cleanup after a terminal failure"
+    );
+    assert!(
+        repo.find_by_id_unchecked(CHILD).is_some(),
+        "the tenant is kept"
+    );
+    let seen = notifier.seen();
+    assert_eq!(
+        seen[0].subject_id,
+        ctx().subject_id(),
+        "the erasure goes out as its caller"
+    );
+    assert_eq!(
+        seen[1].subject_id, AM_SYSTEM_ACTOR_UUID,
+        "the repeat goes out as AM's system actor"
+    );
+}
+
 /// The tenant's own id marks an erased name, so no create or rename may
 /// set it; another UUID-shaped name stays valid.
 #[tokio::test]

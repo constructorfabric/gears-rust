@@ -244,8 +244,10 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
              tenant is still hard-deleted when its retention window ends, but only after \
              every hook has taken `TenantErased` once more; a hook that keeps failing holds \
              the hard delete back, as a failing cleanup hook does for any tenant. \
-             Only a `deleted` tenant can be erased (`failed_precondition` otherwise; delete \
-             it first). A deletion alone never erases. Idempotent: a second call writes \
+             Only a `deleted` tenant can be erased (`failed_precondition` otherwise, the \
+             root tenant included), and only until its hard delete removes it (`not_found` \
+             after that), so an account's deletion erases its tenants within their retention \
+             window. A deletion alone never erases. Idempotent: a second call writes \
              nothing and tells the other gears again, so a 503 is retried with the same \
              call. Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit \
              constraint as the `suspend` endpoint.",

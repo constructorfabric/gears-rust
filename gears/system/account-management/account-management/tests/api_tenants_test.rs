@@ -853,9 +853,14 @@ async fn erase_tenant_rejects_a_tenant_that_is_not_deleted_with_400() {
     let resp = router.clone().oneshot(erase_req).await.expect("router");
     let (status, body) = response_problem(resp).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body.is_object(),
-        "expected canonical Problem envelope, got {body}"
+    assert_eq!(
+        body["type"],
+        toolkit_gts::gts_uri!("cf.core.errors.err.v1~cf.core.err.failed_precondition.v1~"),
+        "{body}"
+    );
+    assert_eq!(
+        body["context"]["violations"][0]["type"], "PRECONDITION_FAILED",
+        "{body}"
     );
 
     let get = json_request(

@@ -1764,7 +1764,9 @@ impl TenantFacade {
     /// setting, `enabled`, `notBefore` and the brute-force and password
     /// policies among them, stays out of the body and keeps the value it
     /// has when the update lands, so an operator change made since the read
-    /// is not undone.
+    /// is not undone. A change to one of the carried fields made between
+    /// the read and the update is overwritten: Keycloak's realm update has
+    /// no conditional form.
     ///
     /// Returns whether a display name was replaced: `false` when no realm
     /// of the tenant held the name, including a realm that went between
@@ -1785,6 +1787,9 @@ impl TenantFacade {
     ) -> Result<bool, PluginError> {
         let realm_name = format!("realm-{tenant_id}");
         let realm = realm_name.as_str();
+        // Which request a timeout cut short, for the error.
+        let updating = std::sync::atomic::AtomicBool::new(false);
+        let updating = &updating;
         let erase = async {
             let owned = self
                 .kc_factory
@@ -1797,6 +1802,7 @@ impl TenantFacade {
             };
             let payload = erasure_update_body(&representation, tenant_id);
             let payload = &payload;
+            updating.store(true, std::sync::atomic::Ordering::Relaxed);
             self.kc_factory
                 .with_reactive_401_bootstrap(|bootstrap| async move {
                     self.put_realm(&bootstrap, realm, payload).await
@@ -1808,7 +1814,11 @@ impl TenantFacade {
             .await
             .unwrap_or_else(|_elapsed| {
                 Err(PluginError::KcRest {
-                    method: "PUT",
+                    method: if updating.load(std::sync::atomic::Ordering::Relaxed) {
+                        "PUT"
+                    } else {
+                        "GET"
+                    },
                     path_template: "/admin/realms/{realm}".into(),
                     status: KcStatusKind::Timeout,
                     body_first_2kb: format!(

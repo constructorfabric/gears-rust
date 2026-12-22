@@ -27,7 +27,9 @@
 //!   that reports a blocker refuses the delete, and so does AM's own check
 //!   over the tenant's resource groups, which always runs as well.
 //! * [`TenantLifecycleHookV1::cleanup_tenant`], during the hard delete: remove
-//!   the gear's leftovers for a tenant that is being erased. Every hook is
+//!   the gear's leftovers for a tenant that is being hard-deleted (not a
+//!   name erasure, which is
+//!   [`crate::PrincipalLifecycleEvent::TenantErased`]). Every hook is
 //!   called, a failing one does not stop the others, and AM keeps the tenant
 //!   row until all succeed.
 //!

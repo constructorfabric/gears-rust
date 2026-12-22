@@ -52,7 +52,9 @@ use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{
     FieldToColumn, LimitCfg, ODataFieldMapping, PaginateOdataTryError, paginate_odata_try,
 };
-use toolkit_db::secure::{DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
+use toolkit_db::secure::{
+    DbTx, ScopeError, SecureEntityExt, SecureInsertExt, SecureUpdateExt, is_unique_violation,
+};
 use toolkit_odata::filter::{FilterOp, ODataValue};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
@@ -388,7 +390,17 @@ async fn insert_pending(
                     .map_err(map_scope_to_tx)?
                     .exec_with_returning(tx)
                     .await
-                    .map_err(map_scope_to_tx)
+                    .map_err(|err| match err {
+                        // A pending request already exists: routine, so
+                        // classified here rather than by the generic DB
+                        // classifier, which logs a warning.
+                        ScopeError::Db(db_err) if is_unique_violation(&db_err) => {
+                            TxError::Domain(DomainError::AlreadyExists {
+                                detail: "a pending conversion request exists".to_owned(),
+                            })
+                        }
+                        other => map_scope_to_tx(other),
+                    })
             })
         })
     })
@@ -396,8 +408,8 @@ async fn insert_pending(
 
     match insert_res {
         Ok(model) => entity_to_conversion(model),
-        // A unique violation leaves the transaction and is classified
-        // as `AlreadyExists`; the INSERT is the only write in it.
+        // A unique violation leaves the transaction as `AlreadyExists`;
+        // the INSERT is the only write in it.
         Err(DomainError::AlreadyExists { .. }) => {
             // Partial-unique-index violation on
             // `ux_conversion_requests_pending` — re-read the existing

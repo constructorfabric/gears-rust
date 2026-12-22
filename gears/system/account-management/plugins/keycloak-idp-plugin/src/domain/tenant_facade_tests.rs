@@ -247,9 +247,32 @@ fn build_facade_with_tenant_metrics(
     hook: Arc<dyn TenantAccountPurgeHook>,
     tenant_metrics: Arc<dyn TenantLifecycleMetricsPort>,
 ) -> TenantFacade {
+    build_facade_from_parts(server, client, hook, tenant_metrics, tenant_facade_cfg())
+}
+
+/// [`build_facade`] with `provision_timeout_ms` set to `ms`.
+fn build_facade_with_provision_timeout(server: &MockServer, ms: u64) -> TenantFacade {
+    build_facade_from_parts(
+        server,
+        Arc::new(StubCredStore),
+        noop_purge_hook(),
+        noop_tenant_metrics(),
+        TenantFacadeConfig {
+            provision_timeout_ms: ms,
+            ..tenant_facade_cfg()
+        },
+    )
+}
+
+fn build_facade_from_parts(
+    server: &MockServer,
+    client: Arc<dyn CredStoreClientV1>,
+    hook: Arc<dyn TenantAccountPurgeHook>,
+    tenant_metrics: Arc<dyn TenantLifecycleMetricsPort>,
+    tenant_cfg: TenantFacadeConfig,
+) -> TenantFacade {
     let kc_cfg = keycloak_cfg(&server.uri());
     let realm_admin_cfg = kc_cfg.realm_admin.clone();
-    let tenant_cfg = tenant_facade_cfg();
 
     let cs_reader = CredStoreReader::new(Arc::clone(&client), build_system_ctx(Uuid::nil()));
     let cs_writer = CredStoreWriter::new(client, build_system_ctx(Uuid::nil()));
@@ -6096,6 +6119,130 @@ async fn erasure_update_failure_surfaces_the_status() {
         );
     })
     .await;
+}
+
+/// A failed realm read surfaces too: 403 as `BootstrapPermsMissing`, so a
+/// read the plugin may not make never passes for an absent realm, and any
+/// other failure as `KcRest` with its status. Nothing is written.
+#[tokio::test]
+async fn erasure_read_failure_surfaces_and_writes_nothing() {
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    for status in [403_u16, 503] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(ResponseTemplate::new(status).set_body_string("no"))
+                .mount(&server)
+                .await;
+
+            let err = build_facade(&server)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .expect_err("a failed read fails the erasure");
+            let expected = if status == 403 {
+                matches!(err, PluginError::BootstrapPermsMissing { .. })
+            } else {
+                matches!(
+                    err,
+                    PluginError::KcRest {
+                        method: "GET",
+                        status: KcStatusKind::Http(503),
+                        ..
+                    }
+                )
+            };
+            assert!(expected, "{status}: {err}");
+            assert!(realm_puts(&server, &realm).await.is_empty(), "{status}");
+        })
+        .await;
+    }
+}
+
+/// A 403 on the update is `BootstrapPermsMissing`, not success.
+#[tokio::test]
+async fn erasure_update_forbidden_is_bootstrap_perms_missing() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let err = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect_err("403 on the update");
+        assert!(
+            matches!(err, PluginError::BootstrapPermsMissing { .. }),
+            "{err}"
+        );
+    })
+    .await;
+}
+
+/// The erasure is bounded by `provision_timeout_ms`, and the timeout names
+/// the request it cut short.
+#[tokio::test]
+async fn erasure_timeout_names_the_request_in_flight() {
+    use std::time::Duration;
+
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    for slow in ["GET", "PUT"] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            let read = ResponseTemplate::new(200)
+                .set_body_json(realm_body_with_owner(&realm, tenant_uuid));
+            let read = if slow == "GET" {
+                read.set_delay(Duration::from_secs(5))
+            } else {
+                read
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(read)
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(5)))
+                .mount(&server)
+                .await;
+
+            let err = build_facade_with_provision_timeout(&server, 500)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .expect_err("the erasure must time out");
+            assert!(
+                matches!(
+                    err,
+                    PluginError::KcRest {
+                        method,
+                        status: KcStatusKind::Timeout,
+                        ..
+                    } if method == slow
+                ),
+                "{slow}: {err}"
+            );
+        })
+        .await;
+    }
 }
 
 /// The plugin's principal-lifecycle hook acts on `TenantErased` and

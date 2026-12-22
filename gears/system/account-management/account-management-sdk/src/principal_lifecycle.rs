@@ -54,7 +54,15 @@
 //!   every hook sees the event again, including hooks that succeeded the
 //!   first time. The hard delete of an erased tenant also delivers
 //!   `TenantErased` once more, and on a failure delivers it again on its
-//!   next attempt. Hooks MUST be idempotent.
+//!   next attempt. Two deliveries of one event can also overlap: a retry
+//!   that starts while the first call still runs, or an erasure that lands
+//!   while a hard delete delivers `TenantErased` again. Hooks MUST be
+//!   idempotent and tolerate running concurrently for the same event.
+//! * **To the hooks registered at that moment.** AM resolves the hooks in
+//!   its own process each time it delivers. A gear that runs in another
+//!   process, or whose hook is registered only later, does not hear the
+//!   event, and AM keeps no record of an erasure once the tenant is
+//!   hard-deleted: after that, nothing delivers `TenantErased` for it.
 //! * **Cancellable.** AM awaits the hook under a time budget and drops it
 //!   when the budget runs out, when the caller of the operation goes away,
 //!   or when AM shuts down; the hook then stops at whatever await point it
@@ -91,11 +99,12 @@
 //!   `TenantErased` for a tenant whose state is already gone.
 //! * **Already authorized.** AM has authorized the operation before it
 //!   delivers the event. The `SecurityContext` passed along identifies the
-//!   actor for audit only — the end user for a user delete or a tenant
-//!   erasure, AM's system actor when a hard delete delivers `TenantErased`
-//!   again — and a hook MUST NOT gate its cleanup on that actor's own
-//!   permissions, which typically cannot see every scope the cleanup has to
-//!   reach.
+//!   actor for audit only — the caller for a user delete or a tenant
+//!   erasure, AM's platform-scoped system actor when a hard delete delivers
+//!   `TenantErased` again — and a hook MUST NOT gate its cleanup on that
+//!   actor's own permissions, which typically cannot see every scope the
+//!   cleanup has to reach. Nor may a hook widen what it reads or changes
+//!   because of that actor: it acts on the event's ids only.
 
 use async_trait::async_trait;
 use toolkit_security::SecurityContext;
@@ -124,8 +133,8 @@ pub enum PrincipalLifecycleEvent {
     /// of an erased tenant; never for a tenant whose name was not erased.
     /// The tenant-lifecycle cleanup at a hard delete is not an erasure: a
     /// gear may keep the name of a tenant it cleaned up until it hears this
-    /// event. AM tells an erased name by its value, the tenant's own id,
-    /// which create and rename refuse. A tenant that took its own id as a
+    /// event. AM tells an erased name by its value, the tenant's own id in
+    /// its lowercase hyphenated form, which create and rename refuse. A tenant that took its own id as a
     /// name before that was refused counts as erased, so its hard delete
     /// delivers this event as well. A gear may still hold a name such a
     /// tenant had before that rename, and MUST replace it as for any other
@@ -133,6 +142,11 @@ pub enum PrincipalLifecycleEvent {
     /// The tenant stays soft-deleted, and its retention window is unchanged;
     /// at the end of it the hard delete waits until every hook has taken this
     /// event once more.
+    ///
+    /// An erasure covers one tenant: an account's deletion erases each of
+    /// its deleted tenants, every descendant included, and only within the
+    /// tenant's retention window, since a hard-deleted tenant can no longer
+    /// be erased.
     TenantErased { tenant_id: Uuid },
 }
 
@@ -144,6 +158,16 @@ impl PrincipalLifecycleEvent {
         match self {
             Self::UserDeprovisioned { .. } => "user_deprovisioned",
             Self::TenantErased { .. } => "tenant_erased",
+        }
+    }
+
+    /// The tenant the event is about, for logs.
+    #[must_use]
+    pub const fn tenant_id(&self) -> Uuid {
+        match self {
+            Self::UserDeprovisioned { tenant_id, .. } | Self::TenantErased { tenant_id } => {
+                *tenant_id
+            }
         }
     }
 }

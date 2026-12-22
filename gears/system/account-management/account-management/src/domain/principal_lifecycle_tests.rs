@@ -18,12 +18,15 @@ fn request_path_maps_retryable_to_service_unavailable_and_terminal_to_internal()
     let retryable = into_domain_error(
         &event,
         PrincipalLifecycleHookError::Retryable {
-            detail: "x".to_owned(),
+            detail: "kc:GET /admin/realms/{realm} -> 502: upstream kc.internal".to_owned(),
         },
     );
+    let DomainError::ServiceUnavailable { detail, .. } = &retryable else {
+        panic!("{retryable:?}");
+    };
     assert!(
-        matches!(retryable, DomainError::ServiceUnavailable { .. }),
-        "{retryable:?}"
+        !detail.contains("kc.internal"),
+        "the hook's text must not reach the client: {detail}"
     );
 
     let terminal = into_domain_error(

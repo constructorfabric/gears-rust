@@ -1257,7 +1257,7 @@ components:
           type: string
           minLength: 1
           maxLength: 255
-          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400.
+          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400, and so is the tenant's own id in its lowercase hyphenated form, which marks an erased name (another UUID-shaped name is accepted).
         parent_id:
           type: string
           format: uuid
@@ -1280,7 +1280,7 @@ components:
           type: string
           minLength: 1
           maxLength: 255
-          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400.
+          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400, and so is the tenant's own id in its lowercase hyphenated form, which marks an erased name (another UUID-shaped name is accepted).
       description: |
         Only `name` is mutable via PATCH. Lifecycle transitions
         (`active <-> suspended`) go through

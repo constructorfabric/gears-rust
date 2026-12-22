@@ -40,6 +40,12 @@ pub trait PrincipalLifecycleNotifier: Send + Sync {
 /// Map a delivery failure onto the error a request-path operation returns:
 /// retryable becomes 503 so the client retries the whole operation (which is
 /// idempotent end to end), terminal becomes 500.
+///
+/// A hook's own text can name its backend and repeat that backend's error
+/// body, so the 503, whose detail reaches the client, carries a fixed
+/// detail; the dispatcher logs the hook's text with the hook and the tenant
+/// under `am.principal_lifecycle`. A 500's diagnostic never reaches the
+/// client.
 pub(crate) fn into_domain_error(
     event: &PrincipalLifecycleEvent,
     err: PrincipalLifecycleHookError,
@@ -51,8 +57,8 @@ pub(crate) fn into_domain_error(
         )),
         // `Retryable` plus any future (`#[non_exhaustive]`) variant: a
         // retry is the safe default, it re-delivers to every hook.
-        other => DomainError::service_unavailable(format!(
-            "principal-lifecycle hook unavailable on {}: {other}",
+        _ => DomainError::service_unavailable(format!(
+            "principal-lifecycle hook unavailable on {}",
             event.kind()
         )),
     }

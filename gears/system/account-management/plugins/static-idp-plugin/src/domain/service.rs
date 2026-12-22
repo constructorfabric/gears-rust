@@ -100,10 +100,11 @@ impl Service {
     /// `provision_tenant`'s `IdpProvisionResult::metadata`.
     ///
     /// Surfaces every field a real provider would normally bind to the
-    /// tenant -- `tenant_id`, `tenant_name`, chained `tenant_type`,
-    /// the `root` / `child` discriminator (with `parent_id` on the
-    /// child arm), and any client-supplied `provisioning_metadata`
-    /// echoed back verbatim. The shape is pure-function of the input
+    /// tenant -- `tenant_id`, chained `tenant_type`, the `root` /
+    /// `child` discriminator (with `parent_id` on the child arm), and
+    /// any client-supplied `provisioning_metadata` echoed back
+    /// verbatim. Never the tenant's name: AM keeps the metadata until the
+    /// hard delete and an erasure does not rewrite it. The shape is pure-function of the input
     /// request so cross-restart E2E suites can pin byte-for-byte
     /// equality, and AM's `Some(metadata)` activation branch is
     /// exercised on every create-tenant flow.
@@ -121,7 +122,6 @@ impl Service {
         json!({
             "echo": true,
             "tenant_id": req.tenant_id,
-            "tenant_name": req.name,
             "tenant_type": req.tenant_type.as_ref(),
             "target": target,
             "parent_id": parent_id,

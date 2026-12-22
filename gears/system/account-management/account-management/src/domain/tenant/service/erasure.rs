@@ -11,7 +11,7 @@
 //! so a delivery that failed here still reaches every hook even if the
 //! client never retries.
 
-use account_management_sdk::{PrincipalLifecycleEvent, Tenant};
+use account_management_sdk::{PrincipalLifecycleEvent, PrincipalLifecycleHookError, Tenant};
 use time::OffsetDateTime;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -84,7 +84,7 @@ impl<R: TenantRepo> TenantService<R> {
             TenantStatus::Active | TenantStatus::Suspended => {
                 return Err(DomainError::Conflict {
                     detail: format!(
-                        "tenant {tenant_id} is not deleted; delete it before erasing it"
+                        "tenant {tenant_id} is not deleted; only a deleted tenant can be erased"
                     ),
                 });
             }
@@ -97,6 +97,8 @@ impl<R: TenantRepo> TenantService<R> {
             .repo
             .erase_tenant_name(&scope, tenant_id, OffsetDateTime::now_utc())
             .await?;
+        // The name's state change, logged once, when it is written. Whether
+        // the hooks took the event is logged on every call, below.
         if erased.name != current.name {
             // TODO(events): emit AM event when platform event-bus lands.
             tracing::info!(
@@ -122,6 +124,9 @@ impl<R: TenantRepo> TenantService<R> {
     /// name is written, so a hook that reads the tenant back sees the
     /// erased name. A hook failure fails the request (503 retryable,
     /// 500 terminal) without undoing the write; the retry re-delivers.
+    /// Logs the outcome on every call, so a retry that gets every hook
+    /// through is on record too; each failing hook is logged by the
+    /// dispatcher.
     async fn notify_tenant_erased(
         &self,
         ctx: &SecurityContext,
@@ -131,10 +136,19 @@ impl<R: TenantRepo> TenantService<R> {
             return Ok(());
         };
         let event = PrincipalLifecycleEvent::TenantErased { tenant_id };
-        lifecycle
-            .notify(ctx, &event)
-            .await
-            .map_err(|err| principal_lifecycle::into_domain_error(&event, err))
+        let delivered = lifecycle.notify(ctx, &event).await;
+        tracing::info!(
+            target: "am.principal_lifecycle",
+            event = event.kind(),
+            tenant_id = %tenant_id,
+            outcome = match &delivered {
+                Ok(()) => "delivered",
+                Err(PrincipalLifecycleHookError::Terminal { .. }) => "terminal",
+                Err(_) => "retryable",
+            },
+            "tenant erasure delivery finished"
+        );
+        delivered.map_err(|err| principal_lifecycle::into_domain_error(&event, err))
     }
 }
 
