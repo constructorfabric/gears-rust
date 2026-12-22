@@ -103,26 +103,11 @@ pub fn render_effective_gears_config(app: &AppConfig) -> Result<serde_json::Valu
         // Get database configuration (resolved DSN + pool) - use dry_run=true
         match build_final_db_for_gear(app, gear_name, &home_dir, true) {
             Ok(Some((dsn, pool))) => {
-                // Redact password in DSN (warn and skip DB section if this fails, but keep gear)
-                let redacted_dsn = match redact_dsn_password(&dsn) {
-                    Ok(redacted) => redacted,
-                    Err(e) => {
-                        tracing::warn!(
-                            gear =  %gear_name,
-                            error = %e,
-                            "Failed to redact DSN password, skipping database config for this gear"
-                        );
-                        // Continue processing this gear, just skip the DB section
-                        // Add gear entry even without DB config
-                        if !gear_entry.is_empty() {
-                            gears_config.insert(gear_name.clone(), json!(gear_entry));
-                        }
-                        continue;
-                    }
-                };
-
                 let mut db_config = serde_json::Map::new();
-                db_config.insert("dsn".to_owned(), json!(redacted_dsn));
+                db_config.insert(
+                    "dsn".to_owned(),
+                    json!(toolkit_db::redact_dsn_for_dump(&dsn)),
+                );
 
                 // Add pool configuration if present
                 let mut pool_map = serde_json::Map::new();
@@ -166,7 +151,7 @@ pub fn render_effective_gears_config(app: &AppConfig) -> Result<serde_json::Valu
             Err(e) => {
                 tracing::warn!(
                     gear =  %gear_name,
-                    error = %e,
+                    error = %format_args!("{e:#}"),
                     "Failed to build database config, skipping"
                 );
             }
@@ -183,13 +168,15 @@ pub fn render_effective_gears_config(app: &AppConfig) -> Result<serde_json::Valu
 
 /// Redacts password from a DSN for safe logging.
 ///
-/// Replaces the password, in the userinfo or the query string, with `***REDACTED***` while preserving the rest of the DSN.
+/// Replaces the password, in the userinfo or the query string, with
+/// `***REDACTED***` while preserving the rest of the DSN. A DSN whose password
+/// cannot be located becomes `***REDACTED***` as a whole.
 ///
 /// # Errors
-/// Returns an error if DSN parsing fails.
+/// Never fails; the `Result` is kept for existing callers.
+#[allow(clippy::unnecessary_wraps)]
 pub fn redact_dsn_password(dsn: &str) -> Result<String> {
-    toolkit_db::try_redact_dsn(dsn, "***REDACTED***")
-        .context("DSN is malformed, its password cannot be located")
+    Ok(toolkit_db::redact_dsn_for_dump(dsn))
 }
 
 /// Dump effective gears configuration as YAML string.

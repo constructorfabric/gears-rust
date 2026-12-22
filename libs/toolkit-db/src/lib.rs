@@ -87,6 +87,7 @@ pub use sea_orm_migration;
 // Core gears
 pub mod advisory_locks;
 pub mod config;
+mod config_error;
 pub mod contention;
 pub mod manager;
 pub mod migration_runner;
@@ -116,8 +117,9 @@ mod tx_begin_live_tests;
 
 // Re-export important types from new gears
 pub use config::{DbConnConfig, GlobalDatabaseConfig, PoolCfg};
+pub use config_error::{from_value_redacted, redact_config_error};
 pub use manager::DbManager;
-pub use options::{redact_credentials_in_dsn, try_redact_dsn};
+pub use options::{redact_credentials_in_dsn, redact_dsn_for_dump};
 #[cfg(feature = "sqlite")]
 pub use sqlite::sqlite_file_dsn;
 

@@ -892,74 +892,153 @@ fn validate_config_consistency(cfg: &DbConnConfig) -> Result<()> {
 
 /// Redact credentials from DSN for logging.
 ///
-/// Masks the password in the userinfo part and in the query string
-/// (`?password=...`, which the Postgres driver accepts). A DSN whose credentials
-/// cannot be located reliably is replaced by `***` as a whole.
+/// Always safe to print: the password in the userinfo part and every query
+/// value that is not known to be harmless are masked, and a DSN whose
+/// credentials cannot be located reliably becomes `***` as a whole.
 #[must_use]
 pub fn redact_credentials_in_dsn(dsn: Option<&str>) -> String {
-    match dsn {
-        Some(dsn) => try_redact_dsn(dsn, "***").unwrap_or_else(|| "***".to_owned()),
-        None => "none".to_owned(),
+    dsn.map_or_else(|| "none".to_owned(), |dsn| redact_dsn(dsn, "***"))
+}
+
+/// Same as [`redact_credentials_in_dsn`], with the more visible
+/// `***REDACTED***` mask of the effective-config dump.
+#[must_use]
+pub fn redact_dsn_for_dump(dsn: &str) -> String {
+    redact_dsn(dsn, "***REDACTED***")
+}
+
+fn redact_dsn(dsn: &str, mask: &str) -> String {
+    redact_dsn_parts(dsn, mask).unwrap_or_else(|| mask.to_owned())
+}
+
+/// `None` when the DSN is malformed in a way that leaves no reliable way to tell
+/// where a credential is: an unescaped '/', '?' or '#' in a password moves the
+/// rest of it into the path, the query or the fragment.
+fn redact_dsn_parts(dsn: &str, mask: &str) -> Option<String> {
+    let (base, query) = match dsn.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (dsn, None),
+    };
+
+    let is_sqlite = base.trim_start().starts_with("sqlite:");
+    let base = if is_sqlite {
+        // A path may hold '@', but `sqlite://user:pw@host` is not a path.
+        let authority = base
+            .split_once("://")
+            .map_or("", |(_, rest)| rest)
+            .split(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        if authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+        {
+            return None;
+        }
+        base.to_owned()
+    } else {
+        redact_server_base(base, mask).filter(|_| !dsn.contains('#'))?
+    };
+
+    match query {
+        Some(query) => {
+            let query = redact_query(query, mask, is_sqlite)?;
+            Some(format!("{base}?{query}"))
+        }
+        None => Some(base),
     }
 }
 
-/// Replace every password in `dsn` with `mask`, or return `None` when the DSN is
-/// malformed in a way that leaves no reliable way to tell where a credential is.
-///
-/// Callers must not fall back to printing the original on `None`.
-#[must_use]
-pub fn try_redact_dsn(dsn: &str, mask: &str) -> Option<String> {
-    let masked = mask_secret_query_params(dsn, mask);
-
-    // SQLite has no userinfo, and its paths may hold '@' or not parse as a URL.
-    if masked.trim_start().starts_with("sqlite:") {
-        return Some(masked);
-    }
-
-    let mut parsed = url::Url::parse(&masked).ok()?;
-    if masked.contains('@') {
-        // An '@' without userinfo, or one left in the path or fragment, means an
-        // unescaped '/', '?' or '#' in the password moved the rest of it out of
-        // the authority; "app:pw@host" (no "//") has no authority at all.
-        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
-        let displaced =
-            parsed.path().contains('@') || parsed.fragment().is_some_and(|f| f.contains('@'));
-        if !has_userinfo || displaced {
-            return None;
-        }
+/// Mask the password of a server DSN without its query.
+fn redact_server_base(base: &str, mask: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(base).ok()?;
+    // "app:pw@host" parses as the scheme "app" with an opaque path.
+    if parsed.cannot_be_a_base() || !base.contains("://") || parsed.path().contains('@') {
+        return None;
     }
     if parsed.password().is_none() {
-        return Some(masked);
+        return Some(base.to_owned());
     }
     parsed.set_password(Some(mask)).ok()?;
     Some(parsed.to_string())
 }
 
-/// Mask the values of password-like query parameters, leaving the rest of the
-/// text as it is. Works on text, so it does not need the DSN to parse.
-fn mask_secret_query_params(dsn: &str, mask: &str) -> String {
-    let Some((base, query)) = dsn.split_once('?') else {
-        return dsn.to_owned();
-    };
-    let query: Vec<String> = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if is_secret_param(key) => format!("{key}={mask}"),
-            _ => pair.to_owned(),
-        })
-        .collect();
-    format!("{base}?{}", query.join("&"))
+/// Mask every query value that is not known to be harmless.
+///
+/// An unescaped '&' splits a password into further pieces, so after the first
+/// masked value a piece that is not a known parameter is masked as a whole.
+fn redact_query(query: &str, mask: &str, is_sqlite: bool) -> Option<String> {
+    let mut masked_one = false;
+    let mut pieces = Vec::new();
+    for piece in query.split('&') {
+        let key = piece
+            .split_once('=')
+            .map(|(key, _)| key.to_ascii_lowercase());
+        let is_safe = key
+            .as_deref()
+            .is_some_and(|key| SAFE_DSN_PARAMS.contains(&key));
+
+        // An '@' where none belongs is the end of a userinfo password that
+        // contains '?', and the host already printed is a part of it too.
+        let may_hold_at = key.as_deref().is_some_and(|key| {
+            matches!(key, "user" | "application_name") || key.contains("password")
+        });
+        if piece.contains('@') && !may_hold_at && !masked_one && !is_sqlite {
+            return None;
+        }
+
+        pieces.push(match piece.split_once('=') {
+            _ if is_safe => piece.to_owned(),
+            Some((key, _)) if !masked_one => format!("{key}={mask}"),
+            _ => mask.to_owned(),
+        });
+        masked_one |= !is_safe;
+    }
+    Some(pieces.join("&"))
 }
 
-/// Whether a query parameter holds a secret. The key is percent-decoded first,
-/// as the drivers do.
-fn is_secret_param(raw_key: &str) -> bool {
-    const MARKERS: [&str; 6] = ["password", "passwd", "passphrase", "pwd", "secret", "token"];
-    url::form_urlencoded::parse(raw_key.as_bytes()).any(|(key, _)| {
-        let key = key.to_ascii_lowercase();
-        MARKERS.iter().any(|marker| key.contains(marker))
-    })
-}
+/// Query parameters that are printed as they are. An allow-list, so that a new
+/// or misspelled parameter is masked rather than leaked.
+const SAFE_DSN_PARAMS: [&str; 36] = [
+    // Postgres and MySQL
+    "application_name",
+    "charset",
+    "collation",
+    "connect_timeout",
+    "dbname",
+    "host",
+    "hostaddr",
+    "port",
+    "socket",
+    "ssl-ca",
+    "ssl-cert",
+    "ssl-key",
+    "ssl-mode",
+    "ssl-root-cert",
+    "sslca",
+    "sslcert",
+    "sslkey",
+    "sslmode",
+    "sslrootcert",
+    "statement-cache-capacity",
+    "time-zone",
+    "timezone",
+    "tls-sni-servername",
+    "user",
+    // SQLite
+    "auto_vacuum",
+    "busy_timeout",
+    "cache",
+    "foreign_keys",
+    "immutable",
+    "journal_mode",
+    "locking_mode",
+    "mode",
+    "synchronous",
+    "transaction_mode",
+    "vfs",
+    "wal",
+];
 
 /// The error for a DSN of an unsupported scheme. It names the scheme only: the
 /// rest of the DSN may hold a password.
@@ -1195,13 +1274,26 @@ mod tests {
                 "postgres://app@db/app?pass%77ord=***",
             ),
             (
-                "postgres://app:S3CRET@db/app?PASSWORD=S3CRET#S3CRET",
+                "postgres://app:S3CRET@db/app?PASSWORD=S3CRET",
                 "postgres://app:***@db/app?PASSWORD=***",
             ),
             (
-                "sqlite:///data/a@b.db?mode=rwc",
-                "sqlite:///data/a@b.db?mode=rwc",
+                "postgres://db/app?password=S3&CRET&sslmode=require",
+                "postgres://db/app?password=***&***&sslmode=require",
             ),
+            (
+                "postgres://db/app?user=app@srv&pass=S3CRET",
+                "postgres://db/app?user=app@srv&pass=***",
+            ),
+            (
+                "postgres://localhost/app?application_name=a@b",
+                "postgres://localhost/app?application_name=a@b",
+            ),
+            (
+                "sqlite:///data/a@b.db?mode=rwc&key=S3CRET",
+                "sqlite:///data/a@b.db?mode=rwc&key=***",
+            ),
+            ("sqlite://C:/data/a@b.db", "sqlite://C:/data/a@b.db"),
             ("sqlite://:memory:", "sqlite://:memory:"),
         ] {
             assert_eq!(redact_credentials_in_dsn(Some(dsn)), expected);
@@ -1216,9 +1308,30 @@ mod tests {
             "postgres://app:12#S3CRET@db/app",
             "postgres://app:12?S3CRET@db/app",
             "postgres://app:12/S3CRET@db/app",
+            "postgres://app:p@1?S3CRET@db/app",
+            "postgres://app:p@1/S3CRET@db/app",
+            "postgres://app:p@1#S3CRET@db/app",
+            "postgres://app@db/app#password=S3CRET",
+            "sqlite://app:S3CRET@db/app",
             "host=db password=S3CRET",
         ] {
             assert_eq!(redact_credentials_in_dsn(Some(dsn)), "***", "{dsn}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever unescaped characters a password has, its end never survives.
+        #[test]
+        fn redaction_never_prints_the_password(prefix in "[@/?#:&=+;%1x]{0,6}") {
+            for dsn in [
+                format!("postgres://app:{prefix}S3CRET@db:5432/app"),
+                format!("mysql://app:{prefix}S3CRET@db/app?ssl-mode=REQUIRED"),
+                format!("postgres://db/app?user=app&password={prefix}S3CRET"),
+                format!("postgres://app@db/app?password={prefix}S3CRET&sslmode=require"),
+            ] {
+                let redacted = redact_credentials_in_dsn(Some(&dsn));
+                proptest::prop_assert!(!redacted.contains("S3CRET"), "{} -> {}", dsn, redacted);
+            }
         }
     }
 }

@@ -536,6 +536,7 @@ grpc_hub = { package = "cf-gears-grpc-hub", version = "0.5.6", path = "gears/sys
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
+serde_path_to_error = "0.1.20"
 serde_ignored = "0.1"
 # `toolkit-contract-protogen`'s major; pricing's golden runner inherits it.
 toml = "0.8"

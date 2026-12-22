@@ -6,27 +6,12 @@
 //! - Merging global server configurations with gear-specific settings
 
 use crate::config::{DbConnConfig, GlobalDatabaseConfig};
+use crate::config_error::from_value_redacted;
 use crate::options::build_db_handle;
 use crate::{Db, DbError, Result};
 use dashmap::DashMap;
 use figment::Figment;
 use std::path::{Path, PathBuf};
-
-/// Describe a config error without the offending value. serde quotes it
-/// (`invalid type: string "postgres://user:pw@host", expected ...`), and in a
-/// database section it may be a DSN or a password.
-fn describe_config_error(err: &serde_json::Error) -> String {
-    let message = err.to_string();
-    for kind in ["invalid type", "invalid value"] {
-        if message.starts_with(kind) {
-            return match message.rsplit_once(", expected ") {
-                Some((_, expected)) => format!("{kind}, expected {expected}"),
-                None => kind.to_owned(),
-            };
-        }
-    }
-    message
-}
 
 /// Central database manager that handles per-gear database connections.
 pub struct DbManager {
@@ -53,11 +38,11 @@ impl DbManager {
 
         let global: Option<GlobalDatabaseConfig> = match all_data.get("database") {
             None => None,
-            Some(db) => match serde_json::from_value(db.clone()) {
+            Some(db) => match from_value_redacted(db.clone()) {
                 Ok(cfg) => Some(cfg),
                 Err(e) => {
                     tracing::warn!(
-                        error = %describe_config_error(&e),
+                        error = %e,
                         "Global 'database' key is present but failed to deserialize; ignoring"
                     );
                     None
@@ -121,12 +106,12 @@ impl DbManager {
             return Ok(None);
         };
 
-        let mut cfg: DbConnConfig = match serde_json::from_value(db_value.clone()) {
+        let mut cfg: DbConnConfig = match from_value_redacted(db_value.clone()) {
             Ok(cfg) => cfg,
             Err(e) => {
                 tracing::warn!(
                     gear =  %gear,
-                    error = %describe_config_error(&e),
+                    error = %e,
                     "Gear 'database' key is present but failed to deserialize; ignoring"
                 );
                 return Ok(None);
@@ -281,7 +266,8 @@ impl DbManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{DbConnConfig, DbManager, GlobalDatabaseConfig, describe_config_error};
+    use super::{DbConnConfig, DbManager};
+    use figment::{Figment, providers::Serialized};
     use std::time::Duration;
 
     /// Direct coverage for the `lock_keepalive` merge branch. Exercised here rather than through
@@ -325,16 +311,31 @@ mod tests {
         assert!(merged.lock_keepalive.is_none());
     }
 
+    const DSN: &str = "postgres://app:S3CRET@db/app";
+
+    #[tracing_test::traced_test]
     #[test]
-    fn config_error_does_not_quote_the_value() {
-        for value in [
-            serde_json::json!("postgres://app:S3CRET, expected @db/app"),
-            serde_json::json!({ "servers": { "main": "postgres://app:S3CRET@db/app" } }),
-        ] {
-            let err = serde_json::from_value::<GlobalDatabaseConfig>(value).unwrap_err();
-            let described = describe_config_error(&err);
-            assert!(described.contains("expected"), "{described}");
-            assert!(!described.contains("S3CRET"), "{described}");
+    fn invalid_global_section_is_logged_without_its_value() {
+        let config = serde_json::json!({ "database": { "servers": { "main": DSN } } });
+        let figment = Figment::from(Serialized::defaults(config));
+        DbManager::from_figment(figment, std::env::temp_dir()).unwrap();
+
+        assert!(logs_contain("servers.main: invalid type"));
+        assert!(!logs_contain("S3CRET"));
+    }
+
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn invalid_gear_section_is_logged_without_its_value() {
+        for database in [serde_json::json!(DSN), serde_json::json!({ "engine": DSN })] {
+            let config = serde_json::json!({ "gears": { "g": { "database": database } } });
+            let figment = Figment::from(Serialized::defaults(config));
+            let manager = DbManager::from_figment(figment, std::env::temp_dir()).unwrap();
+            assert!(manager.get("g").await.unwrap().is_none());
         }
+
+        assert!(logs_contain("invalid type, expected struct DbConnConfig"));
+        assert!(logs_contain("engine: unknown variant"));
+        assert!(!logs_contain("S3CRET"));
     }
 }

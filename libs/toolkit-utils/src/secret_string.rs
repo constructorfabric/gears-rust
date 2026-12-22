@@ -46,7 +46,9 @@ impl<'de> serde::Deserialize<'de> for SecretString {
         // is "invalid type: integer `123456`"), so it is replaced, not forwarded.
         <String as serde::Deserialize>::deserialize(deserializer)
             .map(SecretString::new)
-            .map_err(|_| serde::de::Error::custom("invalid secret value, expected a string"))
+            .map_err(|_| {
+                serde::de::Error::custom("invalid secret: not a readable string (details withheld)")
+            })
     }
 }
 
@@ -159,7 +161,7 @@ mod tests {
         let err = serde_json::from_str::<SecretString>("123456")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("expected a string"), "{err}");
+        assert!(err.contains("not a readable string"), "{err}");
         assert!(!err.contains("123456"), "{err}");
     }
 

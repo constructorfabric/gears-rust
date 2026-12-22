@@ -532,6 +532,19 @@ fn reject_legacy_tracing_key(figment: &figment::Figment) -> Result<()> {
     );
 }
 
+/// figment quotes the offending value, which in the `database` section may be a
+/// DSN or a password. Errors of other sections are kept as they are.
+fn redact_database_section_error(err: figment::Error) -> anyhow::Error {
+    if err.path.first().is_none_or(|section| section != "database") {
+        return err.into();
+    }
+    let description = toolkit_db::redact_config_error(&err.path, &err.kind.to_string());
+    match err.metadata {
+        Some(metadata) => anyhow::anyhow!("{description} (in {})", metadata.name),
+        None => anyhow::anyhow!(description),
+    }
+}
+
 impl AppConfig {
     /// Load configuration with layered loading: defaults → YAML file → environment variables.
     /// Also normalizes `server.home_dir` into an absolute path and creates the directory.
@@ -561,6 +574,7 @@ impl AppConfig {
 
         let mut config: AppConfig = figment
             .extract()
+            .map_err(redact_database_section_error)
             .with_context(|| "Failed to extract config from figment".to_owned())?;
 
         // Normalize + create home_dir immediately.
@@ -776,7 +790,7 @@ pub fn validate_dsn(dsn: &str) -> Result<()> {
         return Ok(());
     }
 
-    let _parsed = dsn::parse(dsn).map_err(|e| anyhow::anyhow!("Invalid DSN: {e}"))?;
+    let _parsed = dsn::parse(dsn).context("Invalid DSN")?;
 
     Ok(())
 }
@@ -978,7 +992,7 @@ fn build_sqlite_dsn(
             );
         }
 
-        validate_dsn(&resolved_dsn)?;
+        validate_dsn(&resolved_dsn).with_context(|| format!("SQLite DSN of gear '{gear_name}'"))?;
         return Ok(resolved_dsn);
     }
 
@@ -1077,7 +1091,8 @@ impl DbConfigBuilder {
             } else {
                 expanded_dsn
             };
-            validate_dsn(&resolved_dsn)?;
+            validate_dsn(&resolved_dsn)
+                .with_context(|| format!("DSN of the server used by gear '{gear_name}'"))?;
             self.dsn = Some(resolved_dsn);
         }
 
@@ -1126,7 +1141,7 @@ impl DbConfigBuilder {
         } else {
             gear_dsn.to_owned()
         };
-        validate_dsn(&resolved_dsn)?;
+        validate_dsn(&resolved_dsn).with_context(|| format!("DSN of gear '{gear_name}'"))?;
         self.dsn = Some(resolved_dsn);
         Ok(())
     }
@@ -1427,8 +1442,8 @@ pub fn parse_gear_config(app: &AppConfig, gear_name: &str) -> Result<GearConfig>
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Gear '{gear_name}' not found in config"))?;
 
-    let gear_config: GearConfig = serde_json::from_value(gear_raw)?;
-    Ok(gear_config)
+    toolkit_db::from_value_redacted(gear_raw)
+        .map_err(|e| anyhow::anyhow!("Invalid gear config structure for '{gear_name}': {e}"))
 }
 
 /// Helper to get runtime config for a gear (if present).
@@ -1461,8 +1476,8 @@ pub fn build_final_db_for_gear(
         return Ok(None); // No gear config
     };
 
-    let gear_entry: GearConfig = serde_json::from_value(gear_raw.clone())
-        .with_context(|| format!("Invalid gear config structure for '{gear_name}'"))?;
+    let gear_entry: GearConfig = toolkit_db::from_value_redacted(gear_raw.clone())
+        .map_err(|e| anyhow::anyhow!("Invalid gear config structure for '{gear_name}': {e}"))?;
 
     let Some(gear_db_config) = gear_entry.database else {
         tracing::warn!(
@@ -1507,7 +1522,7 @@ pub fn build_final_db_for_gear(
     };
 
     // Validate final DSN
-    validate_dsn(&result_dsn)?;
+    validate_dsn(&result_dsn).with_context(|| format!("final DSN of gear '{gear_name}'"))?;
 
     // Redact password for logging
     let log_dsn = toolkit_db::redact_credentials_in_dsn(Some(&result_dsn));
@@ -2670,6 +2685,8 @@ logging:
         assert!(result.is_err());
         let error_msg = result.unwrap_err().to_string();
         assert!(error_msg.contains("Invalid @file() syntax"));
+        assert!(error_msg.contains("test_gear"), "{error_msg}");
+        assert!(!error_msg.contains("missing_closing_paren"), "{error_msg}");
     }
 
     #[test]
@@ -2960,8 +2977,106 @@ logging:
     fn test_dsn_errors_do_not_contain_the_password() {
         let err = validate_dsn("user:secretpass@localhost:5432/mydb").unwrap_err();
         assert!(!format!("{err:?}").contains("secretpass"), "{err:?}");
-        let err = redact_dsn_password("user:secretpass@localhost/mydb").unwrap_err();
-        assert!(!format!("{err:?}").contains("secretpass"), "{err:?}");
+        assert_eq!(
+            redact_dsn_password("user:secretpass@localhost/mydb").unwrap(),
+            "***REDACTED***"
+        );
+    }
+
+    fn app_with_gear_database(database: &serde_json::Value) -> AppConfig {
+        AppConfig {
+            gears: HashMap::from([(
+                "test_gear".to_owned(),
+                serde_json::json!({ "database": database, "config": { "k": "kept" } }),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn test_dsn_in_place_of_the_database_table_is_not_quoted() {
+        let app = app_with_gear_database(&serde_json::json!(
+            "postgres://user:secretpass@localhost/db"
+        ));
+
+        for err in [
+            parse_gear_config(&app, "test_gear").unwrap_err(),
+            build_final_db_for_gear(&app, "test_gear", Path::new("/unused"), true).unwrap_err(),
+        ] {
+            let text = format!("{err:?}");
+            assert!(text.contains("database: invalid type"), "{text}");
+            assert!(!text.contains("secretpass"), "{text}");
+        }
+
+        render_effective_gears_config(&app).unwrap();
+        assert!(logs_contain("Failed to parse gear config"));
+        assert!(!logs_contain("secretpass"));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn test_query_password_is_not_logged_or_dumped() {
+        let app = app_with_gear_database(&serde_json::json!({
+            "dsn": "postgres://localhost/mydb?user=u&password=secretpass"
+        }));
+
+        let dump = render_effective_gears_config(&app).unwrap().to_string();
+        assert!(dump.contains("password=***REDACTED***"), "{dump}");
+        assert!(!dump.contains("secretpass"), "{dump}");
+        assert!(logs_contain("Built final DB config"));
+        assert!(!logs_contain("secretpass"));
+    }
+
+    #[test]
+    fn test_dump_keeps_the_section_of_a_dsn_it_cannot_redact() {
+        let app = app_with_gear_database(&serde_json::json!({
+            "dsn": "postgres://user:12/secretpass@localhost/mydb",
+            "pool": { "max_conns": 7 }
+        }));
+
+        let dump = render_effective_gears_config(&app).unwrap();
+        let gear = &dump["test_gear"];
+        assert_eq!(gear["database"]["dsn"], "***REDACTED***", "{dump}");
+        assert_eq!(gear["database"]["pool"]["max_conns"], 7, "{dump}");
+        assert_eq!(gear["config"]["k"], "kept", "{dump}");
+        assert!(!dump.to_string().contains("secretpass"), "{dump}");
+    }
+
+    #[test]
+    fn test_invalid_dsn_error_names_the_gear() {
+        let app = app_with_gear_database(&serde_json::json!({
+            "dsn": "user:secretpass@localhost:5432/mydb"
+        }));
+        let err =
+            build_final_db_for_gear(&app, "test_gear", Path::new("/unused"), true).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("DSN of gear 'test_gear': Invalid DSN: "),
+            "{text}"
+        );
+        assert!(!text.contains("secretpass"), "{text}");
+    }
+
+    #[test]
+    fn test_load_error_in_database_section_does_not_quote_the_value() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        for (yaml, expected) in [
+            (
+                "database:\n  servers:\n    main: postgres://user:secretpass@localhost/db\n",
+                "database.servers.main: invalid type",
+            ),
+            (
+                "database: postgres://user:secretpass@localhost/db\n",
+                "database: invalid type",
+            ),
+        ] {
+            fs::write(&path, yaml).unwrap();
+            let text = format!("{:?}", AppConfig::load_layered(&path).unwrap_err());
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("secretpass"), "{text}");
+        }
     }
 
     #[test]
