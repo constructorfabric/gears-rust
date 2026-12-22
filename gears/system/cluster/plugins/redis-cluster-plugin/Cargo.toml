@@ -15,15 +15,6 @@ metadata.docs.rs.all-features = true
 [lib]
 name = "redis_cluster_plugin"
 
-# `testcontainers`/`testcontainers-modules` are declared as *optional* entries
-# under `[dependencies]` (not `[dev-dependencies]`) on purpose: Cargo does not
-# allow optional dev-dependencies, and the `integration` feature must name them
-# via `dep:` (see the `[features]` doc below). cargo-shear's "misplaced optional
-# dependency" heuristic flags that placement; ignore it here since the placement
-# is required, not accidental.
-[package.metadata.cargo-shear]
-ignored = ["testcontainers", "testcontainers-modules"]
-
 [lints]
 workspace = true
 
