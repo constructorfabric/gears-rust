@@ -33,6 +33,7 @@ use crate::domain::planner::processing::{
 use crate::domain::profile_read::{CategoryCheck, ProfileReadPorts, ProfileReadService};
 use crate::domain::profile_schema::{DefaultSchemas, ProfileSchemas, SchemaEffects};
 use crate::domain::profile_writes::{ProfileWrites, WRITE_BUDGET};
+use crate::domain::record_forget::RecordForgetService;
 use crate::domain::record_intake::{
     DropEvent, DropReason, DropStage, IntakeEvents, RecordHandOff, RecordKey,
 };
@@ -172,6 +173,8 @@ pub struct Pipeline {
     /// Manage-facts, on the worker's processing chain; not configured when processing is not.
     pub manage: Arc<ManageFacts>,
     pub erasure: Arc<ErasureService>,
+    /// A connector's forget of the records it sent.
+    pub record_forget: Arc<RecordForgetService>,
     /// The cluster leader's deletion job.
     pub deletion_job: Arc<DeletionJob>,
     /// The tenants' retention periods, which intake checks a record against.
@@ -427,11 +430,19 @@ pub fn assemble_with(
     ));
     // @cpt-end:cpt-cf-construct-algo-admin-facts-wire:p2:inst-wire-admin-facts
 
+    let deletion_events = Arc::new(LogDeletionEvents);
+    let record_forget = Arc::new(RecordForgetService::new(
+        Arc::clone(&profile_writes),
+        Arc::clone(&reviews) as _,
+        Arc::clone(&deletion) as _,
+        Arc::clone(&deletion_events) as _,
+        policy_enforcer.clone(),
+    ));
+
     // @cpt-begin:cpt-cf-construct-algo-erasure-wire:p1:inst-wire-deletion
     // Erasure and retention run as Construct, so without a processing
     // identity an erasure is marked, serves nothing, and stays marked until
     // one is configured.
-    let deletion_events = Arc::new(LogDeletionEvents);
     // @cpt-begin:cpt-cf-construct-algo-retention-tenant-exit:p2:inst-exit-wire
     // A deleted tenant's exit runs as Construct too, and asks the tenant
     // resolver and graph storage's offboarding.
@@ -485,6 +496,7 @@ pub fn assemble_with(
                 MANAGE_BUDGET,
             )),
             erasure,
+            record_forget,
             deletion_job,
             retention: periods,
             generations: deletion,
@@ -513,20 +525,23 @@ pub fn assemble_with(
     )
     .with_catalogs(Arc::clone(&catalogs));
     let (checks, admission) = value_stages(cfg, settings, Arc::clone(&events) as _);
-    let processing = Arc::new(Processing::new(
-        planner,
-        checks,
-        admission,
-        ProcessingPorts {
-            contexts: Arc::clone(&contexts),
-            profiles: reader,
-            writer,
-            events: Arc::clone(&events),
-            reviews: reviews as _,
-            generations: Arc::clone(&deletion) as _,
-        },
-        cfg.config().processing.max_reruns,
-    ));
+    let processing = Arc::new(
+        Processing::new(
+            planner,
+            checks,
+            admission,
+            ProcessingPorts {
+                contexts: Arc::clone(&contexts),
+                profiles: reader,
+                writer,
+                events: Arc::clone(&events),
+                reviews: reviews as _,
+                generations: Arc::clone(&deletion) as _,
+            },
+            cfg.config().processing.max_reruns,
+        )
+        .with_promotion(cfg.config().processing.promotion_signals),
+    );
     // @cpt-begin:cpt-cf-construct-algo-profile-reader-wire:p1:inst-wire-manage
     let manage = Arc::new(ManageFacts::new(
         Arc::clone(&processing),
@@ -551,6 +566,7 @@ pub fn assemble_with(
         admin_facts,
         manage,
         erasure,
+        record_forget,
         deletion_job,
         retention: periods,
         generations: deletion,

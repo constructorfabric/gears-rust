@@ -45,6 +45,12 @@ fn collection_path(tenant: Uuid) -> String {
 
 /// Provision one account and return its `client_id`.
 async fn provision(router: &axum::Router, tenant: Uuid, name: &str) -> String {
+    let body = provision_body(router, tenant, name).await;
+    body["client_id"].as_str().expect("client_id").to_owned()
+}
+
+/// Provision one account and return the whole `201` body.
+async fn provision_body(router: &axum::Router, tenant: Uuid, name: &str) -> serde_json::Value {
     let req = json_request(
         "POST",
         &collection_path(tenant),
@@ -53,8 +59,7 @@ async fn provision(router: &axum::Router, tenant: Uuid, name: &str) -> String {
     );
     let resp = router.clone().oneshot(req).await.expect("router");
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let body = response_body(resp).await;
-    body["client_id"].as_str().expect("client_id").to_owned()
+    response_body(resp).await
 }
 
 // ─── POST /tenants/{id}/service-accounts ───────────────────────────
@@ -237,6 +242,38 @@ async fn list_returns_entries_with_verbatim_names_and_no_secrets() {
         !body.to_string().contains(FAKE_CLIENT_SECRET),
         "a listing must never carry secrets: {body}"
     );
+}
+
+/// The create answer is the only other place that carries the subject, so
+/// a caller that did not keep it must get the same id from the listing.
+#[tokio::test]
+async fn list_returns_the_subject_id_that_create_returned() {
+    let h = setup_sqlite().await.expect("sqlite");
+    let root = Uuid::new_v4();
+    seed_root(&h, root).await;
+    let router = build_sa_router(&h);
+    let created = [
+        provision_body(&router, root, "ci").await,
+        provision_body(&router, root, "backup").await,
+    ];
+
+    let req = json_request("GET", &collection_path(root), None, ctx_for(root));
+    let resp = router.oneshot(req).await.expect("router");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_body(resp).await;
+    let items = body["service_accounts"]
+        .as_array()
+        .expect("service_accounts array");
+    assert_eq!(items.len(), created.len());
+    for account in &created {
+        let entry = items
+            .iter()
+            .find(|e| e["client_id"] == account["client_id"])
+            .expect("provisioned entry present");
+        assert!(account["subject_id"].is_string(), "create: {account}");
+        assert_eq!(entry["subject_id"], account["subject_id"], "list: {body}");
+    }
 }
 
 #[tokio::test]

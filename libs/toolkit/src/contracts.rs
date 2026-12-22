@@ -241,6 +241,14 @@ pub trait ApiGatewayCapability: Send + Sync + 'static {
 /// - The `WithLifecycle` wrapper handles this contract automatically via its `stop_timeout`.
 #[async_trait]
 pub trait RunnableCapability: Send + Sync {
+    /// Call `stop` after a successful `Gear::init` even if startup fails before `start`.
+    ///
+    /// Opt in when `init` acquires resources that need asynchronous cleanup.
+    /// The gear remains responsible for cleaning up an unsuccessful `init`.
+    fn stop_after_init(&self) -> bool {
+        false
+    }
+
     /// Start the gear's background task.
     ///
     /// The `cancel` token is a child of the runtime's root cancellation token.

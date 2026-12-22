@@ -8,7 +8,11 @@ use std::{fs, io, path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::time::{Instant, timeout};
 
-const CAP: usize = 16_777_216;
+// The broker refuses an over-limit body with 413 and closes the connection unless the rest of
+// the body is already buffered. A client still writing the body when the reset arrives reports
+// the failed write instead of the 413 (#6660). At this limit the whole over-limit request leaves
+// in one write, inside the socket send buffer, before the broker can answer.
+const CAP: usize = 4096;
 const TRACE: &str = "0123456789abcdef0123456789abcdef";
 const PARENT: &str = "00-0123456789abcdef0123456789abcdef-1111111111111111-01";
 const GROUPS: &str = "/event-broker/v1/consumer-groups";
@@ -50,6 +54,9 @@ async fn the_broker_enforces_its_request_limits_and_keeps_streams_alive_after_he
 {
     let pair = Pair::start().await?;
     configure(&pair)?;
+    let mut cfg = pair.broker_config()?;
+    cfg["oop_http"]["request_limits"]["body_limit_bytes"] = json!(CAP);
+    pair.write_broker_config(&cfg)?;
     let mut broker = pair.broker("limits", &["--e2e-flight-control", "run"], Some(&pair.grpc))?;
     pair.run_with_failure_logs(&mut broker, &mut io::stdout(), async |broker| {
         enforce_request_limits_and_keep_streams_alive(&pair, broker).await
@@ -76,10 +83,10 @@ async fn enforce_request_limits_and_keep_streams_alive(
     Ok(())
 }
 
-// The broker answers an over-limit request from its head without reading the 16 MiB body and
-// closes the connection. A pooled connection checked out before that close is noticed makes the
-// next POST fail with a broken pipe while writing its body, so the matrix POSTs never reuse a
-// connection.
+// After a 413 the broker closes the connection unless the rest of the body is already buffered.
+// A pooled connection checked out before that close is noticed makes the next POST fail with a
+// broken pipe while writing its body, so the matrix POSTs never reuse a connection. The small
+// `CAP` covers the same failure on a fresh connection.
 fn unpooled_client() -> Result<Client> {
     Client::builder()
         .no_proxy()

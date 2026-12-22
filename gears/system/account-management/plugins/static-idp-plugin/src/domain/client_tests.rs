@@ -913,6 +913,7 @@ async fn provision_service_account_returns_credentials_and_records_the_account()
     // name back to an adapter-assigned client id.
     assert_eq!(listed[0].name, "ci");
     assert_eq!(listed[0].client_id, creds.client_id);
+    assert_eq!(listed[0].subject_id, Some(creds.subject_id));
     assert!(listed[0].enabled);
     assert_eq!(listed[0].scopes, vec!["platform.read".to_owned()]);
 }

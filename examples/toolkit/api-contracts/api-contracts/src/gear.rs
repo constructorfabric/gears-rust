@@ -19,11 +19,10 @@ use crate::domain::service::PaymentDomainService;
 
 /// The one domain store shared by **both** contract versions.
 ///
-/// `#[toolkit::provides]` calls each `local` factory as an associated fn
-/// (`fn(&GearCtx, Arc<PolicyStack>)`) with no `&self`, so the shared instance
-/// cannot live in a struct field. Without sharing, v1 and v2 would each get
-/// their own store and a payment charged through one version would 404 on the
-/// other — a major version changes the wire contract, not the business data.
+/// The two associated factories and the separate gRPC gear use this store
+/// so a charge made through either version can be read through the other.
+/// For state owned by a single gear, `local = self.build_local` lets the
+/// factory read the gear's own fields.
 pub(crate) fn domain_service() -> Arc<PaymentDomainService> {
     static DOMAIN: OnceLock<Arc<PaymentDomainService>> = OnceLock::new();
     Arc::clone(DOMAIN.get_or_init(|| Arc::new(PaymentDomainService::new())))

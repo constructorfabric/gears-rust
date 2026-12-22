@@ -39,7 +39,7 @@ use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed}
 // -- RG types: published to a test types registry --
 //
 // Tests publish schemas with unique codes into a process-wide registry.
-const RG_BASE: &str = gts_id!("cf.core.rg.group.v1~");
+const RG_BASE: &str = gts_id!("cf.core.rg.group.v2~");
 
 static REGISTRY: std::sync::LazyLock<Arc<MockTypesRegistry>> = std::sync::LazyLock::new(|| {
     let registry = MockTypesRegistry::new();
@@ -177,7 +177,16 @@ impl TestTypes {
 
 /// Seed `req` into the shared test registry.
 pub fn publish_type(req: CreateTypeRequest) -> ResourceGroupType {
-    seed_into(&types_registry(), &req);
+    publish_type_with_traits(req, &serde_json::json!({}))
+}
+
+/// As [`publish_type`], with `traits` (an object) added to the type's own
+/// trait values, e.g. `{"blocks_tenant_deletion": false}`.
+pub fn publish_type_with_traits(
+    req: CreateTypeRequest,
+    traits: &serde_json::Value,
+) -> ResourceGroupType {
+    seed_into(&types_registry(), &req, traits);
     ResourceGroupType {
         code: req.code,
         can_be_root: req.can_be_root,
@@ -187,8 +196,9 @@ pub fn publish_type(req: CreateTypeRequest) -> ResourceGroupType {
     }
 }
 
-/// Publish a group schema and the membership policy bound to it.
-fn seed_into(registry: &MockTypesRegistry, req: &CreateTypeRequest) {
+/// Publish a group schema and the membership policy bound to it, with `traits`
+/// merged into its trait values.
+fn seed_into(registry: &MockTypesRegistry, req: &CreateTypeRequest, traits: &serde_json::Value) {
     use resource_group_sdk::gts::GROUP_MEMBERSHIP_TYPE_ID;
     use serde_json::{Value, json};
 
@@ -232,13 +242,17 @@ fn seed_into(registry: &MockTypesRegistry, req: &CreateTypeRequest) {
         properties["metadata"] = metadata.clone();
     }
 
+    let mut own_traits = json!({"membership_type": membership_type});
+    if let (Some(own), Some(extra)) = (own_traits.as_object_mut(), traits.as_object()) {
+        own.extend(extra.clone());
+    }
     registry.seed(
         &req.code,
         json!({
             "$id": format!("gts://{}", req.code),
             "$schema": "http://json-schema.org/draft-07/schema#",
             "type": "object",
-            "x-gts-traits": {"membership_type": membership_type},
+            "x-gts-traits": own_traits,
             "x-gts-traits-schema": {"properties": {"membership_type": {"const": membership_type}}},
             "allOf": [{ "$ref": format!("gts://{parent}~") }, { "properties": properties }],
         }),
@@ -290,6 +304,42 @@ impl AuthZResolverApi for AllowAllAuthZ {
                     predicates: vec![Predicate::In(InPredicate::new(
                         pep_properties::OWNER_TENANT_ID,
                         [tenant_id],
+                    ))],
+                }],
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+// -- Multi-tenant AuthZ mock --
+
+/// Permits every request and scopes it to a fixed set of tenants, as a
+/// caller whose policy spans several tenants.
+struct TenantSetAuthZ(Vec<Uuid>);
+
+#[async_trait]
+impl AuthZResolverApi for TenantSetAuthZ {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        _request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        Ok(EvaluationResponse {
+            decision: true,
+            context: EvaluationResponseContext {
+                constraints: vec![Constraint {
+                    predicates: vec![Predicate::In(InPredicate::new(
+                        pep_properties::OWNER_TENANT_ID,
+                        self.0.clone(),
                     ))],
                 }],
                 deny_reason: None,
@@ -422,7 +472,7 @@ pub async fn create_root_type(svc: &TestTypes, suffix: &str) -> ResourceGroupTyp
     // `i` so it starts with a letter) goes in type.
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase().replace('-', "_"),
         Uuid::now_v7().as_simple()
     );
@@ -450,7 +500,7 @@ pub async fn create_child_type(
     // `i` so it starts with a letter) goes in type.
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase().replace('-', "_"),
         Uuid::now_v7().as_simple()
     );
@@ -724,6 +774,7 @@ pub fn make_membership_service(
         Arc::new(GroupRepository),
         make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     )
 }
 
@@ -750,6 +801,7 @@ pub fn make_membership_service_deny(
         Arc::new(GroupRepository),
         make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     )
 }
 
@@ -778,6 +830,39 @@ pub fn make_membership_service_with(
         Arc::new(GroupRepository),
         types,
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
+    )
+}
+
+/// A `MembershipService` whose caller's scope spans `tenants`.
+pub fn make_membership_service_for_tenants(
+    db: Arc<DBProvider<DbError>>,
+    types: Arc<dyn RgTypeCatalog>,
+    tenants: &[Uuid],
+) -> MembershipService<GroupRepository, MembershipRepository> {
+    let authz: Arc<dyn AuthZResolverApi> = Arc::new(TenantSetAuthZ(tenants.to_vec()));
+    MembershipService::new(
+        db,
+        PolicyEnforcer::new(authz),
+        Arc::new(GroupRepository),
+        types,
+        Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
+    )
+}
+
+/// A `MembershipService` consulting the given membership-guard dispatcher.
+pub fn make_membership_service_guarded(
+    db: Arc<DBProvider<DbError>>,
+    guards: Arc<dyn resource_group::domain::membership_guard::MembershipGuardDispatcher>,
+) -> MembershipService<GroupRepository, MembershipRepository> {
+    MembershipService::new(
+        db,
+        make_enforcer(),
+        Arc::new(GroupRepository),
+        make_types_catalog(),
+        Arc::new(MembershipRepository),
+        guards,
     )
 }
 

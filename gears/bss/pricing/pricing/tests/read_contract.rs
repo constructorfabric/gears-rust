@@ -911,10 +911,9 @@ async fn a_sku_products_does_not_know_resolves_with_a_null_sku_version() {
     publish(&f, id_of(&created["id"]), revision).await;
     settings(
         &f,
-        json!({"default_timing":"arrears","default_gl":"9000",
+        &json!({"default_timing":"arrears","default_gl":"9000",
                "default_tax_category":"std","invoice_line_templates":{"recurring":"{sku} per {period}"},"currencies":[]}),
-    )
-    .await;
+    );
     let (s, b) = resolve(&f, &format!("plan_revision_id={revision}&date=2026-10-05")).await;
     assert_eq!(s, 200, "{b}");
     let item = &b["items"][0];
@@ -961,10 +960,9 @@ async fn september_binds_sku_version_one_and_october_version_two() {
     catalog.version(sku, 2, "2026-10-01", v2);
     settings(
         &f,
-        json!({"default_timing":"arrears","default_gl":"9000",
+        &json!({"default_timing":"arrears","default_gl":"9000",
                "default_tax_category":"std","invoice_line_templates":{"usage":"{sku} usage"},"currencies":[]}),
-    )
-    .await;
+    );
     let entry = entry_of(&f, eur, sku, "usage", (None, None, None)).await;
     let price = put(
         &f,
@@ -1396,11 +1394,11 @@ async fn exactly_the_reads_that_declare_an_etag_answer_one() {
         assert_eq!(!tag.is_empty(), declares, "{path}: ETag {tag:?}");
         measured += 1;
     }
-    // 27 with the currency table (D-537), which declares no ETag; 26 was run 9.7's batch checks
-    // read (D-482); 25 was run 9.8b's plans counts (D-485). 24 was run 9.6's reservations read and
-    // effective-policy read (D-480, D-481), which declare no ETag. 22 was run 9.3's unit counts
-    // (D-470).
-    assert_eq!(measured, 27, "every GET operation is measured");
+    // 26 without a settings read (D-558); 27 was with the currency table (D-537), which declares
+    // no ETag; 26 was run 9.7's batch checks read (D-482); 25 was run 9.8b's plans counts (D-485).
+    // 24 was run 9.6's reservations read and effective-policy read (D-480, D-481), which declare
+    // no ETag. 22 was run 9.3's unit counts (D-470).
+    assert_eq!(measured, 26, "every GET operation is measured");
 }
 
 // ------------------------------------------------------------------ phase 9 review R27: the writes' ETag
@@ -1461,14 +1459,6 @@ async fn exactly_the_writes_that_declare_an_etag_answer_one() {
     let id = |b: &Value| id_of(&b["id"]);
     let version = |b: &Value| format!("\"{}\"", b["version"]);
     // The configuration.
-    let (_, mut settings, tag) = f.call("GET", "/settings", json!({}), None, None).await;
-    for field in ["version", "updated_at", "updated_by"] {
-        settings.as_object_mut().unwrap().remove(field);
-    }
-    let put = ("PUT", "/settings");
-    writes
-        .call(f, &me, put, "/settings", settings, Some(&tag))
-        .await;
     let tag = etag_of(f, "/dimension-keys").await;
     let keys = json!({"items":[{"key":"region","values":["eu","us"]}]});
     let put = ("PUT", "/dimension-keys");
@@ -1779,7 +1769,7 @@ async fn exactly_the_writes_that_declare_an_etag_answer_one() {
         unmeasured.is_empty(),
         "every write op is measured: {unmeasured:?}"
     );
-    assert_eq!(measured.len(), 34, "the 34 write ops of the 61");
+    assert_eq!(measured.len(), 33, "the 33 write ops of the 59");
 }
 
 // ------------------------------------------------------------------ phase 4 review F1: what was refused

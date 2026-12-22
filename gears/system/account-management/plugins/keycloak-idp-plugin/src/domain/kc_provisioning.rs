@@ -8,13 +8,21 @@
 //! same time as `tenant_facade` depended on `service_account_facade` for
 //! the deprovision purge cascade.
 //!
-//! Nothing here talks to Keycloak. These are the two facts every mutating
-//! saga has to agree on:
+//! These are the facts every mutating saga has to agree on:
 //!
-//! * which attribute key marks a Keycloak object as owned by an AM tenant, and
-//! * what a transport failure *after* a mutation was sent means.
+//! * which attribute key marks a Keycloak object as owned by an AM tenant,
+//! * what a transport failure *after* a mutation was sent means, and
+//! * how a client scope is looked up and attached, so the two facades cannot
+//!   drift on error shape or body redaction.
 
-use crate::domain::error::{AmbiguousStage, PluginError};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use toolkit_macros::domain_model;
+use uuid::Uuid;
+
+use crate::domain::error::{AmbiguousStage, KcStatusKind, PluginError, redact_secrets};
+use crate::domain::kc::client::KcAdminClient;
+use crate::domain::kc::transport::truncate_2kb;
 
 /// Percent-encode one path segment or query value using the RFC 3986
 /// unreserved set (`ALPHA / DIGIT / "-" / "." / "_" / "~"`). This avoids
@@ -98,4 +106,92 @@ pub fn ambiguous_from_kc_error(stage: AmbiguousStage, e: PluginError) -> PluginE
         },
         other => other,
     }
+}
+
+/// Decode a Keycloak JSON response body, mapping a non-2xx status →
+/// [`PluginError::KcRest`] (truncated + redacted body) and a decode failure →
+/// [`PluginError::KcRest`] carrying the serde message. Shared by every read
+/// helper so the non-2xx + decode shape cannot drift between them.
+pub fn kc_json<T: DeserializeOwned>(
+    method: &'static str,
+    path_template: &'static str,
+    status: u16,
+    body: &str,
+) -> Result<T, PluginError> {
+    if !(200..=299).contains(&status) {
+        return Err(PluginError::KcRest {
+            method,
+            path_template: path_template.into(),
+            status: KcStatusKind::Http(status),
+            body_first_2kb: redact_secrets(&truncate_2kb(body)),
+        });
+    }
+    serde_json::from_str(body).map_err(|e| PluginError::KcRest {
+        method,
+        path_template: path_template.into(),
+        status: KcStatusKind::Http(status),
+        body_first_2kb: format!("json decode: {e}"),
+    })
+}
+
+/// Field subset of Keycloak's `ClientScopeRepresentation`, decoded by `kc_json`.
+#[allow(unknown_lints, de0101_no_serde_in_contract)]
+#[domain_model]
+#[derive(Deserialize)]
+pub struct ScopeRep {
+    /// Keycloak's internal id of the client scope.
+    pub id: Uuid,
+    /// Client scope name, unique within its realm.
+    pub name: String,
+}
+
+/// `GET {admin_base}/client-scopes`, where `admin_base` is
+/// `{base}admin/realms/{realm}`. Every failure is a bare
+/// [`PluginError::KcRest`], a 401 included, so a reactive-401 wrapper can
+/// retry it; the caller decides what a failure means for its saga.
+pub async fn list_client_scopes(
+    bootstrap: &KcAdminClient,
+    admin_base: &str,
+) -> Result<Vec<ScopeRep>, PluginError> {
+    let path_template = "/admin/realms/{realm}/client-scopes";
+    let (status, body) = bootstrap
+        .raw_request(
+            "GET",
+            &format!("{admin_base}/client-scopes"),
+            None,
+            path_template,
+        )
+        .await?;
+    kc_json("GET", path_template, status, &body)
+}
+
+/// `PUT {admin_base}/clients/{client_uuid}/default-client-scopes/{scope_uuid}`.
+/// Idempotent on the Keycloak side. Every failure is a bare
+/// [`PluginError::KcRest`] with a redacted body, a 401 included, so a
+/// reactive-401 wrapper can retry it; the caller re-tags the rest with its
+/// stage after the wrapper.
+pub async fn attach_default_client_scope(
+    bootstrap: &KcAdminClient,
+    admin_base: &str,
+    client_uuid: Uuid,
+    scope_uuid: Uuid,
+) -> Result<(), PluginError> {
+    let path_template = "/admin/realms/{realm}/clients/{uuid}/default-client-scopes/{scope}";
+    let (status, body) = bootstrap
+        .raw_request(
+            "PUT",
+            &format!("{admin_base}/clients/{client_uuid}/default-client-scopes/{scope_uuid}"),
+            None,
+            path_template,
+        )
+        .await?;
+    if (200..=299).contains(&status) {
+        return Ok(());
+    }
+    Err(PluginError::KcRest {
+        method: "PUT",
+        path_template: path_template.into(),
+        status: KcStatusKind::Http(status),
+        body_first_2kb: redact_secrets(&truncate_2kb(&body)),
+    })
 }

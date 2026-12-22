@@ -98,19 +98,24 @@ PREFILLED_COUNT = 100
 # How long the prefill fixture waits for its batch to become durable.
 PREFILL_INGEST_TIMEOUT = 30.0
 
-# Retention topic (backend retention, observed through SEEK and delivery): a
-# short age bound, and the only topic whose events a backend removes during
-# the session. RETENTION_SEGMENT_EVENTS old events fill exactly one storage
-# segment on the backends that expire whole segments (the backend block below
-# sets their segment size to it), so every backend removes exactly those.
-# Its age bound, TOPIC_RETENTION_AGE_S, is longer than the other age-bounded
-# topics' RETENTION_DURATION_S: its test reads one event after the old ones
-# aged out, and that read needs room before the event ages out too.
+# Retention topic (backend retention, observed through SEEK and delivery).
+# RETENTION_SEGMENT_EVENTS old events fill exactly one storage segment on the
+# backends that expire whole segments (`_retention_block` sets their segment
+# size to it), so every backend removes exactly those. Its age bound,
+# TOPIC_RETENTION_AGE_S, is longer than RETENTION_DURATION_S: its test reads
+# one event after the old ones aged out, and that read needs room before the
+# event ages out too (the arithmetic is above FLOOR_POLL_S in that test).
 TOPIC_RETENTION = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.retention.v1"
 EVENT_TYPE_RETENTION = "gts.cf.core.events.event.v1~cf.e2e.event_broker.retention.v1~"
-RETENTION_DURATION_S = 8
-TOPIC_RETENTION_AGE_S = 12
-RETENTION_SEGMENT_EVENTS = 1000
+# The age bound of the drain and slow-publish topics. It only has to outlast
+# the live read of one batch: the drain test's 10 events, appended one at a
+# time at about 72 events/s on the PostgreSQL CI lane, are stored within
+# 10 / 72 = 0.14 s, so 4 s leaves 28x for a stalled runner.
+RETENTION_DURATION_S = 4
+# The retention topic's test publishes its fresh event and reads it back
+# within FLOOR_POLL_S + FRESH_READ_S = 2 + 4 = 6 s, both hard bounds, and a
+# backend removes the event only once it is TOPIC_RETENTION_AGE_S old.
+TOPIC_RETENTION_AGE_S = 6
 
 # Drained topic: RETENTION_DURATION_S, for the test that lets every stored
 # event age out and checks "latest" still names the last one.
@@ -118,17 +123,20 @@ TOPIC_DRAIN = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.drain.v1"
 EVENT_TYPE_DRAIN = "gts.cf.core.events.event.v1~cf.e2e.event_broker.drain.v1~"
 
 # Slow-publish topic: RETENTION_DURATION_S, for the test that publishes one
-# batch for longer than that and reads it back whole. A topic of its own: a
-# stream seeked to "earliest" on a topic holding other tests' events is sent
-# `control:progress` frames for them.
+# event per batch for longer than that and reads them back whole. A topic of
+# its own: a stream seeked to "earliest" on a topic holding other tests'
+# events is sent `control:progress` frames for them.
 TOPIC_SLOW_PUBLISH = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.slow_publish.v1"
 EVENT_TYPE_SLOW_PUBLISH = "gts.cf.core.events.event.v1~cf.e2e.event_broker.slow_publish.v1~"
 
 # Byte-bounded topic: RETENTION_BYTES per partition and the default age, so
-# only the byte bound removes anything during the session.
+# only the byte bound removes anything during the session. Its test's events
+# carry 1000 bytes of pad each, so 20 000 bytes hold at most 20 of them; the
+# test publishes one event more per 1000 bytes of bound, so the bound stays
+# small (the arithmetic is above BYTES_EVENTS).
 TOPIC_BYTES = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.bytes.v1"
 EVENT_TYPE_BYTES = "gts.cf.core.events.event.v1~cf.e2e.event_broker.bytes.v1~"
-RETENTION_BYTES = 100_000
+RETENTION_BYTES = 20_000
 
 # Progress topic: a producer fills it with events a narrowly filtered consumer
 # rejects, so the consumer's frontier drifts and a `control:progress` frame is
@@ -235,10 +243,11 @@ TOKEN_PRINCIPAL_A = OWNER_TOKEN
 TOKEN_PRINCIPAL_B = "eb-e2e-principal-b"
 TOKEN_BARRIER = "eb-e2e-barrier"
 # The nil-subject identity: subject id is the nil UUID, tenant the shared one.
+# AuthN refuses a nil identity, so this bearer never reaches the broker.
 TOKEN_NIL_SUBJECT = "eb-e2e-nil-subject"
-# The nil-tenant identity: a fixed non-nil subject whose tenant id is the nil
-# UUID, which the shipped policies refuse.
-TOKEN_NIL_TENANT = "eb-e2e-nil-tenant"
+# Principal A's subject in tenant TD, which the tenant resolver lists as
+# deleted: the shipped policy refuses every request from it.
+TOKEN_DELETED_TENANT = "eb-e2e-deleted-tenant"
 
 
 API_GATEWAY_AUTH_DISABLED = False
@@ -289,6 +298,7 @@ _TOPIC_PARTITIONS = {
 }
 
 # Topics bounded tighter than the default retention: their `retention` block.
+# `_patch_config` routes these topics to the RETENTION_BACKEND entry.
 _TOPIC_RETENTION = {
     TOPIC_RETENTION: {"duration": f"{TOPIC_RETENTION_AGE_S}s"},
     TOPIC_DRAIN: {"duration": f"{RETENTION_DURATION_S}s"},
@@ -518,6 +528,21 @@ if BACKEND not in BACKENDS:
     raise RuntimeError(f"EB_E2E_BACKEND must be one of {BACKENDS}, not {BACKEND!r}")
 DURABLE = BACKEND != "memory"
 
+# The registry entry the four retention topics are routed to, so their
+# segment size and retention pass need not suit the rest of the suite.
+RETENTION_BACKEND = "retention"
+# Events per storage segment on the backends that expire whole sealed
+# segments: the least a retention test must publish before anything can go.
+# PostgreSQL takes any value above 1 (its `segment.events` rule); MySQL and
+# MariaDB take at least 1000, one full append. Memory and SQLite remove single
+# events and have no segment setting.
+RETENTION_SEGMENT_EVENTS = 1000 if BACKEND in ("mysql", "mariadb") else 10
+# How often the `retention` entry's retention pass runs on every backend that
+# takes the setting. Age expiry is time-driven work, so this timer is its
+# driver, not a stand-in for a missing notification. The age tests expect a
+# floor within two passes, 0.4 s, under their 2 s and 3 s floor bounds.
+RETENTION_PASS_MS = 200
+
 
 def backend_sidecars() -> list:
     """A fresh sidecar for `BACKEND`, or none for an in-process medium.
@@ -543,13 +568,13 @@ def _backend_block(sidecars: dict, namespace: str, home_dir: Path) -> tuple[str,
     if BACKEND == "memory":
         return MEMORY_BACKEND, ""
     if BACKEND == "postgres":
-        # Segments of 1000 events, so the retention test's batch fills one and
-        # its expiry is observable; PostgreSQL expires whole sealed segments.
+        # No test routed to this entry depends on its segment size; the
+        # retention tests have their own entry (`_retention_block`).
         return POSTGRES_BACKEND, (
             f'{indent}url: "{server.url()}"\n'
             f'{indent}schema: "{namespace}"\n'
             f"{indent}segment:\n"
-            f"{indent}  events: {RETENTION_SEGMENT_EVENTS}\n"
+            f"{indent}  events: 1000\n"
             f"{indent}maintenance:\n"
             f"{indent}  rescan_interval_ms: 1000\n"
         )
@@ -561,7 +586,7 @@ def _backend_block(sidecars: dict, namespace: str, home_dir: Path) -> tuple[str,
             f'{indent}url: "{server.url()}"\n'
             f'{indent}database: "{namespace}"\n'
             f"{indent}segment:\n"
-            f"{indent}  events: {RETENTION_SEGMENT_EVENTS}\n"
+            f"{indent}  events: 1000\n"
             f"{indent}poll_interval_ms: 100\n"
             f"{indent}maintenance:\n"
             f"{indent}  rescan_interval_ms: 1000\n"
@@ -575,6 +600,54 @@ def _backend_block(sidecars: dict, namespace: str, home_dir: Path) -> tuple[str,
             f"{indent}min_insync_replicas: 1\n"
             f"{indent}poll_interval_ms: 100\n"
         )
+    raise AssertionError(f"no backends entry for {BACKEND!r}")
+
+
+def _retention_block(sidecars: dict, namespace: str, home_dir: Path) -> tuple[str, str]:
+    """`(type, settings lines)` of the `retention` registry entry for `BACKEND`.
+
+    The `main` entry's medium, kept apart from it by its own store, schema,
+    database, file or topic prefix, with segments of RETENTION_SEGMENT_EVENTS
+    and a retention pass every RETENTION_PASS_MS.
+    """
+    server = sidecars.get(BACKEND)
+    indent = "          "
+    name = f"{namespace}_{RETENTION_BACKEND}"
+    if BACKEND == "memory":
+        # A store of its own: entries naming one store share it.
+        return MEMORY_BACKEND, (
+            f'{indent}store: "{RETENTION_BACKEND}"\n'
+            f"{indent}retention_interval_ms: {RETENTION_PASS_MS}\n"
+        )
+    if BACKEND == "postgres":
+        return POSTGRES_BACKEND, (
+            f'{indent}url: "{server.url()}"\n'
+            f'{indent}schema: "{name}"\n'
+            f"{indent}segment:\n"
+            f"{indent}  events: {RETENTION_SEGMENT_EVENTS}\n"
+            f"{indent}maintenance:\n"
+            f"{indent}  rescan_interval_ms: {RETENTION_PASS_MS}\n"
+        )
+    if BACKEND == "sqlite":
+        path = Path(home_dir) / f"{name}.db"
+        return SQLITE_BACKEND, (
+            f'{indent}path: "{path.as_posix()}"\n'
+            f"{indent}sweep:\n"
+            f"{indent}  interval_ms: {RETENTION_PASS_MS}\n"
+        )
+    if BACKEND in ("mysql", "mariadb"):
+        return MYSQL_BACKEND, (
+            f'{indent}url: "{server.url()}"\n'
+            f'{indent}database: "{name}"\n'
+            f"{indent}segment:\n"
+            f"{indent}  events: {RETENTION_SEGMENT_EVENTS}\n"
+            f"{indent}poll_interval_ms: 100\n"
+            f"{indent}maintenance:\n"
+            f"{indent}  rescan_interval_ms: {RETENTION_PASS_MS}\n"
+        )
+    if BACKEND == "kafka":
+        # The broker runs its own retention; only the topic prefix differs.
+        return _backend_block(sidecars, name, home_dir)
     raise AssertionError(f"no backends entry for {BACKEND!r}")
 
 
@@ -628,8 +701,28 @@ def pytest_collection_modifyitems(items):
 
 # ── Test environment ──────────────────────────────────────────────────────
 
+# The committed config's routing block: every topic in `main`.
+_COMMITTED_ROUTING = (
+    "      backend_routing:\n"
+    '        "gts.cf.core.events.topic.v1~": main\n'
+)
+
+
 def _patch_config(config_text: str, home_dir: Path, sidecars: dict, namespace: str) -> str:
     config_text = patch_backend(config_text, sidecars, namespace, home_dir)
+    # The topics bounded tighter than the default retention live in the
+    # `retention` entry; every other topic stays in `main`.
+    retention_type, retention_settings = _retention_block(sidecars, namespace, home_dir)
+    config_text = replace_once(
+        config_text, "      backends:\n",
+        f'      backends:\n        {RETENTION_BACKEND}:\n          type: "{retention_type}"\n'
+        + retention_settings,
+    )
+    config_text = replace_once(
+        config_text, _COMMITTED_ROUTING,
+        _COMMITTED_ROUTING
+        + "".join(f'        "{topic}": {RETENTION_BACKEND}\n' for topic in _TOPIC_RETENTION),
+    )
     # Each topic's partition count is configuration, not part of the entity.
     settings = "".join(
         f'        "{topic}":\n          partitions: {count}\n'
@@ -819,12 +912,16 @@ def wait_provisioned(base_url: str, event_types: dict[str, str]) -> None:
                 },
             )
             last_observation = "HTTP 404 (unknown producer)"
-            admitted = request(
-                client.get,
-                "/topics/segments",
-                params={"topic": topic, "partition": 0},
-            )
-            last_observation = f"topic read returned HTTP {admitted.status_code}"
+            while True:
+                admitted = request(
+                    client.get,
+                    "/topics/segments",
+                    params={"topic": topic, "partition": 0},
+                )
+                last_observation = f"topic read returned HTTP {admitted.status_code}"
+                if admitted.status_code != 503:
+                    break
+                time.sleep(min(0.2, remaining()))
             remaining()
             assert admitted.status_code == 200, admitted.text
             manifest = admitted.json()
