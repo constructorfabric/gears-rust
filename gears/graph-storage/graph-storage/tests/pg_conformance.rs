@@ -1385,24 +1385,35 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
     let t = format!("'{tenant}'");
     let row = tx
         .query_one_raw(statement(format!(
-            "SELECT id, gts_node_type_id FROM node WHERE tenant_id = {t} AND node_key = 'n1'"
+            "SELECT min(id), max(id), min(gts_node_type_id) FROM node \
+             WHERE tenant_id = {t} AND node_key IN ('n1', 'n2')"
         )))
         .await
-        .expect("the seed resolves")
-        .expect("n1 exists");
-    let seed: i64 = row.try_get_by_index(0).expect("an id");
-    let type_id: i32 = row.try_get_by_index(1).expect("a type id");
+        .expect("the seeds resolve")
+        .expect("n1 and n2 exist");
+    let one: i64 = row.try_get_by_index(0).expect("an id");
+    let two: i64 = row.try_get_by_index(1).expect("an id");
+    let type_id: i32 = row.try_get_by_index(2).expect("a type id");
 
+    // Two seeds bound as arrays, under the generic plan a cached statement
+    // moves to: the planner sees parameters there, not the seeds.
+    tx.execute_unprepared(
+        "SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE hop (uuid, bigint[], bigint[]) AS \
+         SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
+         WHERE tenant_id IN ($1) \
+         AND (src_node_id = ANY($2) OR dst_node_id = ANY($3)) \
+         AND deleted_at IS NULL LIMIT 100001",
+    )
+    .await
+    .expect("the hop prepares");
     let hop = plan(format!(
-        "SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
-         WHERE tenant_id IN ({t}) \
-         AND (src_node_id = ANY('{{{seed}}}'::bigint[]) OR dst_node_id = ANY('{{{seed}}}'::bigint[])) \
-         AND deleted_at IS NULL LIMIT 100001"
+        "EXECUTE hop ({t}, '{{{one},{two}}}', '{{{one},{two}}}')"
     ))
     .await;
     assert!(
         hop.iter()
-            .any(|line| line.contains("Index Cond") && line.contains("src_node_id")),
+            .any(|line| line.contains("Index Cond") && line.contains("src_node_id = ANY ($2)")),
         "the hop finds the frontier's edges through an index on their source:\n{}",
         hop.join("\n")
     );

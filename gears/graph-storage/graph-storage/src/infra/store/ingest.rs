@@ -730,11 +730,13 @@ async fn endpoint_types(
 /// How many keys one up-front read carries, and how many rows one bulk insert
 /// carries.
 ///
-/// Both are bounded by the server's 65 535 bind parameters: a key is one, a
-/// node row about two dozen, so a thousand rows stay near a third of it. The
-/// size does not bound what a batch locks -- every row a statement writes
-/// stays locked until the transaction ends, however the batch is split -- so
-/// the one constant sets only how many statements a batch takes.
+/// The insert sets the size: the server takes 65 535 bind parameters and a
+/// node row binds about two dozen, so a thousand rows stay near a third of
+/// it. A read binds its keys as one array and shares the size, which bounds
+/// the rows one statement returns. The size does not bound what a batch
+/// locks -- every row a statement writes stays locked until the transaction
+/// ends, however the batch is split -- so the one constant sets only how many
+/// statements a batch takes.
 const PREFETCH_CHUNK: usize = 1_000;
 
 /// The live nodes named by `keys`, read in one statement per

@@ -2,8 +2,7 @@
 //!
 //! `IN ($1, ..., $N)` is a different statement for every `N`: PostgreSQL
 //! plans each length on its own and `pg_stat_statements` keeps one entry per
-//! length (PostgreSQL 17 does not squash the list). A busy graph held 2 674
-//! such entries and 37.7 MB of their text.
+//! length (PostgreSQL 17 does not squash the list).
 //!
 //! [`Members::among`] binds the list as one array, `= ANY($1)`, so the text
 //! is fixed. One value is the exception and binds as `= $1`: the planner
@@ -87,12 +86,23 @@ mod tests {
 
     #[test]
     fn a_list_binds_as_one_array_whatever_its_length() {
-        let (two, two_values) = render(node::Column::Id.among(vec![1_i64, 2]));
-        let (many, many_values) = render(node::Column::Id.among(0_i64..1_000));
-        assert_eq!(two, many, "the text must not vary with the length");
-        assert!(two.contains("= ANY("), "{two}");
-        assert!(!two.contains(" IN ("), "{two}");
-        assert_eq!((two_values, many_values), (1, 1));
+        for length in [2_i64, 1_000] {
+            let statement = node::Entity::find()
+                .filter(node::Column::Id.among(0..length))
+                .build(DbBackend::Postgres);
+            assert!(
+                statement.sql.ends_with(r#"WHERE "node"."id" = ANY($1)"#),
+                "{}",
+                statement.sql
+            );
+            assert_eq!(
+                statement.values.expect("one bound value").0,
+                vec![Value::Array(
+                    ArrayType::BigInt,
+                    Some(Box::new((0..length).map(Value::from).collect())),
+                )],
+            );
+        }
     }
 
     /// One value is an equality, so the listing index can supply key order.

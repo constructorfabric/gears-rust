@@ -444,29 +444,25 @@ mod tests {
 
     use super::*;
 
-    /// The hop's statement must not change with the frontier's size: one
-    /// array parameter, the same text for two seeds or a thousand.
+    /// Each direction reads its own endpoint column, and the frontier is one
+    /// array parameter per column, so the text does not change with its size.
     #[test]
     fn a_hop_binds_its_frontier_as_one_array() {
-        for direction in [Direction::Outgoing, Direction::Incoming, Direction::Either] {
-            let render = |frontier: &[i64]| {
-                edge::Entity::find()
-                    .filter(incidence(direction, frontier))
-                    .build(DbBackend::Postgres)
-            };
-            let few = render(&[7, 8]);
-            let many = render(&(0..1000).collect::<Vec<_>>());
-            assert_eq!(
-                few.sql, many.sql,
-                "{direction:?}: the text varies with the frontier"
-            );
-            assert!(few.sql.contains("= ANY("), "{direction:?}: {}", few.sql);
-            assert!(!few.sql.contains(" IN ("), "{direction:?}: {}", few.sql);
-            let arms = if direction == Direction::Either { 2 } else { 1 };
-            assert_eq!(
-                many.values.map_or(0, |values| values.0.len()),
-                arms,
-                "{direction:?}: one parameter per incidence arm"
+        for (direction, condition) in [
+            (Direction::Outgoing, r#""edge"."src_node_id" = ANY($1)"#),
+            (Direction::Incoming, r#""edge"."dst_node_id" = ANY($1)"#),
+            (
+                Direction::Either,
+                r#""edge"."src_node_id" = ANY($1) OR "edge"."dst_node_id" = ANY($2)"#,
+            ),
+        ] {
+            let statement = edge::Entity::find()
+                .filter(incidence(direction, &[7, 8]))
+                .build(DbBackend::Postgres);
+            assert!(
+                statement.sql.ends_with(&format!("WHERE {condition}")),
+                "{direction:?}: {}",
+                statement.sql
             );
         }
     }
