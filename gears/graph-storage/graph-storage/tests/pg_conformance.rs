@@ -1428,6 +1428,56 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
     );
 }
 
+/// A scope replacement's exclusion of the edges it declared stays hashed when
+/// the server moves the statement to a generic plan.
+///
+/// The text is one for every list length (`infra::storage::members`), so a few
+/// small replacements on a connection are enough for that move. `<> ALL($1)`
+/// is not hashed there: each edge of the scope is compared with the whole
+/// list, which took seconds at 20 000 edges.
+#[tokio::test]
+async fn the_declared_edge_exclusion_is_hashed_under_a_generic_plan() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to read plans");
+    let tx = raw.begin().await.expect("one session for the setting");
+    tx.execute_unprepared(
+        "SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE stale (uuid, text, text, text[]) AS \
+         DELETE FROM edge WHERE tenant_id IN ($1) \
+         AND scope_attribute = $2 AND scope_value = $3 \
+         AND edge_key NOT IN (SELECT unnest($4))",
+    )
+    .await
+    .expect("the statement prepares");
+    let plan = tx
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "EXPLAIN EXECUTE stale ('{}', 'repository', 'acme/infra', '{{a,b}}')",
+                Uuid::nil()
+            ),
+        ))
+        .await
+        .expect("the statement plans")
+        .iter()
+        .map(|row| row.try_get_by_index::<String>(0).expect("a plan line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("scope_value = $3"),
+        "the plan under test is the generic one:\n{plan}"
+    );
+    assert!(
+        plan.contains("hashed SubPlan"),
+        "the exclusion is looked up in a hash, not scanned per row:\n{plan}"
+    );
+}
+
 /// `m0011` brings an edge written with an empty discriminator to the form
 /// ingest now writes, none. The edge is written through the store, below the
 /// service's normalisation, which is how every such row was written before

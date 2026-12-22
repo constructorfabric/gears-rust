@@ -11,10 +11,17 @@
 //! `gts_node_type_id` lets a listing walk `(tenant_id, gts_node_type_id,
 //! node_key)` in key order (m0009); `= ANY('{t}')` reads the same type
 //! through a filter. Two shapes per call site, not one per length.
+//!
+//! [`Members::not_among`] binds one array too, but as
+//! `NOT IN (SELECT unnest($1))`, not `<> ALL($1)`. An exclusion is a filter,
+//! never an index condition, so its cost is one lookup per row read.
+//! PostgreSQL hashes `<> ALL` only for a constant array: once a fixed text
+//! moves to a generic plan the array is a parameter, and every row is
+//! compared with the whole list. A subquery is hashed under either plan.
 
 use sea_orm::ColumnTrait;
 use sea_orm::sea_query::postgres_array::NotU8;
-use sea_orm::sea_query::{Expr, Value};
+use sea_orm::sea_query::{Expr, Func, Query, Value};
 
 /// `column IN (values)` / `column NOT IN (values)`, bound as one array.
 pub trait Members: ColumnTrait {
@@ -34,8 +41,8 @@ pub trait Members: ColumnTrait {
         self.eq_any(values)
     }
 
-    /// `column <> $1` for one value, `column <> ALL($1)` for any other count.
-    /// An empty list matches everything, as `NOT IN ()` does.
+    /// `column <> $1` for one value, `column NOT IN (SELECT unnest($1))` for
+    /// more. An empty list matches everything, as `NOT IN ()` does.
     fn not_among<V, I>(&self, values: I) -> Expr
     where
         V: Into<Value> + NotU8,
@@ -47,7 +54,16 @@ pub trait Members: ColumnTrait {
         {
             return self.ne(only);
         }
-        self.ne_all(values)
+        let values: Vec<Value> = values.into_iter().map(Into::into).collect();
+        let Some(first) = values.first() else {
+            return self.is_not_in(std::iter::empty::<V>());
+        };
+        let array = Value::Array(first.array_type(), Some(Box::new(values)));
+        self.not_in_subquery(
+            Query::select()
+                .expr(Func::cust("unnest").arg(Expr::val(array)))
+                .take(),
+        )
     }
 }
 
@@ -55,6 +71,7 @@ impl<C: ColumnTrait> Members for C {}
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::sea_query::{ArrayType, Value};
     use sea_orm::{DbBackend, EntityTrait as _, QueryFilter as _, QueryTrait as _};
 
     use super::Members as _;
@@ -102,11 +119,26 @@ mod tests {
         assert!(all.ends_with("1 = 1"), "excludes nothing: {all}");
     }
 
+    /// The subquery is what keeps the exclusion hashed under a generic plan;
+    /// `pg_conformance` plans this same condition.
     #[test]
-    fn a_longer_exclusion_binds_as_one_array() {
-        let (sql, values) =
-            render(node::Column::NodeKey.not_among(["a".to_owned(), "b".to_owned()]));
-        assert!(sql.contains("<> ALL("), "{sql}");
-        assert_eq!(values, 1);
+    fn a_longer_exclusion_binds_as_one_unnested_array() {
+        let statement = node::Entity::find()
+            .filter(node::Column::NodeKey.not_among(["a".to_owned(), "b".to_owned()]))
+            .build(DbBackend::Postgres);
+        assert!(
+            statement
+                .sql
+                .ends_with(r#"WHERE "node"."node_key" NOT IN (SELECT unnest($1))"#),
+            "{}",
+            statement.sql
+        );
+        assert_eq!(
+            statement.values.expect("one bound value").0,
+            vec![Value::Array(
+                ArrayType::String,
+                Some(Box::new(vec!["a".into(), "b".into()])),
+            )],
+        );
     }
 }
