@@ -324,7 +324,7 @@ async fn an_unintelligible_payload_resets_only_that_key() {
     let mut watched = watch_key(&registry, "k").await;
     let mut elsewhere = watch_key(&registry, "other").await;
 
-    let unknown = parse_publish_payload("k", &Value::String("Z".into()));
+    let unknown = parse_publish_payload("k", &Value::String("Z".into()), false);
     assert_eq!(
         unknown,
         ParsedNotification::Reset {
@@ -505,15 +505,35 @@ async fn the_terminal_event_reaches_a_watcher_whose_buffer_is_full() {
 #[test]
 fn published_payloads_map_to_their_events() {
     assert_eq!(
-        parse_publish_payload("k", &Value::String("C".into())),
+        parse_publish_payload("k", &Value::String("C".into()), false),
         changed("k")
     );
     assert_eq!(
-        parse_publish_payload("k", &Value::String("D".into())),
+        parse_publish_payload("k", &Value::String("D".into()), false),
         ParsedNotification::Deleted {
             key: "k".to_owned()
         }
     );
+}
+
+#[test]
+fn malformed_or_oversized_value_notifications_reset_the_watch() {
+    let mut oversized = b"V1:".to_vec();
+    oversized.extend(vec![b'x'; MAX_WATCH_VALUE_BYTES + 1]);
+    for payload in [
+        b"V1".as_slice(),
+        b"V0:value",
+        b"VNaN:payload",
+        b"V18446744073709551616:payload",
+        &oversized,
+    ] {
+        assert_eq!(
+            parse_publish_payload("k", &Value::Bytes(payload.to_vec().into()), true),
+            ParsedNotification::Reset {
+                key: "k".to_owned()
+            },
+        );
+    }
 }
 
 #[test]

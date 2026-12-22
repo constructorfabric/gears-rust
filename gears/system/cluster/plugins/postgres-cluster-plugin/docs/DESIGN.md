@@ -380,8 +380,12 @@ ttl_duration` for `Ttl::Of(d)`.
 | `contains(key) -> bool` | `SELECT 1 FROM cluster_cache WHERE key = $1 AND (expires_at IS NULL OR expires_at > now())` |
 | `put_if_absent(req: PutRequest) -> Option<CacheEntry>` | `INSERT INTO cluster_cache (key, value, version, expires_at) VALUES ($1, $2, 1, $3) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, version = 1, expires_at = EXCLUDED.expires_at WHERE cluster_cache.expires_at IS NOT NULL AND cluster_cache.expires_at <= now() RETURNING value, version` — a row returned means the key was absent **or expired** (treated as a freshly-created version-1 entry); a *live* entry yields no row → `None` (already present). The `WHERE`-guarded overwrite treats an expired-but-unreaped row as logically absent, exactly as `get`/`contains`/`compare_and_swap` do, so leader-election failover (`put_if_absent` on the election key) does not stall on a lingering expired lease until the TTL reaper sweeps it. |
 | `compare_and_swap(key, expected_version: u64, new_value, ttl: Ttl) -> CacheEntry` | `UPDATE cluster_cache SET value = $3, version = version + 1, expires_at = $4 WHERE key = $1 AND version = $2 AND (expires_at IS NULL OR expires_at > now()) RETURNING version` — zero rows → `CasConflict` |
+| `compare_and_swap_value_before(key, expected_value, new_value, ttl, deadline_unix_ms)` | Materializes a row lock before sampling `clock_timestamp()`. One `UPDATE` checks the locked value and row expiry and requires the sampled time to precede the absolute cutoff. |
 | `compare_and_delete(key, expected_value) -> bool` | `DELETE FROM cluster_cache WHERE key = $1 AND value = $2 AND (expires_at IS NULL OR expires_at > now()) RETURNING 1` — an expired-but-unreaped row is treated as already absent, consistent with `get`/`contains` |
 | `scan_prefix(prefix) -> Vec<String>` | `SELECT key FROM cluster_cache WHERE key LIKE $1 ESCAPE '\' AND (expires_at IS NULL OR expires_at > now())` — the plugin binds `$1` to the caller's prefix with `%`/`_`/`\` escaped and a `%` suffix appended (`escape_like`), so the caller's own text is matched literally as a prefix rather than interpreted as `LIKE` wildcards |
+
+The deadline-guarded update uses that same post-lock time to compute the new physical TTL. A rejected
+deadline or value comparison leaves the row version unchanged and emits no `NOTIFY`.
 
 After every write that emits an observable event, the plugin executes `NOTIFY cluster_cache_changes, '<payload>'` in the same transaction (cache writes) or immediately after (post-commit). NOTIFY is transactional: it only reaches listeners if the transaction commits.
 
@@ -623,9 +627,11 @@ pub struct PostgresClusterConfig {
     /// sqlx connection string. Supports `${VAR}` / `${VAR:-default}` env-var
     /// expansion (e.g. `postgres://user:${DB_PASSWORD}@db:5432/gears`) via
     /// `toolkit_utils::var_expand`, resolved through `ctx.config_expanded()` —
-    /// the same mechanism `libs/toolkit-db` uses for DB passwords/DSNs. A
-    /// credstore-backed (`secret_ref`) resolution path is deferred to a
-    /// future iteration; not implemented here.
+    /// the same mechanism `libs/toolkit-db` uses for DB passwords/DSNs. The
+    /// expanded value is inserted as is, so a password placed in the URL must
+    /// already be percent-encoded; to pass a raw password, leave it out of the
+    /// URL and set `PGPASSWORD`. A credstore-backed (`secret_ref`) resolution
+    /// path is deferred to a future iteration; not implemented here.
     #[expand_vars]
     pub connection_string: String,
 

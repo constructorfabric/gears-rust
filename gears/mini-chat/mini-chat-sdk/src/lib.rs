@@ -1,6 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 pub mod audit_models;
 pub mod error;
+toolkit_gts::declare_gts_inventory!();
+
 pub mod gts;
 pub mod models;
 pub mod plugin_api;

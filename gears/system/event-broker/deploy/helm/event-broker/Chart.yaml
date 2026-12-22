@@ -1,0 +1,10 @@
+apiVersion: v2
+name: event-broker
+description: Deploys the event-broker gear.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: toolkit-common
+    version: 0.1.0
+    repository: "file://../../../../../../deploy/helm/toolkit-common"

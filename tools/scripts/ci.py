@@ -13,8 +13,10 @@ import argparse
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.request import urlopen
@@ -355,6 +357,34 @@ def cmd_quickstart(_args):
     )
 
 
+def cmd_quickstart_smoke(args):
+    """Boot the default feature set without reusing a developer's databases or listeners."""
+    with tempfile.TemporaryDirectory(prefix="gears-quickstart-") as home:
+        env = {
+            **os.environ,
+            **e2e_env_overrides(),
+            "APP__SERVER__HOME_DIR": home,
+            "APP__GEARS__GRPC-HUB__CONFIG__LISTEN_ADDR": "127.0.0.1:0",
+        }
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        log = os.path.join(home, "server.log")
+        with open(log, "wb") as output:
+            server = popen_new_group(
+                [args.binary, "--config", "config/quickstart.yaml", "--port", str(port), "run"],
+                env=env, stdout=output, stderr=subprocess.STDOUT,
+            )
+            try:
+                # Liveness can succeed before a gear fails initialization.
+                wait_for_health(
+                    f"http://127.0.0.1:{port}/cf", server_process=server, output_log=log,
+                    retry_hint="Fix the error above and re-run make quickstart-smoke.",
+                )
+            finally:
+                stop_process_tree(server)
+
+
 def _print_log_file(path, label):
     if not path or not os.path.isfile(path):
         return
@@ -379,6 +409,7 @@ def _print_log_file(path, label):
 def wait_for_health(
     base_url, timeout_secs=E2E_STARTUP_TIMEOUT_SECS, server_process=None,
     error_log=None, output_log=None,
+    retry_hint="Fix the error above, rebuild with make cargo-build, then re-run make e2e-local.",
 ):
     # Liveness is served before migrations and application preparation complete.
     url = f"{base_url.rstrip('/')}/readyz"
@@ -393,9 +424,7 @@ def wait_for_health(
                 print(f"\nERROR: Server process exited with code {ret}")
                 _print_log_file(output_log, "server stdout")
                 _print_log_file(error_log, "server stderr")
-                print("Fix the error above, rebuild with:")
-                print("  make cargo-build")
-                print("Then re-run: make e2e-local")
+                print(retry_hint)
                 sys.exit(1)
 
         try:
@@ -958,6 +987,10 @@ def build_parser():
     # quickstart
     p_qs = subparsers.add_parser("quickstart", help="Start server in quickstart mode")
     p_qs.set_defaults(func=cmd_quickstart)
+
+    smoke = subparsers.add_parser("quickstart-smoke", help="Check quickstart readiness")
+    smoke.add_argument("binary")
+    smoke.set_defaults(func=cmd_quickstart_smoke)
 
     # e2e-local
     p_e2e_local = subparsers.add_parser("e2e-local", help="Run end-to-end tests in local mode")

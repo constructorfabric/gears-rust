@@ -13,7 +13,7 @@ pub struct ResourceGroupConfig {
     /// A type whose code starts with any of these opens a new tenant scope
     /// (`tenant_id = group.id`) and takes part in the tenant-root uniqueness
     /// check. Defaults to `[TENANT_GROUP_TYPE_ID]`; a deployment with its own
-    /// vendor sets e.g. `["gts.cf.core.rg.group.v1~acme.core._.tenant.v1~"]`.
+    /// vendor sets e.g. `["gts.cf.core.rg.group.v2~acme.core._.tenant.v1~"]`.
     pub tenant_type_paths: Vec<String>,
 }
 
@@ -77,7 +77,7 @@ mod tests {
     fn custom_tenant_types_are_accepted() {
         let cfg: ResourceGroupConfig = serde_json::from_value(serde_json::json!({
             "tenant_type_paths": [
-                gts_id!("cf.core.rg.group.v1~acme.core._.tenant.v1~"),
+                gts_id!("cf.core.rg.group.v2~acme.core._.tenant.v1~"),
                 TENANT_GROUP_TYPE_ID,
             ]
         }))
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn malformed_gts_path_is_rejected() {
         let cfg = ResourceGroupConfig {
-            tenant_type_paths: vec![format!("{}not-a-gts-type", gts_id!("cf.core.rg.group.v1~"))],
+            tenant_type_paths: vec![format!("{}not-a-gts-type", gts_id!("cf.core.rg.group.v2~"))],
         };
         assert!(cfg.validate().is_err());
     }
@@ -128,7 +128,7 @@ mod tests {
         let cfg = ResourceGroupConfig {
             tenant_type_paths: vec![format!(
                 "{}acme.core._.tenant.v1",
-                gts_id!("cf.core.rg.group.v1~")
+                gts_id!("cf.core.rg.group.v2~")
             )],
         };
         let err = cfg.validate().unwrap_err().to_string();

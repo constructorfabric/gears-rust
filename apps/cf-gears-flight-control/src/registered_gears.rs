@@ -4,7 +4,7 @@
 // there is no switchboard to edit.
 //
 // This crate links ONLY the minimal control plane (directory, transport, edge,
-// GTS catalogue, edge JWT validation); see the README and the DESIGN "Flight
+// GTS catalogue, optional edge JWT validation); see the README and the DESIGN "Flight
 // Control Composition" section. The AuthZ plane (authz-resolver, tenant-resolver,
 // resource-group) runs as its own OoP unit, so this deployment hosts no PDP —
 // `/authz-resolver/v1/evaluate` is served there, not here.
@@ -12,6 +12,7 @@
 
 // Control-plane system gears
 use api_gateway as _;
+#[cfg(any(feature = "static-authn", feature = "oidc-authn"))]
 use authn_resolver as _;
 use grpc_hub as _;
 use service_discovery as _;

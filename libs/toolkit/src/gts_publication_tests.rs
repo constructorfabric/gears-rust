@@ -111,6 +111,18 @@ enum Mode {
     /// Fails on an expired budget, with the adapter's expiry context.
     Expire,
     Hang,
+    Panic,
+    /// Panics with a non-text payload whose destructor panics too.
+    PanicWithExplodingPayload,
+}
+
+/// A panic payload whose destructor panics.
+struct ExplodingPayload;
+
+impl Drop for ExplodingPayload {
+    fn drop(&mut self) {
+        panic!("payload destructor");
+    }
 }
 
 impl FakeRegistry {
@@ -137,6 +149,14 @@ fn fake_backend(hub: &ClientHub) -> anyhow::Result<GtsPublicationBackend> {
                     Mode::Refuse => anyhow::bail!("rejected: incompatible"),
                     Mode::Expire => Err(anyhow::anyhow!("deadline reached; still pending")
                         .context(GtsPublicationExpired)),
+                    Mode::Panic => {
+                        tokio::task::yield_now().await;
+                        panic!("publisher bug")
+                    }
+                    Mode::PanicWithExplodingPayload => {
+                        tokio::task::yield_now().await;
+                        std::panic::panic_any(ExplodingPayload)
+                    }
                     Mode::Hang => {
                         request.cancel().cancelled().await;
                         anyhow::bail!("cancelled")
@@ -435,6 +455,84 @@ async fn a_refusal_ends_the_rest_of_a_stopping_batch() {
         results[1].1,
         Err(GtsPublicationError::Refused { .. })
     ));
+}
+
+/// A panicking publisher fails a stopping batch as a refusal does, naming
+/// the gear and the panic; the publications still pending end.
+#[tokio::test]
+async fn a_panic_ends_the_rest_of_a_stopping_batch() {
+    let hanging = FakeRegistry::new(Mode::Hang);
+    let panicking = FakeRegistry::new(Mode::Panic);
+    let batch = [
+        prepared(&WIDGETS, &hub_with(&hanging)),
+        prepared(&WIDGETS, &hub_with(&panicking)),
+    ];
+
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        publish_all(
+            &batch,
+            &CancellationToken::new(),
+            Arc::new(|_, _: &str| {}),
+            true,
+        ),
+    )
+    .await
+    .expect("a panic ends the batch");
+
+    assert_eq!(
+        hanging.calls.load(Ordering::SeqCst),
+        1,
+        "the pending publication ran before the panic ended it"
+    );
+
+    assert!(matches!(
+        results[0].1,
+        Err(GtsPublicationError::Cancelled { .. })
+    ));
+    let Err(failure @ GtsPublicationError::Panicked { detail, .. }) = &results[1].1 else {
+        panic!("the panic is not reported as such: {:?}", results[1].1);
+    };
+    assert_eq!(detail, "publisher bug");
+    assert!(
+        failure
+            .to_string()
+            .contains("GTS publisher panicked: publisher bug"),
+        "{failure}"
+    );
+}
+
+/// A panic payload that panics again when dropped still fails the batch
+/// as a panic: the second panic does not unwind past the batch.
+#[tokio::test]
+async fn a_panic_payload_that_panics_on_drop_still_ends_the_batch() {
+    let hanging = FakeRegistry::new(Mode::Hang);
+    let panicking = FakeRegistry::new(Mode::PanicWithExplodingPayload);
+    let batch = [
+        prepared(&WIDGETS, &hub_with(&hanging)),
+        prepared(&WIDGETS, &hub_with(&panicking)),
+    ];
+
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        publish_all(
+            &batch,
+            &CancellationToken::new(),
+            Arc::new(|_, _: &str| {}),
+            true,
+        ),
+    )
+    .await
+    .expect("a panic ends the batch");
+
+    assert!(matches!(
+        results[0].1,
+        Err(GtsPublicationError::Cancelled { .. })
+    ));
+    let Err(GtsPublicationError::Panicked { detail, .. }) = &results[1].1 else {
+        panic!("the panic is not reported as such: {:?}", results[1].1);
+    };
+    assert_eq!(detail, "no text diagnostic");
 }
 
 /// An expired budget fails a stopping batch as a refusal does.
