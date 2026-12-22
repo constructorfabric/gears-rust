@@ -50,7 +50,8 @@ k8s-auth = ["bootstrap", "dep:toolkit-k8s-auth"]
 # unconditional and `toolkit-contract` is depended on with `rest-client` below.
 contract-grpc-client = ["toolkit-contract/grpc-client"]
 
-# OpenTelemetry support for distributed tracing
+# OpenTelemetry support for distributed tracing, and the metrics of the
+# toolkit's own libraries: with `db`, the outbox's metrics (`toolkit-db/otel`).
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
@@ -59,6 +60,7 @@ otel = [
     "dep:opentelemetry-otlp",
     "dep:tonic",
     "toolkit-trace-context/otel",
+    "toolkit-db?/otel",
 ]
 
 bootstrap = [
@@ -77,7 +79,7 @@ bootstrap = [
     # OoP HTTP server middleware
     "dep:toolkit-http-middleware",
     "dep:tower-http",
-    # OoP outbound platform-plane credential (InternalAuthInterceptor + SA reader)
+    # OoP outbound platform-plane credential (InternalAuthInterceptor), directory TLS channel
     "dep:toolkit-transport-grpc",
     # Builds that credential from `internal_auth` config (host, OoP, publish-gts).
     "toolkit-contract/platform-credential",
@@ -112,7 +114,8 @@ toolkit-contract = { workspace = true, features = ["rest-client"] }
 toolkit-security = { workspace = true }
 # OoP HTTP server (bootstrap feature): two-plane auth middleware
 toolkit-http-middleware = { workspace = true, optional = true }
-# OoP outbound platform-plane credential attachment (bootstrap feature).
+# OoP outbound platform-plane credential attachment and the directory client's
+# TLS channel (bootstrap feature).
 toolkit-transport-grpc = { workspace = true, optional = true }
 # Wrapping the shared-secret / SA token as a redacting SecretString (bootstrap).
 secrecy = { workspace = true, optional = true }

@@ -7,10 +7,11 @@ use std::{
 
 use crate::middleware::common;
 
-use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverError};
+use authn_resolver_sdk::bearer::{BearerFailure, authenticate_bearer};
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gateway::ProxyRegistry;
-use toolkit_http_middleware::{admit_platform, retain_route_plane};
+use toolkit_http_middleware::{SecurityContextHttpError, admit_platform, retain_route_plane};
 use toolkit_security::{RouteAuth, SecurityContext};
 
 /// Route matcher for a specific HTTP method (authenticated routes).
@@ -118,9 +119,17 @@ impl GatewayRoutePolicy {
     /// The request’s cached auth requirement, or a fresh resolution.
     #[must_use]
     pub fn requirement_of(&self, req: &axum::extract::Request) -> AuthRequirement {
-        req.extensions()
-            .get::<ResolvedRequirement>()
-            .map_or_else(|| self.resolve(req.method(), &policy_path(req)), |r| r.0)
+        req.extensions().get::<ResolvedRequirement>().map_or_else(
+            || {
+                let path = common::policy_path(req);
+                if let Some(selection) = req.extensions().get::<toolkit_gateway::ProxySelection>() {
+                    self.resolve_with_selection(req.method(), &path, Some(selection))
+                } else {
+                    self.resolve(req.method(), &path)
+                }
+            },
+            |r| r.0,
+        )
     }
 
     /// Platform templates take precedence over other auth declarations.
@@ -136,10 +145,19 @@ impl GatewayRoutePolicy {
     /// Resolve method/path auth; undeclared HEAD inherits GET.
     #[must_use]
     pub fn resolve(&self, method: &Method, path: &str) -> AuthRequirement {
-        self.resolve_declared(method, path)
+        self.resolve_with_selection(method, path, None)
+    }
+
+    fn resolve_with_selection(
+        &self,
+        method: &Method,
+        path: &str,
+        selection: Option<&toolkit_gateway::ProxySelection>,
+    ) -> AuthRequirement {
+        self.resolve_declared(method, path, selection)
             .or_else(|| {
                 (*method == Method::HEAD)
-                    .then(|| self.resolve_declared(&Method::GET, path))
+                    .then(|| self.resolve_declared(&Method::GET, path, selection))
                     .flatten()
             })
             .unwrap_or(if self.require_auth_by_default {
@@ -150,7 +168,12 @@ impl GatewayRoutePolicy {
     }
 
     /// The requirement declared for exactly `method` on `path`, if any.
-    fn resolve_declared(&self, method: &Method, path: &str) -> Option<AuthRequirement> {
+    fn resolve_declared(
+        &self,
+        method: &Method,
+        path: &str,
+        selection: Option<&toolkit_gateway::ProxySelection>,
+    ) -> Option<AuthRequirement> {
         // Platform-only first: no other declaration may relax it.
         if self
             .platform_routes
@@ -181,9 +204,15 @@ impl GatewayRoutePolicy {
         // Dynamically-registered proxy routes are not in the static matchers.
         // Consult the reverse-proxy registry so each proxied route is enforced
         // exactly as the owning gear declared (authenticated vs anonymous).
-        if let Some(registry) = &self.proxy_registry
-            && let Some(authenticated) = registry.requires_auth(method, path)
-        {
+        let proxy_auth = selection.map_or_else(
+            || {
+                self.proxy_registry
+                    .as_ref()
+                    .and_then(|registry| registry.requires_auth(method, path))
+            },
+            toolkit_gateway::ProxySelection::requires_auth,
+        );
+        if let Some(authenticated) = proxy_auth {
             return Some(if authenticated {
                 AuthRequirement::Required
             } else {
@@ -199,7 +228,7 @@ impl GatewayRoutePolicy {
 /// Shared state for the authentication middleware.
 #[derive(Clone)]
 pub struct AuthState {
-    pub authn_client: Arc<dyn AuthNResolverClient>,
+    pub authn_client: Arc<dyn AuthNResolverApi>,
     pub route_policy: GatewayRoutePolicy,
 }
 
@@ -265,15 +294,6 @@ pub fn build_route_policy(
     .with_platform_routes(Arc::new(platform_routes_map)))
 }
 
-/// Matched route template with `prefix_path` removed; borrows the template before allocating.
-pub(crate) fn policy_path(req: &axum::extract::Request) -> String {
-    let path = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or_else(|| req.uri().path(), axum::extract::MatchedPath::as_str);
-    common::resolve_path(req, path)
-}
-
 /// Keep one plane per request before either authenticator runs, even with `auth_disabled`:
 /// [`retain_route_plane`] refuses both credentials and drops the one the route's plane
 /// does not use.
@@ -335,9 +355,9 @@ pub async fn authn_middleware(
         return next.run(req).await;
     }
 
-    let path = policy_path(&req);
+    let path = common::policy_path(&req);
 
-    let requirement = state.route_policy.resolve(req.method(), path.as_str());
+    let requirement = state.route_policy.requirement_of(&req);
     req.extensions_mut()
         .insert(ResolvedRequirement(requirement));
 
@@ -347,37 +367,56 @@ pub async fn authn_middleware(
             req.extensions_mut().insert(SecurityContext::anonymous());
             next.run(req).await
         }
-        AuthRequirement::Required => {
-            let Some(token) = extract_bearer_token(req.headers()) else {
-                log_missing_bearer(req.method(), path.as_str());
-                // `instance` / `trace_id` are filled by the canonical
-                // error middleware (`toolkit::api::canonical_error_middleware`)
-                // on the way out — this middleware sits inside its layer.
-                let mut response = CanonicalError::unauthenticated()
-                    .with_reason("MISSING_BEARER")
-                    .create()
-                    .into_response();
-                // No bearer credentials were presented (RFC 6750 §3).
-                common::append_bearer_challenge(
-                    &mut response,
-                    common::BearerChallenge::NoCredentials,
-                );
-                return response;
-            };
-
-            match state.authn_client.authenticate(token).await {
-                Ok(result) => {
-                    log_auth_succeeded(req.method(), path.as_str(), &result.security_context);
-                    req.extensions_mut().insert(result.security_context);
-                    next.run(req).await
-                }
-                Err(err) => authn_error_to_response(&err),
-            }
-        }
+        AuthRequirement::Required => authenticate_required(&state, req, next, &path).await,
         // Only the internal token admits a platform caller; the bearer is never validated
         // here, and `route_plane_middleware` has already dropped it.
         AuthRequirement::Platform => next.run(req).await,
     }
+}
+
+/// Authenticate a route that requires a tenant bearer: the resolver's
+/// answer decides, a failure is never a success or anonymity.
+async fn authenticate_required(
+    state: &AuthState,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+    path: &str,
+) -> axum::response::Response {
+    // Apply the receiving hop's parser before resolving. Forwarding a single
+    // bearer would otherwise hide ambiguous `Authorization` headers.
+    let presented = match toolkit_http_middleware::extract_bearer_http(req.headers()) {
+        Ok(presented) => presented,
+        Err(SecurityContextHttpError::MissingAuthHeader) => {
+            log_missing_bearer(req.method(), path);
+            return missing_bearer();
+        }
+        Err(_) => {
+            tracing::debug!(method = %req.method(), path, "authentication failed: malformed bearer");
+            return invalid_bearer();
+        }
+    };
+    match authenticate_bearer(state.authn_client.as_ref(), &presented).await {
+        Ok(security_context) => {
+            log_auth_succeeded(req.method(), path, &security_context);
+            req.extensions_mut().insert(security_context);
+            next.run(req).await
+        }
+        Err(failure) => bearer_failure_response(failure),
+    }
+}
+
+/// No bearer credentials were presented (RFC 6750 §3).
+///
+/// `instance` / `trace_id` are filled by the canonical error middleware
+/// (`toolkit::api::canonical_error_middleware`) on the way out — this
+/// middleware sits inside its layer.
+fn missing_bearer() -> axum::response::Response {
+    let mut response = CanonicalError::unauthenticated()
+        .with_reason("MISSING_BEARER")
+        .create()
+        .into_response();
+    common::append_bearer_challenge(&mut response, common::BearerChallenge::NoCredentials);
+    response
 }
 
 fn log_auth_skipped(method: &Method, path: &str) {
@@ -397,61 +436,66 @@ fn log_auth_succeeded(method: &Method, path: &str, security_context: &SecurityCo
     );
 }
 
-/// Convert `AuthNResolverError` to a canonical Problem Details response.
+/// A presented token the resolver rejected (RFC 6750 §3).
 ///
 /// `instance` / `trace_id` are filled by the canonical error middleware
 /// (`toolkit::api::canonical_error_middleware`) on the way out — this
 /// middleware sits inside its layer.
-fn authn_error_to_response(err: &AuthNResolverError) -> axum::response::Response {
-    log_authn_error(err);
-    match err {
-        AuthNResolverError::Unauthorized(_) => {
-            // A token was presented but rejected (RFC 6750 §3).
-            let mut response = CanonicalError::unauthenticated()
-                .with_reason("AUTHN_FAILED")
-                .create()
-                .into_response();
-            common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
-            response
-        }
-        AuthNResolverError::NoPluginAvailable | AuthNResolverError::ServiceUnavailable(_) => {
-            CanonicalError::service_unavailable()
-                .with_retry_after_seconds(5)
-                .create()
-                .into_response()
-        }
-        AuthNResolverError::TokenAcquisitionFailed(_) | AuthNResolverError::Internal(_) => {
-            CanonicalError::internal("authentication infrastructure failure")
-                .create()
-                .into_response()
-        }
-    }
+fn token_rejected(reason: RejectionReason) -> axum::response::Response {
+    tracing::debug!(reason = reason.as_str(), "AuthN rejected the bearer");
+    let mut response = CanonicalError::unauthenticated()
+        .with_reason("AUTHN_FAILED")
+        .create()
+        .into_response();
+    common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
+    response
 }
 
-/// Log authentication errors at appropriate levels.
-///
-/// Cognitive complexity is inflated by tracing macro expansion.
-#[allow(clippy::cognitive_complexity)]
-fn log_authn_error(err: &AuthNResolverError) {
-    match err {
-        AuthNResolverError::Unauthorized(msg) => tracing::debug!("AuthN rejected: {msg}"),
-        AuthNResolverError::NoPluginAvailable => tracing::error!("No AuthN plugin available"),
-        AuthNResolverError::ServiceUnavailable(msg) => {
-            tracing::error!("AuthN service unavailable: {msg}");
-        }
-        AuthNResolverError::TokenAcquisitionFailed(msg) => {
-            tracing::error!("AuthN token acquisition failed: {msg}");
-        }
-        AuthNResolverError::Internal(msg) => tracing::error!("AuthN internal error: {msg}"),
-    }
+/// A malformed `Authorization` input: duplicate fields, another scheme, an
+/// empty token or whitespace inside it (RFC 6750 §3.1 `invalid_token`).
+fn invalid_bearer() -> axum::response::Response {
+    let mut response = CanonicalError::unauthenticated()
+        .with_reason("INVALID_BEARER")
+        .create()
+        .into_response();
+    common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
+    response
 }
 
-/// Extract Bearer token from Authorization header
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").map(str::trim))
+fn authn_unavailable(category: &'static str) -> axum::response::Response {
+    tracing::error!(category, "AuthN unavailable");
+    CanonicalError::service_unavailable()
+        .with_retry_after_seconds(5)
+        .create()
+        .into_response()
+}
+
+fn infrastructure_failure() -> axum::response::Response {
+    CanonicalError::internal("authentication infrastructure failure")
+        .create()
+        .into_response()
+}
+
+fn invalid_authn_result(message: &'static str) -> axum::response::Response {
+    tracing::error!("{message}");
+    infrastructure_failure()
+}
+
+/// Only a rejected user bearer gets a challenge. Resolver failures never
+/// disclose their category or diagnostics in the response.
+fn bearer_failure_response(failure: BearerFailure) -> axum::response::Response {
+    match failure {
+        BearerFailure::Rejected(reason) => token_rejected(reason),
+        BearerFailure::Unavailable(category) => authn_unavailable(category),
+        BearerFailure::CallFailed { category, reason } => {
+            tracing::error!(category, reason, "AuthN call failed");
+            infrastructure_failure()
+        }
+        BearerFailure::UnusableIdentity => {
+            invalid_authn_result("AuthN returned an unusable identity")
+        }
+        _ => invalid_authn_result("AuthN returned an unknown outcome"),
+    }
 }
 
 /// Check if this is a CORS preflight request

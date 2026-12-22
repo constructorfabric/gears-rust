@@ -5,6 +5,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 pub use construct_sdk::{ConstructClientV1, RecordOutcome};
 
+toolkit_gts::declare_gts_inventory!();
+
 pub mod gear;
 pub use gear::ConstructGear;
 

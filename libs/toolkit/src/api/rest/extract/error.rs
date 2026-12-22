@@ -1,6 +1,7 @@
 //! Shared canonical-error plumbing for `toolkit::api::rest::extract`.
 
 use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
 use toolkit_canonical_errors::{CanonicalError, Http, resource_error};
 
 /// Resource-error marker for canonical errors originating from generic
@@ -37,12 +38,14 @@ pub fn json_rejection_code(rejection: &JsonRejection) -> &'static str {
         JsonRejection::MissingJsonContentType(_) => "missing_json_content_type",
         JsonRejection::BytesRejection(_) => "json_body_read_error",
         _ => {
+            // Never format the rejection itself: its text can quote the body.
             debug_assert!(
                 false,
-                "unhandled JsonRejection variant, update json_rejection_code: {rejection}"
+                "unhandled JsonRejection variant, update json_rejection_code (status {})",
+                rejection.status()
             );
             tracing::error!(
-                rejection = %rejection,
+                status = rejection.status().as_u16(),
                 "extract::Json: unhandled JsonRejection variant, update json_rejection_code"
             );
             "unclassified_json_rejection"
@@ -50,34 +53,38 @@ pub fn json_rejection_code(rejection: &JsonRejection) -> &'static str {
     }
 }
 
-/// Maps a `JsonRejection` to a `CanonicalError`. Not a `From` impl - both
-/// `JsonRejection` and `CanonicalError` are foreign to this crate, so the
-/// orphan rule forbids it; `extract::Json::from_request` calls this
-/// explicitly instead of relying on `?`'s automatic conversion.
-pub fn json_rejection_to_canonical(rejection: &JsonRejection) -> CanonicalError {
-    let code = json_rejection_code(rejection);
-    // `.status()` / `.body_text()` are inherent on every axum rejection
-    // type (incl. nested composites, e.g. `BytesRejection`'s own
-    // `LengthLimitError`/`UnknownBodyError`) - resolves to axum's own
-    // intended status per failure kind with no variant matching needed
-    // for the status itself.
+/// Choose the description before building the canonical error. Even a field
+/// path can contain a caller-supplied map key or an unknown field name.
+pub fn json_rejection_to_canonical(rejection: &JsonRejection, redact: bool) -> CanonicalError {
+    let description = if redact {
+        redacted_json_description(rejection).to_owned()
+    } else {
+        rejection.body_text()
+    };
     rejection_to_canonical(
         "body",
-        code,
+        json_rejection_code(rejection),
         rejection.status().as_u16(),
-        rejection.body_text(),
+        description,
     )
 }
 
-/// Hard cap on how many characters of a rejection's raw message ever reach
-/// the wire in `field_violations[].description`. Every message this module
-/// family actually produces today is well under 200 characters (see the
-/// extractor test suites) - well-formed client traffic never comes close to
-/// this cap. It exists only to stop a client from inflating the response by
-/// submitting a pathologically long value that axum/serde echo back
-/// verbatim (e.g. an extremely long unknown JSON field name under
-/// `#[serde(deny_unknown_fields)]`) - the description text isn't sensitive
-/// (see `rejection_to_canonical`'s doc comment), just potentially large.
+fn redacted_json_description(rejection: &JsonRejection) -> &'static str {
+    match rejection {
+        JsonRejection::JsonSyntaxError(_) => "request body is not valid JSON",
+        JsonRejection::JsonDataError(_) => "request body does not match the expected JSON schema",
+        JsonRejection::MissingJsonContentType(_) => {
+            "Expected request with `Content-Type: application/json`"
+        }
+        JsonRejection::BytesRejection(_) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            "request body exceeds the size limit"
+        }
+        JsonRejection::BytesRejection(_) => "request body could not be read",
+        _ => "request body could not be processed",
+    }
+}
+
+/// Limit response size when a parser quotes a long input value.
 const MAX_FIELD_VIOLATION_DESCRIPTION_CHARS: usize = 500;
 
 /// Shared shape behind every `*_rejection_to_canonical` in this module
@@ -102,14 +109,8 @@ const MAX_FIELD_VIOLATION_DESCRIPTION_CHARS: usize = 500;
 /// variant-to-`(field, code, status)` classification local; this is the one
 /// place the actual `CanonicalError` construction happens.
 ///
-/// `message` (axum/serde's own rejection text) is put on the wire as-is in
-/// the `invalid_argument` case, not redacted: it only ever describes the
-/// caller's own submitted input or the request schema's own field/enum
-/// names, both already necessarily public (a client needs the schema to
-/// build a valid request). It's length-capped for a different
-/// reason: bandwidth, not confidentiality. In the `internal` case `message`
-/// becomes the private diagnostic (`#[serde(skip)]`, logged server-side
-/// only) - never wire-visible regardless of length.
+/// The message becomes the field description for 4xx responses and a private
+/// diagnostic for 5xx errors. Callers must redact sensitive input first.
 pub fn rejection_to_canonical(
     field: &str,
     code: &str,

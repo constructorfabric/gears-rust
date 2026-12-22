@@ -3,12 +3,11 @@
 //! This gear contains the pure, synchronous mapping logic for Story 3
 //! (claim mapping + security context normalization).
 
-use authn_resolver_sdk::AuthNResolverError;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
-use tracing::debug;
 use uuid::Uuid;
 
+use crate::domain::error::AuthNError;
 use crate::domain::metrics::{
     AuthNMetrics, TOKEN_REJECTION_REASON_INVALID_TENANT, TOKEN_REJECTION_REASON_MISSING_TENANT,
 };
@@ -20,7 +19,7 @@ pub type Claims = serde_json::Map<String, serde_json::Value>;
 pub type TenantId = Uuid;
 
 /// Result type used by claim-mapping functions.
-pub type Result<T> = std::result::Result<T, AuthNResolverError>;
+pub type Result<T> = std::result::Result<T, AuthNError>;
 
 #[domain_model]
 #[derive(Debug, Clone)]
@@ -61,8 +60,8 @@ pub enum AppType {
 /// Extract and parse `sub` claim as UUID.
 ///
 /// # Errors
-/// Returns `Unauthorized("invalid subject id")` when the claim is absent,
-/// not a string, or not a valid RFC 4122 UUID.
+/// Returns [`AuthNError::InvalidSubject`] when the claim is absent,
+/// not a string, not a valid RFC 4122 UUID, or the nil UUID.
 pub fn extract_subject_id(claims: &Claims) -> Result<Uuid> {
     extract_subject_id_with_claim(claims, "sub")
 }
@@ -70,23 +69,27 @@ pub fn extract_subject_id(claims: &Claims) -> Result<Uuid> {
 /// Extract and parse a configurable subject claim as UUID.
 ///
 /// # Errors
-/// Returns `Unauthorized("invalid subject id")` when the claim is absent,
-/// not a string, or not a valid RFC 4122 UUID.
+/// Returns [`AuthNError::InvalidSubject`] when the claim is absent,
+/// not a string, not a valid RFC 4122 UUID, or the nil UUID.
 pub fn extract_subject_id_with_claim(claims: &Claims, claim_name: &str) -> Result<Uuid> {
     let subject = claims
         .get(claim_name)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| unauthorized("invalid subject id"))?;
+        .ok_or(AuthNError::InvalidSubject)?;
 
-    Uuid::parse_str(subject).map_err(|_| unauthorized("invalid subject id"))
+    // A nil subject is no identity: refused here, so it is never cached.
+    Uuid::parse_str(subject)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or(AuthNError::InvalidSubject)
 }
 
 /// Extract tenant UUID from a configurable claim.
 ///
 /// # Errors
-/// Returns `Unauthorized("missing claim")` when the configured claim is
-/// absent or not a string.
-/// Returns `Unauthorized("invalid tenant_id")` when the value is not a UUID.
+/// Returns [`AuthNError::MissingClaim`] when the configured claim is
+/// absent or not a string, [`AuthNError::InvalidTenant`] when the value is
+/// not a UUID or is the nil UUID.
 pub fn extract_tenant_id(
     claims: &Claims,
     claim_name: &str,
@@ -97,13 +100,16 @@ pub fn extract_tenant_id(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
             metrics.increment_token_rejected(TOKEN_REJECTION_REASON_MISSING_TENANT);
-            unauthorized_missing_claim(claim_name)
+            AuthNError::MissingClaim(claim_name.to_owned())
         })?;
 
-    Uuid::parse_str(tenant_raw).map_err(|_| {
-        metrics.increment_token_rejected(TOKEN_REJECTION_REASON_INVALID_TENANT);
-        unauthorized("invalid tenant_id")
-    })
+    Uuid::parse_str(tenant_raw)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| {
+            metrics.increment_token_rejected(TOKEN_REJECTION_REASON_INVALID_TENANT);
+            AuthNError::InvalidTenant
+        })
 }
 
 /// Extract optional `user_type` claim.
@@ -166,8 +172,8 @@ pub fn extract_scopes_with_claim(
 /// Map claims into a normalized `SecurityContext`.
 ///
 /// # Errors
-/// Returns `Unauthorized` for invalid/missing identity claims.
-/// Returns `Internal` only if security-context construction fails unexpectedly.
+/// Returns an [`AuthNError`] for invalid or missing identity claims, and
+/// [`AuthNError::SecurityContextBuild`] if construction fails unexpectedly.
 pub fn map(
     claims: &Claims,
     config: &ClaimMapperConfig,
@@ -179,8 +185,9 @@ pub fn map(
 /// Map claims using shared mapper options.
 ///
 /// # Errors
-/// Returns `Unauthorized` for invalid/missing identity or required claims.
-/// Returns `Internal` only if security-context construction fails unexpectedly.
+/// Returns an [`AuthNError`] for invalid or missing identity or required
+/// claims, and [`AuthNError::SecurityContextBuild`] if construction fails
+/// unexpectedly.
 pub fn map_with_options(
     claims: &Claims,
     config: &ClaimMapperConfig,
@@ -200,8 +207,8 @@ pub fn map_with_options(
 /// skew the interactive-user ratio.
 ///
 /// # Errors
-/// Returns `Unauthorized` for invalid/missing identity claims.
-/// Returns `Internal` only if security-context construction fails unexpectedly.
+/// Returns an [`AuthNError`] for invalid or missing identity claims, and
+/// [`AuthNError::SecurityContextBuild`] if construction fails unexpectedly.
 pub fn map_with_bearer(
     claims: &Claims,
     config: &ClaimMapperConfig,
@@ -220,8 +227,9 @@ pub fn map_with_bearer(
 /// Map claims with a bearer token using shared mapper options.
 ///
 /// # Errors
-/// Returns `Unauthorized` for invalid/missing identity or required claims.
-/// Returns `Internal` only if security-context construction fails unexpectedly.
+/// Returns an [`AuthNError`] for invalid or missing identity or required
+/// claims, and [`AuthNError::SecurityContextBuild`] if construction fails
+/// unexpectedly.
 pub fn map_with_bearer_with_options(
     claims: &Claims,
     config: &ClaimMapperConfig,
@@ -251,7 +259,7 @@ pub(crate) fn map_with_bearer_opts(
         .and_then(|claim_name| extract_user_type_with_claim(claims, claim_name));
     for required_claim in &options.required_claims {
         if !claims.contains_key(required_claim) {
-            return Err(unauthorized_missing_claim(required_claim));
+            return Err(AuthNError::MissingClaim(required_claim.clone()));
         }
     }
     let app_type = detect_app_type(claims, &options.first_party_clients);
@@ -278,16 +286,7 @@ pub(crate) fn map_with_bearer_opts(
 
     builder
         .build()
-        .map_err(|e| AuthNResolverError::Internal(format!("failed to build security context: {e}")))
-}
-
-fn unauthorized(message: &str) -> AuthNResolverError {
-    AuthNResolverError::Unauthorized(message.to_owned())
-}
-
-fn unauthorized_missing_claim(claim_name: &str) -> AuthNResolverError {
-    debug!(claim = %claim_name, "OIDC token missing required claim");
-    unauthorized("missing claim")
+        .map_err(|_| AuthNError::SecurityContextBuild)
 }
 
 #[cfg(test)]

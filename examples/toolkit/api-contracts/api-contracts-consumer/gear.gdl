@@ -29,6 +29,8 @@ gear(
         crate_name = "cf-api-contracts-consumer",
         lib = "cf_api_contracts_consumer",
         path = ".",
+        # The crate also holds the authn-bridge gear (feature oop_remote_authn).
+        attr = "src/gear.rs",
     ),
 
     consumes = [

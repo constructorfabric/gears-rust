@@ -4,14 +4,15 @@
 //! value-type catalogue and the permission catalogue) are published by the
 //! runtime through `gts_publication(...)` and admitted before any `init`.
 //! `init` validates the deployment configuration fail-closed, acquires the
-//! database, builds every service, and registers `SettingsReaderClient` and
-//! `SettingsContributionClient` into `ClientHub` for the gears that consume
-//! them. No `@cpt-dod` marker for `dod-gear-foundation-gear-scaffold` yet:
-//! that definition of done also asks for the effective value, change set and
-//! event schemas, which are not published yet, and for the category seed at
-//! init. Category, declaration and value are published as authorization-label
-//! stubs, which register the identifier and constrain nothing; that is
-//! deliberate. The marker lands with the tick.
+//! database, builds every service, and registers `SettingsReaderClient`,
+//! `SettingsContributionClient` and `SettingsActivationClient` into `ClientHub`
+//! for the gears that consume them. No `@cpt-dod` marker for
+//! `dod-gear-foundation-gear-scaffold` yet: that definition of done also asks
+//! for the effective value, change set and event schemas, which are not
+//! published yet, and for the category seed at init. Category, declaration and
+//! value are published as authorization-label stubs, which register the
+//! identifier and constrain nothing; that is deliberate. The marker lands with
+//! the tick.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -36,6 +37,7 @@ use crate::infra::process_published_settings::{
     Divergence, ProcessPublishedSettings, PublishedTypeWatch,
 };
 use crate::infra::published_settings::RegistryPublishedSettings;
+use settings_service_sdk::SettingsActivationClient;
 use settings_service_sdk::api::{SettingsContributionClient, SettingsReaderClient};
 use settings_service_sdk::models::ReconcileResult;
 
@@ -65,7 +67,24 @@ pub type ConcreteResolver = crate::domain::resolution::ValueResolver<
     crate::infra::storage::access_repo::AccessRepo,
 >;
 
+/// The Activation Outcome Recorder over the concrete repository and audit
+/// sink: the server half of the SDK's `report_outcome`.
+pub type ConcreteRecorder = crate::domain::activation::ActivationRecorder<
+    crate::infra::storage::activation_repo::ActivationRepo,
+    crate::infra::storage::audit_store::AuditStore,
+>;
+
+/// The subscription service over the concrete repositories: the server half of
+/// subscribing to a setting and unsubscribing from it.
+pub type ConcreteSubscriptions = crate::infra::subscriptions::SubscriptionService<
+    crate::infra::storage::declaration_repo::DeclarationRepo,
+    crate::infra::storage::value_repo::ValueRepo,
+    crate::infra::storage::access_repo::AccessRepo,
+    crate::infra::storage::activation_repo::ActivationRepo,
+>;
+
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "settings-service",
     deps = [types_registry, credstore],
@@ -104,6 +123,13 @@ pub struct SettingsService {
         OnceLock<Arc<crate::api::rest::declaration_handlers::ConcreteDeclarationAdmin>>,
     published: OnceLock<Arc<dyn PublishedSettingsPass>>,
     published_watch: OnceLock<Arc<PublishedTypeWatch>>,
+    event_broker: OnceLock<Arc<crate::infra::event_broker::EventBrokerClient>>,
+    cache: OnceLock<Arc<crate::domain::resolution::EffectiveCache>>,
+    subscriptions: OnceLock<Arc<ConcreteSubscriptions>>,
+    notifier: OnceLock<Arc<crate::domain::activation::ActivationNotifier>>,
+    recorder: OnceLock<Arc<ConcreteRecorder>>,
+    notify_metrics: OnceLock<Arc<dyn crate::domain::activation::NotifyMetrics>>,
+    activations: OnceLock<Arc<crate::infra::activation_client::ActivationClient>>,
 }
 
 impl Default for SettingsService {
@@ -125,6 +151,13 @@ impl Default for SettingsService {
             declaration_admin: OnceLock::new(),
             published: OnceLock::new(),
             published_watch: OnceLock::new(),
+            event_broker: OnceLock::new(),
+            cache: OnceLock::new(),
+            subscriptions: OnceLock::new(),
+            notifier: OnceLock::new(),
+            recorder: OnceLock::new(),
+            notify_metrics: OnceLock::new(),
+            activations: OnceLock::new(),
         }
     }
 }
@@ -192,6 +225,39 @@ impl Drop for ServiceDownGuard {
     }
 }
 
+/// How long the stop waits for the background tasks together — the cache
+/// invalidation consumer, the activation delivery loop and the activation
+/// client's group cleanup, awaited under this one deadline, not one each: the
+/// consumer's own cleanup deadline (10 s) with room to spare, inside the
+/// lifecycle's 30 s `stop_timeout`.
+const CONSUMER_STOP_BOUND: Duration = Duration::from_secs(15);
+
+/// A running background task of the gear — the cache invalidation consumer, the
+/// activation delivery loop, the activation client's stop: dropping it without
+/// joining it (the lifecycle future dropped, an early return) aborts the task,
+/// so it never outlives the gear.
+struct ConsumerTask {
+    name: &'static str,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ConsumerTask {
+    const fn new(name: &'static str, handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            name,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ConsumerTask {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl SettingsService {
     /// The managed lifecycle: the pending-secret sweep and the needs-review
     /// gauge once a minute, and the audit retention pass once a day, until
@@ -212,10 +278,19 @@ impl SettingsService {
         let metrics: Arc<dyn crate::domain::ports::LifecycleMetrics> =
             Arc::new(crate::infra::lifecycle_metrics::OtelLifecycleMetrics::new());
         let watch = self.published_watch()?;
+        // Spawned before readiness so an uninitialized gear refuses to start.
+        let consuming = self.spawn_consumer(&cancel)?;
+        let delivering = self.spawn_delivery(&cancel)?;
+        let subscribing = self.spawn_activation_stop(&cancel)?;
         tokio::join!(
             Self::run_lifecycle(&writes, &db, retention, metrics, ready, &cancel),
             Self::published_types_watched_until_cancelled(watch.as_ref(), &cancel),
         );
+        Self::await_tasks(
+            vec![consuming, delivering, subscribing],
+            CONSUMER_STOP_BOUND,
+        )
+        .await;
         Ok(())
     }
 
@@ -401,6 +476,92 @@ impl SettingsService {
         }
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-14
         Ok((declarations, values))
+    }
+
+    /// Start the replica's cache invalidation consumer beside the retention loop,
+    /// under the same token. The broker is looked up inside the task, so a missing
+    /// broker never delays or fails the start.
+    fn spawn_consumer(&self, cancel: &CancellationToken) -> anyhow::Result<ConsumerTask> {
+        // @cpt-begin:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-2
+        let consumer = crate::infra::cache_invalidation::CacheInvalidationConsumer::new(
+            self.event_broker()?,
+            self.cache()?,
+        )
+        .with_metrics(self.notify_metrics()?);
+        let cancel = cancel.clone();
+        Ok(ConsumerTask::new(
+            "cache invalidation consumer",
+            tokio::spawn(async move {
+                consumer.run(cancel).await;
+            }),
+        ))
+        // @cpt-end:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-2
+    }
+
+    /// Start the replica's activation delivery loop beside the cache consumer,
+    /// under the same token. It owns its tick and looks the broker up on it, so
+    /// a missing broker never delays or fails the start.
+    fn spawn_delivery(&self, cancel: &CancellationToken) -> anyhow::Result<ConsumerTask> {
+        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-6
+        let delivery = crate::infra::activation_delivery::ActivationDelivery::new(self.notifier()?);
+        let cancel = cancel.clone();
+        Ok(ConsumerTask::new(
+            "activation delivery loop",
+            tokio::spawn(async move {
+                delivery.run(cancel).await;
+            }),
+        ))
+        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-6
+    }
+
+    /// Hold the activation client's stop beside the other background tasks: when
+    /// the token fires it leaves and deletes the process's consumer groups,
+    /// best-effort, within the client's cleanup deadline, so the stop awaits it
+    /// with the consumer and the delivery loop under one deadline.
+    fn spawn_activation_stop(&self, cancel: &CancellationToken) -> anyhow::Result<ConsumerTask> {
+        let client = self.activations()?;
+        let cancel = cancel.clone();
+        Ok(ConsumerTask::new(
+            "activation client",
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                client.stop().await;
+            }),
+        ))
+    }
+
+    /// The stop waits for the background tasks to leave — the consumer to
+    /// leave and delete its group, the delivery loop to finish or abandon its
+    /// pass — under **one** deadline, the tasks joined together. Any still
+    /// running when `bound` has passed is aborted, so a broker call that never
+    /// answers cannot hold the lifecycle past its stop, whichever task is
+    /// stalled or whether both are.
+    async fn await_tasks(mut tasks: Vec<ConsumerTask>, bound: Duration) {
+        let joined = futures_util::future::join_all(tasks.iter_mut().map(Self::join_task));
+        if tokio::time::timeout(bound, joined).await.is_err() {
+            for task in &mut tasks {
+                if let Some(handle) = task.handle.take() {
+                    handle.abort();
+                    tracing::warn!(
+                        bound_secs = bound.as_secs(),
+                        task = task.name,
+                        "background task outlived the shutdown bound; aborted"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Join one task; a task joined leaves nothing for its guard to abort.
+    async fn join_task(task: &mut ConsumerTask) {
+        let Some(handle) = task.handle.as_mut() else {
+            return;
+        };
+        let joined = handle.await;
+        task.handle = None;
+        if let Err(error) = joined {
+            tracing::warn!(%error, task = task.name, "background task ended abnormally");
+        }
     }
 
     /// The periodic passes, until the lifecycle is cancelled.
@@ -713,6 +874,49 @@ impl SettingsService {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
     }
+    /// Build the Event Broker client. The broker is neither depended on nor
+    /// resolved here: the client looks it up at first use and init never waits
+    /// on it.
+    fn bind_event_broker(
+        &self,
+        ctx: &GearCtx,
+        platform_scope: &Arc<dyn PlatformScope>,
+    ) -> anyhow::Result<()> {
+        let publish_timeout = Duration::from_secs(self.config()?.publish_timeout_seconds);
+        self.event_broker
+            .set(Arc::new(
+                crate::infra::event_broker::EventBrokerClient::new(
+                    ctx.client_hub(),
+                    Arc::clone(platform_scope),
+                    publish_timeout,
+                    ctx.instance_id(),
+                ),
+            ))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
+    }
+
+    /// The Event Broker client, once initialization has run. Nothing is
+    /// resolved at init: the broker is looked up when first needed.
+    ///
+    /// # Errors
+    /// When the gear has not been initialized.
+    pub fn event_broker(
+        &self,
+    ) -> anyhow::Result<Arc<crate::infra::event_broker::EventBrokerClient>> {
+        self.event_broker
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
+    }
+
+    /// The replica's effective-value cache, once initialization has run.
+    fn cache(&self) -> anyhow::Result<Arc<crate::domain::resolution::EffectiveCache>> {
+        self.cache
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
+    }
+
     /// The Type Validator, once initialization has run.
     ///
     /// Generic over any GTS type id; for a setting the id passed is the
@@ -787,6 +991,259 @@ impl SettingsService {
             .ok_or_else(|| anyhow::anyhow!("{} access not initialized", Self::MODULE_NAME))
     }
 
+    /// The subscription service — registering and unsubscribing a subscription under
+    /// the key's mutation lock — once initialized.
+    ///
+    /// # Errors
+    /// If called before `init` completed.
+    pub fn subscriptions(&self) -> anyhow::Result<Arc<ConcreteSubscriptions>> {
+        self.subscriptions
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} subscriptions not initialized", Self::MODULE_NAME))
+    }
+
+    /// The Activation Outcome Recorder — the server half of the SDK's
+    /// `report_outcome` — once initialized.
+    ///
+    /// # Errors
+    /// If called before `init` completed.
+    pub fn recorder(&self) -> anyhow::Result<Arc<ConcreteRecorder>> {
+        self.recorder
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} recorder not initialized", Self::MODULE_NAME))
+    }
+
+    /// The in-process activation client — the consumer SDK's `subscribe`,
+    /// `unsubscribe()` and `report_outcome` — once initialized.
+    ///
+    /// # Errors
+    /// If called before `init` completed.
+    pub fn activations(
+        &self,
+    ) -> anyhow::Result<Arc<crate::infra::activation_client::ActivationClient>> {
+        self.activations
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} activations not initialized", Self::MODULE_NAME))
+    }
+
+    /// The notification half of the Activation Publisher, once initialized.
+    fn notifier(&self) -> anyhow::Result<Arc<crate::domain::activation::ActivationNotifier>> {
+        self.notifier
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} notifier not initialized", Self::MODULE_NAME))
+    }
+
+    /// The notification instruments, once initialized.
+    fn notify_metrics(&self) -> anyhow::Result<Arc<dyn crate::domain::activation::NotifyMetrics>> {
+        self.notify_metrics
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{} metrics not initialized", Self::MODULE_NAME))
+    }
+
+    /// Consumer activation, delivery half: the notifier — the end-of-request
+    /// notifications and the delivery loop's pass over the awaiting states —
+    /// and the Recorder that settles them against the consumer's report.
+    ///
+    /// Neither resolves the broker here nor waits for it, and the broker is
+    /// never in the gear's `deps`: the delivery loop looks it up on its own
+    /// tick.
+    fn bind_notifications(
+        &self,
+        config: &SettingsServiceConfig,
+        audit: &crate::infra::storage::audit_store::AuditStore,
+        hierarchy: &Arc<dyn crate::domain::resolution::TenantHierarchy>,
+    ) -> anyhow::Result<Arc<crate::domain::activation::ActivationNotifier>> {
+        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-5
+        let metrics: Arc<dyn crate::domain::activation::NotifyMetrics> =
+            Arc::new(crate::infra::activation_metrics::OtelNotifyMetrics::new());
+        let notifier = Arc::new(
+            crate::domain::activation::ActivationNotifier::new(
+                Arc::new(
+                    crate::infra::storage::notification_store::DbNotificationStore::new(
+                        self.db()?,
+                        audit.clone(),
+                    ),
+                ),
+                self.event_broker()?,
+                Arc::new(crate::infra::mutation_lock::DeliveryScanLock::new(
+                    self.db()?,
+                )),
+                Arc::clone(&metrics),
+                Duration::from_secs(config.redeliver_interval_seconds),
+            )
+            .with_report_timeout(Duration::from_secs(
+                config.activation_report_timeout_seconds,
+            )),
+        );
+        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-5
+        let recorder = Arc::new(
+            crate::domain::activation::ActivationRecorder::new(
+                self.db()?,
+                crate::infra::storage::activation_repo::ActivationRepo,
+                audit.clone(),
+                Arc::clone(&metrics),
+            )
+            .with_hierarchy(Arc::clone(hierarchy)),
+        );
+        self.notify_metrics
+            .set(metrics)
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        self.notifier
+            .set(Arc::clone(&notifier))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        self.recorder
+            .set(recorder)
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        Ok(notifier)
+    }
+
+    /// The consumer SDK, in process: the `SettingsActivationClient` beside the
+    /// reader in the `ClientHub`. Over the subscription service and the Recorder,
+    /// the reader its fresh re-reads go through, and the hub the Event Broker is
+    /// looked up in when a handle first needs it — never here, and never waited
+    /// for.
+    fn bind_activation_client(
+        &self,
+        ctx: &GearCtx,
+        reader: Arc<dyn SettingsReaderClient>,
+    ) -> anyhow::Result<()> {
+        let client = Arc::new(crate::infra::activation_client::ActivationClient::new(
+            crate::infra::activation_client::ConsumerDeps {
+                backend: Arc::new(crate::infra::activation_client::ServiceBackend::new(
+                    self.subscriptions()?,
+                    self.recorder()?,
+                )),
+                reader,
+                metrics: self.notify_metrics()?,
+                hub: ctx.client_hub(),
+                timing: crate::infra::activation_client::ClientTiming::standard(),
+                // Every subscribing gear of the process shares this identity.
+                identity: settings_service_sdk::InstanceIdentity::process().clone(),
+            },
+        ));
+        self.activations
+            .set(Arc::clone(&client))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        ctx.client_hub()
+            .register::<dyn SettingsActivationClient>(client);
+        Ok(())
+    }
+
+    /// Tenant access restrictions: set, clear, read and list, each mutation in
+    /// its own transaction with its record, evicting the restricted subtree, and
+    /// under the setting key's mutation lock.
+    fn bind_access(
+        &self,
+        hierarchy: &Arc<dyn crate::domain::resolution::TenantHierarchy>,
+        platform_scope: &Arc<dyn PlatformScope>,
+        cache: &Arc<crate::domain::resolution::EffectiveCache>,
+        locks: &Arc<dyn crate::domain::activation::KeyLocks>,
+        audit: &crate::infra::storage::audit_store::AuditStore,
+    ) -> anyhow::Result<()> {
+        self.access
+            .set(Arc::new(
+                crate::domain::access::AccessService::new(
+                    crate::infra::storage::declaration_repo::DeclarationRepo,
+                    crate::infra::storage::access_repo::AccessRepo,
+                    audit.clone(),
+                    Arc::clone(hierarchy),
+                    Arc::clone(platform_scope),
+                    Arc::clone(cache),
+                )
+                .with_locks(Arc::clone(locks)),
+            ))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
+    }
+
+    /// The key's mutation lock: one named advisory lock per setting key, taken by
+    /// every value change, restriction change, registration and unsubscribe of the
+    /// key, within `mutation_lock_wait_seconds`. The budget, the delivery
+    /// loop's interval and the report timeout are checked first: a value out
+    /// of its bounds fails init rather than serving on a guess.
+    ///
+    /// On the single-process `SQLite` profile the lock markers a crash may have
+    /// left are removed here, before anything takes a lock; in every other
+    /// profile none is, since a marker there is a live holder's.
+    async fn bind_locks(
+        &self,
+        config: &SettingsServiceConfig,
+    ) -> anyhow::Result<Arc<dyn crate::domain::activation::KeyLocks>> {
+        if let Err(reason) = config.check_mutation_lock_wait() {
+            anyhow::bail!("{}: {reason}", Self::MODULE_NAME);
+        }
+        if let Err(reason) = config.check_redeliver_interval() {
+            anyhow::bail!("{}: {reason}", Self::MODULE_NAME);
+        }
+        if let Err(reason) = config.check_report_timeout() {
+            anyhow::bail!("{}: {reason}", Self::MODULE_NAME);
+        }
+        self.clear_startup_lock_markers().await?;
+        Ok(Arc::new(crate::infra::mutation_lock::MutationLock::new(
+            self.db()?,
+            Duration::from_secs(config.mutation_lock_wait_seconds),
+            Arc::new(crate::infra::activation_metrics::OtelLockMetrics::new()),
+        )))
+    }
+
+    /// Consumer activation, state half: the subscription service, and what the
+    /// write path needs to record a change's activation states — the manager
+    /// that qualifies a key's subscriptions under the lock, the publisher that
+    /// writes the states in the change's transaction, the lock itself and the
+    /// plaintext fetch a secret's expectation is hashed from, under the
+    /// service's own identity and behind the same per-setting gate as the
+    /// machine path.
+    fn bind_activation(
+        &self,
+        resolver: &Arc<ConcreteResolver>,
+        secrets: &Arc<dyn crate::domain::ports::SecretManager>,
+        locks: &Arc<dyn crate::domain::activation::KeyLocks>,
+        audit: &crate::infra::storage::audit_store::AuditStore,
+    ) -> anyhow::Result<crate::infra::value_writes::ActivationWiring> {
+        let manager = Arc::new(crate::domain::activation::SubscriptionManager::new(
+            Arc::clone(resolver),
+            crate::infra::storage::activation_repo::ActivationRepo,
+            Arc::new(crate::infra::subscriptions::PepReadGate::new(
+                self.enforcer()?,
+                self.security()?,
+            )),
+            self.notify_metrics()?,
+        ));
+        let publisher = Arc::new(crate::domain::activation::ActivationPublisher::new(
+            Arc::clone(resolver),
+            crate::infra::storage::activation_repo::ActivationRepo,
+        ));
+        let plaintext: Arc<dyn crate::domain::activation::PlaintextFetcher> =
+            Arc::new(crate::infra::service_plaintext::ServicePlaintext::new(
+                Arc::clone(secrets),
+                Arc::new(crate::infra::secret_manager::PepSecretGate::new(
+                    self.enforcer()?,
+                    self.security()?,
+                )),
+                self.db()?,
+                audit.clone(),
+            ));
+        self.subscriptions
+            .set(Arc::new(
+                crate::infra::subscriptions::SubscriptionService::new(
+                    self.db()?,
+                    Arc::clone(&manager),
+                    Arc::clone(locks),
+                ),
+            ))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        Ok(crate::infra::value_writes::ActivationWiring {
+            manager,
+            publisher,
+            locks: Arc::clone(locks),
+            plaintext,
+        })
+    }
+
     /// The tenant hierarchy port, once initialized.
     ///
     /// # Errors
@@ -796,6 +1253,44 @@ impl SettingsService {
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("{} hierarchy not initialized", Self::MODULE_NAME))
+    }
+
+    /// Administrative authoring: create, revive, edit metadata, retire, purge.
+    /// It shares the step-up verifier, the audit store and the write metrics
+    /// with the value write path, so one gate, one trail and one counter set
+    /// cover both, and ends each request through the same publish hook.
+    fn bind_declaration_admin(
+        &self,
+        step_up: Arc<dyn crate::domain::stepup::StepUpVerifier>,
+        secrets: Arc<dyn crate::domain::ports::SecretManager>,
+        write_metrics: Arc<dyn crate::domain::ports::WriteMetrics>,
+        cache: Arc<crate::domain::resolution::EffectiveCache>,
+        audit: crate::infra::storage::audit_store::AuditStore,
+        coherence: Arc<crate::domain::coherence::CoherencePublisher>,
+    ) -> anyhow::Result<()> {
+        self.declaration_admin
+            .set(Arc::new(
+                crate::domain::declaration::DeclarationAdmin::new(
+                    crate::infra::storage::declaration_repo::DeclarationRepo,
+                    crate::infra::storage::category_repo::CategoryRepo,
+                    crate::infra::storage::value_repo::ValueRepo,
+                    self.validator()?,
+                    Arc::new(
+                        crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(
+                            self.types()?,
+                        ),
+                    ),
+                    step_up,
+                    audit,
+                    cache,
+                    crate::infra::storage::pending_secret_repo::PendingSecretRepo,
+                    secrets,
+                    write_metrics,
+                    crate::infra::storage::activation_repo::ActivationRepo,
+                )
+                .with_coherence(coherence),
+            ))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
     }
 }
 
@@ -858,12 +1353,13 @@ impl SettingsService {
     /// Gears that declare by a call register their declarations through
     /// `SettingsContributionClient` from their own start, so it is bound into
     /// the hub here. The same client then declares, before this init returns,
-    /// every setting a gear published as a type.
+    /// every setting a gear published as a type. Every pass of either kind
+    /// ends through the `coherence` hook, so the peers evict what it changed.
     async fn bind_contributions(
         &self,
         ctx: &GearCtx,
         audit: crate::infra::storage::audit_store::AuditStore,
-        cache: Arc<crate::domain::resolution::EffectiveCache>,
+        coherence: Arc<crate::domain::coherence::CoherencePublisher>,
         process_types: Arc<ProcessPublishedSettings>,
         registry_types: Arc<RegistryPublishedSettings>,
         secrets: Arc<dyn crate::domain::ports::SecretManager>,
@@ -887,10 +1383,11 @@ impl SettingsService {
             crate::infra::contribution_client::ContributionClient::new(
                 self.db()?,
                 contributions,
-                cache,
+                self.cache()?,
                 Arc::new(crate::infra::write_metrics::LoggingPublisher),
             )
-            .with_published_settings(Arc::clone(&process_types) as _),
+            .with_published_settings(Arc::clone(&process_types) as _)
+            .with_coherence(coherence),
         );
         ctx.client_hub().register::<dyn SettingsContributionClient>(
             Arc::clone(&contribution_client) as Arc<dyn SettingsContributionClient>,
@@ -908,12 +1405,53 @@ impl SettingsService {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
     }
 
+    /// The local effective-value cache, bounded by `cache_ttl_seconds` and
+    /// `cache_max_entries`, both refused out of their bounds.
+    fn bind_cache(
+        &self,
+        config: &SettingsServiceConfig,
+    ) -> anyhow::Result<Arc<crate::domain::resolution::EffectiveCache>> {
+        if config.cache_max_entries == 0 {
+            return Err(anyhow::anyhow!(
+                "cache_max_entries must be at least 1: a cache that holds nothing puts every read \
+                 on the database"
+            ));
+        }
+        // The TTL is the design's ceiling on staleness, not the operator's:
+        // a deployment may shorten the backstop, never widen it, and a zero
+        // would put every read on the database like a cache of no entries.
+        let ttl_ceiling = crate::domain::resolution::EffectiveCache::TTL_CEILING.as_secs();
+        if config.cache_ttl_seconds == 0 || config.cache_ttl_seconds > ttl_ceiling {
+            anyhow::bail!(
+                "{}: cache_ttl_seconds is {} but must be between 1 and {}, the design's backstop \
+                 on how stale a replica may serve after a missed invalidation",
+                Self::MODULE_NAME,
+                config.cache_ttl_seconds,
+                ttl_ceiling
+            );
+        }
+        let cache = Arc::new(crate::domain::resolution::EffectiveCache::bounded(
+            std::time::Duration::from_secs(config.cache_ttl_seconds),
+            config.cache_max_entries,
+        ));
+        self.cache.get_or_init(|| Arc::clone(&cache));
+        Ok(cache)
+    }
+
+    /// Refuse a configuration the gear cannot run under.
     fn check_config(ctx: &GearCtx, config: &SettingsServiceConfig) -> anyhow::Result<()> {
         // The two SDK traits are bound in process and have no remote contract
         // to reach, so a deployment that wires one remotely is refused here
         // rather than left with a binding that resolves to nothing.
         crate::config::check_in_process_bindings(ctx.config_provider(), ctx.gear_name())
             .map_err(|reason| anyhow::anyhow!("{}: {reason}", Self::MODULE_NAME))?;
+        // @cpt-begin:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-1
+        // The broker is not resolved here and never waited for; only the bound
+        // on how long a request waits for it is checked.
+        if let Err(reason) = config.check_publish_timeout() {
+            anyhow::bail!("{}: {reason}", Self::MODULE_NAME);
+        }
+        // @cpt-end:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-1
         if config.audit_retention_days < crate::audit::MIN_RETENTION_DAYS {
             anyhow::bail!(
                 "{}: audit_retention_days is {} but must not be below {}",
@@ -1008,6 +1546,7 @@ impl Gear for SettingsService {
             Arc::new(crate::infra::read_metrics::OtelReadMetrics::new());
         let platform_scope: Arc<dyn PlatformScope> =
             Arc::new(crate::infra::platform_scope::HubPlatformScope::new(hub));
+        self.bind_event_broker(ctx, &platform_scope)?;
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-6
 
         // The audit sink: the gear's own table, written in each mutation's
@@ -1031,29 +1570,7 @@ impl Gear for SettingsService {
         // both repositories, and the in-process reader bound into the hub for
         // every consuming gear.
         let config = self.config()?;
-        if config.cache_max_entries == 0 {
-            return Err(anyhow::anyhow!(
-                "cache_max_entries must be at least 1: a cache that holds nothing puts every read \
-                 on the database"
-            ));
-        }
-        // The TTL is the design's ceiling on staleness, not the operator's:
-        // a deployment may shorten the backstop, never widen it, and a zero
-        // would put every read on the database like a cache of no entries.
-        let ttl_ceiling = crate::domain::resolution::EffectiveCache::TTL_CEILING.as_secs();
-        if config.cache_ttl_seconds == 0 || config.cache_ttl_seconds > ttl_ceiling {
-            anyhow::bail!(
-                "{}: cache_ttl_seconds is {} but must be between 1 and {}, the design's backstop \
-                 on how stale a replica may serve after a missed invalidation",
-                Self::MODULE_NAME,
-                config.cache_ttl_seconds,
-                ttl_ceiling
-            );
-        }
-        let cache = Arc::new(crate::domain::resolution::EffectiveCache::bounded(
-            std::time::Duration::from_secs(config.cache_ttl_seconds),
-            config.cache_max_entries,
-        ));
+        let cache = self.bind_cache(&config)?;
         let hierarchy: Arc<dyn crate::domain::resolution::TenantHierarchy> = Arc::new(
             crate::infra::tenant_hierarchy::HubTenantHierarchy::new(ctx.client_hub()),
         );
@@ -1073,18 +1590,15 @@ impl Gear for SettingsService {
         self.resolver
             .set(Arc::clone(&resolver))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
-        // Tenant access restrictions: set, clear, read and list, each mutation in
-        // its own transaction with its record, evicting the restricted subtree.
-        self.access
-            .set(Arc::new(crate::domain::access::AccessService::new(
-                crate::infra::storage::declaration_repo::DeclarationRepo,
-                crate::infra::storage::access_repo::AccessRepo,
-                audit.clone(),
-                Arc::clone(&hierarchy_for_access),
-                Arc::clone(&platform_scope),
-                Arc::clone(&cache),
-            )))
-            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        let locks = self.bind_locks(&config).await?;
+        let notifier = self.bind_notifications(&config, &audit, resolver.hierarchy())?;
+        self.bind_access(
+            &hierarchy_for_access,
+            &platform_scope,
+            &cache,
+            &locks,
+            &audit,
+        )?;
 
         // The write path: the step-up verifier over the platform's AuthN
         // resolver, fetched from the hub at first use — never here, and the
@@ -1111,6 +1625,16 @@ impl Gear for SettingsService {
             Arc::new(crate::infra::write_metrics::OtelWriteMetrics::new());
         let secrets_for_admin = Arc::clone(&secrets);
         let secrets_for_contributions = Arc::clone(&secrets);
+        // The end-of-request publish hook every writing path calls once its
+        // request ends. It reads the broker client's cached state; nothing
+        // here resolves the broker.
+        let coherence = Arc::new(
+            crate::domain::coherence::CoherencePublisher::new(
+                self.event_broker()?,
+                Arc::new(crate::infra::coherence_metrics::OtelBroadcastMetrics::new()),
+            )
+            .with_notifier(notifier),
+        );
         let writer = Arc::new(crate::domain::writes::ValueWriter::new(
             crate::infra::storage::value_repo::ValueRepo,
             Arc::clone(&resolver),
@@ -1122,12 +1646,17 @@ impl Gear for SettingsService {
             Arc::new(crate::infra::write_metrics::LoggingPublisher),
             Arc::clone(&write_metrics),
         ));
+        let activation = self.bind_activation(&resolver, &secrets, &locks, &audit)?;
         self.writes
-            .set(Arc::new(crate::infra::value_writes::WriteCoordinator::new(
-                self.db()?,
-                writer,
-                audit.clone(),
-            )))
+            .set(Arc::new(
+                crate::infra::value_writes::WriteCoordinator::new(
+                    self.db()?,
+                    writer,
+                    audit.clone(),
+                )
+                .with_coherence(Arc::clone(&coherence))
+                .with_activation(activation),
+            ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-7
@@ -1151,12 +1680,13 @@ impl Gear for SettingsService {
                 read_metrics,
             ));
         ctx.client_hub()
-            .register::<dyn SettingsReaderClient>(reader);
+            .register::<dyn SettingsReaderClient>(Arc::clone(&reader));
+        self.bind_activation_client(ctx, reader)?;
 
         self.bind_contributions(
             ctx,
             audit.clone(),
-            Arc::clone(&cache),
+            Arc::clone(&coherence),
             process_types,
             registry_types,
             secrets_for_contributions,
@@ -1174,33 +1704,46 @@ impl Gear for SettingsService {
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
-        // Administrative authoring: create, revive, edit metadata, retire. It
-        // shares the step-up verifier and the audit store with the value write
-        // path, so one gate and one trail cover both.
-        self.declaration_admin
-            .set(Arc::new(crate::domain::declaration::DeclarationAdmin::new(
-                crate::infra::storage::declaration_repo::DeclarationRepo,
-                crate::infra::storage::category_repo::CategoryRepo,
-                crate::infra::storage::value_repo::ValueRepo,
-                self.validator()?,
-                Arc::new(
-                    crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(
-                        self.types()?,
-                    ),
-                ),
-                Arc::clone(&step_up_for_admin),
-                audit,
-                Arc::clone(&cache),
-                crate::infra::storage::pending_secret_repo::PendingSecretRepo,
-                secrets_for_admin,
-                write_metrics,
-            )))
-            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        self.bind_declaration_admin(
+            step_up_for_admin,
+            secrets_for_admin,
+            write_metrics,
+            Arc::clone(&cache),
+            audit,
+            Arc::clone(&coherence),
+        )?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-12
         info!("Settings Service gear initialized");
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-12
 
+        Ok(())
+    }
+}
+
+impl SettingsService {
+    /// Remove the stale lock markers on the single-process `SQLite` profile:
+    /// the scan lock's and the mutation lock of every declared key. A no-op on
+    /// every other backend, which reads no declaration at all.
+    async fn clear_startup_lock_markers(&self) -> anyhow::Result<()> {
+        use crate::domain::declaration::DeclarationRepository as _;
+        let db = self.db()?;
+        if db.db().backend() != sea_orm::DbBackend::Sqlite {
+            return Ok(());
+        }
+        let conn = db.conn()?;
+        let keys = crate::infra::storage::declaration_repo::DeclarationRepo
+            .find_by_key_prefix(&conn, &toolkit_security::AccessScope::allow_all(), "")
+            .await
+            .map_err(|e| anyhow::anyhow!("{}: declared keys: {e}", Self::MODULE_NAME))?
+            .into_iter()
+            .map(|declaration| declaration.key);
+        let removed = crate::infra::mutation_lock::clear_startup_markers(&db, keys)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}: stale lock markers: {e}", Self::MODULE_NAME))?;
+        if removed > 0 {
+            info!(removed, "stale lock markers removed at start-up");
+        }
         Ok(())
     }
 }
@@ -1251,6 +1794,13 @@ impl RestApiCapability for SettingsService {
             self.db()?,
             self.enforcer()?,
             self.names()?,
+        );
+        let router = crate::api::rest::activation_routes::register_routes(
+            router,
+            openapi,
+            self.resolver()?,
+            self.recorder()?,
+            self.enforcer()?,
         );
         let router = crate::api::rest::value_routes::register_routes(
             router,

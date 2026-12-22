@@ -8,7 +8,7 @@
 #
 # Schema source of truth: cf-gears-account-management `crate::config::AccountManagementConfig`.
 # The struct is split into sub-sections (`listing`, `hierarchy`, `retention`,
-# `reaper`, `idp`) so related knobs travel together. Defaults below match
+# `reaper`, `idp`, ...) so related knobs travel together. Defaults below match
 # `Default::default()` and `validate()` rejects `0` / out-of-range values for
 # the load-bearing knobs (see inline notes).
 #
@@ -86,7 +86,9 @@ reaper:
 # `AuthZResolverClient`, `TypesRegistryClient`, `ResourceGroupClient` are
 # declared as hard `deps` in `#[toolkit::gear(...)]` and are ALWAYS
 # fail-closed on missing client — there is no config knob for them.
-# `IdpPluginClient` is the only optional plugin.
+# `IdpPluginClient` is the only optional plugin. Tenant-lifecycle hooks
+# (`TenantLifecycleHookV1`) need no configuration: every registered one is
+# called.
 idp:
   # true  → init fails closed when no IdpPluginClient is registered
   #         in `ClientHub` (production posture for deployments that integrate

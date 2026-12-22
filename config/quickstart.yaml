@@ -204,6 +204,7 @@ gears:
       s2s_credentials:
         - client_id: "mini-chat"
           client_secret: "mini-chat-dev-secret"
+          bearer_token: "mini-chat-dev-s2s-token"
 
   static-authz-plugin:
     config:
@@ -358,6 +359,15 @@ gears:
         # see the plugin — the operator then knows to investigate
         # rather than silently shipping a half-wired stack.
         required: true
+
+  # Products needs a database for its registry and transactional outbox.
+  bss-products:
+    database:
+      server: "sqlite_users"
+      file: "bss_products.db"
+      params:
+        # Wait for the write lock when the outbox worker is active.
+        transaction_mode: "immediate"
 
   chat-engine:
     database:

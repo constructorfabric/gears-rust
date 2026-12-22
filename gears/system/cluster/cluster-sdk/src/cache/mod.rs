@@ -24,4 +24,5 @@ pub use types::{
 };
 pub use watch::{
     CacheTerminalPermit, CacheWatch, CacheWatchEvent, CacheWatchSender, CacheWatchTrySendError,
+    MAX_WATCH_VALUE_BYTES,
 };

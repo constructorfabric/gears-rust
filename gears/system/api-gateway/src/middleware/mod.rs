@@ -6,6 +6,7 @@ pub mod errors;
 pub mod http_metrics;
 pub mod license_validation;
 pub mod mime_validation;
+pub(crate) mod request_body_limit;
 pub mod request_id;
 pub mod request_timeout;
 pub mod scope_enforcement;

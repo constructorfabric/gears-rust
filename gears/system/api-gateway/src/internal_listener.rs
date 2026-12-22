@@ -176,7 +176,7 @@ pub async fn route_surface_gate(
         .extensions()
         .get::<MatchedPath>()
         .is_some()
-        .then(|| crate::middleware::auth::policy_path(&request));
+        .then(|| crate::middleware::common::policy_path(&request));
     let internal = arrived_internal(&request);
     let served = if internal {
         surfaces.internal_serves(request.method(), template.as_deref())

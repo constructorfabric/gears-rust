@@ -230,9 +230,30 @@ pub struct IdpServiceAccountSummary {
     /// Attached client scopes as reported by the `IdP` — includes
     /// realm-default scopes, not only the requested ones.
     pub scopes: Vec<String>,
+    /// The account's current subject id: the `sub` claim of its tokens.
+    /// This is the id to assign a role to. [`Self::client_id`] is not: a
+    /// role assigned to it never applies.
+    ///
+    /// It equals [`IdpServiceAccountCredentials::subject_id`] unless the
+    /// account's identity was replaced on the provider side since then.
+    ///
+    /// `None` means the provider has no subject for this account, so
+    /// nothing can be granted to it; it can still be revoked. A provider
+    /// that cannot determine the subject **MUST** fail the listing
+    /// instead of reporting `None`.
+    ///
+    /// `None` on every account can also mean that the `IdP` plugin does
+    /// not report subjects: a plugin written before this field existed
+    /// still compiles, because [`Self::new`] sets `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<Uuid>,
 }
 
 impl IdpServiceAccountSummary {
+    /// An entry without a subject; add it with [`Self::with_subject_id`].
+    ///
+    /// A plugin that calls only `new` compiles, but it then reports every
+    /// account as one without a subject.
     #[must_use]
     pub const fn new(client_id: String, name: String, enabled: bool, scopes: Vec<String>) -> Self {
         Self {
@@ -240,7 +261,14 @@ impl IdpServiceAccountSummary {
             name,
             enabled,
             scopes,
+            subject_id: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_subject_id(mut self, subject_id: Uuid) -> Self {
+        self.subject_id = Some(subject_id);
+        self
     }
 }
 

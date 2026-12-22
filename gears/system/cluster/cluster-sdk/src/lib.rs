@@ -94,7 +94,8 @@ pub mod wiring;
 pub use cache::{
     CacheCapability, CacheConsistency, CacheEntry, CacheEvent, CacheFeatures, CacheResolverBuilder,
     CacheWatch, CacheWatchEvent, CacheWatchSender, CacheWatchTrySendError, ClusterCacheBackend,
-    ClusterCacheV1, PollingPrefixWatch, reserved_lease_cache, validate_cache_capabilities_from,
+    ClusterCacheV1, MAX_WATCH_VALUE_BYTES, PollingPrefixWatch, reserved_lease_cache,
+    validate_cache_capabilities_from,
 };
 pub use client::ClusterClient;
 // The remote implementation of that trait. Public because `K3`'s consumer

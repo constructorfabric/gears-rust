@@ -97,10 +97,16 @@ impl Pki {
         install_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(client_ca).unwrap();
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
-        let config = rustls::ServerConfig::builder()
+        let provider = Arc::new(toolkit_security::tls::configured_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("server TLS versions")
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.leaf.clone()], self.leaf_key.clone_key())
             .unwrap();

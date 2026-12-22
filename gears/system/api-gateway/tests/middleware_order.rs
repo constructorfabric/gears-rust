@@ -4,7 +4,7 @@
 //!
 //! The intended order is documented in `gears/api_gateway/src/lib.rs`:
 //! set request id -> propagate request id -> trace -> push request id to extensions
-//! -> timeout -> body limit -> CORS -> MIME validation -> rate limit -> error mapping -> auth -> router
+//! -> timeout -> CORS -> body limit -> MIME validation -> rate limit -> error mapping -> auth -> router
 //!
 use anyhow::Result;
 use api_gateway::middleware::request_id::XRequestId;

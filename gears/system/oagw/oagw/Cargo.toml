@@ -130,7 +130,7 @@ toolkit = { workspace = true, features = ["bootstrap", "test-support"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 # The real registry, for managed admission of the OAGW catalog.
-types-registry = { workspace = true }
+types-registry = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "net", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 hyper = { workspace = true }
@@ -151,6 +151,8 @@ test-containers = { workspace = true }
 tracing-test = { workspace = true }
 # Capture every crate's events in the private_key_jwt leak tests.
 tracing-subscriber = { workspace = true }
+# Server-role WebSocket upstreams for the SDK WebSocket pipeline tests.
+tokio-tungstenite = { workspace = true }
 # Seeded random writes for the proxy cache's model test (ADR-0020).
 rand = { workspace = true }
 # Properties of the proxy cache's change-log decoder (ADR-0020).

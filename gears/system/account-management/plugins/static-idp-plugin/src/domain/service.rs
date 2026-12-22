@@ -420,6 +420,7 @@ impl Service {
                             true,
                             p.scopes.clone(),
                         )
+                        .with_subject_id(p.subject_id)
                     })
                     .collect()
             })

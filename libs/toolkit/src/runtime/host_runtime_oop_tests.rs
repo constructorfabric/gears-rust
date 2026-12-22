@@ -91,7 +91,11 @@ impl DirectoryClient for RecordingDirectory {
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = info.session_id;
         if let Some(ep) = &info.rest_endpoint {
             *self.registered_endpoint.lock() = Some(ep.uri.clone());
         }
@@ -100,13 +104,31 @@ impl DirectoryClient for RecordingDirectory {
             .push(info.openapi_spec_hash.clone());
         self.registered_gears.lock().push(info.gear);
         self.register_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.deregister_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -194,6 +216,7 @@ async fn e2e_oop_gear_boots_serves_registers_and_shuts_down() {
         version: Some("1.2.3".to_owned()),
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -404,6 +427,7 @@ async fn the_composed_router_enforces_each_routes_declared_auth() {
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -505,6 +529,7 @@ async fn a_worker_without_a_tenant_authenticator_fails_before_it_is_advertised()
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -592,6 +617,7 @@ async fn a_worker_with_a_hub_tenant_authenticator_starts_and_checks_bearers() {
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -776,6 +802,7 @@ async fn an_oop_publishing_gear_is_neither_served_nor_advertised_before_admissio
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -918,6 +945,7 @@ async fn a_system_root_serves_and_is_present_while_the_application_group_waits()
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -1130,6 +1158,7 @@ async fn dropping_the_oop_runtime_ends_a_pending_publication_and_the_listener() 
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),
@@ -1182,6 +1211,7 @@ fn oop_options(
         version: None,
         advertise_uri: format!("http://{addr}"),
         listen_addr: addr,
+        listener: None,
         probe_bind_addr: None,
         drain_timeout: Duration::from_secs(5),
         heartbeat_interval: Duration::from_secs(30),

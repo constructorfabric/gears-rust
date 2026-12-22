@@ -420,7 +420,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
 
     /// List every service account owned by `tenant_id`. The entries never
     /// contain credentials; `name` is the correlation key for reconciling an
-    /// ambiguous create.
+    /// ambiguous create, and `subject_id` is the id to assign a role to.
     async fn list_service_accounts(
         &self,
         ctx: &SecurityContext,
