@@ -43,6 +43,118 @@ def clean_env():
     return env
 
 
+OPENSSL_VARS = ("OPENSSL_DIR", "OPENSSL_INCLUDE_DIR", "OPENSSL_LIB_DIR", "PKG_CONFIG_PATH")
+
+
+def write_stubs(bin_dir, log, *, host, os_name, pkg_config_rc, brew_prefixes=None):
+    """Put recording stubs for rustc, uname, pkg-config, cargo, rustup and (optionally) brew in bin_dir."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stubs = {
+        "rustc": f'printf "host: {host}\\n"',
+        "uname": f'printf "{os_name}\\n"',
+        "pkg-config": f'echo "pkg-config $*" >> "{log}"; exit {pkg_config_rc}',
+        "cargo": f'echo "cargo $*" >> "{log}"',
+        "rustup": f'echo "rustup $*" >> "{log}"',
+    }
+    if brew_prefixes is not None:
+        cases = "".join(f'  {formula}) echo "{prefix}" ;;\n' for formula, prefix in brew_prefixes.items())
+        stubs["brew"] = f'echo "brew $*" >> "{log}"\ncase "$2" in\n{cases}  *) exit 1 ;;\nesac'
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+
+def openssl_free_env(bin_dir):
+    """clean_env() without OpenSSL settings, with the stubs first on a minimal PATH."""
+    env = clean_env()
+    for name in list(env):
+        if name.endswith(OPENSSL_VARS):
+            env.pop(name)
+    env["PATH"] = f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
+    return env
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell stubs")
+class CheckOpensslScriptTests(unittest.TestCase):
+    SCRIPT = ROOT / "tools/scripts/check_openssl.sh"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="gears openssl ")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.bin, self.log = self.root / "bin", self.root / "calls.log"
+
+    def run_check(self, *, host="x86_64-unknown-linux-gnu", os_name="Linux", pkg_config_rc=1,
+                  brew_prefixes=None, **env_overrides):
+        write_stubs(self.bin, self.log, host=host, os_name=os_name, pkg_config_rc=pkg_config_rc,
+                    brew_prefixes=brew_prefixes)
+        env = openssl_free_env(self.bin)
+        env["OPENSSL_CHECK_ROOT"] = str(self.root / "fs")
+        env.update(env_overrides)
+        result = subprocess.run(["sh", str(self.SCRIPT)], env=env, text=True, capture_output=True)
+        calls = self.log.read_text(encoding="utf-8") if self.log.exists() else ""
+        return result, calls
+
+    def test_fails_with_hints_when_nothing_is_found(self):
+        result, calls = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pkg-config --exists openssl", calls)
+        self.assertIn("sudo apt-get install pkg-config libssl-dev", result.stdout)
+        self.assertIn("Alternatively, set OPENSSL_DIR", result.stdout)
+
+    def test_pkg_config_is_enough(self):
+        result, _ = self.run_check(pkg_config_rc=0)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_generic_openssl_dir_skips_probing(self):
+        result, calls = self.run_check(OPENSSL_DIR="/custom")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_target_prefixed_openssl_dir_is_recognized(self):
+        result, calls = self.run_check(X86_64_UNKNOWN_LINUX_GNU_OPENSSL_DIR="/custom")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(calls, "")
+
+    def test_include_and_lib_dirs_mix_prefixed_and_generic(self):
+        result, _ = self.run_check(X86_64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR="/inc", OPENSSL_LIB_DIR="/lib")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        result, _ = self.run_check(OPENSSL_INCLUDE_DIR="/inc")
+        self.assertEqual(result.returncode, 1, result.stdout)
+
+    def test_prefix_for_another_target_is_ignored(self):
+        result, _ = self.run_check(AARCH64_APPLE_DARWIN_OPENSSL_DIR="/custom")
+        self.assertEqual(result.returncode, 1, result.stdout)
+
+    def test_darwin_well_known_homebrew_location_needs_no_pkg_config(self):
+        (self.root / "fs/opt/homebrew/opt/openssl@3").mkdir(parents=True)
+        result, calls = self.run_check(host="aarch64-apple-darwin", os_name="Darwin")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("pkg-config", calls)
+
+    def test_darwin_brew_prefix_is_used_as_a_fallback(self):
+        prefix = self.root / "cellar/openssl@3.0"
+        prefix.mkdir(parents=True)
+        result, calls = self.run_check(host="x86_64-apple-darwin", os_name="Darwin",
+                                       brew_prefixes={"openssl@3.0": str(prefix)})
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("brew --prefix openssl@3.0", calls)
+        self.assertNotIn("pkg-config", calls)
+
+    def test_darwin_macports_location_is_recognized(self):
+        (self.root / "fs/opt/local/include/openssl").mkdir(parents=True)
+        result, _ = self.run_check(host="x86_64-apple-darwin", os_name="Darwin")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_darwin_without_any_installation_fails_with_brew_hint(self):
+        result, calls = self.run_check(host="aarch64-apple-darwin", os_name="Darwin", brew_prefixes={})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("brew --prefix openssl@3", calls)
+        self.assertIn("pkg-config --exists openssl", calls)
+        self.assertIn("brew install openssl@3 pkg-config", result.stdout)
+
+
 class MakeHelpTests(unittest.TestCase):
     def test_help_lists_all_modules_in_order_without_duplicate_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -194,6 +306,39 @@ class RepositoryMakeTests(unittest.TestCase):
         os.utime(self.root / ".gears-dna/gears.mk", (now - 10, now - 10))
         stale = self.make("-q", ".setup-stamp")
         self.assertEqual(stale.returncode, 1, stale.stdout + stale.stderr)
+
+    def test_setup_checks_openssl_before_installing_cargo_geiger(self):
+        result = self.make("-n", "-B", ".setup-stamp")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(result.stdout.index("sh tools/scripts/check_openssl.sh"), result.stdout.index("cargo install cargo-geiger"))
+        self.assertIn(".setup-stamp: export PKG_CONFIG_PATH", (ROOT / "gears-rust.mk").read_text(encoding="utf-8"))
+
+    def run_setup_with_stubbed_tools(self, **env_overrides):
+        """Run the real .setup-stamp recipe with cargo, rustup and OpenSSL probes stubbed."""
+        script = self.root / "tools/scripts/check_openssl.sh"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "tools/scripts/check_openssl.sh", script)
+        bin_dir, log = self.root / "stub-bin", self.root / "calls.log"
+        write_stubs(bin_dir, log, host="x86_64-unknown-linux-gnu", os_name="Linux", pkg_config_rc=1)
+        env = openssl_free_env(bin_dir)
+        env.update(env_overrides)
+        result = subprocess.run([MAKE, "--no-print-directory", "-B", ".setup-stamp"], cwd=self.root, env=env,
+                                text=True, encoding="utf-8", errors="replace", capture_output=True)
+        return result, log.read_text(encoding="utf-8") if log.exists() else ""
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell stubs")
+    def test_setup_stops_before_cargo_geiger_without_openssl(self):
+        result, calls = self.run_setup_with_stubbed_tools()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cargo install lychee", calls)
+        self.assertNotIn("cargo install cargo-geiger", calls)
+        self.assertIn("libssl-dev", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell stubs")
+    def test_setup_reaches_cargo_geiger_with_openssl_dir(self):
+        result, calls = self.run_setup_with_stubbed_tools(OPENSSL_DIR="/custom/openssl")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cargo install cargo-geiger", calls)
 
     def test_aggregate_targets_accept_extra_prerequisites(self):
         (self.root / "extra.mk").write_text("ci: project-check\nproject-check:\n\t@echo project-check\n", encoding="utf-8")

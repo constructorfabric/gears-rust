@@ -153,6 +153,13 @@ uninstall-hooks:
 setup: .setup-stamp py-env install-hooks
 	$(call print_target_banner)
 
+ifeq ($(shell uname -s),Darwin)
+BREW_OPENSSL_PREFIX := $(shell brew --prefix openssl@3 2>/dev/null)
+ifneq ($(wildcard $(BREW_OPENSSL_PREFIX)/lib/pkgconfig/openssl.pc),)
+.setup-stamp: export PKG_CONFIG_PATH := $(if $(PKG_CONFIG_PATH),$(PKG_CONFIG_PATH):,)$(BREW_OPENSSL_PREFIX)/lib/pkgconfig
+endif
+endif
+
 # Re-run setup when a makefile changes (prerequisites are set at the end of this file),
 # so developers who already have .setup-stamp pick up newly-added tools.
 .setup-stamp:
@@ -160,6 +167,7 @@ setup: .setup-stamp py-env install-hooks
 	@echo "Installing required development tools..."
 	rustup component add clippy
 	cargo install lychee
+	@sh tools/scripts/check_openssl.sh
 	cargo install cargo-geiger
 	cargo install cargo-deny
 	cargo install --locked cargo-gears@$(CARGO_GEARS_VERSION)
