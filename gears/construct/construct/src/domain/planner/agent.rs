@@ -1,6 +1,8 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
+use tokio::time::{Instant, timeout_at};
+
 use construct_sdk::gts::SCREEN_TEXT_TYPE;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
@@ -198,6 +200,7 @@ impl Planner {
         ctx: &SecurityContext,
         message: &AgentMessage,
         profile: Profile,
+        until: Option<Instant>,
     ) -> Result<Plan, DropReason> {
         let catalog = match self
             .catalog_of(SubjectKey {
@@ -212,7 +215,7 @@ impl Planner {
         let draft = PlanDraft::new(&catalog, profile);
         let input = message_input(message, &draft.numbered_profile());
         match self
-            .converse(ctx, message.subject_id, &catalog, draft, input)
+            .converse(ctx, message.subject_id, &catalog, draft, input, until)
             .await
         {
             Ok(draft) => Ok(draft.finish(
@@ -255,7 +258,7 @@ impl Planner {
         };
         let input = record_input(record, &draft.numbered_profile()).map_err(Failure::Unusable)?;
         let mut plan = self
-            .converse(ctx, subject_id, &catalog, draft, input)
+            .converse(ctx, subject_id, &catalog, draft, input, None)
             .await?
             .finish(record.tenant_id, subject_id, origin(record));
         if let Some(cap) = confidence_cap(record) {
@@ -275,6 +278,7 @@ impl Planner {
         catalog: &Catalog,
         mut draft: PlanDraft<'a>,
         input: String,
+        until: Option<Instant>,
     ) -> Result<PlanDraft<'a>, Failure> {
         let input_bytes = u64::try_from(input.len()).unwrap_or(u64::MAX);
         if input_bytes > self.caps.max_tokens.get().saturating_mul(BYTES_PER_TOKEN) {
@@ -289,6 +293,9 @@ impl Planner {
         };
         let mut tokens: u64 = 0;
         for _ in 0..self.caps.max_rounds.get() {
+            if cut_short(until, &draft) {
+                return Ok(draft);
+            }
             let remaining = self.caps.max_tokens.get().saturating_sub(tokens);
             if remaining == 0 {
                 return Err(Failure::TokenCap);
@@ -297,11 +304,23 @@ impl Planner {
                 u32::try_from(remaining)
                     .map_or(MAX_ANSWER_TOKENS, |left| left.min(MAX_ANSWER_TOKENS)),
             );
-            let response = self
-                .model
-                .complete(ctx, &request)
-                .await
-                .map_err(|error| model_failure(&error))?;
+            let response = {
+                let answer = self.model.complete(ctx, &request);
+                tokio::pin!(answer);
+                match until {
+                    Some(until) => match timeout_at(until, &mut answer).await {
+                        Ok(response) => response,
+                        Err(_) if !draft.steps.is_empty() => {
+                            cut_short_log(&draft);
+                            return Ok(draft);
+                        }
+                        // Nothing is built yet, so there is nothing to keep: the caller's own deadline ends the wait.
+                        Err(_) => answer.await,
+                    },
+                    None => answer.await,
+                }
+            }
+            .map_err(|error| model_failure(&error))?;
             let usage = response.usage.ok_or(Failure::Model("model_no_usage"))?;
             tokens = tokens
                 .saturating_add(usage.input_tokens)
@@ -333,6 +352,24 @@ impl Planner {
         }
         Err(Failure::RoundCap)
     }
+}
+
+/// Whether the planning time is over and the draft holds steps worth keeping.
+fn cut_short(until: Option<Instant>, draft: &PlanDraft<'_>) -> bool {
+    let over = until.is_some_and(|until| Instant::now() >= until);
+    let keep = over && !draft.steps.is_empty();
+    if keep {
+        cut_short_log(draft);
+    }
+    keep
+}
+
+fn cut_short_log(draft: &PlanDraft<'_>) {
+    tracing::warn!(
+        event = "planner_cut_short",
+        steps = draft.steps.len(),
+        "planning ran out of time; the steps made so far are kept"
+    );
 }
 
 /// The highest confidence a step may carry for `record`: [`SCREEN_TEXT_CONFIDENCE`] for a screen text, else the
