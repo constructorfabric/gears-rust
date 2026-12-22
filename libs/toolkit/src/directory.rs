@@ -20,8 +20,9 @@ pub fn openapi_spec_hash(spec: &[u8]) -> String {
 }
 
 pub use cf_system_sdks::directory::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
-    DirectoryPermissionDenied, DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState,
+    DirectoryClient, DirectoryExclusionsUnsupported, DirectoryInvalidArgument,
+    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
+    DirectoryServiceNameConflict, EndpointExclusions, GrpcServiceInfo, InstanceState,
     LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
     ServiceEndpoint, ServiceInstanceInfo,
 };
@@ -137,9 +138,9 @@ pub mod test_support {
     use uuid::Uuid;
 
     use super::{
-        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, LabelSelector, RegisterAck,
-        RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint,
-        ServiceInstanceInfo, instance_from_registration, project_instance,
+        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, EndpointExclusions,
+        LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
+        ServiceEndpoint, ServiceInstanceInfo, instance_from_registration, project_instance,
     };
     use crate::runtime::GearManager;
 
@@ -184,6 +185,42 @@ pub mod test_support {
                     Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
                 })
                 .ok_or_else(|| DirectoryNotFound::new(format!("gear {gear_name}")).into())
+        }
+
+        async fn resolve_grpc_service_excluding(
+            &self,
+            service_name: &str,
+            excluded: &EndpointExclusions,
+        ) -> Result<ServiceEndpoint> {
+            self.0
+                .pick_service_excluding(service_name, excluded)
+                .and_then(|(_, instance, endpoint)| {
+                    let cutoff = self.0.confirmed_route_cutoff(&instance)?;
+                    Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+                })
+                .ok_or_else(|| {
+                    DirectoryNotFound::new(format!(
+                        "alternative endpoint for service {service_name}"
+                    ))
+                    .into()
+                })
+        }
+
+        async fn resolve_rest_service_excluding(
+            &self,
+            gear_name: &str,
+            excluded: &EndpointExclusions,
+        ) -> Result<ServiceEndpoint> {
+            self.0
+                .pick_rest_route_excluding(gear_name, excluded)
+                .and_then(|(instance, endpoint)| {
+                    let cutoff = self.0.confirmed_route_cutoff(&instance)?;
+                    Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+                })
+                .ok_or_else(|| {
+                    DirectoryNotFound::new(format!("alternative endpoint for gear {gear_name}"))
+                        .into()
+                })
         }
 
         async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {

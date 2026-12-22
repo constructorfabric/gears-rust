@@ -6,6 +6,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 mod api;
+mod exclusions;
 #[cfg(feature = "grpc")]
 mod grpc;
 pub mod labels;
@@ -16,6 +17,10 @@ pub use api::{
     DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck,
     RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
     registration_session_expires_at,
+};
+pub use exclusions::{
+    DirectoryExclusionsUnsupported, EndpointExclusions, MAX_EXCLUDED_ENDPOINTS,
+    MAX_EXCLUDED_URI_LEN,
 };
 #[cfg(feature = "grpc")]
 pub use grpc::*;

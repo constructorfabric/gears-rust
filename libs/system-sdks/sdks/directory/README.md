@@ -22,6 +22,35 @@ Directory-resolved endpoints carry a monotonic `route_valid_until` cutoff.
 Honor it when caching or forwarding requests. The gRPC client measures the
 wire response's `route_valid_for_ms` from request start.
 
+### Replace a failed endpoint
+
+After an endpoint fails, build an `EndpointExclusions` from the failed URIs
+(1 to 16 absolute `http` or `https` URIs) and call
+`resolve_rest_service_excluding` or `resolve_grpc_service_excluding`.
+
+| Result | Meaning |
+|---|---|
+| `Ok(endpoint)` | The Directory applied the exclusions. The endpoint is serving and at another address. |
+| `DirectoryNotFound` | There is no serving alternative. |
+| `DirectoryExclusionsUnsupported` | The implementation or server did not acknowledge the exclusions. |
+| Any other error | The lookup failed. |
+
+- Endpoints are compared by host and effective port. Scheme, path and spelling
+  differences do not make a failed address a new one.
+- Unlike ordinary lookups, filtered lookups never fall back to a `Registered`
+  or `Quarantined` instance.
+- Only `Ok` can support a decision to send a request again. Do not replace a
+  failed filtered lookup with an ordinary one for that purpose.
+- Static endpoints are not resolved through the Directory, so exclusions do
+  not affect them.
+
+On the wire these are `exclude_uris` and `exclusions_applied` on the two
+resolve RPCs. A server without support ignores the request field and leaves the
+acknowledgement unset. The gRPC client then returns
+`DirectoryExclusionsUnsupported`. Ordinary lookups work between old and new
+peers in both directions. A custom `DirectoryClient` keeps compiling and
+reports filtered lookups as unsupported until it overrides both methods.
+
 ## Migration
 
 Upgrade Directory replicas, SDK or protobuf clients, workers, and routing

@@ -39,20 +39,32 @@ service DirectoryService {
 
 message ResolveGrpcServiceRequest {
   string service_name = 1;
+  // URIs of endpoints that failed on this route, at most 16. When nonempty,
+  // only a serving (Ready/Healthy) endpoint at another address is returned,
+  // with no fallback to a non-serving instance. NOT_FOUND means there is none.
+  repeated string exclude_uris = 2;
 }
 
 message ResolveGrpcServiceResponse {
   string endpoint_uri = 1;
   optional uint64 route_valid_for_ms = 2;
+  // True only when a nonempty `exclude_uris` was applied. A server that
+  // predates that field ignores it and leaves this unset, so an unset value
+  // means an ordinary lookup result.
+  bool exclusions_applied = 3;
 }
 
 message ResolveRestServiceRequest {
   string gear_name = 1;
+  // Same as ResolveGrpcServiceRequest.exclude_uris.
+  repeated string exclude_uris = 2;
 }
 
 message ResolveRestServiceResponse {
   string endpoint_uri = 1;
   optional uint64 route_valid_for_ms = 2;
+  // Same as ResolveGrpcServiceResponse.exclusions_applied.
+  bool exclusions_applied = 3;
 }
 
 message ListInstancesRequest {

@@ -4734,6 +4734,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cf-gears-toolkit-transport-grpc",
+ "http",
  "prost",
  "tokio",
  "tonic",

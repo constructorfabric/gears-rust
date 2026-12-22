@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::directory::{
     DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
-    DirectoryServiceNameConflict, RegisterAck, RegistrationLease,
+    DirectoryServiceNameConflict, EndpointExclusions, RegisterAck, RegistrationLease,
 };
 
 /// Represents an endpoint where a gear instance can be reached
@@ -886,6 +886,7 @@ impl GearManager {
         // revive the dead lease, leaving two gears advertising one name. Treat
         // it as a fresh registration so only the just-validated half survives.
         let live = pos.filter(|&pos| vec[pos].observed_state_at(now).is_some());
+        let previous = pos.map(|pos| Arc::clone(&vec[pos]));
         let record = if let Some(pos) = live {
             // Keep the stored runtime-state lock so a concurrent `heartbeat`
             // keeps writing the same lease.
@@ -933,6 +934,37 @@ impl GearManager {
         s.grace = policy.grace;
         if let Some(reported) = declared {
             s.reported = reported;
+        }
+        drop(s);
+        drop(vec);
+
+        if let Some(previous) = previous {
+            self.release_filtered_rotations(
+                previous
+                    .grpc_services
+                    .keys()
+                    .filter(|name| !record.grpc_services.contains_key(*name)),
+            );
+        }
+    }
+
+    /// Drop the filtered-lookup rotation of each named gRPC service that no
+    /// stored record advertises any more. Must be called with `reg_lock` held,
+    /// so no registration can bring a name back meanwhile, and without a guard
+    /// on `inner`.
+    fn release_filtered_rotations<'a>(&self, service_names: impl Iterator<Item = &'a String>) {
+        for name in service_names {
+            let key = format!("grpc-excluding:{name}");
+            if self.rr_counters.contains_key(&key)
+                && !self.inner.iter().any(|entry| {
+                    entry
+                        .value()
+                        .iter()
+                        .any(|inst| inst.grpc_services.contains_key(name))
+                })
+            {
+                self.rr_counters.remove(&key);
+            }
         }
     }
 
@@ -1068,9 +1100,15 @@ impl GearManager {
     }
 
     fn remove_record(&self, gear: &str, instance_id: Uuid) {
+        let mut removed = Vec::new();
         if let Some(mut vec) = self.inner.get_mut(gear) {
-            vec.value_mut()
-                .retain(|inst| inst.instance_id != instance_id);
+            vec.value_mut().retain(|inst| {
+                let keep = inst.instance_id != instance_id;
+                if !keep {
+                    removed.push(Arc::clone(inst));
+                }
+                keep
+            });
         }
 
         // Drop the gear entry only if it is *still* empty: a concurrent
@@ -1085,7 +1123,9 @@ impl GearManager {
         {
             self.rr_counters.remove(gear);
             self.rr_counters.remove(&format!("rest:{gear}"));
+            self.rr_counters.remove(&format!("rest-excluding:{gear}"));
         }
+        self.release_filtered_rotations(removed.iter().flat_map(|inst| inst.grpc_services.keys()));
     }
 
     /// Install the shared Directory backend's clock-continuity check. Read
@@ -1175,6 +1215,7 @@ impl GearManager {
             .retain(|_, expires_at| wall_now < *expires_at);
         let mut empty_gears = Vec::new();
         let mut removed = Vec::new();
+        let mut expired = Vec::new();
 
         for mut entry in self.inner.iter_mut() {
             let gear = entry.key().clone();
@@ -1183,6 +1224,7 @@ impl GearManager {
                 let live = inst.observed_state_at(now).is_some();
                 if !live {
                     removed.push((gear.clone(), inst.instance_id));
+                    expired.push(Arc::clone(inst));
                 }
                 live
             });
@@ -1204,8 +1246,10 @@ impl GearManager {
             {
                 self.rr_counters.remove(&gear);
                 self.rr_counters.remove(&format!("rest:{gear}"));
+                self.rr_counters.remove(&format!("rest-excluding:{gear}"));
             }
         }
+        self.release_filtered_rotations(expired.iter().flat_map(|inst| inst.grpc_services.keys()));
         removed
     }
 
@@ -1253,6 +1297,33 @@ impl GearManager {
         }
     }
 
+    /// The candidates a name lookup rotates over. An ordinary lookup prefers
+    /// serving instances and can fall back. A filtered lookup replaces a failed
+    /// endpoint, so only serving instances qualify.
+    fn eligible(
+        candidates: Vec<Arc<GearInstance>>,
+        context: &str,
+        excluded: Option<&EndpointExclusions>,
+    ) -> Vec<Arc<GearInstance>> {
+        if excluded.is_none() {
+            return Self::prefer_serving(candidates, context);
+        }
+        let now = Instant::now();
+        candidates
+            .into_iter()
+            .filter(|inst| {
+                matches!(
+                    inst.observed_state_at(now),
+                    Some(InstanceState::Healthy | InstanceState::Ready)
+                )
+            })
+            .collect()
+    }
+
+    fn allowed(endpoint: &Endpoint, excluded: Option<&EndpointExclusions>) -> bool {
+        excluded.is_none_or(|excluded| !excluded.excludes(&endpoint.uri))
+    }
+
     /// Pick an instance using round-robin selection, preferring serving instances
     #[must_use]
     pub fn pick_instance_round_robin(&self, gear: &str) -> Option<Arc<GearInstance>> {
@@ -1282,6 +1353,25 @@ impl GearManager {
         &self,
         service_name: &str,
     ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
+        self.select_service(service_name, None)
+    }
+
+    /// Pick a serving endpoint of a gRPC service at an address that is not in
+    /// `excluded`. Never falls back to a non-serving instance.
+    #[must_use]
+    pub fn pick_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
+        self.select_service(service_name, Some(excluded))
+    }
+
+    fn select_service(
+        &self,
+        service_name: &str,
+        excluded: Option<&EndpointExclusions>,
+    ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
         if !self.directory_clock_is_usable() {
             return None;
         }
@@ -1293,7 +1383,11 @@ impl GearManager {
         let mut providing: Vec<Arc<GearInstance>> = Vec::new();
         for entry in &self.inner {
             for inst in entry.value() {
-                if inst.grpc_services.contains_key(service_name) {
+                if inst
+                    .grpc_services
+                    .get(service_name)
+                    .is_some_and(|endpoint| Self::allowed(endpoint, excluded))
+                {
                     providing.push(inst.clone());
                 }
             }
@@ -1303,22 +1397,56 @@ impl GearManager {
             return None;
         }
 
-        let mut candidates = Self::prefer_serving(providing, service_name);
+        let mut candidates = Self::eligible(providing, service_name, excluded);
         if candidates.is_empty() {
             return None;
         }
 
-        // Use a counter keyed by service name for round-robin
-        let len = candidates.len();
-        let service_key = service_name.to_owned();
-        let mut counter = self.rr_counters.entry(service_key).or_insert(0);
-        let idx = *counter % len;
-        *counter = (*counter + 1) % len;
+        // Use a counter keyed by service name for round-robin. Filtered lookups
+        // rotate on their own counter so they do not skew ordinary balancing.
+        let idx = if excluded.is_some() {
+            self.next_filtered_index(service_name, &candidates)
+        } else {
+            let len = candidates.len();
+            let service_key = service_name.to_owned();
+            let mut counter = self.rr_counters.entry(service_key).or_insert(0);
+            let idx = *counter % len;
+            *counter = (*counter + 1) % len;
+            idx
+        };
 
         let inst = candidates.swap_remove(idx);
         let endpoint = inst.grpc_services.get(service_name)?.clone();
         let gear = inst.gear.clone();
         Some((gear, inst, endpoint))
+    }
+
+    /// Advance the filtered rotation of `service_name` over `candidates`, which
+    /// must not be empty.
+    ///
+    /// The counter is touched only while holding the entry of a record that
+    /// still advertises the service. Removing that record waits for the guard
+    /// and then releases the counter, so a lookup racing with the removal of
+    /// the last advertiser cannot leave a counter behind.
+    fn next_filtered_index(&self, service_name: &str, candidates: &[Arc<GearInstance>]) -> usize {
+        let advertiser = candidates.iter().find_map(|candidate| {
+            self.inner.get(&candidate.gear).filter(|records| {
+                records.iter().any(|inst| {
+                    inst.instance_id == candidate.instance_id
+                        && inst.grpc_services.contains_key(service_name)
+                })
+            })
+        });
+        if advertiser.is_none() {
+            return 0;
+        }
+        let mut counter = self
+            .rr_counters
+            .entry(format!("grpc-excluding:{service_name}"))
+            .or_insert(0);
+        let idx = *counter % candidates.len();
+        *counter = (idx + 1) % candidates.len();
+        idx
     }
 
     /// Resolve a REST endpoint for a gear using round-robin over instances that
@@ -1332,6 +1460,25 @@ impl GearManager {
     /// Resolve REST routing together with the selected record's lease cutoff.
     #[must_use]
     pub fn pick_rest_route_round_robin(&self, gear: &str) -> Option<(Arc<GearInstance>, Endpoint)> {
+        self.select_rest_route(gear, None)
+    }
+
+    /// Pick a serving REST route of a gear at an address that is not in
+    /// `excluded`. Never falls back to a non-serving instance.
+    #[must_use]
+    pub fn pick_rest_route_excluding(
+        &self,
+        gear: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Arc<GearInstance>, Endpoint)> {
+        self.select_rest_route(gear, Some(excluded))
+    }
+
+    fn select_rest_route(
+        &self,
+        gear: &str,
+        excluded: Option<&EndpointExclusions>,
+    ) -> Option<(Arc<GearInstance>, Endpoint)> {
         if !self.directory_clock_is_usable() {
             return None;
         }
@@ -1341,7 +1488,11 @@ impl GearManager {
         // Only instances that actually expose a REST endpoint are candidates.
         let with_rest: Vec<_> = instances
             .iter()
-            .filter(|inst| inst.rest_endpoint.is_some())
+            .filter(|inst| {
+                inst.rest_endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| Self::allowed(endpoint, excluded))
+            })
             .cloned()
             .collect();
 
@@ -1349,13 +1500,17 @@ impl GearManager {
             return None;
         }
 
-        let candidates = Self::prefer_serving(with_rest, gear);
+        let candidates = Self::eligible(with_rest, gear, excluded);
         if candidates.is_empty() {
             return None;
         }
 
         let len = candidates.len();
-        let rr_key = format!("rest:{gear}");
+        let rr_key = if excluded.is_some() {
+            format!("rest-excluding:{gear}")
+        } else {
+            format!("rest:{gear}")
+        };
         let mut counter = self.rr_counters.entry(rr_key).or_insert(0);
         let idx = *counter % len;
         *counter = (*counter + 1) % len;
@@ -1392,6 +1547,11 @@ impl Default for GearManager {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "gear_manager_exclusions_tests.rs"]
+mod exclusions_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

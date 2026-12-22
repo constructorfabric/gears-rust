@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use toolkit::directory::{
     DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryServiceNameConflict,
-    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
-    ServiceEndpoint, ServiceInstanceInfo, instance_from_registration, project_instance,
+    EndpointExclusions, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo, instance_from_registration,
+    project_instance,
 };
 use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict};
 use uuid::Uuid;
@@ -74,6 +75,39 @@ impl DirectoryClient for LocalDirectoryClient {
                 Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
             })
             .ok_or_else(|| DirectoryNotFound::new(format!("gear {gear_name}")).into())
+    }
+
+    async fn resolve_grpc_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.manager
+            .pick_service_excluding(service_name, excluded)
+            .and_then(|(_, instance, endpoint)| {
+                let cutoff = self.manager.confirmed_route_cutoff(&instance)?;
+                Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+            })
+            .ok_or_else(|| {
+                DirectoryNotFound::new(format!("alternative endpoint for service {service_name}"))
+                    .into()
+            })
+    }
+
+    async fn resolve_rest_service_excluding(
+        &self,
+        gear_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.manager
+            .pick_rest_route_excluding(gear_name, excluded)
+            .and_then(|(instance, endpoint)| {
+                let cutoff = self.manager.confirmed_route_cutoff(&instance)?;
+                Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+            })
+            .ok_or_else(|| {
+                DirectoryNotFound::new(format!("alternative endpoint for gear {gear_name}")).into()
+            })
     }
 
     async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {

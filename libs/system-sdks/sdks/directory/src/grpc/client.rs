@@ -14,6 +14,7 @@ use crate::api::{
     DirectoryPermissionDenied, InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo,
     RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
 };
+use crate::exclusions::{DirectoryExclusionsUnsupported, EndpointExclusions};
 use crate::{ProtoInstanceState, ProtoRegistrationLease, ProtoReportedState};
 use std::collections::BTreeMap;
 use toolkit_transport_grpc::InternalAuthInterceptor;
@@ -67,6 +68,30 @@ fn lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
             status.message()
         ),
     }
+}
+
+/// Map a filtered lookup's `tonic::Status`. A server whose Directory cannot
+/// apply exclusions answers `Unimplemented`. Other codes keep their ordinary
+/// lookup meaning.
+fn filtered_lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
+    if status.code() == tonic::Code::Unimplemented {
+        return DirectoryExclusionsUnsupported.into();
+    }
+    lookup_error(resource, status)
+}
+
+/// Accept a filtered response only if the server acknowledged the exclusions
+/// and the endpoint honors them. A server that predates exclusions ignores the
+/// request field and returns an ordinary, unacknowledged endpoint.
+fn check_exclusions(excluded: &EndpointExclusions, applied: bool, uri: &str) -> Result<()> {
+    if !applied {
+        return Err(DirectoryExclusionsUnsupported.into());
+    }
+    anyhow::ensure!(
+        !excluded.excludes(uri),
+        "directory acknowledged exclusions but returned an excluded or invalid endpoint"
+    );
+    Ok(())
 }
 
 /// Map a mutating RPC's `tonic::Status`, preserving the code in the message.
@@ -280,6 +305,7 @@ impl DirectoryClient for DirectoryGrpcClient {
         let mut client = self.inner.clone();
         let request = tonic::Request::new(ResolveGrpcServiceRequest {
             service_name: service_name.to_owned(),
+            exclude_uris: Vec::new(),
         });
 
         let started = Instant::now();
@@ -301,6 +327,7 @@ impl DirectoryClient for DirectoryGrpcClient {
         let mut client = self.inner.clone();
         let request = tonic::Request::new(ResolveRestServiceRequest {
             gear_name: gear_name.to_owned(),
+            exclude_uris: Vec::new(),
         });
 
         let started = Instant::now();
@@ -315,6 +342,60 @@ impl DirectoryClient for DirectoryGrpcClient {
             started,
             proto.route_valid_for_ms,
             gear_name,
+        )
+    }
+
+    async fn resolve_grpc_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        let mut client = self.inner.clone();
+        let resource = format!("alternative endpoint for service {service_name}");
+        let request = tonic::Request::new(ResolveGrpcServiceRequest {
+            service_name: service_name.to_owned(),
+            exclude_uris: excluded.uris().to_vec(),
+        });
+
+        let started = Instant::now();
+        let proto = client
+            .resolve_grpc_service(request)
+            .await
+            .map_err(|e| filtered_lookup_error(&resource, &e))?
+            .into_inner();
+        check_exclusions(excluded, proto.exclusions_applied, &proto.endpoint_uri)?;
+        resolved_endpoint(
+            proto.endpoint_uri,
+            started,
+            proto.route_valid_for_ms,
+            &resource,
+        )
+    }
+
+    async fn resolve_rest_service_excluding(
+        &self,
+        gear_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        let mut client = self.inner.clone();
+        let resource = format!("alternative endpoint for gear {gear_name}");
+        let request = tonic::Request::new(ResolveRestServiceRequest {
+            gear_name: gear_name.to_owned(),
+            exclude_uris: excluded.uris().to_vec(),
+        });
+
+        let started = Instant::now();
+        let proto = client
+            .resolve_rest_service(request)
+            .await
+            .map_err(|e| filtered_lookup_error(&resource, &e))?
+            .into_inner();
+        check_exclusions(excluded, proto.exclusions_applied, &proto.endpoint_uri)?;
+        resolved_endpoint(
+            proto.endpoint_uri,
+            started,
+            proto.route_valid_for_ms,
+            &resource,
         )
     }
 
@@ -715,6 +796,92 @@ mod tests {
                 .unwrap_err();
             assert!(error.is::<DirectoryNotFound>());
         }
+    }
+
+    /// The resolve messages as they were before exclusions were added.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyResolveRequest {
+        #[prost(string, tag = "1")]
+        name: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyResolveResponse {
+        #[prost(string, tag = "1")]
+        endpoint_uri: String,
+        #[prost(uint64, optional, tag = "2")]
+        route_valid_for_ms: Option<u64>,
+    }
+
+    #[test]
+    fn resolve_messages_stay_wire_compatible_with_legacy_peers() {
+        use crate::{ResolveGrpcServiceResponse, ResolveRestServiceResponse};
+        use prost::Message;
+
+        // Old client, new server: no exclusions are requested, and an ordinary
+        // request from a new client is the same bytes.
+        let old = LegacyResolveRequest {
+            name: "worker".to_owned(),
+        }
+        .encode_to_vec();
+        let rest = ResolveRestServiceRequest::decode(old.as_slice()).unwrap();
+        let grpc = ResolveGrpcServiceRequest::decode(old.as_slice()).unwrap();
+        assert!(rest.exclude_uris.is_empty());
+        assert!(grpc.exclude_uris.is_empty());
+        assert_eq!(rest.encode_to_vec(), old);
+        assert_eq!(grpc.encode_to_vec(), old);
+
+        // New client, old server: a route lifetime is not an acknowledgement.
+        let legacy = LegacyResolveResponse {
+            endpoint_uri: "http://worker:8080".to_owned(),
+            route_valid_for_ms: Some(1),
+        };
+        let bytes = legacy.encode_to_vec();
+        let rest = ResolveRestServiceResponse::decode(bytes.as_slice()).unwrap();
+        let grpc = ResolveGrpcServiceResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!(rest.route_valid_for_ms, Some(1));
+        assert_eq!(grpc.route_valid_for_ms, Some(1));
+        assert!(!rest.exclusions_applied);
+        assert!(!grpc.exclusions_applied);
+
+        // An old reader skips the acknowledgement and keeps the lifetime.
+        for acknowledged in [
+            ResolveRestServiceResponse {
+                exclusions_applied: true,
+                ..rest
+            }
+            .encode_to_vec(),
+            ResolveGrpcServiceResponse {
+                exclusions_applied: true,
+                ..grpc
+            }
+            .encode_to_vec(),
+        ] {
+            assert_eq!(
+                LegacyResolveResponse::decode(acknowledged.as_slice()).unwrap(),
+                legacy
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_responses_need_an_acknowledgement_and_an_allowed_endpoint() {
+        let excluded = EndpointExclusions::new(["http://failed:8080"]).unwrap();
+
+        assert!(
+            check_exclusions(&excluded, false, "http://other:8080")
+                .unwrap_err()
+                .is::<DirectoryExclusionsUnsupported>()
+        );
+        for invalid in ["http://failed:8080", "http://FAILED:8080/", ""] {
+            assert!(check_exclusions(&excluded, true, invalid).is_err());
+        }
+        assert!(check_exclusions(&excluded, true, "http://other:8080").is_ok());
+
+        let unsupported = filtered_lookup_error("gear a", &tonic::Status::unimplemented("no"));
+        assert!(unsupported.is::<DirectoryExclusionsUnsupported>());
+        let absent = filtered_lookup_error("gear a", &tonic::Status::not_found("no"));
+        assert!(absent.is::<DirectoryNotFound>());
     }
 
     #[test]

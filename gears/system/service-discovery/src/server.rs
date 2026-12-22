@@ -10,9 +10,10 @@ use tonic::{Extensions, Request, Response, Status};
 use cf_system_sdks::directory::DirectoryServiceServer;
 use cf_system_sdks::directory::labels::is_valid_label_segment;
 use cf_system_sdks::directory::{
-    DeregisterInstanceRequest, DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict,
-    DirectoryNotFound, DirectoryService, DirectoryServiceNameConflict, HeartbeatRequest,
-    InstanceInfo, InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
+    DeregisterInstanceRequest, DirectoryClient, DirectoryExclusionsUnsupported,
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound, DirectoryService,
+    DirectoryServiceNameConflict, EndpointExclusions, HeartbeatRequest, InstanceInfo,
+    InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
     ListInstancesRequest, ListInstancesResponse, ProtoInstanceState, ProtoRegistrationLease,
     ProtoReportedState, RegisterInstanceInfo, RegisterInstanceRequest, RegisterInstanceResponse,
     RegistrationLease, ReportedState, ResolveGrpcServiceRequest, ResolveGrpcServiceResponse,
@@ -38,9 +39,24 @@ fn lookup_status(err: &anyhow::Error) -> Status {
         Status::already_exists(err.to_string())
     } else if err.downcast_ref::<DirectoryInvalidArgument>().is_some() {
         Status::invalid_argument(err.to_string())
+    } else if err
+        .downcast_ref::<DirectoryExclusionsUnsupported>()
+        .is_some()
+    {
+        Status::unimplemented(err.to_string())
     } else {
         Status::internal(err.to_string())
     }
+}
+
+/// The exclusions a resolve request asks for, or `None` for an ordinary lookup.
+fn requested_exclusions(uris: Vec<String>) -> Result<Option<EndpointExclusions>, Status> {
+    if uris.is_empty() {
+        return Ok(None);
+    }
+    EndpointExclusions::new(uris)
+        .map(Some)
+        .map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
 /// gRPC service implementation of Directory Service.
@@ -200,18 +216,27 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<ResolveGrpcServiceRequest>,
     ) -> Result<Response<ResolveGrpcServiceResponse>, Status> {
-        let service_name = request.into_inner().service_name;
+        let ResolveGrpcServiceRequest {
+            service_name,
+            exclude_uris,
+        } = request.into_inner();
         validate_lookup_name("service_name", &service_name)?;
+        let excluded = requested_exclusions(exclude_uris)?;
 
-        let endpoint = self
-            .api
-            .resolve_grpc_service(&service_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let endpoint = match &excluded {
+            Some(excluded) => {
+                self.api
+                    .resolve_grpc_service_excluding(&service_name, excluded)
+                    .await
+            }
+            None => self.api.resolve_grpc_service(&service_name).await,
+        }
+        .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(ResolveGrpcServiceResponse {
             endpoint_uri: endpoint.uri,
             route_valid_for_ms: route_valid_for_ms(endpoint.route_valid_until),
+            exclusions_applied: excluded.is_some(),
         }))
     }
 
@@ -219,18 +244,27 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<ResolveRestServiceRequest>,
     ) -> Result<Response<ResolveRestServiceResponse>, Status> {
-        let gear_name = request.into_inner().gear_name;
+        let ResolveRestServiceRequest {
+            gear_name,
+            exclude_uris,
+        } = request.into_inner();
         validate_lookup_name("gear_name", &gear_name)?;
+        let excluded = requested_exclusions(exclude_uris)?;
 
-        let endpoint = self
-            .api
-            .resolve_rest_service(&gear_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let endpoint = match &excluded {
+            Some(excluded) => {
+                self.api
+                    .resolve_rest_service_excluding(&gear_name, excluded)
+                    .await
+            }
+            None => self.api.resolve_rest_service(&gear_name).await,
+        }
+        .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(ResolveRestServiceResponse {
             endpoint_uri: endpoint.uri,
             route_valid_for_ms: route_valid_for_ms(endpoint.route_valid_until),
+            exclusions_applied: excluded.is_some(),
         }))
     }
 
@@ -699,6 +733,11 @@ pub fn make_directory_service(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "server_exclusions_tests.rs"]
+mod exclusions_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -1093,6 +1132,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1126,6 +1166,7 @@ mod tests {
         let status = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "missing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1598,6 +1639,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "bad\r\nname".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1607,6 +1649,7 @@ mod tests {
         let grpc = svc
             .resolve_grpc_service(Request::new(ResolveGrpcServiceRequest {
                 service_name: "bad\r\nservice".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1631,6 +1674,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1999,6 +2043,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -2060,6 +2105,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -2133,6 +2179,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
