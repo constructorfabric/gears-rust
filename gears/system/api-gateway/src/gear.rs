@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use anyhow::Result;
 use axum::http::Method;
 use axum::middleware::from_fn_with_state;
-use axum::{Extension, Router, extract::DefaultBodyLimit, middleware::from_fn, routing::get};
+use axum::{Extension, Router, middleware::from_fn, routing::get};
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -23,12 +23,11 @@ use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl, RouteAuth};
 use toolkit::lifecycle::ReadySignal;
 use tower_http::{
     catch_panic::CatchPanicLayer,
-    limit::RequestBodyLimitLayer,
     request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
 };
 use tracing::debug;
 
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 
 use cf_system_sdks::directory::{DirectoryClient, DirectoryGrpcClient};
 
@@ -52,10 +51,11 @@ use crate::web;
 
 /// Main API Gateway gear — owns the HTTP server (`rest_host`) and collects
 /// typed operation specs to emit a single `OpenAPI` document.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
 	name = "api-gateway",
 	capabilities = [rest_host, rest, stateful],
-    deps = [grpc_hub, authn_resolver],
+	deps = [grpc_hub],
 	lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
 )]
 pub struct ApiGateway {
@@ -67,8 +67,8 @@ pub struct ApiGateway {
     pub(crate) router_cache: RouterCache<axum::Router>,
     /// Store the finalized router from REST phase for serving
     pub(crate) final_router: Mutex<Option<axum::Router>>,
-    /// `AuthN` Resolver client (resolved during init, `None` when `auth_disabled`)
-    pub(crate) authn_client: Mutex<Option<Arc<dyn AuthNResolverClient>>>,
+    /// `AuthN` Resolver client (resolved during `post_init`, `None` when `auth_disabled`)
+    pub(crate) authn_client: Mutex<Option<Arc<dyn AuthNResolverApi>>>,
     /// Inbound platform-plane authenticator (built in init from
     /// `config.internal_auth`, None in Profile 1). When present, the stack layers
     /// `internal_auth_middleware` ahead of the tenant plane so co-hosted internal
@@ -179,7 +179,7 @@ impl ApiGateway {
         // present on its DirectoryService polls.
         cfg.validate_proxy_credential()
             .map_err(|e| anyhow::anyhow!(e))?;
-        // Fail fast on a zero request timeout, which would 504 every request.
+        // Validate body limits and deadlines before serving any requests.
         cfg.defaults.validate().map_err(|e| anyhow::anyhow!(e))?;
         self.config.store(Arc::new(cfg.clone()));
         // The directory endpoint against `tls.between_processes` (ADR-0013):
@@ -539,7 +539,7 @@ impl ApiGateway {
         Ok(result)
     }
 
-    /// Apply all middleware layers to a router (request ID, tracing, timeout, body limit, CORS, rate limiting, error mapping, auth)
+    /// Apply all middleware layers to a router (request ID, tracing, timeout, CORS, body limit, rate limiting, error mapping, auth)
     ///
     /// Returns the router together with the throttling key pruner built from
     /// the same zone instances, so the caller can keep the pair consistent:
@@ -548,7 +548,7 @@ impl ApiGateway {
     pub(crate) fn apply_middleware_stack(
         &self,
         mut router: Router,
-        authn_client: Option<Arc<dyn AuthNResolverClient>>,
+        authn_client: Option<Arc<dyn AuthNResolverApi>>,
         bootstrap: bool,
     ) -> Result<(Router, middleware::throttling::ThrottleKeyPruner)> {
         // Build route policy once
@@ -556,7 +556,7 @@ impl ApiGateway {
 
         // Layers run in reverse registration order (outermost first):
         // SetRequestId -> PropagateRequestId -> Trace -> push_req_id_to_extensions
-        // -> Timeout -> BodyLimit -> CORS -> MIME validation -> PreAuthThrottling -> ErrorMapping
+        // -> Timeout -> CORS -> BodyLimit -> MIME validation -> PreAuthThrottling -> ErrorMapping
         // -> Auth -> PlatformGate -> ScopeEnforcement -> PostAuthThrottling -> License -> Router
 
         // 14) Propagate MatchedPath to response extensions (route_layer — innermost).
@@ -676,7 +676,7 @@ impl ApiGateway {
         } else {
             return Err(anyhow::anyhow!(
                 "auth is enabled but no AuthN Resolver client is available; \
-                 ensure `authn_resolver` gear is loaded or set `auth_disabled: true`"
+                 check the AuthNResolverApi binding"
             ));
         }
 
@@ -715,22 +715,21 @@ impl ApiGateway {
             },
         ));
 
-        // 8) CORS (must be outer to auth/limits so OPTIONS preflight short-circuits)
+        // 8) Per-operation transport limit, then the default extractor limit
+        //    (`.body_limit()` overrides the latter per route).
+        router = middleware::request_body_limit::apply(router, &specs, &config.defaults);
+
+        // 7) CORS handles preflight before auth and adds headers to size-limit rejections.
         if config.cors_enabled {
             router = router.layer(crate::cors::build_cors_layer(&config));
         }
-
-        // 7) Body limit
-        router = router.layer(RequestBodyLimitLayer::new(config.defaults.body_limit_bytes));
-        router = router.layer(DefaultBodyLimit::max(config.defaults.body_limit_bytes));
 
         // 6) Timeout — per-route resolution of `defaults.request_timeout`:
         //    operations declaring `.request_timeout(..)` or
         //    `.no_request_timeout()` override the default, and proxied routes
         //    inherit the deadline their upstream gear published. Emits a
         //    canonical `deadline_exceeded` Problem with an
-        //    `application/problem+json` body when the deadline expires. Layer
-        //    position is unchanged (between BodyLimit and CatchPanic).
+        //    `application/problem+json` body when the deadline expires.
         router = router.layer(from_fn_with_state(
             middleware::request_timeout::build_request_timeout_state(
                 &specs,
@@ -1592,15 +1591,19 @@ impl toolkit::Gear for ApiGateway {
         if self.bootstrap.cancellation_token().is_none() {
             self.configure_transport(ctx).await?;
         }
-        let cfg = self.get_cached_config();
-        if cfg.auth_disabled {
+        Ok(())
+    }
+
+    async fn post_init(&self, ctx: &toolkit::context::GearCtx) -> anyhow::Result<()> {
+        // Both local providers and remote proxies are registered by this point.
+        // Directory readiness is tracked separately, so startup never waits for a peer.
+        if self.get_cached_config().auth_disabled {
             tracing::info!(
                 tenant_id = %DEFAULT_TENANT_ID,
                 "Auth-disabled mode enabled with default tenant"
             );
         } else {
-            // Resolve AuthN Resolver client from ClientHub
-            let authn_client = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
+            let authn_client = ctx.client_hub().get::<dyn AuthNResolverApi>()?;
             *self.authn_client.lock() = Some(authn_client);
             tracing::info!("AuthN Resolver client resolved from ClientHub");
         }

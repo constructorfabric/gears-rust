@@ -10,7 +10,7 @@ use authz_resolver_sdk::{
     EvaluationResponse,
 };
 
-use super::service::Service;
+use super::service::{BatchTenants, Service};
 
 #[async_trait]
 impl AuthZResolverPluginClient for Service {
@@ -29,8 +29,9 @@ impl AuthZResolverPluginClient for Service {
         // so each result equals an independent single evaluation. The helper
         // builds each item's request when it picks the item up and applies
         // this plugin's `batch` limits.
+        let tenants = &BatchTenants::default();
         evaluate_batch_concurrently(batch, &self.batch_concurrency, |request| async move {
-            self.evaluate(&request).await
+            self.evaluate_with_tenants(&request, Some(tenants)).await
         })
         .await
     }

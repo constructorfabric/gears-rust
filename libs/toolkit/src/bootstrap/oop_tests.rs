@@ -2058,54 +2058,78 @@ mod request_limits {
     const CHILD_HOME: &str = "TOOLKIT_OOP_REQUEST_LIMITS_TEST_HOME";
     static FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+    const REQUEST_LIMITS_EXPECTED: &str = "expected a map with optional `enabled`, `body_limit_bytes` and `request_timeout`; omit the key for the defaults or write `enabled: false` to disable the limits";
+
     fn config(raw_limits: Value) -> OopHttpConfig {
         serde_json::from_value(raw_limits).expect("valid OoP HTTP config")
     }
 
     #[test]
-    fn request_limits_round_trip_and_reject_invalid_configuration() {
-        let without_limits = json!({"listen_addr":"127.0.0.1:0"});
-        let mut with_null = without_limits.clone();
-        with_null["request_limits"] = Value::Null;
-        for raw in [without_limits.clone(), with_null] {
-            let config = config(raw);
-            assert_eq!(config.request_limits, None);
-            assert_eq!(
-                serde_json::to_value(config).expect("serialize config"),
-                json!({
-                    "listen_addr":"127.0.0.1:0",
-                    "probe_bind_addr":null,
-                    "drain_timeout_secs":30,
-                    "healthcheck_timeout_ms":500,
-                    "advertise_uri":null,
-                    "allow_loopback_advertise":false,
-                    "auth_disabled":false,
-                    "internal_auth":null,
-                    "labels":{}
-                })
-            );
+    fn request_limits_default_disable_partial_and_reject_invalid_configuration() {
+        let default = OopRequestLimits::default();
+        let base = json!({"listen_addr":"127.0.0.1:0"});
+
+        // Unset: the default policy, serialized in full.
+        let unset = config(base.clone());
+        assert_eq!(unset.request_limits, Some(default));
+        assert_eq!(
+            serde_json::to_value(unset).expect("serialize config"),
+            json!({
+                "listen_addr":"127.0.0.1:0",
+                "probe_bind_addr":null,
+                "drain_timeout_secs":30,
+                "healthcheck_timeout_ms":500,
+                "request_limits":{"body_limit_bytes":BYTES,"request_timeout":"30s"},
+                "advertise_uri":null,
+                "allow_loopback_advertise":false,
+                "auth_disabled":false,
+                "internal_auth":null,
+                "labels":{}
+            })
+        );
+
+        // Explicit disable round-trips as `{enabled: false}`.
+        let mut raw = base.clone();
+        raw["request_limits"] = json!({"enabled":false});
+        let disabled = config(raw);
+        assert_eq!(disabled.request_limits, None);
+        assert_eq!(
+            serde_json::to_value(&disabled).expect("serialize config")["request_limits"],
+            json!({"enabled":false})
+        );
+        let again: OopHttpConfig =
+            serde_json::from_value(serde_json::to_value(&disabled).expect("serialize config"))
+                .expect("round trip");
+        assert_eq!(again.request_limits, None);
+
+        // Full, partial, empty and `enabled: true` maps fill missing fields from the default.
+        for (input, expected) in [
+            (
+                json!({"body_limit_bytes":1,"request_timeout":"1ns"}),
+                OopRequestLimits::new(1, Duration::from_nanos(1)).expect("positive minimum"),
+            ),
+            (
+                json!({"body_limit_bytes":4096}),
+                OopRequestLimits::new(4096, TIMEOUT).expect("valid policy"),
+            ),
+            (
+                json!({"request_timeout":"5s"}),
+                OopRequestLimits::new(BYTES, Duration::from_secs(5)).expect("valid policy"),
+            ),
+            (json!({}), default),
+            (json!({"enabled":true}), default),
+        ] {
+            let mut raw = base.clone();
+            raw["request_limits"] = input;
+            let parsed = config(raw);
+            assert_eq!(parsed.request_limits, Some(expected));
+            let serialized = serde_json::to_value(parsed).expect("serialize config");
+            let reparsed: OopHttpConfig = serde_json::from_value(serialized).expect("round trip");
+            assert_eq!(reparsed.request_limits, Some(expected));
         }
 
-        let valid = json!({"body_limit_bytes":BYTES,"request_timeout":"30s"});
-        let mut raw = without_limits.clone();
-        raw["request_limits"] = valid.clone();
-        let parsed = config(raw);
-        assert_eq!(
-            parsed.request_limits,
-            Some(OopRequestLimits::new(BYTES, TIMEOUT).expect("valid policy"))
-        );
-        assert_eq!(
-            serde_json::to_value(parsed.request_limits).expect("serialize policy"),
-            valid
-        );
-
-        let mut raw = without_limits.clone();
-        raw["request_limits"] = json!({"body_limit_bytes":1,"request_timeout":"1ns"});
-        assert_eq!(
-            config(raw).request_limits,
-            Some(OopRequestLimits::new(1, Duration::from_nanos(1)).expect("positive minimum"))
-        );
-
+        let not_a_map = ["null", "sequence", "boolean `false`"]
+            .map(|got| format!("invalid type: {got}, {REQUEST_LIMITS_EXPECTED}"));
         for (input, expected) in [
             (
                 json!({"body_limit_bytes":0,"request_timeout":"30s"}),
@@ -2116,14 +2140,6 @@ mod request_limits {
                 "request_timeout must be positive",
             ),
             (
-                json!({"request_timeout":"30s"}),
-                "missing field `body_limit_bytes`",
-            ),
-            (
-                json!({"body_limit_bytes":4}),
-                "missing field `request_timeout`",
-            ),
-            (
                 json!({"body_limit_bytes":4,"request_timeout":30}),
                 "invalid type: integer `30`, expected a duration",
             ),
@@ -2132,11 +2148,32 @@ mod request_limits {
                 "invalid value: integer `-1`, expected usize",
             ),
             (
+                json!({"enabled":false,"body_limit_bytes":4}),
+                "request_limits.enabled=false cannot be combined with body_limit_bytes or request_timeout",
+            ),
+            (
+                json!({"enabled":false,"request_timeout":"5s"}),
+                "request_limits.enabled=false cannot be combined with body_limit_bytes or request_timeout",
+            ),
+            (
                 json!({"body_limit_bytes":4,"request_timeout":"30s","extra":true}),
-                "unknown field `extra`, expected `body_limit_bytes` or `request_timeout`",
+                "unknown field `extra`, expected one of `enabled`, `body_limit_bytes`, `request_timeout`",
+            ),
+            (Value::Null, not_a_map[0].as_str()),
+            (json!([]), not_a_map[1].as_str()),
+            (json!([false]), not_a_map[1].as_str()),
+            (json!([true, 4, "30s"]), not_a_map[1].as_str()),
+            (json!(false), not_a_map[2].as_str()),
+            (
+                json!({"request_timeout":null}),
+                "invalid type: null, expected a duration",
+            ),
+            (
+                json!({"body_limit_bytes":null}),
+                "invalid type: null, expected usize",
             ),
         ] {
-            let mut raw = without_limits.clone();
+            let mut raw = base.clone();
             raw["request_limits"] = input;
             assert_eq!(
                 serde_json::from_value::<OopHttpConfig>(raw)
@@ -2145,6 +2182,38 @@ mod request_limits {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn empty_yaml_request_limits_are_rejected_and_absent_keys_take_defaults() {
+        fn parse(yaml: &str) -> Result<OopHttpConfig, String> {
+            use figment::providers::{Format, Yaml};
+            figment::Figment::from(Yaml::string(yaml))
+                .extract()
+                .map_err(|error| error.to_string())
+        }
+        for yaml in [
+            "listen_addr: \"127.0.0.1:0\"\nrequest_limits:\n",
+            "listen_addr: \"127.0.0.1:0\"\nrequest_limits: []\n",
+            "listen_addr: \"127.0.0.1:0\"\nrequest_limits: [false]\n",
+            "listen_addr: \"127.0.0.1:0\"\nrequest_limits:\n  request_timeout:\n",
+            "listen_addr: \"127.0.0.1:0\"\nrequest_limits:\n  body_limit_bytes:\n",
+        ] {
+            let error = parse(yaml).expect_err(yaml);
+            assert!(
+                error.contains("request_limits") && error.contains("expected"),
+                "{yaml}: {error}"
+            );
+        }
+        let partial =
+            parse("listen_addr: \"127.0.0.1:0\"\nrequest_limits:\n  body_limit_bytes: 4096\n")
+                .expect("partial");
+        assert_eq!(
+            partial.request_limits,
+            Some(OopRequestLimits::new(4096, TIMEOUT).unwrap())
+        );
+        let unset = parse("listen_addr: \"127.0.0.1:0\"\n").expect("unset");
+        assert_eq!(unset.request_limits, Some(OopRequestLimits::default()));
     }
 
     fn factory_sentinel(
@@ -2168,13 +2237,16 @@ mod request_limits {
         let mut zero_timeout = base.clone();
         zero_timeout["oop_http"]["request_limits"] =
             json!({"body_limit_bytes":4,"request_timeout":"0s"});
-        let mut null = base.clone();
-        null["oop_http"]["request_limits"] = Value::Null;
+        let mut disabled = base.clone();
+        disabled["oop_http"]["request_limits"] = json!({"enabled":false});
+        let mut partial = base.clone();
+        partial["oop_http"]["request_limits"] = json!({"request_timeout":"5s"});
         for (config, reason) in [
             (zero_bytes, Some("body_limit_bytes must be positive")),
             (zero_timeout, Some("request_timeout must be positive")),
             (base, None),
-            (null, None),
+            (disabled, None),
+            (partial, None),
         ] {
             FACTORY_CALLS.store(0, Ordering::SeqCst);
             let config_path = home.join("config.yaml");
@@ -2299,7 +2371,6 @@ mod request_limits {
 
     #[tokio::test]
     async fn bootstrap_forwards_request_limits_without_changing_other_options() {
-        let policy = OopRequestLimits::new(BYTES, TIMEOUT).expect("valid policy");
         let base = json!({
             "listen_addr":"127.0.0.1:8080",
             "probe_bind_addr":"127.0.0.1:8081",
@@ -2309,10 +2380,17 @@ mod request_limits {
             "allow_loopback_advertise":true
         });
         let mut limited = base.clone();
-        limited["request_limits"] = json!({"body_limit_bytes":BYTES,"request_timeout":"30s"});
+        limited["request_limits"] = json!({"body_limit_bytes":4096,"request_timeout":"5s"});
+        let mut disabled = base.clone();
+        disabled["request_limits"] = json!({"enabled":false});
+        let policy = OopRequestLimits::new(4096, Duration::from_secs(5)).expect("valid policy");
         let directory: Arc<dyn DirectoryClient> =
             Arc::new(ManagerDirectoryClient::new(Arc::new(GearManager::new())));
-        for (raw, expected_limits) in [(base, None), (limited, Some(policy))] {
+        for (raw, expected_limits) in [
+            (base, Some(OopRequestLimits::default())),
+            (disabled, None),
+            (limited, Some(policy)),
+        ] {
             let cfg = config(raw);
             let OopServeOptions {
                 gear_name,
@@ -2320,6 +2398,7 @@ mod request_limits {
                 version,
                 advertise_uri,
                 listen_addr,
+                listener,
                 probe_bind_addr,
                 drain_timeout,
                 heartbeat_interval,
@@ -2389,6 +2468,7 @@ mod request_limits {
                 )
             );
             assert!(Arc::ptr_eq(&actual_directory, &directory));
+            assert!(listener.is_none(), "the host binds `listen_addr` itself");
             assert!(tls.is_none(), "no oop_http.tls, no listener TLS");
             assert_eq!(handshake_timeout, crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT);
         }

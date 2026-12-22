@@ -3,27 +3,35 @@ use secrecy::SecretString;
 
 use super::*;
 use crate::config::{IdentityConfig, S2sCredentialMapping, StaticAuthNPluginConfig};
+use authn_resolver_sdk::RejectionReason;
 
-#[tokio::test]
-async fn plugin_trait_accept_all_succeeds() {
-    let service = Service::from_config(&StaticAuthNPluginConfig::default());
-    let plugin: &dyn AuthNResolverPluginClient = &service;
-
-    let result = plugin.authenticate("any-token").await;
-    assert!(result.is_ok());
+fn marker() -> PlatformSecurityContext {
+    PlatformSecurityContext::outbound_marker()
 }
 
 #[tokio::test]
-async fn plugin_trait_empty_token_unauthorized() {
-    let service = Service::from_config(&StaticAuthNPluginConfig::default());
-    let plugin: &dyn AuthNResolverPluginClient = &service;
+async fn plugin_trait_accept_all_succeeds() {
+    let service = Service::from_config(&StaticAuthNPluginConfig::accept_all());
+    let plugin: &dyn AuthNResolverPluginBackend = &service;
+    let result = plugin
+        .authenticate(marker(), AuthenticationRequest::new("any-token"))
+        .await
+        .unwrap();
+    assert!(matches!(result, AuthenticationOutcome::Authenticated(_)));
+}
 
-    let result = plugin.authenticate("").await;
-    assert!(result.is_err());
-    match result.unwrap_err() {
-        AuthNResolverError::Unauthorized(_) => {}
-        other => panic!("Expected Unauthorized, got: {other:?}"),
-    }
+#[tokio::test]
+async fn plugin_trait_empty_token_is_rejected() {
+    let service = Service::from_config(&StaticAuthNPluginConfig::accept_all());
+    let plugin: &dyn AuthNResolverPluginBackend = &service;
+    let result = plugin
+        .authenticate(marker(), AuthenticationRequest::new(""))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, AuthenticationOutcome::Rejected(ref r) if r.reason == RejectionReason::Invalid),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -33,36 +41,29 @@ async fn plugin_trait_s2s_valid_credentials() {
             client_id: "svc".to_owned(),
             client_secret: SecretString::from("secret"),
             identity: IdentityConfig::default(),
-            bearer_token: None,
+            bearer_token: SecretString::from("service-token"),
         }],
-        ..StaticAuthNPluginConfig::default()
+        ..StaticAuthNPluginConfig::accept_all()
     };
     let service = Service::from_config(&cfg);
-    let plugin: &dyn AuthNResolverPluginClient = &service;
-
-    let request = ClientCredentialsRequest {
-        client_id: "svc".to_owned(),
-        client_secret: SecretString::from("secret"),
-        scopes: vec![],
-    };
-    let result = plugin.exchange_client_credentials(&request).await;
-    assert!(result.is_ok());
+    let plugin: &dyn AuthNResolverPluginBackend = &service;
+    let result = plugin
+        .exchange_client_credentials(marker(), ClientCredentialsRequest::new("svc", "secret"))
+        .await
+        .unwrap();
+    assert!(matches!(result, ClientCredentialsOutcome::Issued(_)));
 }
 
 #[tokio::test]
-async fn plugin_trait_s2s_invalid_credentials() {
-    let service = Service::from_config(&StaticAuthNPluginConfig::default());
-    let plugin: &dyn AuthNResolverPluginClient = &service;
-
-    let request = ClientCredentialsRequest {
-        client_id: "unknown".to_owned(),
-        client_secret: SecretString::from("bad"),
-        scopes: vec![],
-    };
-    let result = plugin.exchange_client_credentials(&request).await;
-    assert!(result.is_err());
-    match result.unwrap_err() {
-        AuthNResolverError::TokenAcquisitionFailed(_) => {}
-        other => panic!("Expected TokenAcquisitionFailed, got: {other:?}"),
-    }
+async fn plugin_trait_s2s_invalid_credentials_are_rejected() {
+    let service = Service::from_config(&StaticAuthNPluginConfig::accept_all());
+    let plugin: &dyn AuthNResolverPluginBackend = &service;
+    let result = plugin
+        .exchange_client_credentials(marker(), ClientCredentialsRequest::new("unknown", "bad"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, ClientCredentialsOutcome::Rejected(ref r) if r.reason == RejectionReason::InvalidClient),
+        "{result:?}"
+    );
 }

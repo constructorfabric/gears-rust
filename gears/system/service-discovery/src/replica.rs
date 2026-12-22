@@ -4,58 +4,137 @@
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
-use toolkit::runtime::{GearManager, GrpcServiceNameConflict};
+use std::time::{Instant, SystemTime};
+use toolkit::directory::RegistrationLease;
+use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict};
 use uuid::Uuid;
 
-use crate::directory_backend::DirectoryRecord;
+use crate::directory_backend::{DirectoryRecord, ServiceClaim};
 
 type Key = (String, Uuid);
 
 /// The backend version last applied for one instance, or the tombstone of
 /// its removed generation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Version {
     generation: u64,
+    owner: Option<RegistrationLease>,
     revision: u64,
-    /// Tombstone: every record at or below `generation` is dropped.
-    removed: bool,
-    /// When `generation` was removed or expired locally; write-through
-    /// results issued earlier are dropped.
-    fenced_at: Option<Instant>,
-    /// When a write-through or feed record was applied (`None` from a
-    /// snapshot); a snapshot scan started earlier does not override it.
+    registration_revision: u64,
+    lease_expires_at: SystemTime,
+    claims: Arc<HashMap<String, ServiceClaim>>,
+    /// The accepted projection, or `None` for a tombstone that fences all
+    /// records at or below `generation`.
+    projection: Option<Arc<GearInstance>>,
+    /// When the projection was applied locally (`None` for a snapshot).
+    /// A snapshot scan started earlier cannot override it.
     written_at: Option<Instant>,
     /// Last change, for eviction.
     updated_at: Instant,
+}
+
+#[derive(PartialEq, Eq)]
+enum FullRecordMerge {
+    Stale,
+    ClaimOnly,
+    Record,
 }
 
 impl Version {
     fn applied(record: &DirectoryRecord, written_at: Option<Instant>, now: Instant) -> Self {
         Self {
             generation: record.generation,
+            owner: Some(record.owner()),
             revision: record.revision,
-            removed: false,
-            fenced_at: None,
+            registration_revision: record.registration_revision,
+            lease_expires_at: record.lease_expires_at,
+            claims: Arc::clone(&record.claims),
+            projection: Some(Arc::clone(&record.instance)),
             written_at,
             updated_at: now,
         }
     }
 
-    /// Whether `record` is older than this version or belongs to a removed
-    /// generation. Revisions are compared only within a generation.
-    fn supersedes(&self, record: &DirectoryRecord) -> bool {
+    fn conflicts_with_owner(&self, record: &DirectoryRecord) -> bool {
+        record.generation == self.generation
+            && self.owner.is_some_and(|owner| owner != record.owner())
+    }
+
+    fn fences_generation(&self, record: &DirectoryRecord) -> bool {
         record.generation < self.generation
-            || (record.generation == self.generation
-                && (self.removed || record.revision < self.revision))
+            || (record.generation == self.generation && self.projection.is_none())
+    }
+
+    /// Registration metadata, leases and claim observations advance independently.
+    fn merge_full_record(&self, record: &mut DirectoryRecord) -> FullRecordMerge {
+        if record.generation != self.generation {
+            return if record.generation > self.generation {
+                FullRecordMerge::Record
+            } else {
+                FullRecordMerge::Stale
+            };
+        }
+        let Some(projection) = &self.projection else {
+            return FullRecordMerge::Stale;
+        };
+
+        let newer_claim = record.claims.iter().any(|(service, claim)| {
+            self.claims
+                .get(service)
+                .is_some_and(|held| claim.version > held.version)
+        });
+        let older_registration = record.registration_revision < self.registration_revision;
+        let older_lease = record.revision < self.revision;
+        let claim_only = newer_claim
+            && record.registration_revision <= self.registration_revision
+            && record.revision <= self.revision;
+        if !newer_claim
+            && ((older_registration && record.revision <= self.revision)
+                || (older_lease && record.registration_revision <= self.registration_revision))
+        {
+            return FullRecordMerge::Stale;
+        }
+
+        let mut other_claims = Arc::clone(&self.claims);
+        if older_registration {
+            let reported_state = record.instance.reported_state;
+            record.instance = Arc::clone(projection);
+            Arc::make_mut(&mut record.instance).reported_state = reported_state;
+            record.registration_revision = self.registration_revision;
+            std::mem::swap(&mut record.claims, &mut other_claims);
+        }
+
+        for (service, other) in other_claims.iter() {
+            apply_claim_to_projection(
+                service,
+                other.version,
+                other.visible,
+                &mut record.instance,
+                &mut record.claims,
+            );
+        }
+
+        if older_lease {
+            Arc::make_mut(&mut record.instance).reported_state = projection.reported_state;
+            record.revision = self.revision;
+            record.lease_expires_at = self.lease_expires_at;
+        }
+        if claim_only {
+            FullRecordMerge::ClaimOnly
+        } else {
+            FullRecordMerge::Record
+        }
     }
 
     fn tombstone(generation: u64, now: Instant) -> Self {
         Self {
             generation,
+            owner: None,
             revision: 0,
-            removed: true,
-            fenced_at: Some(now),
+            registration_revision: 0,
+            lease_expires_at: SystemTime::UNIX_EPOCH,
+            claims: Arc::default(),
+            projection: None,
             written_at: None,
             updated_at: now,
         }
@@ -72,7 +151,57 @@ impl Version {
 /// [`GearManager::upsert_record`] stores as unobservable.
 pub struct DirectoryReplica {
     manager: Arc<GearManager>,
-    versions: Mutex<HashMap<Key, Version>>,
+    state: Mutex<ReplicaState>,
+}
+
+#[derive(Default)]
+struct ReplicaState {
+    versions: HashMap<Key, Version>,
+    claims: HashMap<String, ClaimObservation>,
+}
+
+struct ClaimObservation {
+    version: u64,
+    owner: Option<String>,
+}
+
+impl ClaimObservation {
+    fn apply(
+        &self,
+        service: &str,
+        instance: &mut Arc<GearInstance>,
+        claims: &mut Arc<HashMap<String, ServiceClaim>>,
+    ) {
+        let visible = self.owner.as_deref() == Some(instance.gear.as_str());
+        apply_claim_to_projection(service, self.version, visible, instance, claims);
+    }
+}
+
+fn apply_claim_to_projection(
+    service: &str,
+    version: u64,
+    visible: bool,
+    instance: &mut Arc<GearInstance>,
+    claims: &mut Arc<HashMap<String, ServiceClaim>>,
+) {
+    if claims
+        .get(service)
+        .is_none_or(|claim| claim.version >= version)
+    {
+        return;
+    }
+    if let Some(claim) = Arc::make_mut(claims).get_mut(service) {
+        if claim.visible != visible {
+            let services = &mut Arc::make_mut(instance).grpc_services;
+            if visible {
+                services.insert(service.to_owned(), claim.endpoint.clone());
+            } else {
+                services.remove(service);
+            }
+        }
+        claim.version = version;
+        claim.visible = visible;
+    }
 }
 
 impl DirectoryReplica {
@@ -80,7 +209,7 @@ impl DirectoryReplica {
     pub fn new(manager: Arc<GearManager>) -> Self {
         Self {
             manager,
-            versions: Mutex::new(HashMap::new()),
+            state: Mutex::default(),
         }
     }
 
@@ -90,19 +219,14 @@ impl DirectoryReplica {
     }
 
     /// Apply the record returned by this replica's own write through the
-    /// backend, issued at `started`. Dropped if a newer version is held or the
-    /// generation was removed or expired after `started`; the feed delivers
-    /// the outcome either way.
+    /// backend. A newer version or a confirmed removal
+    /// fences delayed writes for the generation.
     ///
     /// # Errors
     /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
     /// service name pinned to a different gear; nothing is applied.
-    pub fn apply_write(
-        &self,
-        record: DirectoryRecord,
-        started: Instant,
-    ) -> Result<(), GrpcServiceNameConflict> {
-        self.apply(record, Some(started))
+    pub fn apply_write(&self, record: DirectoryRecord) -> Result<(), GrpcServiceNameConflict> {
+        self.apply(record, false).map(|_| ())
     }
 
     /// Apply a record delivered by the backend change feed. Dropped if a
@@ -112,33 +236,153 @@ impl DirectoryReplica {
     /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
     /// service name pinned to a different gear; nothing is applied.
     pub fn apply_change(&self, record: DirectoryRecord) -> Result<(), GrpcServiceNameConflict> {
-        self.apply(record, None)
+        self.apply(record, false).map(|_| ())
+    }
+
+    /// Apply a heartbeat without replacing metadata from a registration or
+    /// claim refresh already applied for this generation.
+    ///
+    /// Returns `false` when the caller must load claim-filtered metadata
+    /// because the read model lacks this generation or metadata revision.
+    ///
+    /// # Errors
+    /// Returns a conflict if the record violates a pinned gRPC service owner.
+    pub fn apply_renewal(&self, record: DirectoryRecord) -> Result<bool, GrpcServiceNameConflict> {
+        self.apply(record, true)
     }
 
     fn apply(
         &self,
-        record: DirectoryRecord,
-        started: Option<Instant>,
-    ) -> Result<(), GrpcServiceNameConflict> {
+        mut record: DirectoryRecord,
+        renewal: bool,
+    ) -> Result<bool, GrpcServiceNameConflict> {
         let key = (record.instance.gear.clone(), record.instance.instance_id);
-        let mut versions = self.versions.lock();
-        if let Some(held) = versions.get(&key) {
-            if held.supersedes(&record) {
-                return Ok(());
+        let mut state = self.state.lock();
+        let versions = &mut state.versions;
+        if versions
+            .get(&key)
+            .is_some_and(|held| held.conflicts_with_owner(&record))
+        {
+            // A standalone store reset also restarts its Directory replica.
+            // If an inconsistent backend hands a running replica two lease
+            // IDs for one generation, hide both instead of merging them.
+            versions.insert(
+                key.clone(),
+                Version::tombstone(record.generation, Instant::now()),
+            );
+            self.manager.deregister(&key.0, key.1);
+            return Ok(true);
+        }
+        if versions
+            .get(&key)
+            .is_some_and(|held| held.fences_generation(&record))
+        {
+            return Ok(true);
+        }
+        let merge = if renewal {
+            if versions.get(&key).is_some_and(|held| {
+                record.generation == held.generation
+                    && (record.registration_revision < held.registration_revision
+                        || (record.registration_revision == held.registration_revision
+                            && record.revision < held.revision))
+            }) {
+                return Ok(true);
             }
-            if let (Some(started), Some(fenced_at)) = (started, held.fenced_at)
-                && record.generation == held.generation
-                && started < fenced_at
+            let Some((held, current)) = versions
+                .get(&key)
+                .filter(|held| {
+                    held.generation == record.generation
+                        && held.registration_revision == record.registration_revision
+                })
+                .and_then(|held| held.projection.as_ref().map(|current| (held, current)))
+            else {
+                return Ok(false);
+            };
+            record.claims = Arc::clone(&held.claims);
+            let reported = record.instance.reported_state.unwrap_or_default();
+            record.instance = Arc::new((**current).clone().with_reported_state(reported));
+            FullRecordMerge::Record
+        } else {
+            Self::refresh_claims(&state.claims, &mut record);
+            state
+                .versions
+                .get(&key)
+                .map_or(FullRecordMerge::Record, |held| {
+                    held.merge_full_record(&mut record)
+                })
+        };
+        if merge == FullRecordMerge::Stale {
+            return Ok(true);
+        }
+        self.manager
+            .upsert_record(Arc::clone(&record.instance), record.lease_expires_at)?;
+        let now = Instant::now();
+        let written_at = if merge == FullRecordMerge::ClaimOnly {
+            // The merged lease and registration were already known before this
+            // claim observation, so it cannot fence a concurrent snapshot.
+            state.versions.get(&key).and_then(|held| held.written_at)
+        } else {
+            Some(now)
+        };
+        let version = Version::applied(&record, written_at, now);
+        state.versions.insert(key, version);
+        Ok(true)
+    }
+
+    /// Apply a claim observed by the feed independently of the lease revision.
+    pub fn apply_claim(
+        &self,
+        service: String,
+        version: u64,
+        owner: Option<String>,
+    ) -> Result<(), GrpcServiceNameConflict> {
+        let mut state = self.state.lock();
+        if state
+            .claims
+            .get(&service)
+            .is_some_and(|held| held.version >= version)
+        {
+            return Ok(());
+        }
+        let claim = ClaimObservation { version, owner };
+        let mut result = Ok(());
+        for held in state.versions.values_mut() {
+            let Some(current) = &held.projection else {
+                continue;
+            };
+            let visible = claim.owner.as_deref() == Some(current.gear.as_str());
+            // The service-level observation already fences unchanged projections.
+            if held
+                .claims
+                .get(&service)
+                .is_none_or(|previous| previous.version >= version || previous.visible == visible)
             {
-                return Ok(());
+                continue;
+            }
+            let mut projected = Arc::clone(current);
+            let mut claims = Arc::clone(&held.claims);
+            claim.apply(&service, &mut projected, &mut claims);
+            if let Err(conflict) = self
+                .manager
+                .upsert_record(Arc::clone(&projected), held.lease_expires_at)
+            {
+                result = Err(conflict);
+                continue;
+            }
+            held.projection = Some(projected);
+            held.claims = claims;
+        }
+        state.claims.insert(service, claim);
+        result
+    }
+
+    fn refresh_claims(claims: &HashMap<String, ClaimObservation>, record: &mut DirectoryRecord) {
+        let observed = Arc::clone(&record.claims);
+        for service in observed.keys() {
+            if let Some(claim) = claims.get(service) {
+                claim.apply(service, &mut record.instance, &mut record.claims);
             }
         }
-        let now = Instant::now();
-        let version = Version::applied(&record, Some(started.unwrap_or(now)), now);
-        self.manager
-            .upsert_record(record.instance, record.lease_expires_at)?;
-        versions.insert(key, version);
-        Ok(())
     }
 
     /// Remove `generation` of an instance, as reported by the feed or by this
@@ -146,10 +390,11 @@ impl DirectoryReplica {
     /// leaves a newer registration in place.
     pub fn apply_removal(&self, gear: &str, instance_id: Uuid, generation: u64) {
         let key = (gear.to_owned(), instance_id);
-        let mut versions = self.versions.lock();
+        let mut state = self.state.lock();
+        let versions = &mut state.versions;
         let applied = match versions.get(&key) {
             Some(held) if held.generation > generation => return,
-            Some(held) => !held.removed,
+            Some(held) => held.projection.is_some(),
             None => false,
         };
         versions.insert(key, Version::tombstone(generation, Instant::now()));
@@ -168,18 +413,28 @@ impl DirectoryReplica {
     /// scan began. Records that violate pinned gRPC service ownership are
     /// skipped and treated as missing.
     pub fn replace_snapshot(&self, records: Vec<DirectoryRecord>, started: Instant) {
-        let mut versions = self.versions.lock();
+        let mut state = self.state.lock();
+        let ReplicaState { versions, claims } = &mut *state;
         let written_since_scan = |held: &Version| held.written_at.is_some_and(|at| at >= started);
 
         let mut accepted = Vec::with_capacity(records.len());
         let mut retained: HashSet<Key> = HashSet::new();
-        for record in records {
+        for mut record in records {
+            Self::refresh_claims(claims, &mut record);
             let key = (record.instance.gear.clone(), record.instance.instance_id);
-            match versions.get(&key) {
-                Some(held) if held.supersedes(&record) || written_since_scan(held) => {
-                    retained.insert(key);
-                }
-                _ => accepted.push(record),
+            if versions
+                .get(&key)
+                .is_some_and(|held| !written_since_scan(held) && held.conflicts_with_owner(&record))
+            {
+                continue;
+            }
+            if versions.get(&key).is_some_and(|held| {
+                written_since_scan(held)
+                    || held.merge_full_record(&mut record) == FullRecordMerge::Stale
+            }) {
+                retained.insert(key);
+            } else {
+                accepted.push(record);
             }
         }
         for (key, held) in versions.iter() {
@@ -210,22 +465,23 @@ impl DirectoryReplica {
             }
         }
         for (key, held) in versions.iter_mut() {
-            if !held.removed && !loaded.contains(key) && !retained.contains(key) {
+            if held.projection.is_some() && !loaded.contains(key) && !retained.contains(key) {
                 *held = Version::tombstone(held.generation, now);
             }
         }
     }
 
     /// Garbage-collect the read model and the version map: sweep records
-    /// whose lease lapsed past grace, fence their generations against late
-    /// write-through results, and evict entries untouched for `ttl + grace`.
+    /// whose lease lapsed past grace and evict entries untouched for
+    /// `ttl + grace`. Local expiry retains the last projection so a proven
+    /// timely renewal can restore it.
     pub fn sweep(&self, now: Instant) {
-        let mut versions = self.versions.lock();
+        let mut state = self.state.lock();
+        let versions = &mut state.versions;
         for key in self.manager.sweep_expired(now) {
             if let Some(held) = versions.get_mut(&key)
-                && !held.removed
+                && held.projection.is_some()
             {
-                held.fenced_at = Some(now);
                 held.updated_at = now;
             }
         }
@@ -234,8 +490,13 @@ impl DirectoryReplica {
     }
 
     #[cfg(test)]
+    pub(crate) fn held_lease_expires_at(&self, gear: &str, id: Uuid) -> SystemTime {
+        self.state.lock().versions[&(gear.to_owned(), id)].lease_expires_at
+    }
+
+    #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.versions.lock().len()
+        self.state.lock().versions.len()
     }
 }
 
@@ -263,9 +524,13 @@ mod tests {
                     .with_rest_endpoint(Endpoint::http("127.0.0.1", 8080))
                     .with_reported_state(reported),
             ),
+            session_id: Uuid::nil(),
+            lease_id: Uuid::nil(),
             generation,
             revision,
+            registration_revision: 1,
             lease_expires_at: SystemTime::now() + Duration::from_secs(60),
+            claims: Arc::default(),
         }
     }
 
@@ -291,10 +556,7 @@ mod tests {
         let replica = replica();
         let id = Uuid::new_v4();
         replica
-            .apply_write(
-                record("gear", id, ReportedState::Draining, 2),
-                Instant::now(),
-            )
+            .apply_write(record("gear", id, ReportedState::Draining, 2))
             .unwrap();
 
         // The feed delivers the earlier write after this replica applied its own.
@@ -310,6 +572,255 @@ mod tests {
     }
 
     #[test]
+    fn full_records_merge_a_newer_lease_with_held_metadata() {
+        for snapshot in [false, true] {
+            let replica = replica();
+            let id = Uuid::new_v4();
+            let endpoint = Endpoint::http("127.0.0.1", 9090);
+            let held = DirectoryRecord {
+                instance: Arc::new(
+                    GearInstance::new("gear", id)
+                        .with_rest_endpoint(endpoint.clone())
+                        .with_grpc_service("current.Service", endpoint.clone())
+                        .with_reported_state(ReportedState::Serving),
+                ),
+                session_id: Uuid::nil(),
+                lease_id: Uuid::nil(),
+                registration_revision: 2,
+                ..record("gear", id, ReportedState::Serving, 2)
+            };
+            replica.apply_change(held).unwrap();
+
+            let incoming = DirectoryRecord {
+                session_id: Uuid::nil(),
+                lease_id: Uuid::nil(),
+                lease_expires_at: SystemTime::now() + Duration::from_secs(120),
+                ..record("gear", id, ReportedState::Draining, 3)
+            };
+            let apply = |record| {
+                if snapshot {
+                    replica.replace_snapshot(vec![record], Instant::now());
+                } else {
+                    replica.apply_change(record).unwrap();
+                }
+            };
+            apply(incoming.clone());
+            let instances = replica.manager().instances_of("gear");
+            assert_eq!(instances.len(), 1);
+            assert_eq!(instances[0].rest_endpoint.as_ref(), Some(&endpoint));
+            assert!(instances[0].grpc_services.contains_key("current.Service"));
+            assert_eq!(instances[0].state(), InstanceState::Draining);
+            {
+                let state = replica.state.lock();
+                let versions = &state.versions;
+                let held = &versions[&("gear".to_owned(), id)];
+                assert_eq!(held.registration_revision, 2);
+                assert_eq!(held.revision, 3);
+                assert_eq!(held.lease_expires_at, incoming.lease_expires_at);
+            }
+
+            replica.apply_removal("gear", id, incoming.generation);
+            apply(incoming);
+            assert!(replica.manager().instances_of("gear").is_empty());
+        }
+    }
+
+    #[test]
+    fn renewal_preserves_metadata_from_a_claim_refresh() {
+        let replica = replica();
+        let id = Uuid::new_v4();
+        let stale = Arc::new(
+            GearInstance::new("gear", id)
+                .with_grpc_service("example.Service", Endpoint::http("127.0.0.1", 50051))
+                .with_reported_state(ReportedState::Draining),
+        );
+        replica
+            .apply_change(record("gear", id, ReportedState::Serving, 2))
+            .expect("apply claim-filtered record");
+        replica
+            .apply_renewal(DirectoryRecord {
+                instance: stale,
+                session_id: Uuid::nil(),
+                lease_id: Uuid::nil(),
+                ..record("gear", id, ReportedState::Draining, 3)
+            })
+            .expect("apply renewal from previous projection");
+        let instances = replica.manager().instances_of("gear");
+        assert!(instances[0].grpc_services.is_empty());
+        assert_eq!(instances[0].state(), InstanceState::Draining);
+    }
+
+    #[test]
+    fn a_claim_observed_before_registration_fences_delayed_records_and_snapshots() {
+        let replica = replica();
+        let id = Uuid::new_v4();
+        let service = "example.Service";
+        let endpoint = Endpoint::http("127.0.0.1", 50051);
+        let mut stale = record("gear", id, ReportedState::Serving, 1);
+        Arc::make_mut(&mut stale.instance)
+            .grpc_services
+            .insert(service.into(), endpoint.clone());
+        stale.claims = Arc::new(HashMap::from([(
+            service.into(),
+            ServiceClaim {
+                endpoint,
+                version: 1,
+                visible: true,
+            },
+        )]));
+        // The claim removal arrives before this replica learns the registration.
+        replica.apply_claim(service.into(), 2, None).unwrap();
+        replica.apply_change(stale.clone()).unwrap();
+        assert!(
+            replica.manager().instances_of("gear")[0]
+                .grpc_services
+                .is_empty()
+        );
+
+        // A new claim becomes visible, even if an old record still has a service.
+        replica
+            .apply_claim(service.into(), 3, Some("gear".into()))
+            .unwrap();
+        let late_absent = |record: &DirectoryRecord| {
+            let mut older = record.clone();
+            Arc::make_mut(&mut older.instance).grpc_services.clear();
+            let claim = Arc::make_mut(&mut older.claims).get_mut(service).unwrap();
+            claim.visible = false;
+            claim.version = 2;
+            older
+        };
+        replica.replace_snapshot(vec![late_absent(&stale)], Instant::now());
+        assert!(
+            replica.manager().instances_of("gear")[0]
+                .grpc_services
+                .contains_key(service)
+        );
+        replica.apply_change(late_absent(&stale)).unwrap();
+        assert!(
+            replica.manager().instances_of("gear")[0]
+                .grpc_services
+                .contains_key(service)
+        );
+
+        replica.apply_removal("gear", id, stale.generation);
+        replica.apply_claim(service.into(), 4, None).unwrap();
+        replica.apply_change(stale.clone()).unwrap();
+        assert!(replica.manager().instances_of("gear").is_empty());
+
+        let mut successor = record_generation("gear", id, ReportedState::Draining, 1, 2);
+        // Old records and claim updates must not replace the successor metadata.
+        successor.registration_revision = 2;
+        replica.apply_change(successor).unwrap();
+        replica.apply_change(stale).unwrap();
+        replica
+            .apply_claim(service.into(), 3, Some("gear".into()))
+            .unwrap();
+        let instances = replica.manager().instances_of("gear");
+        assert_eq!(instances[0].state(), InstanceState::Draining);
+        assert!(instances[0].grpc_services.is_empty());
+    }
+
+    #[test]
+    fn claim_changes_do_not_fence_snapshot_removal_or_replacement() {
+        for replace in [false, true] {
+            for delayed_lease_revision in [None, Some(1), Some(2)] {
+                let replica = replica();
+                let id = Uuid::new_v4();
+                let service = "example.Service";
+                let endpoint = Endpoint::http("127.0.0.1", 50051);
+                let mut initial = record("gear", id, ReportedState::Serving, 2);
+                initial.claims = Arc::new(HashMap::from([(
+                    service.into(),
+                    ServiceClaim {
+                        endpoint: endpoint.clone(),
+                        version: 1,
+                        visible: false,
+                    },
+                )]));
+                replica.replace_snapshot(vec![initial.clone()], Instant::now());
+                let scan_started = Instant::now();
+                if let Some(revision) = delayed_lease_revision {
+                    let mut refresh = initial;
+                    refresh.revision = revision;
+                    Arc::make_mut(&mut refresh.instance)
+                        .grpc_services
+                        .insert(service.to_owned(), endpoint.clone());
+                    refresh.claims = Arc::new(HashMap::from([(
+                        service.into(),
+                        ServiceClaim {
+                            endpoint,
+                            version: 2,
+                            visible: true,
+                        },
+                    )]));
+                    replica.apply_change(refresh).unwrap();
+                } else {
+                    replica
+                        .apply_claim(service.into(), 2, Some("gear".into()))
+                        .unwrap();
+                }
+                assert!(
+                    replica.manager().instances_of("gear")[0]
+                        .grpc_services
+                        .contains_key(service)
+                );
+                let records = if replace {
+                    vec![record_generation("gear", id, ReportedState::Draining, 1, 2)]
+                } else {
+                    Vec::new()
+                };
+                replica.replace_snapshot(records, scan_started);
+                if replace {
+                    let instances = replica.manager().instances_of("gear");
+                    assert_eq!(instances[0].state(), InstanceState::Draining);
+                    assert!(instances[0].grpc_services.is_empty());
+                } else {
+                    assert!(replica.manager().instances_of("gear").is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_registration_updates_metadata_and_retains_newer_heartbeat() {
+        let replica = replica();
+        let id = Uuid::new_v4();
+        let heartbeat = record("gear", id, ReportedState::Draining, 3);
+        let heartbeat_deadline = heartbeat.lease_expires_at;
+        replica.apply_change(heartbeat).expect("apply heartbeat");
+
+        let endpoint = Endpoint::http("127.0.0.1", 9090);
+        let late_registration = DirectoryRecord {
+            instance: Arc::new(
+                GearInstance::new("gear", id)
+                    .with_rest_endpoint(endpoint.clone())
+                    .with_reported_state(ReportedState::Serving),
+            ),
+            session_id: Uuid::nil(),
+            lease_id: Uuid::nil(),
+            generation: 1,
+            revision: 2,
+            registration_revision: 2,
+            lease_expires_at: SystemTime::UNIX_EPOCH,
+            claims: Arc::default(),
+        };
+        replica
+            .apply_change(late_registration)
+            .expect("apply registration that preceded the heartbeat");
+
+        let instances = replica.manager().instances_of("gear");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].rest_endpoint.as_ref(), Some(&endpoint));
+        assert_eq!(instances[0].state(), InstanceState::Draining);
+        let state = replica.state.lock();
+        let versions = &state.versions;
+        let held = &versions[&("gear".to_owned(), id)];
+        assert_eq!(held.revision, 3);
+        assert_eq!(held.registration_revision, 2);
+        assert_eq!(held.lease_expires_at, heartbeat_deadline);
+    }
+
+    #[test]
     fn write_racing_a_removal_is_dropped() {
         let replica = replica();
         let id = Uuid::new_v4();
@@ -317,19 +828,15 @@ mod tests {
             .apply_change(record("gear", id, ReportedState::Starting, 1))
             .unwrap();
 
-        let started = Instant::now();
         replica.apply_removal("gear", id, 1);
         replica
-            .apply_write(record("gear", id, ReportedState::Serving, 2), started)
+            .apply_write(record("gear", id, ReportedState::Serving, 2))
             .unwrap();
         assert_eq!(state_of(&replica, "gear"), None);
 
         // A write issued after the removal (re-registration) applies at once.
         replica
-            .apply_write(
-                record_generation("gear", id, ReportedState::Starting, 1, 2),
-                Instant::now(),
-            )
+            .apply_write(record_generation("gear", id, ReportedState::Starting, 1, 2))
             .unwrap();
         assert_eq!(state_of(&replica, "gear"), Some(InstanceState::Registered));
     }
@@ -344,7 +851,6 @@ mod tests {
 
         // Removed and re-registered elsewhere; the new generation restarts
         // its revisions.
-        let started = Instant::now();
         replica.apply_removal("gear", id, 1);
         replica
             .apply_change(record_generation("gear", id, ReportedState::Starting, 1, 2))
@@ -352,7 +858,7 @@ mod tests {
 
         // This replica's write issued before the removal lands late.
         replica
-            .apply_write(record("gear", id, ReportedState::Draining, 5), started)
+            .apply_write(record("gear", id, ReportedState::Draining, 5))
             .unwrap();
         assert_eq!(state_of(&replica, "gear"), Some(InstanceState::Registered));
 
@@ -363,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn write_issued_before_a_local_expiry_cannot_revive_it() {
+    fn proven_renewal_restores_a_locally_expired_generation() {
         let replica = DirectoryReplica::new(Arc::new(
             GearManager::new().with_lease_policy(Duration::from_secs(1), Duration::ZERO),
         ));
@@ -371,20 +877,39 @@ mod tests {
         let mut lapsed = record("gear", id, ReportedState::Serving, 1);
         lapsed.lease_expires_at = SystemTime::now();
         replica.apply_change(lapsed).unwrap();
-        let started = Instant::now();
         replica.sweep(Instant::now() + Duration::from_millis(10));
         assert!(replica.manager().instances_of("gear").is_empty());
 
         replica
-            .apply_write(record("gear", id, ReportedState::Serving, 2), started)
+            .apply_write(record("gear", id, ReportedState::Serving, 2))
             .unwrap();
-        assert_eq!(state_of(&replica, "gear"), None);
 
-        // A renewal delivered by the feed still recovers it.
-        replica
-            .apply_change(record("gear", id, ReportedState::Serving, 2))
-            .unwrap();
         assert_eq!(state_of(&replica, "gear"), Some(InstanceState::Healthy));
+    }
+
+    #[test]
+    fn equal_generation_with_a_different_lease_owner_fails_closed() {
+        for snapshot in [false, true] {
+            let replica = replica();
+            let id = Uuid::new_v4();
+            let known = record("gear", id, ReportedState::Serving, 1);
+            replica.apply_change(known.clone()).unwrap();
+            let mut other = record("gear", id, ReportedState::Serving, 2);
+            other.lease_id = Uuid::new_v4();
+
+            if snapshot {
+                replica.replace_snapshot(vec![other], Instant::now());
+            } else {
+                replica.apply_renewal(other).unwrap();
+            }
+            assert_eq!(state_of(&replica, "gear"), None);
+            replica.apply_change(known).unwrap();
+            assert_eq!(state_of(&replica, "gear"), None);
+            replica
+                .apply_change(record_generation("gear", id, ReportedState::Serving, 1, 2))
+                .unwrap();
+            assert_eq!(state_of(&replica, "gear"), Some(InstanceState::Healthy));
+        }
     }
 
     #[test]
@@ -409,14 +934,29 @@ mod tests {
         let scan_started = Instant::now();
 
         replica
-            .apply_write(
-                record("gear", id, ReportedState::Draining, 2),
-                Instant::now(),
-            )
+            .apply_write(record("gear", id, ReportedState::Draining, 2))
             .unwrap();
         replica.replace_snapshot(vec![old], scan_started);
 
         assert_eq!(state_of(&replica, "gear"), Some(InstanceState::Draining));
+    }
+
+    #[test]
+    fn snapshot_that_missed_a_pending_registration_preserves_its_acknowledgment() {
+        let replica = replica();
+        let id = Uuid::new_v4();
+        let registered = record("gear", id, ReportedState::Serving, 1);
+        // The scan began while the register was still in flight, so its
+        // snapshot cannot contain the record published before installation.
+        let scan_started = Instant::now();
+        let snapshot = Vec::new();
+        replica.apply_write(registered.clone()).unwrap();
+        replica.replace_snapshot(snapshot, scan_started);
+        assert_eq!(state_of(&replica, "gear"), Some(InstanceState::Healthy));
+
+        replica.apply_removal("gear", id, registered.generation);
+        replica.apply_change(registered).unwrap();
+        assert_eq!(state_of(&replica, "gear"), None);
     }
 
     #[test]
@@ -442,6 +982,8 @@ mod tests {
             instance: Arc::new(
                 GearInstance::new("gear", kept).with_reported_state(ReportedState::Draining),
             ),
+            session_id: Uuid::nil(),
+            lease_id: Uuid::nil(),
             ..record("gear", kept, ReportedState::Draining, 1)
         };
         let squatter = DirectoryRecord {
@@ -450,6 +992,8 @@ mod tests {
                     .with_grpc_service("pinned.Service", Endpoint::http("127.0.0.1", 9000))
                     .with_reported_state(ReportedState::Serving),
             ),
+            session_id: Uuid::nil(),
+            lease_id: Uuid::nil(),
             ..record("squatter", Uuid::new_v4(), ReportedState::Serving, 1)
         };
         replica.replace_snapshot(vec![older, squatter], Instant::now());

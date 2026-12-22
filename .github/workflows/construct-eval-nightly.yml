@@ -1,0 +1,168 @@
+name: Construct planner eval (nightly)
+
+# Runs the persona planner eval (the_planner_holds_its_floors_on_every_persona)
+# against a real model; the run fails when a score is under its floor and the
+# scores are in the run summary. It needs the secrets CONSTRUCT_EVAL_API_KEY and
+# CONSTRUCT_EVAL_URL and the variable CONSTRUCT_EVAL_MODEL (optional variable
+# CONSTRUCT_EVAL_API_KEY_HEADER). Without the key it skips. The ref check only
+# stops accidental runs from a branch; to keep the key from branch code, put the
+# settings in an environment limited to main. A red scheduled run opens a
+# tracking issue and is listed in nightly-status.
+#
+# To manually trigger: Actions → Construct planner eval (nightly) → Run workflow.
+on:
+  schedule:
+    - cron: '0 1 * * *'   # 01:00 UTC daily, before the 02:00 nightlies
+  workflow_dispatch:
+
+concurrency:
+  group: construct-eval-nightly-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gate:
+    name: Check the model settings
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check the model settings
+        id: check
+        env:
+          KEY: ${{ secrets.CONSTRUCT_EVAL_API_KEY }}
+          URL: ${{ secrets.CONSTRUCT_EVAL_URL }}
+          MODEL: ${{ vars.CONSTRUCT_EVAL_MODEL }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Planner eval did not run: secret CONSTRUCT_EVAL_API_KEY is not set"
+            {
+              echo "### Planner eval skipped"
+              echo
+              echo "The secret CONSTRUCT_EVAL_API_KEY is not set in this repository."
+              echo "Add it, with the secret CONSTRUCT_EVAL_URL and the variable CONSTRUCT_EVAL_MODEL, under Settings → Secrets and variables → Actions."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          missing=""
+          [ -n "$URL" ] || missing="$missing secret CONSTRUCT_EVAL_URL"
+          [ -n "$MODEL" ] || missing="$missing variable CONSTRUCT_EVAL_MODEL"
+          if [ -n "$missing" ]; then
+            echo "::error::The model key is set but this is not:$missing"
+            exit 1
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  planner-eval:
+    name: Planner eval
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust') && 'ubuntu-latest' || 'gears-large' }}
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup show
+
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with:
+          rust: true
+          downloads: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          downloads-key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          downloads-restore-keys: cargo-
+
+      - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-targets: false
+          shared-key: construct-eval-${{ hashFiles('rust-toolchain.toml') }}
+
+      # Built without the key: build scripts and proc macros never see it.
+      - name: Build the eval
+        run: cargo test --locked -p cf-gears-construct --test planner_eval --no-run
+
+      - name: Run the planner eval
+        env:
+          CONSTRUCT_EVAL_API_KEY: ${{ secrets.CONSTRUCT_EVAL_API_KEY }}
+          CONSTRUCT_EVAL_URL: ${{ secrets.CONSTRUCT_EVAL_URL }}
+          CONSTRUCT_EVAL_MODEL: ${{ vars.CONSTRUCT_EVAL_MODEL }}
+          CONSTRUCT_EVAL_API_KEY_HEADER: ${{ vars.CONSTRUCT_EVAL_API_KEY_HEADER }}
+        run: |
+          set -o pipefail
+          cargo test --locked -p cf-gears-construct --test planner_eval \
+            -- --ignored --exact --nocapture the_planner_holds_its_floors_on_every_persona \
+            2>&1 | tee eval.log
+          # --exact on a renamed test matches nothing and exits 0.
+          grep -q '^running 1 test$' eval.log || { echo "::error::the eval test did not run"; exit 1; }
+
+      - name: Show the scores
+        if: ${{ !cancelled() }}
+        run: |
+          [ -f eval.log ] || exit 0
+          {
+            echo "### Planner eval"
+            echo
+            echo '```'
+            # Each line is cut at 300 characters: a long model reply or an error
+            # chain with the endpoint must not fill the 1 MiB summary.
+            grep -vE '^\s*(Compiling|Downloaded|Downloading|Finished|Running|warning:)' eval.log | tail -n 200 | cut -c1-300
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Own job, without the model key: it only opens or closes the tracking issue.
+  # A scheduled run that is red (including a key set without the URL or model)
+  # opens it; a green one closes it. A run without the key opens nothing.
+  report:
+    name: Tracking issue
+    needs: [gate, planner-eval]
+    if: ${{ always() && github.event_name == 'schedule' && (needs.gate.result == 'failure' || needs.planner-eval.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/nightly-issue
+
+      - name: Open or update issue on nightly failure
+        if: needs.gate.result == 'failure' || needs.planner-eval.result == 'failure' || needs.planner-eval.result == 'cancelled'
+        uses: ./.github/actions/nightly-issue
+        with:
+          title: 'Construct planner eval (nightly) failed'
+          subject: 'The Construct planner eval'
+          result: failure
+
+      - name: Close nightly issue on success
+        if: needs.planner-eval.result == 'success'
+        uses: ./.github/actions/nightly-issue
+        with:
+          title: 'Construct planner eval (nightly) failed'
+          subject: 'The Construct planner eval'
+          result: success

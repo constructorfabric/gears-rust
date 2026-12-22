@@ -7,10 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthenticationResult, ClientCredentialsRequest,
-};
+use authn_resolver_sdk::testing::MockAuthNResolver;
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason, WireSecurityContext};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -23,7 +21,6 @@ use toolkit::contracts::ApiGatewayCapability;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{ClientHub, Gear, GearCtx, RestHealthcheckRegistry};
 use toolkit_contract::runtime::tls::ClientTlsContext;
-use toolkit_security::SecurityContext;
 use toolkit_security::tls::{BetweenProcesses, TlsBundle, TlsBundleSpec};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -55,6 +52,7 @@ fn spec(method: Method, path: &str, exposed: bool, auth: toolkit::api::RouteAuth
         auth,
         exposed,
         throttling: None,
+        max_request_body: None,
         allowed_request_content_types: None,
         vendor_extensions: toolkit::api::operation_builder::VendorExtensions::default(),
         license_requirement: None,
@@ -359,29 +357,20 @@ impl ConfigProvider for JsonConfig {
 }
 
 /// Accepts [`BEARER`] only.
-struct AcceptingAuthN;
-
-#[async_trait]
-impl AuthNResolverClient for AcceptingAuthN {
-    async fn authenticate(&self, token: &str) -> Result<AuthenticationResult, AuthNResolverError> {
-        if token != BEARER {
-            return Err(AuthNResolverError::Unauthorized("invalid token".to_owned()));
-        }
-        Ok(AuthenticationResult {
-            security_context: SecurityContext::builder()
-                .subject_id(Uuid::new_v4())
-                .subject_tenant_id(Uuid::new_v4())
-                .build()
-                .unwrap(),
+fn accepting_authn() -> Arc<MockAuthNResolver> {
+    let mock = MockAuthNResolver::new();
+    mock.on_authenticate(|request| {
+        Ok(if request.bearer_token.expose_secret() == BEARER {
+            MockAuthNResolver::authenticated(WireSecurityContext::new(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                vec![],
+            ))
+        } else {
+            MockAuthNResolver::rejected(RejectionReason::Invalid)
         })
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Internal("not implemented".to_owned()))
-    }
+    });
+    Arc::new(mock)
 }
 
 /// The gateway config: auth on, the platform plane on a shared secret, docs
@@ -405,7 +394,7 @@ fn gateway_config(extra: &serde_json::Value) -> serde_json::Value {
 
 async fn gear_ctx(config: serde_json::Value, tls: Option<ClientTlsContext>) -> GearCtx {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn AuthNResolverClient>(Arc::new(AcceptingAuthN));
+    hub.register::<dyn AuthNResolverApi>(accepting_authn());
     toolkit::context::GearContextBuilder::new(
         Uuid::new_v4(),
         Arc::new(JsonConfig(json!({ "api-gateway": { "config": config } }))),
@@ -476,6 +465,7 @@ impl Running {
             .unwrap()
             .unwrap();
         gw.init(&ctx).await.unwrap();
+        gw.post_init(&ctx).await.unwrap();
         let router = register_routes(base, &gw);
         let edge = gw.rest_finalize(&ctx, router, health).unwrap();
         let endpoint = gw.bound_endpoint().expect("internal endpoint published");
@@ -775,6 +765,7 @@ async fn a_plaintext_internal_listener_serves_internal_routes() {
     let gw = Arc::new(ApiGateway::default());
     let health = Arc::new(RestHealthcheckRegistry::new());
     gw.init(&ctx).await.unwrap();
+    gw.post_init(&ctx).await.unwrap();
     let base = gw
         .rest_prepare(&ctx, Router::new(), Arc::clone(&health))
         .unwrap();

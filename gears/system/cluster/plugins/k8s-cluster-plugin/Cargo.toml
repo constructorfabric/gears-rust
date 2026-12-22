@@ -59,6 +59,8 @@ toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
 # Per-key / per-prefix watcher fan-out registries (cache/watch.rs, lock/waiters.rs).
 dashmap = { workspace = true }
+# Bounded resourceVersion hints for value-guarded cache writes.
+lru = { workspace = true }
 # Full-jitter on the acquire-contention backoff (DESIGN §4.1).
 rand = { workspace = true }
 # SHA-256 for the injective object-name mapping (DESIGN §2.2). Already a workspace
@@ -90,6 +92,9 @@ testcontainers = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true, features = ["k3s"] }
 
 [dev-dependencies]
+# The workspace's pinned k3s image (`test_containers::k3s()`, docs/TESTING.md
+# 4.4), for the L2/L3 fixture in `tests/integration/common/mod.rs`.
+test-containers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # Parses the shipped `deploy/crd.yaml` in the L3 fixture so the *manifest* (not a
 # derived copy) is what gets applied and asserted `Established` — a broken manifest

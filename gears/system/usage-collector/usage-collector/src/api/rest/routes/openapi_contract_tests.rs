@@ -666,6 +666,11 @@ fn registry_success_responses(key: &str, spec: &OperationSpec) -> BTreeSet<Respo
                      rather than comparing it as its item component.",
                     r.status
                 ),
+                ResponseSchema::Null => panic!(
+                    "{key}: the {} response registers an inline `null` body, which \
+                     this comparison does not model. Extend both sides.",
+                    r.status
+                ),
             });
             (r.status, content_type, schema)
         })

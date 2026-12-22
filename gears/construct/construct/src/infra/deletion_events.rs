@@ -10,7 +10,7 @@ pub struct LogDeletionEvents;
 impl DeletionEvents for LogDeletionEvents {
     #[expect(
         clippy::cognitive_complexity,
-        reason = "seven log lines; the tracing macros count toward the complexity"
+        reason = "eight log lines; the tracing macros count toward the complexity"
     )]
     fn record(&self, event: DeletionEvent) {
         // @cpt-begin:cpt-cf-construct-algo-erasure-log:p1:inst-log-event
@@ -96,6 +96,24 @@ impl DeletionEvents for LogDeletionEvents {
                 "a deleted tenant is gone from Construct and from graph storage"
             ),
             // @cpt-end:cpt-cf-construct-algo-retention-tenant-exit:p2:inst-exit-log
+            DeletionEvent::RecordsForgotten {
+                tenant_id,
+                subject_id,
+                connector,
+                removed,
+                kept,
+                under_review,
+            } => tracing::info!(
+                target: "construct::audit",
+                event = "records_forgotten",
+                %tenant_id,
+                %subject_id,
+                %connector,
+                removed,
+                kept,
+                under_review,
+                "a connector forgot records it sent"
+            ),
         }
         // @cpt-end:cpt-cf-construct-algo-erasure-log:p1:inst-log-event
     }

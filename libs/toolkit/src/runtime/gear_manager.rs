@@ -3,8 +3,17 @@
 use dashmap::DashMap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
+
+use crate::directory::{
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
+    DirectoryServiceNameConflict, EndpointExclusions, RegisterAck, RegistrationLease,
+};
+
+/// How many picks one filtered lookup may make. Each further pick requires that
+/// the previous one changed between its selection and its confirmation.
+const MAX_ALTERNATIVE_PICKS: usize = 4;
 
 /// Represents an endpoint where a gear instance can be reached
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +134,7 @@ struct LeasePolicy {
 struct InstanceRuntimeState {
     /// Instant the lease expires: last registration/heartbeat `+ ttl`.
     lease_expires_at: Instant,
+    absolute_lease_expires_at: Option<SystemTime>,
     /// Window after `lease_expires_at` during which the record reads as
     /// [`InstanceState::Quarantined`] before becoming unobservable.
     grace: Duration,
@@ -139,6 +149,7 @@ impl InstanceRuntimeState {
     fn placeholder(reported: ReportedState) -> Arc<parking_lot::RwLock<Self>> {
         Arc::new(parking_lot::RwLock::new(Self {
             lease_expires_at: Instant::now(),
+            absolute_lease_expires_at: None,
             grace: Duration::ZERO,
             reported,
         }))
@@ -181,6 +192,7 @@ pub struct GearInstance {
     /// "keep whatever the record already reports", so a periodic self-heal that
     /// omits the field never knocks a serving instance back to `Starting`.
     pub reported_state: Option<ReportedState>,
+    lease: Option<RegistrationLease>,
     inner: Arc<parking_lot::RwLock<InstanceRuntimeState>>,
 }
 
@@ -196,6 +208,7 @@ impl Clone for GearInstance {
             openapi_spec_hash: self.openapi_spec_hash.clone(),
             labels: self.labels.clone(),
             reported_state: self.reported_state,
+            lease: self.lease,
             inner: Arc::clone(&self.inner),
         }
     }
@@ -242,6 +255,7 @@ impl GearInstance {
             // `register_instance` can apply it (or preserve the stored one when
             // `None`) after rebuilding the instance.
             reported_state: other.reported_state,
+            lease: other.lease,
             inner: Arc::clone(&self.inner),
         }
     }
@@ -259,6 +273,7 @@ impl GearInstance {
             openapi_spec_hash: None,
             labels: BTreeMap::new(),
             reported_state: None,
+            lease: None,
             inner: InstanceRuntimeState::placeholder(ReportedState::Starting),
         }
     }
@@ -311,6 +326,7 @@ impl GearInstance {
             openapi_spec_hash: self.openapi_spec_hash.clone(),
             labels: self.labels.clone(),
             reported_state: self.reported_state,
+            lease: self.lease,
             inner,
         }
     }
@@ -329,17 +345,39 @@ impl GearInstance {
     /// | lease expired `grace` ago or more | `None` |
     #[must_use]
     pub fn observed_state_at(&self, now: Instant) -> Option<InstanceState> {
-        let s = self.inner.read();
-        if now <= s.lease_expires_at {
-            Some(match s.reported {
+        let state = self.inner.read();
+        let (valid, observable) = if let Some(deadline) = state.absolute_lease_expires_at {
+            let wall_now = SystemTime::now();
+            (wall_now < deadline, wall_now < deadline + state.grace)
+        } else {
+            (
+                now < state.lease_expires_at,
+                now < state.lease_expires_at + state.grace,
+            )
+        };
+        if valid {
+            Some(match state.reported {
                 ReportedState::Starting => InstanceState::Registered,
                 ReportedState::Serving => InstanceState::Healthy,
                 ReportedState::Draining => InstanceState::Draining,
             })
-        } else if now <= s.lease_expires_at + s.grace {
-            Some(InstanceState::Quarantined)
         } else {
-            None
+            observable.then_some(InstanceState::Quarantined)
+        }
+    }
+
+    /// Cutoff for Directory lookups and cached fallback routing.
+    #[must_use]
+    pub fn route_cutoff(&self) -> Instant {
+        let state = self.inner.read();
+        if let Some(deadline) = state.absolute_lease_expires_at {
+            let now = Instant::now();
+            let remaining = (deadline + state.grace)
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            now.checked_add(remaining).unwrap_or(now)
+        } else {
+            state.lease_expires_at + state.grace
         }
     }
 
@@ -355,6 +393,8 @@ impl GearInstance {
     }
 }
 
+type DirectoryClockCheck = dyn Fn() -> bool + Send + Sync;
+
 /// Central registry that tracks all running gear instances in the system.
 /// Provides discovery, health tracking, and round-robin load balancing.
 ///
@@ -365,6 +405,7 @@ impl GearInstance {
 pub struct GearManager {
     inner: DashMap<String, Vec<Arc<GearInstance>>>,
     rr_counters: DashMap<String, usize>,
+    directory_clock_check: parking_lot::RwLock<Option<Arc<DirectoryClockCheck>>>,
     /// Lease policy (ttl + grace), behind a lock so the `service-discovery`
     /// gear can apply its configured `lease` settings onto the
     /// host-owned manager after it is constructed and shared.
@@ -383,6 +424,10 @@ pub struct GearManager {
     /// renews a lease, so they cannot create a second owner and need not take
     /// it. Any future mutator that can bind a name must.
     reg_lock: parking_lot::Mutex<()>,
+    /// Kept for the life of the direct backend so a delayed create cannot
+    /// recreate a registration after its lease has been removed.
+    sessions: parking_lot::Mutex<HashMap<(String, Uuid, Uuid), std::time::SystemTime>>,
+    next_generation: std::sync::atomic::AtomicU64,
     /// Authoritative gRPC-service-name -> owning-gear map. When a name appears
     /// here, ownership is fixed to the named gear: only that gear may advertise
     /// it and no other gear can ever claim it, regardless of which registered
@@ -442,6 +487,7 @@ impl GearManager {
         Self {
             inner: DashMap::new(),
             rr_counters: DashMap::new(),
+            directory_clock_check: parking_lot::RwLock::new(None),
             // Lease defaults (`cpt-cf-adr-directory-persistence-and-replication`):
             // a crashed instance stops being preferred within `ttl` and becomes
             // unobservable within `ttl + grace`.
@@ -450,6 +496,8 @@ impl GearManager {
                 grace: Duration::from_secs(30),
             }),
             reg_lock: parking_lot::Mutex::new(()),
+            sessions: parking_lot::Mutex::new(HashMap::new()),
+            next_generation: std::sync::atomic::AtomicU64::new(1),
             service_owners: parking_lot::RwLock::new(HashMap::new()),
         }
     }
@@ -566,6 +614,162 @@ impl GearManager {
         Ok(())
     }
 
+    /// Create, replay, or update an owned registration in the direct backend.
+    ///
+    /// # Errors
+    /// Returns a typed error for a malformed lease, expired registration,
+    /// conflicting registration, or conflicting gRPC service owner.
+    pub fn register_leased(
+        &self,
+        instance: Arc<GearInstance>,
+        session_id: Uuid,
+        prior_lease: Option<RegistrationLease>,
+    ) -> anyhow::Result<RegisterAck> {
+        if session_id.is_nil()
+            || prior_lease.is_some_and(|lease| {
+                lease.session_id != session_id || lease.generation == 0 || lease.lease_id.is_nil()
+            })
+        {
+            return Err(
+                DirectoryInvalidArgument::new("invalid registration session or lease").into(),
+            );
+        }
+
+        let _gate = self.reg_lock.lock();
+        let now = Instant::now();
+        let live = self.live_record(&instance.gear, instance.instance_id, now);
+        let ttl = self.lease_ttl();
+        let wall_now = std::time::SystemTime::now();
+        let mut sessions = self.sessions.lock();
+        let key = (instance.gear.clone(), instance.instance_id, session_id);
+        let (lease, receipt_expires) = match (live, prior_lease) {
+            (Some(current), None) => {
+                let lease = current
+                    .lease
+                    .filter(|lease| lease.session_id == session_id)
+                    .ok_or(DirectoryLeaseConflict)?;
+                return Ok(RegisterAck {
+                    lease,
+                    lease_ttl: Some(ttl),
+                });
+            }
+            (Some(current), Some(lease)) if current.lease == Some(lease) => (lease, None),
+            (Some(_), Some(_)) => return Err(DirectoryLeaseConflict.into()),
+            (None, Some(_)) => {
+                return Err(Self::lease_not_found(&instance.gear, instance.instance_id));
+            }
+            (None, None) if sessions.contains_key(&key) => {
+                return Err(Self::lease_not_found(&instance.gear, instance.instance_id));
+            }
+            (None, None) => {
+                let expires_at = cf_system_sdks::directory::registration_session_expires_at(
+                    session_id, wall_now,
+                )
+                .map_err(|error| {
+                    if error.is::<cf_system_sdks::directory::DirectoryExpiredRegistrationSession>()
+                    {
+                        Self::lease_not_found(&instance.gear, instance.instance_id)
+                    } else {
+                        error
+                    }
+                })?;
+                (
+                    RegistrationLease {
+                        session_id,
+                        lease_id: Uuid::now_v7(),
+                        generation: self
+                            .next_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    },
+                    Some(expires_at),
+                )
+            }
+        };
+        self.check_grpc_service_ownership_at(&instance, now)
+            .map_err(DirectoryServiceNameConflict::from)?;
+        let mut instance = Arc::unwrap_or_clone(instance);
+        instance.lease = Some(lease);
+        self.store_instance_at(Arc::new(instance), StoreMode::Merge, now);
+        if let Some(expires_at) = receipt_expires {
+            sessions.insert(key, expires_at);
+        }
+        Ok(RegisterAck {
+            lease,
+            lease_ttl: Some(ttl),
+        })
+    }
+
+    fn lease_not_found(gear: &str, id: Uuid) -> anyhow::Error {
+        DirectoryNotFound::new(format!("instance {gear}/{id}")).into()
+    }
+
+    fn live_record(&self, gear: &str, id: Uuid, now: Instant) -> Option<Arc<GearInstance>> {
+        self.inner
+            .get(gear)?
+            .iter()
+            .find(|instance| {
+                instance.instance_id == id && instance.observed_state_at(now).is_some()
+            })
+            .cloned()
+    }
+
+    fn owned_record(
+        &self,
+        gear: &str,
+        id: Uuid,
+        lease: RegistrationLease,
+        now: Instant,
+    ) -> anyhow::Result<Arc<GearInstance>> {
+        if lease.session_id.is_nil() || lease.generation == 0 || lease.lease_id.is_nil() {
+            return Err(DirectoryInvalidArgument::new("invalid registration lease").into());
+        }
+        let record = self
+            .live_record(gear, id, now)
+            .ok_or_else(|| Self::lease_not_found(gear, id))?;
+        if record.lease != Some(lease) {
+            return Err(DirectoryLeaseConflict.into());
+        }
+        Ok(record)
+    }
+
+    /// Renew the specified registration at the time the direct backend accepts it.
+    ///
+    /// # Errors
+    /// Returns a typed error if the lease is invalid, absent, or superseded.
+    pub fn heartbeat_leased(
+        &self,
+        gear: &str,
+        id: Uuid,
+        lease: RegistrationLease,
+        reported: Option<ReportedState>,
+    ) -> anyhow::Result<()> {
+        let _gate = self.reg_lock.lock();
+        let now = Instant::now();
+        let record = self.owned_record(gear, id, lease, now)?;
+        let policy = *self.lease.read();
+        let mut state = record.inner.write();
+        state.lease_expires_at = now + policy.ttl;
+        state.grace = policy.grace;
+        state.reported = reported.unwrap_or(ReportedState::Serving);
+        Ok(())
+    }
+
+    /// Remove only the specified registration.
+    ///
+    /// # Errors
+    /// Returns a typed error if the lease is invalid, absent, or superseded.
+    pub fn deregister_leased(
+        &self,
+        gear: &str,
+        id: Uuid,
+        lease: RegistrationLease,
+    ) -> anyhow::Result<()> {
+        let _gate = self.reg_lock.lock();
+        self.owned_record(gear, id, lease, Instant::now())?;
+        self.remove_record(gear, id);
+        Ok(())
+    }
+
     /// Reject `instance` if it advertises a gRPC service name pinned to a
     /// different gear by the configured ownership map. The conflict is
     /// permanent: waiting cannot clear it.
@@ -657,7 +861,7 @@ impl GearManager {
             }
         }
         for (gear, instance_id) in stale {
-            self.deregister(&gear, instance_id);
+            self.remove_record(&gear, instance_id);
         }
         for (instance, lease_expires_at) in accepted {
             self.store_instance(instance, StoreMode::Replace { lease_expires_at });
@@ -668,7 +872,10 @@ impl GearManager {
     /// Insert or update `instance` and renew its lease. Must be called with
     /// `reg_lock` held, after the caller's ownership check.
     fn store_instance(&self, instance: Arc<GearInstance>, mode: StoreMode) {
-        let now = Instant::now();
+        self.store_instance_at(instance, mode, Instant::now());
+    }
+
+    fn store_instance_at(&self, instance: Arc<GearInstance>, mode: StoreMode, now: Instant) {
         let declared = instance.reported_state;
         let gear = instance.gear.clone();
         let mut vec = self.inner.entry(gear).or_default();
@@ -683,12 +890,14 @@ impl GearManager {
         // revive the dead lease, leaving two gears advertising one name. Treat
         // it as a fresh registration so only the just-validated half survives.
         let live = pos.filter(|&pos| vec[pos].observed_state_at(now).is_some());
+        let previous = pos.map(|pos| Arc::clone(&vec[pos]));
         let record = if let Some(pos) = live {
             // Keep the stored runtime-state lock so a concurrent `heartbeat`
             // keeps writing the same lease.
             let updated = Arc::new(match mode {
                 StoreMode::Merge => vec[pos].with_metadata_of(&instance),
-                StoreMode::Replace { .. } => instance.with_runtime(Arc::clone(&vec[pos].inner)),
+                StoreMode::Replace { .. } => instance
+                    .with_runtime(InstanceRuntimeState::placeholder(ReportedState::Starting)),
             });
             vec[pos] = Arc::clone(&updated);
             updated
@@ -714,21 +923,52 @@ impl GearManager {
         // omits the state, keep the stored one (see the doc above).
         let policy = *self.lease.read();
         let mut s = record.inner.write();
-        s.lease_expires_at = match mode {
-            StoreMode::Merge => now + policy.ttl,
-            // Map the absolute deadline onto this process's clock, keeping a
-            // lapsed one in the past so the grace window runs from the real
-            // deadline and an already-dead record stays unobservable.
-            StoreMode::Replace { lease_expires_at } => {
-                match lease_expires_at.duration_since(std::time::SystemTime::now()) {
-                    Ok(remaining) => now + remaining,
-                    Err(lapsed) => now.checked_sub(lapsed.duration()).unwrap_or(now),
-                }
+        match mode {
+            StoreMode::Merge => {
+                s.lease_expires_at = now + policy.ttl;
+                s.absolute_lease_expires_at = None;
             }
-        };
+            // Keep the storage deadline in its original clock domain. A
+            // projection learned during clock loss cannot acquire more time
+            // if the wall clock recovers before the next snapshot arrives.
+            StoreMode::Replace { lease_expires_at } => {
+                s.absolute_lease_expires_at = Some(lease_expires_at);
+            }
+        }
         s.grace = policy.grace;
         if let Some(reported) = declared {
             s.reported = reported;
+        }
+        drop(s);
+        drop(vec);
+
+        if let Some(previous) = previous {
+            self.release_filtered_rotations(
+                previous
+                    .grpc_services
+                    .keys()
+                    .filter(|name| !record.grpc_services.contains_key(*name)),
+            );
+        }
+    }
+
+    /// Drop the filtered-lookup rotation of each named gRPC service that no
+    /// stored record advertises any more. Must be called with `reg_lock` held,
+    /// so no registration can bring a name back meanwhile, and without a guard
+    /// on `inner`.
+    fn release_filtered_rotations<'a>(&self, service_names: impl Iterator<Item = &'a String>) {
+        for name in service_names {
+            let key = format!("grpc-excluding:{name}");
+            if self.rr_counters.contains_key(&key)
+                && !self.inner.iter().any(|entry| {
+                    entry
+                        .value()
+                        .iter()
+                        .any(|inst| inst.grpc_services.contains_key(name))
+                })
+            {
+                self.rr_counters.remove(&key);
+            }
         }
     }
 
@@ -760,21 +1000,18 @@ impl GearManager {
         &self,
         instance: &GearInstance,
     ) -> Result<(), GrpcServiceNameConflict> {
-        // Tier 1: reject a declared name claimed by a non-owner; every name
-        // that passes (the declared owner's, and undeclared ones) still needs
-        // the tier-2 scan.
+        self.check_grpc_service_ownership_at(instance, Instant::now())
+    }
+
+    fn check_grpc_service_ownership_at(
+        &self,
+        instance: &GearInstance,
+        now: Instant,
+    ) -> Result<(), GrpcServiceNameConflict> {
         self.check_pinned_grpc_service_ownership(instance)?;
         if instance.grpc_services.is_empty() {
             return Ok(());
         }
-
-        // Tier 2: one pass over the directory, checking every candidate name per
-        // instance visited rather than re-scanning once per name. A name already
-        // held by a *different* gear conflicts. An instance whose lease expired
-        // past its grace window is unobservable and no longer holds
-        // its names, so it is skipped — a successor can claim the name even
-        // before the sweeper removes the dead record.
-        let now = Instant::now();
         for entry in &self.inner {
             if entry.key() == &instance.gear {
                 continue; // same gear: re-register / additional instance is fine
@@ -826,7 +1063,9 @@ impl GearManager {
         reported: Option<ReportedState>,
     ) -> bool {
         if let Some(vec) = self.inner.get(gear)
-            && let Some(inst) = vec.iter().find(|i| i.instance_id == instance_id)
+            && let Some(inst) = vec
+                .iter()
+                .find(|i| i.instance_id == instance_id && i.lease.is_none())
         {
             let policy = *self.lease.read();
             // Read the expiry and renew under the *same* write lock, with a
@@ -840,7 +1079,7 @@ impl GearManager {
             // (which re-checks ownership).
             let mut s = inst.inner.write();
             let now = Instant::now();
-            if now > s.lease_expires_at + s.grace {
+            if s.absolute_lease_expires_at.is_some() || now >= s.lease_expires_at + s.grace {
                 return false;
             }
             s.lease_expires_at = now + policy.ttl;
@@ -853,9 +1092,27 @@ impl GearManager {
 
     /// Remove an instance from the directory
     pub fn deregister(&self, gear: &str, instance_id: Uuid) {
+        let _gate = self.reg_lock.lock();
+        if self.inner.get(gear).is_some_and(|instances| {
+            instances
+                .iter()
+                .any(|instance| instance.instance_id == instance_id && instance.lease.is_some())
+        }) {
+            return;
+        }
+        self.remove_record(gear, instance_id);
+    }
+
+    fn remove_record(&self, gear: &str, instance_id: Uuid) {
+        let mut removed = Vec::new();
         if let Some(mut vec) = self.inner.get_mut(gear) {
-            vec.value_mut()
-                .retain(|inst| inst.instance_id != instance_id);
+            vec.value_mut().retain(|inst| {
+                let keep = inst.instance_id != instance_id;
+                if !keep {
+                    removed.push(Arc::clone(inst));
+                }
+                keep
+            });
         }
 
         // Drop the gear entry only if it is *still* empty: a concurrent
@@ -870,7 +1127,117 @@ impl GearManager {
         {
             self.rr_counters.remove(gear);
             self.rr_counters.remove(&format!("rest:{gear}"));
+            self.rr_counters.remove(&format!("rest-excluding:{gear}"));
         }
+        self.release_filtered_rotations(removed.iter().flat_map(|inst| inst.grpc_services.keys()));
+    }
+
+    /// Install the shared Directory backend's clock-continuity check. Read
+    /// paths hide every instance until that backend can evaluate its leases.
+    pub fn set_directory_clock_check(&self, check: Arc<DirectoryClockCheck>) {
+        *self.directory_clock_check.write() = Some(check);
+    }
+
+    /// Whether this replica can currently evaluate Directory lease cutoffs.
+    #[must_use]
+    pub fn directory_clock_is_usable(&self) -> bool {
+        self.directory_clock_check
+            .read()
+            .as_ref()
+            .is_none_or(|check| check())
+    }
+
+    /// Revalidate the clock after sampling endpoint validity. Bound the
+    /// result by samples on both sides of the trust check.
+    #[must_use]
+    pub fn confirmed_route_cutoff(&self, instance: &GearInstance) -> Option<Instant> {
+        let before = instance.route_cutoff();
+        if !self.directory_clock_is_usable() {
+            return None;
+        }
+        let cutoff = before.min(instance.route_cutoff());
+        (Instant::now() < cutoff).then_some(cutoff)
+    }
+
+    /// Resolve a gRPC service to a serving endpoint at an address that is not
+    /// in `excluded`, with its confirmed lease cutoff. Selects as
+    /// [`pick_service_excluding`](Self::pick_service_excluding) does.
+    #[must_use]
+    pub fn resolve_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Endpoint, Instant)> {
+        self.first_confirmed_alternative(Some(service_name), || {
+            self.pick_service_excluding(service_name, excluded)
+                .map(|(_, instance, endpoint)| (instance, endpoint))
+        })
+    }
+
+    /// Resolve a gear to a serving REST endpoint at an address that is not in
+    /// `excluded`, with its confirmed lease cutoff. Selects as
+    /// [`pick_rest_route_excluding`](Self::pick_rest_route_excluding) does.
+    #[must_use]
+    pub fn resolve_rest_route_excluding(
+        &self,
+        gear: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Endpoint, Instant)> {
+        self.first_confirmed_alternative(None, || self.pick_rest_route_excluding(gear, excluded))
+    }
+
+    /// Return the first pick whose cutoff can be confirmed.
+    ///
+    /// The pick holds no guard, so its instance can drain, leave or move before
+    /// the confirmation. Another instance may still serve, so select again from
+    /// the current records rather than report that there is no alternative.
+    fn first_confirmed_alternative(
+        &self,
+        service_name: Option<&str>,
+        mut pick: impl FnMut() -> Option<(Arc<GearInstance>, Endpoint)>,
+    ) -> Option<(Endpoint, Instant)> {
+        for _ in 0..MAX_ALTERNATIVE_PICKS {
+            let (instance, endpoint) = pick()?;
+            if let Some(cutoff) = self.confirmed_alternative_cutoff(&instance, service_name) {
+                return Some((endpoint, cutoff));
+            }
+        }
+        None
+    }
+
+    /// Confirm the cutoff of a filtered pick, or `None` if the stored record no
+    /// longer serves the picked endpoint: that of gRPC service `service_name`,
+    /// or the REST endpoint when `None`.
+    ///
+    /// A merge that moves an endpoint shares its lease state with the record it
+    /// supersedes, so a pick made before it would otherwise read the renewed
+    /// lease. Writers replace the record and renew its lease under one write
+    /// guard on the gear's entry. Holding the read guard here keeps the
+    /// endpoint, state and cutoff from one registration.
+    fn confirmed_alternative_cutoff(
+        &self,
+        picked: &GearInstance,
+        service_name: Option<&str>,
+    ) -> Option<Instant> {
+        let records = self.inner.get(&picked.gear)?;
+        let current = records
+            .iter()
+            .find(|inst| inst.instance_id == picked.instance_id)?;
+        let unchanged = match service_name {
+            Some(name) => current.grpc_services.get(name) == picked.grpc_services.get(name),
+            None => current.rest_endpoint == picked.rest_endpoint,
+        };
+        if !unchanged || !Self::is_serving_at(current, Instant::now()) {
+            return None;
+        }
+        self.confirmed_route_cutoff(current)
+    }
+
+    fn is_serving_at(instance: &GearInstance, now: Instant) -> bool {
+        matches!(
+            instance.observed_state_at(now),
+            Some(InstanceState::Healthy | InstanceState::Ready)
+        )
     }
 
     /// Get all currently-observable instances of a specific gear.
@@ -880,6 +1247,9 @@ impl GearManager {
     /// [`sweep_expired`](Self::sweep_expired) removes it.
     #[must_use]
     pub fn instances_of(&self, gear: &str) -> Vec<Arc<GearInstance>> {
+        if !self.directory_clock_is_usable() {
+            return Vec::new();
+        }
         let now = Instant::now();
         self.inner
             .get(gear)
@@ -895,6 +1265,9 @@ impl GearManager {
     /// Get all currently-observable instances across all gears.
     #[must_use]
     pub fn all_instances(&self) -> Vec<Arc<GearInstance>> {
+        if !self.directory_clock_is_usable() {
+            return Vec::new();
+        }
         let now = Instant::now();
         self.inner
             .iter()
@@ -917,8 +1290,17 @@ impl GearManager {
     /// records. Removing a gear's last instance also frees its round-robin
     /// counters and the gRPC service names it held.
     pub fn sweep_expired(&self, now: Instant) -> Vec<(String, Uuid)> {
+        if !self.directory_clock_is_usable() {
+            return Vec::new();
+        }
+        let _gate = self.reg_lock.lock();
+        let wall_now = std::time::SystemTime::now();
+        self.sessions
+            .lock()
+            .retain(|_, expires_at| wall_now < *expires_at);
         let mut empty_gears = Vec::new();
         let mut removed = Vec::new();
+        let mut expired = Vec::new();
 
         for mut entry in self.inner.iter_mut() {
             let gear = entry.key().clone();
@@ -927,6 +1309,7 @@ impl GearManager {
                 let live = inst.observed_state_at(now).is_some();
                 if !live {
                     removed.push((gear.clone(), inst.instance_id));
+                    expired.push(Arc::clone(inst));
                 }
                 live
             });
@@ -948,8 +1331,10 @@ impl GearManager {
             {
                 self.rr_counters.remove(&gear);
                 self.rr_counters.remove(&format!("rest:{gear}"));
+                self.rr_counters.remove(&format!("rest-excluding:{gear}"));
             }
         }
+        self.release_filtered_rotations(expired.iter().flat_map(|inst| inst.grpc_services.keys()));
         removed
     }
 
@@ -997,9 +1382,34 @@ impl GearManager {
         }
     }
 
+    /// The candidates a name lookup rotates over. An ordinary lookup prefers
+    /// serving instances and can fall back. A filtered lookup replaces a failed
+    /// endpoint, so only serving instances qualify.
+    fn eligible(
+        candidates: Vec<Arc<GearInstance>>,
+        context: &str,
+        excluded: Option<&EndpointExclusions>,
+    ) -> Vec<Arc<GearInstance>> {
+        if excluded.is_none() {
+            return Self::prefer_serving(candidates, context);
+        }
+        let now = Instant::now();
+        candidates
+            .into_iter()
+            .filter(|inst| Self::is_serving_at(inst, now))
+            .collect()
+    }
+
+    fn allowed(endpoint: &Endpoint, excluded: Option<&EndpointExclusions>) -> bool {
+        excluded.is_none_or(|excluded| !excluded.excludes(&endpoint.uri))
+    }
+
     /// Pick an instance using round-robin selection, preferring serving instances
     #[must_use]
     pub fn pick_instance_round_robin(&self, gear: &str) -> Option<Arc<GearInstance>> {
+        if !self.directory_clock_is_usable() {
+            return None;
+        }
         let instances_entry = self.inner.get(gear)?;
         let instances = instances_entry.value();
 
@@ -1023,6 +1433,28 @@ impl GearManager {
         &self,
         service_name: &str,
     ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
+        self.select_service(service_name, None)
+    }
+
+    /// Pick a serving endpoint of a gRPC service at an address that is not in
+    /// `excluded`. Never falls back to a non-serving instance.
+    #[must_use]
+    pub fn pick_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
+        self.select_service(service_name, Some(excluded))
+    }
+
+    fn select_service(
+        &self,
+        service_name: &str,
+        excluded: Option<&EndpointExclusions>,
+    ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
+        if !self.directory_clock_is_usable() {
+            return None;
+        }
         // Collect the `Arc` of every instance that provides this service, then
         // apply the shared serving-preference fallback so gRPC resolution
         // survives an all-not-ready gear instead of failing closed. Cloning an
@@ -1031,7 +1463,11 @@ impl GearManager {
         let mut providing: Vec<Arc<GearInstance>> = Vec::new();
         for entry in &self.inner {
             for inst in entry.value() {
-                if inst.grpc_services.contains_key(service_name) {
+                if inst
+                    .grpc_services
+                    .get(service_name)
+                    .is_some_and(|endpoint| Self::allowed(endpoint, excluded))
+                {
                     providing.push(inst.clone());
                 }
             }
@@ -1041,17 +1477,23 @@ impl GearManager {
             return None;
         }
 
-        let mut candidates = Self::prefer_serving(providing, service_name);
+        let mut candidates = Self::eligible(providing, service_name, excluded);
         if candidates.is_empty() {
             return None;
         }
 
-        // Use a counter keyed by service name for round-robin
-        let len = candidates.len();
-        let service_key = service_name.to_owned();
-        let mut counter = self.rr_counters.entry(service_key).or_insert(0);
-        let idx = *counter % len;
-        *counter = (*counter + 1) % len;
+        // Use a counter keyed by service name for round-robin. Filtered lookups
+        // rotate on their own counter so they do not skew ordinary balancing.
+        let idx = if excluded.is_some() {
+            self.next_filtered_index(service_name, &candidates)
+        } else {
+            let len = candidates.len();
+            let service_key = service_name.to_owned();
+            let mut counter = self.rr_counters.entry(service_key).or_insert(0);
+            let idx = *counter % len;
+            *counter = (*counter + 1) % len;
+            idx
+        };
 
         let inst = candidates.swap_remove(idx);
         let endpoint = inst.grpc_services.get(service_name)?.clone();
@@ -1059,17 +1501,78 @@ impl GearManager {
         Some((gear, inst, endpoint))
     }
 
+    /// Advance the filtered rotation of `service_name` over `candidates`, which
+    /// must not be empty.
+    ///
+    /// The counter is touched only while holding the entry of a record that
+    /// still advertises the service. Removing that record waits for the guard
+    /// and then releases the counter, so a lookup racing with the removal of
+    /// the last advertiser cannot leave a counter behind.
+    fn next_filtered_index(&self, service_name: &str, candidates: &[Arc<GearInstance>]) -> usize {
+        let advertiser = candidates.iter().find_map(|candidate| {
+            self.inner.get(&candidate.gear).filter(|records| {
+                records.iter().any(|inst| {
+                    inst.instance_id == candidate.instance_id
+                        && inst.grpc_services.contains_key(service_name)
+                })
+            })
+        });
+        if advertiser.is_none() {
+            return 0;
+        }
+        let mut counter = self
+            .rr_counters
+            .entry(format!("grpc-excluding:{service_name}"))
+            .or_insert(0);
+        let idx = *counter % candidates.len();
+        *counter = (idx + 1) % candidates.len();
+        idx
+    }
+
     /// Resolve a REST endpoint for a gear using round-robin over instances that
     /// expose one, preferring healthy/ready instances.
     #[must_use]
     pub fn pick_rest_endpoint_round_robin(&self, gear: &str) -> Option<Endpoint> {
+        self.pick_rest_route_round_robin(gear)
+            .map(|(_, endpoint)| endpoint)
+    }
+
+    /// Resolve REST routing together with the selected record's lease cutoff.
+    #[must_use]
+    pub fn pick_rest_route_round_robin(&self, gear: &str) -> Option<(Arc<GearInstance>, Endpoint)> {
+        self.select_rest_route(gear, None)
+    }
+
+    /// Pick a serving REST route of a gear at an address that is not in
+    /// `excluded`. Never falls back to a non-serving instance.
+    #[must_use]
+    pub fn pick_rest_route_excluding(
+        &self,
+        gear: &str,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Arc<GearInstance>, Endpoint)> {
+        self.select_rest_route(gear, Some(excluded))
+    }
+
+    fn select_rest_route(
+        &self,
+        gear: &str,
+        excluded: Option<&EndpointExclusions>,
+    ) -> Option<(Arc<GearInstance>, Endpoint)> {
+        if !self.directory_clock_is_usable() {
+            return None;
+        }
         let instances_entry = self.inner.get(gear)?;
         let instances = instances_entry.value();
 
         // Only instances that actually expose a REST endpoint are candidates.
         let with_rest: Vec<_> = instances
             .iter()
-            .filter(|inst| inst.rest_endpoint.is_some())
+            .filter(|inst| {
+                inst.rest_endpoint
+                    .as_ref()
+                    .is_some_and(|endpoint| Self::allowed(endpoint, excluded))
+            })
             .cloned()
             .collect();
 
@@ -1077,20 +1580,23 @@ impl GearManager {
             return None;
         }
 
-        let candidates = Self::prefer_serving(with_rest, gear);
+        let candidates = Self::eligible(with_rest, gear, excluded);
         if candidates.is_empty() {
             return None;
         }
 
         let len = candidates.len();
-        let rr_key = format!("rest:{gear}");
+        let rr_key = if excluded.is_some() {
+            format!("rest-excluding:{gear}")
+        } else {
+            format!("rest:{gear}")
+        };
         let mut counter = self.rr_counters.entry(rr_key).or_insert(0);
         let idx = *counter % len;
         *counter = (*counter + 1) % len;
 
-        candidates
-            .get(idx)
-            .and_then(|inst| inst.rest_endpoint.clone())
+        let inst = candidates.get(idx)?;
+        Some((Arc::clone(inst), inst.rest_endpoint.clone()?))
     }
 
     /// Return a gear that currently advertises the gRPC service `service_name`,
@@ -1124,9 +1630,54 @@ impl Default for GearManager {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "gear_manager_exclusions_tests.rs"]
+mod exclusions_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn expired_projection_stays_hidden_when_clock_trust_returns_before_resync() {
+        let manager =
+            GearManager::new().with_lease_policy(Duration::from_secs(30), Duration::from_secs(30));
+        let trusted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock = Arc::clone(&trusted);
+        manager.set_directory_clock_check(Arc::new(move || {
+            clock.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+
+        let id = Uuid::now_v7();
+        let instance = Arc::new(
+            GearInstance::new("worker", id)
+                .with_rest_endpoint(Endpoint::http("worker", 8080))
+                .with_grpc_service("worker.Svc", Endpoint::http("worker", 8081)),
+        );
+        manager
+            .upsert_record(
+                instance,
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(40))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(manager.all_instances().is_empty());
+
+        // Simulate the incorrect future monotonic projection that a backwards
+        // wall-clock step would have produced under the old storage model.
+        let record = Arc::clone(&manager.inner.get("worker").unwrap()[0]);
+        record.inner.write().lease_expires_at = Instant::now() + Duration::from_secs(90);
+        trusted.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(manager.all_instances().is_empty());
+        assert!(manager.instances_of("worker").is_empty());
+        assert!(manager.pick_instance_round_robin("worker").is_none());
+        assert!(manager.pick_rest_endpoint_round_robin("worker").is_none());
+        assert!(manager.pick_service_round_robin("worker.Svc").is_none());
+        assert!(record.route_cutoff() <= Instant::now());
+    }
 
     #[test]
     fn test_register_and_retrieve_instances() {
@@ -1194,11 +1745,13 @@ mod tests {
             .unwrap();
         mgr_b.upsert_record(record, lease_in(60)).unwrap();
 
-        expire_lease(
-            &mgr_a.all_instances()[0],
-            Duration::from_secs(10),
-            Duration::ZERO,
-        );
+        let stored_a = Arc::clone(&mgr_a.inner.get("shared").unwrap()[0]);
+        {
+            let mut state = stored_a.inner.write();
+            state.absolute_lease_expires_at =
+                SystemTime::now().checked_sub(Duration::from_secs(10));
+            state.grace = Duration::ZERO;
+        }
 
         assert_eq!(state_of(&mgr_a, "shared"), None);
         assert_eq!(state_of(&mgr_b, "shared"), Some(InstanceState::Healthy));

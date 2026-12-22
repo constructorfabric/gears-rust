@@ -13,10 +13,14 @@
 //! It also provides [`map_tonic_status`], which classifies a `tonic::Status`
 //! into the `TransportError` taxonomy used by the rest of the contract runtime,
 //! and the channel generated clients send through: [`GrpcChannel`], a tonic
-//! channel behind the client's circuit breaker (see
-//! [`crate::runtime::breaker`]).
+//! channel behind the attempt deadline ([`DeadlineChannel`]) and the client's
+//! circuit breaker (see [`crate::runtime::breaker`]). A unary call and a
+//! stream open are bounded with [`BoundedCall`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tonic::Code;
@@ -83,17 +87,21 @@ pub fn map_tonic_status(status: &Status) -> TransportError {
 }
 
 /// [`map_tonic_status`] for a unary call or a stream open made with the
-/// per-call `timeout` ([`ClientConfig::timeout`]): a deadline that fired in the
-/// channel becomes [`TransportError::Timeout`] with that value, as on the REST
-/// path, instead of tonic's `CANCELLED "Timeout expired"`. The channel timeout
-/// ends at the response headers, so stream items never carry it.
+/// per-attempt `timeout` ([`ClientConfig::timeout`]): a deadline that fired in
+/// the channel ([`DeadlineChannel`], or tonic's own endpoint timeout) becomes
+/// [`TransportError::Timeout`] with that value, as on the REST path, instead
+/// of an `UNKNOWN` or `CANCELLED` status. The channel deadline ends at the
+/// response headers, so stream items never carry it.
 ///
 /// [`ClientConfig::timeout`]: crate::runtime::config::ClientConfig::timeout
 #[must_use]
 pub fn map_call_status(status: &Status, timeout: Duration) -> TransportError {
     let mut cur = std::error::Error::source(status);
     while let Some(err) = cur {
-        if err.downcast_ref::<tonic::TimeoutExpired>().is_some() {
+        if err.downcast_ref::<AttemptTimedOut>().is_some()
+            || err.downcast_ref::<ExpiredBeforeSend>().is_some()
+            || err.downcast_ref::<tonic::TimeoutExpired>().is_some()
+        {
             return TransportError::Timeout(timeout);
         }
         cur = err.source();
@@ -104,7 +112,8 @@ pub fn map_call_status(status: &Status, timeout: Duration) -> TransportError {
 /// What a gRPC attempt says about the backend: a channel error (connect,
 /// reset, deadline) is a failure, and so is a trailers-only `UNAVAILABLE` or
 /// `DEADLINE_EXCEEDED` that carries no canonical Problem. Everything else,
-/// including a Problem, is an answer. Requests marked
+/// including a Problem, is an answer. A request that [`DeadlineChannel`] did
+/// not send, because its deadline had passed, says nothing. Requests marked
 /// [`SkipCircuitBreaker`](crate::runtime::breaker::SkipCircuitBreaker) bypass
 /// the breaker.
 ///
@@ -113,16 +122,18 @@ pub fn map_call_status(status: &Status, timeout: Duration) -> TransportError {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrpcEndpointFailure;
 
-impl<B, E> toolkit_resilience::circuit_breaker::Classify<http::Response<B>, E>
+impl<B> toolkit_resilience::circuit_breaker::Classify<http::Response<B>, BoxError>
     for GrpcEndpointFailure
 {
     fn classify(
         &self,
-        result: &Result<http::Response<B>, E>,
+        result: &Result<http::Response<B>, BoxError>,
     ) -> toolkit_resilience::circuit_breaker::Outcome {
         use toolkit_resilience::circuit_breaker::Outcome;
-        let Ok(resp) = result else {
-            return Outcome::Failure;
+        let resp = match result {
+            Ok(resp) => resp,
+            Err(err) if err.is::<ExpiredBeforeSend>() => return Outcome::Ignore,
+            Err(_) => return Outcome::Failure,
         };
         let headers = resp.headers();
         let gone = headers
@@ -149,14 +160,15 @@ impl<B> toolkit_resilience::circuit_breaker::Bypass<http::Request<B>> for GrpcEn
 }
 
 /// The transport of a generated gRPC client: a tonic channel behind the
-/// client's circuit breaker.
+/// attempt deadline and the client's circuit breaker.
 pub type GrpcChannel = toolkit_resilience::circuit_breaker::CircuitBreakerService<
-    tonic::transport::Channel,
+    DeadlineChannel,
     GrpcEndpointFailure,
 >;
 
-/// Put `channel` behind `config`'s circuit breaker. A config without one gets
-/// a breaker that lets everything through.
+/// Put `channel` behind the per-attempt deadline (`config.timeout`) and
+/// `config`'s circuit breaker. A config without a breaker gets one that lets
+/// everything through.
 #[must_use]
 pub fn guard_channel(
     channel: tonic::transport::Channel,
@@ -173,7 +185,122 @@ pub fn guard_channel(
     if let Some(hook) = &config.on_endpoint_failure {
         layer = layer.on_failure(Arc::clone(&hook.0));
     }
-    layer.layer(channel)
+    layer.layer(DeadlineChannel {
+        inner: channel,
+        timeout: config.timeout,
+    })
+}
+
+/// A channel deadline fired: the response headers did not arrive within the
+/// attempt's `timeout`. [`map_call_status`] turns it into
+/// [`TransportError::Timeout`].
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("gRPC attempt timed out after {0:?} waiting for the response headers")]
+pub struct AttemptTimedOut(Duration);
+
+/// The attempt's deadline had passed when the channel became ready, so the
+/// request was not sent.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("gRPC attempt timed out waiting for the channel; the request was not sent")]
+struct ExpiredBeforeSend;
+
+/// When the attempt that sends a request must be over. [`BoundedCall`] puts it
+/// on the request and [`DeadlineChannel`] reads it.
+#[derive(Debug, Clone, Copy)]
+struct AttemptDeadline(tokio::time::Instant);
+
+/// A tonic channel whose calls fail with [`AttemptTimedOut`] when the response
+/// headers do not arrive before the attempt's deadline.
+///
+/// It sits under the circuit breaker, so a timed-out attempt reaches the
+/// breaker as an error and is counted. The deadline comes from the request's
+/// [`BoundedCall`], so the wait for channel readiness, the channel's queue and
+/// a connect count against it (the connect is limited to 10 s only on a
+/// channel from [`lazy_channel`] or [`connect_channel`]); a request without
+/// one gets `timeout` from here. A request whose deadline passed while it
+/// waited for readiness is not sent, and the breaker does not count it. tonic's
+/// own endpoint timeout, where set, starts later and is only a backstop. The
+/// timer stops at the response headers.
+#[derive(Debug, Clone)]
+pub struct DeadlineChannel {
+    inner: tonic::transport::Channel,
+    timeout: Duration,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl tower::Service<http::Request<tonic::body::Body>> for DeadlineChannel {
+    type Response = http::Response<tonic::body::Body>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+        let timeout = self.timeout;
+        let deadline = req
+            .extensions()
+            .get::<AttemptDeadline>()
+            .map_or_else(|| tokio::time::Instant::now() + timeout, |d| d.0);
+        if deadline <= tokio::time::Instant::now() {
+            return Box::pin(std::future::ready(Err(ExpiredBeforeSend.into())));
+        }
+        let call = self.inner.call(req);
+        Box::pin(async move {
+            match tokio::time::timeout_at(deadline, call).await {
+                Ok(result) => result.map_err(Into::into),
+                Err(_) => Err(Box::new(AttemptTimedOut(timeout)) as BoxError),
+            }
+        })
+    }
+}
+
+/// Slack the outer timer of [`BoundedCall`] gives the channel deadline, so a
+/// header stall is reported by the channel, under the circuit breaker, first.
+const CALL_DEADLINE_GRACE: Duration = Duration::from_millis(50);
+
+/// The deadline of one attempt of a generated gRPC client: a whole unary call,
+/// or the open of a server stream.
+///
+/// Both have one deadline, `timeout` after [`begin`](Self::begin), and it
+/// includes the wait for channel readiness. [`DeadlineChannel`] applies it to
+/// a request that entered the channel, up to the response headers, where the
+/// breaker counts it. [`run`](Self::run) applies it, with a 50 ms grace, to
+/// what the channel does not see: the readiness wait before the request enters,
+/// and the message and trailers of a unary call after the headers. A stream
+/// open is over at the headers, so its items are never bounded.
+#[derive(Debug)]
+pub struct BoundedCall {
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+}
+
+impl BoundedCall {
+    /// Start an attempt of at most `timeout` for `request`.
+    pub fn begin<T>(request: &mut tonic::Request<T>, timeout: Duration) -> Self {
+        let deadline = tokio::time::Instant::now() + timeout;
+        request.extensions_mut().insert(AttemptDeadline(deadline));
+        Self { deadline, timeout }
+    }
+
+    /// Run the call. A status maps through [`map_call_status`]; a call still
+    /// running after the deadline (no channel readiness, or a stall after the
+    /// headers) fails with [`TransportError::Timeout`].
+    ///
+    /// # Errors
+    /// [`TransportError`] for a failed call or an expired deadline.
+    pub async fn run<F, R>(self, call: F) -> Result<R, TransportError>
+    where
+        F: Future<Output = Result<R, Status>>,
+    {
+        match tokio::time::timeout_at(self.deadline + CALL_DEADLINE_GRACE, call).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(status)) => Err(map_call_status(&status, self.timeout)),
+            Err(_) => Err(TransportError::Timeout(self.timeout)),
+        }
+    }
 }
 
 /// Connect timeout of the channels [`lazy_channel`] builds.
@@ -182,11 +309,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A channel to `config.base_url` that connects on first use and reconnects
 /// by itself after the connection drops.
 ///
-/// Applies `config.timeout` per call (enforced in the channel; not sent to the
-/// server as `grpc-timeout`), a connect timeout, and HTTP/2 keepalive so a
-/// dead peer is noticed while idle. An `https` endpoint connects over TLS
-/// ([`tls_connector`]); `http`, `unix:` and named-pipe endpoints use tonic's
-/// own connector. Needs no network to build.
+/// Applies `config.timeout` per call (enforced in the channel up to the
+/// response headers; not sent to the server as `grpc-timeout`), a connect
+/// timeout, and HTTP/2 keepalive so a dead peer is noticed while idle. The
+/// generated client adds [`DeadlineChannel`] and [`BoundedCall`] on top.
+/// An `https` endpoint connects over TLS ([`tls_connector`]); `http`, `unix:`
+/// and named-pipe endpoints use tonic's own connector. Needs no network to
+/// build.
 ///
 /// # Errors
 /// [`TransportError::Network`] when [`check_tls`] refuses the endpoint, when
@@ -350,7 +479,7 @@ mod tests {
             resp.headers_mut()
                 .insert(*k, http::HeaderValue::from_static(v));
         }
-        Classify::<http::Response<()>, Status>::classify(&GrpcEndpointFailure, &Ok(resp))
+        Classify::<http::Response<()>, BoxError>::classify(&GrpcEndpointFailure, &Ok(resp))
     }
 
     #[test]
@@ -382,7 +511,7 @@ mod tests {
             resp.headers_mut()
                 .insert("grpc-status", http::HeaderValue::from_str(code).unwrap());
             assert_eq!(
-                Classify::<http::Response<()>, Status>::classify(&GrpcEndpointFailure, &Ok(resp)),
+                Classify::<http::Response<()>, BoxError>::classify(&GrpcEndpointFailure, &Ok(resp)),
                 Outcome::Success,
                 "grpc-status {code}"
             );
@@ -433,8 +562,44 @@ mod tests {
 
     #[test]
     fn a_channel_error_is_an_endpoint_failure() {
-        let err: Result<http::Response<()>, Status> = Err(Status::unavailable("refused"));
+        let err: Result<http::Response<()>, BoxError> = Err(Status::unavailable("refused").into());
         assert_eq!(GrpcEndpointFailure.classify(&err), Outcome::Failure);
+    }
+
+    /// Readiness can arrive in the grace between the deadline and the outer
+    /// timer of [`BoundedCall`].
+    #[tokio::test]
+    async fn a_request_past_its_deadline_is_not_sent_and_not_counted() {
+        use crate::runtime::config::ClientConfig;
+        use toolkit_resilience::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, State};
+        use tower::{Service, ServiceExt};
+
+        let breaker = Arc::new(
+            CircuitBreaker::new(CircuitBreakerConfig::default().with_consecutive_failures(1))
+                .unwrap(),
+        );
+        // Explicit, because a FIPS build requires TLS by default.
+        let config = ClientConfig::new("http://127.0.0.1:1")
+            .with_require_tls(false)
+            .with_circuit_breaker(Arc::clone(&breaker));
+        let mut channel = guard_channel(lazy_channel(&config).unwrap(), &config);
+        let mut request = http::Request::new(tonic::body::Body::empty());
+        request
+            .extensions_mut()
+            .insert(AttemptDeadline(tokio::time::Instant::now()));
+
+        let err = channel
+            .ready()
+            .await
+            .unwrap()
+            .call(request)
+            .await
+            .unwrap_err();
+
+        let status = Status::from_error(err);
+        let err = map_call_status(&status, config.timeout);
+        assert!(matches!(err, TransportError::Timeout(_)), "{err:?}");
+        assert_eq!(breaker.state(), State::Closed);
     }
 
     #[test]

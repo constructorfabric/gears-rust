@@ -10,7 +10,10 @@ use toolkit::{
     context::GearCtx,
     contracts::{Gear, SystemCapability},
     lifecycle::ReadySignal,
-    runtime::{GearInstallers, GrpcInstallerData, GrpcInstallerStore, PresenceManager},
+    runtime::{
+        DependencyChecker, GearInstallers, GrpcInstallerData, GrpcInstallerStore, PresenceManager,
+        ReportedStateSource,
+    },
 };
 
 use crate::dynamic_routes::DynamicRoutes;
@@ -298,6 +301,8 @@ pub struct GrpcHub {
     /// Gears whose services are served: the initial batch and every late one
     /// installed since; deregistered together on shutdown.
     pub(crate) installed: parking_lot::Mutex<Vec<GearRecord>>,
+    pub(crate) fallback_presence: OnceLock<Arc<PresenceManager>>,
+    pub(crate) fallback_presence_cancel: CancellationToken,
     /// Server TLS of the TCP listener, set once during init from
     /// [`GrpcHubConfig::tls`].
     pub(crate) server_tls: OnceLock<Arc<crate::tls::ServerTls>>,
@@ -349,6 +354,8 @@ impl Default for GrpcHub {
             first_pass_timeout: std::time::Duration::from_secs(5),
             attempt_timeout: std::time::Duration::from_secs(5),
             installed: parking_lot::Mutex::new(Vec::new()),
+            fallback_presence: OnceLock::new(),
+            fallback_presence_cancel: CancellationToken::new(),
             server_tls: OnceLock::new(),
             handshake_timeout: toolkit::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
         }
@@ -884,7 +891,7 @@ impl GrpcHub {
     /// Deregister every installed gear from Directory on shutdown.
     async fn deregister_gears(&self) -> anyhow::Result<()> {
         let gears = self.installed.lock().clone();
-        let Some(directory) = self.resolve_directory_client() else {
+        let Some(presence) = self.resolve_presence_manager() else {
             return Ok(());
         };
 
@@ -894,17 +901,8 @@ impl GrpcHub {
             )
         })?;
 
-        let presence = self.resolve_presence_manager();
         for gear_data in &gears {
-            // Stop the presence manager renewing this record before removing it,
-            // so its renewal loop cannot re-register it after deregistration.
-            if let Some(pm) = &presence {
-                pm.untrack(&gear_data.gear_name, instance_id);
-            }
-            if let Err(e) = directory
-                .deregister_instance(&gear_data.gear_name, instance_id)
-                .await
-            {
+            if let Err(e) = presence.deregister(&gear_data.gear_name, instance_id).await {
                 tracing::warn!(
                     gear =  %gear_data.gear_name,
                     error = %e,
@@ -927,6 +925,7 @@ impl GrpcHub {
         cancel: CancellationToken,
         ready: ReadySignal,
     ) -> anyhow::Result<()> {
+        let _fallback_lifetime = self.fallback_presence_cancel.clone().drop_guard();
         Self::validate_unique_services(&[], &data.gears)?;
 
         let Some(routes) = Self::build_routes_from_gears(&data.gears)
@@ -975,6 +974,7 @@ impl GrpcHub {
             }
         };
 
+        self.fallback_presence_cancel.cancel();
         self.deregister_gears().await?;
         serve_result
     }
@@ -1300,9 +1300,20 @@ impl GrpcHub {
         };
 
         let mut next = 0;
+        let presence = self.resolve_presence_manager().unwrap_or_else(|| {
+            Arc::clone(self.fallback_presence.get_or_init(|| {
+                let presence = PresenceManager::new(
+                    directory,
+                    ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
+                    std::time::Duration::from_secs(5),
+                );
+                tokio::spawn(Arc::clone(&presence).run(self.fallback_presence_cancel.clone()));
+                presence
+            }))
+        });
         while let Some(gear_data) = pending.get(next) {
             if self
-                .register_one(directory.as_ref(), gear_data, instance_id, endpoint)
+                .register_one(&presence, gear_data, instance_id, endpoint)
                 .await
             {
                 pending.remove(next);
@@ -1312,34 +1323,25 @@ impl GrpcHub {
         }
     }
 
-    /// Resolve the per-process presence manager, if the host has published one.
-    /// Registration goes through it so it owns the record's lease renewal;
-    /// absent one (e.g. unit tests), fall back to registering
-    /// directly against the directory.
     fn resolve_presence_manager(&self) -> Option<Arc<PresenceManager>> {
-        self.client_hub
-            .get()
-            .and_then(|hub| hub.get::<PresenceManager>().ok())
+        self.fallback_presence.get().cloned().or_else(|| {
+            self.client_hub
+                .get()
+                .and_then(|hub| hub.get::<PresenceManager>().ok())
+        })
     }
 
     /// Register one gear's gRPC services, bounded by `attempt_timeout`.
-    /// Returns whether the gear is settled: accepted, or refused for good.
+    /// Returns whether the gear is settled: accepted or permanently refused.
     async fn register_one(
         &self,
-        directory: &dyn DirectoryClient,
+        presence: &PresenceManager,
         gear_data: &GearRecord,
         instance_id: &str,
         endpoint: &str,
     ) -> bool {
         let info = Self::registration_info(gear_data, instance_id, endpoint);
-        // Prefer the presence manager so it tracks and renews this record; only
-        // fall back to a bare directory register when no manager is published.
-        let register = async {
-            match self.resolve_presence_manager() {
-                Some(pm) => pm.register(info).await,
-                None => directory.register_instance(info).await,
-            }
-        };
+        let register = presence.register(info);
         let outcome = tokio::time::timeout(self.attempt_timeout, register)
             .await
             .ok();
@@ -1433,9 +1435,11 @@ impl Retry {
 /// gear currently advertises -- may clear.
 fn is_permanent_rejection(error: &anyhow::Error) -> bool {
     use cf_system_sdks::directory::{
-        DirectoryInvalidArgument, DirectoryPermissionDenied, DirectoryServiceNameConflict,
+        DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryPermissionDenied,
+        DirectoryServiceNameConflict,
     };
     error.is::<DirectoryInvalidArgument>()
+        || error.is::<DirectoryLeaseConflict>()
         || error.is::<DirectoryPermissionDenied>()
         || error
             .downcast_ref::<DirectoryServiceNameConflict>()
@@ -1943,11 +1947,12 @@ mod tests {
         async fn list_all_instances(&self) -> anyhow::Result<Vec<toolkit::ServiceInstanceInfo>> {
             Ok(self.records.lock().clone())
         }
-        async fn register_instance(
+        async fn register_with_lease(
             &self,
             info: toolkit::RegisterInstanceInfo,
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<toolkit::directory::RegisterAck> {
             use std::sync::atomic::Ordering;
+            let session_id = info.session_id;
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.sent.lock().push(info.clone());
             if self.hang.load(Ordering::SeqCst) {
@@ -1985,13 +1990,31 @@ mod tests {
                     .with_rest_endpoint(rest)
                     .with_grpc_services(grpc),
             );
-            Ok(())
+            Ok(toolkit::directory::RegisterAck {
+                lease: toolkit::directory::RegistrationLease {
+                    session_id,
+                    generation: 1,
+                    lease_id: session_id,
+                },
+                lease_ttl: None,
+            })
         }
-        async fn deregister_instance(&self, gear: &str, _i: &str) -> anyhow::Result<()> {
+        async fn deregister_instance(
+            &self,
+            gear: &str,
+            _i: &str,
+            _lease: toolkit::directory::RegistrationLease,
+        ) -> anyhow::Result<()> {
             self.deregistered.lock().push(gear.to_owned());
             Ok(())
         }
-        async fn send_heartbeat(&self, _g: &str, _i: &str) -> anyhow::Result<()> {
+        async fn heartbeat(
+            &self,
+            _g: &str,
+            _i: &str,
+            _lease: toolkit::directory::RegistrationLease,
+            _reported: Option<toolkit::directory::ReportedState>,
+        ) -> anyhow::Result<()> {
             Ok(())
         }
     }
@@ -2798,17 +2821,35 @@ mod tests {
             async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
                 Ok(vec![])
             }
-            async fn register_instance(&self, _info: RegisterInstanceInfo) -> anyhow::Result<()> {
-                Ok(())
+            async fn register_with_lease(
+                &self,
+                info: RegisterInstanceInfo,
+            ) -> anyhow::Result<toolkit::directory::RegisterAck> {
+                let session_id = info.session_id;
+                Ok(toolkit::directory::RegisterAck {
+                    lease: toolkit::directory::RegistrationLease {
+                        session_id,
+                        generation: 1,
+                        lease_id: session_id,
+                    },
+                    lease_ttl: None,
+                })
             }
             async fn deregister_instance(
                 &self,
                 _gear: &str,
                 _instance_id: &str,
+                _lease: toolkit::directory::RegistrationLease,
             ) -> anyhow::Result<()> {
                 Ok(())
             }
-            async fn send_heartbeat(&self, _gear: &str, _instance_id: &str) -> anyhow::Result<()> {
+            async fn heartbeat(
+                &self,
+                _gear: &str,
+                _instance_id: &str,
+                _lease: toolkit::directory::RegistrationLease,
+                _reported: Option<toolkit::directory::ReportedState>,
+            ) -> anyhow::Result<()> {
                 Ok(())
             }
         }

@@ -659,6 +659,11 @@ fn build_response_schema(schema: Option<&operation_builder::ResponseSchema>) -> 
                     .build(),
             ))
         }
+        Some(operation_builder::ResponseSchema::Null) => RefOr::T(Schema::Object(
+            ObjectBuilder::new()
+                .schema_type(SchemaType::Type(utoipa::openapi::schema::Type::Null))
+                .build(),
+        )),
         None => RefOr::T(Schema::Object(ObjectBuilder::new().build())),
     }
 }
@@ -768,6 +773,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         }
     }
 
@@ -944,6 +950,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1111,6 +1118,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1173,6 +1181,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1254,6 +1263,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         spec.vendor_extensions.x_odata_filter = Some(filter);
         spec.vendor_extensions.x_odata_orderby = Some(order_by);
@@ -1310,6 +1320,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         registry.register_operation(&spec);
         spec.method = Method::GET;
@@ -1364,6 +1375,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         // A second, internal operation must NOT carry the extension.
         let mut internal = public.clone();
@@ -1421,6 +1433,7 @@ mod tests {
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&platform);
@@ -1554,6 +1567,23 @@ mod tests {
         // The array itself is not a component.
         assert!(schema.get("$ref").is_none());
         assert!(doc["components"]["schemas"].get("Vec").is_none());
+    }
+
+    #[test]
+    fn null_response_emits_inline_null_type() {
+        let registry = OpenApiRegistryImpl::new();
+        registry.register_operation(&spec_with_response(
+            "/gear",
+            "reset_gear",
+            Some(ResponseSchema::Null),
+        ));
+
+        let doc = serde_json::to_value(registry.build_openapi(&test_info()).unwrap()).unwrap();
+
+        assert_eq!(
+            response_schema_json(&doc, "/gear"),
+            serde_json::json!({ "type": "null" })
+        );
     }
 
     #[test]

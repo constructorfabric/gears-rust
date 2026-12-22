@@ -39,6 +39,7 @@ fn op(method: Method, path: &str, throttling: Option<ThrottlingSpec>) -> Operati
         vendor_extensions: VendorExtensions::default(),
         license_requirement: None,
         request_timeout: RouteTimeout::Inherit,
+        max_request_body: None,
     }
 }
 

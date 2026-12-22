@@ -78,6 +78,7 @@ OAGW checks these values at startup and does not start if one is out of range:
 | `streaming_idle_timeout_secs` | 1 to 86400 | 300 |
 | `websocket_idle_timeout_secs` | 1 to 86400 | 300 |
 | `websocket_close_timeout_secs` | 1 to 86400 | 5 |
+| `websocket_rejection_body_limit_bytes` | 1 to 104857600: bytes of a refused WebSocket upgrade's body passed to the caller; a longer body is cut and marked (`X-OAGW-Body-Truncated: true`, SDK `BodyTruncated`) | 65536 |
 | `max_body_size_bytes` | 1 to 104857600 (100 MiB, the DESIGN hard limit) | 104857600 |
 | `request_retry_buffer_bytes` | 0 (off) to 16777216 (16 MiB): bytes of a streamed request body copied so the engine can resend it: a stale keep-alive connection or a graceful HTTP/2 `GOAWAY` (idempotent methods only), an HTTP/2 `REFUSED_STREAM` or the `HTTP_1_1_REQUIRED` fallback (any method); a longer body is not resendable | 1048576 |
 | `token_cache_capacity` | at least 1 | 10000 |

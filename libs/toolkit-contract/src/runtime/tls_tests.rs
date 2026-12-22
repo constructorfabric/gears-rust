@@ -319,6 +319,37 @@ fn mesh_drops_the_require_tls_default() {
     assert!(!t.apply_to("http://orders:8080").require_tls);
 }
 
+/// A client that requires TLS by default (the `AuthN` REST client) accepts
+/// plaintext only for an explicit `require_tls: false`. An unset key is not an
+/// opt-out in any mode, with or without process settings.
+#[test]
+fn only_an_explicit_false_opts_out_of_a_stricter_tls_default() {
+    drop(toolkit_security::tls::configured_provider().install_default());
+    let mode = |mode| Some(ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap());
+    let url = "http://authn:8080";
+    for ctx in [
+        None,
+        mode(BetweenProcesses::None),
+        mode(BetweenProcesses::Mesh),
+        mode(BetweenProcesses::Native),
+    ] {
+        let native = ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.mode() == BetweenProcesses::Native);
+        for explicit in [None, Some(true), Some(false)] {
+            let case = format!("{ctx:?}, require_tls {explicit:?}");
+            let t = tuning(None, explicit).with_client_tls(ctx.clone());
+            let cfg = t.apply_to(url);
+            assert_eq!(cfg.require_tls, t.effective_require_tls(), "{case}");
+            assert_eq!(
+                cfg.with_tls_required_by_default().require_tls,
+                native || explicit != Some(false),
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn none_keeps_the_build_default() {
     drop(toolkit_security::tls::configured_provider().install_default());

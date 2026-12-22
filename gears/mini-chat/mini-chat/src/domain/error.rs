@@ -61,6 +61,13 @@ pub enum DomainError {
     #[error("Authorization service unavailable")]
     AuthzUnavailable,
 
+    /// A platform dependency mini-chat needs to answer is temporarily
+    /// unreachable: the model policy plugin's discovery hit a types-registry
+    /// outage, ran out of its budget, or found the plugin not bound yet.
+    /// Reported as a retryable 503; `message` is only logged.
+    #[error("Dependency unavailable: {message}")]
+    DependencyUnavailable { message: String },
+
     #[error("Message not found: {id}")]
     MessageNotFound { id: Uuid },
 

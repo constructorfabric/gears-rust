@@ -395,7 +395,7 @@ impl ClientTuning {
             });
         }
         cfg = cfg
-            .with_require_tls(self.effective_require_tls())
+            .with_resolved_require_tls(self.effective_require_tls(), self.require_tls)
             .with_local_plaintext(self.allows_local_plaintext());
         let bundle = match &self.client_tls {
             Some(tls) => tls.resolve(self.tls_bundle_name()),
