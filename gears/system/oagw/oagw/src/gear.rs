@@ -439,6 +439,7 @@ impl Gear for OutboundApiGatewayGear {
         .with_allow_http_upstream(cfg.allow_http_upstream)
         .with_websocket_idle_timeout(Duration::from_secs(cfg.websocket_idle_timeout_secs))
         .with_websocket_close_timeout(Duration::from_secs(cfg.websocket_close_timeout_secs))
+        .with_websocket_rejection_body_limit(cfg.websocket_rejection_body_limit_bytes)
         .with_streaming_idle_timeout(Duration::from_secs(cfg.streaming_idle_timeout_secs))
         // The REST surface serves before the start phase: a stream opened in
         // that window must end at shutdown too.
