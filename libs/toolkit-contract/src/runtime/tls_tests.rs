@@ -197,11 +197,11 @@ fn local_exemption_never_relaxes_an_independent_requirement() {
         let ctx = context(&f, mode, Some("internal"));
         for explicit in [None, Some(true), Some(false)] {
             let case = format!("{mode:?}, require_tls {explicit:?}, fips {fips}");
+            // `mesh` ignores the build default.
+            let required = explicit.unwrap_or(fips && mode != BetweenProcesses::Mesh);
             let expected = match mode {
-                BetweenProcesses::Native if explicit.unwrap_or(fips) => TlsRequirement::Required,
+                _ if required => TlsRequirement::Required,
                 BetweenProcesses::Native => TlsRequirement::RequiredExceptLocal,
-                BetweenProcesses::Mesh if explicit.unwrap_or(false) => TlsRequirement::Required,
-                BetweenProcesses::None if explicit.unwrap_or(fips) => TlsRequirement::Required,
                 BetweenProcesses::Mesh | BetweenProcesses::None => TlsRequirement::Optional,
             };
             assert_eq!(ctx.requirement(explicit), expected, "{case}");
@@ -247,7 +247,7 @@ fn local_exemption_never_relaxes_an_independent_requirement() {
             }
         }
         if mode == BetweenProcesses::Native {
-            let transport = native_transport(ctx.requirement(None));
+            let transport = native_transport(&ctx.requirement(None));
             let want = if fips {
                 toolkit_http::TransportSecurity::TlsOnly
             } else {
