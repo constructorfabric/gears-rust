@@ -12,6 +12,22 @@ use dashmap::DashMap;
 use figment::Figment;
 use std::path::{Path, PathBuf};
 
+/// Describe a config error without the offending value. serde quotes it
+/// (`invalid type: string "postgres://user:pw@host", expected ...`), and in a
+/// database section it may be a DSN or a password.
+fn describe_config_error(err: &serde_json::Error) -> String {
+    let message = err.to_string();
+    for kind in ["invalid type", "invalid value"] {
+        if message.starts_with(kind) {
+            return match message.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}, expected {expected}"),
+                None => kind.to_owned(),
+            };
+        }
+    }
+    message
+}
+
 /// Central database manager that handles per-gear database connections.
 pub struct DbManager {
     /// Global database configuration loaded from Figment
@@ -41,7 +57,7 @@ impl DbManager {
                 Ok(cfg) => Some(cfg),
                 Err(e) => {
                     tracing::warn!(
-                        error = %e,
+                        error = %describe_config_error(&e),
                         "Global 'database' key is present but failed to deserialize; ignoring"
                     );
                     None
@@ -110,7 +126,7 @@ impl DbManager {
             Err(e) => {
                 tracing::warn!(
                     gear =  %gear,
-                    error = %e,
+                    error = %describe_config_error(&e),
                     "Gear 'database' key is present but failed to deserialize; ignoring"
                 );
                 return Ok(None);
@@ -265,7 +281,7 @@ impl DbManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{DbConnConfig, DbManager};
+    use super::{DbConnConfig, DbManager, GlobalDatabaseConfig, describe_config_error};
     use std::time::Duration;
 
     /// Direct coverage for the `lock_keepalive` merge branch. Exercised here rather than through
@@ -307,5 +323,18 @@ mod tests {
         let merged =
             DbManager::merge_server_into_gear(DbConnConfig::default(), DbConnConfig::default());
         assert!(merged.lock_keepalive.is_none());
+    }
+
+    #[test]
+    fn config_error_does_not_quote_the_value() {
+        for value in [
+            serde_json::json!("postgres://app:S3CRET, expected @db/app"),
+            serde_json::json!({ "servers": { "main": "postgres://app:S3CRET@db/app" } }),
+        ] {
+            let err = serde_json::from_value::<GlobalDatabaseConfig>(value).unwrap_err();
+            let described = describe_config_error(&err);
+            assert!(described.contains("expected"), "{described}");
+            assert!(!described.contains("S3CRET"), "{described}");
+        }
     }
 }

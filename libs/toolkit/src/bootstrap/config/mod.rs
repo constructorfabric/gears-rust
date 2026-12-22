@@ -768,14 +768,15 @@ pub fn resolve_password(password: Option<&str>) -> Result<Option<String>> {
 /// Note: `SQLite` DSNs have special formats that dsn crate doesn't recognize, so we skip validation for them.
 ///
 /// # Errors
-/// Returns an error if the DSN is invalid.
+/// Returns an error if the DSN is invalid. The error does not contain the DSN,
+/// which may hold a password.
 pub fn validate_dsn(dsn: &str) -> Result<()> {
     // Skip validation for SQLite DSNs as they use special syntax not recognized by dsn crate
     if dsn.starts_with("sqlite:") {
         return Ok(());
     }
 
-    let _parsed = dsn::parse(dsn).map_err(|e| anyhow::anyhow!("Invalid DSN '{dsn}': {e}"))?;
+    let _parsed = dsn::parse(dsn).map_err(|e| anyhow::anyhow!("Invalid DSN: {e}"))?;
 
     Ok(())
 }
@@ -824,7 +825,7 @@ fn resolve_sqlite_dsn(
             return Ok(format!("sqlite://{normalized_path}"));
         }
         return Err(anyhow::anyhow!(
-            "Invalid @file() syntax in SQLite DSN: {dsn}"
+            "Invalid @file() syntax in SQLite DSN of gear '{gear_name}'"
         ));
     }
 
@@ -1282,20 +1283,6 @@ fn finalize_server_dsn(builder: &DbConfigBuilder, gear_name: &str) -> Result<Str
     }
 }
 
-/// Redacts password from DSN for logging
-fn redact_dsn_for_logging(dsn: &str) -> Result<String> {
-    if dsn.contains('@') {
-        let parsed = Url::parse(dsn)?;
-        let mut log_url = parsed;
-        if log_url.password().is_some() {
-            log_url.set_password(Some("***")).ok();
-        }
-        Ok(log_url.to_string())
-    } else {
-        Ok(dsn.to_owned())
-    }
-}
-
 // ---- OoP Gear Configuration Support ----
 
 /// Environment variable name for passing rendered gear config to `OoP` gears.
@@ -1523,7 +1510,7 @@ pub fn build_final_db_for_gear(
     validate_dsn(&result_dsn)?;
 
     // Redact password for logging
-    let log_dsn = redact_dsn_for_logging(&result_dsn)?;
+    let log_dsn = toolkit_db::redact_credentials_in_dsn(Some(&result_dsn));
 
     tracing::info!(
         "Built final DB config for gear '{}': {}",
@@ -2957,6 +2944,24 @@ logging:
             redacted,
             "postgres://user:***REDACTED***@localhost:5432/mydb"
         );
+    }
+
+    #[test]
+    fn test_redact_dsn_password_in_query() {
+        let redacted =
+            redact_dsn_password("postgres://localhost/mydb?user=u&password=secretpass").unwrap();
+        assert_eq!(
+            redacted,
+            "postgres://localhost/mydb?user=u&password=***REDACTED***"
+        );
+    }
+
+    #[test]
+    fn test_dsn_errors_do_not_contain_the_password() {
+        let err = validate_dsn("user:secretpass@localhost:5432/mydb").unwrap_err();
+        assert!(!format!("{err:?}").contains("secretpass"), "{err:?}");
+        let err = redact_dsn_password("user:secretpass@localhost/mydb").unwrap_err();
+        assert!(!format!("{err:?}").contains("secretpass"), "{err:?}");
     }
 
     #[test]

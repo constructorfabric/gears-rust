@@ -6,7 +6,6 @@
 use super::{AppConfig, RuntimeKind, build_final_db_for_gear, parse_gear_config};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use url::Url;
 
 /// List all gear names present in the configuration.
 ///
@@ -184,21 +183,13 @@ pub fn render_effective_gears_config(app: &AppConfig) -> Result<serde_json::Valu
 
 /// Redacts password from a DSN for safe logging.
 ///
-/// Replaces the password portion with `***REDACTED***` while preserving the rest of the DSN.
+/// Replaces the password, in the userinfo or the query string, with `***REDACTED***` while preserving the rest of the DSN.
 ///
 /// # Errors
 /// Returns an error if DSN parsing fails.
 pub fn redact_dsn_password(dsn: &str) -> Result<String> {
-    if dsn.contains('@') {
-        let parsed = Url::parse(dsn)?;
-        let mut redacted_url = parsed;
-        if redacted_url.password().is_some() {
-            redacted_url.set_password(Some("***REDACTED***")).ok();
-        }
-        Ok(redacted_url.to_string())
-    } else {
-        Ok(dsn.to_owned())
-    }
+    toolkit_db::try_redact_dsn(dsn, "***REDACTED***")
+        .context("DSN is malformed, its password cannot be located")
 }
 
 /// Dump effective gears configuration as YAML string.

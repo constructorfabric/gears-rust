@@ -433,7 +433,7 @@ fn engine_from_dsn(dsn: &str) -> Result<DbEngineCfg> {
     } else if s.starts_with("sqlite:") || s.starts_with("sqlite://") {
         Ok(DbEngineCfg::Sqlite)
     } else {
-        Err(DbError::UnknownDsn(dsn.to_owned()))
+        Err(unknown_dsn(dsn))
     }
 }
 
@@ -780,9 +780,9 @@ fn parse_sqlite_path_from_dsn(dsn: &str) -> Result<std::path::PathBuf> {
 
         Ok(std::path::PathBuf::from(path_part))
     } else {
-        Err(DbError::InvalidParameter(format!(
-            "Invalid SQLite DSN: {dsn}"
-        )))
+        Err(DbError::InvalidParameter(
+            "Invalid SQLite DSN: expected it to start with 'sqlite:'".to_owned(),
+        ))
     }
 }
 
@@ -891,22 +891,93 @@ fn validate_config_consistency(cfg: &DbConnConfig) -> Result<()> {
 }
 
 /// Redact credentials from DSN for logging.
+///
+/// Masks the password in the userinfo part and in the query string
+/// (`?password=...`, which the Postgres driver accepts). A DSN whose credentials
+/// cannot be located reliably is replaced by `***` as a whole.
 #[must_use]
 pub fn redact_credentials_in_dsn(dsn: Option<&str>) -> String {
     match dsn {
-        Some(dsn) if dsn.contains('@') => {
-            if let Ok(mut parsed) = url::Url::parse(dsn) {
-                if parsed.password().is_some() {
-                    _ = parsed.set_password(Some("***"));
-                }
-                parsed.to_string()
-            } else {
-                "***".to_owned()
-            }
-        }
-        Some(dsn) => dsn.to_owned(),
+        Some(dsn) => try_redact_dsn(dsn, "***").unwrap_or_else(|| "***".to_owned()),
         None => "none".to_owned(),
     }
+}
+
+/// Replace every password in `dsn` with `mask`, or return `None` when the DSN is
+/// malformed in a way that leaves no reliable way to tell where a credential is.
+///
+/// Callers must not fall back to printing the original on `None`.
+#[must_use]
+pub fn try_redact_dsn(dsn: &str, mask: &str) -> Option<String> {
+    let masked = mask_secret_query_params(dsn, mask);
+
+    // SQLite has no userinfo, and its paths may hold '@' or not parse as a URL.
+    if masked.trim_start().starts_with("sqlite:") {
+        return Some(masked);
+    }
+
+    let mut parsed = url::Url::parse(&masked).ok()?;
+    if masked.contains('@') {
+        // An '@' without userinfo, or one left in the path or fragment, means an
+        // unescaped '/', '?' or '#' in the password moved the rest of it out of
+        // the authority; "app:pw@host" (no "//") has no authority at all.
+        let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+        let displaced =
+            parsed.path().contains('@') || parsed.fragment().is_some_and(|f| f.contains('@'));
+        if !has_userinfo || displaced {
+            return None;
+        }
+    }
+    if parsed.password().is_none() {
+        return Some(masked);
+    }
+    parsed.set_password(Some(mask)).ok()?;
+    Some(parsed.to_string())
+}
+
+/// Mask the values of password-like query parameters, leaving the rest of the
+/// text as it is. Works on text, so it does not need the DSN to parse.
+fn mask_secret_query_params(dsn: &str, mask: &str) -> String {
+    let Some((base, query)) = dsn.split_once('?') else {
+        return dsn.to_owned();
+    };
+    let query: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if is_secret_param(key) => format!("{key}={mask}"),
+            _ => pair.to_owned(),
+        })
+        .collect();
+    format!("{base}?{}", query.join("&"))
+}
+
+/// Whether a query parameter holds a secret. The key is percent-decoded first,
+/// as the drivers do.
+fn is_secret_param(raw_key: &str) -> bool {
+    const MARKERS: [&str; 6] = ["password", "passwd", "passphrase", "pwd", "secret", "token"];
+    url::form_urlencoded::parse(raw_key.as_bytes()).any(|(key, _)| {
+        let key = key.to_ascii_lowercase();
+        MARKERS.iter().any(|marker| key.contains(marker))
+    })
+}
+
+/// The error for a DSN of an unsupported scheme. It names the scheme only: the
+/// rest of the DSN may hold a password.
+pub(crate) fn unknown_dsn(dsn: &str) -> DbError {
+    let scheme = dsn
+        .trim_start()
+        .split_once("://")
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    DbError::UnknownDsn(scheme.map_or_else(
+        || "missing or malformed scheme".to_owned(),
+        |scheme| format!("unsupported scheme '{scheme}'"),
+    ))
 }
 
 #[cfg(test)]
@@ -1094,5 +1165,60 @@ mod tests {
         validate_config_consistency(&cfg).unwrap();
         let err = determine_engine(&cfg).unwrap_err();
         assert!(matches!(err, DbError::UnknownDsn(_)));
+        assert_eq!(err.to_string(), "Unknown DSN: unsupported scheme 'unknown'");
+    }
+
+    #[test]
+    fn unknown_dsn_error_has_no_credentials() {
+        for dsn in [
+            "Postgres://app:S3CRET@db:5432/app",
+            "app:S3CRET@db:5432/app",
+            "app:S3CRET://x@db/app",
+            "host=db password=S3CRET",
+        ] {
+            let err = engine_from_dsn(dsn).unwrap_err();
+            assert!(!format!("{err} {err:?}").contains("S3CRET"), "{err:?}");
+            let err = crate::DbHandle::detect(dsn).unwrap_err();
+            assert!(!format!("{err} {err:?}").contains("S3CRET"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn redaction_masks_query_passwords_and_keeps_the_rest() {
+        for (dsn, expected) in [
+            (
+                "postgres://db:5432/app?user=app&password=S3CRET&sslmode=require",
+                "postgres://db:5432/app?user=app&password=***&sslmode=require",
+            ),
+            (
+                "postgres://app@db/app?pass%77ord=S3CRET",
+                "postgres://app@db/app?pass%77ord=***",
+            ),
+            (
+                "postgres://app:S3CRET@db/app?PASSWORD=S3CRET#S3CRET",
+                "postgres://app:***@db/app?PASSWORD=***",
+            ),
+            (
+                "sqlite:///data/a@b.db?mode=rwc",
+                "sqlite:///data/a@b.db?mode=rwc",
+            ),
+            ("sqlite://:memory:", "sqlite://:memory:"),
+        ] {
+            assert_eq!(redact_credentials_in_dsn(Some(dsn)), expected);
+        }
+    }
+
+    #[test]
+    fn redaction_hides_a_dsn_it_cannot_take_apart() {
+        for dsn in [
+            "app:S3CRET@db:5432/app",
+            "postgres://app:S3C/RET@db/app",
+            "postgres://app:12#S3CRET@db/app",
+            "postgres://app:12?S3CRET@db/app",
+            "postgres://app:12/S3CRET@db/app",
+            "host=db password=S3CRET",
+        ] {
+            assert_eq!(redact_credentials_in_dsn(Some(dsn)), "***", "{dsn}");
+        }
     }
 }

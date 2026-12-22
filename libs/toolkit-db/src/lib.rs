@@ -117,7 +117,7 @@ mod tx_begin_live_tests;
 // Re-export important types from new gears
 pub use config::{DbConnConfig, GlobalDatabaseConfig, PoolCfg};
 pub use manager::DbManager;
-pub use options::redact_credentials_in_dsn;
+pub use options::{redact_credentials_in_dsn, try_redact_dsn};
 #[cfg(feature = "sqlite")]
 pub use sqlite::sqlite_file_dsn;
 
@@ -211,6 +211,7 @@ pub type Result<T> = std::result::Result<T, DbError>;
 /// Typed error for the DB handle and helpers.
 #[derive(Debug, Error)]
 pub enum DbError {
+    /// Holds a description of the problem, never the DSN: it may carry a password.
     #[error("Unknown DSN: {0}")]
     UnknownDsn(String),
 
@@ -398,7 +399,7 @@ impl DbHandle {
         } else if s.starts_with("sqlite:") || s.starts_with("sqlite://") {
             Ok(DbEngine::Sqlite)
         } else {
-            Err(DbError::UnknownDsn(dsn.to_owned()))
+            Err(options::unknown_dsn(dsn))
         }
     }
 
