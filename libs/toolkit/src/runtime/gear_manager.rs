@@ -513,8 +513,9 @@ impl GearManager {
     /// A gRPC service it names loses first-registration ownership: every
     /// configured publisher may advertise it at the same time, no other gear
     /// may, and it can no longer be resolved by name alone. A pin from
-    /// [`set_grpc_service_owners`](Self::set_grpc_service_owners) still
-    /// restricts the service to the pinned gear.
+    /// [`set_grpc_service_owners`](Self::set_grpc_service_owners) ends the
+    /// sharing: only the pinned gear may register the service, once no other
+    /// publisher still advertises it.
     ///
     /// Install it before the first registration. Records already stored are
     /// not checked again.
@@ -1050,9 +1051,11 @@ impl GearManager {
     /// name held by the *same* gear is always fine (re-register / additional
     /// instance).
     ///
-    /// A scoped service (see [`set_scoped_contracts`](Self::set_scoped_contracts))
-    /// is the exception: its configured publishers do not conflict with each
-    /// other. A holder that is not a publisher still conflicts.
+    /// An undeclared scoped service (see
+    /// [`set_scoped_contracts`](Self::set_scoped_contracts)) is the exception:
+    /// its configured publishers do not conflict with each other. A holder that
+    /// is not a publisher still conflicts. A declared scoped service has one
+    /// owner like any other name, so its owner waits for the other publishers.
     ///
     /// Must be called with `reg_lock` held so the check stays atomic with the
     /// caller's subsequent insert.
@@ -1073,6 +1076,7 @@ impl GearManager {
             return Ok(());
         }
         let scoped = self.scoped_contracts();
+        let declared = self.service_owners.read();
         for entry in &self.inner {
             if entry.key() == &instance.gear {
                 continue; // same gear: re-register / additional instance is fine
@@ -1082,8 +1086,9 @@ impl GearManager {
                     continue; // dead record: releases its gRPC names
                 }
                 if let Some(name) = instance.grpc_services.keys().find(|name| {
-                    existing.grpc_services.contains_key(*name)
-                        && !scoped.allows_service(name, entry.key())
+                    let shared =
+                        !declared.contains_key(*name) && scoped.allows_service(name, entry.key());
+                    existing.grpc_services.contains_key(*name) && !shared
                 }) {
                     // Tier 2: a *different* gear currently advertises the name —
                     // recoverable, it clears when that holder deregisters/expires.
@@ -3281,6 +3286,75 @@ mod tests {
             .register_instance(scoped_provider("bank"))
             .unwrap_err();
         assert_eq!((pinned.owner.as_str(), pinned.recoverable), ("ecb", false));
+    }
+
+    #[test]
+    fn a_pin_ends_sharing_once_the_other_publishers_leave() {
+        type Leave = fn(&GearManager, &GearInstance);
+        let deregister: Leave = |manager, held| manager.deregister("bank", held.instance_id);
+        let expire: Leave =
+            |_, held| expire_lease(held, Duration::from_secs(61), Duration::from_secs(30));
+
+        for leave in [deregister, expire] {
+            let manager = scoped_manager();
+            seed(&manager, scoped_provider("bank"));
+            let held = manager.instances_of("bank").remove(0);
+            manager.set_grpc_service_owners(HashMap::from([(
+                SCOPED_SERVICE.to_owned(),
+                "ecb".to_owned(),
+            )]));
+
+            let blocked = manager
+                .register_instance(scoped_provider("ecb"))
+                .unwrap_err();
+            assert_eq!(
+                (blocked.owner.as_str(), blocked.recoverable),
+                ("bank", true)
+            );
+            assert!(manager.instances_of("ecb").is_empty());
+            let refused = manager
+                .register_instance(scoped_provider("bank"))
+                .unwrap_err();
+            assert_eq!(
+                (refused.owner.as_str(), refused.recoverable),
+                ("ecb", false)
+            );
+
+            leave(&manager, &held);
+            seed(&manager, scoped_provider("ecb"));
+            seed(&manager, scoped_provider("ecb"));
+            assert_eq!(manager.instances_of("ecb").len(), 2);
+        }
+    }
+
+    /// Shared storage does not know the pins, so a live record of the former
+    /// publisher can remain there. The next snapshot removes it from the read
+    /// model of a pinned replica.
+    #[test]
+    fn a_pinned_replica_drops_the_other_publishers_of_a_scoped_service() {
+        let manager = scoped_manager();
+        let (ecb, bank) = (scoped_provider("ecb"), scoped_provider("bank"));
+        let stored = || {
+            [&ecb, &bank]
+                .map(|instance| (Arc::clone(instance), lease_in(60)))
+                .to_vec()
+        };
+        assert!(manager.replace_all(stored(), |_, _| false).is_empty());
+        assert_eq!(manager.all_instances().len(), 2);
+
+        manager.set_grpc_service_owners(HashMap::from([(
+            SCOPED_SERVICE.to_owned(),
+            "ecb".to_owned(),
+        )]));
+        assert!(
+            manager
+                .upsert_record(Arc::clone(&bank), lease_in(60))
+                .is_err()
+        );
+        let rejected = manager.replace_all(stored(), |_, _| false);
+        assert_eq!(rejected, [("bank".to_owned(), bank.instance_id)]);
+        assert!(manager.instances_of("bank").is_empty());
+        assert_eq!(manager.instances_of("ecb").len(), 1);
     }
 
     #[test]
