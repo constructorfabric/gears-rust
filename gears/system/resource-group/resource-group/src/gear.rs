@@ -20,12 +20,15 @@ use tracing::info;
 use crate::api::rest::routes;
 use crate::config::ResourceGroupConfig;
 use crate::domain::group_service::{GroupService, QueryProfile, TenantTypes};
+use crate::domain::membership_guard::MembershipGuardDispatcher;
 use crate::domain::membership_service::MembershipService;
+use crate::domain::metrics::RgMetricsPort;
 use crate::domain::read_service::RgReadService;
 use crate::domain::rg_service::RgService;
 use crate::domain::tenant_cleanup_service::RgTenantCleanupService;
 use crate::domain::tenant_ownership_service::RgTenantOwnershipService;
 use crate::domain::type_catalog::{RgTypeCatalog, TenantDeletionTypes};
+use crate::infra::membership_guard::PublishedMembershipGuards;
 use crate::infra::storage::group_repo::GroupRepository;
 use crate::infra::storage::membership_repo::MembershipRepository;
 use crate::infra::types_registry::{PlatformTenantDeletionTypes, RegistryTypeCatalog};
@@ -74,6 +77,9 @@ pub type ConcreteRgService = RgService<GroupRepository, MembershipRepository>;
 pub struct ResourceGroup {
     group_service: OnceLock<Arc<ConcreteGroupService>>,
     membership_service: OnceLock<Arc<ConcreteMembershipService>>,
+    /// The membership guards published in this process: built in `init`,
+    /// resolved in `post_init`.
+    membership_guards: OnceLock<Arc<PublishedMembershipGuards>>,
 }
 
 impl Default for ResourceGroup {
@@ -81,6 +87,7 @@ impl Default for ResourceGroup {
         Self {
             group_service: OnceLock::new(),
             membership_service: OnceLock::new(),
+            membership_guards: OnceLock::new(),
         }
     }
 }
@@ -125,12 +132,15 @@ impl Gear for ResourceGroup {
         let deletion_types: Arc<dyn TenantDeletionTypes> =
             Arc::new(PlatformTenantDeletionTypes::from_hub(ctx.client_hub()));
 
+        // The composition root is where the metrics recorder is chosen. The
+        // services themselves default to the no-op one, so nothing that builds
+        // them outside this path -- tests, mostly -- records or pays for
+        // anything.
+        let metrics: Arc<dyn RgMetricsPort> =
+            Arc::new(crate::infra::metrics::RgMetricsMeter::from_global());
+
         // Create GroupService with default query profile and PolicyEnforcer
         let profile = QueryProfile::default();
-        // The composition root is where the metrics recorder is chosen. The
-        // service itself defaults to the no-op one, so nothing that builds a
-        // `GroupService` outside this path -- tests, mostly -- records or
-        // pays for anything.
         let group_service = Arc::new(
             GroupService::new(
                 db.clone(),
@@ -139,9 +149,7 @@ impl Gear for ResourceGroup {
                 group_repo.clone(),
                 types.clone(),
             )
-            .with_metrics(Arc::new(
-                crate::infra::metrics::RgMetricsMeter::from_global(),
-            ))
+            .with_metrics(Arc::clone(&metrics))
             .with_tenant_types(TenantTypes::new(cfg.tenant_type_paths)),
         );
 
@@ -149,6 +157,21 @@ impl Gear for ResourceGroup {
             .set(group_service)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
+        // Membership guards: the instances the gears of this process
+        // published. The runtime admitted every application publication before
+        // this `init`, and the set comes from the binary and its configuration,
+        // so it is fixed for the life of the process. Their clients are looked
+        // up in `post_init`, once every gear has bound its guard.
+        let membership_guards = Arc::new(
+            PublishedMembershipGuards::new(
+                ctx.admitted_plugin_instance_ids::<resource_group_sdk::MembershipGuardSpecV1>(),
+            )
+            .with_metrics(metrics),
+        );
+        self.membership_guards
+            .set(Arc::clone(&membership_guards))
+            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+        let guards: Arc<dyn MembershipGuardDispatcher> = membership_guards;
         // Create MembershipService with PolicyEnforcer for AuthZ enforcement
         let membership_service = Arc::new(MembershipService::new(
             db,
@@ -156,6 +179,7 @@ impl Gear for ResourceGroup {
             group_repo,
             types,
             membership_repo,
+            guards,
         ));
         self.membership_service
             .set(membership_service.clone())
@@ -195,6 +219,22 @@ impl Gear for ResourceGroup {
 
         info!(
             "Resource Group gear initialized (ClientHub: ResourceGroupApi + PlatformResourceGroupReadApi + ResourceGroupTenantCleanup + ResourceGroupTenantOwnership)"
+        );
+        Ok(())
+    }
+
+    /// Resolve the membership guards published in this process. Every
+    /// application gear's `init` has run by now, so each guard's gear has
+    /// bound its client; one that did not fails start-up rather than leave
+    /// additions unchecked.
+    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let guards = self.membership_guards.get().ok_or_else(|| {
+            anyhow::anyhow!("{} membership guards not initialized", Self::MODULE_NAME)
+        })?;
+        guards.resolve(&ctx.client_hub())?;
+        info!(
+            guards = ?guards.ids(),
+            "resource-group: membership guards resolved"
         );
         Ok(())
     }

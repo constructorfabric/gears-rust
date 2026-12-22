@@ -10,7 +10,6 @@
 //! Hooks are resolved on every delivery through
 //! [`crate::infra::hook_discovery`], never cached.
 
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,8 +18,8 @@ use account_management_sdk::{
     PrincipalLifecycleHookV1,
 };
 use async_trait::async_trait;
-use futures::FutureExt;
 use toolkit::ClientHub;
+use toolkit::plugins::{ContainedFailure, call_contained};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::PlatformTypesRegistryApi;
 
@@ -149,18 +148,14 @@ async fn deliver(
     ctx: &SecurityContext,
     event: &PrincipalLifecycleEvent,
 ) -> Result<(), PrincipalLifecycleHookError> {
-    // `AssertUnwindSafe`: after a panic AM touches nothing the hook may
-    // have left half-updated; it only reports the failure. The hook's own
-    // state is the hook's concern, as with any panic it raises.
-    let call = AssertUnwindSafe(hook.on_event(ctx, event)).catch_unwind();
-    match tokio::time::timeout(HOOK_TIMEOUT, call).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_panic)) => Err(PrincipalLifecycleHookError::Terminal {
+    match call_contained(HOOK_TIMEOUT, hook.on_event(ctx, event)).await {
+        Ok(result) => result,
+        Err(ContainedFailure::Panicked) => Err(PrincipalLifecycleHookError::Terminal {
             detail: "hook panicked".to_owned(),
         }),
         // The hook's future was dropped with the timeout, so it is no
         // longer running.
-        Err(_elapsed) => Err(retryable(format!(
+        Err(ContainedFailure::Elapsed) => Err(retryable(format!(
             "hook gave no answer within {HOOK_TIMEOUT:?} and was cancelled"
         ))),
     }
