@@ -273,6 +273,21 @@ unavailable. See [ADR-0011](../../../docs/arch/toolkit-oop/ADR/0011-cpt-cf-adr-d
 Upgrade directory replicas and callers together. See the
 [Directory SDK migration notes](../../../libs/system-sdks/sdks/directory/README.md#migration).
 
+### Excluding failed endpoints
+
+`ResolveRestService` and `ResolveGrpcService` accept `exclude_uris`, the
+endpoints a caller saw fail. A request with exclusions returns only a serving
+instance at another address and sets `exclusions_applied`. It returns
+`NOT_FOUND` when there is none, without the fallback described above. More than
+16 URIs or a malformed URI is `INVALID_ARGUMENT`. Exclusions apply to that
+request only. They change neither the registry nor the ordinary rotation.
+
+Upgrade all directory replicas before enabling a client feature that depends on
+filtered lookups. An older replica ignores the exclusions. If it returns an
+endpoint, the response is not acknowledged and the client reports the lookup as
+unsupported. If it returns `NOT_FOUND`, the client still reports not found. See the
+[client contract](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
+
 ### `lease`
 
 Both `ttl` and `grace` are humantime durations and default to `30s`:

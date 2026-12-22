@@ -9,8 +9,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 use toolkit::directory::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, LabelSelector, RegisterAck,
-    RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, EndpointExclusions,
+    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
+    ServiceEndpoint, ServiceInstanceInfo,
 };
 use uuid::Uuid;
 
@@ -81,6 +82,26 @@ impl DirectoryClient for ReplicatedDirectoryClient {
 
     async fn resolve_rest_service(&self, gear: &str) -> Result<ServiceEndpoint> {
         self.local.resolve_rest_service(gear).await
+    }
+
+    async fn resolve_grpc_service_excluding(
+        &self,
+        name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.local
+            .resolve_grpc_service_excluding(name, excluded)
+            .await
+    }
+
+    async fn resolve_rest_service_excluding(
+        &self,
+        gear: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.local
+            .resolve_rest_service_excluding(gear, excluded)
+            .await
     }
 
     async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {

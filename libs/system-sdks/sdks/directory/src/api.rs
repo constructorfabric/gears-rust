@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+use crate::exclusions::{DirectoryExclusionsUnsupported, EndpointExclusions};
+
 /// Represents an endpoint where a service can be reached.
 #[derive(Clone, Debug, Default)]
 pub struct ServiceEndpoint {
@@ -610,6 +612,41 @@ pub trait DirectoryClient: Send + Sync {
     /// make REST requests to the resolved gear.
     async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint>;
 
+    /// Resolve a gRPC service to a serving endpoint at an address that is not
+    /// in `excluded`.
+    ///
+    /// `Ok` means the exclusions were applied: the endpoint belongs to a
+    /// [serving](InstanceState::is_serving) instance and is not at an excluded
+    /// address. Unlike [`resolve_grpc_service`](Self::resolve_grpc_service),
+    /// this never falls back to a non-serving instance. The lookup changes
+    /// neither the registry nor the rotation of ordinary lookups.
+    ///
+    /// # Errors
+    /// - [`DirectoryNotFound`] when there is no serving alternative.
+    /// - [`DirectoryExclusionsUnsupported`] when the implementation or the
+    ///   remote server does not acknowledge exclusions. The default body
+    ///   returns it, so an implementation without support fails closed.
+    async fn resolve_grpc_service_excluding(
+        &self,
+        _service_name: &str,
+        _excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        Err(DirectoryExclusionsUnsupported.into())
+    }
+
+    /// Resolve a gear's REST endpoint to a serving endpoint at an address that
+    /// is not in `excluded`.
+    ///
+    /// Gives the same guarantees and errors as
+    /// [`resolve_grpc_service_excluding`](Self::resolve_grpc_service_excluding).
+    async fn resolve_rest_service_excluding(
+        &self,
+        _gear_name: &str,
+        _excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        Err(DirectoryExclusionsUnsupported.into())
+    }
+
     /// List all service instances for a given gear.
     ///
     /// Entries are **spec-free**: only the `openapi_spec_hash` is carried, never
@@ -876,6 +913,20 @@ mod tests {
             instance_id: id.to_owned(),
             labels: labels(labels_pairs),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_lookups_are_unsupported_by_default() {
+        let dir = StaticDirectory { instances: vec![] };
+        let excluded = EndpointExclusions::new(["http://failed:8080"]).unwrap();
+        for result in [
+            dir.resolve_grpc_service_excluding("worker.Svc", &excluded)
+                .await,
+            dir.resolve_rest_service_excluding("worker", &excluded)
+                .await,
+        ] {
+            assert!(result.unwrap_err().is::<DirectoryExclusionsUnsupported>());
         }
     }
 
