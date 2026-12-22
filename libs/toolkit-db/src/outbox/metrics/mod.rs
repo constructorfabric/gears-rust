@@ -47,7 +47,8 @@ pub mod names {
     /// Messages moved to the dead-letter table, by queue. Counter,
     /// `{message}`.
     pub const DEAD_LETTERED: &str = "toolkit.outbox.dead_lettered";
-    /// Leases that expired before the ack, by queue. Counter, `{lease}`.
+    /// Leases that expired before the ack and that another processor took, by
+    /// queue. Counter, `{lease}`.
     pub const LEASE_LOST: &str = "toolkit.outbox.lease_lost";
     /// Failed passes of a background worker, by
     /// [`WORKER`](super::attr::WORKER). Counter, `{error}`.

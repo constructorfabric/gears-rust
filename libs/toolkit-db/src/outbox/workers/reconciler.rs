@@ -75,9 +75,7 @@ impl WorkerAction for ColdReconciler {
     /// this process. Delaying its retry delays discovery of work nothing else
     /// will find.
     ///
-    /// And escalating would buy nothing measurable anyway - its `retry_max` is
-    /// one minute and its `idle_interval` is one minute, so the backoff caps at
-    /// the pace it already keeps. The failure reaches the log either way.
+    /// A failed pass still reaches the log.
     type Error = Infallible;
 
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<Directive, Self::Error> {
