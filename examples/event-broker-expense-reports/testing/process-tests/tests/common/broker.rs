@@ -216,6 +216,25 @@ impl Broker {
         finished
     }
 
+    /// The version `cf-gears-event-broker-server --version` prints. A release
+    /// moves it, so a test compares with this and never with a literal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process cannot start, does not end within the start
+    /// bound, fails, or prints anything but its name and version.
+    pub async fn version(binaries: &Binaries) -> String {
+        let mut command = Spawned::command(&binaries.broker());
+        command.arg("--version");
+        let finished = Spawned::run_to_end("event-broker --version", command, &[]).await;
+        let text = finished.output.text();
+        assert!(finished.status.success(), "{}: {text}", finished.status);
+        let Some(version) = text.strip_prefix("cf-gears-event-broker-server ") else {
+            panic!("--version prints the name and the version: {text}");
+        };
+        version.to_owned()
+    }
+
     /// The committed file:
     /// `examples/event-broker-expense-reports/deploy/compose/config/event-broker.yaml`.
     fn committed_path() -> PathBuf {
