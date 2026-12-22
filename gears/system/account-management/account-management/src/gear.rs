@@ -103,6 +103,12 @@ const TR_PLUGIN_SEGMENT: &str = "cf.builtin.account_management_tenant_resolver.p
 // the conversion service is wired and `serve` spawns the cleanup
 // tick.
 
+/// AM provides one contract, `AccountManagementApi` (tenant plane, the
+/// public REST routes under `/account-management/v1`), over `local` and
+/// `rest`. `init` wires it into the `ClientHub` through the
+/// `provides`-generated `wire_account_management_api`; with no wiring config
+/// that registers the local client. `AccountManagementClient` is an alias of
+/// the same trait, so it resolves the same entry.
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "account-management",
@@ -113,6 +119,11 @@ const TR_PLUGIN_SEGMENT: &str = "cf.builtin.account_management_tenant_resolver.p
         crates = [crate, account_management_sdk],
         entities = Self::configured_entities,
     ),
+)]
+#[toolkit::provides(
+    contract = account_management_sdk::AccountManagementApi,
+    local = Self::build_api,
+    transports = [local, rest],
 )]
 pub struct AccountManagementGear {
     service: OnceLock<Arc<ConcreteService>>,
@@ -1152,30 +1163,61 @@ impl Gear for AccountManagementGear {
             )
         })?;
 
-        // Publish the SDK-facing `AccountManagementClient` via
-        // `ClientHub` so sibling gears resolve AM's tenant, user,
-        // service-account, and metadata surfaces through the trait, not the
-        // impl-side domain services directly.
-        // Mirrors the registration pattern in
-        // `tenant-resolver`, `authn-resolver`, `authz-resolver`,
-        // `nodes-registry`, and `types-registry`.
+        // Publish the SDK-facing `AccountManagementApi` via `ClientHub`
+        // so sibling gears resolve AM's tenant, user, service-account,
+        // and metadata surfaces through the contract, not the impl-side
+        // domain services directly. The `provides`-generated wiring
+        // registers the local client built by `build_api` from the
+        // services published below (or a REST client when the wiring
+        // config points at a remote AM).
         //
-        // Registered last so a consumer that observes the client
-        // (via `client_hub().get::<dyn AccountManagementClient>()`)
-        // sees a fully-published init state: every backing service
-        // is already in its `OnceLock`, and the cascade hooks
-        // already drained.
-        let am_client: Arc<dyn account_management_sdk::AccountManagementClient> =
-            Arc::new(crate::client::AccountManagementClientImpl::new(
-                Arc::clone(&tenant_service),
-                Arc::clone(&user_service),
-                Arc::clone(&service_account_service),
-                Arc::clone(&metadata_service),
-            ));
+        // Wired last so a consumer that observes the contract (via
+        // `client_hub().get::<dyn AccountManagementApi>()`) sees a
+        // fully-published init state: every backing service is already
+        // in its `OnceLock`, and the cascade hooks already drained.
         ctx.client_hub()
-            .register::<dyn account_management_sdk::AccountManagementClient>(am_client);
+            .register::<LocalServices>(Arc::new(LocalServices {
+                tenants: Arc::clone(&tenant_service),
+                users: Arc::clone(&user_service),
+                service_accounts: Arc::clone(&service_account_service),
+                metadata: Arc::clone(&metadata_service),
+            }));
+        self.wire_account_management_api(ctx).await?;
 
         Ok(())
+    }
+}
+
+/// The gear's services, published in the `ClientHub` under a type no other
+/// crate can name, so the `provides` local factory (a plain function with no
+/// `self`) can build the contract implementation from them.
+pub(crate) struct LocalServices {
+    tenants: Arc<ConcreteService>,
+    users: Arc<UserService>,
+    service_accounts: Arc<ServiceAccountService>,
+    metadata: Arc<MetadataService>,
+}
+
+impl AccountManagementGear {
+    /// Local factory of `AccountManagementApi`, invoked by
+    /// `#[toolkit::provides]` when the wiring resolves to `Local` (the
+    /// default).
+    fn build_api(
+        ctx: &GearCtx,
+        _policies: Arc<toolkit_contract::policy::PolicyStack>,
+    ) -> anyhow::Result<Arc<dyn account_management_sdk::AccountManagementApi>> {
+        let local = ctx.client_hub().get::<LocalServices>().map_err(|e| {
+            anyhow::anyhow!(
+                "{}: the local services are registered before wiring: {e}",
+                Self::MODULE_NAME
+            )
+        })?;
+        Ok(Arc::new(crate::client::AccountManagementClientImpl::new(
+            Arc::clone(&local.tenants),
+            Arc::clone(&local.users),
+            Arc::clone(&local.service_accounts),
+            Arc::clone(&local.metadata),
+        )))
     }
 }
 

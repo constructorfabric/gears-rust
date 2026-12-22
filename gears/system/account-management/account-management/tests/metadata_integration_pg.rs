@@ -25,6 +25,7 @@ mod common;
 use std::sync::Arc;
 use toolkit_gts::gts_id;
 
+use account_management::domain::metadata::UpsertMetadataRequest;
 use account_management::domain::metadata::registry::{
     InheritancePolicy, MetadataSchemaRegistry, StubMetadataSchemaRegistry,
 };
@@ -34,7 +35,6 @@ use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::closure::build_activation_rows;
 use account_management::domain::tenant::model::{NewTenant, TenantStatus};
 use account_management::infra::storage::repo_impl::MetadataRepoImpl;
-use account_management_sdk::UpsertMetadataRequest;
 use gts::GtsTypeId;
 use sea_orm::ConnectionTrait;
 use serde_json::json;

@@ -11,7 +11,7 @@ const API_TAG: &str = "Tenant Users";
 
 /// Collection path: `GET / POST /tenants/{tenant_id}/users`.
 const COLLECTION_PATH: &str = "/account-management/v1/tenants/{tenant_id}/users";
-/// Single-user path: `DELETE /tenants/{tenant_id}/users/{user_id}`.
+/// Single-user path: `GET / PATCH / DELETE /tenants/{tenant_id}/users/{user_id}`.
 const ENTRY_PATH: &str = "/account-management/v1/tenants/{tenant_id}/users/{user_id}";
 
 pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> Router {
@@ -80,9 +80,8 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
         .description(
             "Provision a user in the tenant via the configured IdP plugin. AM persists no \
              local user state -- the IdP becomes the source of truth on success. Returns \
-             HTTP 201 Created with the projected user body. AM does NOT expose a per-user \
-             GET; clients that need to re-read the user use the filtered listing \
-             `GET /tenants/{tenant_id}/users?$filter=id eq <uuid>&limit=1`.",
+             HTTP 201 Created with the projected user body (no `Location` header). \
+             Re-read the user with `GET /tenants/{tenant_id}/users/{user_id}`.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -100,6 +99,43 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
             openapi,
             http::StatusCode::NOT_IMPLEMENTED,
             "IdP plugin does not support user provisioning",
+        )
+        .problem_response(
+            openapi,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "IdP unavailable (transport failure or timeout)",
+        )
+        .register(router, openapi);
+
+    // GET /account-management/v1/tenants/{tenant_id}/users/{user_id}
+    //
+    // Added for the SDK contract's `get_user` (#6283), which had no route.
+    // Both path segments are UUIDs, so the extractor bounds them; there is
+    // no free-form segment to length-check.
+    router = OperationBuilder::get(ENTRY_PATH)
+        .operation_id("account_management.get_tenant_user")
+        .summary("Get a tenant user")
+        .description(
+            "Read one user of the tenant via the configured IdP plugin: the same \
+             lookup as `GET /tenants/{tenant_id}/users?$filter=id eq <uuid>&limit=1`, \
+             but a user the IdP does not report is 404 (`code=not_found`) instead of \
+             an empty page. AM persists no local user state; the read is a \
+             pass-through to the IdP.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", "Tenant UUID")
+        .path_param("user_id", "IdP-issued UUID user identifier")
+        .handler(handlers::get_user)
+        .json_response_with_schema::<dto::UserDto>(openapi, http::StatusCode::OK, "Tenant user")
+        .standard_errors(openapi)
+        // 501 / 503 are outside the standard set: `idp_unsupported_operation`
+        // and `idp_unavailable` surface from `IdpPluginClient`.
+        .problem_response(
+            openapi,
+            http::StatusCode::NOT_IMPLEMENTED,
+            "IdP plugin does not support user listing",
         )
         .problem_response(
             openapi,

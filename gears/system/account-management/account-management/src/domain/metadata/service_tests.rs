@@ -35,7 +35,7 @@
 use std::sync::Arc;
 use toolkit_gts::gts_id;
 
-use account_management_sdk::{MetadataEntry, UpsertMetadataRequest};
+use crate::domain::metadata::{MetadataRecord, UpsertMetadataRequest};
 use serde_json::{Value, json};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use toolkit_odata::ODataQuery;
@@ -579,7 +579,7 @@ async fn put_happy_path_inserts_then_updates() {
 
     let svc = make_service(md_repo.clone(), tenants, registry, fixed_now());
 
-    let first: MetadataEntry = svc
+    let first: MetadataRecord = svc
         .upsert_metadata(
             &ctx(),
             tid,
@@ -794,7 +794,7 @@ async fn put_idempotent_same_value_preserves_created_at_advances_updated_at() {
     assert_eq!(second.updated_at, t1, "updated_at advanced");
 
     // Inspect the underlying row through the snapshot helper to
-    // verify created_at preservation (the public MetadataEntry only
+    // verify created_at preservation (the public MetadataRecord only
     // surfaces updated_at).
     let snap = md_repo.snapshot_all();
     let row = snap.into_iter().next().expect("row exists");
@@ -1075,7 +1075,7 @@ async fn resolve_override_only_returns_own_value() {
         .await
         .expect("resolve own");
 
-    let entry: MetadataEntry = entry.expect("own row present");
+    let entry: MetadataRecord = entry.expect("own row present");
     assert_eq!(entry.value, json!({"v": "child"}), "own row wins");
 }
 
@@ -1829,10 +1829,7 @@ async fn every_schema_read_names_the_requests_caller() {
         svc.upsert_metadata(
             &ctx,
             tid,
-            account_management_sdk::UpsertMetadataRequest::new(
-                schema_a(),
-                json!({"theme": "dark"}),
-            ),
+            UpsertMetadataRequest::new(schema_a(), json!({"theme": "dark"})),
         )
         .await
         .expect("upsert");

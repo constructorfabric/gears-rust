@@ -198,19 +198,40 @@ fn ensure_known_order_fields(
 #[path = "users_tests.rs"]
 mod tests;
 
+/// `GET /account-management/v1/tenants/{tenant_id}/users/{user_id}`
+///
+/// Returns HTTP 200 with the `IdP`-projected user body. The service runs
+/// the `$filter=id eq <uuid>`, `limit=1` lookup and turns an empty page
+/// into 404.
+///
+/// # Errors
+///
+/// Surfaces a canonical `Problem` envelope: the codes of
+/// [`list_users`], plus `not_found` (404) for a user the `IdP` does not
+/// report.
+#[tracing::instrument(
+    skip(svc, ctx),
+    fields(tenant_id = %tenant_id, user_id = %user_id, request_id = Empty)
+)]
+pub async fn get_user(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(svc): Extension<Arc<UserService>>,
+    Path((tenant_id, user_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<UserDto>> {
+    let user = svc.get_user(&ctx, tenant_id, user_id).await?;
+    Ok(Json(UserDto::from_idp_user(user)))
+}
+
 /// `POST /account-management/v1/tenants/{tenant_id}/users`
 ///
 /// Returns HTTP 201 with the `IdP`-projected user body.
 ///
 /// # No `Location` header
 ///
-/// AM intentionally does not surface a single-user GET. The per-user
-/// entry path `/users/{user_id}` exists for `PATCH` (update) and
-/// `DELETE` (deprovision) only — there is no `GET` on it. The canonical
-/// read-back shape is the filtered listing
-/// `GET /tenants/{tenant_id}/users?$filter=id eq <uuid>`. A `Location`
-/// pointing at `/users/{user_id}` would advertise a readable resource
-/// that does not exist and would 405 on a follow-up `GET`.
+/// The response carries no `Location` header. The per-user entry path
+/// `GET /users/{user_id}` exists since the contract binding (#6283), but
+/// adding the header now would change the published 201 response; the
+/// body already carries the user's `id`.
 ///
 /// # Errors
 ///
@@ -233,13 +254,10 @@ pub async fn create_user(
     let payload = body.into_idp_new_user();
     let user = svc.create_user(&ctx, tenant_id, payload).await?;
     let dto = UserDto::from_idp_user(user);
-    // 201 without a `Location` header: AM does not expose per-user
-    // `GET /tenants/{tenant_id}/users/{user_id}`, so the canonical
-    // `toolkit::api::response::created_json` helper (which stamps a
-    // `Location` pointing at the new resource) would emit a header
-    // that resolves to 404 on follow-up. The raw tuple is intentional;
-    // do NOT swap to `created_json` without first landing the per-user
-    // GET endpoint.
+    // 201 without a `Location` header, kept as published: the canonical
+    // `toolkit::api::response::created_json` helper would add one. The
+    // per-user GET exists now, so switching is possible but changes the
+    // response; do it as a deliberate contract change.
     Ok((axum::http::StatusCode::CREATED, Json(dto)))
 }
 

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use account_management_sdk::{
     CreateTenantRequest, IdpNewUser, IdpServiceAccountCredentials, IdpServiceAccountSummary,
-    IdpUser, IdpUserPatch, MetadataEntry, Tenant, TenantNode, TenantStatus, UpdateTenantRequest,
+    IdpUser, IdpUserPatch, Tenant, TenantNode, TenantStatus, UpdateTenantRequest,
 };
 use secrecy::ExposeSecret as _;
 use toolkit_security::SecurityContext;
@@ -27,6 +27,7 @@ use crate::domain::conversion::service::{
     ConversionCaller, ConversionRequestParentProjection, RequestConversionInput,
 };
 use crate::domain::error::DomainError;
+use crate::domain::metadata::MetadataRecord;
 
 /// One metadata entry. `tenant_id` is echoed from the path so consumers carry
 /// the full `(tenant_id, type_id)` identity tuple; the SDK projection drops
@@ -44,7 +45,7 @@ pub struct TenantMetadataEntryDto {
 impl TenantMetadataEntryDto {
     /// Consumes `entry`: `type_id` and `value` move without an extra clone.
     #[must_use]
-    pub(crate) fn from_entry(tenant_id: Uuid, entry: MetadataEntry) -> Self {
+    pub(crate) fn from_entry(tenant_id: Uuid, entry: MetadataRecord) -> Self {
         Self {
             tenant_id,
             type_id: entry.type_id.into(),
@@ -89,14 +90,14 @@ pub struct ResolvedTenantMetadataDto {
 
 impl ResolvedTenantMetadataDto {
     /// Build the resolved-response DTO from the service-level
-    /// `Option<MetadataEntry>`. `None` collapses to `resolved=false`
+    /// `Option<MetadataRecord>`. `None` collapses to `resolved=false`
     /// (empty walk); `Some` collapses to `resolved=true` with the
     /// entry's payload.
     #[must_use]
     pub(crate) fn from_resolution(
         tenant_id: Uuid,
         type_id: String,
-        resolution: Option<MetadataEntry>,
+        resolution: Option<MetadataRecord>,
     ) -> Self {
         match resolution {
             Some(entry) => Self {
@@ -616,10 +617,11 @@ impl TenantDto {
 #[derive(Debug, Clone)]
 #[toolkit_macros::api_dto(request)]
 // yaml `TenantCreateRequest.additionalProperties: false` — reject
-// unknown JSON members at the wire boundary so callers that reuse
-// the SDK's `CreateTenantRequest` JSON (which has a `child_id`
-// field) fail fast with a clean 400 instead of receiving a 201 for
-// a server-allocated UUID different from the one they sent.
+// unknown JSON members at the wire boundary so a caller that sends a
+// field AM does not accept (for example a client-chosen `child_id`)
+// fails fast with a clean 400 instead of receiving a 201 for a
+// server-allocated UUID different from the one it sent. The SDK's
+// `CreateTenantRequest` serializes to exactly this shape.
 #[serde(deny_unknown_fields)]
 pub struct TenantCreateRequestDto {
     pub name: String,
@@ -639,20 +641,16 @@ pub struct TenantCreateRequestDto {
 impl TenantCreateRequestDto {
     /// Lower the wire DTO into the SDK-layer
     /// [`CreateTenantRequest`](account_management_sdk::CreateTenantRequest)
-    /// the service consumes. The new child UUID is generated here —
-    /// the wire contract does not let clients pick it so two parallel
-    /// requests cannot collide on the same id; the service then
-    /// derives the canonical type `UUIDv5` from the chained
+    /// the service consumes. The new child UUID is not part of it —
+    /// the handler allocates it (`CreateTenantInput::from_request`), so
+    /// two parallel requests cannot collide on the same id; the service
+    /// then derives the canonical type `UUIDv5` from the chained
     /// `tenant_type` string internally.
     #[must_use]
     pub(crate) fn into_sdk_create_request(self) -> CreateTenantRequest {
-        let mut req = CreateTenantRequest::new(
-            Uuid::new_v4(),
-            self.parent_id,
-            self.name,
-            GtsTypeId::new(&self.tenant_type),
-        )
-        .with_self_managed(self.self_managed);
+        let mut req =
+            CreateTenantRequest::new(self.parent_id, self.name, GtsTypeId::new(&self.tenant_type))
+                .with_self_managed(self.self_managed);
         if let Some(metadata) = self.provisioning_metadata {
             // The SDK takes `Value`; wrap the typed map back into the
             // owned-object variant losslessly.

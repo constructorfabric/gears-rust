@@ -33221,7 +33221,7 @@
         }
       },
       "post": {
-        "description": "Provision a user in the tenant via the configured IdP plugin. AM persists no local user state -- the IdP becomes the source of truth on success. Returns HTTP 201 Created with the projected user body. AM does NOT expose a per-user GET; clients that need to re-read the user use the filtered listing `GET /tenants/{tenant_id}/users?$filter=id eq <uuid>&limit=1`.",
+        "description": "Provision a user in the tenant via the configured IdP plugin. AM persists no local user state -- the IdP becomes the source of truth on success. Returns HTTP 201 Created with the projected user body (no `Location` header). Re-read the user with `GET /tenants/{tenant_id}/users/{user_id}`.",
         "operationId": "account_management.create_tenant_user",
         "parameters": [
           {
@@ -33483,6 +33483,141 @@
           }
         ],
         "summary": "Deprovision a user from a tenant",
+        "tags": [
+          "Tenant Users"
+        ]
+      },
+      "get": {
+        "description": "Read one user of the tenant via the configured IdP plugin: the same lookup as `GET /tenants/{tenant_id}/users?$filter=id eq <uuid>&limit=1`, but a user the IdP does not report is 404 (`code=not_found`) instead of an empty page. AM persists no local user state; the read is a pass-through to the IdP.",
+        "operationId": "account_management.get_tenant_user",
+        "parameters": [
+          {
+            "description": "Tenant UUID",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "IdP-issued UUID user identifier",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserDto"
+                }
+              }
+            },
+            "description": "Tenant user"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "IdP plugin does not support user listing"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "IdP unavailable (transport failure or timeout)"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get a tenant user",
         "tags": [
           "Tenant Users"
         ]

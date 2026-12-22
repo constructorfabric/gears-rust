@@ -17,7 +17,10 @@ name = "account_management"
 workspace = true
 
 [dependencies]
-account-management-sdk = { workspace = true }
+# `rest-client`: the REST client `#[toolkit::provides]` wires when the
+# provider is configured remote; `rest-server`: the generated route registration.
+account-management-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+toolkit-contract = { workspace = true, features = ["runtime-client", "rest-server"] }
 
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -100,6 +103,9 @@ authz-resolver = { workspace = true }
 integration = []
 
 [dev-dependencies]
+# tests/rest_contract_test.rs: the production route-auth stack the real
+# routes run behind, as an out-of-process caller reaches them.
+toolkit-http-middleware = { workspace = true }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

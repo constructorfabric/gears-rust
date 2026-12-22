@@ -7,8 +7,7 @@
 //!
 //! * `MetadataEntry` serde round-trip on the canonical RFC 3339 +
 //!   chained-id shape.
-//! * `UpsertMetadataRequest` serde round-trip on the two-field
-//!   JSON-object shape.
+//! * `ResolvedMetadata` wire shape (the body of the `resolved` route).
 //! * `MetadataEntryFilterField` declared column set (sanity-pin
 //!   against accidental wire-contract drift).
 
@@ -34,7 +33,6 @@ fn metadata_entry_serde_roundtrip() {
         valid_type_id(),
         json!({"theme": "dark", "primary": "#3366ff"}),
         when,
-        1,
     );
 
     let wire = serde_json::to_string(&entry).expect("serialize");
@@ -49,28 +47,70 @@ fn metadata_entry_serde_roundtrip() {
 }
 
 #[test]
-fn upsert_metadata_request_serde_roundtrip() {
-    let req = UpsertMetadataRequest::new(valid_type_id(), json!({"flag": true, "limit": 42}));
-
-    let wire = serde_json::to_string(&req).expect("serialize");
-    let parsed: UpsertMetadataRequest = serde_json::from_str(&wire).expect("roundtrip");
-    assert_eq!(parsed, req);
-}
-
-#[test]
-fn upsert_metadata_request_type_id_serializes_as_plain_string() {
+fn metadata_entry_type_id_serializes_as_plain_string() {
     // Pin the wire shape: `GtsTypeId` upstream serde forwards to
     // a plain JSON string. Switching the Rust API from `String` to
     // `GtsTypeId` MUST NOT alter the bytes on the wire.
-    let req = UpsertMetadataRequest::new(valid_type_id(), json!({"k": "v"}));
-    let value = serde_json::to_value(&req).expect("serialize");
-    let object = value.as_object().expect("object");
-    let sid = object.get("type_id").expect("type_id key");
+    let entry = MetadataEntry::new(
+        valid_type_id(),
+        json!({"k": "v"}),
+        datetime!(2025-01-01 00:00:00 UTC),
+    );
+    let value = serde_json::to_value(&entry).expect("serialize");
+    let sid = value.get("type_id").expect("type_id key");
     assert!(
         sid.is_string(),
         "type_id MUST serialize as plain JSON string, got: {sid:?}"
     );
     assert_eq!(sid.as_str(), Some(VALID_TYPE_ID));
+}
+
+/// The REST entry body echoes `tenant_id` from the path; the SDK
+/// projection ignores it rather than failing on it.
+#[test]
+fn metadata_entry_reads_the_rest_entry_body() {
+    let tenant_id = uuid::Uuid::from_u128(0x42);
+    let body = json!({
+        "tenant_id": tenant_id,
+        "type_id": VALID_TYPE_ID,
+        "value": {"k": "v"},
+        "updated_at": "2025-01-01T00:00:00Z",
+    });
+    let entry: MetadataEntry = serde_json::from_value(body).expect("REST entry body");
+    assert_eq!(
+        entry,
+        MetadataEntry::new(
+            valid_type_id(),
+            json!({"k": "v"}),
+            datetime!(2025-01-01 00:00:00 UTC),
+        )
+    );
+}
+
+#[test]
+fn resolved_metadata_wire_shape() {
+    let tenant_id = uuid::Uuid::from_u128(0x42);
+    let hit = ResolvedMetadata::new(tenant_id, valid_type_id(), Some(json!({"k": "v"})));
+    assert_eq!(
+        serde_json::to_value(&hit).expect("serialize"),
+        json!({
+            "tenant_id": tenant_id,
+            "type_id": VALID_TYPE_ID,
+            "resolved": true,
+            "value": {"k": "v"},
+        })
+    );
+
+    // A miss has no `value` key at all, as the route sends it.
+    let miss = ResolvedMetadata::new(tenant_id, valid_type_id(), None);
+    let wire = json!({
+        "tenant_id": tenant_id,
+        "type_id": VALID_TYPE_ID,
+        "resolved": false,
+    });
+    assert_eq!(serde_json::to_value(&miss).expect("serialize"), wire);
+    let parsed: ResolvedMetadata = serde_json::from_value(wire).expect("deserialize");
+    assert_eq!(parsed, miss);
 }
 
 #[test]
@@ -91,41 +131,9 @@ fn metadata_entry_filter_fields_are_pinned() {
     );
 }
 
-/// Sanity: omitting `value` from the wire body is a deserialize-time
-/// error (serde missing-field). Pinned so a future `#[serde(default)]`
-/// addition to the field is flagged as a wire-contract change.
-#[test]
-fn upsert_metadata_request_rejects_missing_value() {
-    let bad = json!({ "type_id": VALID_TYPE_ID });
-    let err = serde_json::from_value::<UpsertMetadataRequest>(bad).expect_err("missing `value`");
-    assert!(
-        err.to_string().contains("missing field `value`"),
-        "expected serde missing-field error, got: {err}"
-    );
-}
-
-/// Sanity: a non-null `value` is accepted at the SDK boundary. The
-/// AM impl-side validation rejects `Value::Null` and surfaces it as
-/// `AccountManagementError::InvalidArgument` — the SDK type itself is
-/// content-agnostic.
-#[test]
-fn upsert_metadata_request_accepts_any_non_missing_value() {
-    let null_payload = json!({ "type_id": VALID_TYPE_ID, "value": null });
-    let parsed: UpsertMetadataRequest =
-        serde_json::from_value(null_payload).expect("null OK at SDK");
-    assert!(parsed.value.is_null(), "SDK does not reject Value::Null");
-
-    let object_payload = json!({
-        "type_id": VALID_TYPE_ID,
-        "value": { "k": "v" }
-    });
-    let parsed: UpsertMetadataRequest = serde_json::from_value(object_payload).expect("object");
-    assert_eq!(parsed.value, json!({ "k": "v" }));
-}
-
 #[test]
 fn metadata_entry_omits_unknown_status_field_on_serialize() {
-    // Pinned: the SDK shape has exactly four fields. A new field
+    // Pinned: the SDK shape has exactly three fields. A new field
     // appearing on the wire WITHOUT a corresponding struct addition
     // would silently round-trip as JSON. This test guards the
     // existing shape; SDK-minor field additions update the test.
@@ -133,7 +141,6 @@ fn metadata_entry_omits_unknown_status_field_on_serialize() {
         valid_type_id(),
         json!({"k": "v"}),
         datetime!(2025-01-01 00:00:00 UTC),
-        7,
     );
     let value: serde_json::Value = serde_json::to_value(&entry).expect("serialize");
     let object = value.as_object().expect("object");
@@ -142,7 +149,7 @@ fn metadata_entry_omits_unknown_status_field_on_serialize() {
     keys_sorted.sort_unstable();
     assert_eq!(
         keys_sorted,
-        vec!["type_id", "updated_at", "value", "version"],
+        vec!["type_id", "updated_at", "value"],
         "MetadataEntry wire keys drifted"
     );
 }

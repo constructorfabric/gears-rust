@@ -11,7 +11,10 @@ use crate::domain::error::DomainError;
 /// that has dropped `listing.max_top` below it would otherwise be
 /// bypassed — clamp here so the service signature stays a thin
 /// `(scope, target, &ODataQuery)` forward.
-pub(super) fn clamp_listing_top(mut query: ODataQuery, max_top: u32) -> ODataQuery {
+///
+/// The in-process contract client (`crate::client`) applies the same clamp,
+/// so a listing answers the same page size locally and over REST.
+pub(crate) fn clamp_listing_top(mut query: ODataQuery, max_top: u32) -> ODataQuery {
     let cap = u64::from(max_top);
     query.limit = Some(query.limit.map_or(cap, |requested| requested.min(cap)));
     query
