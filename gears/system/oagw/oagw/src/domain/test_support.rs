@@ -914,6 +914,7 @@ pub struct TestDpBuilder {
     token_cache_config: TokenCacheConfig,
     websocket_idle_timeout: Option<Duration>,
     websocket_close_timeout: Option<Duration>,
+    websocket_rejection_body_limit: Option<usize>,
     metrics: Option<Arc<dyn crate::domain::ports::OagwMetricsPort>>,
     transform_plugins: Vec<(String, Arc<dyn crate::domain::plugin::TransformPlugin>)>,
     auth_plugins: Vec<(String, Arc<dyn crate::domain::plugin::AuthPlugin>)>,
@@ -935,6 +936,7 @@ impl TestDpBuilder {
             token_cache_config: TokenCacheConfig::default(),
             websocket_idle_timeout: None,
             websocket_close_timeout: None,
+            websocket_rejection_body_limit: None,
             metrics: None,
             transform_plugins: Vec::new(),
             auth_plugins: Vec::new(),
@@ -1049,6 +1051,13 @@ impl TestDpBuilder {
         self
     }
 
+    /// Override the relayed body limit of a refused WebSocket upgrade.
+    #[must_use]
+    pub fn with_websocket_rejection_body_limit(mut self, bytes: usize) -> Self {
+        self.websocket_rejection_body_limit = Some(bytes);
+        self
+    }
+
     /// Resolve upstream hosts in the engine under the default SSRF policy.
     #[must_use]
     pub fn with_upstream_ssrf_policy(mut self) -> Self {
@@ -1147,6 +1156,9 @@ impl TestDpBuilder {
         }
         if let Some(timeout) = self.websocket_close_timeout {
             svc = svc.with_websocket_close_timeout(timeout);
+        }
+        if let Some(bytes) = self.websocket_rejection_body_limit {
+            svc = svc.with_websocket_rejection_body_limit(bytes);
         }
         for (plugin_id, plugin) in self.transform_plugins {
             svc = svc.with_transform_plugin(&plugin_id, plugin);
