@@ -216,6 +216,25 @@ impl Broker {
         finished
     }
 
+    /// The version `cf-gears-event-broker-server --version` prints. A release
+    /// moves it, so a test compares with this and never with a literal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process cannot start, does not end within the start
+    /// bound, fails, or prints anything but its name and version.
+    pub async fn version(binaries: &Binaries) -> String {
+        let mut command = Spawned::command(&binaries.broker());
+        command.arg("--version");
+        let finished = Spawned::run_to_end("event-broker --version", command, &[]).await;
+        let text = finished.output.text();
+        assert!(finished.status.success(), "{}: {text}", finished.status);
+        let Some(version) = text.strip_prefix("cf-gears-event-broker-server ") else {
+            panic!("--version prints the name and the version: {text}");
+        };
+        version.to_owned()
+    }
+
     /// The committed file:
     /// `examples/event-broker-expense-reports/deploy/compose/config/event-broker.yaml`.
     fn committed_path() -> PathBuf {
@@ -571,27 +590,24 @@ impl RunningBroker {
     /// directory, and answers `/health` 200 with a report holding its own
     /// readiness check.
     ///
-    /// `/readyz` alone can answer 200 up to 2 s before the broker's own
-    /// readiness check runs. The toolkit serves a healthcheck report cached
-    /// for 2 s (`libs/toolkit/src/healthcheck.rs:217`, `:255-260`), and marks
-    /// startup complete when the routes attach
-    /// (`libs/toolkit/src/runtime/oop_serve.rs:1176`), so a report computed
-    /// before the broker's check was registered can still answer. That check
-    /// passes once the ingest outbox is installed and the cluster
+    /// `/readyz` answers 200 only after the broker's own readiness check
+    /// passed. The toolkit registers the check before it marks startup
+    /// complete (`libs/toolkit/src/runtime/oop_serve.rs:1176`), and a
+    /// healthcheck report, cached for 2 s or not, covers every check
+    /// registered by then (`libs/toolkit/src/healthcheck.rs:259-295`). That
+    /// check passes once the ingest outbox is installed and the cluster
     /// requirements are met
     /// (`gears/system/event-broker/event-broker/src/module.rs:466-498`). The
     /// outbox is installed after the specification load and the cluster
     /// wiring, and [`OUTBOX_STARTED`] follows it
     /// (`gears/system/event-broker/event-broker/src/module.rs:572`, `:584`,
-    /// `:587`, `:912`), but that line proves only the storage half. So
-    /// `/health` (`libs/toolkit/src/runtime/oop_serve.rs:438`) is polled
-    /// until it answers 200 with a report whose components hold the
-    /// broker's check: a report holds only the checks registered when it was
-    /// computed (`libs/toolkit/src/healthcheck.rs:263-285`), so that one was
-    /// computed after the registration, and its 200 means the whole check,
-    /// the cluster half included, passed then. So once this returns, the
-    /// broker has loaded the specifications it serves, installed its outbox
-    /// and met its cluster requirements.
+    /// `:587`, `:912`), but that line proves only the storage half. `/health`
+    /// (`libs/toolkit/src/runtime/oop_serve.rs:438`) names the checks its
+    /// report holds, so its 200 with the broker's check among them shows
+    /// directly that the whole check, the cluster half included, was
+    /// registered and passed. So once this returns, the broker has loaded the
+    /// specifications it serves, installed its outbox and met its cluster
+    /// requirements.
     ///
     /// # Panics
     ///

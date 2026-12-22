@@ -21,6 +21,167 @@ read model and compiled gRPC ownership-pin authority; directory adapter
 selection, storage and replication are gear-owned. `GearManager` only exposes
 cluster-agnostic writes for complete records (upsert, remove, replace-all).
 
+## Shared storage
+
+The default `storage.backend: memory` preserves the existing single-process
+behavior. To share registrations across service-discovery replicas, select a
+cluster cache plugin and enable its feature on the host binary:
+
+```yaml
+gears:
+  service-discovery:
+    config:
+      storage:
+        backend: postgres
+        postgres:
+          connection_string: ${DATABASE_URL}
+          schema: service_discovery
+```
+
+Available choices are `k8s`, `postgres`, and `redis`; each requires its
+corresponding `storage-<backend>` Cargo feature and its own plugin configuration.
+The host forwards these as `service-discovery-storage-<backend>` features (for
+example, `--features service-discovery-storage-postgres`). A selected backend
+without its feature or configuration fails at startup. Shared mode requires a
+linearizable cache. Redis directory storage requires a durable standalone node
+with no replicas (`appendonly yes` and `appendfsync always`). Set
+`storage.redis.wait_replicas` to zero or omit it, since this topology cannot
+acknowledge a positive replica count. For restricted Redis credentials, grant
+`+time` so deadline-guarded renewals can check Redis server time. Plugin config
+fields that support `${VAR}` expansion keep that behavior when configured through
+service-discovery.
+
+Directory Redis storage enables `storage.redis.value_watch_notifications` by default.
+This requires Redis 7 or later and `watch_mode: publish`. Give the Directory's Redis
+credentials permission to publish to the value channels under
+`<key_prefix>:e:v:<database>:` in addition to the Redis plugin's existing watch
+permissions. Redis also requires a grant for the exact `PSUBSCRIBE` pattern.
+For the default prefix and database, use `&cluster:e:v:0:*` to grant both
+operations on the shared value stream. The subscription covers the entire
+value channel family for that prefix and database, and the plugin filters for
+Directory keys locally. The database number comes from the effective Redis
+connection configuration. Restrict permission to publish on the Directory's
+value channels to trusted credentials because replicas trust the supplied
+entries. A denied subscription keeps the replica unready and a
+denied publication fails the heartbeat. Set `value_watch_notifications: false` on all
+Directory replicas to retain key-only watch behavior on Redis installations that
+need the legacy ACL or configuration. Switch modes across all replicas together.
+
+### Isolate the directory's store
+
+The directory treats **every** `directory/*` record in its store as
+authoritative: a record under `directory/inst/<gear>/<instance>` with a live
+lease and a stable claim is served as that gear's endpoint. The registration
+identity check runs on the gRPC write path, not on the store, so any other
+component that can *write* the store — it needs write access only, not a
+DirectoryService identity — can add or change directory entries for any gear and
+redirect its callers, bypassing the per-gear registration binding. (A single
+`directory/` record that does not decode also fails a replica's snapshot load.)
+
+Give the directory an access scope that no other cache consumer can write.
+Use separate credentials and restrict them to the directory's store. A naming
+prefix alone separates keys from other consumers with broad write access:
+
+- **PostgreSQL** — a dedicated `schema:` (the `cluster_cache` table lives there),
+  or a database used by nothing else. The plugin default is the shared `public`
+  schema.
+- **Redis** — a dedicated `key_prefix:` and/or `database:`. The plugin default
+  `key_prefix` is the shared `cluster`.
+- **Kubernetes** — use a dedicated `namespace:` with RBAC limiting write access.
+  Distinct `lease_prefix:` values can still produce identical Kubernetes
+  object names for long cache keys. Use separate namespaces for strict
+  isolation. See the [Kubernetes cache storage design](../cluster/plugins/k8s-cluster-plugin/docs/DESIGN.md#67-the-crd-is-an-operator-prerequisite-verified-at-startup).
+
+The gear cannot tell whether a store is exclusive — a dedicated database whose
+`public` schema belongs solely to the directory is legitimately safe, while a
+shared `public` schema is not — so isolation is an operator responsibility
+rather than something the gear enforces at startup.
+
+The gear owns the selected plugin's lifecycle and uses the existing local
+read model plus a cache-backed write-through/change-feed adapter. Heartbeats
+normally issue one guarded mutation at the cache interface. PostgreSQL and Redis
+check the renewal cutoff against server time as part of the write. Kubernetes
+uses two guarded API writes for prepare and confirm, and requires participating
+clocks to stay within 1 s of each other, including across restart. A cache miss or
+conflict can require a read. See the [lease acceptance rules](../../../docs/arch/toolkit-oop/ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md#accepting-and-closing-a-lease).
+
+Replicas opt into value-carrying watch events for lease keys. A renewal with a matching generation and registration
+revision reuses the known claim-filtered registration and applies the committed
+lease deadline and reported state without a cache read. Key-only notifications
+and unknown registrations fall back to reading the cache. Each service ownership change
+requires one claim read. The replica updates visibility from local advertisements,
+preserving any newer heartbeat. Replicas load an initial snapshot and keep
+processing changes during periodic scans scheduled every 30 seconds. On watch
+lag or disconnect they resubscribe and reload a snapshot. The janitor checks
+the current owner's instances before clearing a stale claim.
+
+The Flight Control Helm chart's `values-directory-postgres.yaml` opts into
+shared PostgreSQL storage for the Directory. See the
+[Flight Control chart instructions](../../../apps/cf-gears-flight-control/README.md#helm-directory-storage)
+for the image and Secret configuration.
+
+### Real-backend integration tests
+
+These opt-in tests start separate plugin instances against a disposable store
+and exercise the service-discovery cache adapter, including remote changes,
+service-name contention, heartbeat fencing, replica restart, lease expiry and
+janitor cleanup. A real-PostgreSQL gear-level test also starts two gear replicas,
+checks snapshot-gated readiness, forces the reader's first change feed to fail,
+and verifies that a fresh snapshot recovers the missed registration. It pauses
+and resumes its disposable PostgreSQL container to check that readiness retains
+the last snapshot and writes/feed updates recover, and exercises the scheduled
+janitor loop with a short test interval. Redis startup tests verify plugin
+cleanup when the directory rejects the cache's consistency declaration and
+when the host fails during system `post_init`. Docker must be running. The
+Kubernetes test also requires permission to run a privileged k3s container.
+
+These tests are gated by the `integration` feature. From the repository root:
+
+```sh
+make test-integration LANE=service-discovery-storage  # PostgreSQL and Redis
+make test-service-discovery-k8s                        # k3s (privileged Docker)
+```
+
+Or run one backend directly:
+
+```sh
+cargo test -p cf-gears-service-discovery --features integration --lib cache_directory_backend::integration_tests::postgres_shared_directory
+cargo test -p cf-gears-service-discovery --features integration --lib cache_directory_backend::integration_tests::redis_shared_directory
+cargo test -p cf-gears-service-discovery --features integration --lib cache_directory_backend::integration_tests::k8s_shared_directory
+cargo test -p cf-gears-service-discovery --features integration --lib gear::tests::integration_tests::real_postgres_gears_recover_after_a_change_feed_disconnect
+```
+
+All three images come from the workspace test-container pins
+(`libs/test-containers`) and honor `GEARS_TEST_PG_TAG`, `GEARS_TEST_REDIS_TAG`
+and `GEARS_TEST_K3S_TAG`. Each test removes only its own container.
+
+The steady-state heartbeat assertion counts one mutation and zero reads at
+the cache interface.
+
+Redis runs with AOF and `appendfsync always` because the plugin requires those
+settings to declare the cache linearizable. Its data directory is ephemeral, and
+the tests restart plugin instances rather than the Redis server, so they do not
+verify Redis data durability across a server restart.
+
+### Directory watch load test
+
+The opt-in k3s benchmark starts a writer and a reader on the same store. Run
+this from the repository root to interrupt heartbeats for 100 of 1,000 instances:
+
+```sh
+DIRECTORY_BENCH_INSTANCES=1000 DIRECTORY_BENCH_OUTAGE=1 \
+DIRECTORY_BENCH_CONCURRENCY=3 DIRECTORY_BENCH_REGISTRATION_CONCURRENCY=32 \
+DIRECTORY_BENCH_K3S_DIAGNOSTICS=1 \
+cargo test -p cf-gears-service-discovery --all-features --lib \
+  k8s_directory_heartbeat_benchmark -- --ignored --nocapture
+```
+
+The benchmark observes the raw watch without the gear's resubscription loop.
+It allows five seconds for delivery after the workload. Missing renewal
+observations, a broken stream or cache API 5xx responses fail the test even
+when a final snapshot contains all registrations. Inspect `DIRECTORY_BENCH`
+for request counts, recovery totals and delivery latency.
+
 ## Registration authorization
 
 `RegisterInstance` / `DeregisterInstance` / `Heartbeat` authorize the
@@ -86,11 +247,12 @@ startup against the same rule that advertised names must satisfy, so a malformed
 fails loudly rather than silently matching nothing. Empty by default; names absent
 everywhere keep first-registration ownership.
 
-### `lease`
+## Registration lifecycle
 
-Instance liveness is lease-based (ADR-0011). Every `RegisterInstance` and
-`Heartbeat` renews an instance's lease to `now + ttl`; the directory derives an
-instance's observable state from the lease and the state the instance reports:
+A new registration receives a lease. An accepted heartbeat extends it, while
+replaying the initial register request returns the existing acknowledgment.
+The directory derives the observable state from the committed lease deadline and
+the reported state.
 
 | Condition | Observed state | Serving |
 |---|---|---|
@@ -100,12 +262,33 @@ instance's observable state from the lease and the state the instance reports:
 | lease expired, less than `grace` ago | `Quarantined` | no |
 | lease expired `grace` ago or more | not returned | — |
 
-`RegisterInstance` returns the granted `ttl` so a worker heartbeats every
-`ttl / 3`. A crashed instance stops being preferred for new traffic within
-`ttl` and becomes unobservable within `ttl + grace`; the lease sweeper then
-reclaims it from the local snapshot. A heartbeat for an instance the directory
-does not know returns `NOT_FOUND`, so the worker re-registers within one
-heartbeat.
+Workers heartbeat every `ttl / 3`. During grace, a quarantined instance can
+still be selected as a fallback and its owner can renew before the cutoff. The
+instance becomes invisible locally at the confirmed lease deadline plus grace,
+and storage closes and reclaims it separately. The worker re-registers after
+confirmed absence (`NOT_FOUND`) and stops renewing on an ownership conflict.
+Clients enforce the confirmed route deadline even if the directory becomes
+unavailable. See [ADR-0011](../../../docs/arch/toolkit-oop/ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md#instance-lease).
+
+Upgrade directory replicas and callers together. See the
+[Directory SDK migration notes](../../../libs/system-sdks/sdks/directory/README.md#migration).
+
+### Excluding failed endpoints
+
+`ResolveRestService` and `ResolveGrpcService` accept `exclude_uris`, the
+endpoints a caller saw fail. A request with exclusions returns only a serving
+instance at another address and sets `exclusions_applied`. It returns
+`NOT_FOUND` when there is none, without the fallback described above. More than
+16 URIs or a malformed URI is `INVALID_ARGUMENT`. Exclusions apply to that
+request only. They change neither the registry nor the ordinary rotation.
+
+Upgrade all directory replicas before enabling a client feature that depends on
+filtered lookups. An older replica ignores the exclusions. If it returns an
+endpoint, the response is not acknowledged and the client reports the lookup as
+unsupported. If it returns `NOT_FOUND`, the client still reports not found. See the
+[client contract](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
+
+### `lease`
 
 Both `ttl` and `grace` are humantime durations and default to `30s`:
 

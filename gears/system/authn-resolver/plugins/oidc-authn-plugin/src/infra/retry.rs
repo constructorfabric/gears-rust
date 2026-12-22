@@ -3,7 +3,6 @@
 use std::error::Error as _;
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -76,10 +75,6 @@ pub fn is_local_client_failure(error: &HttpError) -> bool {
 ///
 /// A request that never reached the `IdP` is `HttpClientUnavailable`, which
 /// the circuit breaker does not count; everything else is `IdpUnreachable`.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "the score comes from the expansion of three tracing macros"
-)]
 pub fn idp_get_error(
     error: &RetriedRequestError,
     endpoint: &'static str,
@@ -133,6 +128,28 @@ pub fn retry_after_delay(response: &IdpResponse, max_backoff: Duration) -> Optio
     parse_retry_after_delay(raw, SystemTime::now(), max_backoff)
 }
 
+/// Shared delay schedule. Only callers retrying HTTP responses supply a
+/// one-shot `Retry-After` override, already capped and never jittered.
+fn retry_delays(
+    policy: &RetryPolicyConfig,
+    retry_after_ms: Option<&AtomicU64>,
+) -> impl Iterator<Item = Duration> {
+    ExponentialBackoff::from_millis(policy.backoff_base_ms)
+        .factor(policy.backoff_factor)
+        .max_delay(policy.max_backoff)
+        .map(move |computed| {
+            let override_ms = retry_after_ms.map_or(0, |cell| cell.swap(0, Ordering::Relaxed));
+            if override_ms > 0 {
+                Duration::from_millis(override_ms)
+            } else if policy.jitter {
+                jitter(computed)
+            } else {
+                computed
+            }
+        })
+        .take(policy.max_retries as usize)
+}
+
 /// Send a request and apply the shared outbound `IdP` retry policy.
 ///
 /// The closure is called once per attempt so callers can rebuild non-cloneable
@@ -149,31 +166,11 @@ where
     // next delay. The action writes the parsed value (ms; `0` = none) here and
     // the strategy consumes it, so the override rides inside tokio-retry instead
     // of a separate bespoke sleep.
-    let retry_after_ms = Arc::new(AtomicU64::new(0));
-
-    let jitter_on = policy.jitter;
-    let strat_cell = Arc::clone(&retry_after_ms);
-    let strategy = ExponentialBackoff::from_millis(policy.backoff_base_ms)
-        .factor(policy.backoff_factor)
-        .max_delay(policy.max_backoff)
-        .map(move |computed| {
-            let override_ms = strat_cell.swap(0, Ordering::Relaxed);
-            if override_ms > 0 {
-                // `Retry-After` is server-authoritative — used verbatim (already
-                // capped to `max_backoff`), never jittered.
-                Duration::from_millis(override_ms)
-            } else if jitter_on {
-                jitter(computed)
-            } else {
-                computed
-            }
-        })
-        .take(policy.max_retries as usize);
-
+    let retry_after_ms = AtomicU64::new(0);
+    let strategy = retry_delays(policy, Some(&retry_after_ms));
     let max_backoff = policy.max_backoff;
-    let action_cell = Arc::clone(&retry_after_ms);
     let action = || {
-        let cell = Arc::clone(&action_cell);
+        let cell = &retry_after_ms;
         let fut = send();
         async move {
             match fut.await {
@@ -203,6 +200,23 @@ where
     };
 
     RetryIf::start(strategy, action, retryable).await
+}
+
+/// Retry the token POST only on connection failure ([`is_retryable_transport`])
+/// to avoid duplicate issuance. Return every response, including `429` and `5xx`.
+///
+/// # Errors
+///
+/// The last transport error.
+pub async fn send_retrying_unsent<F, Fut>(
+    policy: &RetryPolicyConfig,
+    send: F,
+) -> Result<IdpResponse, HttpError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<IdpResponse, HttpError>>,
+{
+    RetryIf::start(retry_delays(policy, None), send, is_retryable_transport).await
 }
 
 fn parse_retry_after_delay(raw: &str, now: SystemTime, max_backoff: Duration) -> Option<Duration> {
@@ -278,6 +292,27 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_overrides_only_one_delay_in_the_shared_schedule() {
+        let policy = RetryPolicyConfig {
+            max_retries: 3,
+            backoff_base_ms: 2,
+            backoff_factor: 50,
+            max_backoff: Duration::from_millis(300),
+            jitter: false,
+        };
+        let delay = AtomicU64::new(0);
+        let mut responses = retry_delays(&policy, Some(&delay));
+        let mut unsent = retry_delays(&policy, None);
+        assert_eq!(responses.next(), unsent.next());
+        delay.store(17, Ordering::Relaxed);
+        assert_eq!(responses.next(), Some(Duration::from_millis(17)));
+        assert_eq!(unsent.next(), Some(Duration::from_millis(200)));
+        assert_eq!(responses.next(), Some(policy.max_backoff));
+        assert_eq!(unsent.next(), Some(policy.max_backoff));
+        assert!(responses.next().is_none() && unsent.next().is_none());
+    }
+
+    #[test]
     fn does_not_retry_timeouts() {
         assert!(!is_retryable_transport(&transport(io::ErrorKind::TimedOut)));
         assert!(!is_retryable_transport(&HttpError::Timeout(
@@ -327,7 +362,8 @@ mod tests {
             ))
             .build()
             .expect("client should build");
-        let client = crate::infra::idp_http::IdpHttpClient::new(http, Duration::from_secs(5));
+        let client =
+            crate::infra::idp_http::IdpHttpClient::new(http.clone(), http, Duration::from_secs(5));
 
         let error = client
             .get(&url::Url::parse("https://idp.example.com/").expect("URL should parse"))

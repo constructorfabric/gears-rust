@@ -13,12 +13,16 @@
 //! signal), and [`CacheRegistry`] routes an event's key to the exact- and
 //! prefix-subscribers that match it.
 
+use std::cell::OnceCell;
+
 use dashmap::DashMap;
 use k8s_openapi::jiff::Timestamp;
 use kube::runtime::watcher::Event;
 
-use cluster_sdk::ClusterError;
-use cluster_sdk::cache::{CacheEvent, CacheWatchEvent, CacheWatchSender, CacheWatchTrySendError};
+use cluster_sdk::cache::{
+    CacheEntry, CacheEvent, CacheWatchEvent, CacheWatchSender, CacheWatchTrySendError,
+};
+use cluster_sdk::{ClusterError, MAX_WATCH_VALUE_BYTES};
 
 use super::is_expired;
 use crate::crd::ClusterCacheEntry;
@@ -58,20 +62,28 @@ pub fn key_of(entry: &ClusterCacheEntry) -> Option<String> {
 /// - `Init` → [`CacheSignal::Relisted`] (emit `Reset`).
 /// - `InitDone`, or an object with no recoverable key → [`CacheSignal::Quiet`].
 ///
-/// The watch carries no value (`CacheEvent` is key-only, §6.3): a subscriber that
-/// wants the new value calls `get(key)`. The expired-vs-deleted distinction is read
+/// Ordinary watch events are key-only. The expired-vs-deleted distinction is read
 /// straight off the delete payload's `expiresAt` — the `Delete` event carries the
 /// last-known spec, so no side table is needed (§6.3, TESTING §2). It matters to a
 /// consumer that treats a TTL lapse (`Expired`) differently from an explicit removal
 /// (`Deleted`), and `SC-CACHE-010` asserts a TTL expiry surfaces as `Expired`.
 #[must_use]
-pub fn classify_event(event: Event<ClusterCacheEntry>) -> CacheSignal {
+pub fn classify_event(event: &Event<ClusterCacheEntry>) -> CacheSignal {
     match event {
-        Event::Apply(entry) | Event::InitApply(entry) => key_of(&entry)
+        Event::Apply(entry)
+            if entry
+                .metadata
+                .annotations
+                .as_ref()
+                .is_some_and(|a| a.contains_key(super::PREPARED_CAS)) =>
+        {
+            CacheSignal::Quiet
+        }
+        Event::Apply(entry) | Event::InitApply(entry) => key_of(entry)
             .map_or(CacheSignal::Quiet, |key| {
                 CacheSignal::Event(CacheEvent::Changed { key })
             }),
-        Event::Delete(entry) => key_of(&entry).map_or(CacheSignal::Quiet, |key| {
+        Event::Delete(entry) => key_of(entry).map_or(CacheSignal::Quiet, |key| {
             let event = if is_expired(entry.spec.expires_at.as_deref(), Timestamp::now()) {
                 CacheEvent::Expired { key }
             } else {
@@ -101,9 +113,26 @@ impl Interest {
     }
 }
 
+/// Expired, terminating or unreadable objects still produce a key-only hint.
+fn live_event_value(entry: &ClusterCacheEntry) -> Option<CacheEntry> {
+    if entry.metadata.deletion_timestamp.is_some()
+        || base64::encoded_len(MAX_WATCH_VALUE_BYTES, true)
+            .is_some_and(|limit| entry.spec.value.len() > limit)
+        || is_expired(entry.spec.expires_at.as_deref(), Timestamp::now())
+    {
+        return None;
+    }
+    entry
+        .spec
+        .to_cache_entry()
+        .ok()
+        .filter(|entry| entry.value.len() <= MAX_WATCH_VALUE_BYTES)
+}
+
 /// One registered subscriber: its interest and the sender to fan events into.
 struct Subscriber {
     interest: Interest,
+    value_prefix: Option<String>,
     sender: CacheWatchSender,
     /// Events dropped because this subscriber's buffer was full, drained as a
     /// synthesized [`CacheWatchEvent::Lagged`] the next time delivery succeeds
@@ -161,15 +190,29 @@ impl CacheRegistry {
 
     /// Registers an exact-key subscriber, returning its deregistration id.
     pub fn subscribe_key(&self, key: &str, sender: CacheWatchSender) -> u64 {
-        self.insert(Interest::Exact(key.to_owned()), sender)
+        self.insert(Interest::Exact(key.to_owned()), None, sender)
     }
 
     /// Registers a prefix subscriber, returning its deregistration id.
-    pub fn subscribe_prefix(&self, prefix: &str, sender: CacheWatchSender) -> u64 {
-        self.insert(Interest::Prefix(prefix.to_owned()), sender)
+    pub fn subscribe_prefix(
+        &self,
+        prefix: &str,
+        value_prefix: Option<&str>,
+        sender: CacheWatchSender,
+    ) -> u64 {
+        self.insert(
+            Interest::Prefix(prefix.to_owned()),
+            value_prefix.map(str::to_owned),
+            sender,
+        )
     }
 
-    fn insert(&self, interest: Interest, sender: CacheWatchSender) -> u64 {
+    fn insert(
+        &self,
+        interest: Interest,
+        value_prefix: Option<String>,
+        sender: CacheWatchSender,
+    ) -> u64 {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -177,6 +220,7 @@ impl CacheRegistry {
             id,
             Subscriber {
                 interest,
+                value_prefix,
                 sender,
                 dropped: std::sync::atomic::AtomicU64::new(0),
             },
@@ -220,8 +264,9 @@ impl CacheRegistry {
     /// map for the process lifetime. Pruning is still event-driven, so a namespace with
     /// no cache writes at all reclaims nothing — acceptable, since unbounded growth
     /// needs unbounded `watch()` calls and any write to any key triggers a full sweep.
-    pub fn dispatch(&self, event: &CacheEvent) {
+    pub fn dispatch(&self, event: &CacheEvent, applied: Option<&ClusterCacheEntry>) {
         let key = event.key();
+        let decoded = OnceCell::<Option<CacheEntry>>::new();
         let mut dead = Vec::new();
         for entry in &self.subscribers {
             let subscriber = entry.value();
@@ -231,9 +276,26 @@ impl CacheRegistry {
                 dead.push(*entry.key());
                 continue;
             }
-            if subscriber.interest.matches(key)
-                && !deliver(subscriber, CacheWatchEvent::Event(event.clone()))
-            {
+            if !subscriber.interest.matches(key) {
+                continue;
+            }
+            let value = subscriber
+                .value_prefix
+                .as_ref()
+                .filter(|prefix| key.starts_with(prefix.as_str()))
+                .and_then(|_| {
+                    decoded
+                        .get_or_init(|| applied.and_then(live_event_value))
+                        .as_ref()
+                });
+            let message = match value {
+                Some(entry) => CacheWatchEvent::ChangedWithValue {
+                    key: key.to_owned(),
+                    entry: entry.clone(),
+                },
+                None => CacheWatchEvent::Event(event.clone()),
+            };
+            if !deliver(subscriber, message) {
                 dead.push(*entry.key());
             }
         }
@@ -315,7 +377,7 @@ mod tests {
     #[test]
     fn apply_and_delete_map_to_keyed_events() {
         assert_eq!(
-            classify_event(Event::Apply(entry_named(Some("shard/7")))),
+            classify_event(&Event::Apply(entry_named(Some("shard/7")))),
             CacheSignal::Event(CacheEvent::Changed {
                 key: "shard/7".to_owned()
             })
@@ -323,14 +385,14 @@ mod tests {
         // A delete of an entry with no expiry, or one still inside its TTL, is a
         // plain `Deleted`.
         assert_eq!(
-            classify_event(Event::Delete(entry_named(Some("shard/7")))),
+            classify_event(&Event::Delete(entry_named(Some("shard/7")))),
             CacheSignal::Event(CacheEvent::Deleted {
                 key: "shard/7".to_owned()
             })
         );
         let future = "2999-01-01T00:00:00Z";
         assert_eq!(
-            classify_event(Event::Delete(entry_named_expiring(
+            classify_event(&Event::Delete(entry_named_expiring(
                 Some("shard/7"),
                 Some(future)
             ))),
@@ -340,13 +402,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prepared_update_is_quiet_but_relist_exposes_committed_value() {
+        let key = "lease/key";
+        let mut prepared = entry_named(Some(key));
+        prepared
+            .metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert(super::super::PREPARED_CAS.to_owned(), "attempt".to_owned());
+        assert_eq!(
+            classify_event(&Event::Apply(prepared.clone())),
+            CacheSignal::Quiet
+        );
+        assert_eq!(
+            classify_event(&Event::InitApply(prepared.clone())),
+            CacheSignal::Event(CacheEvent::Changed {
+                key: key.to_owned()
+            })
+        );
+        let value = super::live_event_value(&prepared);
+        assert!(matches!(value, Some(entry) if entry.version == 1 && entry.value == b"v"));
+    }
+
     /// A `Delete` whose `expiresAt` is already in the past is a TTL lapse, not an
     /// explicit removal — it maps to `Expired` (SC-CACHE-010, DESIGN §6.3).
     #[test]
     fn delete_past_expiry_maps_to_expired() {
         let past = "2000-01-01T00:00:00Z";
         assert_eq!(
-            classify_event(Event::Delete(entry_named_expiring(
+            classify_event(&Event::Delete(entry_named_expiring(
                 Some("shard/7"),
                 Some(past)
             ))),
@@ -358,11 +443,11 @@ mod tests {
 
     #[test]
     fn relist_boundaries_and_unkeyed_objects_are_signalled() {
-        assert_eq!(classify_event(Event::Init), CacheSignal::Relisted);
-        assert_eq!(classify_event(Event::InitDone), CacheSignal::Quiet);
+        assert_eq!(classify_event(&Event::Init), CacheSignal::Relisted);
+        assert_eq!(classify_event(&Event::InitDone), CacheSignal::Quiet);
         // An object without our name annotation cannot be keyed → Quiet.
         assert_eq!(
-            classify_event(Event::Apply(entry_named(None))),
+            classify_event(&Event::Apply(entry_named(None))),
             CacheSignal::Quiet
         );
         assert_eq!(key_of(&entry_named(None)), None);
@@ -376,12 +461,15 @@ mod tests {
         let (other_tx, mut other) = CacheWatch::channel(8);
 
         registry.subscribe_key("shard/7", exact_tx);
-        registry.subscribe_prefix("shard/", prefix_tx);
+        registry.subscribe_prefix("shard/", None, prefix_tx);
         registry.subscribe_key("unrelated", other_tx);
 
-        registry.dispatch(&CacheEvent::Changed {
-            key: "shard/7".to_owned(),
-        });
+        registry.dispatch(
+            &CacheEvent::Changed {
+                key: "shard/7".to_owned(),
+            },
+            None,
+        );
 
         // Exact and prefix both see it; the unrelated key does not.
         assert!(matches!(
@@ -401,16 +489,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opted_in_prefix_receives_only_live_small_values_for_its_value_prefix() {
+        let registry = CacheRegistry::new();
+        let (ordinary_tx, mut ordinary) = CacheWatch::channel(8);
+        let (valued_tx, mut valued) = CacheWatch::channel(8);
+        registry.subscribe_prefix("directory/", None, ordinary_tx);
+        registry.subscribe_prefix("directory/", Some("directory/lease/"), valued_tx);
+
+        for (entry, with_value) in [
+            (entry_named(Some("directory/lease/k")), true),
+            (entry_named(Some("directory/instance/k")), false),
+            (
+                entry_named_expiring(Some("directory/lease/k"), Some("2000-01-01T00:00:00Z")),
+                false,
+            ),
+            (
+                {
+                    let mut entry = entry_named(Some("directory/lease/k"));
+                    entry.spec = ClusterCacheEntrySpec::new(
+                        &vec![0; cluster_sdk::MAX_WATCH_VALUE_BYTES + 1],
+                        1,
+                        None,
+                    );
+                    entry
+                },
+                false,
+            ),
+        ] {
+            let Some(key) = key_of(&entry) else {
+                panic!("watch test entry is unnamed")
+            };
+            registry.dispatch(&CacheEvent::Changed { key: key.clone() }, Some(&entry));
+            assert!(matches!(
+                ordinary.recv().await,
+                Some(CacheWatchEvent::Event(CacheEvent::Changed { key: observed })) if observed == key
+            ));
+            match valued.recv().await {
+                Some(CacheWatchEvent::ChangedWithValue {
+                    key: observed,
+                    entry,
+                }) => {
+                    assert!(with_value);
+                    assert_eq!(observed, key);
+                    assert_eq!(entry.value, b"v");
+                    assert_eq!(entry.version, 1);
+                }
+                Some(CacheWatchEvent::Event(CacheEvent::Changed { key: observed })) => {
+                    assert!(!with_value);
+                    assert_eq!(observed, key);
+                }
+                event => panic!("unexpected watch event: {event:?}"),
+            }
+        }
+
+        registry.broadcast_reset();
+        assert!(matches!(valued.recv().await, Some(CacheWatchEvent::Reset)));
+        let key = "directory/lease/k".to_owned();
+        registry.dispatch(&CacheEvent::Expired { key }, None);
+        assert!(matches!(
+            valued.recv().await,
+            Some(CacheWatchEvent::Event(CacheEvent::Expired { .. }))
+        ));
+    }
+
+    #[tokio::test]
     async fn a_dropped_subscriber_is_pruned_on_dispatch() {
         let registry = CacheRegistry::new();
         let (tx, watch) = CacheWatch::channel(8);
-        registry.subscribe_prefix("p/", tx);
+        registry.subscribe_prefix("p/", None, tx);
         assert_eq!(registry.len(), 1);
         drop(watch); // consumer gone
 
-        registry.dispatch(&CacheEvent::Changed {
-            key: "p/1".to_owned(),
-        });
+        registry.dispatch(
+            &CacheEvent::Changed {
+                key: "p/1".to_owned(),
+            },
+            None,
+        );
         assert!(registry.is_empty(), "a closed subscriber is pruned");
     }
 
@@ -422,7 +577,7 @@ mod tests {
         let (a, mut wa) = CacheWatch::channel(8);
         let (b, mut wb) = CacheWatch::channel(8);
         registry.subscribe_key("a", a);
-        registry.subscribe_prefix("p/", b);
+        registry.subscribe_prefix("p/", None, b);
         assert_eq!(registry.len(), 2);
 
         registry.broadcast_closed(&ClusterError::Shutdown);
@@ -470,9 +625,12 @@ mod tests {
         assert_eq!(registry.len(), 101);
 
         // One dispatch on the hot key reclaims all 100 closed, unmatched subscribers.
-        registry.dispatch(&CacheEvent::Changed {
-            key: "hot".to_owned(),
-        });
+        registry.dispatch(
+            &CacheEvent::Changed {
+                key: "hot".to_owned(),
+            },
+            None,
+        );
         assert_eq!(
             registry.len(),
             1,
@@ -485,7 +643,7 @@ mod tests {
         let registry = CacheRegistry::new();
         let (dead_tx, dead) = CacheWatch::channel(8);
         let (live_tx, mut live) = CacheWatch::channel(8);
-        registry.subscribe_prefix("p/", dead_tx);
+        registry.subscribe_prefix("p/", None, dead_tx);
         registry.subscribe_key("live", live_tx);
         drop(dead);
         assert_eq!(registry.len(), 2);

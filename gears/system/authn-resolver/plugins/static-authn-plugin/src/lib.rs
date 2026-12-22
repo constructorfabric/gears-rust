@@ -4,7 +4,8 @@
 //!
 //! ## Modes
 //!
-//! - **`accept_all`** (default): Accepts any non-empty token, returns configured default identity.
+//! - **`accept_all`**: Accepts any non-empty token, returns configured default identity. Never a
+//!   default: `mode` must be set explicitly.
 //!   Replaces the `auth_disabled` use case for scenarios that still need a `SecurityContext`.
 //!
 //! - **`static_tokens`**: Maps specific tokens to specific identities. Useful for E2E tests

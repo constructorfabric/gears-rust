@@ -109,6 +109,9 @@ impl std::fmt::Debug for InternalTokenProvider {
     }
 }
 
+/// [`ClientConfig::timeout`] when nothing sets it.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Base configuration for a generated REST client.
 ///
 /// `#[non_exhaustive]`: construct via [`ClientConfig::new`] and the `with_*`
@@ -125,7 +128,9 @@ pub struct ClientConfig {
     /// so the worst-case wall-clock for a logical call is bounded by
     /// `max_attempts × (timeout + retry.max_delay)` (the per-retry backoff is
     /// itself clamped to [`RetryConfig::max_delay`], including a server-advised
-    /// `Retry-After`). There is deliberately no separate whole-call budget field.
+    /// `Retry-After`). A directory-resolving client adds one endpoint lookup of
+    /// at most `timeout` before the first attempt. There is deliberately no
+    /// separate whole-call budget field.
     pub timeout: Duration,
     /// Per-**item** idle deadline for streams of any framing: the maximum gap
     /// between two received wire chunks before the stream is treated as timed
@@ -185,6 +190,9 @@ pub struct ClientConfig {
     /// Set this when a resolved endpoint may cross an untrusted network. Read by
     /// both the REST and gRPC transports.
     pub require_tls: bool,
+    // Preserve an explicit opt-out through ClientTuning::apply_to. A client
+    // with a stricter default cannot infer it from the effective bool.
+    plaintext_opt_in: bool,
     /// Maximum *idle* keep-alive connections retained **per upstream host**
     /// (active in-flight requests are not capped). Defaults to 128; raise via
     /// [`ClientTuning`](crate::wiring::ClientTuning) for higher concurrency.
@@ -267,11 +275,12 @@ impl ClientConfig {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
             stream_idle_timeout: Duration::from_mins(1),
             retry: RetryConfig::default(),
             stream_reconnect: ReconnectConfig::default(),
             require_tls: default_require_tls(),
+            plaintext_opt_in: false,
             // `build_default_http_client` always sets these on the builder, so
             // toolkit-http's own defaults (32/90s/100) never apply here.
             pool_max_idle_per_host: 128,
@@ -356,6 +365,33 @@ impl ClientConfig {
     #[must_use]
     pub fn with_require_tls(mut self, require_tls: bool) -> Self {
         self.require_tls = require_tls;
+        self.plaintext_opt_in = !require_tls;
+        self
+    }
+
+    /// Set [`Self::require_tls`] to `effective`, the value a client tuning
+    /// resolved from its `explicit` key, the TLS mode and the build default.
+    /// Only an explicit `false` that stands counts as the plaintext opt-out
+    /// that [`Self::with_tls_required_by_default`] keeps; an unset key does not.
+    #[must_use]
+    pub(crate) fn with_resolved_require_tls(
+        mut self,
+        effective: bool,
+        explicit: Option<bool>,
+    ) -> Self {
+        self.require_tls = effective;
+        self.plaintext_opt_in = !effective && explicit == Some(false);
+        self
+    }
+
+    /// Require TLS for this client unless the caller explicitly opted into
+    /// HTTP with `with_require_tls(false)` or the equivalent wiring setting.
+    /// Assigning the public `require_tls` field alone cannot express that opt-out.
+    #[must_use]
+    pub fn with_tls_required_by_default(mut self) -> Self {
+        if !self.plaintext_opt_in {
+            self.require_tls = true;
+        }
         self
     }
 
@@ -663,6 +699,22 @@ mod tests {
                 "require_tls must default to true in a FIPS build"
             );
         }
+    }
+
+    #[test]
+    fn stricter_tls_default_preserves_an_explicit_opt_out() {
+        let config = ClientConfig::new("http://svc");
+        assert!(config.clone().with_tls_required_by_default().require_tls);
+        let allowed = config
+            .with_require_tls(false)
+            .with_tls_required_by_default();
+        assert!(!allowed.require_tls);
+        assert!(
+            allowed
+                .with_require_tls(true)
+                .with_tls_required_by_default()
+                .require_tls
+        );
     }
 
     #[test]

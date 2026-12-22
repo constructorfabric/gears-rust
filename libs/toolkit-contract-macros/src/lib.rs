@@ -75,6 +75,10 @@ pub fn grpc_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// client. `contract = [sdk::Api(local = ...), sdk::OtherApi(...)]` provides
 /// several contracts from one attribute. See `toolkit_contract_macros::provides`
 /// for the full attribute surface.
+///
+/// Use `local = self.build_local` for a method that needs the gear instance
+/// or `local = Self::build_local` for an associated function. Both receive
+/// `&GearCtx` and `Arc<PolicyStack>` as arguments.
 #[proc_macro_attribute]
 pub fn provides(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr = parse_macro_input!(attr as provides::ProvidesAttr);

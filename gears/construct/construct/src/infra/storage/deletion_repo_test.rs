@@ -160,25 +160,27 @@ impl Tables {
             .len()
     }
 
-    async fn add_identity(&self, key: SubjectKey) {
+    async fn add_identity(&self, key: SubjectKey) -> RecordKey {
         let conn = self.db.conn().unwrap();
+        let record_key = RecordKey::of(IdentityParts {
+            connector: "connector",
+            provenance: &Uuid::new_v4().to_string(),
+            version: "v1",
+        });
         SeaOrmRecordIdRepository::new()
             .insert(
                 &conn,
                 &tenant_scope(key),
                 RecordId {
                     tenant_id: key.tenant_id,
-                    key: RecordKey::of(IdentityParts {
-                        connector: "connector",
-                        provenance: &Uuid::new_v4().to_string(),
-                        version: "v1",
-                    }),
+                    key: record_key.clone(),
                     connector: "connector".to_owned(),
                     subject_id: Some(key.subject_id),
                 },
             )
             .await
             .unwrap();
+        record_key
     }
 
     async fn identities(&self) -> usize {
@@ -910,4 +912,37 @@ async fn a_schema_change_that_read_no_row_conflicts_with_an_erasure_that_finishe
     assert_eq!(row.doc, SchemaDoc::of(&default_schema()));
     assert_eq!(row.names_charged, 0);
     assert!(row.version >= 1);
+}
+
+#[tokio::test]
+async fn a_forget_removes_the_named_identities_of_the_subject_and_no_other() {
+    use crate::domain::record_forget::RecordIdRemoval as _;
+
+    let t = tables().await;
+    let (key, neighbour) = (subject(), subject());
+    let other_subject = SubjectKey {
+        subject_id: Uuid::new_v4(),
+        ..key
+    };
+    let forgotten = t.add_identity(key).await;
+    t.add_identity(key).await;
+    let of_other_subject = t.add_identity(other_subject).await;
+    let elsewhere = t.add_identity(neighbour).await;
+
+    let removed = t
+        .store
+        .remove_ids(
+            &tenant_scope(key),
+            key,
+            &[forgotten, of_other_subject, elsewhere],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(removed, 1);
+    assert_eq!(
+        t.identities().await,
+        3,
+        "the subject's other identity, another subject's and another tenant's stay"
+    );
 }

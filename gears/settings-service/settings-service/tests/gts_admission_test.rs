@@ -10,8 +10,15 @@
 //! (migration, init, seed), and a fixture gear that depends on it publishes
 //! the Settings manifest from its `init` through the gear's own publication
 //! descriptor: the setting-type base, the resource-type stubs, the
-//! value-type catalogue and the permission catalogue. A double of the registry
-//! accepts any document; this is the registry's validator saying yes to each.
+//! value-type catalogue, the permission catalogue and the gear's two broker
+//! topics with their event types. A double of the registry accepts any
+//! document; this is the registry's validator saying yes to each.
+//!
+//! A third fixture reads the admitted registry the way the Event Broker's
+//! specification refresh does — the instances of the topic base and the type
+//! schemas under the event base, through the platform API — and finds both
+//! topics and both event types there, each type on its own topic and allowing
+//! the activation subject type.
 //!
 //! A second fixture publishes a setting declared by its own type, as an owning
 //! gear does, and reads it back through this gear's registry adapter: the
@@ -161,9 +168,20 @@ async fn under_the_real_registry<T: Send + 'static>(
 ) -> Result<T, String> {
     let dir = std::env::temp_dir().join(format!("settings-gts-admission-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let dsn = format!("sqlite://{}?mode=rwc", dir.join("registry.db").display());
-    let registry_entry =
-        json!({ "config": {}, "database": { "dsn": dsn, "pool": { "max_conns": 4 } } });
+    // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
+    let registry_db = dir.join("registry.db");
+    let registry_entry = json!({
+        "config": {},
+        "database": {
+            "engine": "sqlite",
+            "path": std::path::absolute(&registry_db)
+                .expect("absolute SQLite test path")
+                .to_str()
+                .expect("SQLite test path is UTF-8")
+                .to_owned(),
+            "pool": { "max_conns": 4 },
+        },
+    });
     let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
         json!({ "gears": { REGISTRY: registry_entry.clone() } }),
     ));
@@ -221,12 +239,137 @@ async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
         under_the_real_registry(|reports| Arc::new(Publisher(reports)) as Arc<dyn Gear>)
             .await
             .expect("every document is admitted");
-    // The two setting bases, the resource-type stubs, the value-type
-    // catalogue and one permission per enforced pair.
+    // The two setting bases, the resource-type stubs, the activation subject
+    // type, the value-type catalogue, one permission per enforced pair, and the
+    // two broker topics with their two event types.
     assert_eq!(
         published,
-        2 + 3 + settings_service_sdk::catalogue::CATALOGUE.len() + 12
+        2 + 3 + 1 + settings_service_sdk::catalogue::CATALOGUE.len() + 12 + 4
     );
+}
+
+/// What the broker's specification refresh finds in the registry: each topic
+/// instance with its `description`, each event type with its effective traits.
+struct BrokerView {
+    topics: Vec<(String, Option<String>)>,
+    event_types: Vec<(String, Value)>,
+}
+
+/// Publishes the Settings manifest from its `init`, then lists the registry
+/// as the broker's `bulk_load` does: the instances matching the topic base
+/// and the type schemas matching the event base, through the platform API.
+struct BrokerListing(mpsc::UnboundedSender<Result<BrokerView, String>>);
+
+impl BrokerListing {
+    async fn list(ctx: &GearCtx) -> Result<BrokerView, String> {
+        use event_broker_sdk::gts::{EventV1, TopicV1};
+        use gts::GtsSchema as _;
+        use types_registry_sdk::{GtsIdPattern, ListEntitiesRequest};
+
+        let publication = PreparedGtsPublication::prepare(
+            SettingsService::default().descriptor(),
+            ctx.config_provider(),
+            &ctx.client_hub(),
+        )
+        .map_err(|e| format!("prepare: {e:#}"))?;
+        publication
+            .publish(ctx.cancellation_token(), Arc::new(|_: &str| {}))
+            .await
+            .map_err(|e| format!("publish: {e:#}"))?;
+        let platform = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| format!("resolve the platform API: {e}"))?;
+        let marker = PlatformSecurityContext::outbound_marker();
+        let matching = |base: &str| {
+            GtsIdPattern::try_new(&format!("{base}*"))
+                .map(ListEntitiesRequest::matching)
+                .map_err(|e| format!("`{base}*`: {e}"))
+        };
+        let topics = platform
+            .list_instances(&marker, matching(TopicV1::TYPE_ID)?)
+            .await
+            .map_err(|e| format!("list the topics: {e}"))?
+            .into_iter()
+            .map(|topic| {
+                let description = topic
+                    .content
+                    .as_ref()
+                    .and_then(|content| content.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                (topic.id.as_ref().to_owned(), description)
+            })
+            .collect();
+        let event_types = platform
+            .list_type_schemas(&marker, matching(EventV1::<()>::TYPE_ID)?)
+            .await
+            .map_err(|e| format!("list the event types: {e}"))?
+            .into_iter()
+            .map(|schema| {
+                (
+                    schema.type_id.as_ref().to_owned(),
+                    schema.effective_traits.unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        Ok(BrokerView {
+            topics,
+            event_types,
+        })
+    }
+}
+
+#[async_trait]
+impl Gear for BrokerListing {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let report = Self::list(ctx).await;
+        let failure = report.as_ref().err().cloned();
+        drop(self.0.send(report));
+        failure.map_or(Ok(()), |reason| anyhow::bail!("{PUBLISHER}: {reason}"))
+    }
+}
+
+#[tokio::test]
+async fn the_broker_finds_both_topics_and_both_event_types_once_the_manifest_is_admitted() {
+    use settings_service_sdk::gts::{
+        ACTIVATION_SUBJECT_TYPE, ACTIVATION_TOPIC_ID, CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID,
+        CHANGE_NOTIFICATION_EVENT_TYPE,
+    };
+
+    let view = under_the_real_registry(|reports| Arc::new(BrokerListing(reports)) as Arc<dyn Gear>)
+        .await
+        .expect("the manifest is admitted and the registry lists");
+    for topic in [CACHE_TOPIC_ID, ACTIVATION_TOPIC_ID] {
+        let description = view
+            .topics
+            .iter()
+            .find(|(id, _)| id == topic)
+            .unwrap_or_else(|| panic!("`{topic}` is listed under the topic base"))
+            .1
+            .as_deref();
+        assert!(
+            description.is_some_and(|d| !d.is_empty()),
+            "`{topic}` carries the description the broker projects"
+        );
+    }
+    for (event_type, topic) in [
+        (CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID),
+        (CHANGE_NOTIFICATION_EVENT_TYPE, ACTIVATION_TOPIC_ID),
+    ] {
+        let traits = &view
+            .event_types
+            .iter()
+            .find(|(id, _)| id == event_type)
+            .unwrap_or_else(|| panic!("`{event_type}` is listed under the event base"))
+            .1;
+        assert_eq!(traits["topic"], topic, "`{event_type}` names its topic");
+        assert_eq!(
+            traits["allowed_subject_types"],
+            json!([ACTIVATION_SUBJECT_TYPE]),
+            "`{event_type}` allows the activation subject type"
+        );
+    }
 }
 
 const TIMING: &str = "cf.bss.pricing.default_timing.v1~";

@@ -33,7 +33,8 @@
 //!   children) therefore never answers another tenant's meter. A constraint with no `owner_tenant_id` is deny-all.
 //! - **No trusted subject.** Pricing resolves the semantics as its door's caller (D-503), never as its system actor,
 //!   so every caller goes through the PDP; unlike the reference registry, no subject type is trusted here.
-use crate::api::rest::{ApiState, derived_usage_types};
+use crate::api::rest::ApiState;
+use crate::api::rest::derived_usage_types::{self, DerivedUsageTypeResource};
 use crate::domain::derived::is_derived_ref;
 use crate::infra::storage::RepoError;
 use async_trait::async_trait;
@@ -45,7 +46,7 @@ use bss_pricing_sdk::{
 };
 use bss_products_sdk::derived::MeterId;
 use std::sync::Arc;
-use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 /// A meter whose `version` is not canonical or disagrees with its id's `@<n>`: pricing's code (D-503).
@@ -55,9 +56,6 @@ pub const METER_VERSION_UNKNOWN: &str = "METER_VERSION_UNKNOWN";
 /// The detail of every [`METER_VERSION_UNKNOWN`]: the same words whatever was not found.
 const UNKNOWN_DETAIL: &str =
     "no derived usage type version of the caller's tenant answers this meter";
-
-#[resource_error(gts_id!("cf.bss.products.derived_usage_type.v1~"))]
-struct DerivedUsageTypeResource;
 
 /// The `ClientHub`'s `dyn UsageMeterSemanticsV1`: derived meters from this gear's store (E1b), every other meter
 /// unconfigured (E1a).
@@ -159,7 +157,7 @@ fn mismatch(id: &MeterId) -> CanonicalError {
 
 /// A store failure is 503 (decision 5). A stored row that does not read stays 500, with a fixed detail:
 /// a permanent fault, so pricing forwards it instead of answering a retryable 503.
-fn store_failure(error: &RepoError) -> CanonicalError {
+pub(crate) fn store_failure(error: &RepoError) -> CanonicalError {
     if matches!(error, RepoError::CorruptRow(_)) {
         return derived_usage_types::corrupt_row(error);
     }
@@ -168,7 +166,7 @@ fn store_failure(error: &RepoError) -> CanonicalError {
 }
 
 /// The stored digest, 64 lowercase hex digits, as pricing's 32 bytes; `None` for any other text.
-fn decode_digest(hex: &str) -> Option<Digest> {
+pub(crate) fn decode_digest(hex: &str) -> Option<Digest> {
     fn nibble(c: u8) -> Option<u8> {
         match c {
             b'0'..=b'9' => Some(c - b'0'),

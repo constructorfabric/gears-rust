@@ -1,0 +1,18 @@
+# Opt into PostgreSQL Directory storage with a custom Flight Control image
+# built with service-discovery-storage-postgres.
+# Create Secret flight-control-directory-postgres with key DIRECTORY_DATABASE_URL
+# containing the connection string for the dedicated Directory store.
+extraEnvFrom:
+  - secretRef:
+      name: flight-control-directory-postgres
+
+config:
+  data:
+    gears:
+      service-discovery:
+        config:
+          storage:
+            backend: postgres
+            postgres:
+              connection_string: "${DIRECTORY_DATABASE_URL}"
+              schema: service_discovery

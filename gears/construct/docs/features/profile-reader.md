@@ -65,7 +65,7 @@ The PRD requires Construct to serve a subject's profile by category to the appli
 | `model.upstream_alias`, `model.model`, `model.timeout` | none, none, `60s` | The planner's model, an OAGW upstream with the chat completions API |
 | `processing.queue_capacity` | 256 | Records waiting at most, up to 100000; a full queue refuses a record with `503` |
 | `processing.workers` | 4 | Records processed at once, up to 256 |
-| `processing.max_rounds`, `processing.max_tokens` | 8, 32000 | The planner's caps for one record |
+| `processing.max_rounds`, `processing.max_tokens` | 8, 50000 | The planner's caps for one record |
 | `processing.max_reruns` | 2 | Plans again after a write conflict, up to 10 |
 | `processing.run_without_sensitive_data_checks` | false | Process while no sensitive-data check exists, storing every value Admission lets through; without it, received records are dropped |
 | `admission.*` | see above | The admission rules; `trusted_connectors` lists connector identities as UUIDs |

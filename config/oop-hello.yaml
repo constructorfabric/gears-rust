@@ -21,6 +21,13 @@ oop_http:
   listen_addr: "127.0.0.1:9091"
   advertise_uri: "http://127.0.0.1:9091"
   allow_loopback_advertise: true
+  # Explicit; these are also the defaults. For one slow route, set the deadline on its operation
+  # (`.request_timeout(..)` or `.no_request_timeout()`); the body cap then stays in force.
+  # `request_limits: {enabled: false}` removes not only the deadline but also the body cap, on every
+  # route that does not declare its own body limit.
+  request_limits:
+    body_limit_bytes: 16777216
+    request_timeout: 30s
   # TLS on this listener (ADR-0013, docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md
   # "TLS on the OoP listener"). Off here. To turn it on, define the bundle in a top-level
   # `tls.bundles` section, switch advertise_uri to https://, and point probes at a plaintext

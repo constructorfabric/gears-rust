@@ -37,9 +37,16 @@ pub enum PanicPolicy {
     /// Catch the panic, treat it as an error (bulkhead escalates), and keep
     /// the worker running. Use this when losing a worker is unacceptable
     /// (e.g., singleton sequencer).
+    ///
+    /// The action is reused after a panic, so a panic at any point must leave
+    /// it usable.
     CatchAndRetry,
     /// Let the panic propagate, killing the worker's tokio task. Follows
     /// Rust convention that panics indicate invariant violations.
+    ///
+    /// The task ends with the panic as its `JoinError`. Neither `on_error`
+    /// nor `on_stop` is called for the panic. Siblings keep running: a death
+    /// ends only this task.
     #[default]
     Propagate,
 }
@@ -193,13 +200,7 @@ impl<A: WorkerAction> WorkerTask<A> {
     /// Run the worker loop until cancellation.
     pub async fn run(mut self) {
         let span = tracing::info_span!("worker", name = %self.name);
-        let result = AssertUnwindSafe(self.run_inner().instrument(span))
-            .catch_unwind()
-            .await;
-
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
+        self.run_inner().instrument(span).await;
     }
 
     fn notify_listeners<F: Fn(&dyn WorkerListener<A::Payload>)>(&self, f: F) {

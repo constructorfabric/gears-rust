@@ -1,6 +1,6 @@
 //! [`DirectoryClient`] for replicas that share a [`DirectoryBackend`].
 
-use crate::directory_backend::{DirectoryBackend, DirectoryBackendError};
+use crate::directory_backend::{DirectoryBackend, DirectoryBackendError, RegistrationRequest};
 use crate::local_directory_client::{
     LocalDirectoryClient, conflict_error, not_found, parse_instance_id, registered_instance,
 };
@@ -8,9 +8,9 @@ use crate::replica::DirectoryReplica;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
-use std::time::Instant;
 use toolkit::directory::{
-    DirectoryClient, LabelSelector, RegisterAck, RegisterInstanceInfo, ReportedState,
+    DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, EndpointExclusions,
+    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
     ServiceEndpoint, ServiceInstanceInfo,
 };
 use uuid::Uuid;
@@ -28,6 +28,10 @@ impl ReplicatedDirectoryClient {
     /// Create a client that writes through `backend` and serves reads from
     /// `replica`.
     pub fn new(replica: Arc<DirectoryReplica>, backend: Arc<dyn DirectoryBackend>) -> Self {
+        let clock = Arc::clone(&backend);
+        replica
+            .manager()
+            .set_directory_clock_check(Arc::new(move || clock.deadline_clock_trusted()));
         Self {
             local: LocalDirectoryClient::new(Arc::clone(replica.manager())),
             replica,
@@ -43,6 +47,12 @@ fn backend_error(
     err: DirectoryBackendError,
 ) -> anyhow::Error {
     match err {
+        DirectoryBackendError::InvalidSession(error) => error.into(),
+        DirectoryBackendError::FreshLeaseContended => {
+            anyhow::anyhow!("directory backend unavailable")
+        }
+        DirectoryBackendError::LeaseConflict => DirectoryLeaseConflict.into(),
+        DirectoryBackendError::NotFound => not_found(gear, &instance_id.to_string()),
         DirectoryBackendError::Conflict(conflict) => conflict_error(conflict),
         DirectoryBackendError::Unavailable(err) => {
             tracing::error!(
@@ -57,6 +67,13 @@ fn backend_error(
     }
 }
 
+fn validate_lease(lease: RegistrationLease) -> Result<()> {
+    if lease.session_id.is_nil() || lease.generation == 0 || lease.lease_id.is_nil() {
+        return Err(DirectoryInvalidArgument::new("invalid registration lease").into());
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl DirectoryClient for ReplicatedDirectoryClient {
     async fn resolve_grpc_service(&self, name: &str) -> Result<ServiceEndpoint> {
@@ -65,6 +82,26 @@ impl DirectoryClient for ReplicatedDirectoryClient {
 
     async fn resolve_rest_service(&self, gear: &str) -> Result<ServiceEndpoint> {
         self.local.resolve_rest_service(gear).await
+    }
+
+    async fn resolve_grpc_service_excluding(
+        &self,
+        name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.local
+            .resolve_grpc_service_excluding(name, excluded)
+            .await
+    }
+
+    async fn resolve_rest_service_excluding(
+        &self,
+        gear: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.local
+            .resolve_rest_service_excluding(gear, excluded)
+            .await
     }
 
     async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
@@ -83,36 +120,55 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         self.local.list_all_instances().await
     }
 
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
+    async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
+        let request = RegistrationRequest {
+            session_id: info.session_id,
+            lease: info.lease,
+        };
+        if request.session_id.is_nil()
+            || request.lease.is_some_and(|lease| {
+                lease.session_id != request.session_id
+                    || lease.generation == 0
+                    || lease.lease_id.is_nil()
+            })
+        {
+            return Err(DirectoryInvalidArgument::new("invalid registration lease").into());
+        }
         let instance = Arc::new(registered_instance(info)?);
         let manager = self.replica.manager();
         manager
             .check_pinned_grpc_service_ownership(&instance)
             .map_err(conflict_error)?;
         let (gear, id) = (instance.gear.clone(), instance.instance_id);
-        let started = Instant::now();
         let record = self
             .backend
-            .register(instance, manager.lease_ttl(), manager.lease_grace())
+            .register(
+                instance,
+                request,
+                manager.lease_ttl(),
+                manager.lease_grace(),
+            )
             .await
             .map_err(|error| backend_error("register", &gear, id, error))?;
-        self.replica
-            .apply_write(record, started)
-            .map_err(conflict_error)
-    }
-
-    async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
-        self.register_instance(info).await?;
+        let lease = record.owner();
+        self.replica.apply_write(record).map_err(conflict_error)?;
         Ok(RegisterAck {
-            lease_ttl: Some(self.replica.manager().lease_ttl()),
+            lease,
+            lease_ttl: Some(manager.lease_ttl()),
         })
     }
 
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()> {
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        lease: RegistrationLease,
+    ) -> Result<()> {
+        validate_lease(lease)?;
         let id = parse_instance_id(instance_id)?;
         if let Some(record) = self
             .backend
-            .deregister(gear, id)
+            .deregister(gear, id, lease)
             .await
             .map_err(|error| backend_error("deregister", gear, id, error))?
         {
@@ -121,25 +177,23 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         Ok(())
     }
 
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()> {
-        self.heartbeat(gear, instance_id, None).await
-    }
-
     async fn heartbeat(
         &self,
         gear: &str,
         instance_id: &str,
+        lease: RegistrationLease,
         reported: Option<ReportedState>,
     ) -> Result<()> {
+        validate_lease(lease)?;
         let id = parse_instance_id(instance_id)?;
         let reported = reported.unwrap_or(ReportedState::Serving).into();
         let manager = self.replica.manager();
-        let started = Instant::now();
         let Some(record) = self
             .backend
             .heartbeat(
                 gear,
                 id,
+                lease,
                 reported,
                 manager.lease_ttl(),
                 manager.lease_grace(),
@@ -149,9 +203,29 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         else {
             return Err(not_found(gear, instance_id));
         };
-        self.replica
-            .apply_write(record, started)
-            .map_err(conflict_error)
+        let project = async {
+            if !self
+                .replica
+                .apply_renewal(record.clone())
+                .map_err(conflict_error)?
+                && let Some(recovered) = self
+                    .backend
+                    .recover_renewal(record)
+                    .await
+                    .map_err(|error| backend_error("recover heartbeat", gear, id, error))?
+            {
+                self.replica
+                    .apply_write(recovered)
+                    .map_err(conflict_error)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Err(error) = project.await {
+            // The heartbeat is already committed. The feed and periodic
+            // resync can repair this replica without asking the worker to retry.
+            tracing::warn!(%error, %gear, %id, "failed to update local view after directory heartbeat");
+        }
+        Ok(())
     }
 }
 
@@ -185,6 +259,7 @@ mod tests {
         async fn register(
             &self,
             _instance: Arc<GearInstance>,
+            _request: RegistrationRequest,
             _ttl: Duration,
             _grace: Duration,
         ) -> Result<DirectoryRecord, DirectoryBackendError> {
@@ -195,6 +270,7 @@ mod tests {
             &self,
             _gear: &str,
             _instance_id: Uuid,
+            _lease: RegistrationLease,
             _reported: RuntimeReportedState,
             _ttl: Duration,
             _grace: Duration,
@@ -206,6 +282,7 @@ mod tests {
             &self,
             _gear: &str,
             _instance_id: Uuid,
+            _lease: RegistrationLease,
         ) -> Result<Option<DirectoryRecord>, DirectoryBackendError> {
             Err(failure())
         }
@@ -231,19 +308,25 @@ mod tests {
         let client_b = client(Arc::clone(&manager_b), backend.clone());
         let id = Uuid::new_v4();
 
-        client_a
-            .register_instance(
+        let lease = client_a
+            .register_with_lease(
                 RegisterInstanceInfo::new("shared", id.to_string())
                     .with_reported_state(ReportedState::Starting),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .lease;
         assert!(manager_b.instances_of("shared").is_empty());
 
         // The registration has not reached this replica's read model yet.
         // Heartbeat must consult the backend rather than return NOT_FOUND.
         client_b
-            .heartbeat("shared", &id.to_string(), Some(ReportedState::Starting))
+            .heartbeat(
+                "shared",
+                &id.to_string(),
+                lease,
+                Some(ReportedState::Starting),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -252,7 +335,12 @@ mod tests {
         );
 
         client_a
-            .heartbeat("shared", &id.to_string(), Some(ReportedState::Serving))
+            .heartbeat(
+                "shared",
+                &id.to_string(),
+                lease,
+                Some(ReportedState::Serving),
+            )
             .await
             .unwrap();
         let authoritative = backend.load_all(Duration::from_secs(30)).await.unwrap();
@@ -264,7 +352,12 @@ mod tests {
         // This replica has not received the Serving feed event. Its stale
         // reported state must be applied atomically with the renewed lease.
         client_b
-            .heartbeat("shared", &id.to_string(), Some(ReportedState::Starting))
+            .heartbeat(
+                "shared",
+                &id.to_string(),
+                lease,
+                Some(ReportedState::Starting),
+            )
             .await
             .unwrap();
         let authoritative = backend.load_all(Duration::from_secs(30)).await.unwrap();
@@ -292,9 +385,16 @@ mod tests {
                 .with_reported_state(ReportedState::Serving)
         };
 
-        client.register_instance(registration()).await.unwrap();
+        let lease = client
+            .register_with_lease(registration())
+            .await
+            .unwrap()
+            .lease;
         let first = backend.load_all(Duration::from_secs(30)).await.unwrap()[0].generation;
-        client.deregister_instance("restarted", &id).await.unwrap();
+        client
+            .deregister_instance("restarted", &id, lease)
+            .await
+            .unwrap();
         assert!(manager.instances_of("restarted").is_empty());
 
         client.register_instance(registration()).await.unwrap();
@@ -312,16 +412,24 @@ mod tests {
         let client = client(Arc::new(GearManager::new()), Arc::new(FailingBackend));
         let id = Uuid::new_v4().to_string();
 
+        let lease = RegistrationLease {
+            session_id: Uuid::now_v7(),
+            lease_id: Uuid::new_v4(),
+            generation: 1,
+        };
         let failures = [
             client
                 .register_instance(RegisterInstanceInfo::new("gear", id.clone()))
                 .await
                 .unwrap_err(),
             client
-                .heartbeat("gear", &id, Some(ReportedState::Serving))
+                .heartbeat("gear", &id, lease, Some(ReportedState::Serving))
                 .await
                 .unwrap_err(),
-            client.deregister_instance("gear", &id).await.unwrap_err(),
+            client
+                .deregister_instance("gear", &id, lease)
+                .await
+                .unwrap_err(),
         ];
         for error in failures {
             assert_eq!(error.to_string(), "directory backend unavailable");
@@ -329,11 +437,175 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "asserts the full registration lifecycle on each backend"
+    )]
+    async fn exercise_registration_ownership(client: &dyn DirectoryClient) {
+        let gear = "lease-owner";
+        let id = Uuid::new_v4().to_string();
+        let initial = RegisterInstanceInfo::new(gear, &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://old:8080"));
+        let old = client
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
+        let mut replay = RegisterInstanceInfo::new(gear, &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://replay:8080"));
+        replay.session_id = initial.session_id;
+        assert_eq!(client.register_with_lease(replay).await.unwrap().lease, old);
+        assert_eq!(
+            client.list_instances(gear).await.unwrap()[0]
+                .rest_endpoint
+                .as_ref()
+                .unwrap()
+                .uri,
+            "http://old:8080"
+        );
+
+        let successor = RegisterInstanceInfo::new(gear, &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://current:8080"))
+            .with_reported_state(ReportedState::Serving);
+        assert!(
+            client
+                .register_with_lease(successor.clone())
+                .await
+                .unwrap_err()
+                .is::<DirectoryLeaseConflict>()
+        );
+        client.deregister_instance(gear, &id, old).await.unwrap();
+        assert!(
+            client
+                .register_with_lease(initial.clone())
+                .await
+                .unwrap_err()
+                .is::<toolkit::directory::DirectoryNotFound>()
+        );
+        let current = client.register_with_lease(successor).await.unwrap().lease;
+        assert!(current.generation > old.generation);
+        assert_ne!(current.lease_id, old.lease_id);
+
+        let mut partial = RegisterInstanceInfo::new(gear, &id).with_grpc_services(vec![(
+            "current.Service".to_owned(),
+            ServiceEndpoint::new("http://current:9000"),
+        )]);
+        partial.session_id = current.session_id;
+        partial.lease = Some(current);
+        assert_eq!(
+            client.register_with_lease(partial).await.unwrap().lease,
+            current
+        );
+
+        let mut stale_update = initial.clone().with_grpc_services(vec![(
+            "stale.Service".to_owned(),
+            ServiceEndpoint::new("http://old:9000"),
+        )]);
+        stale_update.lease = Some(old);
+        for error in [
+            client.register_with_lease(initial).await.unwrap_err(),
+            client.register_with_lease(stale_update).await.unwrap_err(),
+            client
+                .heartbeat(gear, &id, old, Some(ReportedState::Serving))
+                .await
+                .unwrap_err(),
+            client
+                .heartbeat(gear, &id, old, Some(ReportedState::Draining))
+                .await
+                .unwrap_err(),
+            client
+                .deregister_instance(gear, &id, old)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(error.is::<DirectoryLeaseConflict>(), "{error:?}");
+        }
+        let visible = client.list_instances(gear).await.unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(
+            visible[0].rest_endpoint.as_ref().unwrap().uri,
+            "http://current:8080"
+        );
+        assert_eq!(visible[0].grpc_services[0].0, "current.Service");
+        assert_eq!(visible[0].state, toolkit::directory::InstanceState::Healthy);
+    }
+
+    #[tokio::test]
+    async fn mutations_are_bound_to_the_registration_in_direct_and_shared_memory_storage() {
+        let direct = LocalDirectoryClient::new(Arc::new(GearManager::new()));
+        exercise_registration_ownership(&direct).await;
+        let replicated_memory = client(
+            Arc::new(GearManager::new()),
+            Arc::new(MemoryDirectoryBackend::default()),
+        );
+        exercise_registration_ownership(&replicated_memory).await;
+    }
+
+    #[tokio::test]
+    async fn mutations_are_bound_to_the_registration_in_standalone_storage() {
+        let plugin = standalone_cluster_plugin::StandaloneClusterPlugin::builder()
+            .build_and_start()
+            .unwrap();
+        let standalone = client(
+            Arc::new(GearManager::new()),
+            Arc::new(
+                crate::cache_directory_backend::CacheDirectoryBackend::new(
+                    plugin.cache(),
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            ),
+        );
+        exercise_registration_ownership(&standalone).await;
+        plugin.stop().await;
+    }
+
+    #[tokio::test]
+    async fn restarted_standalone_cannot_reissue_the_same_lease_token() {
+        let gear = "lease-owner";
+        let id = Uuid::new_v4().to_string();
+        let initial = RegisterInstanceInfo::new(gear, &id);
+        let mut first = None;
+        for _ in 0..2 {
+            let plugin = standalone_cluster_plugin::StandaloneClusterPlugin::builder()
+                .build_and_start()
+                .unwrap();
+            let standalone = client(
+                Arc::new(GearManager::new()),
+                Arc::new(
+                    crate::cache_directory_backend::CacheDirectoryBackend::new(
+                        plugin.cache(),
+                        Duration::from_secs(30),
+                    )
+                    .unwrap(),
+                ),
+            );
+            let current = standalone
+                .register_with_lease(initial.clone())
+                .await
+                .unwrap()
+                .lease;
+            if let Some(old) = first {
+                assert_ne!(current, old);
+                assert!(
+                    standalone
+                        .heartbeat(gear, &id, old, None)
+                        .await
+                        .unwrap_err()
+                        .is::<DirectoryLeaseConflict>()
+                );
+            } else {
+                first = Some(current);
+            }
+            plugin.stop().await;
+        }
+    }
+
     #[tokio::test]
     async fn backend_claim_conflict_is_returned_as_a_typed_conflict() {
         let backend = Arc::new(MemoryDirectoryBackend::default());
         backend
-            .register(
+            .test_register(
                 Arc::new(
                     GearInstance::new("owner", Uuid::new_v4())
                         .with_grpc_service("claimed.Service", Endpoint::http("127.0.0.1", 9000)),

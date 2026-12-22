@@ -155,7 +155,8 @@ secrecy = { workspace = true }
 # the runtime would have admitted.
 toolkit = { workspace = true, features = ["db", "test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
-bss-pricing = { workspace = true }
+# `test-support` brings pricing's fake settings reader: book creation reads the tenant settings.
+bss-pricing = { workspace = true, features = ["test-support"] }
 # The approvals inbox over this gear and pricing in one process (P-D-250): the facade's own router.
 bss-approvals = { workspace = true }
 # The SKU list and counts prove a fixed statement count with toolkit-db's `QueryRecorder`
@@ -179,7 +180,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "te
 # writers genuinely in flight at once — `sqlite::memory:` is private to its
 # connection, so a second writer queues on the pool instead of contending.
 testcontainers-modules = { workspace = true }
-# The pinned-image requests every Postgres suite takes (docs/TESTING.md 4.4).
+# The pinned-image requests every Postgres suite takes
+# (docs/toolkit_unified_system/15_testing_and_ci.md 4.4).
 test-containers = { workspace = true }
 # A test's `SQLite` file lives in its own temporary directory, removed with the test (the database,
 # its `-wal` and its `-shm`); before, every run left its files in the user's temp dir.

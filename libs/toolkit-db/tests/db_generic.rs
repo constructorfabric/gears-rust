@@ -163,7 +163,10 @@ async fn run_outbox_reapply_suite(database_url: &str) -> Result<()> {
     )
     .await
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    assert_eq!(first.applied, 1, "first run should create the schema");
+    assert_eq!(
+        first.applied, 2,
+        "first run should create the schema and the metrics index"
+    );
 
     // Same DDL, fresh migration history -> re-executed against the schema the
     // first run just built. Fails on the very first index without idempotent
@@ -176,7 +179,7 @@ async fn run_outbox_reapply_suite(database_url: &str) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     assert_eq!(
-        second.applied, 1,
+        second.applied, 2,
         "second run must actually re-execute the DDL, not skip it"
     );
     assert_eq!(second.skipped, 0);

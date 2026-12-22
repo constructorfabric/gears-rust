@@ -185,6 +185,9 @@ pub trait EdgeApi: Send + Sync {
 
     #[idempotency(SafeRead)]
     async fn private_thing(&self, ctx: SecurityContext) -> Result<PairResponse, PairError>;
+
+    #[idempotency(IdempotentWrite)]
+    async fn drop_thing(&self, ctx: SecurityContext) -> Result<(), PairError>;
 }
 
 #[rest_contract(base_path = "/api/edge/v1", visibility = "exposed")]
@@ -198,6 +201,9 @@ pub trait EdgeApiRest: EdgeApi {
     #[get("/private")]
     #[internal]
     async fn private_thing(&self, ctx: SecurityContext) -> Result<PairResponse, PairError>;
+
+    #[delete("/thing")]
+    async fn drop_thing(&self, ctx: SecurityContext) -> Result<(), PairError>;
 }
 
 struct EdgeService;
@@ -216,6 +222,10 @@ impl EdgeApi for EdgeService {
             tenant: "priv".to_owned(),
             order: "priv".to_owned(),
         })
+    }
+
+    async fn drop_thing(&self, _ctx: SecurityContext) -> Result<(), PairError> {
+        Ok(())
     }
 }
 
@@ -397,6 +407,24 @@ async fn trait_level_visibility_default_applies_and_is_overridable() {
     );
 }
 
+/// A `Result<(), E>` method answers 200 with the JSON literal `null`, and the
+/// document describes that body rather than a free-form object.
+#[tokio::test]
+async fn unit_responses_are_documented_as_the_null_they_return() {
+    let (base_url, spec) = start_generated_server().await;
+
+    let responses = &spec["paths"]["/api/edge/v1/thing"]["delete"]["responses"];
+    assert_eq!(
+        responses["200"]["content"]["application/json"]["schema"],
+        serde_json::json!({ "type": "null" })
+    );
+
+    let client = EdgeApiRestClient::new(plaintext_config(base_url)).unwrap();
+    EdgeApi::drop_thing(&client, SecurityContext::anonymous())
+        .await
+        .unwrap();
+}
+
 /// The auth axis is independent of visibility and no longer hardcoded.
 ///
 /// `.anonymous()` also transitions the builder's license typestate on its own,
@@ -449,4 +477,58 @@ async fn openapi_lists_path_params_in_url_order() {
         .collect();
 
     assert_eq!(names, vec!["tenant_id", "order_id"]);
+}
+
+/// Extra Problem statuses from `RestRouteOptions` reach the generated
+/// operation they name, and only that one; standard errors stay.
+#[test]
+fn route_options_document_extra_problem_statuses_on_the_named_operation() {
+    let options = toolkit::api::RestRouteOptions::default()
+        .problem_status("search", axum::http::StatusCode::UNPROCESSABLE_ENTITY)
+        .problem_status("probe", axum::http::StatusCode::NOT_IMPLEMENTED)
+        .problem_status("probe", axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    let openapi = OpenApiRegistryImpl::new();
+    let svc: Arc<dyn PairApi> = Arc::new(PairService);
+    let _router = register_pair_api_rest_routes_with(Router::new(), &openapi, svc, &options)
+        .expect("every configured operation exists");
+    let spec =
+        serde_json::to_value(openapi.build_openapi(&OpenApiInfo::default()).unwrap()).unwrap();
+
+    let responses = |path: &str| spec["paths"][path]["get"]["responses"].clone();
+    let problem = |description: &str| {
+        serde_json::json!({
+            "description": description,
+            "content": {
+                "application/problem+json": {
+                    "schema": { "$ref": "#/components/schemas/Problem" }
+                }
+            }
+        })
+    };
+
+    let probe = responses("/api/pair/v1/probe");
+    assert_eq!(probe["501"], problem("Not Implemented"));
+    assert_eq!(probe["503"], problem("Service Unavailable"));
+    assert_eq!(probe["500"], problem("Internal Server Error"));
+    assert!(probe.get("422").is_none(), "{probe}");
+
+    let search = responses("/api/pair/v1/search");
+    assert_eq!(search["422"], problem("Unprocessable Entity"));
+    assert!(search.get("501").is_none(), "{search}");
+
+    let pair = responses("/api/pair/v1/tenants/{tenant_id}/orders/{order_id}");
+    for status in ["422", "501", "503"] {
+        assert!(pair.get(status).is_none(), "{status}: {pair}");
+    }
+}
+
+#[test]
+fn route_options_naming_an_unknown_operation_only_for_a_status_fail_registration() {
+    let options = toolkit::api::RestRouteOptions::default()
+        .problem_status("porbe", axum::http::StatusCode::NOT_IMPLEMENTED);
+    let openapi = OpenApiRegistryImpl::new();
+    let svc: Arc<dyn PairApi> = Arc::new(PairService);
+    let err = register_pair_api_rest_routes_with(Router::new(), &openapi, svc, &options)
+        .expect_err("a misspelled operation is refused");
+    assert_eq!(err.0, vec!["porbe".to_owned()]);
 }

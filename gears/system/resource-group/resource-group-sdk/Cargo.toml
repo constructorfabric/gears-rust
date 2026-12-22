@@ -20,7 +20,16 @@ workspace = true
 
 [features]
 default = ["odata"]
-odata = ["dep:toolkit-odata-macros"]
+odata = []
+# Generated REST clients (`ResourceGroupApiRestClient`,
+# `PlatformResourceGroupReadApiRestClient` and their `...RestResolvingClient`
+# wrappers) for out-of-process consumers.
+rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
+# Generated server route registration (`register_resource_group_api_rest_routes`)
+# for the resource-group gear, which hosts the projections.
+rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+# Real OTEL propagation + client metrics in the generated REST clients.
+otel = ["rest-client", "toolkit-contract/otel"]
 
 [dependencies]
 # Per ADR 0005 the trait boundary is `CanonicalError`; the SDK ships
@@ -37,14 +46,23 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 
-# OData macros (for #[derive(ODataFilterable)])
-toolkit-odata-macros = { workspace = true, optional = true }
-
 # UUID support
 uuid = { workspace = true }
 
 # Security context for API methods
 toolkit-security = { workspace = true }
+
+# Contract macros (`#[toolkit::contract]`, `#[toolkit::rest_contract]`) and the
+# runtime the generated clients and routes call into.
+toolkit = { workspace = true }
+toolkit-contract = { workspace = true }
+
+# Direct deps emitted into the generated REST clients (rest-client feature).
+toolkit-http = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+
+# Direct deps emitted into the generated route registration (rest-server).
+axum = { workspace = true, optional = true }
 
 # OData support for pagination and query types (required for API trait)
 toolkit-odata = { workspace = true }
@@ -53,8 +71,17 @@ toolkit-odata = { workspace = true }
 gts = { workspace = true }
 
 # ToolKit GTS — #[gts_type_schema(...)] wrapper that also submits to the
-# process-wide inventory consumed by types-registry at startup.
+# process-wide inventory consumed by types-registry at startup. Also ships
+# `PluginV1<P>`, the envelope of the membership-guard plugin spec.
 toolkit-gts = { workspace = true }
 
 # JSON Schema (required by struct_to_gts_schema)
 schemars = { workspace = true }
+
+[dev-dependencies]
+# tests/rest_roundtrip.rs: the generated routes and clients on a local listener.
+axum = { workspace = true }
+http = { workspace = true }
+secrecy = { workspace = true }
+serde_html_form = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"] }

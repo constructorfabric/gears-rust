@@ -5,40 +5,47 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use toolkit::client_hub::ClientHub;
-use toolkit_canonical_errors::{CanonicalError, resource_error};
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_type_schema};
-use types_registry_sdk::{
-    GtsInstance, GtsTypeId, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery,
-    TypesRegistryClient,
-};
+use toolkit_canonical_errors::{CanonicalError, Problem, resource_error};
+use toolkit_security::SecurityContext;
+use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed};
+use types_registry_sdk::{GtsTypeId, LifecycleStatus, Ownership, TypeSchema, field};
 use uuid::Uuid;
 
-use super::record_types::RegistryRecordTypes;
+use super::record_types::{RegistryRecordTypes, chain_from, traits_of};
 use crate::domain::error::DomainError;
 use crate::domain::record_intake::{
     Place, RecordTypes, Refusal, RefusalReason, TypeTraits, check_type_rules_of,
 };
-use crate::test_support::{
-    chat_record, example_records, hub_with_record_types, sdk_record_type_schemas,
-};
+use crate::test_support::{chat_record, context_in, example_records, record_types_registry};
 
 const CHAT: &str = construct_sdk::gts::CHAT_MESSAGE_TYPE;
 
 #[resource_error("gts.cf.core.types_registry.entity.v1~")]
 struct RegistryError;
 
+/// Record types over `registry`.
+fn types_over(registry: &Arc<MockTypesRegistry>) -> RegistryRecordTypes {
+    let hub = Arc::new(ClientHub::new());
+    registry.install(&hub);
+    RegistryRecordTypes::new(hub).expect("record types")
+}
+
 fn types() -> RegistryRecordTypes {
-    RegistryRecordTypes::new(hub_with_record_types()).expect("record types")
+    types_over(&record_types_registry())
+}
+
+/// The connector that pushes the record.
+fn caller() -> SecurityContext {
+    context_in(Uuid::new_v4())
 }
 
 /// What intake's type check gives for a record: the adapter's checks, then
 /// the rules a generated schema cannot carry, which the domain runs.
 async fn checked(types: &RegistryRecordTypes, record: &Value) -> Result<TypeTraits, DomainError> {
-    let traits = types.check(record).await?;
+    let traits = types.check(&caller(), record).await?;
     check_type_rules_of(&traits, record)?;
     Ok(traits)
 }
@@ -68,7 +75,7 @@ fn chat() -> Value {
 async fn a_valid_record_of_every_derived_type_passes() {
     let types = types();
     for record in example_records() {
-        let result = types.check(&record).await;
+        let result = types.check(&caller(), &record).await;
         assert!(result.is_ok(), "{}: {result:?}", record["type"]);
     }
 }
@@ -142,7 +149,10 @@ async fn a_passing_record_gets_whether_its_type_requires_a_subject() {
     for record in example_records() {
         let type_id = record["type"].as_str().unwrap().to_owned();
 
-        let rules = types.check(&record).await.expect("the example passes");
+        let rules = types
+            .check(&caller(), &record)
+            .await
+            .expect("the example passes");
 
         assert_eq!(
             rules.subject_required(),
@@ -152,30 +162,39 @@ async fn a_passing_record_gets_whether_its_type_requires_a_subject() {
     }
 }
 
-/// A type registered outside the SDK, deriving from `parent` and stating no
-/// traits of its own, or the given ones.
-fn registered_elsewhere(type_id: &str, parent: &str, traits: Option<Value>) -> GtsTypeSchema {
-    let parent = sdk_record_type_schemas()
-        .into_iter()
-        .find(|schema| schema.type_id.as_ref() == parent)
-        .expect("an SDK type");
-    let mut schema =
-        json!({ "allOf": [{ "$ref": format!("gts://{parent}", parent = parent.type_id) }] });
-    if let Some(traits) = traits {
-        schema["x-gts-traits"] = traits;
+/// The authored document of a type deriving from `parent`, laid out as the
+/// SDK generates one: `x-gts-*` members of `extra` at the top, the others in
+/// the overlay beside the parent's reference.
+fn derived_schema(type_id: &str, parent: &str, extra: Value) -> Value {
+    let mut overlay = json!({ "type": "object" });
+    let mut schema = json!({
+        "$id": format!("gts://{type_id}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+    });
+    if let Value::Object(extra) = extra {
+        for (name, value) in extra {
+            let target = if name.starts_with("x-gts-") {
+                &mut schema
+            } else {
+                &mut overlay
+            };
+            target[name] = value;
+        }
     }
-    GtsTypeSchema::try_new(
-        GtsTypeId::new(type_id),
-        schema,
-        None,
-        Some(Arc::new(parent)),
-    )
-    .expect("a derived type")
+    schema["allOf"] = json!([{ "$ref": format!("gts://{parent}") }, overlay]);
+    schema
 }
 
-async fn rules_for(extra: GtsTypeSchema, record: &Value) -> bool {
+/// A type registered outside the SDK, deriving from `parent` and stating no
+/// traits of its own, or the given ones.
+fn registered_elsewhere(type_id: &str, parent: &str, traits: Option<Value>) -> Seed {
+    let extra = traits.map_or_else(|| json!({}), |traits| json!({ "x-gts-traits": traits }));
+    Seed::new(type_id, derived_schema(type_id, parent, extra))
+}
+
+async fn rules_for(extra: Seed, record: &Value) -> bool {
     types_with_one_more(extra)
-        .check(record)
+        .check(&caller(), record)
         .await
         .expect("the record passes")
         .subject_required()
@@ -210,24 +229,26 @@ async fn a_new_record_type_that_states_no_traits_requires_a_subject() {
     assert!(rules_for(registered_elsewhere(new_type, base, None), &record).await);
 }
 
+/// A malformed trait value cannot reach intake through admission, so the
+/// decoder that guards against it is checked on its own.
 #[tracing_test::traced_test]
-#[tokio::test]
-async fn a_malformed_subject_trait_requires_a_subject_and_is_logged() {
+#[test]
+fn a_malformed_subject_trait_requires_a_subject_and_is_logged() {
     // Derived from the catalog, whose `false` must not stand in for the
     // malformed value.
     let catalog = construct_sdk::gts::MASTERY_COURSE_CATALOG_TYPE;
     let derived = format!("{catalog}acme.lms.catalog.course.v1~");
-    let mut record = example(catalog);
-    record["type"] = json!(derived);
-    let traits = json!({ "subject_required": "no" });
+    let malformed = json!({ "subject_required": "no" });
+    let catalog_traits = json!({ "subject_required": false });
+    let base_traits = json!({ "subject_required": true });
 
-    assert!(
-        rules_for(
-            registered_elsewhere(&derived, catalog, Some(traits)),
-            &record
-        )
-        .await
-    );
+    let traits = traits_of(&[
+        (derived.as_str(), Some(&malformed)),
+        (catalog, Some(&catalog_traits)),
+        (construct_sdk::gts::RECORD_BASE_TYPE, Some(&base_traits)),
+    ]);
+
+    assert!(traits.subject_required());
     assert!(logs_contain(
         "record type declares a trait that is not a boolean"
     ));
@@ -284,7 +305,7 @@ fn long_type_id() -> Value {
 async fn every_generated_constraint_refuses_a_record_that_breaks_it() {
     use construct_sdk::gts::{
         ENRICHMENT_FACT_CANDIDATE_TYPE as FACT, MASTERY_COURSE_CATALOG_TYPE as CATALOG,
-        MASTERY_STUDENT_MASTERY_TYPE as MASTERY,
+        MASTERY_STUDENT_MASTERY_TYPE as MASTERY, SCREEN_TEXT_TYPE as SCREEN,
     };
     let long = |n: usize| Some(json!("x".repeat(n)));
     let empty = || Some(json!(""));
@@ -298,6 +319,29 @@ async fn every_generated_constraint_refuses_a_record_that_breaks_it() {
         (CHAT, "/subject_id", Some(json!("not a uuid")), "pattern"),
         // Chat message.
         (CHAT, "/payload/message_id", empty(), "minLength"),
+        // Screen text.
+        (SCREEN, "/payload/application", empty(), "minLength"),
+        (SCREEN, "/payload/text", Some(json!("  ")), "pattern"),
+        (SCREEN, "/payload/text", None, "required"),
+        (SCREEN, "/payload/address", empty(), "minLength"),
+        (
+            SCREEN,
+            "/payload/address",
+            Some(json!("https://x.test/a?q=1")),
+            "pattern",
+        ),
+        (
+            SCREEN,
+            "/payload/address",
+            Some(json!("https://x.test/a#f")),
+            "pattern",
+        ),
+        (
+            SCREEN,
+            "/payload/address",
+            Some(json!("file:///Users/dana")),
+            "pattern",
+        ),
         // Fact candidate.
         (FACT, "/payload/field", Some(json!("hobby")), "enum"),
         (FACT, "/payload/field", None, "required"),
@@ -468,27 +512,23 @@ async fn the_base_type_itself_is_refused_by_the_envelope() {
 }
 
 /// A types registry with the SDK's record types and one more type schema.
-fn types_with_one_more(extra: GtsTypeSchema) -> RegistryRecordTypes {
-    let mut schemas = sdk_record_type_schemas();
-    schemas.push(extra);
-    let hub = Arc::new(ClientHub::new());
-    let registry: Arc<dyn TypesRegistryClient> =
-        Arc::new(MockTypesRegistryClient::new().with_type_schemas(schemas));
-    hub.register::<dyn TypesRegistryClient>(registry);
-    RegistryRecordTypes::new(hub).expect("record types")
+fn types_with_one_more(extra: Seed) -> RegistryRecordTypes {
+    let registry = record_types_registry();
+    registry.seed_entity(extra);
+    types_over(&registry)
 }
 
 #[tokio::test]
 async fn an_abstract_derived_type_is_refused() {
     let abstract_kind = "gts.cf.connectors.core.record.v1~cf.construct.chat.any_kind.v1~";
-    let base = sdk_record_type_schemas().remove(0);
-    let schema = GtsTypeSchema::try_new(
-        GtsTypeId::new(abstract_kind),
-        json!({ "x-gts-abstract": true, "allOf": [{ "$ref": format!("gts://{}", base.type_id) }] }),
-        None,
-        Some(Arc::new(base)),
-    )
-    .expect("abstract type");
+    let schema = Seed::new(
+        abstract_kind,
+        derived_schema(
+            abstract_kind,
+            construct_sdk::gts::RECORD_BASE_TYPE,
+            json!({ "x-gts-abstract": true }),
+        ),
+    );
     let mut record = chat();
     record["type"] = json!(abstract_kind);
 
@@ -501,11 +541,22 @@ async fn an_abstract_derived_type_is_refused() {
 #[tokio::test]
 async fn a_type_that_does_not_derive_from_the_base_is_refused() {
     // A chained type, so it passes the envelope's shape, rooted elsewhere.
-    let other = "gts.cf.core.am.user.v1~cf.construct.fake.thing.v1~";
+    let root = "gts.acme.crm.other.thing.v1~";
+    let other = "gts.acme.crm.other.thing.v1~cf.construct.fake.thing.v1~";
+    let registry = record_types_registry();
+    registry.seed(
+        root,
+        json!({
+            "$id": format!("gts://{root}"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+        }),
+    );
+    registry.seed(other, derived_schema(other, root, json!({})));
     let mut record = chat();
     record["type"] = json!(other);
 
-    let refused = refused_by(&types_with_one_more(make_test_type_schema(other)), &record).await;
+    let refused = refused_by(&types_over(&registry), &record).await;
 
     assert_eq!(refused.reason, RefusalReason::NotARecordType);
     assert_eq!(refused.place, Place::pointer("/type"));
@@ -515,7 +566,7 @@ async fn a_type_that_does_not_derive_from_the_base_is_refused() {
 async fn without_a_types_registry_the_check_is_unavailable() {
     let types = RegistryRecordTypes::new(Arc::new(ClientHub::new())).expect("record types");
 
-    let result = types.check(&chat()).await;
+    let result = types.check(&caller(), &chat()).await;
 
     assert!(
         matches!(result, Err(DomainError::Unavailable(_))),
@@ -523,110 +574,25 @@ async fn without_a_types_registry_the_check_is_unavailable() {
     );
 }
 
-/// A types registry that answers every lookup with one error, or never.
-struct BrokenRegistry(Option<fn() -> CanonicalError>);
-
-fn unused() -> CanonicalError {
-    CanonicalError::internal("not used by record intake".to_owned()).create()
+/// Record types over a registry whose reads all fail with `error`.
+fn types_failing_with(error: CanonicalError) -> RegistryRecordTypes {
+    let registry = record_types_registry();
+    registry.inject(Fault::on(Call::BatchGet).fail(error));
+    types_over(&registry).with_lookup_timeout(Duration::from_secs(5))
 }
 
-#[async_trait]
-impl TypesRegistryClient for BrokenRegistry {
-    async fn register(&self, _entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        match self.0 {
-            Some(error) => Err(error()),
-            None => std::future::pending().await,
-        }
-    }
-
-    async fn get_type_schema_by_uuid(&self, _uuid: Uuid) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        HashMap::new()
-    }
-
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        HashMap::new()
-    }
-
-    async fn list_type_schemas(
-        &self,
-        _query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        Err(unused())
-    }
-
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-        HashMap::new()
-    }
-
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        HashMap::new()
-    }
-
-    async fn list_instances(
-        &self,
-        _query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        Err(unused())
-    }
-}
-
-fn types_with(registry: BrokenRegistry) -> RegistryRecordTypes {
-    let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TypesRegistryClient>(Arc::new(registry));
-    RegistryRecordTypes::new(hub)
-        .expect("record types")
-        .with_lookup_timeout(Duration::from_millis(10))
+/// `err` as it arrives over the wire, carrying the dependency's own `detail`.
+fn with_upstream_detail(err: CanonicalError, detail: &str) -> CanonicalError {
+    let mut problem = Problem::from(err);
+    detail.clone_into(&mut problem.detail);
+    CanonicalError::try_from(problem).expect("still canonical")
 }
 
 #[tokio::test]
 async fn a_registry_that_fails_in_a_retryable_way_is_unavailable() {
-    let types = types_with(BrokenRegistry(Some(|| {
-        CanonicalError::service_unavailable().create()
-    })));
+    let types = types_failing_with(CanonicalError::service_unavailable().create());
 
-    let result = types.check(&chat()).await;
+    let result = types.check(&caller(), &chat()).await;
 
     assert!(
         matches!(result, Err(DomainError::Unavailable(_))),
@@ -636,7 +602,11 @@ async fn a_registry_that_fails_in_a_retryable_way_is_unavailable() {
 
 #[tokio::test]
 async fn a_registry_that_does_not_answer_in_time_is_unavailable() {
-    let result = types_with(BrokenRegistry(None)).check(&chat()).await;
+    let registry = record_types_registry();
+    registry.inject(Fault::on(Call::BatchGet).delay(Duration::from_secs(60)));
+    let types = types_over(&registry).with_lookup_timeout(Duration::from_millis(10));
+
+    let result = types.check(&caller(), &chat()).await;
 
     assert!(
         matches!(result, Err(DomainError::Unavailable(_))),
@@ -646,11 +616,11 @@ async fn a_registry_that_does_not_answer_in_time_is_unavailable() {
 
 #[tokio::test]
 async fn a_registry_that_calls_the_type_id_malformed_refuses_the_record() {
-    let types = types_with(BrokenRegistry(Some(|| {
+    let types = types_failing_with(
         RegistryError::invalid_argument()
-            .with_field_violation("type_id", "not a type id", "INVALID_GTS_ID")
-            .create()
-    })));
+            .with_field_violation(field::GTS_ID_FIELD, "not a type id", field::INVALID_GTS_ID)
+            .create(),
+    );
 
     let refused = refused_by(&types, &chat()).await;
 
@@ -659,17 +629,325 @@ async fn a_registry_that_calls_the_type_id_malformed_refuses_the_record() {
 }
 
 #[tokio::test]
-async fn any_other_registry_failure_is_internal_and_keeps_its_diagnostic() {
-    let types = types_with(BrokenRegistry(Some(|| {
-        CanonicalError::internal("registry store is corrupt".to_owned()).create()
-    })));
+async fn a_registry_that_rejects_the_read_itself_is_internal() {
+    // The type is known; the registry refuses the request's projection, which
+    // is our fault, never the connector's unknown type, also next to a
+    // malformed id.
+    let projection = || {
+        RegistryError::invalid_argument().with_field_violation(
+            field::SELECT_FIELD,
+            "unknown field",
+            field::INVALID_SELECT,
+        )
+    };
+    let mixed = RegistryError::invalid_argument()
+        .with_field_violation(field::GTS_ID_FIELD, "not a type id", field::INVALID_GTS_ID)
+        .with_field_violation(field::SELECT_FIELD, "unknown field", field::INVALID_SELECT);
 
-    let result = types.check(&chat()).await;
+    for error in [projection().create(), mixed.create()] {
+        let types = types_failing_with(error);
+
+        let result = types.check(&caller(), &chat()).await;
+
+        let Err(DomainError::Internal(message)) = result else {
+            panic!("expected an internal error, got {result:?}");
+        };
+        assert!(message.contains("invalid_argument"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn any_other_registry_failure_is_internal_and_keeps_its_diagnostic() {
+    let types = types_failing_with(
+        CanonicalError::internal("registry store is corrupt".to_owned()).create(),
+    );
+
+    let result = types.check(&caller(), &chat()).await;
 
     let Err(DomainError::Internal(message)) = result else {
         panic!("expected an internal error, got {result:?}");
     };
     assert!(message.contains("registry store is corrupt"), "{message}");
+}
+
+#[tokio::test]
+async fn a_read_the_registry_answers_not_found_as_a_whole_is_internal() {
+    // An absent type is a miss in a successful answer; a whole read answered
+    // 404 is a misrouted deployment, never the connector's unknown type.
+    let types = types_failing_with(
+        RegistryError::not_found("no such route")
+            .with_resource("types-registry")
+            .create(),
+    );
+
+    let result = types.check(&caller(), &chat()).await;
+
+    assert!(
+        matches!(result, Err(DomainError::Internal(_))),
+        "got {result:?}"
+    );
+}
+
+/// A snapshot of `type_id` as the registry answers it, with `content` as its
+/// authored document.
+fn snapshot(type_id: &str, content: Value) -> TypeSchema {
+    TypeSchema {
+        type_id: GtsTypeId::new(type_id),
+        type_uuid: Uuid::nil(),
+        lifecycle_status: LifecycleStatus::Active,
+        ownership: Ownership::Global,
+        origin: None,
+        content: Some(content),
+        resolved_schema: Some(json!({ "type": "object" })),
+        effective_traits: None,
+        effective_traits_schema: None,
+        provenance: None,
+    }
+}
+
+#[test]
+fn a_chain_member_without_an_authored_object_is_internal() {
+    let base = construct_sdk::gts::RECORD_BASE_TYPE;
+    let note = "gts.cf.connectors.core.record.v1~acme.crm.contact.note.v1~";
+    let chain = [GtsTypeId::new(note), GtsTypeId::new(base)];
+    let valid = || json!({ "x-gts-traits": { "subject_required": false } });
+
+    for (leaf, parent, named) in [(Value::Null, valid(), note), (valid(), Value::Null, base)] {
+        let found = HashMap::from([
+            (GtsTypeId::new(note), Some(snapshot(note, leaf))),
+            (GtsTypeId::new(base), Some(snapshot(base, parent))),
+        ]);
+
+        let result = chain_from(note, &chain, found);
+
+        let Err(DomainError::Internal(message)) = result else {
+            panic!("expected an internal error for {named}");
+        };
+        assert!(message.contains(named), "{message}");
+    }
+}
+
+#[test]
+fn a_chain_missing_a_type_it_derives_from_is_internal() {
+    let base = construct_sdk::gts::RECORD_BASE_TYPE;
+    let note = "gts.cf.connectors.core.record.v1~acme.crm.contact.note.v1~";
+    let chain = [GtsTypeId::new(note), GtsTypeId::new(base)];
+    let leaf = || Some(snapshot(note, json!({})));
+
+    for found in [
+        HashMap::from([(GtsTypeId::new(note), leaf())]),
+        HashMap::from([(GtsTypeId::new(note), leaf()), (GtsTypeId::new(base), None)]),
+    ] {
+        let result = chain_from(note, &chain, found);
+
+        // Never a partial chain: a skipped parent would drop its traits.
+        let Err(DomainError::Internal(message)) = result else {
+            panic!("expected an internal error");
+        };
+        assert!(
+            message.contains(&format!("not the type {base}")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_type_answered_without_its_resolved_schema_is_internal() {
+    let note = "gts.cf.connectors.core.record.v1~acme.crm.contact.note.v1~";
+    let types = types();
+    let mut schema = snapshot(note, json!({}));
+    assert!(
+        types.validator_for(&schema).is_ok(),
+        "the validator is cached"
+    );
+    schema.resolved_schema = None;
+
+    // Never a record taken unchecked, even with a validator cached for the id.
+    let Err(DomainError::Internal(message)) = types.validator_for(&schema) else {
+        panic!("expected an internal error");
+    };
+    assert!(message.contains(note), "{message}");
+}
+
+#[tokio::test]
+async fn the_type_is_read_as_the_caller() {
+    let registry = record_types_registry();
+    let caller = caller();
+
+    types_over(&registry)
+        .check(&caller, &chat())
+        .await
+        .expect("the record passes");
+
+    let contexts = registry.caller_contexts(Call::BatchGet);
+    assert!(!contexts.is_empty(), "the type is read on the tenant plane");
+    assert!(
+        contexts
+            .iter()
+            .all(|ctx| ctx.subject_id() == caller.subject_id()
+                && ctx.subject_tenant_id() == caller.subject_tenant_id()),
+        "every read carries the caller: {contexts:?}"
+    );
+    assert_eq!(
+        registry.platform_calls(Call::BatchGet),
+        0,
+        "no read on the platform plane"
+    );
+}
+
+#[tokio::test]
+async fn a_registry_that_refuses_the_caller_forbids_the_push() {
+    let types = types_failing_with(with_upstream_detail(
+        RegistryError::permission_denied()
+            .with_reason("ACCESS_DENIED")
+            .create(),
+        "token tok-123 may not read types",
+    ));
+
+    let result = types.check(&caller(), &chat()).await;
+
+    // The refusal is logged: the dependency's text stays out of it.
+    let Err(DomainError::Forbidden(message)) = result else {
+        panic!("expected a forbidden push, got {result:?}");
+    };
+    assert!(!message.contains("tok-123"), "{message}");
+}
+
+#[tokio::test]
+async fn a_registry_that_does_not_know_the_caller_answers_unauthenticated() {
+    let types = types_failing_with(with_upstream_detail(
+        CanonicalError::unauthenticated()
+            .with_reason("AUTHN_FAILED")
+            .create(),
+        "token tok-123 expired",
+    ));
+
+    let result = types.check(&caller(), &chat()).await;
+
+    // The refusal is logged: the dependency's text stays out of it.
+    let Err(DomainError::Unauthenticated(message)) = result else {
+        panic!("expected an unauthenticated push, got {result:?}");
+    };
+    assert!(!message.contains("tok-123"), "{message}");
+}
+
+#[tokio::test]
+async fn a_deleted_record_type_is_refused_as_unknown() {
+    let retired = "gts.cf.connectors.core.record.v1~acme.crm.retired.note.v1~";
+    let schema = derived_schema(retired, construct_sdk::gts::RECORD_BASE_TYPE, json!({}));
+    let mut record = chat();
+    record["type"] = json!(retired);
+
+    let refused = refused_by(
+        &types_with_one_more(Seed::new(retired, schema).deleted()),
+        &record,
+    )
+    .await;
+
+    assert_eq!(refused.reason, RefusalReason::UnknownType);
+    assert_eq!(refused.place, Place::pointer("/type"));
+}
+
+#[tokio::test]
+async fn a_revised_record_type_applies_its_new_schema() {
+    let note = "gts.cf.connectors.core.record.v1~acme.crm.contact.note.v1~";
+    let base = construct_sdk::gts::RECORD_BASE_TYPE;
+    let registry = record_types_registry();
+    let titled = json!({
+        "properties": {
+            "payload": {
+                "type": "object",
+                "properties": { "title": { "type": "string" } },
+                "required": ["title"],
+            }
+        }
+    });
+    registry.seed(note, derived_schema(note, base, titled));
+    let types = types_over(&registry);
+    let mut record = chat();
+    record["type"] = json!(note);
+    record["payload"]["title"] = json!("Call notes");
+    types
+        .check(&caller(), &record)
+        .await
+        .expect("the first revision takes a titled record");
+    let untitled = {
+        let mut untitled = record.clone();
+        untitled["payload"]
+            .as_object_mut()
+            .expect("payload")
+            .remove("title");
+        untitled
+    };
+    let refused = refused_by(&types, &untitled).await;
+    assert_eq!(refused.place, Place::pointer("/payload/title"));
+
+    // A compatible revision under the same id relaxes the payload.
+    registry.seed_entity(Seed::new(note, derived_schema(note, base, json!({}))).version(2));
+
+    types
+        .check(&caller(), &untitled)
+        .await
+        .expect("the revision takes the untitled record");
+}
+
+/// A cached parent never combines with a newer child: the chain is read
+/// together, so a parent revised to require a subject binds the child that
+/// was registered after it.
+#[tokio::test]
+async fn the_subject_rule_reads_the_whole_chain_together() {
+    use types_registry_sdk::{CacheSettings, CachedTypesRegistry, EntityKey, TypesRegistryApi};
+
+    let base = construct_sdk::gts::RECORD_BASE_TYPE;
+    let parent = "gts.cf.connectors.core.record.v1~acme.crm.contact.note.v1~";
+    let child = format!("{parent}acme.crm.contact.call_note.v1~");
+    let off = json!({ "x-gts-traits": { "subject_required": false } });
+    let registry = record_types_registry();
+    registry.seed(parent, derived_schema(parent, base, off.clone()));
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn TypesRegistryApi>(Arc::new(CachedTypesRegistry::new(
+        Arc::clone(&registry) as Arc<dyn TypesRegistryApi>,
+        CacheSettings::default(),
+    )));
+    let types = RegistryRecordTypes::new(hub).expect("record types");
+    let caller = caller();
+    let mut record = chat();
+    record["type"] = json!(parent);
+    let parent_rules = types
+        .check(&caller, &record)
+        .await
+        .expect("the parent takes the record");
+    assert!(!parent_rules.subject_required());
+
+    registry.seed_entity(
+        Seed::new(
+            parent,
+            derived_schema(
+                parent,
+                base,
+                json!({ "x-gts-traits": { "subject_required": true } }),
+            ),
+        )
+        .version(2),
+    );
+    registry.seed(&child, derived_schema(&child, parent, off));
+    record["type"] = json!(child);
+    let reads_before = registry.reads().len();
+
+    let child_rules = types
+        .check(&caller, &record)
+        .await
+        .expect("the child takes the record");
+
+    assert!(
+        child_rules.subject_required(),
+        "a parent that requires a subject binds its child"
+    );
+    let parent_key = EntityKey::from(types_registry_sdk::GtsId::try_new(parent).expect("a GTS id"));
+    assert!(
+        registry.reads()[reads_before..].contains(&parent_key),
+        "the parent is read again with the child"
+    );
 }
 
 fn any_json() -> impl Strategy<Value = Value> {
@@ -699,7 +977,7 @@ proptest! {
             .enable_time()
             .build()
             .expect("runtime");
-        let result = runtime.block_on(types().check(&record));
+        let result = runtime.block_on(types().check(&caller(), &record));
         prop_assert!(!matches!(result, Err(DomainError::Database(_))));
     }
 }
@@ -707,14 +985,13 @@ proptest! {
 /// Every example record, with all its optional payload members present, reads
 /// into its typed envelope and writes back to the same JSON, and passes its
 /// schema, so the Rust types and the generated schemas describe one wire
-/// format. Optional members must be present: `gts-macros` 0.12 reads every
-/// payload member as required and writes an absent one as `null` (see
-/// `construct_sdk::gts`).
+/// format. Optional members must be present: an absent one is written as `null`.
 #[tokio::test]
 async fn every_example_reads_into_its_typed_envelope_and_back() {
     use construct_sdk::gts::{
         ChatMessageV1, CourseCatalogV1, ENRICHMENT_FACT_CANDIDATE_TYPE, FactCandidateV1,
-        MASTERY_COURSE_CATALOG_TYPE, MASTERY_STUDENT_MASTERY_TYPE, RecordV1, StudentMasteryV1,
+        MASTERY_COURSE_CATALOG_TYPE, MASTERY_STUDENT_MASTERY_TYPE, RecordV1, SCREEN_TEXT_TYPE,
+        ScreenTextV1, StudentMasteryV1,
     };
 
     fn round_trip<P>(record: &Value) -> Value
@@ -729,13 +1006,16 @@ async fn every_example_reads_into_its_typed_envelope_and_back() {
 
     let types = types();
     let examples = example_records();
-    assert_eq!(examples.len(), 4, "one example per derived type");
+    assert_eq!(examples.len(), 5, "one example per derived type");
     for mut record in examples {
         let type_id = record["type"].as_str().expect("a type").to_owned();
         let payload = &mut record["payload"];
         match type_id.as_str() {
             ENRICHMENT_FACT_CANDIDATE_TYPE => {
                 payload["rationale"] = json!("Matched by name and institution.");
+            }
+            SCREEN_TEXT_TYPE => {
+                payload["address"] = json!("https://app.slack.com/client/T1/D2");
             }
             MASTERY_COURSE_CATALOG_TYPE => {
                 for concept in payload["concepts"].as_array_mut().expect("concepts") {
@@ -745,12 +1025,13 @@ async fn every_example_reads_into_its_typed_envelope_and_back() {
             _ => {}
         }
         types
-            .check(&record)
+            .check(&caller(), &record)
             .await
             .unwrap_or_else(|err| panic!("{type_id}: {err:?}"));
 
         let written = match type_id.as_str() {
             CHAT => round_trip::<ChatMessageV1>(&record),
+            SCREEN_TEXT_TYPE => round_trip::<ScreenTextV1>(&record),
             ENRICHMENT_FACT_CANDIDATE_TYPE => round_trip::<FactCandidateV1>(&record),
             MASTERY_COURSE_CATALOG_TYPE => round_trip::<CourseCatalogV1>(&record),
             MASTERY_STUDENT_MASTERY_TYPE => round_trip::<StudentMasteryV1>(&record),
@@ -898,7 +1179,7 @@ async fn a_research_areas_candidate_takes_a_list_and_refuses_one_string() {
     let mut record = skills_candidate();
     record["payload"]["field"] = json!("research_areas");
     types
-        .check(&record)
+        .check(&caller(), &record)
         .await
         .expect("a list of research areas passes");
 
