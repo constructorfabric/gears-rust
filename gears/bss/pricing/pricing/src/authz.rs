@@ -40,9 +40,10 @@ pub mod actions {
     pub const SUBMIT: &str = "submit";
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
-    /// A service principal's read of one acceptance receipt, or fulfilment check of it, in an
-    /// explicit tenant's catalog, with that catalog tenant as the decision's context tenant
-    /// (D-555).
+    /// A platform service principal's read in an explicit tenant's catalog, which is not its
+    /// own, with that catalog tenant as the decision's context tenant: one acceptance receipt or
+    /// its fulfilment check (D-555), and the price and plan reads of the read contract (D-567).
+    /// Each resource registers its own `service_read` permission.
     pub const SERVICE_READ: &str = "service_read";
 }
 /// Resource descriptors retain tenant and resource constraints.
@@ -123,14 +124,15 @@ pub fn pdp_denial(
     }
 }
 
-/// The denial this module decides itself: a write anchored to a tenant the
-/// compiled scope does not contain.
+/// The denial this module decides itself: a call anchored to a tenant the compiled scope does not
+/// contain, a write or a read in a named catalog (D-501, D-555, D-567). Its reason says which: a
+/// `read` or `service_read` is not authorized to read there, any other action to write.
 ///
 /// Separate from [`pdp_denial`] because the PDP allowed this one — the degraded
 /// flat-`In` decision does not re-validate `owner_tenant_id`, so the refusal is
 /// this gate's own and a denial record must not attribute it to the PDP.
 #[must_use]
-pub fn cross_tenant_write_denial(
+pub fn cross_tenant_denial(
     subject_principal_id: Uuid,
     subject_tenant_id: Uuid,
     rt: &ResourceType,
@@ -146,7 +148,12 @@ pub fn cross_tenant_write_denial(
         resource_id,
         owner_tenant_id: Some(target_tenant),
         reason: format!(
-            "subject not authorized to write resources owned by tenant {target_tenant}"
+            "subject not authorized to {} resources owned by tenant {target_tenant}",
+            if matches!(action, actions::READ | actions::SERVICE_READ) {
+                "read"
+            } else {
+                "write"
+            }
         ),
     }
 }
@@ -252,12 +259,13 @@ pub async fn access_scope(
     .await
 }
 
-/// The service read path (D-555): a service principal's single-target decision in the
+/// The service read path (D-555, D-567): a service principal's single-target decision in the
 /// catalog of `catalog`, a tenant that is not its own. The request names `catalog` as the
-/// decision's context tenant, under [`TenantMode::RootOnly`], with the resource and its
-/// owner, so a root-homed principal is decided in the catalog's tenant rather than its own
-/// (where D-523 would scope it). The returned scope must hold `catalog`, as a write's must
-/// hold its target: a scope without it is refused here.
+/// decision's context tenant, under [`TenantMode::RootOnly`], with its owner and, when the read
+/// names one, the resource, so a root-homed principal is decided in the catalog's tenant rather
+/// than its own (where D-523 would scope it). A list read (D-567) names no resource: the scope
+/// then narrows the storage read as the caller's own `read` scope does. The returned scope must
+/// hold `catalog`, as a write's must hold its target: a scope without it is refused here.
 ///
 /// # Errors
 ///
@@ -268,7 +276,7 @@ pub async fn service_access_scope(
     rt: &ResourceType,
     action: &str,
     catalog: OwnerTenant,
-    resource_id: ResourceRef,
+    resource_id: Option<ResourceRef>,
 ) -> Result<AccessScope, AuthzError> {
     scope_in(
         enforcer,
@@ -276,10 +284,22 @@ pub async fn service_access_scope(
         rt,
         action,
         Some(catalog),
-        Some(resource_id),
+        resource_id,
         Some(catalog.0),
     )
     .await
+}
+
+/// Whether a read of `catalog`'s catalog by `ctx` takes the service read path (D-555, D-567):
+/// the caller is a platform service subject ([`is_service_subject`]) homed in another tenant,
+/// and the read names a tenant. A service subject of the catalog's own tenant keeps the `read`
+/// gate there, as every caller of that tenant does (D-523), and so does a read naming a nil
+/// tenant, which that gate refuses. The subject type only chooses the question: nothing is
+/// trusted in-process. Each read authenticates its caller first, so a nil subject or subject
+/// tenant is 401 before this is asked.
+#[must_use]
+pub fn takes_service_read(ctx: &SecurityContext, catalog: Uuid) -> bool {
+    is_service_subject(ctx) && !catalog.is_nil() && ctx.subject_tenant_id() != catalog
 }
 
 /// Whether `ctx` is a platform service subject: the platform's service subject type, or its
@@ -478,11 +498,6 @@ fn evaluation_failure(error: &toolkit_canonical_errors::CanonicalError) -> Authz
     AuthzError::Internal("authorization evaluation failed".to_owned())
 }
 
-/// Write paths anchor to a target tenant: the degraded flat-`In` PDP decision does NOT
-/// re-validate `owner_tenant_id`, so assert the target is a member of the compiled scope here — a
-/// target outside the caller's authorized tenants is a cross-tenant write and is denied. Reads
-/// pass `owner_tenant_id = None` and use the scope as the SQL filter, so this membership check is
-/// write-only, and `Some(target)` is the whole of what selects it.
 fn target_held(
     ctx: &SecurityContext,
     rt: &ResourceType,
@@ -491,10 +506,17 @@ fn target_held(
     owner_tenant_id: Option<Uuid>,
     scope: AccessScope,
 ) -> Result<AccessScope, AuthzError> {
+    // Write paths anchor to a target tenant: the degraded flat-`In` PDP decision
+    // does NOT re-validate `owner_tenant_id`, so assert the target is a member of
+    // the compiled scope here — a target outside the caller's authorized tenants is
+    // a cross-tenant write and is denied. A read in a named catalog (D-501, D-555,
+    // D-567) passes its catalog tenant too and must hold it in the same way; other
+    // reads pass `owner_tenant_id = None` and use the scope as the SQL filter.
+    // `Some(target)` is the whole of what selects this check.
     if let Some(target) = owner_tenant_id
         && !scope.contains_uuid(pep_properties::OWNER_TENANT_ID, target)
     {
-        return Err(denied(cross_tenant_write_denial(
+        return Err(denied(cross_tenant_denial(
             ctx.subject_id(),
             ctx.subject_tenant_id(),
             rt,

@@ -47,6 +47,12 @@ impl PricingReadProvider {
     pub fn new(state: Arc<AuthoringState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
+    /// The `read` gate of a single-resource read at the caller's own tenant (D-523), for every
+    /// caller: the new-sale check's plan and price reads, and the fulfilment check's price reads
+    /// off its service path (on it, the receipt's scope reads them, D-555). The read contract's
+    /// own reads ask [`Self::contract_read_scope`] and [`Self::list_scope`], which add the
+    /// service read path (D-567). The checks' gates (`commercial_terms::check` and
+    /// `commercial_terms::fulfilment`) must stay on this one: D-567 does not change them.
     pub(crate) async fn scope(
         &self,
         ctx: &SecurityContext,
@@ -55,24 +61,50 @@ impl PricingReadProvider {
         id: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
         authenticate(ctx)?;
-        // The explicit catalog tenant is a resource hint, never authority. The shared gate
-        // verifies it is contained in the compiled PDP constraints before any storage access.
+        self.read_gate(ctx, tenant, resource, Some(id)).await
+    }
+    /// `resource × read` in the caller's own tenant, with the resource's id when the read names
+    /// one. The explicit catalog tenant is a resource hint, never authority: the shared gate
+    /// verifies it is contained in the compiled PDP constraints before any storage access. The
+    /// caller is already authenticated.
+    async fn read_gate(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Option<Uuid>,
+    ) -> Result<AccessScope, CanonicalError> {
         authz::access_scope(
             &self.enforcer,
             ctx,
             resource,
             actions::READ,
             Some(OwnerTenant(tenant)),
-            Some(ResourceRef(id)),
+            id.map(ResourceRef),
         )
         .await
-        .map_err(|e| {
-            if resource.name() == resource_types::PRICE.name() {
-                pricing_reads::price_denied(e)
-            } else {
-                pricing_reads::plan_denied(e)
-            }
-        })
+        .map_err(|e| read_denied(resource, e))
+    }
+    /// The gate of the read contract's single-resource reads (D-567): `price` (`price`), and
+    /// `resolve` and `current_revision` (`plan`).
+    ///
+    /// A caller of the catalog's tenant, and any caller that is not a platform service subject,
+    /// asks `read` (D-523), unchanged. A platform service subject of another tenant
+    /// ([`authz::takes_service_read`]) takes the service read path instead, with the resource's
+    /// id ([`Self::service_scope`]).
+    async fn contract_read_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Uuid,
+    ) -> Result<AccessScope, CanonicalError> {
+        authenticate(ctx)?;
+        if authz::takes_service_read(ctx, tenant) {
+            self.service_scope(ctx, tenant, resource, Some(id)).await
+        } else {
+            self.read_gate(ctx, tenant, resource, Some(id)).await
+        }
     }
     /// [`Self::scope`] for many resources of one type at once (D-568): one scope per id of `ids`,
     /// in order, decided in the enforcer's batch call ([`authz::access_scopes`]). The first
@@ -107,22 +139,55 @@ impl PricingReadProvider {
     /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
     /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
     /// narrows the storage read, so a plan the caller may not read is left out of the answer
-    /// rather than refused. The caller is authenticated first, by [`authenticate`].
+    /// rather than refused. A platform service subject of another tenant takes the service read
+    /// path instead, with no resource id: its scope narrows the read the same way (D-567). The
+    /// caller is authenticated first, by [`authenticate`].
     async fn list_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
-        authz::access_scope(
+        if authz::takes_service_read(ctx, tenant) {
+            self.service_scope(ctx, tenant, &resource_types::PLAN, None)
+                .await
+        } else {
+            self.read_gate(ctx, tenant, &resource_types::PLAN, None)
+                .await
+        }
+    }
+    /// The service read path (D-567): one decision on `resource × service_read`, with `tenant` as
+    /// the decision's context tenant under `RootOnly` and as the single target, with the
+    /// resource's id when the read names one ([`authz::service_access_scope`]). The scope must
+    /// hold `tenant`, else the read is refused. The read then filters by that scope and `tenant`,
+    /// as every read does. Nothing is trusted in-process: the subject type only chose this
+    /// question, and a role that names only `read` does not reach it. The caller is already
+    /// authenticated.
+    async fn service_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Option<Uuid>,
+    ) -> Result<AccessScope, CanonicalError> {
+        authz::service_access_scope(
             &self.enforcer,
             ctx,
-            &resource_types::PLAN,
-            actions::READ,
-            Some(OwnerTenant(tenant)),
-            None,
+            resource,
+            actions::SERVICE_READ,
+            OwnerTenant(tenant),
+            id.map(ResourceRef),
         )
         .await
-        .map_err(pricing_reads::plan_denied)
+        .map_err(|e| read_denied(resource, e))
+    }
+}
+/// A refused gate of a single-resource read, as the resource it asked about: `price` for a price,
+/// `plan` for a revision or a plan. An unreachable PDP stays 503.
+fn read_denied(resource: &ResourceType, error: authz::AuthzError) -> CanonicalError {
+    if resource.name() == resource_types::PRICE.name() {
+        pricing_reads::price_denied(error)
+    } else {
+        pricing_reads::plan_denied(error)
     }
 }
 /// Every read refuses a caller with no authenticated subject before it asks the PDP.
@@ -143,7 +208,7 @@ impl PricingReadV1 for PricingReadProvider {
         query: PriceQuery,
     ) -> Result<ImmutablePrice, CanonicalError> {
         let scope = self
-            .scope(
+            .contract_read_scope(
                 ctx,
                 query.catalog.tenant_id,
                 &resource_types::PRICE,
@@ -165,8 +230,11 @@ impl PricingReadV1 for PricingReadProvider {
         ctx: &SecurityContext,
         query: ResolveQuery,
     ) -> Result<ResolvedBindings, CanonicalError> {
+        // On the service read path the SKU versions and the tenant settings are still read as
+        // pricing's system actor for the catalog's tenant (D-424, D-557): no grant of the caller's
+        // is needed in Products or in the Settings Service.
         let scope = self
-            .scope(
+            .contract_read_scope(
                 ctx,
                 query.catalog.tenant_id,
                 &resource_types::PLAN,
@@ -182,7 +250,7 @@ impl PricingReadV1 for PricingReadProvider {
     ) -> Result<RevisionRef, CanonicalError> {
         let tenant = query.catalog.tenant_id;
         let scope = self
-            .scope(ctx, tenant, &resource_types::PLAN, query.plan_id)
+            .contract_read_scope(ctx, tenant, &resource_types::PLAN, query.plan_id)
             .await?;
         let now = crate::infra::storage::stored_now();
         let correlation = Uuid::now_v7();
@@ -306,7 +374,7 @@ impl PricingReadV1 for PricingReadProvider {
         }
         let tenant = query.catalog.tenant_id;
         let scope = self.list_scope(ctx, tenant).await?;
-        // No ids name no plans: nothing to read once the caller is known to hold `plan:read`.
+        // No ids name no plans: nothing to read once the caller's plan read is decided.
         if ids.is_empty() {
             return Ok(PlanLabels { items: Vec::new() });
         }

@@ -304,7 +304,7 @@ async fn start_server() -> (String, ServerState) {
     (format!("http://{addr}"), state)
 }
 
-/// SSE handler that sleeps ~150ms before each event, so the inter-event gap
+/// SSE handler that sleeps ~600ms before each event, so the inter-event gap
 /// exceeds a tight unary timeout but stays under a generous SSE idle timeout.
 async fn delayed_ticks_handler(
     axum::extract::Query(params): axum::extract::Query<TicksParams>,
@@ -312,7 +312,7 @@ async fn delayed_ticks_handler(
     let count = params.count;
     let stream = futures_util::stream::iter(0..count)
         .then(|seq| async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
             let data = serde_json::to_string(&Tick { seq }).unwrap();
             Ok(Event::default().data(data))
         })
@@ -650,11 +650,13 @@ async fn default_config_still_allows_plaintext_endpoint() {
 
 #[tokio::test]
 async fn streaming_uses_idle_timeout_not_unary_timeout() {
-    // A tight unary timeout (30ms) must NOT kill a healthy stream whose events
-    // are 150ms apart; the generous SSE idle timeout (5s) governs instead.
+    // A unary timeout (250ms) must NOT kill a healthy stream whose events are
+    // 600ms apart; the generous SSE idle timeout (5s) governs instead. The
+    // unary timeout also bounds the stream open, so it leaves a loaded machine
+    // time to connect and receive the headers.
     let base_url = start_delayed_ticks_server().await;
     let cfg = plaintext_config(base_url)
-        .with_timeout(Duration::from_millis(30))
+        .with_timeout(Duration::from_millis(250))
         .with_stream_idle_timeout(Duration::from_secs(5));
     let client = DemoApiRestClient::new(cfg).unwrap();
     let stream = DemoApi::ticks(&client, anonymous_ctx(), 2);

@@ -79,17 +79,19 @@ impl CommercialTermsService {
         .map_err(errors::authorization)
     }
     /// The gate of a receipt read, `acceptance` and `check_fulfilment` (D-555). A caller of the
-    /// catalog's tenant asks `read` there (D-523). A service principal of another tenant asks
+    /// catalog's tenant asks `read` there (D-523). A service principal of another tenant
+    /// ([`authz::takes_service_read`], shared with the read contract's reads, D-567) asks
     /// `service_read`, decided with `tenant` as the context tenant: [`Self::scope`]'s gate would
-    /// decide it in the principal's own tenant and refuse it. Any other caller of another tenant
-    /// keeps the `read` gate, which refuses it. The flag is true on the service read path.
+    /// decide it in the principal's own tenant and refuse it. Any other caller of another tenant,
+    /// and a read naming a nil tenant, keeps the `read` gate, which refuses it. The flag is true on
+    /// the service read path.
     pub(crate) async fn read_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
         id: Uuid,
     ) -> Result<(AccessScope, bool), CanonicalError> {
-        if !authz::is_service_subject(ctx) || ctx.subject_tenant_id() == tenant {
+        if !authz::takes_service_read(ctx, tenant) {
             let scope = self.scope(ctx, tenant, actions::READ, Some(id)).await?;
             return Ok((scope, false));
         }
@@ -104,7 +106,7 @@ impl CommercialTermsService {
             &resource_types::ACCEPTANCE,
             actions::SERVICE_READ,
             OwnerTenant(tenant),
-            ResourceRef(id),
+            Some(ResourceRef(id)),
         )
         .await
         .map_err(errors::authorization)?;

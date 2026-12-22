@@ -972,6 +972,8 @@ from that error alone.
 3. Temporarily exclude the failing URI on that route. Ask Directory for a
    different serving address and require acknowledgement of filtering. An old
    server can answer ordinary discovery but cannot authorize this replay.
+   Directory supports this through the
+   [filtered lookups](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
    A late failure from an excluded URI must not evict the replacement.
 4. Concurrent retries share the filtered lookup within one resolver, route
    generation and exclusion set. Each caller retains its deadline. If the task

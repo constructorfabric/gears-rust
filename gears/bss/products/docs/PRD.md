@@ -863,6 +863,16 @@ transport (`GET /bss-products/v1/browse`) remain until phase 2, as required by t
 - **Then** the sale is accepted; a policy with another unit or another accrual is refused `METER_POLICY_MISMATCH`, a raw
   meter is answered as unconfigured, another tenant's type is unknown, and a store outage is 503 (P-D-233).
 
+**AC #33. A service reads a stored derived declaration — `fr-derived-usage-type`**
+
+- **Given** the cloudlet derived usage type with versions 1 and 2 in a seller's tenant, and a platform service principal
+  of another tenant granted `sku:service_read` at that seller.
+- **When** a caller of the seller's tenant, and then the principal, read version 1's declaration through the ClientHub's
+  typed read, naming the seller's tenant.
+- **Then** both receive version 1's declaration and its stored digest, never version 2's, and an unknown version is none;
+  a principal whose grant does not reach the seller is refused, a user of another tenant is refused without a policy
+  decision, and a policy or store outage is 503 (P-D-287).
+
 ## 10. Dependencies
 
 | Dependency | Description | Criticality |
