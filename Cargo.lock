@@ -3357,6 +3357,7 @@ dependencies = [
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
  "dashmap",
+ "futures-util",
  "gts",
  "humantime-serde",
  "opentelemetry",

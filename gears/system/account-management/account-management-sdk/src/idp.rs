@@ -794,7 +794,9 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// [`IdpListServiceAccountsRequest`]. Each entry carries the
     /// caller-supplied `name`, which implementors MUST report verbatim:
     /// it is what lets a caller correlate an `Ambiguous` provision with
-    /// the account it may have produced.
+    /// the account it may have produced. Each entry also carries the
+    /// account's subject id, under the rules of
+    /// [`IdpServiceAccountSummary::subject_id`].
     ///
     /// Default impl returns
     /// [`IdpServiceAccountFailure::UnsupportedOperation`].
