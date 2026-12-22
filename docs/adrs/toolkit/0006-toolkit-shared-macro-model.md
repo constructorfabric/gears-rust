@@ -146,9 +146,10 @@ Later changes extend the model where they introduce new syntax.
 ### Consequences
 
 ToolKit owns the grammar. A change to it ships with a library release.
-Gearbox must update its dependency to read new syntax. An older reader should
-report the unsupported declaration and its location without claiming that the
-gear fails to compile.
+Gearbox must update its dependency to read new syntax. A `syn::Error` does not
+say whether a declaration is invalid or only newer than the reader. A reader
+therefore reports, at the declaration's location, that its model version cannot
+read the declaration.
 
 The library exposes `syn` types. Gearbox must use the same major version of
 `syn` at this boundary. It converts the result to its own catalogue types
@@ -182,7 +183,9 @@ In gears-rust these checks are:
 - [`macro_model_parity.rs`](../../../gears/system/event-broker/event-broker/tests/macro_model_parity.rs),
   which compares that reading with a test build of Event Broker;
 - the trybuild suites in `libs/toolkit-macros-tests` and
-  `libs/toolkit-contract-macros-tests`, unchanged.
+  `libs/toolkit-contract-macros-tests`. The existing cases are unchanged. Three
+  fixtures were added: `pass/gear_model_declarations`, `fail/provides_missing_local`
+  and `fail/provides_local_without_local_transport`.
 
 Gearbox runs the same checks against its own catalogue when it adopts the
 published library.

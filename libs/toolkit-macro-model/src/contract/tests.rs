@@ -464,3 +464,85 @@ fn the_owner_is_the_gear_name_below_else_the_kebab_struct_ident() {
         assert_eq!(owner(&item), expected, "{}", item.to_token_stream());
     }
 }
+
+/// The owner lookup reads only `name`: a gear attribute written for a newer
+/// (or older) `toolkit-macros` than this model still yields its name, so the
+/// runtime config key does not silently fall back to the struct ident.
+#[test]
+fn the_owner_lookup_skips_arguments_it_does_not_know() {
+    let cases: [(syn::ItemStruct, &str); 7] = [
+        // `GearDecl` reads arguments as `syn::Meta`, so `[...]` and `{...}`
+        // groups are valid there and must not hide the name.
+        (
+            syn::parse_quote! {
+                #[toolkit::gear(lifecycle[entry = "serve"], name = "credstore")]
+                pub struct CredStoreGear;
+            },
+            "credstore",
+        ),
+        (
+            syn::parse_quote! {
+                #[toolkit::gear(name = "credstore", future_section{x = 1})]
+                pub struct CredStoreGear;
+            },
+            "credstore",
+        ),
+        (
+            syn::parse_quote! {
+                #[toolkit::gear(future_key = some::expr(1), name = "credstore")]
+                pub struct CredStoreGear;
+            },
+            "credstore",
+        ),
+        (
+            syn::parse_quote! {
+                #[toolkit::gear(name = "credstore", future_key = [a, b])]
+                pub struct CredStoreGear;
+            },
+            "credstore",
+        ),
+        (
+            syn::parse_quote! {
+                #[toolkit::gear(future_section(x = 1, y(z)), name = "credstore")]
+                pub struct CredStoreGear;
+            },
+            "credstore",
+        ),
+        (
+            syn::parse_quote! {
+                #[gear(name = "credstore", future_section(x = 1))]
+                pub struct CredStoreGear;
+            },
+            "credstore",
+        ),
+        // A name that is not a string literal cannot be read: fall back.
+        (
+            syn::parse_quote! {
+                #[toolkit::gear(future_key = 1, name = credstore)]
+                pub struct CredStoreGear;
+            },
+            "cred-store-gear",
+        ),
+    ];
+    for (item, expected) in cases {
+        assert_eq!(owner(&item), expected, "{}", item.to_token_stream());
+    }
+}
+
+/// The tolerant owner lookup does not loosen the strict readers: the same
+/// unknown argument is still an error for `GearDecl` and `read_struct`.
+#[test]
+fn strict_readers_still_reject_unknown_gear_arguments() {
+    let item: syn::ItemStruct = syn::parse_quote! {
+        #[toolkit::consumes(contract = sdk::Api, from = "b")]
+        #[toolkit::gear(future_key = 1, name = "credstore")]
+        pub struct CredStoreGear;
+    };
+    assert_eq!(owner(&item), "credstore");
+    let e = crate::gear::GearDecl::from_attribute(&item.attrs[1], &item.generics)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("unknown attribute parameter"), "{e}");
+    let e = crate::source::read_struct(&item).unwrap_err().to_string();
+    assert!(e.contains("unknown attribute parameter"), "{e}");
+}

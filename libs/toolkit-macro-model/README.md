@@ -64,6 +64,9 @@ tool gets a line and column too. The message is the same on both paths.
   release, because a reader that ignores it would report a wrong deployment.
 - ToolKit owns the grammar. A reader built against an older release reports new syntax as
   an error at its location.
+- An error's source line and column need the `span-locations` feature of `proc-macro2`.
+  This crate does not enable it for its consumers. A source tool that reports locations
+  must enable it in its own dependencies. The crate turns it on only for its own tests.
 
 ## Known gap
 

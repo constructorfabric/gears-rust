@@ -205,6 +205,25 @@ mod tests {
         );
     }
 
+    /// Version skew: a `#[toolkit::gear]` argument this macro's model does not
+    /// know must not change the runtime key `gears.<owner_gear>.clients.consumes`.
+    #[test]
+    fn an_unknown_gear_argument_keeps_the_declared_owner() {
+        for item in [
+            parse_quote! {
+                #[toolkit::gear(future_key = 1, name = "credstore", future_section(x))]
+                pub struct CredStoreGear;
+            },
+            parse_quote! {
+                #[toolkit::gear(future_section(x = 1), name = "credstore", future_key = a::b)]
+                pub struct CredStoreGear;
+            },
+        ] {
+            let out = expand(&item);
+            assert!(out.contains(r#"owner_gear : "credstore""#), "got:\n{out}");
+        }
+    }
+
     /// With `#[toolkit::gear]` written below, its declared `name` is the key, even
     /// when it is not the kebab-case of the struct (`CredStoreGear` / `credstore`).
     #[test]

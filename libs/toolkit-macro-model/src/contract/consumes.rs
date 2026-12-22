@@ -27,7 +27,8 @@
 use heck::ToKebabCase;
 use quote::{ToTokens, format_ident};
 use syn::parse::{Parse, ParseStream};
-use syn::{Attribute, Ident, Path};
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Expr, ExprLit, Ident, Lit, Meta, Path, Token};
 
 use crate::anchor::Anchor;
 use crate::args::{ContractArgs, expr_into_path, expr_into_string};
@@ -245,14 +246,42 @@ impl ConsumesDecl {
 /// (`visible`, the ones written below it).
 ///
 /// The runtime keys `gears.<owner>.clients.consumes.<dep>` on this name, so it
-/// is the gear name, not the Rust type name: the `name` of a
-/// `#[toolkit::gear]` in `visible` that parses, else the kebab-case of `ident`
+/// is the gear name, not the Rust type name: the string `name` of a
+/// `#[toolkit::gear]` in `visible`, else the kebab-case of `ident`
 /// (`#[toolkit::gear(name = ...)]` must then match it).
+///
+/// Only `name` is read. Other arguments are skipped, not validated, whether
+/// `key = expr` or `key(...)`: `toolkit-macros` and `toolkit-contract-macros`
+/// can resolve different versions of this crate, and a gear argument this
+/// version does not know must not move the runtime key to the struct ident.
+/// [`GearDecl`](crate::gear::GearDecl) and
+/// [`read_struct`](crate::source::read_struct) stay strict.
 #[must_use]
 pub fn owner_gear(ident: &Ident, visible: &[Attribute]) -> String {
     visible
         .iter()
         .filter(|attr| crate::gear::is_gear_attribute(attr))
-        .find_map(|attr| attr.parse_args::<crate::gear::GearDecl>().ok())
-        .map_or_else(|| ident.to_string().to_kebab_case(), |decl| decl.name)
+        .find_map(declared_gear_name)
+        .unwrap_or_else(|| ident.to_string().to_kebab_case())
+}
+
+/// The string `name` of a gear attribute, skipping every other argument.
+///
+/// Arguments are read as `syn::Meta`, as [`GearDecl`](crate::gear::GearDecl)
+/// reads them, so any `key = expr`, `key(...)`, `key[...]` or `key{...}` is
+/// skipped. A `name` that is not a string literal gives `None`.
+fn declared_gear_name(attr: &Attribute) -> Option<String> {
+    let args = attr
+        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .ok()?;
+    let name = args.into_iter().find_map(|arg| match arg {
+        Meta::NameValue(nv) if nv.path.is_ident("name") => Some(nv.value),
+        _ => None,
+    })?;
+    match name {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(s), ..
+        }) => Some(s.value()),
+        _ => None,
+    }
 }

@@ -89,7 +89,7 @@ impl HumanDuration {
 /// How long the runtime waits for the entry task to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopTimeout {
-    /// `stop_timeout = "..."`, or [`DEFAULT_STOP_TIMEOUT`].
+    /// `stop_timeout = "..."`, or the default `"30s"`.
     Fixed(HumanDuration),
     /// `stop_timeout_fn = "method"`: a method on the gear evaluated at stop.
     Method(Ident),
