@@ -102,6 +102,9 @@ jobs:
               - 'tools/scripts/tests/test_resolve_release.py'
               - 'tools/scripts/release_retry.py'
               - 'tools/scripts/tests/test_release_retry.py'
+              - 'tools/scripts/check_version_bumps.py'
+              - 'tools/scripts/check_packaging_metadata.py'
+              - 'tools/scripts/tests/test_check_version_bumps.py'
               # Input to `e2e_sidecar_pins_the_same_timescaledb_image` in
               # libs/test-containers: a Python-only edit to the E2E sidecar must
               # still get the cross-lane TimescaleDB pin checked, or the guard
@@ -330,6 +333,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
 
       - name: Validate gear naming conventions
         run: python3 tools/scripts/validate_gear_names.py
@@ -345,6 +350,16 @@ jobs:
 
       - name: Validate release configuration (publish flags, release-plz.toml)
         run: make check-release-config
+
+      - name: Version bump guard tests
+        run: make check-version-bumps
+
+      - name: Only the release-plz PR may bump crate versions
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 tools/scripts/check_version_bumps.py --base HEAD^1 --head HEAD --head-ref "$HEAD_REF" --labels "$LABELS"
 
       - name: Release resolver tests (resolve_release.py + components.yaml)
         run: make check-release-resolver

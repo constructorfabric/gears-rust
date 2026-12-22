@@ -198,7 +198,7 @@ dylint-oagw-cluster:
 	$(call check_tool_version,cargo-gears,>=$(CARGO_GEARS_VERSION))
 	cargo gears lint --dylint -P cf-gears-oagw -F cluster
 
-.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver
+.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-version-bumps check-release-resolver
 
 ## Verify git submodules (e.g. guidelines/DNA) are initialized; fails otherwise.
 ensure-submodules:
@@ -278,6 +278,11 @@ check-packaging-metadata: py-env
 check-release-config: py-env
 	$(call print_target_banner)
 	@$(PYTHON) tools/scripts/check_release_config.py
+
+## Run the unit tests of the PR guard against hand-made crate version bumps
+check-version-bumps: py-env
+	$(call print_target_banner)
+	@$(PYTHON) -m unittest discover -s tools/scripts/tests -p test_check_version_bumps.py
 
 ## Run the release resolver tests (resolve_release.py + deploy/components.yaml manifest integrity)
 check-release-resolver: py-env
