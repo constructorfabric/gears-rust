@@ -88,6 +88,15 @@ pub trait WorkerAction: Send {
     type Error: std::fmt::Display + Send;
 
     /// Execute one unit of work.
+    ///
+    /// An implementation may be `async fn` or `fn -> impl Future`. In the
+    /// second form, code before the returned future runs when `execute` is
+    /// called, not on first poll. [`PanicPolicy::CatchAndRetry`] catches a
+    /// panic in either part; under [`PanicPolicy::Propagate`] either ends the
+    /// task.
+    ///
+    /// [`PanicPolicy::CatchAndRetry`]: super::PanicPolicy::CatchAndRetry
+    /// [`PanicPolicy::Propagate`]: super::PanicPolicy::Propagate
     fn execute(
         &mut self,
         cancel: &CancellationToken,
