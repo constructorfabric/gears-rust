@@ -115,3 +115,28 @@ fn the_text_of_the_cursor_hash_is_stable() {
          NOT(OR(CMP(ID(c),EQ,NUM(3)),ID(d)))),IN(ID(e),NUM(1),NUM(2)))"
     );
 }
+
+/// The same for each operator, function and kind of literal.
+#[test]
+fn the_text_of_each_predicate_in_the_cursor_hash_is_stable() {
+    for (raw, expected) in [
+        ("a eq null", "CMP(ID(a),EQ,NULL)"),
+        ("a ne true", "CMP(ID(a),NE,BOOL(true))"),
+        ("a gt 1.50", "CMP(ID(a),GT,NUM(1.5))"),
+        ("a ge 'It''s'", "CMP(ID(a),GE,STR(It's))"),
+        ("a lt 2026-12-31", "CMP(ID(a),LT,DATE(2026-12-31))"),
+        ("a le 23:59:01.250", "CMP(ID(a),LE,TIME(23:59:01.250))"),
+        (
+            "a eq 2026-01-02T03:04:05Z",
+            "CMP(ID(a),EQ,DATETIME(2026-01-02T03:04:05.000000000Z))",
+        ),
+        (
+            "a eq 01234567-89AB-cdef-0123-456789abcdef",
+            "CMP(ID(a),EQ,UUID(01234567-89ab-cdef-0123-456789abcdef))",
+        ),
+        ("contains(Name,'X')", "FN(contains,ID(name),STR(X))"),
+    ] {
+        let parsed = parse_filter_string(raw).unwrap();
+        assert_eq!(normalize_filter_for_hash(parsed.as_expr()), expected);
+    }
+}

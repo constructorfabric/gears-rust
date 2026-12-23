@@ -546,6 +546,21 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_path_is_found_anywhere_in_a_chain() {
+        for filter in [
+            "payload/score gt 5 and name eq 'a' and name ne 'b'",
+            "name eq 'a' and payload/score gt 5 and name ne 'b'",
+            "name eq 'a' and name ne 'b' and payload/score gt 5",
+            "name eq 'a' or payload/score gt 5",
+            "name eq 'a' and (name ne 'b' or payload/score gt 5)",
+        ] {
+            assert!(mentions_payload(&query(filter, &[])), "{filter}");
+        }
+        let columns = "name eq 'a' and (name ne 'b' or name eq 'c')";
+        assert!(!mentions_payload(&query(columns, &[])));
+    }
+
+    #[test]
     fn a_path_counts_only_when_every_selected_type_declares_it_alike() {
         let a = BTreeMap::from([
             ("/payload/x".to_owned(), ScalarKind::String),
