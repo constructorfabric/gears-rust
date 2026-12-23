@@ -25,6 +25,7 @@ pub(super) struct DiscoveryWait {
 }
 
 impl DiscoveryWait {
+    /// The wait of a call through the handle that has this hub and flag.
     pub(super) fn new(storage: &Weak<Storage>, retired: &Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             storage: Weak::clone(storage),
@@ -33,6 +34,7 @@ impl DiscoveryWait {
         })
     }
 
+    /// Whether retirement or a dropped hub ended the wait.
     pub(super) fn was_ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
     }

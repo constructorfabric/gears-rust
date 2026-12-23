@@ -118,6 +118,8 @@ pub struct LazyBinding<T: ?Sized> {
 }
 
 impl<T: ?Sized> LazyBinding<T> {
+    /// The resolver of the binding `key` to `target`, with nothing cached yet.
+    /// It answers `BINDING_EXPIRED` once `retired` is set or the hub is gone.
     pub(crate) fn new(
         storage: &Arc<Storage>,
         retired: &Arc<AtomicBool>,
@@ -273,6 +275,8 @@ pub type InstallResult = anyhow::Result<()>;
 #[doc(hidden)]
 pub type Installer = fn(&ClientHub, Option<ClientScope>, BindingTarget) -> InstallResult;
 
+/// The [`Installer`] of `T`. Fails through the process-wide hub, after shutdown,
+/// or when the gear bound `T` in that scope to another target.
 pub(crate) fn install<T>(
     hub: &ClientHub,
     scope: Option<ClientScope>,
@@ -295,12 +299,14 @@ impl<T> Probe<T>
 where
     T: ?Sized + LazyContract<LazyBinding<T>>,
 {
+    /// The installer of `T`, which has a lazy client.
     pub const INSTALL: Option<Installer> = Some(install::<T>);
 }
 
 /// See [`Probe`].
 #[doc(hidden)]
 pub trait ProbeFallback {
+    /// `None`: the contract has no lazy client.
     const INSTALL: Option<Installer> = None;
 }
 
@@ -350,19 +356,29 @@ pub fn type_id_of<T: ?Sized + 'static>() -> TypeId {
 /// Why a demand cannot be bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
+    /// The consumer is a system gear.
     SystemConsumer,
+    /// The provider is a system gear of this process.
     SystemProvider,
+    /// The contract has no lazy client.
     NoLazyClient,
+    /// The provider runs in this process, but its gear type does not declare
+    /// the contract with `#[toolkit::provides]`.
     Undeclared,
 }
 
 /// The binding one consumer gets for one contract.
 #[derive(Clone, Copy)]
 pub(crate) struct BindingPlan {
+    /// Consuming gear.
     pub(crate) owner: &'static str,
+    /// Providing gear.
     pub(crate) dep: &'static str,
+    /// `TypeId` of `dyn Contract`.
     pub(crate) contract: TypeId,
+    /// Contract trait name, for errors.
     pub(crate) name: &'static str,
+    /// The target and what installs a handle of it, or why the bind is refused.
     pub(crate) route: Result<(BindingTarget, Installer), Refusal>,
 }
 
@@ -424,6 +440,7 @@ impl BindingPlan {
 pub(crate) enum InProcess {
     /// An application gear of this concrete type.
     Application(TypeId),
+    /// A system gear, which is wired before application `init`.
     System,
 }
 

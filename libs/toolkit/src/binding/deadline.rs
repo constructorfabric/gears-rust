@@ -75,6 +75,7 @@ pub(super) fn handed_off() {
 pub(super) struct Waiting(Arc<Progress>);
 
 impl Waiting {
+    /// Marks the scopes of the current task, or `None` when it has none.
     pub(super) fn begin() -> Option<Self> {
         let progress = SCOPE.try_with(|scope| Arc::clone(&scope.progress)).ok()?;
         progress.set(WAITING);
@@ -88,6 +89,8 @@ impl Drop for Waiting {
     }
 }
 
+/// `ServiceUnavailable` with this `reason` and `detail`. Both can reach an API
+/// client.
 pub(super) fn unavailable(reason: &str, detail: &str) -> CanonicalError {
     CanonicalError::service_unavailable()
         .with_reason(reason)

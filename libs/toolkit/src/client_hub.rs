@@ -210,6 +210,7 @@ impl BindingKey {
         }
     }
 
+    /// The consuming gear, or `None` for the process-wide hub.
     pub(crate) fn consumer(&self) -> Option<&str> {
         self.consumer.as_deref()
     }
@@ -271,6 +272,7 @@ pub(crate) enum BindingCheck {
 pub(crate) struct MissingTarget {
     /// The gear at fault.
     pub(crate) gear: &'static str,
+    /// What is missing and why, for the startup error.
     pub(crate) detail: String,
 }
 
@@ -312,6 +314,8 @@ impl Storage {
         out
     }
 
+    /// Counts the changes of the client maps. A target cached at an older value
+    /// has to be looked up again.
     pub(crate) fn revision(&self) -> &Arc<AtomicU64> {
         &self.revision
     }
