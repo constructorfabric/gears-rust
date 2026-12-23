@@ -69,6 +69,121 @@ struct SampleDtoRequest;
 #[toolkit_macros::api_dto(response)]
 struct SampleDtoResponse;
 
+/// What `#[derive(QueryParams)]` reports for a list request.
+struct MixedList;
+
+impl toolkit_contract::query::QueryParams for MixedList {
+    fn openapi_params() -> &'static [toolkit_contract::query::QueryParamSpec] {
+        use toolkit_contract::query::QueryParamSpec;
+        const fn param(name: &'static str, required: bool, array: bool) -> QueryParamSpec {
+            QueryParamSpec {
+                name,
+                required,
+                openapi_type: "string",
+                array,
+            }
+        }
+        const {
+            &[
+                param("$filter", false, false),
+                param("$orderby", false, false),
+                param("limit", false, false),
+                param("cursor", false, false),
+                param("include_subtree", true, false),
+                param("tag", false, true),
+                param("owner", true, false),
+            ]
+        }
+    }
+
+    fn defaulted_params() -> &'static [&'static str] {
+        &["include_subtree"]
+    }
+}
+
+/// Existing routes document what they always did.
+#[test]
+fn query_params_from_keeps_a_defaulted_parameter_required() {
+    let builder = OperationBuilder::<Missing, Missing, (), AuthNotSet>::get("/tests/v1/items")
+        .query_params_from::<MixedList>();
+    let required: Vec<_> = builder
+        .spec
+        .params
+        .iter()
+        .filter(|p| p.required)
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(required, ["include_subtree", "owner"]);
+}
+
+#[test]
+fn query_params_beside_odata_registers_only_the_gears_own() {
+    let builder =
+        OperationBuilder::<Missing, Missing, (), AuthNotSet>::get("/tests/v1/items")
+            .query_params_beside_odata::<MixedList>(&[("include_subtree", "Also list children")]);
+
+    let params: Vec<_> = builder
+        .spec
+        .params
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.required,
+                p.array,
+                p.description.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        params,
+        [
+            ("include_subtree", false, false, Some("Also list children")),
+            ("tag", false, true, None),
+            ("owner", true, false, None),
+        ]
+    );
+}
+
+/// The struct is decoded as a whole: without its `limit` a request is refused.
+#[test]
+fn an_odata_option_that_the_struct_needs_is_documented_as_required() {
+    #[derive(serde::Deserialize, toolkit_contract::QueryParams)]
+    #[allow(dead_code)]
+    struct Needy {
+        limit: u32,
+        #[serde(rename = "$skiptoken")]
+        cursor: String,
+        #[serde(rename = "$filter")]
+        filter: String,
+        owner: String,
+    }
+    #[derive(serde::Deserialize, toolkit_contract::QueryParams)]
+    #[allow(dead_code)]
+    struct Defaulted {
+        #[serde(default)]
+        limit: u32,
+        cursor: Option<String>,
+    }
+    fn required<T: toolkit_contract::query::QueryParams>() -> Vec<String> {
+        OperationBuilder::<Missing, Missing, (), AuthNotSet>::get("/tests/v1/items")
+            .query_param_typed("limit", false, "", "integer")
+            .query_param("cursor", false, "")
+            .query_params_beside_odata::<T>(&[])
+            .query_param("$filter", false, "")
+            .query_param("$select", false, "")
+            .require_odata_options_of::<T>()
+            .spec
+            .params
+            .into_iter()
+            .filter(|p| p.required)
+            .map(|p| p.name)
+            .collect()
+    }
+    assert_eq!(required::<Needy>(), ["limit", "cursor", "owner", "$filter"]);
+    assert!(required::<Defaulted>().is_empty());
+}
+
 #[test]
 fn builder_descriptive_methods() {
     let builder = OperationBuilder::<Missing, Missing, (), AuthNotSet>::get("/tests/v1/test")

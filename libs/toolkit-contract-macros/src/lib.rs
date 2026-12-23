@@ -5,6 +5,8 @@ use syn::parse_macro_input;
 
 /// Code generation for the `#[contract]` trait expansion.
 mod codegen;
+/// `#[contract(rest(...))]`: the base trait and its REST projection in one item.
+mod combined;
 mod consumes;
 mod contract_error;
 mod grpc_contract;
@@ -17,28 +19,91 @@ mod projection;
 mod proto_bridge;
 mod provides;
 mod query_params;
+/// Documentation and response settings of generated REST routes.
+mod rest_config;
 mod rest_contract;
 mod rest_contract_parse;
 mod stream_attr;
 mod support;
 
+/// `#[toolkit::contract(gear = "...", version = "...")]`: a transport-free
+/// contract trait with its descriptor and IR.
+///
+/// With `rest(base_path = "...", ...)` the same item also declares the REST
+/// projection `<Trait>Rest`. Each method then carries its HTTP mapping:
+///
+/// ```ignore
+/// #[toolkit::contract(
+///     gear = "payments", version = "v1",
+///     rest(base_path = "/payments/v1", require_full_coverage, openapi_docs,
+///          errors(400, 404, 500), error_set(write, 400, 409, 500)),
+/// )]
+/// pub trait PaymentApi: Send + Sync {
+///     /// Charge a payment
+///     #[idempotency(IdempotentWrite)]
+///     #[post("/charges")]
+///     #[retryable]
+///     #[rest(errors(write))]
+///     async fn charge(&self, ctx: SecurityContext, req: Charge) -> Result<Receipt, CanonicalError>;
+/// }
+/// ```
+///
+/// - `rest(...)` takes the arguments of [`macro@rest_contract`], and the
+///   generated items have the same names as a hand-written `<Trait>Rest`.
+/// - A unary `SafeRead` is retried by the client unless it says `#[no_retry]`;
+///   an `IdempotentWrite` needs `#[retryable]`; other methods reject it.
+/// - Routes are generated for every method, or for none with
+///   `server = manual`. `#[server_manual]` is rejected, and a streaming method
+///   needs `server = manual`. That mode takes no setting of a generated route:
+///   documentation, `visibility`, `#[exposed]`, `#[internal]`, `#[anonymous]`.
+/// - With the SDK's `rest-server` feature a generated server implements
+///   `toolkit::api::RestRegistrar`, which `#[toolkit::provides(expose = [rest])]`
+///   mounts.
 #[proc_macro_attribute]
 pub fn contract(attr: TokenStream, item: TokenStream) -> TokenStream {
     let contract_attr = parse_macro_input!(attr as parse::ContractAttr);
     let item_trait = parse_macro_input!(item as syn::ItemTrait);
 
-    match parse::parse_trait(contract_attr, &item_trait) {
-        Ok(model) => codegen::generate(&model).into(),
+    match expand_contract(contract_attr, &item_trait) {
+        Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
 }
 
+fn expand_contract(
+    mut attr: parse::ContractAttr,
+    item: &syn::ItemTrait,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let Some(args) = attr.rest.take() else {
+        combined::reject_rest_attrs(item)?;
+        return Ok(codegen::generate(&parse::parse_trait(attr, item)?));
+    };
+    let (base, projection) = combined::split(args.0, item)?;
+    let mut tokens = codegen::generate(&parse::parse_trait(attr, &base)?);
+    tokens.extend(rest_contract::generate(&projection));
+    Ok(tokens)
+}
+
+/// `#[toolkit::rest_contract(base_path = "...")]` — a REST projection written
+/// as its own trait: `pub trait PaymentApiRest: PaymentApi`.
+///
+/// Other arguments: `require_full_coverage`, `visibility = "exposed"`,
+/// `server = manual`, and the documentation of generated routes
+/// (`operation_id_prefix`, `tag`, `openapi_docs`, `params(...)`,
+/// `errors(...)`, `error_set(...)`). Retry stays explicit here: only
+/// `#[retryable]` methods are retried.
+///
+/// `#[rest(...)]` on a method takes `operation_id`, `status`, `tag`,
+/// `summary`, `description`, `response`, `request`, `params(...)`,
+/// `errors(...)`, and `odata(...)`, which types the query:
+/// `odata(filter = F, orderby = F, select, limit = "..", cursor = "..",
+/// params(...))`.
 #[proc_macro_attribute]
 pub fn rest_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr = parse_macro_input!(attr as rest_contract_parse::RestContractAttr);
     let item = parse_macro_input!(item as syn::ItemTrait);
 
-    match rest_contract_parse::parse(attr, item) {
+    match rest_contract_parse::parse(attr, item, rest_contract_parse::ProjectionForm::Standalone) {
         Ok(model) => rest_contract::generate(&model).into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -79,6 +144,14 @@ pub fn grpc_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Use `local = self.build_local` for a method that needs the gear instance
 /// or `local = Self::build_local` for an associated function. Both receive
 /// `&GearCtx` and `Arc<PolicyStack>` as arguments.
+///
+/// `expose = [rest]`, for the whole list or one entry, makes the host mount
+/// the contract's HTTP routes over the in-process implementation, without an
+/// `impl RestApiCapability`. `wire_<contract_snake>` still has to run in
+/// `init`. The routes come from the contract's `rest(...)` declaration; for a
+/// manual server or a standalone projection name them with `rest_registrar`,
+/// a `fn(&GearCtx, Router, &dyn OpenApiRegistry, Arc<dyn Contract>) ->
+/// anyhow::Result<Router>` that registers every operation of the projection.
 #[proc_macro_attribute]
 pub fn provides(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr = parse_macro_input!(attr as provides::ProvidesAttr);
@@ -136,7 +209,9 @@ pub fn derive_proto_bridge(input: TokenStream) -> TokenStream {
 ///   emits no key and would otherwise fail to deserialize.
 ///
 /// `#[serde(rename = "...")]` and `#[serde(skip)]` are honoured so the spec
-/// matches what serde actually puts on the wire.
+/// matches what serde actually puts on the wire. A scalar with a
+/// `#[serde(default)]` is still documented as required; only a route with
+/// `#[rest(odata(...))]` documents it as optional.
 #[proc_macro_derive(QueryParams)]
 pub fn derive_query_params(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);

@@ -1,0 +1,10 @@
+error[E0277]: `dyn QuotesApi` has no generated REST server
+  --> tests/ui/expose_without_registrar.rs:15:1
+   |
+15 | #[toolkit::provides(contract = QuotesApi, local = quotes, expose = [rest])]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `expose = [rest]` needs a REST server for this contract
+   |
+   = help: the trait `RestRegistrar` is not implemented for `dyn QuotesApi`
+   = note: declare the contract with `#[toolkit::contract(..., rest(base_path = "..."))]` and enable the `rest-server` feature of its SDK crate
+   = note: for a standalone `#[toolkit::rest_contract]` projection or `server = manual`, name a registrar: `rest_registrar = path::to::register_fn`
+   = note: this error originates in the attribute macro `toolkit::provides` (in Nightly builds, run with -Z macro-backtrace for more info)

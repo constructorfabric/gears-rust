@@ -17,7 +17,7 @@ pub mod provides;
 
 use syn::ItemTrait;
 
-/// Arguments of `#[toolkit::contract(gear = "...", version = "...")]`.
+/// Arguments of `#[toolkit::contract(gear = "...", version = "...", rest(...))]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContractAttr {
@@ -25,17 +25,36 @@ pub struct ContractAttr {
     pub gear: String,
     /// Contract version string (the major version is also encoded in versioned trait names).
     pub version: String,
+    /// `rest(...)`: the contract also declares its REST projection
+    /// `<Trait>Rest`, with these projection arguments.
+    pub rest: Option<ProjectionArgs>,
 }
+
+/// Unparsed arguments of a projection declared inside `#[toolkit::contract]`.
+/// The projection macro owns their grammar.
+#[derive(Debug, Clone)]
+pub struct ProjectionArgs(pub proc_macro2::TokenStream);
+
+/// Compares the source text, not the spans.
+impl PartialEq for ProjectionArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for ProjectionArgs {}
 
 mod kw {
     syn::custom_keyword!(gear);
     syn::custom_keyword!(version);
+    syn::custom_keyword!(rest);
 }
 
 impl syn::parse::Parse for ContractAttr {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let mut gear: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut rest: Option<ProjectionArgs> = None;
 
         while !input.is_empty() {
             let lookahead = input.lookahead1();
@@ -55,6 +74,14 @@ impl syn::parse::Parse for ContractAttr {
                     return Err(syn::Error::new(lit.span(), "duplicate `version` parameter"));
                 }
                 version = Some(lit.value());
+            } else if lookahead.peek(kw::rest) {
+                let key = input.parse::<kw::rest>()?;
+                let content;
+                syn::parenthesized!(content in input);
+                if rest.is_some() {
+                    return Err(syn::Error::new(key.span, "duplicate `rest(...)` parameter"));
+                }
+                rest = Some(ProjectionArgs(content.parse()?));
             } else {
                 return Err(lookahead.error());
             }
@@ -69,7 +96,11 @@ impl syn::parse::Parse for ContractAttr {
         let version =
             version.ok_or_else(|| input.error("missing required `version = \"...\"` parameter"))?;
 
-        Ok(Self { gear, version })
+        Ok(Self {
+            gear,
+            version,
+            rest,
+        })
     }
 }
 

@@ -1,0 +1,61 @@
+[package]
+name = "model-registry-select"
+version = "0.1.0"
+description = "Example: a typed $select on the model list of Model Registry, local and over REST"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "model_registry_select"
+
+[lints]
+workspace = true
+
+[features]
+default = ["rest-client"]
+rest-client = [
+    "dep:toolkit",
+    "dep:toolkit-contract",
+    "dep:toolkit-http",
+    "dep:secrecy",
+    "dep:serde_json",
+    "toolkit-contract/rest-client",
+]
+
+# Used by macro-generated code only.
+[package.metadata.cargo-shear]
+ignored = ["secrecy", "serde_json", "toolkit-http"]
+
+[dependencies]
+model-registry-sdk = { package = "cf-gears-model-registry-sdk", path = "../../../gears/model-registry/model-registry-sdk" }
+toolkit-canonical-errors = { workspace = true }
+toolkit-odata = { workspace = true }
+toolkit-odata-macros = { workspace = true }
+toolkit-security = { workspace = true }
+
+async-trait = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+toolkit = { workspace = true, optional = true }
+toolkit-contract = { workspace = true, optional = true }
+toolkit-http = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+model-registry = { package = "cf-gears-model-registry", path = "../../../gears/model-registry/model-registry", features = ["test-support"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+toolkit-db = { workspace = true, features = ["sqlite"] }
+toolkit-gts = { workspace = true }
+
+axum = { workspace = true }
+parking_lot = { workspace = true }
+sea-orm-migration = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tower = { workspace = true, features = ["util"] }

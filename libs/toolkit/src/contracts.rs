@@ -51,8 +51,10 @@ pub trait SystemCapability: Send + Sync {
 /// Ordinary `#[toolkit::consumes]` clients may be absent until proxy wiring;
 /// resolve them in `post_init` or lazily. System-provider and publication registry
 /// clients are wired earlier; `deps` can order local client registration.
+///
+/// `Any` lets the registry match a gear with what macros submitted for its type.
 #[async_trait]
-pub trait Gear: Send + Sync + 'static {
+pub trait Gear: std::any::Any + Send + Sync {
     /// Optional hook before this group's migrations; also runs in migration-only mode.
     /// The context has no DB handle or admitted manifest. No gear in this group has
     /// initialized yet, so do not rely on its providers. Default: no-op.

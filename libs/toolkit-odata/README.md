@@ -10,6 +10,10 @@ The `cf-gears-toolkit-odata` crate provides:
 - Filtering / pagination primitives
 - Schema utilities (`Schema`, `FieldRef`)
 - Page types (`Page`, `PageInfo`)
+- Typed `$select`: `selectable_fields!` maps a list's public fields, and
+  `Projection` (derived with `toolkit-odata-macros`) reads a subset of them from
+  a local page or a partial JSON page. See the
+  [Model Registry example](../../examples/toolkit/model-registry-select)
 
 ## Additional
 

@@ -4319,6 +4319,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-gears-rest-contract-parity"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "cf-api-contracts-sdk",
+ "cf-gears-authn-resolver-sdk",
+ "cf-gears-authz-resolver-sdk",
+ "cf-gears-license-enforcement-sdk",
+ "cf-gears-license-resolver-sdk",
+ "cf-gears-quota-enforcement-sdk",
+ "cf-gears-quota-resolver-sdk",
+ "cf-gears-resource-group-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-http",
+ "cf-gears-toolkit-odata",
+ "cf-gears-toolkit-odata-macros",
+ "cf-gears-toolkit-security",
+ "futures-core",
+ "futures-util",
+ "http",
+ "parking_lot",
+ "proc-macro2",
+ "quote",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "syn 3.0.10",
+ "tokio",
+ "tower",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
 name = "cf-gears-rg-tr-plugin"
 version = "0.4.0"
 dependencies = [
@@ -9115,6 +9152,34 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "model-registry-select"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "cf-gears-authz-resolver-sdk",
+ "cf-gears-model-registry",
+ "cf-gears-model-registry-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-db",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
+ "cf-gears-toolkit-odata",
+ "cf-gears-toolkit-odata-macros",
+ "cf-gears-toolkit-security",
+ "chrono",
+ "parking_lot",
+ "sea-orm-migration",
+ "secrecy",
+ "serde_json",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]

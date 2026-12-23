@@ -19,6 +19,12 @@
 //! several contracts they go on the entry. Each contract generates a distinct
 //! `wire_<contract_snake>` method.
 //!
+//! `expose = [rest]` also mounts the contract's inbound HTTP routes. The wire
+//! method then always builds the local implementation, whatever client the
+//! wiring config selects, and keeps it for the routes; the macro submits a
+//! `toolkit::exposed_rest::ExposedContract`, which the gear registry turns
+//! into the gear's REST capability.
+//!
 //! The attribute is read by `toolkit_macro_model::contract::provides`, which
 //! owns its grammar, defaults and naming rules; this module generates the
 //! `wire_*` methods from it.
@@ -27,7 +33,7 @@ use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{ItemStruct, Result as SynResult};
-use toolkit_macro_model::contract::provides::{ProvidedContract, Transport};
+use toolkit_macro_model::contract::provides::{InboundProtocol, ProvidedContract, Transport};
 
 /// Parsed `#[toolkit::provides(...)]` attribute: one entry per contract.
 pub use toolkit_macro_model::contract::provides::ProvidesDecl as ProvidesAttr;
@@ -120,8 +126,29 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
         }
     };
 
+    // An exposed contract builds its local implementation once, before the
+    // client is chosen: the routes need it even when the client is remote.
+    let exposed = attr.exposes(InboundProtocol::Rest);
+    let retain_local = match factory {
+        Some(factory) if exposed => quote! {
+            let __local: ::std::sync::Arc<dyn #contract_path> = {
+                let __policies = #policy_stack_expr;
+                #factory(ctx, __policies)?
+            };
+            ::toolkit::exposed_rest::retain_local::<Self, dyn #contract_path>(
+                ctx,
+                ::std::sync::Arc::clone(&__local),
+            );
+        },
+        _ => quote! {},
+    };
+
     // Build the match arms based on enabled transports.
-    let local_arm = if let (true, Some(factory)) = (enable_local, factory) {
+    let local_arm = if exposed {
+        quote! {
+            ::toolkit_contract::wiring::ClientWiring::Local => __local,
+        }
+    } else if let (true, Some(factory)) = (enable_local, factory) {
         quote! {
             ::toolkit_contract::wiring::ClientWiring::Local => {
                 let __policies = #policy_stack_expr;
@@ -247,6 +274,7 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
 
                 // (2) Read wiring config (or default to Local).
                 let __wiring = ::toolkit::wiring::read_wiring(ctx, #config_key)?;
+                #retain_local
 
                 // (3) Build per-transport client.
                 let __client: ::std::sync::Arc<dyn #contract_path> = match __wiring {
@@ -262,7 +290,85 @@ fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenSt
         }
     };
 
-    Ok(expanded)
+    let exposure = if exposed {
+        generate_exposure(attr, item, &wire_method.to_string())?
+    } else {
+        quote! {}
+    };
+    Ok(quote! {
+        #expanded
+        #exposure
+    })
+}
+
+/// The `ExposedContract` submission of one contract with `expose = [rest]`.
+fn generate_exposure(
+    attr: &ProvidedContract,
+    item: &ItemStruct,
+    wire_method: &str,
+) -> SynResult<TokenStream> {
+    if !item.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &item.generics,
+            "`expose = [rest]` needs a concrete gear type: the host finds the routes by the type \
+             of the registered gear",
+        ));
+    }
+    let gear = &item.ident;
+    let contract = &attr.contract;
+    let name = quote!(#contract).to_string().replace(' ', "");
+    let register_fn = format_ident!(
+        "__register_{}_rest",
+        attr.contract_ident()?.to_string().to_snake_case()
+    );
+
+    // A custom registrar owns the whole projection; the binding still says
+    // which operations it has to register.
+    let (binding, register) = if let Some(registrar) = &attr.rest_registrar {
+        let binding = attr.rest_binding_fn_path()?;
+        (
+            quote! { #binding },
+            quote! { #registrar(ctx, router, openapi, service) },
+        )
+    } else {
+        (
+            quote! { <dyn #contract as ::toolkit::api::RestRegistrar>::http_binding },
+            quote! {
+                ::anyhow::Result::Ok(
+                    <dyn #contract as ::toolkit::api::RestRegistrar>::register_routes(
+                        service, router, openapi,
+                    )
+                )
+            },
+        )
+    };
+
+    Ok(quote! {
+        impl #gear {
+            #[doc(hidden)]
+            fn #register_fn(
+                ctx: &::toolkit::GearCtx,
+                router: ::toolkit::exposed_rest::Router,
+                openapi: &dyn ::toolkit::api::OpenApiRegistry,
+            ) -> ::anyhow::Result<::toolkit::exposed_rest::Router> {
+                let service = ::toolkit::exposed_rest::local::<Self, dyn #contract>(
+                    ctx,
+                    #name,
+                    #wire_method,
+                )?;
+                #register
+            }
+        }
+
+        ::toolkit::inventory::submit! {
+            ::toolkit::exposed_rest::ExposedContract {
+                gear: ::std::any::TypeId::of::<#gear>,
+                contract: #name,
+                binding: #binding,
+                register: #gear::#register_fn,
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -320,6 +426,76 @@ mod tests {
             out.contains(r#"read_wiring (ctx , "payment_api")"#),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_contract_that_is_not_exposed_adds_no_routes() {
+        let out = generate("contract = sdk::Api, local = make, transports = [local, rest]");
+        assert!(!out.contains("ExposedContract"), "{out}");
+        assert!(!out.contains("retain_local"), "{out}");
+    }
+
+    /// The local implementation is built once, before the client is chosen, so
+    /// a remote client does not take the routes away.
+    #[test]
+    fn an_exposed_contract_keeps_its_local_implementation() {
+        let out = generate(
+            "contract = sdk::Api, local = make, transports = [local, rest], expose = [rest]",
+        );
+        assert_eq!(out.matches("make (ctx , __policies)").count(), 1, "{out}");
+        let retained = out.find("retain_local").expect("retained");
+        assert!(
+            retained < out.find("match __wiring").expect("wiring"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "< dyn sdk :: Api as :: toolkit :: api :: RestRegistrar > :: http_binding"
+            ),
+            "{out}"
+        );
+    }
+
+    /// A provider need not depend on `axum` itself.
+    #[test]
+    fn an_exposed_contract_names_the_router_through_toolkit() {
+        for args in [
+            "contract = sdk::Api, local = make, expose = [rest]",
+            "contract = sdk::Api, local = make, expose = [rest], rest_registrar = register",
+        ] {
+            let out = generate(args);
+            assert!(!out.contains("axum"), "{out}");
+            assert!(
+                out.contains("router : :: toolkit :: exposed_rest :: Router"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_registrar_replaces_the_generated_one() {
+        let out = generate(
+            "contract = sdk::Api, local = make, expose = [rest], rest_registrar = routes::register",
+        );
+        assert!(
+            out.contains("routes :: register (ctx , router , openapi , service)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("binding : sdk :: api_rest_http_binding"),
+            "{out}"
+        );
+        assert!(!out.contains("RestRegistrar"), "{out}");
+    }
+
+    #[test]
+    fn only_a_concrete_gear_can_expose_a_contract() {
+        let attr = parse_all("contract = sdk::Api, local = make, expose = [rest]").unwrap();
+        let item: syn::ItemStruct = syn::parse_quote!(
+            struct ClusterGear<T>(T);
+        );
+        let e = super::generate(&attr, &item).unwrap_err().to_string();
+        assert!(e.contains("concrete gear type"), "{e}");
     }
 
     /// A gRPC-only provider gets no local factory call: the local arm reports

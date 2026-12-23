@@ -17,10 +17,12 @@ in one process and across processes.
 
 **Status.** The accepted [eager API](#decision-outcome) remains available on main.
 The examples marked **After** describe the opt-in proposal under review in #6286.
-[REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
-are part of the same review. #6285 tracks runtime implementation. Generator
-work and gear migrations follow the delivery plan in #6226. The proposal
-requires acceptance and merge of #6467 before implementation starts.
+[REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure)
+are implemented (#6850): the combined declaration, `expose = [rest]` and typed
+field selection. `bind()`, automatic wiring and individual publication are not;
+#6285 tracks them. Until then a provider calls `self.wire_*` in `init()`, also
+for an exposed contract, and a consumer uses `get()`. Gear migrations follow
+the delivery plan in #6226.
 
 ## Contents
 
@@ -96,12 +98,17 @@ generated client and a hand-written tonic server.
 
 #### Typed field selection
 
-**Proposed in #6467, option A.** A model picker needs only an ID and a
+**Option A of #6467.** The derive is `toolkit_odata_macros::Projection`; the
+trait of the same name and the rest of the runtime are in `toolkit-odata`. The
+[example crate](../../../../examples/toolkit/model-registry-select) applies them
+to Model Registry without changing its SDK. A model picker needs only an ID and a
 display name. The consuming gear defines the result type. The SDK supplies
 `ModelFields` and an extension method for this operation. Here `Projection`
 selects data fields. The REST projection above describes the HTTP binding.
 
 ```rust
+use toolkit_odata_macros::Projection;
+
 #[derive(Projection)]
 #[projection(of = ModelFields)]
 struct ModelSummary {
@@ -126,16 +133,17 @@ explicitly defines omission as `None`. Nullability alone is insufficient.
 
 Keep the generic method outside the base trait so existing `dyn` callers,
 implementations and mocks continue to compile. The target binding chooses
-the adapter once. The [Model Registry experiment](../DESIGN.md#model-registry-field-selection)
-tested separate adapters. Automatic selection through ClientHub remains
-part of the proposal. This decision covers Local and REST only.
+the adapter once. The [Model Registry example](../DESIGN.md#model-registry-field-selection)
+has separate local and REST adapters. Automatic selection through ClientHub
+remains part of the proposal. This decision covers Local and REST only.
 
 #### One invoice contract from SDK to provider
 
-**Proposed in #6467.** Start in the SDK. Today `contract_v2.rs` and
-`rest_v2.rs` both declare these signatures. In the combined form, the author
-keeps one declaration per method. The error lists illustrate the syntax.
-Use the published responses when migrating an existing API.
+Start in the SDK. In the combined form the author keeps one declaration per
+method; `contract_v2.rs` of the API Contracts example is written this way, and
+`rest_v2.rs` only re-exports the generated projection from its old path. The
+documentation settings and error lists below illustrate the syntax. Use the
+published responses when migrating an existing API.
 
 ```rust
 #[toolkit::contract(
@@ -194,13 +202,14 @@ rest(base_path = "/api-contracts/v2", require_full_coverage, server = manual)
 
 Remove `#[rest(errors(...))]` from `charge`. The custom registrar owns
 the summaries and error lists for both methods through `OperationBuilder`.
-With `expose = [rest]`, supply that registrar to the host. To keep full
+With `expose = [rest]`, supply that registrar to the host as
+`rest_registrar = path::to::register`. To keep full
 control of router setup, omit `expose` and register the projection in
 `RestApiCapability` as today. Never register the same route twice.
 See the [Resource Group provider](../DESIGN.md#resource-group-provider-example).
 Keep the verbs, paths, idempotency and client retry settings in the SDK.
 The consumer keeps the [same call](#a-call-inside-init). Both choices follow
-[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
+[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure)
 and the [same publication checks](../DESIGN.md#contract-authoring-and-publication).
 
 **What happens on the first call?** Suppose the consumer calls

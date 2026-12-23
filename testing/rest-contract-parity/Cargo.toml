@@ -1,0 +1,66 @@
+[package]
+name = "cf-gears-rest-contract-parity"
+version = "0.1.0"
+description = "Compares REST projections declared with #[toolkit::contract(rest(...))] with the standalone ones they replace (not published)"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "rest_contract_parity"
+
+# The generated clients and routes are gated on features of the crate that
+# declares the contract.
+[features]
+default = ["rest-client", "rest-server"]
+rest-client = []
+rest-server = []
+
+# Used by macro-generated code in the twins only.
+[package.metadata.cargo-shear]
+ignored = ["async-trait", "futures-core", "futures-util", "secrecy", "toolkit-http"]
+
+[lints]
+workspace = true
+
+[dependencies]
+toolkit = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
+toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
+toolkit-http = { workspace = true }
+toolkit-odata = { workspace = true }
+toolkit-security = { workspace = true }
+
+api-contracts-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+authn-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+authz-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+license-enforcement-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+license-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+quota-enforcement-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+quota-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+
+async-trait = { workspace = true }
+axum = { workspace = true }
+futures-core = { workspace = true }
+futures-util = { workspace = true }
+secrecy = { workspace = true }
+serde_json = { workspace = true }
+
+[build-dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }
+
+[dev-dependencies]
+http = { workspace = true }
+parking_lot = { workspace = true }
+resource-group-sdk = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
+tower = { workspace = true, features = ["util"] }
+toolkit-odata-macros = { workspace = true }
+utoipa = { workspace = true }
+uuid = { workspace = true }
