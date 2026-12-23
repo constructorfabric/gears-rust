@@ -43,7 +43,8 @@ including `localhost`, do not qualify. An independent TLS requirement still appl
 For example, directory clients in a FIPS build refuse plaintext even over loopback or a Unix
 socket, unless a mesh is declared. Clients of a remote AuthN resolver require TLS in every build
 and every mode, on loopback and under a mesh too, unless that dependency sets `require_tls: false`.
-Native mode rejects that setting at startup, so remote AuthN then needs HTTPS. See
+Native mode rejects that setting at startup, so remote AuthN then needs HTTPS. A static plaintext
+`endpoint` of that dependency also stops startup, in every mode, without the opt-out. See
 [exemptions](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md#exemptions).
 
 ## Inter-process protection modes

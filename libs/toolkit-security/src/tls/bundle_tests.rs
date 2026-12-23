@@ -241,6 +241,44 @@ fn refuses_a_key_that_is_not_pem_without_echoing_it() {
     assert!(!text.contains("SECRET"), "{text}");
 }
 
+/// `certificate` or `ca` pointed at a key file whose line breaks were lost:
+/// the PEM parser repeats that line in its error, the bundle's error and the
+/// reload log must not, neither as text nor as a byte list.
+#[test]
+fn a_pem_error_never_repeats_the_file() {
+    const SECRET: &str = "c2VjcmV0LWtleS1ieXRlcw";
+    let ca = Ca::new("a");
+    let leaf = ca.leaf();
+    let secret_bytes = format!("{:?}", SECRET.as_bytes());
+    let secret_bytes = secret_bytes.trim_matches(['[', ']']);
+    let assert_clean = |text: &str| {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(!text.contains(secret_bytes), "{text}");
+    };
+    for pem in [
+        format!("-----BEGIN PRIVATE KEY-----{SECRET}-----END PRIVATE KEY-----"),
+        format!("-----BEGIN {SECRET}-----\nAAAA\n"),
+    ] {
+        let files = Files::new();
+        let mut as_certificate = files.bundle(&leaf, &ca.pem());
+        as_certificate.certificate = Some(files.write("mangled.pem", &pem));
+        let as_ca = TlsBundleSpec::new(None, None, Some(files.path("mangled.pem")));
+        for spec in [as_certificate, as_ca] {
+            let err = load(spec).expect_err("not a certificate");
+            assert!(err.to_string().contains("invalid PEM"), "{err}");
+            assert_clean(&err.to_string());
+            assert_clean(&format!("{err:?}"));
+        }
+
+        let bundle = load(files.bundle(&leaf, &ca.pem())).unwrap();
+        files.write("ca.crt", &pem);
+        let (outcome, log, _) = with_logs(|| bundle.reload_if_changed(SystemTime::now()));
+        assert!(matches!(outcome, ReloadOutcome::Failed(_)), "{outcome:?}");
+        assert!(log.contains("invalid PEM"), "{log}");
+        assert_clean(&log);
+    }
+}
+
 #[test]
 fn refuses_empty_and_unreadable_files() {
     let ca = Ca::new("a");
@@ -468,9 +506,19 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
     }
 }
 
+/// Keeps a second dispatcher registered for the whole binary. With only one,
+/// tracing-core computes a callsite's interest from the registering thread's
+/// default, so a test without a capture can cache `never` for a callsite
+/// another test's capture needs (`cargo test` runs them in one process).
+fn keep_interest_shared() {
+    static SHARED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+}
+
 /// Run `f` with a JSON subscriber on this thread; returns its result, the
 /// raw log text and the `fields` of every `TLS bundle …` record.
 fn with_logs<T>(f: impl FnOnce() -> T) -> (T, String, Vec<serde_json::Value>) {
+    keep_interest_shared();
     let buffer = LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -498,7 +546,10 @@ fn with_logs<T>(f: impl FnOnce() -> T) -> (T, String, Vec<serde_json::Value>) {
 /// SHA-256 of a PEM certificate's DER, computed independently of the bundle.
 fn fp(pem: &str) -> String {
     let der = parse_certificates(pem.as_bytes()).unwrap();
-    hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der[0]))
+    hex::encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        &der[0],
+    ))
 }
 
 fn sorted_join(mut fps: Vec<String>) -> String {
@@ -697,4 +748,231 @@ async fn watch_polls_until_shutdown() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[cfg(feature = "tls-reload")]
+#[tokio::test]
+async fn watch_with_a_zero_interval_returns_at_once() {
+    let ca = Ca::new("a");
+    let files = Files::new();
+    let spec = files
+        .bundle(&ca.leaf(), &ca.pem())
+        .with_reload_interval(Duration::ZERO);
+    let bundle = load(spec).unwrap();
+    // The shutdown never completes, so only the zero interval ends the watch.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&bundle).watch(std::future::pending()),
+    )
+    .await
+    .expect("reloading is off");
+}
+
+/// The files are replaced between the read of the identity and the read of
+/// `ca`: the first pass sees the old identity with the new `ca`, which
+/// validates. It is not published and not counted as a failure; the next poll
+/// publishes the new set.
+#[test]
+fn a_reload_does_not_publish_a_mix_of_two_rotations() {
+    let ca_a = Ca::new("a");
+    let ca_b = Ca::new("b");
+    let old = ca_a.leaf();
+    let new = ca_b.leaf();
+    let files = Files::new();
+    let spec = files.bundle(&old, &ca_a.pem());
+    let bundle = load(spec.clone()).unwrap();
+
+    let mut reads = 0;
+    let outcome = bundle.reload_with(SystemTime::now(), || {
+        reads += 1;
+        if reads == 1 {
+            files.bundle(&old, &ca_b.pem());
+        } else {
+            files.bundle(&new, &ca_b.pem());
+        }
+        read_files("internal", &spec)
+    });
+    assert!(
+        matches!(outcome, ReloadOutcome::ChangedDuringRead),
+        "{outcome:?}"
+    );
+    assert_eq!(bundle.current().generation(), 1);
+    assert_eq!(bundle.reload_failures(), 0);
+
+    let outcome = bundle.reload_if_changed(SystemTime::now());
+    assert!(
+        matches!(outcome, ReloadOutcome::Reloaded { generation: 2 }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        leaf_der(&bundle.current()),
+        parse_certificates(new.cert_pem.as_bytes()).unwrap()[0].to_vec()
+    );
+}
+
+/// Files that change during every poll are warned about on every fifth one in
+/// a row; any other outcome starts the count again.
+#[test]
+fn files_that_never_settle_are_warned_about() {
+    let ca = Ca::new("a");
+    let leaf = ca.leaf();
+    let files = Files::new();
+    let spec = files.bundle(&leaf, &ca.pem());
+    let bundle = load(spec.clone()).unwrap();
+    let mut reads = 0;
+    let mut unsettled = |polls: u32| {
+        let ((), log, _) = with_logs(|| {
+            for _ in 0..polls {
+                let outcome = bundle.reload_with(SystemTime::now(), || {
+                    reads += 1;
+                    files.write("ca.crt", &format!("{}# {reads}\n", ca.pem()));
+                    read_files("internal", &spec)
+                });
+                assert!(
+                    matches!(outcome, ReloadOutcome::ChangedDuringRead),
+                    "{outcome:?}"
+                );
+            }
+        });
+        assert_no_secrets(&log, &[&leaf]);
+        log.lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["level"] == "WARN")
+            .map(|record| {
+                assert_eq!(record["fields"]["bundle"], "internal", "{record}");
+                record["fields"]["consecutive"].as_u64().unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unsettled(4), Vec::<u64>::new());
+    assert_eq!(unsettled(6), [5, 10]);
+    assert_eq!(unsettled(4), Vec::<u64>::new());
+
+    // Each other outcome resets the count.
+    files.write("ca.crt", &ca.pem());
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Unchanged
+    ));
+    assert_eq!(unsettled(4), Vec::<u64>::new());
+    files.write("ca.crt", "garbage");
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Failed(_)
+    ));
+    assert_eq!(unsettled(4), Vec::<u64>::new());
+    files.write("ca.crt", &format!("{}# settled\n", ca.pem()));
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Reloaded { .. }
+    ));
+    assert_eq!(unsettled(5), [5]);
+    assert_eq!(bundle.reload_failures(), 1);
+}
+
+/// A read error of the second read is a failed reload like one of the first:
+/// the previous material stays, and the next poll that meets the same error
+/// does not count it again.
+#[test]
+fn a_file_removed_during_a_reload_is_a_failure_counted_once() {
+    let ca = Ca::new("a");
+    let files = Files::new();
+    let spec = files.bundle(&ca.leaf(), &ca.pem());
+    let bundle = load(spec.clone()).unwrap();
+    files.bundle(&ca.leaf(), &ca.pem());
+    let mut reads = 0;
+    let outcome = bundle.reload_with(SystemTime::now(), || {
+        reads += 1;
+        if reads == 2 {
+            std::fs::remove_file(files.path("ca.crt")).unwrap();
+        }
+        read_files("internal", &spec)
+    });
+    assert!(
+        matches!(
+            outcome,
+            ReloadOutcome::Failed(TlsBundleError::Read { setting: "ca", .. })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(bundle.reload_failures(), 1);
+    assert_eq!(bundle.current().generation(), 1);
+    assert!(matches!(
+        bundle.reload_if_changed(SystemTime::now()),
+        ReloadOutcome::Failed(TlsBundleError::Read { .. })
+    ));
+    assert_eq!(bundle.reload_failures(), 1);
+}
+
+/// The initial load reads until two reads agree, so it never uses the first,
+/// mixed one.
+#[test]
+fn the_initial_load_reads_until_the_files_settle() {
+    let ca_a = Ca::new("a");
+    let ca_b = Ca::new("b");
+    let old = ca_a.leaf();
+    let new = ca_b.leaf();
+    let files = Files::new();
+    let spec = files.bundle(&old, &ca_b.pem());
+    let mut reads = 0;
+    let settled = read_settled("internal", || {
+        reads += 1;
+        if reads == 2 {
+            files.bundle(&new, &ca_b.pem());
+        }
+        read_files("internal", &spec)
+    })
+    .unwrap();
+    assert_eq!(reads, 3);
+    assert_eq!(
+        settled.certificate.as_deref(),
+        Some(new.cert_pem.as_bytes())
+    );
+}
+
+/// Files that never settle stop start-up after a bounded number of reads, and
+/// so does a read error.
+#[test]
+fn an_initial_load_of_files_that_never_settle_is_refused() {
+    let ca = Ca::new("a");
+    let files = Files::new();
+    let spec = files.bundle(&ca.leaf(), &ca.pem());
+    let mut reads = 0;
+    let err = read_settled("internal", || {
+        reads += 1;
+        files.write("ca.crt", &format!("{}# {reads}\n", ca.pem()));
+        read_files("internal", &spec)
+    })
+    .err()
+    .expect("no consistent set");
+    assert!(matches!(err, TlsBundleError::Unstable { .. }), "{err}");
+    assert!(err.to_string().contains("tls.bundles.internal"), "{err}");
+    assert_eq!(reads, MAX_LOAD_READS);
+
+    std::fs::remove_file(files.path("ca.crt")).unwrap();
+    assert!(matches!(
+        read_settled("internal", || read_files("internal", &spec)),
+        Err(TlsBundleError::Read { setting: "ca", .. })
+    ));
+}
+
+/// ADR-0013 "FIPS behaviour": one start-up line per client bundle, however
+/// many clients are built from it.
+#[test]
+fn the_client_config_is_logged_once_per_bundle() {
+    let ca = Ca::new("a");
+    let files = Files::new();
+    let bundle = load(files.bundle(&ca.leaf(), &ca.pem())).unwrap();
+    let ((), log, _) = with_logs(|| {
+        bundle.log_client_config(true);
+        bundle.log_client_config(true);
+    });
+    let records: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1, "{log}");
+    assert_eq!(records[0]["level"], "INFO", "{log}");
+    assert_eq!(records[0]["fields"]["bundle"], "internal", "{log}");
+    assert_eq!(records[0]["fields"]["fips"], true, "{log}");
 }

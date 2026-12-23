@@ -145,6 +145,7 @@ fn internal_settings_without_internal_bind_addr_are_refused() {
     for (key, value) in [
         ("internal_advertise_uri", json!("https://fc-internal:8443")),
         ("internal_tls", json!({"bundle": "internal"})),
+        ("internal_allow_loopback_advertise", json!(true)),
         ("internal_routes_on_edge", json!(false)),
     ] {
         let cfg: ApiGatewayConfig =
@@ -209,28 +210,34 @@ fn the_internal_advertise_follows_the_listener_rules() {
     let tls = resolve(json!({
         "bind_addr": "127.0.0.1:0",
         "internal_bind_addr": "127.0.0.1:8443",
+        "internal_allow_loopback_advertise": true,
         "internal_tls": {"bundle": "internal", "client_auth": "required"},
     }))
     .unwrap()
     .unwrap();
     let bound = "127.0.0.1:8443".parse().unwrap();
     assert_eq!(tls.advertise_uri(bound), "https://127.0.0.1:8443/cf");
-    let plain =
-        resolve(json!({"bind_addr": "127.0.0.1:0", "internal_bind_addr": "127.0.0.1:8443"}))
-            .unwrap()
-            .unwrap();
+    let plain = resolve(json!({
+        "bind_addr": "127.0.0.1:0",
+        "internal_bind_addr": "127.0.0.1:8443",
+        "internal_allow_loopback_advertise": true,
+    }))
+    .unwrap()
+    .unwrap();
     assert_eq!(plain.advertise_uri(bound), "http://127.0.0.1:8443/cf");
     // An http advertise with TLS is refused, as for oop_http.
     let err = resolve(json!({
         "bind_addr": "127.0.0.1:0",
         "internal_bind_addr": "127.0.0.1:8443",
         "internal_advertise_uri": "http://127.0.0.1:8443",
+        "internal_allow_loopback_advertise": true,
         "internal_tls": {"bundle": "internal"},
     }))
     .unwrap_err();
+    let err = format!("{err:#}");
     assert!(
-        format!("{err:#}").contains("api-gateway.config.internal_advertise_uri"),
-        "{err:#}"
+        err.contains("api-gateway.config.internal_advertise_uri") && err.contains("https"),
+        "{err}"
     );
     // An undefined bundle is refused.
     let err = resolve(json!({
@@ -242,6 +249,145 @@ fn the_internal_advertise_follows_the_listener_rules() {
     assert!(
         format!("{err:#}").contains("internal_tls.bundle"),
         "{err:#}"
+    );
+}
+
+/// The rules `oop_http.advertise_uri` has: shape, and no host that another
+/// host cannot reach.
+#[test]
+fn the_internal_advertise_uri_is_refused_when_malformed_or_unreachable() {
+    let resolve = |bind: &str, uri: Option<&str>, allow_loopback: bool| {
+        let cfg: ApiGatewayConfig = serde_json::from_value(json!({
+            "bind_addr": "0.0.0.0:8080",
+            "internal_bind_addr": bind,
+            "internal_advertise_uri": uri,
+            "internal_allow_loopback_advertise": allow_loopback,
+        }))
+        .unwrap();
+        InternalListenerSettings::resolve(&cfg, None, "")
+    };
+    let wildcard = "0.0.0.0:8443";
+    // Shape: refused whatever the loopback setting.
+    for (uri, why) in [
+        ("ftp://fc-internal:8443", "scheme must be http or https"),
+        ("fc-internal:8443", "scheme must be http or https"),
+        ("/internal", "not a valid URL"),
+        ("https://", "not a valid URL"),
+        ("https://user:hunter2@fc-internal:8443", "userinfo"),
+        ("http://0.0.0.0:8443", "unspecified address"),
+        ("http://[::]:8443", "unspecified address"),
+        ("http://0:8443", "unspecified address"),
+    ] {
+        for allow_loopback in [false, true] {
+            let err = resolve(wildcard, Some(uri), allow_loopback).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("api-gateway.config.internal_advertise_uri") && err.contains(why),
+                "{uri}: {err}"
+            );
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+    // A loopback host, derived from the bind or explicit: only for a
+    // single-host installation.
+    for (bind, uri) in [
+        ("127.0.0.1:8443", None),
+        ("[::1]:8443", None),
+        (wildcard, Some("http://127.0.0.1:8443")),
+        (wildcard, Some("http://[::1]:8443")),
+        (wildcard, Some("http://[::ffff:127.0.0.1]:8443")),
+        (wildcard, Some("https://localhost:8443")),
+        (wildcard, Some("https://LOCALHOST.:8443")),
+        // Other spellings of 127.0.0.1 that a client dials as such.
+        (wildcard, Some("http://127.1:8443")),
+        (wildcard, Some("http://2130706433:8443")),
+        (wildcard, Some("http://0x7f.0.0.1:8443")),
+        (wildcard, Some("http://0177.0.0.1:8443")),
+        (wildcard, Some("http://127.0.0.1.:8443")),
+    ] {
+        let err = resolve(bind, uri, false).unwrap_err().to_string();
+        assert!(
+            err.contains("is a loopback/unspecified address")
+                && err.contains("internal_allow_loopback_advertise"),
+            "{bind} {uri:?}: {err}"
+        );
+        assert!(
+            resolve(bind, uri, true).unwrap().is_some(),
+            "{bind} {uri:?}"
+        );
+    }
+    // A loopback bind behind a routable advertised host needs no opt-in.
+    assert!(
+        resolve("127.0.0.1:8443", Some("https://fc-internal:8443"), false)
+            .unwrap()
+            .is_some()
+    );
+}
+
+// ---------- start-up warnings ----------
+
+fn warnings(mode: BetweenProcesses, profile: bool, on_edge: bool, exposed: bool) -> Vec<String> {
+    use toolkit::api::RouteAuth::{Anonymous, Authenticated, Platform};
+    let mut specs = vec![
+        spec(Method::POST, "/orders/v1/orders", false, Authenticated),
+        spec(Method::GET, "/orders/v1/orders", false, Authenticated),
+        spec(Method::GET, "/a/v1/platform", false, Platform),
+    ];
+    if exposed {
+        specs.push(spec(Method::GET, "/license/v1/check", true, Anonymous));
+    }
+    let split = RouteSplit {
+        mode,
+        secure_profile: profile,
+        edge_serves_internal: on_edge && !profile,
+    };
+    route_split_warnings(&specs, split)
+}
+
+#[test]
+fn the_secure_profile_warns_about_the_routes_it_takes_off_the_edge() {
+    let warned = warnings(BetweenProcesses::Native, true, true, false);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("does not serve 3 internal route(s)"));
+    assert!(
+        warned[0].ends_with("GET /a/v1/platform, GET /orders/v1/orders, POST /orders/v1/orders"),
+        "{warned:?}"
+    );
+    // The list is bounded.
+    let specs: Vec<_> = (10..22)
+        .map(|i| {
+            let auth = toolkit::api::RouteAuth::Authenticated;
+            spec(Method::GET, &format!("/r{i}"), false, auth)
+        })
+        .collect();
+    let listed = list_routes(&specs.iter().collect::<Vec<_>>());
+    assert!(
+        listed.starts_with("GET /r10, ") && listed.ends_with("GET /r19 and 2 more"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn native_warns_while_the_edge_still_serves_internal_routes() {
+    let warned = warnings(BetweenProcesses::Native, false, true, false);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains("still serves 3 internal route(s) until tls.secure_profile"),
+        "{warned:?}"
+    );
+    // The operator took them off the edge, or the mode asks for no TLS.
+    assert!(warnings(BetweenProcesses::Native, false, false, false).is_empty());
+    assert!(warnings(BetweenProcesses::None, false, true, false).is_empty());
+}
+
+#[test]
+fn exposed_routes_missing_on_the_advertised_listener_are_warned_about() {
+    let warned = warnings(BetweenProcesses::None, false, true, true);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains("does not serve their 1 exposed route(s)")
+            && warned[0].ends_with("GET /license/v1/check"),
+        "{warned:?}"
     );
 }
 
@@ -272,15 +418,21 @@ impl Pki {
             foreign: issuer("foreign"),
         };
         std::fs::write(pki.path("ca.crt"), pki.ca.pem()).unwrap();
+        pki.write_server_leaf(&["fc-internal.gears.svc"]);
+        pki
+    }
+
+    /// Write a new server identity for `names` and 127.0.0.1.
+    fn write_server_leaf(&self, names: &[&str]) {
         let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["fc-internal.gears.svc".to_owned()]).unwrap();
+        let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
+        let mut params = CertificateParams::new(names).unwrap();
         params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
-        let cert = params.signed_by(&key, &pki.ca).unwrap();
-        std::fs::write(pki.path("tls.crt"), cert.pem()).unwrap();
-        std::fs::write(pki.path("tls.key"), key.serialize_pem()).unwrap();
-        pki
+        let cert = params.signed_by(&key, &self.ca).unwrap();
+        std::fs::write(self.path("tls.crt"), cert.pem()).unwrap();
+        std::fs::write(self.path("tls.key"), key.serialize_pem()).unwrap();
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -374,11 +526,13 @@ fn accepting_authn() -> Arc<MockAuthNResolver> {
 }
 
 /// The gateway config: auth on, the platform plane on a shared secret, docs
-/// on, the internal listener on loopback, with `extra` merged in.
+/// on, the internal listener on loopback (a single-host installation), with
+/// `extra` merged in.
 fn gateway_config(extra: &serde_json::Value) -> serde_json::Value {
     let mut config = json!({
         "bind_addr": "127.0.0.1:0",
         "internal_bind_addr": "127.0.0.1:0",
+        "internal_allow_loopback_advertise": true,
         "enable_docs": true,
         "auth_disabled": false,
         "require_auth_by_default": true,
@@ -785,6 +939,303 @@ async fn under_the_secure_profile_the_edge_drops_internal_routes() {
     running.stop().await;
 }
 
+/// ADR-0013 "Confirmation": under the profile with mode `none`, a separate
+/// loopback internal listener permits a public edge, which then does not serve
+/// the internal routes.
+#[tokio::test]
+async fn strict_none_permits_a_public_edge_beside_a_loopback_internal_listener() {
+    let pki = Pki::new();
+    let running = Running::start(
+        gateway_config(&json!({"bind_addr": "0.0.0.0:0"})),
+        Some(
+            pki.context(BetweenProcesses::None)
+                .with_secure_profile(true),
+        ),
+    )
+    .await;
+    for path in [TENANT_PATH, PLATFORM_PATH] {
+        assert_eq!(
+            running.edge_status(path, Some(BEARER)).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        running.edge_status(EXPOSED_PATH, None).await,
+        StatusCode::OK
+    );
+    assert!(
+        running.endpoint.starts_with("http://127.0.0.1:"),
+        "{}",
+        running.endpoint
+    );
+    assert_eq!(
+        status(
+            &pki.client(None),
+            &format!("{}{PLATFORM_PATH}", running.endpoint),
+            &[(INTERNAL_HEADER, INTERNAL_SECRET)]
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    running.stop().await;
+}
+
+/// The edge `OpenAPI` document lists the operations the edge serves.
+#[tokio::test]
+async fn the_edge_openapi_leaves_out_the_internal_routes_it_does_not_serve() {
+    #[derive(serde::Serialize, utoipa::ToSchema)]
+    struct InternalOnly {
+        nested: InternalNested,
+    }
+    #[derive(serde::Serialize, utoipa::ToSchema)]
+    struct InternalNested {
+        value: String,
+    }
+    #[derive(serde::Serialize, utoipa::ToSchema)]
+    struct ExposedOuter {
+        nested: ExposedNested,
+    }
+    #[derive(serde::Serialize, utoipa::ToSchema)]
+    struct ExposedNested {
+        value: String,
+    }
+    impl toolkit::api::api_dto::ResponseApiDto for InternalOnly {}
+    impl toolkit::api::api_dto::ResponseApiDto for ExposedOuter {}
+
+    let pki = Pki::new();
+    for (profile, on_edge, internal_listed) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let config = gateway_config(&json!({"internal_routes_on_edge": on_edge}));
+        let tls = pki
+            .context(BetweenProcesses::None)
+            .with_secure_profile(profile);
+        let ctx = gear_ctx(config, Some(tls)).await;
+        let gw = Arc::new(ApiGateway::default());
+        gw.init(&ctx).await.unwrap();
+        gw.post_init(&ctx).await.unwrap();
+        let router = register_routes(Router::new(), &gw);
+        let router = OperationBuilder::get("/fc/v1/internal-dto")
+            .authenticated()
+            .no_license_required()
+            .handler(|| async { "{}" })
+            .json_response_with_schema::<InternalOnly>(&*gw, StatusCode::OK, "OK")
+            .register(router, &*gw);
+        let router = OperationBuilder::get("/fc/v1/exposed-dto")
+            .anonymous()
+            .exposed()
+            .handler(|| async { "{}" })
+            .json_response_with_schema::<ExposedOuter>(&*gw, StatusCode::OK, "OK")
+            .register(router, &*gw);
+        let edge = gw
+            .rest_finalize(&ctx, router, Arc::new(RestHealthcheckRegistry::new()))
+            .unwrap();
+        let response = edge
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let case = format!("profile {profile}, on edge {on_edge}");
+        for path in [TENANT_PATH, PLATFORM_PATH, "/fc/v1/internal-dto"] {
+            assert_eq!(
+                doc["paths"].get(path).is_some(),
+                internal_listed,
+                "{case}: {path}"
+            );
+        }
+        for path in [EXPOSED_PATH, "/fc/v1/exposed-dto"] {
+            assert!(doc["paths"].get(path).is_some(), "{case}: {path}");
+        }
+        let schemas = &doc["components"]["schemas"];
+        for name in ["InternalOnly", "InternalNested"] {
+            assert_eq!(
+                schemas.get(name).is_some(),
+                internal_listed,
+                "{case}: {name}"
+            );
+        }
+        for name in ["ExposedOuter", "ExposedNested"] {
+            assert!(schemas.get(name).is_some(), "{case}: {name}");
+        }
+    }
+}
+
+/// Collects the WARN messages logged on this thread.
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// Capture until the guard is dropped. The extra dispatcher keeps
+    /// tracing-core from caching `never` for a callsite another test hit
+    /// first (see `keep_interest_shared` in `tests/access_log_tests.rs`).
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        static SHARED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
+    fn containing(&self, text: &str) -> Vec<String> {
+        let logged = self.0.lock().unwrap();
+        logged
+            .iter()
+            .filter(|line| line.contains(text))
+            .cloned()
+            .collect()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            #[allow(clippy::use_debug)]
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                write!(self.0, "{field}={value:?} ").unwrap();
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+    }
+}
+
+/// The warnings are logged once per start, and a gear route without an
+/// `OperationSpec` once, when the internal listener first refuses it.
+#[tokio::test]
+async fn start_up_and_raw_routes_are_warned_about_once() {
+    const RAW_PATH: &str = "/oagw/v1/proxy/{*path}";
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+
+    let pki = Pki::new();
+    let config = gateway_config(&json!({"prefix_path": "/cf"}));
+    let tls = pki
+        .context(BetweenProcesses::None)
+        .with_secure_profile(true);
+    let ctx = gear_ctx(config, Some(tls)).await;
+    let gw = Arc::new(ApiGateway::default());
+    let health = Arc::new(RestHealthcheckRegistry::new());
+    let base = gw
+        .rest_bootstrap(&ctx, Arc::clone(&health), CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    gw.init(&ctx).await.unwrap();
+    gw.post_init(&ctx).await.unwrap();
+    gw.rest_finalize_bootstrap(&ctx, base.clone(), Arc::clone(&health))
+        .unwrap();
+    assert!(warnings.containing("route(s)").is_empty(), "not final yet");
+    let router = register_routes(base, &gw).route(RAW_PATH, axum::routing::any(|| async { "raw" }));
+    let edge = gw.rest_finalize(&ctx, router, health).unwrap();
+    assert_eq!(warnings.containing("tls.secure_profile: the edge").len(), 1);
+    assert_eq!(warnings.containing("exposed route(s)").len(), 1);
+
+    let on_internal = |path: &'static str| {
+        let mut request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ListenerSurface::Internal);
+        edge.clone().oneshot(request)
+    };
+    // Gateway routes, exposed routes and unknown paths are not raw routes.
+    for path in ["/cf/healthz", "/cf/docs", "/cf/fc/v1/exposed", "/cf/nope"] {
+        let response = on_internal(path).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    assert!(warnings.containing("without an OperationSpec").is_empty());
+    for path in ["/cf/oagw/v1/proxy/a", "/cf/oagw/v1/proxy/b"] {
+        let response = on_internal(path).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let raw = warnings.containing("without an OperationSpec");
+    assert_eq!(raw.len(), 1, "{raw:?}");
+    assert!(raw[0].contains(RAW_PATH), "{raw:?}");
+    gw.rest_shutdown_bootstrap().await.unwrap();
+}
+
+/// The gateway must not start without the listener the directory advertises.
+#[tokio::test]
+async fn a_failed_internal_bind_stops_start_up() {
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = gateway_config(&json!({
+        "internal_bind_addr": taken.local_addr().unwrap().to_string(),
+    }));
+    let refused = |err: anyhow::Error| {
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("api-gateway.config.internal_bind_addr: cannot bind"),
+            "{err}"
+        );
+    };
+
+    // The staged path.
+    let ctx = gear_ctx(config.clone(), None).await;
+    let gw = Arc::new(ApiGateway::default());
+    let health = Arc::new(RestHealthcheckRegistry::new());
+    refused(
+        gw.rest_bootstrap(&ctx, health, CancellationToken::new())
+            .await
+            .unwrap_err(),
+    );
+    assert!(gw.bound_endpoint().is_none());
+
+    // The direct path: `serve` fails before it signals ready.
+    let ctx = gear_ctx(config, None).await;
+    let gw = Arc::new(ApiGateway::default());
+    gw.init(&ctx).await.unwrap();
+    gw.post_init(&ctx).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    refused(
+        Arc::clone(&gw)
+            .serve(CancellationToken::new(), ReadySignal::from_sender(tx))
+            .await
+            .unwrap_err(),
+    );
+    assert!(rx.await.is_err(), "ready was signalled");
+    assert!(gw.bound_endpoint().is_none());
+}
+
+/// ADR-0013 "Confirmation": under `native` a plaintext directory endpoint on
+/// another host fails `init`, instead of being retried behind a ready gateway.
+#[tokio::test]
+async fn native_refuses_a_plaintext_directory_endpoint_at_init() {
+    let pki = Pki::new();
+    let init = async |endpoint: &str| {
+        let config = gateway_config(&json!({
+            "gateway_proxy": {"enabled": true, "directory_endpoint": endpoint},
+        }));
+        let ctx = gear_ctx(config, Some(pki.context(BetweenProcesses::Native))).await;
+        ApiGateway::default().init(&ctx).await
+    };
+    for endpoint in ["http://grpc-hub.gears.svc:50051", "http://localhost:50051"] {
+        let err = format!("{:#}", init(endpoint).await.unwrap_err());
+        assert!(
+            err.contains("gateway_proxy: ") && err.contains("native"),
+            "{endpoint}: {err}"
+        );
+    }
+    init("https://grpc-hub.gears.svc:50051").await.unwrap();
+}
+
 /// The listener rule of the secure profile for the internal listener:
 /// `client_auth: optional` is refused, and with mode `none` a listener that
 /// is not bound to loopback.
@@ -801,6 +1252,7 @@ fn the_secure_profile_refuses_internal_listeners() {
         json!({
             "bind_addr": "127.0.0.1:0",
             "internal_bind_addr": "127.0.0.1:8443",
+            "internal_allow_loopback_advertise": true,
             "internal_tls": {"bundle": "internal", "client_auth": "optional"},
         }),
     )
@@ -886,6 +1338,66 @@ async fn the_directory_advertises_the_explicit_internal_uri() {
     .await;
     assert_eq!(running.endpoint, "https://fc-internal.gears.svc:8443");
     running.stop().await;
+}
+
+/// The host of the advertised URI is compared with each reloaded leaf: one
+/// that no longer names it is logged, once, and served all the same.
+#[tokio::test]
+async fn a_reloaded_leaf_without_the_advertised_host_warns() {
+    const WARNING: &str = "has no SAN for the advertised host";
+
+    let warnings = Warnings::default();
+    let _guard = warnings.capture();
+    let pki = Pki::new();
+    let bundle = Pki::bundle(
+        "internal",
+        Some(&pki.path("tls.crt")),
+        Some(&pki.path("tls.key")),
+        &pki.path("ca.crt"),
+    );
+    let bundles = BTreeMap::from([("internal".to_owned(), Arc::clone(&bundle))]);
+    let context = ClientTlsContext::new(BetweenProcesses::Native, bundles, None).unwrap();
+    let cfg: ApiGatewayConfig = serde_json::from_value(json!({
+        "bind_addr": "127.0.0.1:0",
+        "internal_bind_addr": "127.0.0.1:0",
+        "internal_advertise_uri": "https://fc-internal.gears.svc:8443",
+        "internal_tls": {"bundle": "internal", "client_auth": "required"},
+    }))
+    .unwrap();
+    let settings = InternalListenerSettings::resolve(&cfg, Some(&context), "")
+        .unwrap()
+        .unwrap();
+    let (socket, _) = settings.bind().await.unwrap();
+    let InternalSocket::Tls(listener) = &socket else {
+        panic!("a TLS listener");
+    };
+    let bound = axum::serve::Listener::local_addr(listener).unwrap();
+    let stop = CancellationToken::new();
+    let serve = tokio::spawn(serve_internal(socket, Router::new(), stop.clone()));
+    let handshake = async || {
+        // A new client, so a new connection.
+        let client = pki.client(Some(false));
+        status(&client, &format!("https://{bound}/"), &[])
+            .await
+            .unwrap()
+    };
+
+    pki.write_server_leaf(&["fc-internal.gears.svc"]);
+    bundle.reload_if_changed(std::time::SystemTime::now());
+    handshake().await;
+    assert!(warnings.containing(WARNING).is_empty());
+
+    pki.write_server_leaf(&["another.gears.svc"]);
+    bundle.reload_if_changed(std::time::SystemTime::now());
+    for _ in 0..2 {
+        handshake().await;
+    }
+    let warned = warnings.containing(WARNING);
+    assert_eq!(warned.len(), 1, "once per reload: {warned:?}");
+    assert!(warned[0].contains("fc-internal.gears.svc"), "{warned:?}");
+    assert!(warned[0].contains(INTERNAL_LISTENER_NAME), "{warned:?}");
+    stop.cancel();
+    serve.await.unwrap().unwrap();
 }
 
 /// The direct `serve` path, plaintext: the internal listener is advertised

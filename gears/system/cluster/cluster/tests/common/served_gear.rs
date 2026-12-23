@@ -20,6 +20,7 @@
     reason = "test fixture: a setup failure IS the test failure"
 )]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use toolkit::client_hub::ClientHub;
 use toolkit::contract_support::runtime::config::InternalTokenProvider;
+use toolkit::contract_support::runtime::tls::{BetweenProcesses, ClientTlsContext};
 use toolkit_security::DynInternalAuthenticator;
 use toolkit_transport_grpc::InternalAuthGrpcLayer;
 
@@ -220,8 +222,8 @@ impl Builder {
         let endpoint = format!("http://{addr}");
         // Lazy, so building it proves the client needs no reachable server even
         // though one happens to be up (invariant I6).
-        let client =
-            RemoteClusterClient::connect_lazy(&endpoint, None, None).expect("a valid endpoint");
+        let client = RemoteClusterClient::connect_lazy(&endpoint, None, Some(&mesh_tls()))
+            .expect("a valid endpoint");
 
         ServedGear {
             addr,
@@ -233,6 +235,17 @@ impl Builder {
             shutdown,
         }
     }
+}
+
+/// The TLS settings of a client of a plaintext test server.
+///
+/// A FIPS build refuses plaintext in mode `none`, loopback included, and these
+/// servers speak h2c. `mesh` is the mode that declares plaintext intended on every
+/// build (ADR-0013 "FIPS behaviour").
+#[must_use]
+pub fn mesh_tls() -> ClientTlsContext {
+    ClientTlsContext::new(BetweenProcesses::Mesh, BTreeMap::new(), None)
+        .expect("no default bundle to resolve")
 }
 
 impl ServedGear {
@@ -250,7 +263,8 @@ impl ServedGear {
     /// reaches the server.
     #[must_use]
     pub fn client_with(&self, provider: Option<&InternalTokenProvider>) -> RemoteClusterClient {
-        RemoteClusterClient::connect_lazy(&self.endpoint, provider, None).expect("a valid endpoint")
+        RemoteClusterClient::connect_lazy(&self.endpoint, provider, Some(&mesh_tls()))
+            .expect("a valid endpoint")
     }
 
     /// Stop serving, then stop the gear.

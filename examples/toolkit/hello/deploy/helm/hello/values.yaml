@@ -27,7 +27,8 @@ grpc:
   enabled: false
   port: 50051
 
-# DirectoryService gRPC endpoint.
+# DirectoryService gRPC endpoint. Use https:// once Flight Control's grpc-hub serves TLS
+# (a rollout step, see the install guide).
 directoryEndpoint: "http://flight-control:50051"
 
 # Projected token for platform-plane authentication.
@@ -37,6 +38,40 @@ saToken:
   mountPath: /var/run/secrets/tokens/toolkit-internal
   fileName: token
   expirationSeconds: 3600
+
+# Native TLS/mTLS between processes (ADR-0013). Off by default: with these values the chart renders
+# exactly as it did before they existed. Install guide: deploy/TLS_INSTALL.md
+tls:
+  enabled: false                # mount the certificate Secret, render `tls.bundles` and `tls.client`
+  listeners: true               # false: bundle and clients only, listeners stay plaintext (rollout step 1)
+  betweenProcesses: none        # none | native | mesh (`native` needs enabled: true, `mesh` forbids it)
+  mesh: ""                      # the declared mesh (istio, linkerd, ...); required with `mesh`
+  secureProfile: false          # renders tls.secure_profile: true (last rollout step); needs native or mesh
+  clientAuth: required          # none | optional | required; use `optional` while rolling out
+  reloadInterval: 30s           # how often the process re-reads the mounted files
+  secretName: ""                # an existing Secret; empty with certManager.enabled -> <fullname>-tls
+  secretKeys:                   # key names inside the Secret
+    certificate: tls.crt
+    privateKey: tls.key
+    ca: ca.crt                  # cert-manager fills ca.crt for CA, Vault and Venafi issuers; see the guide
+  certManager:
+    enabled: false              # create a cert-manager Certificate for the Secret
+    issuerRef:                  # the operator's issuer; never defaulted. The CA must be dedicated to Gears.
+      name: ""
+      kind: Issuer              # Issuer | ClusterIssuer
+      group: cert-manager.io
+    duration: 168h              # short-lived: there is no revocation list
+    renewBefore: 48h
+    privateKey:
+      algorithm: ECDSA          # ECDSA | RSA | Ed25519
+      size: 0                   # 0: by algorithm (ECDSA 256, RSA 2048, none for Ed25519)
+  fsGroup: 1000                 # group of the mounted key (mode 0440); the pods run as uid 1000
+  clusterDomain: cluster.local
+  extraDnsNames: []             # more names peers dial (for example per-instance names)
+  ipAddresses: []
+  probePort: 8081               # plaintext probe listener (/healthz, /readyz, /health); required while TLS is served
+  config: {}                    # your overrides, merged last whenever enabled is true; refused under mesh, and
+                                # left out without an error when enabled is false (a rollback)
 
 probes:
   liveness:

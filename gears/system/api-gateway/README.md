@@ -82,7 +82,8 @@ gears:
       internal_tls:                          # same shape as oop_http.tls
         bundle: internal                     # a name from tls.bundles
         client_auth: required                # none | optional | required
-      internal_routes_on_edge: true          # default; the secure profile sets false
+      internal_routes_on_edge: true          # default; the secure profile overrides it to false
+      # internal_allow_loopback_advertise: true  # single host only, see below
 ```
 
 - **Internal routes** are the operations that are not exposed
@@ -94,16 +95,21 @@ gears:
   `/docs`, `/openapi.json`, the health probes, exposed routes and the reverse
   proxy answer 404 there. During start-up it answers a route that is not
   attached yet with the same retryable `503` starting response as the edge.
+- **Known limit:** the directory advertises every REST gear of the process at
+  the internal listener, exposed routes included. A process that resolves a
+  gear with exposed contract methods through the directory gets 404 for them.
+  The gateway logs a warning with these routes at start-up. A gear route
+  registered without `OperationBuilder` is served on the edge only; the
+  gateway logs a warning when the internal listener first refuses it.
 - Both listeners serve one router with one middleware stack, so an internal
   route has the same tenant and platform auth layers on either listener; a
   client certificate is not a platform identity. A refused route gets the
   same answer as a path that matches no route (404, or `503` during
   start-up), with or without credentials, so the answer itself does not
   tell a refused route from an unknown path; it passes the access log and
-  metrics. This hides nothing that is secret: the edge `/openapi.json` and
-  `/docs` list every registered operation, internal ones included, whatever
-  `internal_routes_on_edge` says. On the
-  edge this means that with `internal_routes_on_edge: false` an unknown path
+  metrics. The edge `/openapi.json` and `/docs` leave out the internal
+  operations, and the schemas only they use, when the edge does not serve
+  them. On the edge this means that with `internal_routes_on_edge: false` an unknown path
   is a 404 before authentication. Known gap: with `gateway_proxy` enabled
   (as in the Flight Control chart), unknown paths on the edge still go
   through authentication to the proxy, so any caller can tell a refused route
@@ -116,20 +122,39 @@ gears:
 - The edge keeps serving the internal routes by default, so workers with a
   static edge endpoint keep working during the rollout. With
   `internal_routes_on_edge: false` the edge answers 404 for them, before auth.
+  `tls.secure_profile` has the same effect whatever the setting says, in every
+  process that runs api-gateway: there, give each route for external clients
+  `.exposed()` before enabling the profile. The gateway logs a warning at
+  start-up with the routes the profile takes off the edge, and under
+  `tls.between_processes: native` while the edge still serves internal routes.
 - The service directory advertises `internal_advertise_uri` for the gears the
   gateway hosts, in place of `advertise_uri`. Unset, it is derived from the
   bound address and `prefix_path`, `https` when `internal_tls` is set. An
   unspecified `internal_bind_addr` (`0.0.0.0`, `::`) without it is a start-up
   error.
-- `internal_advertise_uri` follows the rules of `oop_http.advertise_uri`: an
+- The advertised host must be reachable from other hosts. A loopback host
+  (`127.0.0.0/8` in any spelling, such as `127.1`; `::1`; `localhost`),
+  explicit or derived from a loopback
+  `internal_bind_addr`, is a start-up error unless
+  `internal_allow_loopback_advertise: true`, the counterpart of
+  `oop_http.allow_loopback_advertise`: a process on another host would dial its
+  own loopback. Set it only when every process runs on this host. An
+  unspecified host is always refused.
+- `internal_advertise_uri` follows the rules of `oop_http.advertise_uri`: it is
+  an `http` or `https` URL without userinfo; an
   `http` URI with `internal_tls` is refused; under
   `tls.between_processes: native` the listener needs `internal_tls` unless it
   is bound to loopback, a non-loopback advertised URI must be `https`, and a
   non-loopback bind needs an explicit URI whose host a certificate SAN names.
   Under `native`, every process that runs api-gateway needs
   `internal_bind_addr`.
-- `internal_advertise_uri`, `internal_tls` and `internal_routes_on_edge: false`
-  without `internal_bind_addr` are start-up errors.
+- `internal_advertise_uri`, `internal_tls`,
+  `internal_allow_loopback_advertise: true` and
+  `internal_routes_on_edge: false` without `internal_bind_addr` are start-up
+  errors.
+- A reloaded leaf that no longer names the host of `internal_advertise_uri` is
+  logged as a warning on the first handshake after the reload, and is served
+  all the same.
 - TLS handshake failures are audited and counted with
   `listener = "api_gateway_internal"`.
 

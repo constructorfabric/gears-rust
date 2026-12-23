@@ -22,7 +22,7 @@ pub enum TlsRequirement {
     Optional,
     /// TLS is required for every endpoint.
     Required,
-    /// TLS is required except to a loopback IP literal, a UDS or a named pipe
+    /// TLS is required except to a loopback IP literal or a UDS
     /// (`native` mode, ADR-0013 "Exemptions").
     RequiredExceptLocal,
 }
@@ -112,7 +112,7 @@ impl ClientTlsContext {
     }
 
     /// Under the secure profile with mode `none`: every inter-process
-    /// endpoint must be local (a loopback IP literal, a UDS or a named pipe),
+    /// endpoint must be local (a loopback IP literal or a UDS),
     /// whatever its scheme. A host rule on top of [`Self::requirement`],
     /// which it never loosens: a client that requires TLS keeps requiring it.
     #[must_use]
@@ -234,6 +234,53 @@ impl ClientTlsContext {
         }
     }
 
+    /// The `native` check of a statically configured endpoint (`endpoint`,
+    /// `grpc_endpoint`) of a client whose own setting is `require_tls`: it is
+    /// `https`, or local ([`toolkit_security::tls::is_local_endpoint`]) when
+    /// [`Self::requirement`] keeps the local exemption. Such an endpoint is
+    /// known at start-up, so a plaintext one is a configuration error there
+    /// rather than a failure of every call. The other modes are not checked
+    /// here; under the secure profile with mode `none` ([`Self::local_only`]) a
+    /// non-local endpoint is refused later, when the client is built.
+    ///
+    /// This check sees only the settings, not the client. A client that
+    /// requires TLS by its own default (the `AuthN` REST clients) also refuses
+    /// a local plaintext endpoint, in every mode. Its static endpoint is
+    /// checked at start-up too, when `#[toolkit::consumes]` wires the client
+    /// ([`ClientTuning::check_tls_required_endpoint`](crate::wiring::ClientTuning::check_tls_required_endpoint)).
+    ///
+    /// # Errors
+    /// The endpoint is plaintext and not exempt. The message does not repeat
+    /// the endpoint, which may carry credentials.
+    pub fn check_static_endpoint(
+        &self,
+        endpoint: &str,
+        require_tls: Option<bool>,
+    ) -> Result<(), String> {
+        if self.mode != BetweenProcesses::Native || crate::runtime::config::is_https(endpoint) {
+            return Ok(());
+        }
+        match self.requirement(require_tls) {
+            TlsRequirement::RequiredExceptLocal
+                if toolkit_security::tls::is_local_endpoint(endpoint) =>
+            {
+                Ok(())
+            }
+            TlsRequirement::RequiredExceptLocal | TlsRequirement::Optional => Err(
+                "must be https under `tls.between_processes: native`; only a loopback IP \
+                 literal or a UDS may be dialled in plaintext (a host name, \
+                 localhost included, gets no exemption)"
+                    .to_owned(),
+            ),
+            TlsRequirement::Required => Err(
+                "must be https under `tls.between_processes: native`: this client requires TLS \
+                 for every endpoint, loopback included (`require_tls: true`, or the default of \
+                 a FIPS build)"
+                    .to_owned(),
+            ),
+        }
+    }
+
     /// The TLS connector of a gRPC client to the `DirectoryService` at
     /// `endpoint` (`TOOLKIT_DIRECTORY_ENDPOINT`, api-gateway's
     /// `gateway_proxy.directory_endpoint`), for the client named `directory`.
@@ -264,7 +311,7 @@ impl ClientTlsContext {
     /// - `https`: a connector on the default client bundle
     ///   (`tls.client.bundle`), or the `WebPKI` roots without one.
     /// - anything else: `None` (tonic's own connector). Under `native` only a
-    ///   loopback IP literal, a UDS or a named pipe is allowed, and only when
+    ///   loopback IP literal or a UDS is allowed, and only when
     ///   no FIPS-build default keeps loopback on TLS ([`Self::requirement`]); a
     ///   host name, `localhost` included, is always refused (ADR-0013
     ///   "Exemptions").
@@ -307,8 +354,8 @@ impl ClientTlsContext {
         if self.local_only() && !toolkit_security::tls::is_local_endpoint(endpoint) {
             return Err(format!(
                 "{client} endpoint {endpoint}: the secure profile (tls.secure_profile) with \
-                 tls.between_processes none allows only a loopback IP literal, a UDS or a named \
-                 pipe (a host name, localhost included, gets no exemption)"
+                 tls.between_processes none allows only a loopback IP literal or a UDS \
+                 (a host name, localhost included, gets no exemption)"
             ));
         }
         if crate::runtime::config::is_https(endpoint) {
@@ -322,8 +369,8 @@ impl ClientTlsContext {
             (TlsRequirement::RequiredExceptLocal, _) if local => Ok(None),
             (TlsRequirement::RequiredExceptLocal, _) => Err(format!(
                 "{client} endpoint {endpoint}: tls.between_processes is native, so it must be \
-                 dialled over https, or in plaintext only at a loopback IP literal, a UDS or a \
-                 named pipe (a host name, localhost included, gets no exemption)"
+                 dialled over https, or in plaintext only at a loopback IP literal or a UDS \
+                 (a host name, localhost included, gets no exemption)"
             )),
             (TlsRequirement::Required, BetweenProcesses::Native) => Err(format!(
                 "{client} endpoint {endpoint}: tls.between_processes is native and this FIPS \

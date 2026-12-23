@@ -152,7 +152,8 @@ tonic.workspace = true
 # cargo drops a path-only dev-dependency from the published manifest. With a version,
 # publishing this crate demands that exact `toolkit` release from crates.io, and it is
 # published *after* us (it depends on this crate), so the release fails.
-toolkit = { package = "cf-gears-toolkit", path = "../toolkit" }
+# `tls-listener`: the server of the `runtime::tls` tests.
+toolkit = { package = "cf-gears-toolkit", path = "../toolkit", features = ["tls-listener"] }
 utoipa = { workspace = true }
 # rest_server_platform_plane.rs: wires the generated platform routes behind the
 # real per-route auth stack. Path-only for the same publish reason as `toolkit`.

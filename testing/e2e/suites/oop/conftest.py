@@ -34,8 +34,8 @@ the loopback exemption of `native` cannot hide a plaintext hop. Flight Control's
 edge stays plaintext (it serves external clients); the routes workers call are on
 its internal listener (localhost:8443, mTLS). Worker listeners serve TLS; their
 plaintext probe listeners (9291-9294) serve only /healthz, /readyz and /health.
-test_lifecycle.py is not collected in this variant (it edits the plaintext
-configs and dials the workers in plaintext); test_tls.py only in this variant.
+Every test of the suite runs in both variants, except test_tls.py, which is
+collected only in this one.
 
 The suite is opt-in: it only runs when `OOP_E2E=1` is set (which `make e2e-oop`
 and `make e2e-oop-tls` do). Any other session that collects it — e.g.
@@ -175,8 +175,8 @@ GEAR_PROBE_PORTS = {
     "api-contracts-grpc-consumer-oop": 9294,
 }
 
-# The TLS variant runs a separate set of tests; see the module docs.
-collect_ignore = ["test_lifecycle.py"] if TLS else ["test_tls.py"]
+# test_tls.py checks the encryption itself: nothing to test without it.
+collect_ignore = [] if TLS else ["test_tls.py"]
 
 
 def tls_context(identity: str | None = "installation") -> ssl.SSLContext:
@@ -189,6 +189,24 @@ def tls_context(identity: str | None = "installation") -> ssl.SSLContext:
     elif identity == "foreign":
         context.load_cert_chain(PKI_DIR / "foreign.crt", PKI_DIR / "foreign.key")
     return context
+
+
+def directory_grpc_services() -> dict[str, str]:
+    """The gRPC services in the directory, by name, with their endpoints. TLS
+    variant only: read over Flight Control's internal listener with mTLS."""
+    r = httpx.get(
+        f"{INTERNAL_URL}/service-discovery/v1/gears",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        verify=tls_context(),
+        timeout=REQUEST_TIMEOUT,
+    )
+    assert r.status_code == 200, r.text
+    return {
+        name: endpoint
+        for gear in r.json()
+        for instance in gear["instances"]
+        for name, endpoint in instance["grpc_services"].items()
+    }
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -383,6 +401,14 @@ class Cluster:
         if TLS:
             return f"https://localhost:{GEAR_PORTS[bin_name]}"
         return f"http://127.0.0.1:{GEAR_PORTS[bin_name]}"
+
+    def probe_url(self, bin_name: str) -> str:
+        """Base URL that answers a gear's `/readyz` to a client without a
+        certificate: its plaintext probe listener in the TLS variant, else its
+        own listener."""
+        if TLS:
+            return f"http://127.0.0.1:{GEAR_PROBE_PORTS[bin_name]}"
+        return self.gear_url(bin_name)
 
     def log_text(self, bin_name: str) -> str:
         """Everything a process has logged so far."""

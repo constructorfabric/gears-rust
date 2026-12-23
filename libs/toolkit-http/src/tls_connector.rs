@@ -54,6 +54,9 @@ struct BundleSource {
     /// Trust for a bundle without `ca`; `None` when the bundle has one.
     fallback_roots: Option<rustls::RootCertStore>,
     current: Mutex<Current>,
+    /// Lets unit tests count config builds.
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicU64,
 }
 
 /// The connector in use and the generation it was built from.
@@ -61,7 +64,7 @@ struct Current {
     generation: u64,
     https: Https,
     /// A newer generation whose config could not be built: logged and
-    /// counted once, retried on each new connection.
+    /// counted once, not built again.
     failed: Option<u64>,
 }
 
@@ -98,6 +101,7 @@ impl TlsConnector {
         let material = bundle.current();
         let config = bundle_config(&material, fallback_roots.as_ref(), min_version)
             .map_err(|e| HttpError::Tls(Box::new(e)))?;
+        bundle.log_client_config(config.fips());
         let connector = https(tcp.clone(), config, allow_http);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -113,6 +117,8 @@ impl TlsConnector {
                         https: connector,
                         failed: None,
                     }),
+                    #[cfg(test)]
+                    builds: std::sync::atomic::AtomicU64::new(0),
                 }),
             }),
         })
@@ -127,42 +133,64 @@ impl TlsConnector {
 }
 
 impl BundleSource {
-    /// The connector of the bundle's current generation, built on first use.
-    ///
-    /// If the config of a new generation cannot be built, new connections
-    /// keep the previous one; the failure is logged and counted on the bundle
-    /// once per generation, and the build is retried on each new connection
-    /// until it succeeds or a newer generation arrives. (The bundle checks
-    /// that a client config can be built before it publishes material, so
-    /// this takes a failure of client-specific hardening.)
+    /// The connector of the bundle's current generation, built once, on the
+    /// first connection that sees it.
     fn connector(&self) -> Https {
-        let material = self.bundle.current();
+        self.connector_for(&self.bundle.current())
+    }
+
+    /// [`Self::connector`] for a snapshot the caller took, which may be older
+    /// than the one in use by now: the generation in use never goes back.
+    ///
+    /// A generation whose config cannot be built keeps the previous one; the
+    /// failure is logged and counted on the bundle once, and that generation
+    /// is not built again: the next reload brings the next attempt. (The
+    /// bundle checks that a client config can be built before it publishes
+    /// material, so this takes a failure of client-specific hardening.) The
+    /// build runs outside the lock, which is held only to read and swap.
+    fn connector_for(&self, material: &TlsMaterial) -> Https {
         let generation = material.generation();
-        // Each field is replaced whole, so a poisoned lock still holds a
-        // usable connector.
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.generation != generation {
-            match bundle_config(&material, self.fallback_roots.as_ref(), self.min_version) {
-                Ok(config) => {
-                    current.https = https(self.tcp.clone(), config, self.allow_http);
-                    current.generation = generation;
-                    current.failed = None;
-                }
-                Err(err) if current.failed != Some(generation) => {
-                    current.failed = Some(generation);
-                    self.bundle.record_failure();
-                    tracing::error!(
-                        bundle = self.bundle.name(),
-                        generation,
-                        error = %err,
-                        "cannot build a TLS client config for the reloaded bundle; \
-                         new connections keep the previous material"
-                    );
-                }
-                Err(_) => {}
+        {
+            let current = self.lock_current();
+            if current.generation >= generation || current.failed == Some(generation) {
+                return current.https.clone();
+            }
+        }
+        #[cfg(test)]
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let built = bundle_config(material, self.fallback_roots.as_ref(), self.min_version);
+        let mut current = self.lock_current();
+        // Another connection may have settled this generation meanwhile;
+        // generations only grow.
+        if current.generation >= generation || current.failed == Some(generation) {
+            return current.https.clone();
+        }
+        match built {
+            Ok(config) => {
+                current.https = https(self.tcp.clone(), config, self.allow_http);
+                current.generation = generation;
+                current.failed = None;
+            }
+            Err(err) => {
+                current.failed = Some(generation);
+                self.bundle.record_failure();
+                tracing::error!(
+                    bundle = self.bundle.name(),
+                    generation,
+                    error = %err,
+                    "cannot build a TLS client config for the reloaded bundle; \
+                     new connections keep the previous material until the next reload"
+                );
             }
         }
         current.https.clone()
+    }
+
+    /// Each field is replaced whole, so a poisoned lock still holds a usable
+    /// connector.
+    fn lock_current(&self) -> std::sync::MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -280,3 +308,8 @@ pub fn stricter(a: TlsVersion, b: TlsMinVersion) -> TlsVersion {
         _ => TlsVersion::Tls12,
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "tls_connector_tests.rs"]
+mod tls_connector_tests;

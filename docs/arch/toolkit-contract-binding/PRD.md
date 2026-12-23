@@ -618,7 +618,7 @@ SDK crates with the `rest-client` feature disabled MUST NOT incur additional com
 - The service directory implementation is delivered by a separate workstream. This change defines only the interface trait.
 - Alignment with the gear/plugin declaration macros (PR #1380) and with consumer wiring ([ADR-0004](./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)) is required.
 - REST is the default transport for tenant-plane calls; gRPC is supported only as an explicit opt-in.
-- Native TLS, mesh integration and a secure deployment profile are proposed separately (ADR-0013) and are not on main.
+- Native TLS, mesh integration and the secure deployment profile are defined by [ADR-0013](../toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md), not by the contract binding.
 
 ### 7.2 Assumptions
 

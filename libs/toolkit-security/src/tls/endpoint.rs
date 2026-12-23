@@ -18,24 +18,30 @@ pub fn is_loopback_ip_literal(host: &str) -> bool {
     }
 }
 
-/// Whether plaintext to `endpoint` never leaves the host: a Unix domain socket
-/// (`unix:`), a Windows named pipe (`pipe:`, `npipe:`), or a URI whose host is
-/// a loopback IP literal (see [`is_loopback_ip_literal`]).
+/// Whether a client that dials `endpoint` in plaintext never leaves the host:
+/// a Unix domain socket (`unix:`), or a URI whose host is a loopback IP
+/// literal (see [`is_loopback_ip_literal`]).
 ///
 /// This is the client-side exemption of ADR-0013: such an endpoint may be
-/// dialled without TLS even when TLS is required between processes. Anything
-/// that cannot be parsed is not local.
+/// dialled without TLS even when TLS is required between processes. It accepts
+/// only what the clients really dial locally:
+///
+/// - `unix:` in lowercase, the one prefix `tonic::transport::Endpoint` opens
+///   as a socket. Any other spelling (`UNIX:`) is a plain URI to tonic, which
+///   dials its host over TCP.
+/// - Not a Windows named pipe (`pipe:`, `npipe:`). Only grpc-hub's listener
+///   knows those schemes; no client connects to a pipe, and tonic would dial
+///   `pipe://host:port` over TCP.
+///
+/// Anything that cannot be parsed is not local.
 #[must_use]
 pub fn is_local_endpoint(endpoint: &str) -> bool {
-    let Some((scheme, rest)) = endpoint.split_once(':') else {
-        return false;
-    };
-    if ["unix", "pipe", "npipe"]
-        .iter()
-        .any(|local| scheme.eq_ignore_ascii_case(local))
-    {
+    if endpoint.starts_with("unix:") {
         return true;
     }
+    let Some((_, rest)) = endpoint.split_once(':') else {
+        return false;
+    };
     let Some(rest) = rest.strip_prefix("//") else {
         return false;
     };
@@ -61,9 +67,9 @@ pub fn is_local_endpoint(endpoint: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The client-side exemption matrix of ADR-0013: loopback IP literals,
-    /// UDS and named pipes are local; host names, `localhost` included, and
-    /// other addresses are not.
+    /// The client-side exemption matrix of ADR-0013: loopback IP literals and
+    /// UDS are local; host names, `localhost` included, other addresses, and
+    /// every scheme that tonic would dial over TCP are not.
     #[test]
     fn local_endpoint_matrix() {
         let local = [
@@ -75,8 +81,6 @@ mod tests {
             "http://user:pw@127.0.0.1:1/",
             "unix:///var/run/gears.sock",
             "unix:/var/run/gears.sock",
-            r"pipe://\\.\pipe\gears",
-            r"npipe://\\.\pipe\gears",
         ];
         for endpoint in local {
             assert!(is_local_endpoint(endpoint), "{endpoint} must be local");
@@ -95,6 +99,19 @@ mod tests {
             "127.0.0.1:8080",
             "",
             "not a uri",
+            // tonic opens a socket for a lowercase `unix:` only and dials the
+            // host of these over TCP.
+            "UNIX://hub.example:50051",
+            "Unix://hub.example:50051",
+            "uNiX:/var/run/gears.sock",
+            " unix:///var/run/gears.sock",
+            "pipe://hub.example:50051",
+            "npipe://hub.example:50051",
+            "PIPE://hub.example:50051",
+            "NPipe://hub.example:50051",
+            // No client in the workspace connects to a named pipe.
+            r"pipe://\\.\pipe\gears",
+            r"npipe://\\.\pipe\gears",
         ];
         for endpoint in remote {
             assert!(!is_local_endpoint(endpoint), "{endpoint} must not be local");

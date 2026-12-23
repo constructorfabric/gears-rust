@@ -1080,7 +1080,8 @@ async fn serve_loop(
     };
 
     // A TLS listener whose accept loop died accepts nothing more: stop
-    // serving and fail, rather than look alive.
+    // serving and fail, rather than look alive. The rest of the process is
+    // told at once, not after the open connections ended.
     let listener_failure = match &listener {
         MainListener::Plain(_) => CancellationToken::new(),
         MainListener::Tls(listener) => listener.failure(),
@@ -1099,6 +1100,9 @@ async fn serve_loop(
             }
             // Drain step 1/2: flip readiness to 503 and start rejecting new work.
             guard.begin_drain();
+            if failure.is_cancelled() {
+                cancel.cancel();
+            }
             tracing::info!("OoP HTTP server draining (graceful shutdown)");
             // Drain step 3: wait for in-flight requests to complete.
             drain_in_flight(&guard, drain_timeout).await;
@@ -1113,10 +1117,27 @@ async fn serve_loop(
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(anyhow::Error::from),
-        MainListener::Tls(listener) => axum::serve(listener, TlsMakeService::new(router))
-            .with_graceful_shutdown(shutdown)
-            .await
-            .map_err(anyhow::Error::from),
+        MainListener::Tls(listener) => {
+            let serve =
+                axum::serve(listener, TlsMakeService::new(router)).with_graceful_shutdown(shutdown);
+            // axum waits for every open connection without a deadline. After
+            // a listener failure nothing outside ends that wait (liveness
+            // still passes), so an open stream must not hold the process.
+            let give_up = async {
+                listener_failure.cancelled().await;
+                tokio::time::sleep(drain_timeout + FAILED_LISTENER_CLOSE_GRACE).await;
+            };
+            tokio::select! {
+                result = serve.into_future() => result.map_err(anyhow::Error::from),
+                () = give_up => {
+                    tracing::warn!(
+                        "OoP TLS listener failed and connections are still open after the drain \
+                         timeout; stopping without them"
+                    );
+                    Ok(())
+                }
+            }
+        }
     };
 
     if let Some(handle) = sidecar {
@@ -1129,7 +1150,8 @@ async fn serve_loop(
     }
 
     if listener_failure.is_cancelled() {
-        // Shut the process down: the gear can no longer be reached.
+        // Shut the process down: the gear can no longer be reached. Already
+        // cancelled by the shutdown future, unless the server ended first.
         cancel.cancel();
         return Err(anyhow::anyhow!(
             "the OoP TLS listener stopped accepting connections"
@@ -1137,6 +1159,10 @@ async fn serve_loop(
     }
     result
 }
+
+/// How long, after the drain timeout, connections may take to close once the
+/// TLS listener has failed.
+const FAILED_LISTENER_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// The main listener: plaintext, or TLS (`oop_http.tls`).
 enum MainListener {
@@ -1267,7 +1293,8 @@ impl OopHttpServer {
                 listener,
                 Arc::clone(tls),
                 &TlsListenerOptions::new("oop_http")
-                    .with_handshake_timeout(options.handshake_timeout),
+                    .with_handshake_timeout(options.handshake_timeout)
+                    .with_advertised_host(advertised_host(&options.advertise_uri)),
             )?)
         } else {
             tracing::info!(
@@ -1616,6 +1643,12 @@ impl OopHttpServer {
 
         serve_result
     }
+}
+
+/// The host of `advertise_uri`.
+fn advertised_host(advertise_uri: &str) -> Option<String> {
+    let url = Url::parse(advertise_uri).ok()?;
+    url.host_str().map(str::to_owned)
 }
 
 /// Rewrite `advertise_uri` to use the actually bound port, but only if the

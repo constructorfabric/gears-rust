@@ -271,6 +271,11 @@ pub struct AuthNResolverApiRestResolvingClient {
 }
 
 impl AuthNResolverApiRestResolvingClient {
+    /// `Transport::new` requires TLS whatever the build and the TLS mode, so
+    /// `#[toolkit::consumes]` refuses a plaintext static endpoint at start-up
+    /// (`toolkit::discovery::ClientTlsDefault`).
+    pub const REQUIRES_TLS_BY_DEFAULT: bool = true;
+
     /// A client resolving `from_gear` through `resolver`, with
     /// [`AuthNClientOptions::default`], as `#[toolkit::consumes]` builds it.
     /// For an HTTP timeout above 30s the inbound load budget grows to the

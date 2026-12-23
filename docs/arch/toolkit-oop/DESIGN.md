@@ -47,7 +47,9 @@ application gears run out-of-process. The architecture is built on four pillars:
 
 4. **SecurityContext propagates across process boundaries** (tenant plane) by forwarding `Authorization: Bearer <jwt>`,
    which each hop **re-validates** via AuthN Resolver (cpt-cf-adr-two-plane-auth). Infra calls use a separate tenant-less platform-plane
-   identity (SA token first phase, mTLS+SPIFFE next). `x-secctx-bin` is not used over HTTP.
+   identity (SA token first phase, mTLS+SPIFFE next). `x-secctx-bin` is not used over HTTP. The channel between
+   processes is protected by native TLS/mTLS (named bundles, off by default) or by a declared service mesh
+   (cpt-cf-adr-encryption-between-processes).
 
 ### 1.2 Architecture Drivers
 
@@ -150,7 +152,9 @@ application gears run out-of-process. The architecture is built on four pillars:
 - [ ] `p1` - **ID**: `cpt-cf-principle-deploy-transparency`
 
 Gear code MUST be agnostic to the deployment profile. The framework (bootstrap, ClientHub wiring, gateway
-registration) handles all topology differences. Gear developers never import profile-specific code.
+registration) handles all topology differences. Gear developers never import profile-specific code. Encryption of
+the channel between processes follows the same rule: it is process configuration (`tls` bundles, `oop_http.tls`, or a
+declared mesh), never gear code (cpt-cf-adr-encryption-between-processes).
 
 **ADRs**: `cpt-cf-adr-deployment-profiles`
 
@@ -331,7 +335,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       [the hello worker configuration](../../../config/oop-hello.yaml) for the explicit loopback setting.
 - **Serve the main listener over TLS** when `oop_http.tls` is set (`bundle`, `client_auth: none | optional |
   required`; cpt-cf-adr-encryption-between-processes). The listener runs tokio-rustls on the process rustls provider,
-  each handshake in its own task under a 10 s timeout (at most 1024 at once), with the server config of the bundle's current generation, so a
+  each handshake in its own task under a 10 s timeout (at most 1024 at once, a quarter of them per peer address), with the server config of the bundle's current generation, so a
   rotated certificate reaches new connections while open ones keep theirs. The verified client chain is kept as the
   request extension `PeerCertificates` (not used for authorization). With TLS set:
     - the plaintext `probe_bind_addr` sidecar serves only `/healthz`, `/readyz` and `/health`;
@@ -660,6 +664,11 @@ Pipeline:
      a `toolkit-http::HttpClient` call with percent-encoded path/query, JSON body, retry-aware idempotency, SSE handling
      for `#[streaming]`, and `TransportError → CanonicalError` mapping via the canonical-errors bridge.
    - Constructor `Self::new(ClientConfig) -> Result<Self, HttpError>` (fallible — see ADR for FIPS/TLS rationale).
+   - TLS to the server is configured by the `tls` client key (`bundle` from `tls.bundles`; default `tls.client`),
+     not by gear code: a bundle with `ca` replaces the WebPKI roots, and its certificate and key are presented to a
+     server that asks for a client certificate. `require_tls` refuses an `http` endpoint. Under
+     `tls.between_processes: native` every inter-process client requires TLS and has a bundle with `ca`
+     (cpt-cf-adr-encryption-between-processes).
 
 3. **gRPC projection** (in `<gear>-sdk/src/grpc.rs`):
 
@@ -668,7 +677,9 @@ Pipeline:
    pub trait PaymentApiGrpc: PaymentApi { /* ... */ }
    ```
 
-   `#[grpc_contract]` emits binding IR plus `PaymentApiGrpcClient` (gated on `grpc-client`). The `.proto` file is
+   `#[grpc_contract]` emits binding IR plus `PaymentApiGrpcClient` (gated on `grpc-client`). The gRPC client and the
+   directory client connect to `https` endpoints through a hyper-rustls connector on the process rustls provider
+   (ALPN `h2`, no tonic TLS backend), with the same `tls` client key as the REST client. The `.proto` file is
    produced by `toolkit-contract-protogen` from the same `ContractIr` plus schemars-derived schemas; a TOML lockfile
    (`proto.lock.toml`) guarantees stable field numbers across regenerations.
 
@@ -776,8 +787,9 @@ contract it carries is defined by the two-plane model ([cpt-cf-adr-two-plane-aut
 
 Two credential providers are implemented, selected by `internal_auth` configuration
 (`toolkit_security::InternalAuthConfig`): `shared_secret` (one pre-shared token; dev and single-node) and `kube`
-(projected SA tokens, Profile 3). The Profile 2 bootstrap token minted by Flight Control and mTLS are not implemented
-yet. Profile 1 (Embedded) needs no credential (same process).
+(projected SA tokens, Profile 3). The Profile 2 bootstrap token minted by Flight Control and certificate-derived
+platform identity (mTLS + SPIFFE) are not implemented yet. Transport TLS/mTLS between processes is implemented
+separately, by cpt-cf-adr-encryption-between-processes: the platform token is kept under it. Profile 1 (Embedded) needs no credential (same process).
 
 ##### Design
 
@@ -944,7 +956,10 @@ the platform root) and belong on the tenant plane — they are *not* candidates 
 
 - Does NOT replace tenant-plane SecurityContext propagation (cpt-cf-adr-two-plane-auth) — those are complementary layers.
 - Does NOT manage k8s ServiceAccount creation (that's the Helm chart / operator's job).
-- Does NOT implement mTLS (P2 scope for multi-node Profile 2).
+- Does NOT derive an identity from a client certificate. Transport mTLS between processes is defined by
+  [cpt-cf-adr-encryption-between-processes](ADR/0013-cpt-cf-adr-encryption-between-processes.md); the verified peer
+  chain is kept as a request extension, and mapping it to `PlatformIdentity::Spiffe` stays with
+  [cpt-cf-adr-platform-plane-auth](ADR/0006-cpt-cf-adr-platform-plane-auth.md).
 
 ##### Related components (by ID)
 
@@ -1500,8 +1515,10 @@ Each plugin owns its storage schema. See
 ```
 
 - Flight Control runs selected core gears: gears in the system gear group and its application AuthN resolver/plugin. Core gears are all gears under `gears/system/`; only the `system` capability selects the early startup group.
-- OoP gears are separate processes on the same host (UDS) or remote hosts (TCP). Native TLS, mesh support and a
-  secure profile are proposed in ADR-0013 and are not on main.
+- OoP gears are separate processes on the same host (UDS, or TCP on loopback) or remote hosts (TCP). A child that
+  listens on a loopback address, a UDS or a named pipe is exempt from the encryption checks; a TCP hop between hosts
+  uses native TLS/mTLS (`tls.between_processes: native`) or a declared mesh, with certificates as files that the
+  operator places and renews in place (cpt-cf-adr-encryption-between-processes, `deploy/TLS_INSTALL.md`).
 - api-gateway reverse-proxies public OoP routes via `ToolKitGatewayProvider`.
 - DirectoryService tracks all gear endpoints.
 
@@ -1554,6 +1571,9 @@ spawns, as Kubernetes does for pods in Profile 3:
 ```
 
 - Each gear is an independent k8s Deployment + Service.
+- The hops between pods are protected by native TLS/mTLS (cert-manager issues a certificate per process; the charts
+  mount it and render the `tls` config) or by a declared mesh (`tls.between_processes: mesh`, the operator carries the
+  requirement-7 conditions). Kubelet probes use a plaintext probe listener, or the edge listener for Flight Control.
 - Public API ingress follows the edge mode (§ 3.10): **Mode A** keeps the built-in api-gateway (in the platform pod) as the edge; **Mode B** uses an external gateway (Kong, Tyk, Envoy).
 - k8s DNS provides service discovery; DirectoryService is optional for metadata.
 - The minimal Flight Control control-plane unit (service-discovery, grpc-hub, types-registry, api-gateway, optional authn-resolver) runs as the platform pod (see § Flight Control Composition). The AuthZ plane (authz-resolver + its trust-coupled chain tenant-resolver + resource-group, kept together in one unit) runs as its own pod and serves `/evaluate` via directory resolution. Higher-level platform services (account-management, credstore) run as their own pods; account-management remains trust-coupled to the AuthZ plane until `am.system` migrates to S2S credentials.
@@ -1586,6 +1606,7 @@ deploy/
         _hpa.tpl                      # Optional HorizontalPodAutoscaler
         _pdb.tpl                      # Optional PodDisruptionBudget
         _networkpolicy.tpl            # Optional NetworkPolicy
+        _tls.tpl                      # Optional TLS: cert-manager Certificate, Secret mount, `tls` config, probe port
         _serviceaccount.tpl           # Optional ServiceAccount
     toolkit-platform/                  # Umbrella chart (type: application)
       Chart.yaml                      # Dependencies: all unit charts (conditional)
@@ -1629,6 +1650,7 @@ conventions into reusable named templates.
 | Gear config      | `TOOLKIT_MODULE_CONFIG` from ConfigMap                                     | `gearConfig` (arbitrary map → JSON)             |
 | Directory endpoint | `TOOLKIT_DIRECTORY_ENDPOINT` env var                                       | `global.directoryEndpoint`                        |
 | Internal auth      | Projected SA token volume (audience: `toolkit-internal`) for Profile 3; gear config points `internal_auth.present.token_path` at it | `saToken.enabled`, `saToken.audience`, `saToken.mountPath`, `saToken.fileName` |
+| TLS between processes | Off by default; renders byte-identical output when off. When on: the Secret (an existing one, or a cert-manager `Certificate` for the operator's `issuerRef`) is mounted read-only at `/etc/gears/tls`, the `tls` bundles and `oop_http.tls` are merged into the config, `advertise_uri` becomes `https`, and the probes move to the plaintext probe port | `tls.*` (below) |
 | Resources          | requests/limits block                                                     | `resources.requests.*`, `resources.limits.*`      |
 | Labels             | `app.kubernetes.io/*` standard labels                                     | Automatic from chart metadata                     |
 | Image pull secrets | Global pull secrets for private registries                                | `global.imagePullSecrets`                         |
@@ -1738,6 +1760,41 @@ serviceAccount:
 ```
 
 Every parameter is documented with `# --` comment annotations (compatible with `helm-docs` for auto-generated README).
+
+##### TLS values
+
+Every chart built on `toolkit-common` carries the same `tls` block (off by default; the guide is
+[`deploy/TLS_INSTALL.md`](../../../deploy/TLS_INSTALL.md)):
+
+```yaml
+tls:
+  enabled: false           # mount the Secret, render tls.bundles and tls.client
+  listeners: true          # false: clients only, listeners stay plaintext (rollout step 1)
+  betweenProcesses: none   # none | native | mesh; `native` needs enabled, `mesh` forbids it
+  mesh: ""                 # declared mesh, required with `mesh`
+  secureProfile: false     # true renders tls.secure_profile: true, needs native or mesh; false renders nothing
+  clientAuth: required     # none | optional | required (listener client_auth)
+  secretName: ""           # existing Secret (tls.crt, tls.key, ca.crt); empty with certManager -> <fullname>-tls
+  certManager:
+    enabled: false         # create the Certificate; issuerRef.name has no default
+    issuerRef: { name: "", kind: Issuer, group: cert-manager.io }
+    duration: 168h         # short-lived: ADR-0013 adds no revocation list
+    renewBefore: 48h
+  probePort: 8081          # OoP charts: plaintext probe listener (oop_http.probe_bind_addr), required while TLS
+                           # is served; Flight Control must keep 0 (probes stay on the edge listener `http`)
+  listenerConfig: {}       # Flight Control only: the chart's own listener config (grpc-hub tls, reverse proxy
+                           # at https://127.0.0.1), merged only while the listeners serve TLS
+  config: {}               # operator overrides, merged last whenever `enabled` is true; refused under `mesh`
+```
+
+`dnsNames` come from the Service names (`<name>`, `.<ns>`, `.svc`, `.svc.<clusterDomain>`, and the `-internal` Service
+of Flight Control, also while `listeners: false`) plus `tls.extraDnsNames`; Flight Control adds the IP SAN `127.0.0.1`
+(`tls.loopbackIpSan`) for its reverse proxy's pod-local dial of grpc-hub. cert-manager Secret rotation reaches the process through the bundle
+reload (`reloadInterval`, default 30 s); no pod restart is involved. The Secret is mounted with mode `0440` and the pod gets `fsGroup: 1000` (`tls.fsGroup`). Each chart validates its `tls` block with a `values.schema.json`; `native` fails at render time for a plaintext non-loopback `directoryEndpoint`, `listeners: false`, or a disabled internal listener. After `tls.config` and `config.data` overrides, the rendered listeners are checked against the mode and the secure profile. `secureProfile` refuses `optional` client auth, needs `required` under `native`, and is a render error under `none`, where the runtime allows only local channels. It also renders `internal_routes_on_edge: false` for Flight Control and refuses an override to `true`. A `secure_profile` or `between_processes` override that contradicts the chart values is a render error, as are a missing or colliding probe port on a TLS OoP chart, an internal listener port that collides with another listener, an `internal_bind_addr` or `probe_bind_addr` override off the chart's port, a listener `tls` override while `listeners` is `false`, `certManager.enabled` without `enabled` or together with `secretName`, and a chart-made certificate without the IP SAN that the reverse proxy dials. CI covers these cases in `tools/scripts/helm-tls-render-tests.sh`. The Flight Control chart adds a separate
+`<name>-internal` Service (`<name>` cut to 54 characters) and container port for the internal listener (`tls.internalListener`: `internal_bind_addr`, `internal_tls`,
+`internal_advertise_uri` from that Service's DNS name) and keeps its probes on the edge listener; grpc-hub serves TLS
+and advertises the Service name. A worker's `directoryEndpoint` is switched to `https` by the operator as a separate
+step of the rollout.
 
 #### CI/CD Pipeline
 
@@ -2123,7 +2180,7 @@ routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Co
   `trusted_proxy_hops` is the edge's: on the internal listener the client address is the peer address.
 - **Edge.** Serves every route by default (`internal_routes_on_edge: true`), so workers with a static endpoint keep
   working during the rollout. The secure installation profile sets `internal_routes_on_edge: false`; the edge then
-  answers 404 for internal routes. The edge listener, its TLS and its `/healthz`/`/readyz` probes stay outside
+  answers 404 for internal routes, and its `/openapi.json` leaves them out. The edge listener, its TLS and its `/healthz`/`/readyz` probes stay outside
   ADR-0013 (ADR-0007).
 - **Internal listener.** Plaintext, or TLS from `internal_tls` (the shape of `oop_http.tls`) on the same TLS listener
   as `oop_http`, with the handshake audit event labelled `api_gateway_internal`. It is bound with the edge at the
@@ -2132,7 +2189,8 @@ routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Co
 - **Directory.** The REST providers linked into Flight Control are advertised at `internal_advertise_uri` (or the URI
   derived from the bound address, `https` with TLS) instead of the edge's `advertise_uri`. An unspecified
   `internal_bind_addr` without `internal_advertise_uri` is a start-up error.
-- **Checks.** `internal_advertise_uri` follows the `oop_http.advertise_uri` rules, and the listener-side `native` and
+- **Checks.** `internal_advertise_uri` follows the `oop_http.advertise_uri` rules (a loopback host needs
+  `internal_allow_loopback_advertise: true`, an unspecified one is always refused), and the listener-side `native` and
   `mesh` checks apply; under `native` a process that runs api-gateway without its internal listener is refused.
 
 ##### One directory per installation

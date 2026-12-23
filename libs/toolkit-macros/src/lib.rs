@@ -1384,6 +1384,19 @@ fn path_last_is(path: &syn::Path, want: &str) -> bool {
 /// Note: The actual trait implementation must be provided manually, as procedural
 /// macros cannot introspect trait methods from external gears at compile time.
 /// Each method should convert requests/responses using `.into()`.
+///
+/// # TLS between processes
+///
+/// The generated `connect` methods do not know the process TLS policy
+/// (`tls.between_processes`, `tls.secure_profile`; ADR-0013
+/// `cpt-cf-adr-encryption-between-processes`): they refuse `https` and dial
+/// any `http` endpoint in plaintext, also under `native`. Such a client is an
+/// independently constructed client in the sense of ADR-0013 "Secure
+/// installation profile", outside the guarantees given there. Between
+/// processes use a contract client (`#[toolkit::grpc_contract]` with
+/// `#[toolkit::consumes]`), or pass `from_channel` a channel built with the
+/// connector of `ClientTlsContext::process_grpc_connector`
+/// (`toolkit_contract::runtime::tls`).
 #[proc_macro_attribute]
 pub fn grpc_client(attr: TokenStream, item: TokenStream) -> TokenStream {
     let config = parse_macro_input!(attr as grpc_client::GrpcClientConfig);

@@ -1405,7 +1405,7 @@ e2e-oop: py-env
 # The TLS variant of e2e-oop: the same processes with config/oop-*-tls.yaml
 # (`tls.between_processes: native`, `client_auth: required` on every inter-process
 # listener, `tls.secure_profile` on). The conftest generates the test PKI into
-# target/oop-tls-pki; test_tls.py runs only here, test_lifecycle.py only in e2e-oop.
+# target/oop-tls-pki; test_tls.py runs only here, every other test in both variants.
 e2e-oop-tls: py-env
 	$(call print_target_banner)
 	cargo build -p cf-gears-flight-control --bin flight-control

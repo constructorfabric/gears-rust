@@ -185,6 +185,8 @@ Both AuthN REST clients require HTTPS by default. Requests carry bearer tokens o
 credentials, including `client_secret`. An HTTP endpoint fails at client construction, before
 any bytes are sent. For a directory client this happens when a call needs the endpoint.
 Readiness checks only that the directory returns an endpoint, so it can still pass.
+A static endpoint (`clients.consumes.<dep>.endpoint`) is known at start-up, so an HTTP one
+without `require_tls: false` stops the process when the consumer is wired.
 
 The OoP resolver serves HTTP. Use a TLS terminator with server certificate verification
 or a trusted mesh that authenticates both peers, encrypts traffic and blocks direct access

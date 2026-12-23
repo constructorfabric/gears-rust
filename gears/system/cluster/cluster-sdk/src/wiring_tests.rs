@@ -477,6 +477,115 @@ async fn host_directory_path_gates_readiness_until_cluster_registers() {
     assert_dials(&root, &listener).await;
 }
 
+/// What a gear saw of the cluster client before and after wiring.
+#[derive(Default)]
+struct Seen {
+    /// A client was available in `init`.
+    client_in_init: bool,
+    /// The first call of the facade resolved in `init` reported
+    /// `ProfileNotBound`.
+    facade_unbound: bool,
+    /// The client the gear's hub view holds after wiring.
+    client_after_wiring: Option<Arc<dyn ClusterClient>>,
+}
+
+/// Resolves a cluster facade in `init`, before the wiring phase, which the
+/// design forbids.
+struct ResolvesInInit {
+    seen: Arc<std::sync::Mutex<Seen>>,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Gear for ResolvesInInit {
+    async fn init(&self, ctx: &GearCtx) -> toolkit::Result<()> {
+        let hub = ctx.client_hub();
+        let client_in_init = crate::binding::process_client(&hub).is_some();
+        let cache = crate::ClusterCacheV1::resolver(&hub)
+            .profile(OrdersProfile)
+            .resolve()
+            .await?;
+        let facade_unbound = matches!(
+            cache.get("k").await,
+            Err(ClusterError::ProfileNotBound { .. })
+        );
+        let mut seen = self.seen.lock().expect("not poisoned");
+        seen.client_in_init = client_in_init;
+        seen.facade_unbound = facade_unbound;
+        Ok(())
+    }
+
+    async fn post_init(&self, ctx: &GearCtx) -> toolkit::Result<()> {
+        self.seen.lock().expect("not poisoned").client_after_wiring =
+            ctx.client_hub().try_get::<dyn ClusterClient>();
+        self.cancel.cancel();
+        Ok(())
+    }
+}
+
+/// A facade resolved before the host runtime wired cluster must not build a
+/// client of its own: it would know neither the process TLS settings nor the
+/// platform credential, and as the gear's own proxy it would hide the wired
+/// client. The facade is unbound instead, and after wiring the gear sees the
+/// process's client, built under `native`.
+#[tokio::test]
+async fn a_facade_resolved_before_wiring_builds_no_client_of_its_own() {
+    const HOST_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let fixture = TlsFixture::new();
+    let root = Arc::new(ClientHub::new());
+    let cancel = CancellationToken::new();
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let mut registry = RegistryBuilder::default();
+    registry.register_core_with_meta(
+        "event-broker",
+        &[],
+        Arc::new(ResolvesInInit {
+            seen: Arc::clone(&seen),
+            cancel: cancel.clone(),
+        }),
+    );
+    let host = HostRuntime::new(
+        registry
+            .build_topo_sorted()
+            .expect("fixture registry builds"),
+        Arc::new(ConfigByGear(json!({}))),
+        DbOptions::None,
+        Arc::clone(&root),
+        cancel,
+        "00000000-0000-0000-0000-000000000000"
+            .parse()
+            .expect("nil instance ID"),
+        None,
+    )
+    .with_client_tls(Some(
+        fixture
+            .context(BetweenProcesses::Native)
+            .with_secure_profile(true),
+    ));
+
+    temp_env::async_with_vars([(POD_NAMESPACE_ENV, Some(NS))], async {
+        tokio::time::timeout(HOST_LIFECYCLE_TIMEOUT, Box::pin(host.run_gear_phases()))
+            .await
+            .expect("the host lifecycle completes within the timeout")
+            .expect("the host lifecycle completes successfully");
+    })
+    .await;
+
+    let seen = seen.lock().expect("not poisoned");
+    assert!(!seen.client_in_init, "a client was built before wiring");
+    assert!(seen.facade_unbound, "the early facade must be unbound");
+    let wired = root
+        .get::<dyn ClusterClient>()
+        .expect("wiring registered the process's client");
+    assert!(
+        seen.client_after_wiring
+            .as_ref()
+            .is_some_and(|client| Arc::ptr_eq(client, &wired)),
+        "the gear must see the wired client, not one of its own"
+    );
+}
+
 /// The DNS fallback needs a Tokio reactor for lazy channel construction. It
 /// schedules descriptor prefetch on the current-thread runtime. The test
 /// checks the outcome and registration without yielding to the prefetch task.
@@ -831,8 +940,8 @@ fn the_derived_scheme_follows_the_effective_tls_policy() {
     let fixture = TlsFixture::new();
     // The shared default of an unset `require_tls` in `none`: `true` only on a
     // FIPS build. Read from the toolkit, not restated here.
-    let fips_default = fixture.context(BetweenProcesses::None).requirement(None)
-        != TlsRequirement::Optional;
+    let fips_default =
+        fixture.context(BetweenProcesses::None).requirement(None) != TlsRequirement::Optional;
     let cases = [
         // No process TLS settings (outside a host runtime) is mode `none`.
         (None, None, fips_default),
@@ -1221,6 +1330,89 @@ async fn the_registrations_own_tls_settings_are_applied_and_checked() {
     )
     .expect("no default bundle to resolve");
     wire_static(with_bundle(crate::tls_fixture::BUNDLE, context)).expect("the named bundle wires");
+    listener.assert_mtls_connection().await;
+}
+
+/// `tls.secure_profile` with mode `none`: only a local address may be dialled,
+/// whatever its scheme. A remote static address and the derived DNS address
+/// fail the wiring; a loopback IP literal wires.
+#[tokio::test]
+async fn the_secure_profile_with_mode_none_refuses_remote_addresses_at_wiring() {
+    let fixture = TlsFixture::new();
+    let strict = || {
+        plaintext().with_client_tls(Some(
+            fixture
+                .context(BetweenProcesses::None)
+                .with_secure_profile(true),
+        ))
+    };
+    let hub = ClientHub::default();
+    let refused = |resolver: Arc<dyn EndpointResolver>| {
+        let err = wire(&hub, resolver, strict()).expect_err("the profile refuses the address");
+        assert!(format!("{err:#}").contains("secure profile"), "{err:#}");
+        assert!(hub.try_get::<dyn ClusterClient>().is_none());
+    };
+    temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        for uri in [
+            "http://cluster.example:50051",
+            "https://cluster.example:50051",
+        ] {
+            refused(Arc::new(StaticEndpointResolver::new(uri)));
+        }
+    });
+    temp_env::with_var(POD_NAMESPACE_ENV, Some(NS), || refused(resolver()));
+
+    let (listener, uri) = listener().await;
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(&hub, Arc::new(StaticEndpointResolver::new(uri)), strict())
+            .expect("a loopback IP literal is local")
+    });
+    assert_eq!(outcome, RGRPC);
+    assert_dials(&hub, &listener).await;
+}
+
+/// The same rule for an address the directory returns: a host name fails the
+/// RPC that resolved it, and nothing is dialed.
+#[tokio::test]
+async fn the_secure_profile_with_mode_none_refuses_a_remote_directory_address() {
+    let fixture = TlsFixture::new();
+    let (listener, uri) = listener().await;
+    let hub = ClientHub::default();
+    let resolver = directory_with(&hub, uri.replace("127.0.0.1", "localhost"));
+    let tuning = plaintext().with_client_tls(Some(
+        fixture
+            .context(BetweenProcesses::None)
+            .with_secure_profile(true),
+    ));
+    let outcome = temp_env::with_var_unset(POD_NAMESPACE_ENV, || {
+        wire(&hub, resolver, tuning).expect("the directory path wires")
+    });
+    assert_eq!(outcome, RGRPC);
+    assert_call_refused(&hub, &listener, "secure profile").await;
+}
+
+/// Under `native` the profile also needs the cluster client to present a
+/// certificate: a bundle with only a `ca` fails the wiring, one with an
+/// identity completes mTLS.
+#[tokio::test]
+async fn the_secure_profile_under_native_needs_a_client_certificate() {
+    let fixture = TlsFixture::new();
+    let mut listener = fixture.mtls_listener().await;
+    let hub = ClientHub::default();
+    let wire_with = |context: ClientTlsContext| {
+        wire(
+            &hub,
+            Arc::new(StaticEndpointResolver::new(listener.uri())),
+            ClientTuning::default().with_client_tls(Some(context.with_secure_profile(true))),
+        )
+    };
+
+    let err = wire_with(fixture.context_without_identity(BetweenProcesses::Native))
+        .expect_err("the profile needs a client certificate");
+    assert!(format!("{err:#}").contains("secure profile"), "{err:#}");
+    assert!(hub.try_get::<dyn ClusterClient>().is_none());
+
+    wire_with(fixture.context(BetweenProcesses::Native)).expect("a bundle with an identity wires");
     listener.assert_mtls_connection().await;
 }
 

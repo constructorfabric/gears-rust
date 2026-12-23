@@ -63,6 +63,15 @@ pub struct ApiGatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_advertise_uri: Option<String>,
 
+    /// Allow the internal listener to be advertised at a loopback host
+    /// (`127.0.0.1`, `::1`, `localhost`), explicit or derived from a loopback
+    /// `internal_bind_addr`. Off by default: a process on another host would
+    /// dial its own loopback, so start-up fails. Set `true` only when every
+    /// process that resolves through the directory runs on this host. The
+    /// counterpart of `oop_http.allow_loopback_advertise`.
+    #[serde(default)]
+    pub internal_allow_loopback_advertise: bool,
+
     /// TLS of the internal listener, the same shape as `oop_http.tls`
     /// (`bundle` from `tls.bundles`, `client_auth: none | optional | required`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +307,7 @@ impl Default for ApiGatewayConfig {
             advertise_uri: None,
             internal_bind_addr: None,
             internal_advertise_uri: None,
+            internal_allow_loopback_advertise: false,
             internal_tls: None,
             internal_routes_on_edge: default_internal_routes_on_edge(),
             enable_docs: false,
@@ -750,6 +760,10 @@ impl ApiGatewayConfig {
             (
                 "internal_advertise_uri",
                 self.internal_advertise_uri.is_some(),
+            ),
+            (
+                "internal_allow_loopback_advertise: true",
+                self.internal_allow_loopback_advertise,
             ),
             ("internal_tls", self.internal_tls.is_some()),
             (

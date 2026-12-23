@@ -313,9 +313,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// response headers; not sent to the server as `grpc-timeout`), a connect
 /// timeout, and HTTP/2 keepalive so a dead peer is noticed while idle. The
 /// generated client adds [`DeadlineChannel`] and [`BoundedCall`] on top.
-/// An `https` endpoint connects over TLS ([`tls_connector`]); `http`, `unix:`
-/// and named-pipe endpoints use tonic's own connector. Needs no network to
-/// build.
+/// An `https` endpoint connects over TLS ([`tls_connector`]); `http` and
+/// `unix:` endpoints use tonic's own connector. Needs no network to build.
 ///
 /// # Errors
 /// [`TransportError::Network`] when [`check_tls`] refuses the endpoint, when
@@ -380,8 +379,8 @@ pub fn tls_connector(
 /// when TLS is required, so neither the bearer token nor the process-scoped
 /// platform credential is sent over cleartext h2c
 /// (`cpt-cf-adr-two-plane-auth`, ADR-0013). Under
-/// `tls.between_processes: native` a loopback IP literal, a UDS or a named
-/// pipe stays allowed, a host name (`localhost` included) does not. An
+/// `tls.between_processes: native` a loopback IP literal or a UDS
+/// stays allowed, a host name (`localhost` included) does not. An
 /// `https` endpoint is accepted: the channel connects over TLS. See
 /// [`ClientConfig::check_tls_scheme`] for the FIPS default and the plaintext
 /// opt-in warning.
@@ -536,8 +535,8 @@ mod tests {
     }
 
     /// Under `native` (`allow_local_plaintext`), plaintext is refused before
-    /// a channel exists, except to a loopback IP literal, a UDS or a named
-    /// pipe; `localhost` by name gets no exemption.
+    /// a channel exists, except to a loopback IP literal or a UDS;
+    /// `localhost` by name gets no exemption.
     #[test]
     fn native_refuses_plaintext_except_to_a_local_endpoint() {
         use crate::runtime::config::ClientConfig;
