@@ -311,6 +311,12 @@ async def test_two_worker_pods_split_each_tenants_requests_through_one_stored_gr
         assert idle == [
             ("heartbeat", {"kind": "heartbeat", "at": frame.get("at")}) for _, frame in idle
         ]
+        # The stream shows a user only the results they own. The broker's log shows all of them.
+        assert pod_platform.stored_event_counts("event-broker", tenant) == {
+            REQUESTED: 20,
+            READY: 20,
+            COMPLETED: 20,
+        }
 
 
 async def _members(broker: httpx.AsyncClient, token: str, count: int) -> list[dict]:

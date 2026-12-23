@@ -1329,7 +1329,7 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
 
-.PHONY: event-broker-expense-reports-build test-event-broker-expense-reports
+.PHONY: event-broker-expense-reports-build
 ## Build the expense-reports example's four binaries
 event-broker-expense-reports-build:
 	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
@@ -1338,12 +1338,6 @@ event-broker-expense-reports-build:
 		--bin flight-control --bin cf-gears-event-broker-server \
 		--bin expense-pdp-oop --bin reports-oop \
 		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn,reports/oidc-authn
-
-## Run the expense-reports example's Rust process tests
-test-event-broker-expense-reports: event-broker-expense-reports-build
-	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
-		-p event-broker-expense-reports-process-tests --features process-tests
 
 ## Run the expense-reports example's pytest process tests (no Docker)
 e2e-event-broker-expense-reports-processes: py-env event-broker-expense-reports-build
