@@ -126,6 +126,7 @@ gears:
 * If the event type is not available, the whole payload, `subject`, and `subject_label` are hidden, because the classes are not known.
 * The personal data in the common fields, for example the actor ID and the IP address, is fixed in the code of the Audit gear. No event type and no configuration can make it visible.
 * A gear uses two fields if only some values are personal. Settings Service chooses the field from the class of the setting when it sends the event. If the class of a setting changes later, old events stay as they are.
+* A new version of an event type can remove a class or make it weaker. This also shows the field in old events, so the Audit gear raises an alert.
 * Query Service needs the resolved schema of every event type and should cache it. It is larger than the traits.
 * Event types from `p1` have no classes, so their fields are public until their owners add classes. No data must be migrated.
 
@@ -137,6 +138,7 @@ gears:
 * A test reads a field with a misspelled class, and one with a misspelled keyword. Both fields are hidden.
 * A test reads a field with a class next to a `$ref`. The field is hidden.
 * A test reads an event of a service about a person. Without the permission, `subject`, `subject_home_tenant_id`, and the attributes of enrichments are hidden, and a search for `subject` finds nothing.
+* A test removes a class in a new version of an event type. An alert is raised.
 * A test hides a field without a class through the configuration, also in an old event and in a search. Another test sets `public` for a `pii` field, and the field stays hidden.
 
 ## Pros and Cons of the Options
@@ -312,7 +314,7 @@ It can help as a warning in tests, but not as the rule.
 | A keyword at a field, also over several levels of types | Works. The keyword is in the resolved schema |
 | The keyword is misspelled | GTS accepts the schema. `toolkit-data-classification` hides the field, see [Classes in the Event Type](#classes-in-the-event-type) |
 | The keyword is directly next to a `$ref` | Lost in the resolved schema. It stays if the `$ref` is inside `allOf` |
-| The keyword is removed, or `pii` becomes `public` | Compatible, so nothing reports it |
+| The keyword is removed, or `pii` becomes `public` | Compatible for GTS, so the Audit gear must report it |
 | The keyword starts with `x-gts-` | Rejected, because GTS reserves this prefix |
 | A policy object has an unknown class or names an unknown event type | Rejected |
 | A closed payload gets a personal field outside of `personal` | Rejected |

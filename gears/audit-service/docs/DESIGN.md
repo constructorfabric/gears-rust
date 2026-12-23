@@ -97,7 +97,7 @@ The `p1` items of this document are implemented. DECOMPOSITION.md shows what is 
 | `cpt-cf-audit-fr-access-control` | Query Service gets an access filter from AuthZ Resolver, and checks the results again |
 | `cpt-cf-audit-fr-barriers` | Query Service asks AuthZ Resolver with `barrier_mode: respect`. Only an explicit request uses `ignore`, and a policy must allow it (section 3.3) |
 | `cpt-cf-audit-fr-moved-tenant` | AuthZ Resolver uses the tree of today. The stored path shows the tree at the time of the action (section 3.1). The setting `payload_before_move` can hide the payload from a new parent (`p2`, section 3.3) |
-| `cpt-cf-audit-fr-deleted-tenant` | The parameter `deleted_tenant` with the separate permission `read_deleted_tenant` (section 3.3) |
+| `cpt-cf-audit-fr-deleted-tenant` | The parameter `deleted_tenant` with the separate permission `read_deleted_tenant` and the setting `allow_deleted_tenants` (section 3.3) |
 | `cpt-cf-audit-fr-former-parent` | Needs a second kind of access filter (`p3`, section 3.3) |
 | `cpt-cf-audit-fr-outside-actor` | Query Service hides fields in the answer. The settings `inside_scope` and `outside_actor_visibility` say for whom and which ones (section 3.3) |
 | `cpt-cf-audit-fr-audit-access` | Query Service records its own audit events with the Audit SDK (section 3.3, Events about access to audit data) |
@@ -447,8 +447,9 @@ pub new_personal_value: Option<String>,
 - **A mark must not be directly next to a `$ref`**, because it gets lost when the schema is resolved. The `$ref` must be inside `allOf`. The Rust functions do this. For a schema that is written by hand, Query Service also checks every schema of the event type as its author wrote it, and a field with a mark next to a `$ref` counts as `secret`.
 - If a vendor forgot a mark, the operator can set the class in the configuration of the Audit gear, for an event type and a field. This also works for `subject` and `subject_label`. It can only make a field stricter.
 - Query Service hides `pii` from a reader without the permission `read_personal_data`, and `secret` from everybody. The stored event stays complete, so a mark that is added later also works for old events.
+- A mark that is removed later shows the field in old events too. The gear therefore saves the last known classes of each event type and raises an alert if a new version removes a class or makes it weaker.
 - If only some values of a payload field are personal data, the gear uses two fields, for example `new_value` and `new_personal_value`. The other one is `null`.
-- If the event type cannot be read, the whole payload, `subject`, and `subject_label` are hidden. If `subject` is hidden for any reason, `subject_home_tenant_id` is hidden too.
+- If the event type cannot be read, the whole payload, `subject`, and `subject_label` are hidden. If `subject` is hidden for any reason, `subject_home_tenant_id` and the attributes of enrichments are hidden too. This is true for every reader, also with `read_personal_data`.
 - Tags are never hidden, so a gear must not put personal data into them, also not the ID of a user. This rule is `p1`.
 
 #### Tenant Tree at the Time of the Action
@@ -943,7 +944,7 @@ Both event lists use platform cursor pages. The default page has 50 items, and t
 |-----------|--------|------------|--------------|
 | Search and get events | Auditor | `read` on `gts.cf.core.audit.record.v1~` | Affected tenants that AuthZ Resolver allows |
 | See personal data: people in the common fields, and marked payload fields (`p2`) | Auditor | `read_personal_data` on `gts.cf.core.audit.record.v1~`, together with `read` | Affected tenants that AuthZ Resolver allows |
-| Read events of a deleted tenant | Administrator of the root tenant | `read_deleted_tenant` on `gts.cf.core.audit.record.v1~`, together with `read` | One tenant that no longer exists |
+| Read events of a deleted tenant | Administrator of the root tenant | `read_deleted_tenant` on `gts.cf.core.audit.record.v1~`, together with `read`. The operator must also set `allow_deleted_tenants` | One tenant that no longer exists |
 | List capabilities | Auditor | `read` on `gts.cf.core.audit.record.v1~` | No tenant data in the answer |
 | Delete selected events (`p2`) | Platform operator | `delete` on `gts.cf.core.audit.record.v1~` | Tenants that AuthZ Resolver allows |
 | Publish original events | Service identity of the gear | `produce` and `produce_ignore_barrier` on its event types | Tenants that the gear can write to, also behind barriers |
@@ -965,6 +966,7 @@ A self-managed tenant creates a barrier between itself and its parents. The [ten
 - Query Service sends `barrier_mode: respect` to AuthZ Resolver. The access filter then contains no tenant behind a barrier.
 - The parameter `barrier_mode=ignore` of both searches and of the read of one event asks for events behind barriers too. AuthZ Resolver must allow this with a policy. If it does not, the answer is `permission_denied`, and not a smaller result.
 - The barriers of today decide, not the barriers at the time of the action. If a tenant becomes self-managed, its parent loses the old events too. If the tenant becomes managed again, the parent can read all its events, also from the self-managed time.
+- Account Management audits this change, not the Audit gear. It should record one event for the tenant and one for its parent, because the parent can lose access to the first one.
 - The audit event about the read contains the used `barrier_mode`. The tenants behind the barrier get an event too (see Events about access to audit data).
 - A barrier works only from above. A self-managed tenant sees its own events and the events of the tenants below it, up to the next barrier. This includes actions of its parents in these tenants.
 
@@ -972,12 +974,13 @@ A self-managed tenant creates a barrier between itself and its parents. The [ten
 
 Account Management removes a deleted tenant from the tree, by default after 90 days. AuthZ Resolver then no longer knows this tenant, so no access filter contains it. The events stay in the storage until the end of the retention period. The parameter `deleted_tenant=<tenant ID>` of both searches and of the read of one event gives access to them:
 
-1. The home tenant of the caller must be the root tenant, and AuthZ Resolver must allow `read_deleted_tenant`. The request to AuthZ Resolver contains the ID of the removed tenant as `owner_tenant_id`, so a policy can depend on it. If not, the answer is `permission_denied`.
+1. The operator has set `allow_deleted_tenants` to `true`, the home tenant of the caller is the root tenant, and AuthZ Resolver allows `read_deleted_tenant`. The request to AuthZ Resolver contains the ID of the removed tenant as `owner_tenant_id`, so a policy can depend on it. If not, the answer is `permission_denied`.
 2. Query Service asks Tenant Resolver for the tenant. If the tenant still exists, the answer is `invalid_argument`, because the normal rules apply to it. If Tenant Resolver is not available, the answer is `service_unavailable`.
 3. The access filter then contains exactly this one tenant.
 
 - Before the removal, a soft-deleted tenant is still in the tree, and the normal rules apply.
 - The barrier of a self-managed tenant is gone together with the tenant. The operator must give this permission with care.
+- `allow_deleted_tenants` is `false` by default, because not every plugin of AuthZ Resolver has a policy for each action. `tr-authz-plugin` allows every action, so every user of the root tenant could read these events.
 - The administrator must know the ID of the removed tenant. The Audit gear has no list of removed tenants.
 
 **Own actions of a former parent (`p3`)**
@@ -1569,6 +1572,7 @@ Main settings:
 | `outside_actor_visibility`: `full`, `organization`, or `hidden` (section 3.3) | `organization` |
 | `inside_scope`: `path` or `self_managed` (section 3.3) | `path` |
 | `outside_organization_name`: `true` or `false` (section 3.3) | `false` |
+| `allow_deleted_tenants`: `true` or `false` (section 3.3) | `false` |
 | `payload_before_move` (`p2`): `visible` or `hidden` (section 3.3) | `visible` |
 | `person_deletion` (`p2`): `enabled` or `disabled` (section 3.3) | `disabled` |
 | Partitions for each topic (Event Broker setting) | 32 |
@@ -1634,7 +1638,7 @@ The operator must get an alert when the oldest waiting event is older than 24 ho
 - Audit events contain personal data, such as user IDs and IP addresses. Logs and metrics of the Audit gear contain only event and tenant IDs, reason codes, names of gears and types, and counts.
 - The Audit gear stores the payload as it is. It checks the declared type, but it does not search for secrets or remove them. The sending gear is responsible for the content. The SDK only refuses the secret types of the platform: `SecretString` does not implement `Serialize`, so a payload with such a field does not compile. A gear can still go around this on purpose, for example with `expose()` or `serialize_option_exposed`. A direct POST request has no such check.
 - In `p1`, every reader with the permission `read` sees the personal data in the events of the tenants that this reader may read. Only the rule for actors from outside hides something.
-- With `p2`, a gear marks the payload fields with personal data in its event type (section 3.1). The Audit gear does not search for it. The marks protect only the answers of the REST API, not the raw topic and not the database.
+- With `p2`, a gear marks the payload fields with personal data in its event type (section 3.1). The Audit gear does not search for it. The marks protect only the answers of the REST API. Access to the raw topic, the database, or a backup is therefore access to personal data, and the operator must give it with the same care.
 - `user_agent` comes from the client and can contain anything. API clients must show it as plain text. Every answer has `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`, because it has personal data for one reader.
 - During an update, a newer gear can send a field that this version of the Audit gear does not know. The event is stored completely. The field is not shown, and its name is in `hidden_fields`, because nobody can tell yet who may see it.
 - The SDK protects against mistakes, not against a malicious gear. Everyone who has permission to publish could create a false actor, also with a direct POST request. The Audit gear cannot detect this. Only trusted services get this permission, never end users.

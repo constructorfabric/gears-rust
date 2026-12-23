@@ -52,11 +52,11 @@ Chosen option: "Tree of today for access, stored tree for people", because acces
 
 * Every event stores the complete path from the root tenant to the affected tenant. The Audit SDK reads it across barriers.
 * A gear that creates a tenant gives the path itself.
-* An actor is inside if its tenant is on the path between the reader and the affected tenant. An actor from another branch below the reader is outside. This shows less than a rule with the whole subtree, and it is close to the rule of Settings Service.
+* An actor is inside if its tenant is on the path between the reader and the affected tenant. An actor from another branch below the reader is outside, except for a reader from the root tenant. This shows less than a rule with the whole subtree, and it is close to the rule of Settings Service.
 * After a move, the Audit gear and Settings Service can give different answers about a person, because Settings Service uses the tree of today.
-* The stored path also shows which events are from before a move. The operator can therefore hide their payload from a new parent (`p2`). By default, it is visible.
+* The stored path also shows which events are from before a move. The operator can therefore hide their payload, object name, and attributes of enrichments from a new parent (`p2`). By default, they are visible.
 * The path contains no information about barriers. The event therefore also stores the nearest self-managed tenant of the actor and of the affected tenant. With `inside_scope=self_managed`, people below the same self-managed tenant are inside for each other.
-* After a tenant is removed from the tree, no access filter contains it. An administrator of the root tenant can then read its events with a separate permission, one tenant at a time.
+* After a tenant is removed from the tree, no access filter contains it. An administrator of the root tenant can then read its events with a separate permission, one tenant at a time. The operator must allow this in the settings.
 * This is also true for a tenant that was self-managed. The operator must give the permission with care.
 * A reader who crosses a barrier leaves an event in the tenant behind it.
 
@@ -64,7 +64,7 @@ Chosen option: "Tree of today for access, stored tree for people", because acces
 
 * A test checks that the path of a self-managed tenant starts at the root tenant.
 * A test moves a tenant and checks that the new parent can read the old events, the former one cannot, and the new parent does not see the former actors.
-* A test removes a tenant and checks that only the separate permission gives access.
+* A test removes a tenant and checks that access needs both the setting and the separate permission.
 * A test checks that an actor from another branch below the reader is hidden.
 
 ## Pros and Cons of the Options

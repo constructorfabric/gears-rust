@@ -290,6 +290,7 @@ A reader **MUST** see personal data only with a separate permission, also for pe
 - A mark with a typing error **MUST** hide the field, if the system can still recognize it as a mark. A keyword that looks like one of another vendor is not a mark.
 - A mark that gets lost when the schema is resolved **MUST** hide the field too.
 - Data that an enricher added **MUST** be hidden if it can describe a hidden person: the actor, the person on whose behalf it works, or the object.
+- If a new version of an event type removes a mark or makes it weaker, the operator **MUST** get an alert.
 - The operator **MUST** be able to mark a payload field, the object ID, or the object name of an event type in the configuration, because a vendor can forget a mark. This **MUST** only make a field stricter, never visible.
 - The answer **MUST** say which fields are hidden, and a reader **MUST NOT** be able to find a hidden value with a search.
 - If the system cannot read the event type, it **MUST** hide the whole payload and the ID and name of the object.
@@ -665,7 +666,7 @@ The audit event about such a read (`cpt-cf-audit-fr-audit-access`) **MUST** say 
 
 If a tenant gets another parent, its events **MUST** stay with the tenant. Administrators of the tenant and of its new parents can read all its events, also from the time before the move. Administrators of the former parents can no longer read them. The rules for self-managed tenants (`cpt-cf-audit-fr-barriers`) and for actors from outside (`cpt-cf-audit-fr-outside-actor`) still apply, so by default a new parent does not see who acted for the former one.
 
-The operator **MUST** be able to hide the payload and the object name of events from before the move from administrators of a new parent, because it can contain information about the work of the former parent. By default, it is visible.
+The operator **MUST** be able to hide the payload, the object name, and the data of enrichers in events from before the move from administrators of a new parent, because they can contain information about the work of the former parent. By default, they are visible.
 
 - **Rationale**: The history belongs to the customer, and a new provider needs it to investigate old problems. Account Management does not support this move in its first version.
 - **Actors**: `cpt-cf-audit-actor-auditor`
@@ -674,7 +675,7 @@ The operator **MUST** be able to hide the payload and the object name of events 
 
 - [x] `p1` - **ID**: `cpt-cf-audit-fr-deleted-tenant`
 
-The events of a deleted tenant **MUST** stay stored until the retention period ends. After the tenant is removed from the tenant tree, only an administrator of the root tenant with a separate permission **MUST** be able to read them. The administrator **MUST** ask for this tenant explicitly.
+The events of a deleted tenant **MUST** stay stored until the retention period ends. After the tenant is removed from the tenant tree, only an administrator of the root tenant with a separate permission **MUST** be able to read them. The administrator **MUST** ask for this tenant explicitly. The operator **MUST** first switch this on for the installation. It is off by default.
 
 This also includes a tenant that was self-managed, because its barrier no longer exists.
 
@@ -736,6 +737,7 @@ The system **MUST** record an audit event with the old and the new value when on
 
 - the retention period, also the one of a single tenant (`p2`)
 - who is from outside, how much a reader sees about this actor, and if the name of the organization is shown
+- if the events of deleted tenants can be read
 - if a new parent sees the payload of events from before a move (`p2`)
 - if all events about one person can be deleted (`p2`)
 - the active storage plugin
@@ -938,10 +940,11 @@ A search for the actions of one user across many tenants **MUST** be fast.
 - [ ] A search without a time range finds an event from the beginning of the retention period.
 - [ ] A gear records an event about a self-managed tenant. The event is stored, and its place in the tenant tree starts at the root tenant.
 - [ ] A gear has no permission to send its events. An alert is raised, and the events of other types are stored. After the permission is given, the missing events are stored too.
-- [ ] A tenant is removed from the tenant tree. An administrator of the root tenant with the separate permission can read its events, and nobody else can.
+- [ ] A tenant is removed from the tenant tree. If the operator allows it, an administrator of the root tenant with the separate permission can read its events. Nobody else can, and nobody at all without the switch.
 - [ ] `p2`: A payload field is marked as personal data. A reader without the separate permission sees that this field and the actor ID are hidden, and cannot find their values. The kind and the tenant of the actor stay visible.
 - [ ] `p2`: The class of a payload field has a typing error. The field is hidden.
 - [ ] `p2`: A service gives a role to a person, and the event type marks the object ID. A reader without the permission for personal data does not see the ID of this person or the data of enrichers, and cannot find the ID with a filter.
+- [ ] `p2`: A new version of an event type no longer marks a field. The operator gets an alert.
 - [ ] `p2`: A gear forgot to mark a field. The operator sets the class in the configuration, and the field is also hidden in old events.
 - [ ] `p2`: A service works on behalf of a person. A reader without the permission for personal data sees the ID of the service, but not the ID of the person or the IP address.
 - [ ] An event larger than 60 KiB is rejected with a clear error, and the business change is not saved.
@@ -988,19 +991,20 @@ A search for the actions of one user across many tenants **MUST** be fast.
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | Client IP address, user agent, and client ID are empty until the platform tasks are done | Auditors do not see where an action came from | Plan the tasks before many gears start to use audit |
-| A gear sends a secret by mistake | The secret can be read until the event is deleted | The sending gear is responsible for its payload (see [Out of Scope](#42-out-of-scope)). The operator can delete the event (`cpt-cf-audit-fr-delete-events`, `p2`) |
+| A gear sends a secret by mistake | The secret can be read until the event is deleted | The sending gear is responsible for its payload (see [Out of Scope](#42-out-of-scope)). Replace the secret at once. The operator can delete the event only with `p2` (`cpt-cf-audit-fr-delete-events`) |
 | Before `p2`, nothing protects personal data inside a tenant | Every reader with the permission to read events sees names, IP addresses, and complete payloads | The operator gives this permission only to people who may see personal data |
 | A gear forgets to mark personal data (`p2`) | Every auditor of the tenant can read it | The operator sets the class in the configuration, or a later version of the schema adds it. Both also work for old events |
 | A gear has events above 60 KiB | The change is rejected, or the gear cannot record it | The error names the size and the limit, and a metric counts these events for each gear. Large payloads are in the [Future Scope](#43-future-scope) |
 | Too many different tags are created | Search becomes slow and tags lose meaning | Limits in `cpt-cf-audit-fr-tags`; each enricher documents its tags |
 | Tags from enrichers appear later than the event | A search by tag can miss a very new event | Document this behavior in the API; limit the delay with `cpt-cf-audit-nfr-freshness` |
 | A self-managed tenant becomes managed again | Its parent can then read all its events, also from the time when the tenant was self-managed. The customer may not expect this | The operator documents this for its customers |
-| A tenant gets a new parent | The new parent can read all its old events. The customer or the former parent may not expect this | The operator documents this for its customers, and can hide the payload (`cpt-cf-audit-fr-moved-tenant`, `p2`) |
+| A tenant gets a new parent | The new parent can read all its old events. The customer or the former parent may not expect this | The operator documents this for its customers, and can hide the payload, the object name, and the data of enrichers (`cpt-cf-audit-fr-moved-tenant`, `p2`) |
 | An enricher adds a wrong tag | An auditor gets a wrong impression | Show who added each tag; the operator allows only trusted enrichers |
 | Seven years of events need a lot of space. At the full load from `cpt-cf-audit-nfr-throughput` all the time, this is about 450 TB of events, without enrichments and indexes | High storage cost, slow search | The operator can set a shorter period or choose a storage plugin for large volumes |
 | The retention period is shortened by mistake | Evidence is deleted | The system waits 7 days and raises an alert (`cpt-cf-audit-fr-retention`) |
 | A search over many years reads too much data | Other searches become slow | Each search request has a time limit and continues on the next page (see DESIGN.md) |
-| A program that sends with a direct POST request fills in a wrong actor | An auditor gets a wrong impression | Only trusted services get the permission to send; use the SDK in Rust gears |
+| A service with the permission to send fills in a wrong actor | An auditor gets a wrong impression, and the Audit gear cannot detect it | Only trusted services get the permission to send; use the SDK in Rust gears |
+| Before `p2`, somebody with write access to the audit database removes events | Nobody notices it | The operator limits this access and logs it outside of the database. With `p2`, a check finds the change (`cpt-cf-audit-fr-tamper-evidence`) |
 | The delivery client of a vendor loses or changes events | The audit trail of this application is incomplete | Shared tests that every delivery client must pass. The outbox and the retries stay in the SDK |
 | The storage is too slow | New events appear late in search | Backlog metrics and alerts |
 
