@@ -65,11 +65,19 @@ pub enum ExecutionMode {
     Worker(QueueConfig),
 }
 
-/// Connection and routing of the PostgreSQL work queue.
+/// Connection and routing of the work queue.
 ///
-/// Queues live in the shared `apalis` schema of the database named by the DSN, so
-/// every queue name must be unique among all engines that use that database. Name
-/// queues after the embedding gear, for example `orders-durable`.
+/// The DSN scheme selects the queue backend.
+///
+/// - `postgres:` or `postgresql:`. Queues live in the shared `apalis` schema of the
+///   database named by the DSN, so every queue name must be unique among all
+///   engines that use that database. Name queues after the embedding gear, for
+///   example `orders-durable`.
+/// - `sqlite:`. The queue is a SQLite file for a single-process deployment. The
+///   file must be the queue's own: the journal's file and in-memory databases are
+///   rejected by [`Engine::prepare`]. Only one process may run an engine on it,
+///   because SQLite has neither `SKIP LOCKED` nor `LISTEN/NOTIFY`; several engines
+///   on one journal need PostgreSQL.
 #[derive(Clone)]
 pub struct QueueConfig {
     dsn: SecretString,
@@ -82,7 +90,7 @@ impl QueueConfig {
     /// Concurrency of the default queue unless [`Self::concurrency`] changes it.
     pub const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
-    /// Queue at the PostgreSQL `dsn` whose default queue is `queue`, used for
+    /// Queue at the PostgreSQL or SQLite `dsn` whose default queue is `queue`, used for
     /// definitions without a [route](Self::route).
     #[must_use]
     pub fn new(dsn: SecretString, queue: impl Into<String>) -> Self {

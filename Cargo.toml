@@ -373,6 +373,8 @@ apalis-core = "=1.0.0"
 # Keep SQLx runtime/TLS settings in the workspace. The adapter's default
 # tokio-comp feature enables rustls/ring alongside our aws-lc-rs provider.
 apalis-postgres = { version = "=1.0.0", default-features = false, features = ["migrate"] }
+# Same rule as apalis-postgres: no `tokio-comp`, which enables sqlx/tls-rustls (ring).
+apalis-sqlite = { version = "=1.0.0", default-features = false, features = ["migrate", "json"] }
 # libs
 toolkit = { package = "cf-gears-toolkit", version = "0.16.1", path = "libs/toolkit" }
 toolkit-http = { package = "cf-gears-toolkit-http", version = "0.9.4", path = "libs/toolkit-http" }

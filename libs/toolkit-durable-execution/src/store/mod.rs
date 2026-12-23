@@ -18,6 +18,11 @@ mod start_key;
 #[path = "../../tests/integration/process_tests.rs"]
 mod process_tests;
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "../../tests/unit/sqlite_queue_tests.rs"]
+mod sqlite_queue_tests;
+
 mod activity;
 mod attempt;
 mod epoch;

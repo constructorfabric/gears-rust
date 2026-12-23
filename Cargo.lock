@@ -215,6 +215,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "apalis-sqlite"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a499ee33ec9efc2b44486ed8775b972f0446455307d96edc7ac602e50a71de21"
+dependencies = [
+ "apalis-codec",
+ "apalis-core",
+ "futures",
+ "log",
+ "pin-project",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "ulid",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5122,6 +5140,7 @@ dependencies = [
  "apalis",
  "apalis-core",
  "apalis-postgres",
+ "apalis-sqlite",
  "async-trait",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -5140,6 +5159,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "temp-env",
+ "tempfile",
  "testcontainers",
  "testcontainers-modules",
  "thiserror 2.0.21",
@@ -8843,9 +8863,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.29"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logos"
