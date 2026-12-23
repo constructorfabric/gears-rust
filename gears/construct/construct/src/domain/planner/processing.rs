@@ -36,10 +36,10 @@ const PLANNED_TYPES: [&str; 3] = [
 /// person saw, not what they said, so neither takes a value away.
 pub(super) const ADDING_TYPES: [&str; 2] = [SCREEN_TEXT_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE];
 
-/// The chat message role of the subject's own messages.
 /// How long before the end of the budget the planner stops, for the checks and the admission of what it made.
 const CHECKS_MARGIN: Duration = Duration::from_secs(4);
 
+/// The chat message role of the subject's own messages.
 const USER_ROLE: &str = "user";
 
 /// Reads a subject's profile and its version from graph storage.
