@@ -711,7 +711,7 @@ The system **MUST** always show that an actor is from outside. The operator **MU
 - only the organization (tenant) of the actor, but not the person. This is the default
 - nothing more
 
-A reader **MUST NOT** be able to find a hidden value with a search. If the hidden person is also the object of the action, the object ID **MUST** be hidden too. An administrator of the tenant of the actor **MUST** be able to see the actor, if this administrator can read the event (with `p2` also its personal data).
+A reader **MUST NOT** be able to find a hidden value with a search. If the hidden person is also the object of the action, the ID and the name of the object **MUST** be hidden too. An administrator of the tenant of the actor **MUST** be able to see the actor, if this administrator can read the event (with `p2` also its personal data).
 
 - **Rationale**: Customers must know that somebody from outside changed their tenant, and whom to ask. The names and IP addresses of people in a parent tenant are personal data. Vendors have different rules and contracts, so one fixed behavior is not enough.
 - **Actors**: `cpt-cf-audit-actor-auditor`, `cpt-cf-audit-actor-platform-operator`

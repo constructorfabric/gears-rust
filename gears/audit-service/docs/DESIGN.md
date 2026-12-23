@@ -1049,7 +1049,7 @@ Then the setting `outside_actor_visibility` decides what the reader sees of an o
 - The field `outside` of the result lists who is from outside: `actor`, `on_behalf_of`, or both.
 - `subject_tenant_path` always starts at the home tenant of the reader. If this tenant is not in the path, only the affected tenant is shown. So a reader never sees the tree above the own tenant.
 - Attributes of enrichments are hidden because they can describe the person, for example the location of the IP address.
-- A person can do something with the own account, for example change a role. Then `subject` is the same ID as `actor.id` or `on_behalf_of.id`. If this ID is hidden, `subject` and `subject_home_tenant_id` are hidden too. Upper and lower case and the hyphens of the UUID make no difference.
+- A person can do something with the own account, for example change a role. Then `subject` is the same ID as `actor.id` or `on_behalf_of.id`. If this ID is hidden, `subject`, `subject_label`, and `subject_home_tenant_id` are hidden too. For a person, `subject_label` should be `null`, but a gear can put the name there by mistake. Upper and lower case and the hyphens of the UUID make no difference.
 - A gear must not put the identity of the actor into the payload or the tags, because they stay visible.
 - To learn who it was, the reader gives the audit event ID to the other organization. An administrator there sees the actor in the same event, but only if this administrator can still read the events of the affected tenant. If not, the other organization must find the person in its own records.
 
