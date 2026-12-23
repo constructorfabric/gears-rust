@@ -41,6 +41,7 @@ from .conftest import (
 from .test_consumer_stream import _live_heartbeat, _stream_instant
 from .test_consumer_subscriptions import _created_subscription_id, _subscription_created_at
 from .test_flows import _resumed_multipart
+from .topology import UNKNOWN_TOKEN
 
 TOKEN_PRINCIPAL_A_IN_TB = "eb-e2e-principal-a-in-tb"
 _OTHER_TENANT = "00000000-0000-0000-0000-000000000003"
@@ -86,7 +87,7 @@ async def test_missing_bearer_token_returns_401(api):
 
 async def test_invalid_bearer_token_returns_401(api):
     """scenario: auth/1.02-negative-invalid-bearer-token.md"""
-    async with api("this-is-not-a-valid-jwt") as client:
+    async with api(UNKNOWN_TOKEN) as client:
         resp = await client.get(
             "/topics",
             headers={"traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"},

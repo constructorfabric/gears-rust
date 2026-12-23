@@ -137,8 +137,8 @@ async def test_chained_mode_sequence_advances(api):
 async def test_a_resend_at_the_chain_head_is_a_duplicate_whatever_its_id(api):
     """scenario: producer/flows/1.04-positive-chain-head-retry-dedup.md
 
-    A retry with a new event ID at the current chain head leaves the cursor
-    and storage unchanged. The next link still appends.
+    A retry at the current chain head, with the same event ID or a new one,
+    leaves the cursor and storage unchanged. The next link still appends.
     """
     first = _owner_event("e2e10400-0000-0000-0000-000000000001")
     retry = {**first, "id": "e2e10400-0000-0000-0000-000000000002"}
@@ -161,7 +161,7 @@ async def test_a_resend_at_the_chain_head_is_a_duplicate_whatever_its_id(api):
         }
 
         for event, previous, sequence, status in (
-            (first, 0, 1, 202), (retry, 0, 1, 200), (following, 1, 2, 202),
+            (first, 0, 1, 202), (first, 0, 1, 200), (retry, 0, 1, 200), (following, 1, 2, 202),
         ):
             published = await client.post("/events", json={
                 **event,

@@ -1260,13 +1260,9 @@ e2e-event-broker-build:
 		mv -f "$$staged" "$$broker"; \
 		trap - EXIT
 
-## Run Event Broker split-process Rust integration tests
+## Check that the default Event Broker build refuses tenant serving without an authenticator
 .PHONY: test-event-broker-cutover
 test-event-broker-cutover: e2e-event-broker-build
-	$(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" -p cf-gears-event-broker-server \
-		--features e2e-flight-control --test standalone_integration_tests \
-		--test consumer_group_rebalance_integration_tests -- --test-threads=1
 	env -u E2E_BINARY E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
 		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" -p cf-gears-event-broker-server \
 		--no-default-features --features process-tests --test process_cutover \

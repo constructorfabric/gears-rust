@@ -25,6 +25,8 @@ _DEMO_ENTITIES = Path(__file__).with_name("fixtures") / "demo_entities.json"
 _BASE_SCHEMAS = _ROOT / "gears/system/event-broker/docs/schemas"
 
 OWNER_TOKEN = "eb-e2e-principal-a"
+# No static token of the Flight Control configuration has this value.
+UNKNOWN_TOKEN = "this-is-not-a-valid-jwt"
 OWNER_SUBJECT = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 OWNER_TENANT = "00000000-0000-0000-0000-000000000002"
 
@@ -289,7 +291,12 @@ class FlightControlBrokerEnv:
         self._health_path = health_path
         self._refusal = refusal
         self._workload = secrets.token_hex(32)
-        self._secrets = (self._workload,)
+        core = json.loads(_CORE_CONFIG.read_text(encoding="utf-8"))
+        self._secrets = (
+            self._workload,
+            UNKNOWN_TOKEN,
+            *(entry["token"] for entry in core["gears"]["static-authn-plugin"]["config"]["tokens"]),
+        )
         self._broker: _Child | None = None
         self._core: _Child | None = None
         self._attempt = 0
@@ -332,9 +339,6 @@ class FlightControlBrokerEnv:
             gears[name]["config"]["internal_auth"] = self._auth()
         gears["api-gateway"]["config"]["bind_addr"] = "127.0.0.1:0"
         gears["grpc-hub"]["config"]["listen_addr"] = "127.0.0.1:0"
-        self._secrets += tuple(
-            entry["token"] for entry in gears["static-authn-plugin"]["config"]["tokens"]
-        )
         if self._narrowing_policy:
             gears["authz-resolver"]["config"]["vendor"] = "e2e"
             grants = gears["eb-test-policy"]["config"]["grants"]
@@ -652,6 +656,28 @@ class FlightControlBrokerEnv:
                         error.add_note(self.redact(log)[-2000:])
             raise
 
+    def _check_no_credential_was_logged(self) -> None:
+        """Fail naming each file and its line numbers, never the text of a line."""
+        workload, *tokens = (secret.encode() for secret in self._secrets)
+        credentials = {"workload secret": [workload], "bearer token": tokens}
+        leaks = []
+        for home in (self.broker_home, self.core_home):
+            # A rotated log has a timestamp after its `.log` suffix.
+            for path in sorted([*home.glob("*.log"), *home.glob("logs/*")]):
+                content = path.read_bytes()
+                for name, values in credentials.items():
+                    if not any(value in content for value in values):
+                        continue
+                    numbers = [
+                        number
+                        for number, line in enumerate(content.splitlines(), 1)
+                        if any(value in line for value in values)
+                    ]
+                    file = path.relative_to(self.root).as_posix()
+                    leaks.append(f"{file}: {name} at lines {numbers}")
+        if leaks:
+            raise RuntimeError(f"credentials in process logs: {'; '.join(leaks)}")
+
     def __exit__(self, exc_type, error, traceback):
-        children = (child for child in (self._broker, self._core) if child is not None)
-        _release((child.stop for child in children), error, self.redact)
+        stops = [child.stop for child in (self._broker, self._core) if child is not None]
+        _release([*stops, self._check_no_credential_was_logged], error, self.redact)
