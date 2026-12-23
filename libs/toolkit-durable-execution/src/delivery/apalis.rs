@@ -196,12 +196,14 @@ impl Queue {
             "durable SQLite queue requires its own database file"
         );
 
-        // A pool wait must not outlast the lock wait: a worker that only
-        // waited for a connection would otherwise look like a healthy one
-        // to the restart limit.
+        // A pool wait must stay well below the restart limit's healthy-run
+        // threshold: a worker that only waited for a connection would
+        // otherwise look like a healthy one. It also bounds the first
+        // connection, which opens the file and switches it to WAL, so it is
+        // a fixed value and does not follow a shorter lock wait.
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(4)
-            .acquire_timeout(busy_timeout)
+            .acquire_timeout(SQLITE_BUSY_TIMEOUT)
             .connect_with(
                 options
                     .journal_mode(SqliteJournalMode::Wal)
