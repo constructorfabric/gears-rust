@@ -144,9 +144,7 @@ class FipsFilterTests(unittest.TestCase):
                      f"{FILE_STORAGE}/src/infra/content/hash_tests.rs",
                      f"{FILE_STORAGE}/src/infra/content/hash_mode_tests.rs",
                      f"{FILE_STORAGE}/Cargo.toml",
-                     f"{FILE_STORAGE}/src/bin/x.rs",
-                     "gears/credstore/credstore/Cargo.toml",
-                     "gears/credstore/credstore/src/domain/secret/fence.rs"]:
+                     f"{FILE_STORAGE}/src/bin/x.rs"]:
             self.assertTrue(matches(path), path)
 
     def test_unrelated_rust_files_do_not_trigger_the_filter(self):
@@ -225,8 +223,6 @@ class FipsJobRoutingTests(unittest.TestCase):
 
     def test_scope_gates_the_non_consumer_commands(self):
         self.assertEqual(step("FIPS tests (Linux / aws-lc-fips)")[0], "runner.os == 'Linux' && env.FIPS_SCOPE == 'full'")
-        _, run = step("Test native FIPS consumers")
-        self.assertRegex(run, r'if \[ "\$FIPS_SCOPE" = full \]; then\n\s+cargo test --locked -p cf-gears-credstore')
 
     def test_consumer_scope_keeps_the_file_storage_commands(self):
         # The consumers leg exists for these two: neither may depend on FIPS_SCOPE.

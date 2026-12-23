@@ -433,9 +433,8 @@ mod type_default {
         assert_eq!(stored.to_lowercase(), V1_GENERIC.replace('-', ""));
     }
 
-    // The PostgreSQL `DROP DEFAULT` path is covered by the PostgreSQL
-    // migration test added in plan step 2 (`gears/credstore/plan.md`);
-    // this one pins the `SQLite` rebuild.
+    // The PostgreSQL `DROP DEFAULT` path is covered by
+    // `tests/pg_migrations_test.rs`; this one pins the `SQLite` rebuild.
     #[tokio::test]
     async fn m0002_drops_the_default() {
         let db = migrated_db().await;

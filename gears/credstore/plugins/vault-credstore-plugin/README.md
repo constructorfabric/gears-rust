@@ -197,9 +197,8 @@ writes versions the gear cannot read.
 
 ## Trying it locally
 
-The plugin is not wired into the example server yet: v2 is connected to the
-server at the switch (step S1 of `gears/credstore/plan.md`). Until then its
-behaviour is checked by the integration tests (see [Tests](#tests) and
+The example server links the plugin with the `vault-credstore` cargo feature.
+Its behaviour is checked by the integration tests (see [Tests](#tests) and
 [docs/TESTING.md](docs/TESTING.md)), which start their own Vault or `OpenBao`
 dev server in Docker.
 
