@@ -7,6 +7,11 @@
 //!   under different scopes (e.g. selected by GTS instance ID).
 //! - Remote proxies wired by `#[toolkit::consumes]` belong to the consuming gear: each gear
 //!   reads the hub through its own view ([`ClientHub::for_gear`]) and gets its own proxy.
+//! - A provider whose clients go over a configured transport still calls its own
+//!   implementation: one registration carries both ([`ClientHub::register_with_local`]).
+//! - [`ClientHub::bind`] returns a client that finds its provider on each call, so a
+//!   consumer can keep it before the provider exists (see [`crate::binding`]). Every other
+//!   lookup, `len()` and `is_empty()` ignore these handles.
 //!
 //! Implementation details:
 //! - Key = type name. We use `type_name::<T>()`, which works for `T = dyn Trait`.
@@ -15,10 +20,23 @@
 //!
 //! Notes:
 //! - Re-registering overwrites the previous value atomically; existing Arcs held by consumers remain valid.
-//! - For testing, just register a mock under the same trait type.
+//! - For testing, just register a mock under the same trait type. For a consumer that calls
+//!   `bind`, install the handle first ([`ClientHub::install_binding`]).
 
 use parking_lot::RwLock;
-use std::{any::Any, collections::HashMap, fmt, sync::Arc};
+use std::{
+    any::{Any, TypeId, type_name},
+    collections::{HashMap, hash_map::Entry},
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use tokio::sync::watch;
+use toolkit_contract::contract::LazyContract;
+
+use crate::binding::{BindingPlan, BindingTarget, Installer, LazyBinding};
 
 /// Stable type key for trait objects — uses fully-qualified `type_name::<T>()`.
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -114,33 +132,250 @@ pub enum ClientHubError {
 
 type Boxed = Box<dyn Any + Send + Sync>;
 
+/// A local or scoped registration and the gear whose view made it (`None` for
+/// the process-wide hub). One entry, so all of it is replaced together.
+struct Registration {
+    owner: Option<Arc<str>>,
+    client: Boxed,
+    own: OwnClient,
+}
+
+/// What the registering gear itself gets.
+enum OwnClient {
+    /// The same client as every other view.
+    Same,
+    /// Its implementation; the others use a transport client.
+    Local(Boxed),
+    /// Its implementation could not be built. It does not get the transport
+    /// client instead: that would call this process over the network.
+    Unavailable,
+}
+
+impl OwnClient {
+    fn new<T>(local: anyhow::Result<Arc<T>>) -> Self
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        match local {
+            Ok(local) => Self::Local(Box::new(local)),
+            Err(error) => {
+                tracing::warn!(
+                    contract = type_name::<T>(),
+                    %error,
+                    "the provider's local client could not be built: its own calls of the \
+                     contract are unavailable, other gears use the configured transport"
+                );
+                Self::Unavailable
+            }
+        }
+    }
+}
+
+impl Registration {
+    /// The client for a view owned by `caller`.
+    fn client_for(&self, caller: Option<&str>) -> Option<&Boxed> {
+        if caller.is_some() && self.owner.as_deref() == caller {
+            match &self.own {
+                OwnClient::Same => {}
+                OwnClient::Local(local) => return Some(local),
+                OwnClient::Unavailable => return None,
+            }
+        }
+        Some(&self.client)
+    }
+}
+
 /// Internal map type for the client hub.
-type ClientMap = HashMap<TypeKey, Boxed>;
+type ClientMap = HashMap<TypeKey, Registration>;
 
 /// Internal map type for the scoped client hub.
-type ScopedClientMap = HashMap<ScopedKey, Boxed>;
+type ScopedClientMap = HashMap<ScopedKey, Registration>;
 
-/// Key of a consumer-wiring proxy: the contract type and the gear that owns
-/// the proxy. `owner = None` is a process-wide proxy.
+/// Key of what belongs to one consumer: the contract, the consuming gear
+/// (`None` for the process-wide hub) and an optional scope. Keys the remote
+/// proxies and the binding handles.
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
-struct ProxyKey {
-    type_key: TypeKey,
-    owner: Option<Arc<str>>,
+pub(crate) struct BindingKey {
+    contract: TypeId,
+    consumer: Option<Arc<str>>,
+    scope: Option<ClientScope>,
+}
+
+impl BindingKey {
+    fn of<T: ?Sized + 'static>(consumer: Option<Arc<str>>, scope: Option<ClientScope>) -> Self {
+        Self {
+            contract: TypeId::of::<T>(),
+            consumer,
+            scope,
+        }
+    }
+
+    pub(crate) fn consumer(&self) -> Option<&str> {
+        self.consumer.as_deref()
+    }
+}
+
+/// The handles [`ClientHub::bind`] returned.
+#[derive(Default)]
+struct Handles {
+    /// Set when these handles are retired. Shared with each of them.
+    retired: Arc<AtomicBool>,
+    entries: HashMap<BindingKey, Handle>,
+}
+
+struct Handle {
+    target: BindingTarget,
+    client: Boxed,
+}
+
+/// How far the runtime is, for a first bind.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    /// Nothing planned yet: before application `init`, or no runtime.
+    #[default]
+    Unplanned,
+    /// Application `init`: a target may still be missing.
+    Init,
+    Running,
+    Stopped,
+}
+
+#[derive(Default)]
+struct Plans {
+    phase: Phase,
+    /// By consumer gear and contract. Plans of one contract from different
+    /// providers are kept, to refuse the bind.
+    entries: HashMap<(&'static str, TypeId), Vec<BindingPlan>>,
+    /// First binds made during `init`; the runtime checks their targets.
+    bound: Vec<BoundInInit>,
+}
+
+#[derive(Clone)]
+struct BoundInInit {
+    key: BindingKey,
+    plan: BindingPlan,
+    target: BindingTarget,
+    has_target: fn(&Storage, &BindingKey, BindingTarget) -> bool,
+}
+
+/// When the runtime checks the targets bound during application `init`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingCheck {
+    /// After `init`: what gears register themselves.
+    Registered,
+    /// After consumer wiring: the unscoped proxies it creates.
+    Wired,
+}
+
+/// A binding made during `init` without a target.
+pub(crate) struct MissingTarget {
+    /// The gear at fault.
+    pub(crate) gear: &'static str,
+    pub(crate) detail: String,
 }
 
 /// Registrations shared by every view of one hub.
 #[derive(Default)]
-struct Storage {
+pub(crate) struct Storage {
     map: RwLock<ClientMap>,
     scoped_map: RwLock<ScopedClientMap>,
     /// Discovery-resolving proxies registered by consumer wiring, kept apart
     /// from `map` so a proxy is never mistaken for an in-process impl.
     ///
-    /// Keyed by owner because each consumer wires the contract with its own
+    /// Keyed by consumer because each consumer wires the contract with its own
     /// `clients.consumes.<dep>` settings (endpoint, timeout, retry, TLS). One
     /// proxy per contract would hand every consumer the settings of whichever
     /// wired first.
-    proxies: RwLock<HashMap<ProxyKey, Boxed>>,
+    proxies: RwLock<HashMap<BindingKey, Boxed>>,
+    handles: RwLock<Handles>,
+    plans: RwLock<Plans>,
+    /// Bumped under the write lock of `map`, `scoped_map` or `proxies` on each
+    /// change, so a target read under a read lock is current while the
+    /// revision read with it is.
+    revision: Arc<AtomicU64>,
+    /// Signalled after each bump. Dropping the storage ends every wait.
+    changes: watch::Sender<()>,
+}
+
+impl Storage {
+    /// Change one of the client maps, then invalidate the cached targets and
+    /// wake the waiting calls. What `change` takes out is returned: a client
+    /// may run any drop code, so it must not be dropped under the lock.
+    fn update<M, R>(&self, map: &RwLock<M>, change: impl FnOnce(&mut M) -> R) -> R {
+        let out = {
+            let mut map = map.write();
+            let out = change(&mut map);
+            self.revision.fetch_add(1, Ordering::Release);
+            out
+        };
+        self.changes.send_replace(());
+        out
+    }
+
+    pub(crate) fn revision(&self) -> &Arc<AtomicU64> {
+        &self.revision
+    }
+
+    /// Sees every later change, and an error once the storage is dropped.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    /// `target` of the binding `key`, with the revision it was read at.
+    ///
+    /// A local target is only what that gear registered through its own view,
+    /// in the binding's scope if it has one. An own proxy is only the one under
+    /// exactly `key`.
+    pub(crate) fn target<T>(&self, key: &BindingKey, target: BindingTarget) -> (u64, Option<Arc<T>>)
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let cast = |client: &Boxed| client.downcast_ref::<Arc<T>>().cloned();
+        let from = |entry: &Registration, gear: &str| {
+            if entry.owner.as_deref() != Some(gear) {
+                return None;
+            }
+            entry.client_for(key.consumer()).and_then(cast)
+        };
+        let type_key = TypeKey::of::<T>();
+        match (target, &key.scope) {
+            (BindingTarget::Local(gear), None) => {
+                let map = self.map.read();
+                let revision = self.revision.load(Ordering::Acquire);
+                (revision, map.get(&type_key).and_then(|e| from(e, gear)))
+            }
+            (BindingTarget::Local(gear), Some(scope)) => {
+                let scoped = ScopedKey {
+                    type_key,
+                    scope: scope.clone(),
+                };
+                let map = self.scoped_map.read();
+                let revision = self.revision.load(Ordering::Acquire);
+                (revision, map.get(&scoped).and_then(|e| from(e, gear)))
+            }
+            (BindingTarget::OwnProxy, _) => {
+                let proxies = self.proxies.read();
+                let revision = self.revision.load(Ordering::Acquire);
+                (revision, proxies.get(key).and_then(cast))
+            }
+        }
+    }
+
+    fn has_target<T>(&self, key: &BindingKey, target: BindingTarget) -> bool
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.target::<T>(key, target).1.is_some()
+    }
+
+    fn handle<T>(&self, key: &BindingKey) -> Option<Arc<T>>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let handles = self.handles.read();
+        let handle = handles.entries.get(key)?;
+        handle.client.downcast_ref::<Arc<T>>().cloned()
+    }
 }
 
 /// Type-safe registry of clients keyed by interface type.
@@ -148,7 +383,7 @@ struct Storage {
 /// A hub is shared storage plus an optional owner gear. [`Self::for_gear`]
 /// returns a view of the same storage owned by a gear; `GearCtx::client_hub`
 /// hands each gear its own view. Plain and scoped registrations are shared by
-/// all views. Remote proxies registered through a view belong to its owner.
+/// all views. Remote proxies and bindings made through a view belong to its owner.
 #[derive(Default)]
 pub struct ClientHub {
     storage: Arc<Storage>,
@@ -181,11 +416,9 @@ impl ClientHub {
         self.owner.as_deref()
     }
 
-    fn proxy_key<T: ?Sized + 'static>(&self) -> ProxyKey {
-        ProxyKey {
-            type_key: TypeKey::of::<T>(),
-            owner: self.owner.clone(),
-        }
+    /// This view's key of `T`, in `scope` if one is given.
+    fn key<T: ?Sized + 'static>(&self, scope: Option<ClientScope>) -> BindingKey {
+        BindingKey::of::<T>(self.owner.clone(), scope)
     }
 
     /// Local impl first, then this owner's proxy, then the process-wide proxy.
@@ -202,20 +435,21 @@ impl ClientHub {
                     type_key: type_key.clone(),
                 })
         };
-        if let Some(boxed) = self.storage.map.read().get(&type_key) {
-            return downcast(boxed);
+        if let Some(entry) = self.storage.map.read().get(&type_key) {
+            // No proxy stands in for a local client that failed.
+            return match entry.client_for(self.owner()) {
+                Some(boxed) => downcast(boxed),
+                None => Err(ClientHubError::NotFound { type_key }),
+            };
         }
         let proxies = self.storage.proxies.read();
-        let mut key = ProxyKey {
-            type_key: type_key.clone(),
-            owner: self.owner.clone(),
-        };
-        if key.owner.is_some()
+        let mut key = self.key::<T>(None);
+        if key.consumer.is_some()
             && let Some(boxed) = proxies.get(&key)
         {
             return downcast(boxed);
         }
-        key.owner = None;
+        key.consumer = None;
         match proxies.get(&key) {
             Some(boxed) => downcast(boxed),
             None => Err(ClientHubError::NotFound { type_key }),
@@ -233,8 +467,39 @@ impl ClientHub {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        let mut w = self.storage.map.write();
-        w.insert(TypeKey::of::<T>(), Box::new(client));
+        self.insert::<T>(client, OwnClient::Same);
+    }
+
+    /// Register one provider whose other consumers go over a transport:
+    /// `client` for every other view, `local` for this view's gear.
+    ///
+    /// Both belong to one registration, so they are replaced and removed
+    /// together, and once another view registers `T` this gear uses that
+    /// client too. If `local` is an error, the gear's own lookups find nothing
+    /// and its bindings stay pending; they do not fall back to `client` or to a
+    /// proxy. `#[toolkit::provides]` calls this when the config selects a
+    /// transport.
+    pub fn register_with_local<T>(&self, client: Arc<T>, local: anyhow::Result<Arc<T>>)
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.insert::<T>(client, OwnClient::new(local));
+    }
+
+    fn insert<T>(&self, client: Arc<T>, own: OwnClient)
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let entry = Registration {
+            owner: self.owner.clone(),
+            client: Box::new(client),
+            own,
+        };
+        let key = TypeKey::of::<T>();
+        drop(
+            self.storage
+                .update(&self.storage.map, |map| map.insert(key, entry)),
+        );
     }
 
     /// Register a scoped client under the interface type `T`.
@@ -245,18 +510,46 @@ impl ClientHub {
     where
         T: ?Sized + Send + Sync + 'static,
     {
+        self.insert_scoped::<T>(scope, client, OwnClient::Same);
+    }
+
+    /// [`Self::register_with_local`] for one scope: this view's gear calls
+    /// `local` in exactly `scope`, every other view calls `client`.
+    pub fn register_scoped_with_local<T>(
+        &self,
+        scope: ClientScope,
+        client: Arc<T>,
+        local: anyhow::Result<Arc<T>>,
+    ) where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.insert_scoped::<T>(scope, client, OwnClient::new(local));
+    }
+
+    fn insert_scoped<T>(&self, scope: ClientScope, client: Arc<T>, own: OwnClient)
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
         let key = ScopedKey {
             type_key: TypeKey::of::<T>(),
             scope,
         };
-        let mut w = self.storage.scoped_map.write();
-        w.insert(key, Box::new(client));
+        let entry = Registration {
+            owner: self.owner.clone(),
+            client: Box::new(client),
+            own,
+        };
+        drop(
+            self.storage
+                .update(&self.storage.scoped_map, |map| map.insert(key, entry)),
+        );
     }
 
     /// Fetch a client by interface type `T`.
     ///
     /// Returns, in order: a local registration, this view's remote proxy, a
-    /// process-wide remote proxy.
+    /// process-wide remote proxy. The gear that made the registration gets its
+    /// own implementation ([`Self::register_with_local`]).
     ///
     /// # Errors
     /// Returns `ClientHubError::NotFound` if no client is registered for the type.
@@ -290,8 +583,68 @@ impl ClientHub {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        let key = self.proxy_key::<T>();
-        self.storage.proxies.write().insert(key, Box::new(client));
+        self.insert_proxy::<T>(None, client);
+    }
+
+    fn insert_proxy<T>(&self, scope: Option<ClientScope>, client: Arc<T>)
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let key = self.key::<T>(scope);
+        let client: Boxed = Box::new(client);
+        drop(
+            self.storage
+                .update(&self.storage.proxies, |map| map.insert(key, client)),
+        );
+    }
+
+    /// Register this gear's own remote client of `T` in `scope`, for example
+    /// one for an explicit endpoint. Replaces an earlier one.
+    ///
+    /// Only this gear's [`Self::bind_scoped`] in `scope` uses it. Register it
+    /// before that bind: it then takes the place of an in-process provider.
+    ///
+    /// # Errors
+    /// Through the process-wide hub, or when this gear already bound `T` in
+    /// `scope` to an in-process provider.
+    pub fn register_scoped_remote_proxy<T>(
+        &self,
+        scope: ClientScope,
+        client: Arc<T>,
+    ) -> anyhow::Result<()>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let owner = self.consumer::<T>()?;
+        let key = self.key::<T>(Some(scope.clone()));
+        let bound = self
+            .storage
+            .handles
+            .read()
+            .entries
+            .get(&key)
+            .map(|handle| handle.target);
+        if let Some(target @ BindingTarget::Local(_)) = bound {
+            anyhow::bail!(
+                "gear '{owner}' already bound `{}` in scope '{}' to {target}: register the \
+                 remote client before `bind_scoped`",
+                type_name::<T>(),
+                scope.as_str(),
+            );
+        }
+        self.insert_proxy::<T>(Some(scope), client);
+        Ok(())
+    }
+
+    /// This view's gear, which a binding belongs to.
+    fn consumer<T: ?Sized>(&self) -> anyhow::Result<&Arc<str>> {
+        self.owner.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the process-wide hub has no bindings: bind `{}` through the consuming gear's \
+                 view (`GearCtx::client_hub`)",
+                type_name::<T>()
+            )
+        })
     }
 
     /// Try to fetch a client by interface type `T`, ignoring remote proxies.
@@ -308,8 +661,29 @@ impl ClientHub {
         T: ?Sized + Send + Sync + 'static,
     {
         let r = self.storage.map.read();
-        let boxed = r.get(&TypeKey::of::<T>())?;
+        let boxed = r.get(&TypeKey::of::<T>())?.client_for(self.owner())?;
         boxed.downcast_ref::<Arc<T>>().cloned()
+    }
+
+    /// Fails when this view's gear provides `T` over a transport and its local
+    /// client could not be built. Consumer wiring of a gear that consumes its
+    /// own contract asks this first: a proxy would call the gear itself.
+    #[doc(hidden)]
+    pub fn check_own_client<T>(&self) -> anyhow::Result<()>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let map = self.storage.map.read();
+        let failed = map
+            .get(&TypeKey::of::<T>())
+            .is_some_and(|entry| entry.client_for(self.owner()).is_none());
+        anyhow::ensure!(
+            !failed,
+            "gear '{}' consumes its own `{}`, whose local client could not be built",
+            self.owner().unwrap_or_default(),
+            type_name::<T>()
+        );
+        Ok(())
     }
 
     /// Whether this view already holds a remote proxy for interface type `T`:
@@ -325,9 +699,261 @@ impl ClientHub {
         self.storage
             .proxies
             .read()
-            .contains_key(&self.proxy_key::<T>())
+            .contains_key(&self.key::<T>(None))
     }
-    /// Fetch a scoped client by interface type `T` and scope.
+
+    /// This gear's lazy client of `T`: a stable handle that looks its provider
+    /// up on every call, so it can be stored before the provider exists.
+    ///
+    /// ```ignore
+    /// let billing = ctx.client_hub().bind::<dyn BillingApi>()?;
+    /// ```
+    ///
+    /// The gear must consume the contract with `#[toolkit::consumes]`. The
+    /// handle has one target for good, planned from the declarations: the named
+    /// provider gear when it runs in this process, else this gear's own remote
+    /// proxy ([`crate::binding`]). A call without its target fails with
+    /// `BINDING_PENDING`; within
+    /// [`with_binding_deadline`](crate::binding::with_binding_deadline) an
+    /// `async` call waits.
+    ///
+    /// # Errors
+    /// When the binding was refused (the error says why), or on a first bind
+    /// after application `init` while the target is missing.
+    pub fn bind<T>(&self) -> anyhow::Result<Arc<T>>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.bind_in::<T>(None)
+    }
+
+    /// [`Self::bind`] in exactly `scope`: the provider gear's registration in
+    /// that scope, or the client this gear registered with
+    /// [`Self::register_scoped_remote_proxy`]. Another scope or an unscoped
+    /// client is never used.
+    ///
+    /// # Errors
+    /// As [`Self::bind`]. For a provider in another process register the
+    /// scoped remote proxy during `init`: consumer wiring creates only
+    /// unscoped ones.
+    pub fn bind_scoped<T>(&self, scope: &ClientScope) -> anyhow::Result<Arc<T>>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.bind_in::<T>(Some(scope.clone()))
+    }
+
+    fn bind_in<T>(&self, scope: Option<ClientScope>) -> anyhow::Result<Arc<T>>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        self.consumer::<T>()?;
+        let key = self.key::<T>(scope);
+        if let Some(handle) = self.storage.handle::<T>(&key) {
+            return Ok(handle);
+        }
+        let (target, install) = self.claim_plan::<T>(&key)?;
+        install(self, key.scope.clone(), target)?;
+        self.storage.handle::<T>(&key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the binding of `{}` was retired while it was made",
+                type_name::<T>()
+            )
+        })
+    }
+
+    /// The target and installer planned for `key`. Notes a first bind during
+    /// `init` for the runtime's check; later the target must exist already.
+    fn claim_plan<T>(&self, key: &BindingKey) -> anyhow::Result<(BindingTarget, Installer)>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let name = type_name::<T>();
+        let owner = self.owner().unwrap_or_default();
+        // An explicit scoped client takes the place of the planned target.
+        let pinned =
+            key.scope.is_some() && self.storage.has_target::<T>(key, BindingTarget::OwnProxy);
+        let (plan, target, install) = {
+            let mut plans = self.storage.plans.write();
+            match plans.phase {
+                Phase::Unplanned => anyhow::bail!(
+                    "gear '{owner}' cannot bind `{name}` yet: bindings are planned just before \
+                     application `init`"
+                ),
+                Phase::Stopped => {
+                    anyhow::bail!("gear '{owner}' cannot bind `{name}`: the runtime shut down")
+                }
+                Phase::Init | Phase::Running => {}
+            }
+            let entries: &HashMap<(&str, TypeId), Vec<BindingPlan>> = &plans.entries;
+            let plan = match entries.get(&(owner, key.contract)).map(Vec::as_slice) {
+                Some([plan]) => *plan,
+                Some([first, second, ..]) => anyhow::bail!(
+                    "gear '{owner}' consumes `{}` from both '{}' and '{}': a binding needs one \
+                     provider",
+                    first.name,
+                    first.dep,
+                    second.dep,
+                ),
+                Some([]) | None => anyhow::bail!(
+                    "gear '{owner}' does not consume `{name}`: declare it with \
+                     `#[toolkit::consumes]` to bind it"
+                ),
+            };
+            let (target, install) = plan
+                .route
+                .map_err(|refusal| anyhow::anyhow!(plan.refused(refusal)))?;
+            let target = if pinned {
+                BindingTarget::OwnProxy
+            } else {
+                target
+            };
+            if plans.phase == Phase::Init {
+                plans.bound.push(BoundInInit {
+                    key: key.clone(),
+                    plan,
+                    target,
+                    has_target: Storage::has_target::<T>,
+                });
+                return Ok((target, install));
+            }
+            (plan, target, install)
+        };
+        anyhow::ensure!(
+            self.storage.has_target::<T>(key, target),
+            "{} (first bound after application `init`)",
+            plan.missing(target, key.scope.as_ref())
+        );
+        Ok((target, install))
+    }
+
+    /// Create the handle of this view's binding, unless it exists with the same
+    /// target. `make` wraps the resolver into the contract's lazy client.
+    ///
+    /// Refused after shutdown. The phase is read under the lock of the handles,
+    /// and [`Self::take_bindings`] changes it before it takes them. So a handle
+    /// made during shutdown is either refused or retired with the others.
+    pub(crate) fn install_handle<T>(
+        &self,
+        scope: Option<ClientScope>,
+        target: BindingTarget,
+        make: fn(LazyBinding<T>) -> Arc<T>,
+    ) -> anyhow::Result<()>
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        let owner = self.consumer::<T>()?;
+        let mut handles = self.storage.handles.write();
+        anyhow::ensure!(
+            self.storage.plans.read().phase != Phase::Stopped,
+            "gear '{owner}' cannot bind `{}`: the runtime shut down",
+            type_name::<T>()
+        );
+        let Handles { retired, entries } = &mut *handles;
+        match entries.entry(self.key::<T>(scope)) {
+            Entry::Vacant(slot) => {
+                let binding = LazyBinding::new(&self.storage, retired, slot.key().clone(), target);
+                let client = Box::new(make(binding));
+                slot.insert(Handle { target, client });
+                Ok(())
+            }
+            Entry::Occupied(slot) if slot.get().target == target => Ok(()),
+            Entry::Occupied(slot) => anyhow::bail!(
+                "gear '{owner}' binds `{}` to {} already, not to {target}",
+                type_name::<T>(),
+                slot.get().target,
+            ),
+        }
+    }
+
+    /// Install the handle [`Self::bind`] returns to this view's gear, bound to
+    /// what gear `dep` registers through its own view. For tests of a gear
+    /// without a runtime, which has no plans:
+    ///
+    /// ```ignore
+    /// hub.for_gear("orders").install_binding::<dyn BillingApi>("billing")?;
+    /// hub.for_gear("billing").register::<dyn BillingApi>(mock);
+    /// ```
+    ///
+    /// # Errors
+    /// Through the process-wide hub, after shutdown, or when the gear bound `T`
+    /// to another target.
+    pub fn install_binding<T>(&self, dep: &'static str) -> anyhow::Result<()>
+    where
+        T: ?Sized + LazyContract<LazyBinding<T>>,
+    {
+        crate::binding::install::<T>(self, None, BindingTarget::Local(dep))
+    }
+
+    /// Store `plans` and start application `init`: until [`Self::end_init`] a
+    /// first bind may miss its target.
+    pub(crate) fn plan_bindings(&self, plans: Vec<BindingPlan>) {
+        let mut state = self.storage.plans.write();
+        state.phase = Phase::Init;
+        for plan in plans {
+            let same = state
+                .entries
+                .entry((plan.owner, plan.contract))
+                .or_default();
+            if same.iter().all(|other| other.dep != plan.dep) {
+                same.push(plan);
+            }
+        }
+    }
+
+    /// Application `init` is over: a first bind now needs its target at once.
+    pub(crate) fn end_init(&self) {
+        let mut plans = self.storage.plans.write();
+        if plans.phase == Phase::Init {
+            plans.phase = Phase::Running;
+        }
+    }
+
+    /// A target bound during `init` that `check` expects and does not find.
+    pub(crate) fn missing_target(&self, check: BindingCheck) -> Option<MissingTarget> {
+        // Copied out: a looked-up client may be dropped here, and its drop code
+        // must not run under the lock.
+        let bound = self.storage.plans.read().bound.clone();
+        let missing = bound.iter().find(|b| {
+            let wired = b.target == BindingTarget::OwnProxy && b.key.scope.is_none();
+            wired == (check == BindingCheck::Wired)
+                && !(b.has_target)(&self.storage, &b.key, b.target)
+        })?;
+        Some(MissingTarget {
+            gear: match missing.target {
+                BindingTarget::Local(gear) => gear,
+                BindingTarget::OwnProxy => missing.plan.owner,
+            },
+            detail: missing
+                .plan
+                .missing(missing.target, missing.key.scope.as_ref()),
+        })
+    }
+
+    /// The runtime shut down: handles the gears still hold answer
+    /// `BINDING_EXPIRED`, waiting calls end, and `bind` is refused. The clients
+    /// themselves stay registered until the hub is dropped.
+    pub(crate) fn retire_bindings(&self) {
+        let stopped = Plans {
+            phase: Phase::Stopped,
+            ..Plans::default()
+        };
+        drop(self.take_bindings(stopped));
+    }
+
+    /// Replace the plans, then retire every handle: [`Self::install_handle`]
+    /// relies on that order. It also locks the plans while it holds the handles,
+    /// so nothing may lock the handles while it holds the plans.
+    fn take_bindings(&self, plans: Plans) -> (Plans, Handles) {
+        let plans = std::mem::replace(&mut *self.storage.plans.write(), plans);
+        let handles = std::mem::take(&mut *self.storage.handles.write());
+        handles.retired.store(true, Ordering::Release);
+        self.storage.changes.send_replace(());
+        (plans, handles)
+    }
+
+    /// Fetch a scoped client by interface type `T` and scope. The gear that
+    /// registered it gets its own implementation, as in [`Self::get`].
     ///
     /// # Errors
     /// Returns `ClientHubError::ScopedNotFound` if no client is registered for the `(type, scope)` pair.
@@ -342,10 +968,13 @@ impl ClientHub {
         };
         let r = self.storage.scoped_map.read();
 
-        let boxed = r.get(&key).ok_or_else(|| ClientHubError::ScopedNotFound {
-            type_key: key.type_key.clone(),
-            scope: key.scope.clone(),
-        })?;
+        let boxed = r
+            .get(&key)
+            .and_then(|entry| entry.client_for(self.owner()))
+            .ok_or_else(|| ClientHubError::ScopedNotFound {
+                type_key: key.type_key.clone(),
+                scope: key.scope.clone(),
+            })?;
 
         if let Some(arc_t) = boxed.downcast_ref::<Arc<T>>() {
             return Ok(arc_t.clone());
@@ -369,7 +998,7 @@ impl ClientHub {
             scope: scope.clone(),
         };
         let r = self.storage.scoped_map.read();
-        let boxed = r.get(&key)?;
+        let boxed = r.get(&key)?.client_for(self.owner())?;
 
         boxed.downcast_ref::<Arc<T>>().cloned()
     }
@@ -385,9 +1014,10 @@ impl ClientHub {
         T: ?Sized + Send + Sync + 'static,
     {
         let type_key = TypeKey::of::<T>();
-        let mut w = self.storage.map.write();
-        let boxed = w.remove(&type_key)?;
-        boxed.downcast::<Arc<T>>().ok().map(|b| *b)
+        let entry = self
+            .storage
+            .update(&self.storage.map, |map| map.remove(&type_key))?;
+        entry.client.downcast::<Arc<T>>().ok().map(|b| *b)
     }
 
     /// Remove a scoped client by interface type + scope; returns the removed client if it was present.
@@ -403,19 +1033,36 @@ impl ClientHub {
             type_key: TypeKey::of::<T>(),
             scope: scope.clone(),
         };
-        let mut w = self.storage.scoped_map.write();
-        let boxed = w.remove(&key)?;
-        boxed.downcast::<Arc<T>>().ok().map(|b| *b)
+        let entry = self
+            .storage
+            .update(&self.storage.scoped_map, |map| map.remove(&key))?;
+        entry.client.downcast::<Arc<T>>().ok().map(|b| *b)
     }
 
-    /// Clear everything (useful in tests).
+    /// Run `f` while every client map is write-locked.
+    #[cfg(test)]
+    pub(crate) fn with_registrations_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _locked = (
+            self.storage.map.write(),
+            self.storage.scoped_map.write(),
+            self.storage.proxies.write(),
+        );
+        f()
+    }
+
+    /// Clear everything (useful in tests). Handles from [`Self::bind`] expire.
     pub fn clear(&self) {
-        self.storage.map.write().clear();
-        self.storage.scoped_map.write().clear();
-        self.storage.proxies.write().clear();
+        let storage = &self.storage;
+        // Dropped at the end, with no lock held.
+        let _cleared = (
+            self.take_bindings(Plans::default()),
+            storage.update(&storage.map, std::mem::take),
+            storage.update(&storage.scoped_map, std::mem::take),
+            storage.update(&storage.proxies, std::mem::take),
+        );
     }
 
-    /// Introspection: (total entries).
+    /// Introspection: (total entries). Bindings do not count.
     #[must_use]
     pub fn len(&self) -> usize {
         self.storage.map.read().len()

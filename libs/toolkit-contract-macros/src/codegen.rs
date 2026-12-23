@@ -14,12 +14,143 @@ pub fn generate(model: &ContractModel) -> TokenStream {
     let descriptor = generate_descriptor(model, &support);
     let ir_fn = generate_ir_function(model, &support);
     let contract_impl = generate_contract_impl(model, &support);
+    let lazy_client = generate_lazy_client(model, &support);
 
     quote! {
         #trait_def
         #descriptor
         #ir_fn
         #contract_impl
+        #lazy_client
+    }
+}
+
+/// Whether an adapter that implements nothing but the contract can forward
+/// every call through `&dyn Trait`. A contract that fails this compiles as
+/// before; it has no lazy client, so binding it is refused.
+///
+/// A method behind a `cfg` counts as failing: its error type may not exist in
+/// this build, and a bound cannot carry the `cfg`.
+fn has_lazy_client(model: &ContractModel) -> bool {
+    let plain_supertraits = model.supertraits.iter().all(|bound| match bound {
+        syn::TypeParamBound::Lifetime(_) => true,
+        syn::TypeParamBound::Trait(t) => t
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Send" || s.ident == "Sync"),
+        _ => false,
+    });
+    plain_supertraits
+        && model.methods.iter().all(|m| {
+            m.sig.generics.where_clause.is_none()
+                && !m.attrs.iter().any(|a| a.path().is_ident("cfg"))
+                && m.sig.receiver().is_some_and(is_shared_ref)
+        })
+}
+
+/// `&self` or `&'a self`, and not `&mut self` or `self: Type`.
+fn is_shared_ref(receiver: &syn::Receiver) -> bool {
+    let mut tokens = quote!(#receiver).into_iter().map(|t| t.to_string());
+    tokens.next().as_deref() == Some("&") && tokens.all(|t| t != "mut")
+}
+
+/// The lazy client of the contract: a private adapter, generic over a
+/// `LazyResolver`, that asks for the provider on each call and forwards to it.
+///
+/// It lives in an anonymous `const`, so the SDK gets no new name, and names
+/// only the contract support crate, so the SDK needs no runtime dependency.
+/// Converting the resolver's error into each method's error type is a bound on
+/// the impls, not on the trait: a contract whose errors cannot convert still
+/// compiles and has no lazy client for that resolver.
+fn generate_lazy_client(model: &ContractModel, support: &TokenStream) -> TokenStream {
+    if !has_lazy_client(model) {
+        return TokenStream::new();
+    }
+    let name = &model.trait_name;
+    let resolver = quote!(#support::contract::LazyResolver<dyn #name>);
+    let resolver_error = quote!(<__R as #resolver>::Error);
+
+    let mut bounds: Vec<TokenStream> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut methods: Vec<TokenStream> = Vec::with_capacity(model.methods.len());
+    for method in &model.methods {
+        let sig = trait_method_sig(method);
+        let m = &method.name;
+        let args = method.params.iter().map(|p| &p.name);
+        let error = &method.error_type;
+        // Through the trait, not method syntax on the `Arc`: a contract method
+        // named like an `Arc` method still reaches the provider.
+        let call = quote!(<dyn #name as #name>::#m(&*__provider, #(#args),*));
+
+        let mut method_bounds = vec![quote!(#error: ::std::convert::From<#resolver_error>)];
+        let body = if sig.asyncness.is_some() {
+            quote! {
+                let __provider = <__R as #resolver>::resolve_async(&self.0).await?;
+                <__R as #resolver>::call(&self.0, #call).await
+            }
+        } else if method.kind == MethodKind::ServerStreaming {
+            let stream = boxed_stream_type(method);
+            let error_stream = quote!(#support::contract::LazyErrorStream<#stream, #error>);
+            method_bounds.push(quote!(__R: #error_stream));
+            quote! {
+                match <__R as #resolver>::resolve(&self.0) {
+                    ::std::result::Result::Ok(__provider) => #call,
+                    ::std::result::Result::Err(__err) => {
+                        <__R as #error_stream>::error_stream(::std::convert::From::from(__err))
+                    }
+                }
+            }
+        } else {
+            quote! {
+                let __provider = <__R as #resolver>::resolve(&self.0)?;
+                #call
+            }
+        };
+        for bound in method_bounds {
+            if seen.insert(bound.to_string()) {
+                bounds.push(bound);
+            }
+        }
+        methods.push(quote!(#sig { #body }));
+    }
+
+    quote! {
+        #[allow(deprecated)]
+        const _: () = {
+            struct __LazyClient<__R>(__R);
+
+            #[::async_trait::async_trait]
+            impl<__R> #name for __LazyClient<__R>
+            where
+                __R: #resolver,
+                #(#bounds,)*
+            {
+                #(#methods)*
+            }
+
+            impl<__R> #support::contract::LazyContract<__R> for dyn #name
+            where
+                __R: #resolver,
+                #(#bounds,)*
+            {
+                fn lazy(resolver: __R) -> ::std::sync::Arc<Self> {
+                    ::std::sync::Arc::new(__LazyClient(resolver))
+                }
+            }
+        };
+    }
+}
+
+/// The boxed stream of a server-streaming method: the whole return type of an
+/// immediate open, the `Ok` type of an awaited one.
+fn boxed_stream_type(method: &MethodModel) -> syn::Type {
+    let output = &method.output_type;
+    let error = &method.error_type;
+    syn::parse_quote! {
+        ::std::pin::Pin<Box<
+            dyn ::futures_core::Stream<Item = Result<#output, #error>> + Send + 'static
+        >>
     }
 }
 
@@ -46,24 +177,30 @@ fn generate_trait(model: &ContractModel) -> TokenStream {
 
 fn generate_trait_method(method: &MethodModel) -> TokenStream {
     let attrs = &method.attrs;
+    let sig = trait_method_sig(method);
+
+    quote! {
+        #(#attrs)*
+        #sig;
+    }
+}
+
+/// The method signature as emitted on the trait, with streams boxed.
+fn trait_method_sig(method: &MethodModel) -> syn::Signature {
     let mut sig = method.sig.clone();
 
     match method.kind {
         MethodKind::Unary => {}
         MethodKind::ServerStreaming => {
-            let output = &method.output_type;
             let error = &method.error_type;
+            let stream = boxed_stream_type(method);
 
             match method.open {
                 // Historical shape: the stream is handed back synchronously.
                 // `sig.asyncness` is already `None` here — `Immediate` on a
                 // streaming method *means* the author wrote a plain `fn`.
                 StreamOpen::Immediate => {
-                    sig.output = syn::parse_quote! {
-                        -> ::std::pin::Pin<Box<
-                            dyn ::futures_core::Stream<Item = Result<#output, #error>> + Send + 'static
-                        >>
-                    };
+                    sig.output = syn::parse_quote!(-> #stream);
                 }
                 // Fallible open: `async` is *retained* and the stream is
                 // wrapped in the method's own `Result`, so the open can fail
@@ -71,22 +208,13 @@ fn generate_trait_method(method: &MethodModel) -> TokenStream {
                 // open failure and the per-item failure.
                 StreamOpen::Awaited => {
                     sig.output = syn::parse_quote! {
-                        -> ::std::result::Result<
-                            ::std::pin::Pin<Box<
-                                dyn ::futures_core::Stream<Item = Result<#output, #error>> + Send + 'static
-                            >>,
-                            #error,
-                        >
+                        -> ::std::result::Result<#stream, #error>
                     };
                 }
             }
         }
     }
-
-    quote! {
-        #(#attrs)*
-        #sig;
-    }
+    sig
 }
 
 fn generate_descriptor(model: &ContractModel, support: &TokenStream) -> TokenStream {
@@ -354,4 +482,97 @@ fn type_name_str(ty: &syn::Type) -> String {
         return last_seg.ident.to_string();
     }
     quote!(#ty).to_string()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod lazy_client_tests {
+    use super::generate;
+    use crate::parse::{ContractAttr, parse_trait};
+
+    /// The expansion without whitespace. Parsing it proves it is valid Rust.
+    fn expand(item: &str) -> String {
+        let attr: ContractAttr = syn::parse_str(r#"gear = "billing", version = "v1""#).unwrap();
+        let item: syn::ItemTrait = syn::parse_str(item).unwrap();
+        let out = generate(&parse_trait(attr, &item).unwrap());
+        syn::parse2::<syn::File>(out.clone()).expect("valid Rust");
+        out.to_string().split_whitespace().collect()
+    }
+
+    const PAYMENTS: &str = r"
+        pub trait PaymentApi: Send + Sync {
+            async fn charge(&self, ctx: SecurityContext, req: Req) -> Result<Resp, CanonicalError>;
+            async fn refund(&self, id: String) -> Result<(), RefundError>;
+            fn currency(&self) -> Result<String, CanonicalError>;
+            #[streaming]
+            fn list(&self, filter: Filter) -> Result<Item, CanonicalError>;
+            #[streaming(open = fallible)]
+            async fn tail(&self, filter: Filter) -> Result<Item, CanonicalError>;
+        }
+    ";
+
+    #[test]
+    fn a_contract_gets_a_private_lazy_client() {
+        let out = expand(PAYMENTS);
+        assert!(
+            out.contains("const_:()={struct__LazyClient<__R>(__R);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("::contract::LazyContract<__R>fordynPaymentApi"),
+            "{out}"
+        );
+        assert!(!out.contains("toolkit::binding"), "no runtime name: {out}");
+    }
+
+    /// One `From` bound per distinct error type, on each of the two impls.
+    #[test]
+    fn each_error_type_converts_from_the_resolver_error() {
+        let out = expand(PAYMENTS);
+        for error in ["CanonicalError", "RefundError"] {
+            let bound = format!("{error}:::std::convert::From<<__Ras");
+            assert_eq!(out.matches(&bound).count(), 2, "{error}: {out}");
+        }
+    }
+
+    /// Only `async` methods take the path that may wait, and every method
+    /// calls the provider once.
+    #[test]
+    fn async_methods_may_wait_and_sync_ones_do_not() {
+        let out = expand(PAYMENTS);
+        assert_eq!(
+            out.matches("::resolve_async(&self.0).await?").count(),
+            3,
+            "{out}"
+        );
+        // And only they run through the resolver, which may let them wait.
+        assert_eq!(out.matches("::call(&self.0,<dyn").count(), 3, "{out}");
+        assert_eq!(out.matches("::resolve(&self.0)").count(), 2, "{out}");
+        assert_eq!(out.matches("(&*__provider,").count(), 5, "{out}");
+        assert!(
+            out.contains("::error_stream(::std::convert::From::from(__err))"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_contract_the_adapter_cannot_forward_has_no_lazy_client() {
+        for item in [
+            "trait FooApi: Send + Sync + Debug { async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a(self: Arc<Self>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a(&mut self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a(&self) -> Result<(), E> where Self: Sized; }",
+            "trait FooApi: Send + Sync { #[cfg(unix)] async fn a(&self) -> Result<(), E>; }",
+        ] {
+            let out = expand(item);
+            assert!(!out.contains("LazyClient"), "{item}: {out}");
+            assert!(out.contains("traitFooApi"), "{item}: {out}");
+        }
+        for item in [
+            "trait FooApi: Send + Sync + 'static { async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a<'a>(&'a self, s: &'a str) -> Result<(), E>; }",
+        ] {
+            assert!(expand(item).contains("LazyClient"), "{item}");
+        }
+    }
 }

@@ -2,8 +2,9 @@
 
 **Changing a gear?** Start with [before and after examples](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#developer-experience-and-migration-examples).
 For SDK authoring and server choices, see [contract authoring and publication](#contract-authoring-and-publication).
-For the proposed startup sequence and failure rules, see [lazy binding](#lazy-binding-prototype).
-For a gear using `get()` on main, see [current wiring](#current-consumer-wiring).
+For a client stored before its provider exists, see [lazy client bindings](#lazy-client-bindings).
+For the proposed parallel startup and recovery rules, see the [prototype](#lazy-binding-prototype).
+For a gear using `get()`, see [current wiring](#current-consumer-wiring).
 
 ## 1. Architecture Overview
 
@@ -412,9 +413,10 @@ describes the standalone API. The combined form is opt-in.
 
 **Status (#6850).** Implemented: the combined declaration, generated or manual
 servers, `expose = [rest]` with collision checks in both hosts, typed OData
-routes, and typed field selection. Not implemented: `bind()` and automatic
-provider wiring (`init()` still calls `self.wire_*`), individual publication,
-and endpoint replacement by the resolver. No gear has migrated yet.
+routes, and typed field selection. `bind()` is implemented separately
+([lazy client bindings](#lazy-client-bindings), #6851). Not implemented:
+automatic provider wiring (`init()` still calls `self.wire_*`), individual
+publication, and endpoint replacement by the resolver. No gear has migrated yet.
 
 | Owner | Writes | ToolKit supplies |
 |---|---|---|
@@ -736,10 +738,162 @@ Test native enforcement before enabling the secure profile in a native
 deployment. Test declared mesh protection separately. Tenant and platform
 authentication still apply in either case.
 
+### Lazy client bindings
+
+**Implemented (#6851).** `bind()` is opt-in per call. Everything that uses
+`get()` keeps the [eager path](#current-consumer-wiring). Parallel `init()`,
+automatic provider wiring, individual publication and replay after a failed
+connection are not part of it. They remain in the [prototype](#lazy-binding-prototype).
+
+```rust
+#[toolkit::consumes(contract = billing_sdk::BillingApi, from = "billing")]
+#[toolkit::gear(name = "orders")]
+struct Orders { billing: OnceLock<Arc<dyn BillingApi>> }
+
+// In init(). Billing may initialize later, or bind a client of Orders.
+let billing = ctx.client_hub().bind::<dyn BillingApi>()?;
+```
+
+#### From a declaration to a target
+
+`#[contract]` generates a forwarding client. `#[consumes]` submits a
+`BindingDemand` and `#[provides]` a `ProviderRegistration`. Just before
+application `init()`, HostRuntime turns each demand into a plan for one consumer
+and one contract. A plan alone changes nothing. The first `bind()` installs the
+handle, and later calls return the same one. `bind_scoped()` installs one handle
+per scope from the same plan.
+
+| Provider named by `from` | Target, fixed for the life of the handle |
+|---|---|
+| Runs here and offers `local`, or its `clients.provides` entry selects a transport | Only what that gear registers through its own hub view |
+| Runs here, offers no `local` and has no configured transport | The consumer's own proxy from consumer wiring |
+| Is not in this process | The consumer's own proxy, over REST or gRPC, discovered or with an explicit endpoint |
+
+A local provider that is late or failed is therefore never replaced by a remote
+call. `bind()` returns an error that names the reason in these cases:
+
+- the gear does not declare the contract, or consumes it from two providers;
+- the consumer or the provider is a system gear. Those are wired earlier, use `get()`;
+- the provider runs here and its type has no `#[provides]` for the contract.
+  A generic gear type submits no registration;
+- the contract has no lazy client. It needs `#[contract]`, no supertraits
+  other than `Send`, `Sync` and `'static`, `&self` methods without `where` or
+  `cfg`, and error types that implement `From<CanonicalError>`;
+- the call uses the process-wide hub, or comes before planning or after shutdown.
+
+#### Owner and peers
+
+With a transport in `clients.provides`, `wire_<contract>` registers the transport
+client and the local implementation as one entry. The view of the gear that
+registered it gets the local one. Every other view and the process-wide hub get
+the transport client. The rule covers `get`, `try_get`, `try_get_local`, the
+scoped lookups and bound handles. Handwritten wiring gets it from
+`register_with_local` and `register_scoped_with_local`.
+
+The local factory now also runs under a transport override, once per
+`wire_<contract>` call. With `expose = [rest]` the routes and the provider's own
+clients share the instance it builds, whatever `clients.provides` selects.
+
+If the factory fails under an override, the result depends on who needs the
+local implementation:
+
+| Provider | Factory fails under an override |
+|---|---|
+| Exposes the contract | `wire_<contract>` returns the error and startup fails. The routes have nothing else to serve |
+| Consumes its own contract | Startup fails at the binding or wiring check |
+| Neither | Wiring logs a warning and peers keep the transport. The provider's own lookups find nothing. They never fall back to the transport client or a proxy |
+
+#### Replace a registration
+
+Registering a contract again replaces its whole entry in the hub: the client for
+peers and the owner's local client. It never changes published routes. They hold
+the instance that `wire_<contract>` built before the host composed them, until the
+process ends. Hot-swapping the implementation behind published routes is not
+supported.
+
+| After startup | Hub lookups and bound handles | Published routes |
+|---|---|---|
+| The provider calls `register_with_local` through its own view | The owner gets the new local client, peers the new peer client | Keep the first instance |
+| The provider calls `register` through its own view | Everyone gets the new client, so a transport override no longer applies | Keep the first instance |
+| The provider calls `wire_<contract>` again | The factory runs again and its result is registered as at startup | Keep the first instance |
+| Another gear registers the contract | `get()` returns its client to every gear, the provider included. A handle bound to the provider reports `BINDING_PENDING` | Keep the first instance |
+
+A client that a gear already got from `get()` also stays as it was. Only bound
+handles look their target up again.
+
+For an exposed contract, a new registration therefore splits the state of the
+routes from that of the gear's own calls. Do not replace it. If the implementation
+has to change at run time, keep the registered service and swap the state inside
+it, so that routes and clients see the change together. Otherwise restart the
+process. Tests register their mocks before the consumer looks them up.
+
+#### Scopes
+
+`bind_scoped()` uses exactly its scope: the provider gear's registration, or a
+client that the consumer registered with `register_scoped_remote_proxy`, for
+example one for an explicit endpoint. Register that client before the bind. It
+then takes the place of the planned target and is seen by no other consumer,
+scope or direct lookup. Consumer wiring creates only unscoped proxies, so a
+scoped provider in another process needs such a client. Selection
+[across gears](#select-an-instance-of-the-same-contract) is still a proposal.
+
+#### Calls, waits and lifetime
+
+A handle looks its target up on each call. It caches the target weakly, together
+with the hub revision. Any registration, replacement or removal invalidates the
+cache. Handles hold neither the hub nor a provider, so gears can bind each other
+in a cycle.
+
+| Situation | Result |
+|---|---|
+| Target missing, during startup or later | `BINDING_PENDING` at once |
+| Same, `async` method within `with_binding_deadline(deadline, cancel, call)` | Waits for the registration. The consumer's own generated proxy also looks an absent provider up again until the deadline, even past its own client `timeout`. Other Directory errors end the call |
+| Deadline or cancellation during the wait for a registration | `BINDING_DEADLINE_EXCEEDED` or `BINDING_CANCELLED`. Nothing was called |
+| Deadline or cancellation after that, including discovery inside a proxy | `CALL_DEADLINE_OUTCOME_UNKNOWN` or `CALL_CANCELLED_OUTCOME_UNKNOWN`. The provider may have executed the call |
+| Runtime shut down or hub dropped | `BINDING_EXPIRED`. Calls that wait for a registration or for an absent provider end. A call that found its provider, or is in its first Directory lookup, runs on |
+
+All are `ServiceUnavailable` with that `reason`. The deadline is absolute and
+covers the wait, the lookup and the call. A nested one only shortens it. A
+spawned task does not inherit it. Synchronous methods and streams with an
+immediate open never wait. The target is called once and the binding adds no retry.
+The client `timeout` still bounds each Directory lookup and each attempt of the call.
+
+Only the bound call waits for an absent provider. A client from `get()` within
+the same deadline still reports it after one lookup, and so does a handwritten
+client that calls `resolve_within` itself, such as the cluster SDK's.
+
+Application `init()` is still sequential. Waiting there for a gear that has not
+initialized yet cannot succeed and ends at the deadline. Store the handle, or
+make the call in a spawned task or a later phase.
+
+HostRuntime checks the targets bound during `init()`. Local and scoped targets
+must exist when `init()` ends, unscoped proxies after consumer wiring. A missing
+one fails startup. A first `bind()` after `init()` needs its target at once.
+Handles are retired at the end of shutdown, after the stop phase, so a gear can
+still call its bound clients in `stop()`.
+
+#### Tests of a consumer
+
+A unit test without a runtime has no plans. Install the handle, then register the mock
+through the provider's view:
+
+```rust
+hub.for_gear("orders").install_binding::<dyn BillingApi>("billing")?;
+hub.for_gear("billing").register::<dyn BillingApi>(mock);
+```
+
+The code is in `libs/toolkit/src/binding.rs`, `binding/deadline.rs`,
+`binding/discovery_wait.rs` and `client_hub.rs`. Startup tests with both `init()` orders, a REST override,
+explicit endpoints, late discovery and legacy consumers are `lazy_binding_cycle.rs`,
+`lazy_binding_remote.rs` and `lazy_binding_discovery.rs` in `examples/toolkit/api-contracts/api-contracts/tests/`.
+`exposed_own_client.rs` there covers exposed contracts under an override and after a replacement.
+
 ### Lazy binding prototype
 
 **Under review in [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
-(#6286, implementation #6285).** The following model is opt-in. The [existing path](#current-consumer-wiring)
+(#6286, implementation #6285).** This section describes the parallel lifecycle, publication and
+recovery that would extend the implemented [lazy client bindings](#lazy-client-bindings). Where the two
+differ, that section describes the code. The [existing path](#current-consumer-wiring)
 remains the default for unmodified deployments.
 
 #### What changes for a gear author
@@ -801,27 +955,15 @@ or attempt to infer cycles from application code.
 
 #### Plan and resolve the target
 
-1. Preserve system bootstrap and GTS admission. Before application initialization,
-   use `#[consumes]` and the concrete `#[provides]` registrations to plan each
-   eligible demand. Key it by consumer, contract `TypeId` and optional scope.
-   A declaration alone does not activate a binding.
-2. On the first `bind()` in that consumer's hub view, install a forwarding handle.
-   When the named application provider declares the contract locally, resolve its
-   registration [according to the owning gear](#route-calls-by-the-owning-gear). A disabled conditional local contract must not
-   silently select a remote provider.
-3. For an absent provider, prepare the consumer's resolving proxy before its
-   initializer can call it. REST resolves by gear and gRPC by versioned service.
-   A static override stays pinned. These rules describe named dependencies.
-   For a plugin chosen at call time, use [scoped binding](#select-an-instance-of-the-same-contract).
+Planning, targets and weak handles are [implemented](#from-a-declaration-to-a-target).
+The parallel lifecycle adds two rules:
 
-4. The generated handle uses weak references. Holding handles in both directions
-   does not keep either target alive. Consumer proxies retain separate transport
-   settings and credentials even when their resolver is shared.
+- For an absent provider, prepare the consumer's resolving proxy before its
+  initializer can call it. Today consumer wiring creates it after `init()`.
+- A conditional local contract that is disabled must not silently select a
+  remote provider.
 
-The prototype generates the forwarding adapter in `#[contract]`. It uses
-`LazyLocalDemand` for consumption and `ProviderRegistration` for publication.
-Handwritten traits and contracts without the required conversion from
-`CanonicalError` retain their existing wiring. System providers remain eager.
+For a plugin chosen at call time, use [scoped binding](#select-an-instance-of-the-same-contract).
 
 #### Publish each provider independently
 
@@ -865,9 +1007,11 @@ listener isolation and TLS integration still require verification.
 
 #### Route calls by the owning gear
 
-Select the provider record by contract and optional scope. For automatic
-`#[provides]` wiring with a local factory and explicit scoped wiring with
-both targets, store the local instance and configured client together.
+The split between the owner and its peers is [implemented](#owner-and-peers) for
+hub lookups, bound handles and the incoming routes of an exposed contract,
+generated or from a custom registrar. Automatic wiring and staged publication
+are not.
+
 Use the gear identity of the ClientHub view obtained from
 `GearCtx`, independent of the request identity. Passing a handle to another
 gear preserves its original binding. Keep domain and authorization checks.
@@ -878,12 +1022,8 @@ gear preserves its original binding. Keep domain and authorization checks.
 | Generated incoming REST handler, if exposed | Local service | Same local service |
 | Another gear's view or the process hub | Local service | Configured transport client |
 
-Apply the rule to `get`, `try_get`, `try_get_local` and declared `bind`
-handles, including handles acquired before publication. Keep the usual
-`#[consumes]` requirement for ordinary binding. For peers, `try_get_local` checks
-the provider slot and can still return a transport client. Keep eager
-and lazy selections separate by owner in weak caches. Retire both targets
-and invalidate cached selections together on removal or replacement.
+For peers, `try_get_local` checks
+the provider slot and can still return a transport client.
 
 Run the local factory once during wiring even with an override and no
 `expose`. Audit factories for new startup costs and side effects. If local
@@ -1022,7 +1162,7 @@ split hosts, then run transport failures over REST and supported gRPC paths.
 | Scenario | Required observation |
 |---|---|
 | B pauses in `post_init()` or `start()` | A can hold a handle. B can use prepared private state. Observe zero dispatches to B until publication. Fail either hook and verify no publication. |
-| B selects an outbound REST or gRPC override | B's lookups, declared handles and incoming handler share one local instance with zero outbound calls. Peer and process views use the configured transport. Repeat with both cache orders and after replacement. |
+| B selects an outbound REST or gRPC override | B's lookups, declared handles and incoming handler share one local instance with zero outbound calls. Peer and process views use the configured transport. Repeat with both cache orders. After a [replacement](#replace-a-registration), lookups and handles follow it and the published handler keeps its instance. |
 | Same trait, separate aggregator and source scopes | Test REST/REST, REST/gRPC, gRPC/REST and gRPC/gRPC. Count calls per endpoint. Removing the source must fail the single-source fetch without rerouting it to the aggregator. |
 | Dynamic scope across two gears | Exercise both sources over REST and a shared gRPC service name. Reject unknown, ambiguous, unhealthy and wrong-service matches. Verify that only the aggregator switches sources after removal. |
 | Scoped handles | Test owner and peer in both cache orders, removal, replacement, failed local construction and isolation of explicit remote proxies. |
@@ -1048,6 +1188,7 @@ policy and per-gear business invariants separately before production rollout.
 Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) (accepted):
 
 - `#[toolkit::consumes]` generates a `ConsumerRegistration`. HostRuntime wires system and GTS publication clients early, then remaining consumers after application `init` and before `post_init`. A shared provider registration, including a provider-selected transport client, wins (`WireOutcome::Local`); otherwise the owner gets its own resolving client (`Remote` over REST by default, `RemoteGrpc` when declared `transport = grpc`) with its own `clients.consumes` tuning, including `require_tls`. The batch shares the discovery resolver unless overridden. The process supplies platform credentials. Unregistered owners use the process-wide hub. Consumers use `get()`/`try_get()` unchanged.
+- A provider with a local implementation keeps calling it under its own transport override ([owner and peers](#owner-and-peers)). A consumer that needs a client before the provider registers uses `bind()` ([lazy client bindings](#lazy-client-bindings)).
 - Only discovery-bound remote dependencies add discovery gates to `/readyz`. Local and static-endpoint (`endpoint`/`grpc_endpoint`) bindings are resolved at wiring time.
 - `#[toolkit::consumes]` adds no startup or drain edges. Legacy `#[toolkit::gear(deps = [...])]` still links the provider and orders initialization.
 - What `#[toolkit::provides]` and `#[toolkit::consumes]` declare is read by `toolkit-macro-model` ([ADR toolkit/0006](../../adrs/toolkit/0006-toolkit-shared-macro-model.md)): one record per contract with its provider and transport. The model also derives the owner gear the runtime keys `clients.consumes` on (`source::Consumer`). The macros generate the wiring from those records; source tools read the same records without building the gear.
