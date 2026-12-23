@@ -47,4 +47,5 @@ tracing = { workspace = true, optional = true }
 tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tokio = { workspace = true }

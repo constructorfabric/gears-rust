@@ -2,7 +2,7 @@
 
 use crate::directory_backend::{DirectoryBackend, DirectoryBackendError, RegistrationRequest};
 use crate::local_directory_client::{
-    LocalDirectoryClient, conflict_error, not_found, parse_instance_id, registered_instance,
+    LocalDirectoryClient, not_found, parse_instance_id, registered_instance,
 };
 use crate::replica::DirectoryReplica;
 use anyhow::Result;
@@ -13,6 +13,7 @@ use toolkit::directory::{
     LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
     ServiceEndpoint, ServiceInstanceInfo,
 };
+use toolkit::runtime::GrpcServiceClaimError;
 use uuid::Uuid;
 
 /// [`DirectoryClient`] for a replica sharing a [`DirectoryBackend`]: writes go
@@ -53,7 +54,12 @@ fn backend_error(
         }
         DirectoryBackendError::LeaseConflict => DirectoryLeaseConflict.into(),
         DirectoryBackendError::NotFound => not_found(gear, &instance_id.to_string()),
-        DirectoryBackendError::Conflict(conflict) => conflict_error(conflict),
+        DirectoryBackendError::Conflict(conflict) => {
+            GrpcServiceClaimError::from(conflict).into_directory_error()
+        }
+        DirectoryBackendError::NotPublisher(denied) => {
+            GrpcServiceClaimError::from(denied).into_directory_error()
+        }
         DirectoryBackendError::Unavailable(err) => {
             tracing::error!(
                 operation,
@@ -116,6 +122,13 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         self.local.resolve_by_labels(gear, selector).await
     }
 
+    async fn resolve_instances(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<ServiceInstanceInfo>> {
+        self.local.resolve_instances(selector).await
+    }
+
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
         self.local.list_all_instances().await
     }
@@ -137,8 +150,12 @@ impl DirectoryClient for ReplicatedDirectoryClient {
         let instance = Arc::new(registered_instance(info)?);
         let manager = self.replica.manager();
         manager
-            .check_pinned_grpc_service_ownership(&instance)
-            .map_err(conflict_error)?;
+            .scoped_contracts()
+            .check_claim(&instance.gear, &instance.labels)
+            .map_err(|error| error.into_directory_error(&instance.labels))?;
+        manager
+            .check_configured_grpc_service_ownership(&instance)
+            .map_err(GrpcServiceClaimError::into_directory_error)?;
         let (gear, id) = (instance.gear.clone(), instance.instance_id);
         let record = self
             .backend
@@ -151,7 +168,9 @@ impl DirectoryClient for ReplicatedDirectoryClient {
             .await
             .map_err(|error| backend_error("register", &gear, id, error))?;
         let lease = record.owner();
-        self.replica.apply_write(record).map_err(conflict_error)?;
+        self.replica
+            .apply_write(record)
+            .map_err(GrpcServiceClaimError::into_directory_error)?;
         Ok(RegisterAck {
             lease,
             lease_ttl: Some(manager.lease_ttl()),
@@ -207,7 +226,7 @@ impl DirectoryClient for ReplicatedDirectoryClient {
             if !self
                 .replica
                 .apply_renewal(record.clone())
-                .map_err(conflict_error)?
+                .map_err(GrpcServiceClaimError::into_directory_error)?
                 && let Some(recovered) = self
                     .backend
                     .recover_renewal(record)
@@ -216,7 +235,7 @@ impl DirectoryClient for ReplicatedDirectoryClient {
             {
                 self.replica
                     .apply_write(recovered)
-                    .map_err(conflict_error)?;
+                    .map_err(GrpcServiceClaimError::into_directory_error)?;
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -633,5 +652,34 @@ mod tests {
             .expect("a backend claim conflict must surface as DirectoryServiceNameConflict");
         assert_eq!(conflict.owner, "owner");
         assert!(conflict.recoverable);
+    }
+
+    /// The replica may not know the policy that the backend enforces.
+    #[tokio::test]
+    async fn backend_publisher_refusal_is_returned_as_a_permanent_denial() {
+        use toolkit::directory::DirectoryPermissionDenied;
+        use toolkit::runtime::ScopedContractPolicy;
+
+        const SERVICE: &str = "billing.v1.Rates";
+        let publishers = [("ecb".to_owned(), vec!["gts:ecb".to_owned()])].into();
+        let policy = ScopedContractPolicy::default()
+            .with_contract("billing.Rates.v1", Some(SERVICE), &publishers)
+            .unwrap();
+        let backend = MemoryDirectoryBackend::default().with_scoped_contracts(Arc::new(policy));
+        let client = client(Arc::new(GearManager::new()), Arc::new(backend));
+
+        let error = client
+            .register_instance(
+                RegisterInstanceInfo::new("intruder", Uuid::new_v4().to_string())
+                    .with_grpc_services(vec![(
+                        SERVICE.to_owned(),
+                        ServiceEndpoint::new("http://127.0.0.1:9001"),
+                    )]),
+            )
+            .await
+            .unwrap_err();
+        let denied = error.downcast_ref::<DirectoryPermissionDenied>().unwrap();
+        assert!(denied.message.contains("'intruder'"), "{denied}");
+        assert!(denied.message.contains("ecb"), "{denied}");
     }
 }

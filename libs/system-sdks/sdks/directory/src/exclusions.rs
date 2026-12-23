@@ -10,8 +10,8 @@ use crate::DirectoryInvalidArgument;
 
 /// Maximum number of failed endpoint URIs in one filtered lookup.
 pub const MAX_EXCLUDED_ENDPOINTS: usize = 16;
-/// Maximum length of one excluded URI. Matches the limit on registered URIs.
-pub const MAX_EXCLUDED_URI_LEN: usize = 2048;
+/// Maximum length in bytes of one endpoint URI, registered or excluded.
+pub const MAX_ENDPOINT_URI_LEN: usize = 2048;
 
 /// The host and port an `http` or `https` endpoint URI is dialed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl EndpointAddress {
 /// Endpoints are compared by the address a client dials (host and effective
 /// port), not by URI text. Two spellings of one address, or two paths behind
 /// one listener, are the same failed address.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct EndpointExclusions {
     uris: Vec<String>,
     addresses: Vec<EndpointAddress>,
@@ -67,8 +67,8 @@ impl EndpointExclusions {
     /// # Errors
     /// Returns [`DirectoryInvalidArgument`] when the set is empty, has more
     /// than [`MAX_EXCLUDED_ENDPOINTS`] entries, or contains a URI that is not
-    /// an absolute `http`/`https` URI of at most [`MAX_EXCLUDED_URI_LEN`]
-    /// bytes. The message never contains the rejected value.
+    /// an absolute `http`/`https` URI of at most [`MAX_ENDPOINT_URI_LEN`]
+    /// bytes. The message gives the index of a rejected URI, never its value.
     pub fn new<I>(uris: I) -> Result<Self, DirectoryInvalidArgument>
     where
         I: IntoIterator,
@@ -78,22 +78,24 @@ impl EndpointExclusions {
             uris: Vec::new(),
             addresses: Vec::new(),
         };
-        for uri in uris {
-            if exclusions.uris.len() == MAX_EXCLUDED_ENDPOINTS {
+        for (index, uri) in uris.into_iter().enumerate() {
+            if index == MAX_EXCLUDED_ENDPOINTS {
                 return Err(DirectoryInvalidArgument::new(format!(
                     "too many excluded endpoints (max {MAX_EXCLUDED_ENDPOINTS})"
                 )));
             }
             let uri = uri.into();
-            let address = (uri.len() <= MAX_EXCLUDED_URI_LEN)
-                .then(|| EndpointAddress::parse(&uri))
-                .flatten()
-                .ok_or_else(|| {
-                    DirectoryInvalidArgument::new(format!(
-                        "an excluded endpoint is not an absolute http(s) URI of at most \
-                         {MAX_EXCLUDED_URI_LEN} bytes"
-                    ))
-                })?;
+            if uri.len() > MAX_ENDPOINT_URI_LEN {
+                return Err(DirectoryInvalidArgument::new(format!(
+                    "excluded endpoint {index} is {} bytes long (max {MAX_ENDPOINT_URI_LEN})",
+                    uri.len()
+                )));
+            }
+            let address = EndpointAddress::parse(&uri).ok_or_else(|| {
+                DirectoryInvalidArgument::new(format!(
+                    "excluded endpoint {index} is not an absolute http(s) URI"
+                ))
+            })?;
             exclusions.uris.push(uri);
             exclusions.addresses.push(address);
         }
@@ -117,7 +119,17 @@ impl EndpointExclusions {
     /// differ from the failed ones.
     #[must_use]
     pub fn excludes(&self, uri: &str) -> bool {
-        EndpointAddress::parse(uri).is_none_or(|address| self.addresses.contains(&address))
+        self.exclusion_reason(uri).is_some()
+    }
+
+    /// Why [`excludes`](Self::excludes) leaves `uri` out, or `None` if it does
+    /// not. For error messages, so it does not repeat `uri`.
+    pub(crate) fn exclusion_reason(&self, uri: &str) -> Option<&'static str> {
+        match EndpointAddress::parse(uri) {
+            None => Some("not an absolute http(s) URI"),
+            Some(address) if self.addresses.contains(&address) => Some("excluded"),
+            Some(_) => None,
+        }
     }
 }
 
@@ -197,6 +209,8 @@ mod tests {
             "http://a:",
             "http://[::1]:",
             "http://[::1]:99999",
+            // Nothing is left of the host without its trailing dot.
+            "http://.:8081",
         ] {
             assert_eq!(EndpointAddress::parse(malformed), None, "{malformed}");
             assert!(EndpointExclusions::new([malformed]).is_err(), "{malformed}");
@@ -205,21 +219,104 @@ mod tests {
 
     #[test]
     fn invalid_exclusion_sets_are_rejected_without_reflecting_input() {
-        assert!(EndpointExclusions::new(Vec::<String>::new()).is_err());
+        let rejection = |uris: Vec<String>| EndpointExclusions::new(uris).unwrap_err().message;
+
+        assert_eq!(
+            rejection(Vec::new()),
+            "a filtered lookup needs at least one excluded endpoint"
+        );
         for invalid in [
-            String::new(),
-            "secret-host:8080".to_owned(),
-            "ftp://secret-host".to_owned(),
-            "http://secret-host\r\n".to_owned(),
-            format!("http://secret-host/{}", "a".repeat(MAX_EXCLUDED_URI_LEN)),
+            "",
+            "secret-host:8080",
+            "ftp://secret-host",
+            "http://secret-host\r\n",
         ] {
-            let error = EndpointExclusions::new(["http://ok".to_owned(), invalid]).unwrap_err();
-            assert!(!error.message.contains("secret-host"), "{error}");
+            assert_eq!(
+                rejection(vec!["http://ok".to_owned(), invalid.to_owned()]),
+                "excluded endpoint 1 is not an absolute http(s) URI"
+            );
         }
 
         let uris = |count: usize| (0..count).map(|n| format!("http://worker-{n}"));
         let largest = EndpointExclusions::new(uris(MAX_EXCLUDED_ENDPOINTS)).unwrap();
         assert_eq!(largest.uris().len(), MAX_EXCLUDED_ENDPOINTS);
-        assert!(EndpointExclusions::new(uris(MAX_EXCLUDED_ENDPOINTS + 1)).is_err());
+        assert_eq!(
+            rejection(uris(MAX_EXCLUDED_ENDPOINTS + 1).collect()),
+            "too many excluded endpoints (max 16)"
+        );
+    }
+
+    #[test]
+    fn an_excluded_uri_may_be_as_long_as_a_registered_one() {
+        let prefix = "http://secret-host/";
+        let longest = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_ENDPOINT_URI_LEN - prefix.len())
+        );
+        assert_eq!(longest.len(), MAX_ENDPOINT_URI_LEN);
+        assert!(EndpointExclusions::new([longest.as_str()]).is_ok());
+
+        let error = EndpointExclusions::new([format!("{longest}a")]).unwrap_err();
+        assert_eq!(
+            error.message,
+            "excluded endpoint 0 is 2049 bytes long (max 2048)"
+        );
+    }
+
+    proptest::proptest! {
+        /// Checks the comparison against the host and port the URI was built
+        /// from, not against another parse of it.
+        #[test]
+        fn an_address_is_excluded_in_every_spelling_and_no_other_is(
+            host in "[a-z][a-z0-9-]{0,8}(\\.[a-z][a-z0-9]{0,4}){0,2}",
+            port in proptest::prop_oneof![
+                proptest::strategy::Just(80_u16),
+                proptest::strategy::Just(443_u16),
+                1_u16..,
+            ],
+            other_port in 1_u16..,
+            path in "(/[a-z0-9]{0,4}){0,2}(\\?[a-z]{1,3}=[0-9]{1,3})?",
+        ) {
+            let failed = EndpointExclusions::new([format!("http://{host}:{port}")]).unwrap();
+            let upper = host.to_uppercase();
+            for same in [
+                format!("http://{host}:{port}{path}"),
+                format!("https://{host}:{port}"),
+                format!("http://{upper}:{port}"),
+                format!("http://{host}.:{port}{path}"),
+                format!("http://user@{host}:{port}"),
+            ] {
+                proptest::prop_assert!(failed.excludes(&same), "{}", same);
+            }
+            // Without a port the scheme decides which address it is.
+            proptest::prop_assert_eq!(failed.excludes(&format!("http://{host}{path}")), port == 80);
+            proptest::prop_assert_eq!(failed.excludes(&format!("https://{host}{path}")), port == 443);
+
+            proptest::prop_assert_eq!(
+                failed.excludes(&format!("http://{host}:{other_port}{path}")),
+                other_port == port
+            );
+            for different in [
+                format!("http://{host}x:{port}"),
+                format!("http://x.{host}:{port}"),
+            ] {
+                proptest::prop_assert!(!failed.excludes(&different), "{}", different);
+            }
+        }
+
+        /// Arbitrary text, and text close enough to a URI to get past its
+        /// scheme, never panics. What cannot be excluded is never returned.
+        #[test]
+        fn an_uri_that_cannot_be_excluded_is_never_an_alternative(
+            uri in proptest::prop_oneof![
+                ".*",
+                "https?://([a-z]{1,3}@)?[a-zA-Z0-9.\\[\\]:%-]{0,12}(:[0-9a-z]{0,6})?(/[ -~]{0,4})?",
+            ],
+        ) {
+            let failed = EndpointExclusions::new(["http://failed:8080"]).unwrap();
+            if EndpointExclusions::new([uri.as_str()]).is_err() {
+                proptest::prop_assert!(failed.excludes(&uri));
+            }
+        }
     }
 }

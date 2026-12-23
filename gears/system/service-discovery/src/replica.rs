@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use toolkit::directory::RegistrationLease;
-use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict};
+use toolkit::runtime::{GearInstance, GearManager, GrpcServiceClaimError, ScopedContractPolicy};
 use uuid::Uuid;
 
-use crate::directory_backend::{DirectoryRecord, ServiceClaim};
+use crate::directory_backend::{ClaimOwner, DirectoryRecord, ServiceClaim};
 
 type Key = (String, Uuid);
 
@@ -162,17 +162,18 @@ struct ReplicaState {
 
 struct ClaimObservation {
     version: u64,
-    owner: Option<String>,
+    owner: ClaimOwner,
 }
 
 impl ClaimObservation {
     fn apply(
         &self,
         service: &str,
+        policy: &ScopedContractPolicy,
         instance: &mut Arc<GearInstance>,
         claims: &mut Arc<HashMap<String, ServiceClaim>>,
     ) {
-        let visible = self.owner.as_deref() == Some(instance.gear.as_str());
+        let visible = self.owner.admits(service, &instance.gear, policy);
         apply_claim_to_projection(service, self.version, visible, instance, claims);
     }
 }
@@ -223,9 +224,10 @@ impl DirectoryReplica {
     /// fences delayed writes for the generation.
     ///
     /// # Errors
-    /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
-    /// service name pinned to a different gear; nothing is applied.
-    pub fn apply_write(&self, record: DirectoryRecord) -> Result<(), GrpcServiceNameConflict> {
+    /// Returns [`GrpcServiceClaimError`] if the record advertises a gRPC
+    /// service name that the configuration reserves for other gears; nothing
+    /// is applied.
+    pub fn apply_write(&self, record: DirectoryRecord) -> Result<(), GrpcServiceClaimError> {
         self.apply(record, false).map(|_| ())
     }
 
@@ -233,9 +235,10 @@ impl DirectoryReplica {
     /// newer version is held or its generation was removed.
     ///
     /// # Errors
-    /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
-    /// service name pinned to a different gear; nothing is applied.
-    pub fn apply_change(&self, record: DirectoryRecord) -> Result<(), GrpcServiceNameConflict> {
+    /// Returns [`GrpcServiceClaimError`] if the record advertises a gRPC
+    /// service name that the configuration reserves for other gears; nothing
+    /// is applied.
+    pub fn apply_change(&self, record: DirectoryRecord) -> Result<(), GrpcServiceClaimError> {
         self.apply(record, false).map(|_| ())
     }
 
@@ -246,8 +249,9 @@ impl DirectoryReplica {
     /// because the read model lacks this generation or metadata revision.
     ///
     /// # Errors
-    /// Returns a conflict if the record violates a pinned gRPC service owner.
-    pub fn apply_renewal(&self, record: DirectoryRecord) -> Result<bool, GrpcServiceNameConflict> {
+    /// Returns [`GrpcServiceClaimError`] if the record violates the configured
+    /// gRPC service ownership.
+    pub fn apply_renewal(&self, record: DirectoryRecord) -> Result<bool, GrpcServiceClaimError> {
         self.apply(record, true)
     }
 
@@ -255,7 +259,7 @@ impl DirectoryReplica {
         &self,
         mut record: DirectoryRecord,
         renewal: bool,
-    ) -> Result<bool, GrpcServiceNameConflict> {
+    ) -> Result<bool, GrpcServiceClaimError> {
         let key = (record.instance.gear.clone(), record.instance.instance_id);
         let mut state = self.state.lock();
         let versions = &mut state.versions;
@@ -303,7 +307,7 @@ impl DirectoryReplica {
             record.instance = Arc::new((**current).clone().with_reported_state(reported));
             FullRecordMerge::Record
         } else {
-            Self::refresh_claims(&state.claims, &mut record);
+            self.refresh_claims(&state.claims, &mut record);
             state
                 .versions
                 .get(&key)
@@ -334,8 +338,9 @@ impl DirectoryReplica {
         &self,
         service: String,
         version: u64,
-        owner: Option<String>,
-    ) -> Result<(), GrpcServiceNameConflict> {
+        owner: ClaimOwner,
+    ) -> Result<(), GrpcServiceClaimError> {
+        let policy = self.manager.scoped_contracts();
         let mut state = self.state.lock();
         if state
             .claims
@@ -350,7 +355,7 @@ impl DirectoryReplica {
             let Some(current) = &held.projection else {
                 continue;
             };
-            let visible = claim.owner.as_deref() == Some(current.gear.as_str());
+            let visible = claim.owner.admits(&service, &current.gear, &policy);
             // The service-level observation already fences unchanged projections.
             if held
                 .claims
@@ -361,12 +366,12 @@ impl DirectoryReplica {
             }
             let mut projected = Arc::clone(current);
             let mut claims = Arc::clone(&held.claims);
-            claim.apply(&service, &mut projected, &mut claims);
-            if let Err(conflict) = self
+            claim.apply(&service, &policy, &mut projected, &mut claims);
+            if let Err(error) = self
                 .manager
                 .upsert_record(Arc::clone(&projected), held.lease_expires_at)
             {
-                result = Err(conflict);
+                result = Err(error);
                 continue;
             }
             held.projection = Some(projected);
@@ -376,11 +381,16 @@ impl DirectoryReplica {
         result
     }
 
-    fn refresh_claims(claims: &HashMap<String, ClaimObservation>, record: &mut DirectoryRecord) {
+    fn refresh_claims(
+        &self,
+        claims: &HashMap<String, ClaimObservation>,
+        record: &mut DirectoryRecord,
+    ) {
+        let policy = self.manager.scoped_contracts();
         let observed = Arc::clone(&record.claims);
         for service in observed.keys() {
             if let Some(claim) = claims.get(service) {
-                claim.apply(service, &mut record.instance, &mut record.claims);
+                claim.apply(service, &policy, &mut record.instance, &mut record.claims);
             }
         }
     }
@@ -410,8 +420,8 @@ impl DirectoryReplica {
     /// applied a write-through or feed record after the scan began, since the
     /// scan may predate that write. A local instance missing from the
     /// snapshot is removed and tombstoned unless it was written after the
-    /// scan began. Records that violate pinned gRPC service ownership are
-    /// skipped and treated as missing.
+    /// scan began. Records that violate the configured gRPC service ownership
+    /// are skipped and treated as missing.
     pub fn replace_snapshot(&self, records: Vec<DirectoryRecord>, started: Instant) {
         let mut state = self.state.lock();
         let ReplicaState { versions, claims } = &mut *state;
@@ -420,7 +430,7 @@ impl DirectoryReplica {
         let mut accepted = Vec::with_capacity(records.len());
         let mut retained: HashSet<Key> = HashSet::new();
         for mut record in records {
-            Self::refresh_claims(claims, &mut record);
+            self.refresh_claims(claims, &mut record);
             let key = (record.instance.gear.clone(), record.instance.instance_id);
             if versions
                 .get(&key)
@@ -669,7 +679,9 @@ mod tests {
             },
         )]));
         // The claim removal arrives before this replica learns the registration.
-        replica.apply_claim(service.into(), 2, None).unwrap();
+        replica
+            .apply_claim(service.into(), 2, ClaimOwner::Unclaimed)
+            .unwrap();
         replica.apply_change(stale.clone()).unwrap();
         assert!(
             replica.manager().instances_of("gear")[0]
@@ -679,7 +691,7 @@ mod tests {
 
         // A new claim becomes visible, even if an old record still has a service.
         replica
-            .apply_claim(service.into(), 3, Some("gear".into()))
+            .apply_claim(service.into(), 3, ClaimOwner::Gear("gear".into()))
             .unwrap();
         let late_absent = |record: &DirectoryRecord| {
             let mut older = record.clone();
@@ -703,7 +715,9 @@ mod tests {
         );
 
         replica.apply_removal("gear", id, stale.generation);
-        replica.apply_claim(service.into(), 4, None).unwrap();
+        replica
+            .apply_claim(service.into(), 4, ClaimOwner::Unclaimed)
+            .unwrap();
         replica.apply_change(stale.clone()).unwrap();
         assert!(replica.manager().instances_of("gear").is_empty());
 
@@ -713,11 +727,57 @@ mod tests {
         replica.apply_change(successor).unwrap();
         replica.apply_change(stale).unwrap();
         replica
-            .apply_claim(service.into(), 3, Some("gear".into()))
+            .apply_claim(service.into(), 3, ClaimOwner::Gear("gear".into()))
             .unwrap();
         let instances = replica.manager().instances_of("gear");
         assert_eq!(instances[0].state(), InstanceState::Draining);
         assert!(instances[0].grpc_services.is_empty());
+    }
+
+    /// A shared claim exposes the service of each configured publisher and of
+    /// no other gear, whichever of the claim and the record arrives first.
+    #[test]
+    fn shared_claim_visibility_follows_the_scoped_policy() {
+        const SERVICE: &str = "billing.v1.Rates";
+        for claim_first in [true, false] {
+            for (gear, listed) in [("ecb", true), ("unlisted", false)] {
+                let replica = replica();
+                let publishers = [("ecb".to_owned(), vec!["gts:ecb".to_owned()])].into();
+                replica.manager().set_scoped_contracts(Arc::new(
+                    ScopedContractPolicy::default()
+                        .with_contract("billing.Rates.v1", Some(SERVICE), &publishers)
+                        .unwrap(),
+                ));
+                // Observed while the claim was still vacant.
+                let mut observed = record(gear, Uuid::new_v4(), ReportedState::Serving, 1);
+                observed.claims = Arc::new(HashMap::from([(
+                    SERVICE.to_owned(),
+                    ServiceClaim {
+                        endpoint: Endpoint::http("127.0.0.1", 9000),
+                        version: 1,
+                        visible: false,
+                    },
+                )]));
+                let share = || {
+                    replica
+                        .apply_claim(SERVICE.into(), 2, ClaimOwner::Shared)
+                        .unwrap();
+                };
+                if claim_first {
+                    share();
+                }
+                replica.apply_change(observed).unwrap();
+                if !claim_first {
+                    share();
+                }
+                let stored = &replica.manager().instances_of(gear)[0];
+                assert_eq!(
+                    stored.grpc_services.contains_key(SERVICE),
+                    listed,
+                    "{gear} claim_first={claim_first}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -756,7 +816,7 @@ mod tests {
                     replica.apply_change(refresh).unwrap();
                 } else {
                     replica
-                        .apply_claim(service.into(), 2, Some("gear".into()))
+                        .apply_claim(service.into(), 2, ClaimOwner::Gear("gear".into()))
                         .unwrap();
                 }
                 assert!(
