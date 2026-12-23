@@ -1,0 +1,19 @@
+# actionlint configuration (run via `make check-workflows`).
+self-hosted-runner:
+  # Our self-hosted pools; today they are picked through expressions, a literal `runs-on` must still pass.
+  labels:
+    - gears-large
+    - gears-small
+    - gears-small-vm
+paths:
+  # Jobs disabled on purpose with `if: false`.
+  .github/workflows/pr-governance.yml:
+    ignore:
+      - 'constant expression "false" in condition'
+  .github/workflows/pr-reviewer-check.yml:
+    ignore:
+      - 'constant expression "false" in condition'
+  # `concurrency.queue` is a newer GitHub key; drop this once actionlint supports it.
+  .github/workflows/publish-artifacts.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency"'

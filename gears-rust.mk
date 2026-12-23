@@ -206,7 +206,7 @@ dylint-oagw-cluster:
 	$(call check_tool_version,cargo-gears,>=$(CARGO_GEARS_VERSION))
 	cargo gears lint --dylint -P cf-gears-oagw -F cluster
 
-.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver
+.PHONY: ensure-submodules lychee web-docs-check geiger gts-docs docker-pins validate-gear-names pr-review-lint pr-review-test check-packaging-metadata check-release-config check-release-resolver check-workflows
 
 ## Verify git submodules (e.g. guidelines/DNA) are initialized; fails otherwise.
 ensure-submodules:
@@ -291,6 +291,18 @@ check-release-config: py-env
 check-release-resolver: py-env
 	$(call print_target_banner)
 	@$(PYTHON) -m unittest discover -s tools/scripts/tests
+
+## Lint GitHub Actions workflows with actionlint (shellcheck/pyflakes integrations are off; enabling them is a follow-up)
+# CI (ci.yml, job repo-checks) runs the same actionlint version and flags from the pinned rhysd/actionlint image; keep them in sync.
+check-workflows:
+	$(call print_target_banner)
+	@command -v actionlint >/dev/null 2>&1 || { \
+		echo "actionlint not found. Install it with one of:" >&2; \
+		echo "  go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12" >&2; \
+		echo "  brew install actionlint" >&2; \
+		echo "  or download a release binary: https://github.com/rhysd/actionlint/releases/tag/v1.7.12" >&2; \
+		exit 1; }
+	@actionlint -shellcheck= -pyflakes=
 
 # -------- Studio --------
 

@@ -167,6 +167,7 @@ jobs:
             ci:
               - '.github/workflows/**'
               - '.github/actions/**'
+              - '.github/actionlint.yaml'
 
   # ── Jobs ──────────────────────────────────────────────────────────────
 
@@ -332,6 +333,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Same flags as `make check-workflows` in gears-rust.mk (the local entry point); keep them in sync.
+      - name: Lint GitHub Actions workflows
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        with:
+          args: -shellcheck= -pyflakes=
 
       - name: Validate gear naming conventions
         run: python3 tools/scripts/validate_gear_names.py
@@ -510,7 +517,7 @@ jobs:
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-sdk-db
 
       - name: Test quota-enforcement storage plugin (pg integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=quota-enforcement-pg
 
       - name: Test k8s-cluster-plugin (k3s L2+L3 integration)
