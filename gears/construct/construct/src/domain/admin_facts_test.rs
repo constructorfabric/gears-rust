@@ -268,6 +268,7 @@ async fn a_caller_without_the_permission_or_with_a_narrower_scope_is_no_administ
                 fixture.subject,
                 "project",
                 &json!({ "name": "Go" }),
+                None,
                 &[],
             )
             .await;
@@ -312,6 +313,7 @@ async fn each_operation_asks_for_the_permission_to_administer_facts_in_the_calle
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await
@@ -406,6 +408,7 @@ async fn an_add_stores_a_ticket_and_its_link_to_a_product_in_one_plan() {
             fixture.subject,
             "ticket",
             &json!({ "id": "ATL" }),
+            None,
             &[("belongs_to".to_owned(), product.clone())],
         )
         .await
@@ -455,6 +458,7 @@ async fn an_add_of_a_value_held_already_refuses_links() {
             fixture.subject,
             "product",
             &json!({ "name": "Atlas" }),
+            None,
             &[("uses".to_owned(), product)],
         )
         .await;
@@ -496,7 +500,14 @@ async fn an_add_refuses_a_link_that_does_not_fit_and_stores_nothing() {
         ),
     ] {
         let refused = service
-            .add(&fixture.admin(), fixture.subject, property, &value, &links)
+            .add(
+                &fixture.admin(),
+                fixture.subject,
+                property,
+                &value,
+                None,
+                &links,
+            )
             .await;
         assert!(
             matches!(
@@ -520,6 +531,7 @@ async fn an_add_stores_a_new_fact_as_the_administrator() {
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await
@@ -569,6 +581,7 @@ async fn an_add_for_a_subject_without_a_profile_creates_it() {
             fixture.subject,
             "me",
             &json!({ "name": "Engineer" }),
+            None,
             &[],
         )
         .await
@@ -592,6 +605,7 @@ async fn an_add_of_a_held_value_or_a_second_one_valued_value_names_the_held_fact
             fixture.subject,
             "project",
             &json!({ "name": "Rust" }),
+            None,
             &[],
         )
         .await;
@@ -601,6 +615,7 @@ async fn an_add_of_a_held_value_or_a_second_one_valued_value_names_the_held_fact
             fixture.subject,
             "me",
             &json!({ "name": "Manager" }),
+            None,
             &[],
         )
         .await;
@@ -627,6 +642,7 @@ async fn an_unknown_property_or_a_value_its_schema_does_not_take_is_invalid() {
             fixture.subject,
             "shoe_size",
             &json!(42),
+            None,
             &[],
         )
         .await;
@@ -636,6 +652,7 @@ async fn an_unknown_property_or_a_value_its_schema_does_not_take_is_invalid() {
             fixture.subject,
             "project",
             &json!(42),
+            None,
             &[],
         )
         .await;
@@ -655,6 +672,100 @@ async fn an_unknown_property_or_a_value_its_schema_does_not_take_is_invalid() {
 }
 
 #[tokio::test]
+async fn a_commitment_is_added_under_the_project_that_owns_it() {
+    let fixture = Fixture::new();
+    let service = fixture.service();
+    let project = fixture.fact("project");
+    let value = json!({ "kind": "action", "text": "book the review" });
+
+    let added = service
+        .add(
+            &fixture.admin(),
+            fixture.subject,
+            "commitment",
+            &value,
+            Some(&project),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(added.category, Category::COMMITMENT);
+    let plans = fixture.writer.plans();
+    assert_eq!(plans.len(), 1);
+    assert!(matches!(
+        &plans[0].steps[0].change,
+        Change::AddEntity { owner: Some(owner), .. } if owner == &project
+    ));
+}
+
+#[tokio::test]
+async fn an_owner_is_required_for_an_owned_kind_and_refused_for_the_persons_own() {
+    let fixture = Fixture::new();
+    let service = fixture.service();
+    let project = fixture.fact("project");
+    let value = json!({ "kind": "action", "text": "book the review" });
+    let admin = fixture.admin();
+
+    let ownerless = service
+        .add(&admin, fixture.subject, "commitment", &value, None, &[])
+        .await;
+    let held = service
+        .add(
+            &admin,
+            fixture.subject,
+            "commitment",
+            &value,
+            Some(&project),
+            &[],
+        )
+        .await
+        .unwrap();
+    let other = json!({ "kind": "action", "text": "send the notes" });
+    let under_commitment = service
+        .add(
+            &admin,
+            fixture.subject,
+            "commitment",
+            &other,
+            Some(&held.node_key),
+            &[],
+        )
+        .await;
+    let gone = service
+        .add(
+            &admin,
+            fixture.subject,
+            "commitment",
+            &value,
+            Some(&NodeKey("construct:t:missing".to_owned())),
+            &[],
+        )
+        .await;
+    let owned_root = service
+        .add(
+            &admin,
+            fixture.subject,
+            "project",
+            &json!({ "name": "Go" }),
+            Some(&project),
+            &[],
+        )
+        .await;
+
+    for refused in [ownerless, under_commitment, gone, owned_root] {
+        assert!(
+            matches!(
+                refused,
+                Err(DomainError::InvalidValue { field: "owner", .. })
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(fixture.writer.plans().len(), 1);
+}
+
+#[tokio::test]
 async fn an_add_or_edit_while_personalization_is_off_stores_nothing_and_says_why() {
     let fixture = Fixture::new();
     let service = fixture.service_over(Arc::new(AllowResolver), Some(OFF), Vec::new());
@@ -666,6 +777,7 @@ async fn an_add_or_edit_while_personalization_is_off_stores_nothing_and_says_why
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await;
@@ -728,6 +840,7 @@ async fn a_blocked_value_stores_nothing() {
             fixture.subject,
             "project",
             &json!({ "name": "secret" }),
+            None,
             &[],
         )
         .await;
@@ -751,6 +864,7 @@ async fn without_the_opt_in_an_add_or_edit_is_not_configured_and_read_and_delete
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await;
@@ -1137,6 +1251,7 @@ async fn a_writer_failure_is_unavailable_and_records_nothing() {
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await;
@@ -1177,6 +1292,7 @@ async fn an_add_after_a_conflict_is_built_again_on_the_new_version() {
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await
@@ -1203,6 +1319,7 @@ async fn an_add_whose_value_lands_meanwhile_is_held_on_the_new_version() {
             fixture.subject,
             "project",
             &json!({ "name": "Go" }),
+            None,
             &[],
         )
         .await;
@@ -1587,7 +1704,14 @@ async fn a_policy_service_that_outlasts_the_budget_cuts_off_an_add_edit_or_delet
 
     let started = tokio::time::Instant::now();
     let added = service
-        .add(&fixture.admin(), fixture.subject, "me", &json!("Lead"), &[])
+        .add(
+            &fixture.admin(),
+            fixture.subject,
+            "me",
+            &json!("Lead"),
+            None,
+            &[],
+        )
         .await;
     assert!(
         matches!(added, Err(DomainError::Unavailable(_))),
