@@ -492,7 +492,19 @@ impl PullRequestRepository for SeaOrmPullRequestRepository {
         number: i64,
     ) -> Result<Option<PullRequest>, DomainError> {
         let conn = self.db.conn()?;
-        pull_request_find_by_number_in(&conn, scope, repo_id, number).await
+        let row = pull_request_find_by_number_in(&conn, scope, repo_id, number).await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn find_record_by_number(
+        &self,
+        scope: &AccessScope,
+        repo_id: i64,
+        number: i64,
+    ) -> Result<Option<PullRequestRecord>, DomainError> {
+        let conn = self.db.conn()?;
+        let row = pull_request_find_by_number_in(&conn, scope, repo_id, number).await?;
+        Ok(row.map(Into::into))
     }
 
     async fn open_head_shas(
@@ -2585,8 +2597,8 @@ async fn pull_request_find_by_number_in<C: DBRunner>(
     scope: &AccessScope,
     repo_id: i64,
     number: i64,
-) -> Result<Option<PullRequest>, DomainError> {
-    let row = PullRequestEntity::find()
+) -> Result<Option<pull_requests::Model>, DomainError> {
+    PullRequestEntity::find()
         .secure()
         .scope_with(scope)
         .filter(
@@ -2596,9 +2608,7 @@ async fn pull_request_find_by_number_in<C: DBRunner>(
         )
         .one(conn)
         .await
-        .map_err(map_scope_error)?;
-
-    Ok(row.map(Into::into))
+        .map_err(map_scope_error)
 }
 
 async fn commit_count_by_repo_in<C: DBRunner>(

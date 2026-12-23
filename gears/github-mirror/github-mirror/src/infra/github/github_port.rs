@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use toolkit_security::AccessScope;
@@ -5,7 +7,7 @@ use toolkit_security::AccessScope;
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, GithubPort, IssueListing, Listing,
-    ListingCompleteness, ListingState, PullListing, RateLimitQuota, RepoRef,
+    ListingCompleteness, ListingState, PullBatchEntry, PullListing, RateLimitQuota, RepoRef,
 };
 use crate::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -16,18 +18,19 @@ use crate::domain::repo::{
 };
 
 use super::github_json::{
-    DerivedContributors, GhArtifactsPage, GhBranch, GhCheckRunsPage, GhComment, GhCommit,
-    GhCommitComment, GhCommitDetail, GhCommitStatus, GhComparison, GhDeployment, GhIssue,
-    GhIssueEvent, GhIssueReaction, GhLabel, GhMilestone, GhPullFile, GhPullRequest, GhRelease,
-    GhRepository, GhReview, GhReviewComment, GhTag, GhWorkflowJobsPage, GhWorkflowRunsPage,
-    GhWorkflowsPage, artifact_record, branch_record, check_run_record, comment_record,
-    commit_comment_record, commit_file_record, commit_record, commit_status_record,
-    deployment_record, derive_commit_people, derive_issue_people, derive_pull_people,
-    issue_event_record, issue_reaction_record, issue_record, issue_timeline_record, label_record,
-    milestone_record, pull_request_commit_record, pull_request_file_record, pull_request_record,
-    release_record, repository_record, review_comment_record, review_record, review_thread_record,
-    roles, tag_record, workflow_job_record, workflow_record, workflow_run_record,
+    GhArtifactsPage, GhBranch, GhCheckRunsPage, GhComment, GhCommit, GhCommitComment,
+    GhCommitDetail, GhCommitStatus, GhComparison, GhDeployment, GhIssue, GhIssueEvent,
+    GhIssueReaction, GhLabel, GhMilestone, GhPullFile, GhPullRequest, GhRelease, GhRepository,
+    GhReview, GhReviewComment, GhTag, GhWorkflowJobsPage, GhWorkflowRunsPage, GhWorkflowsPage,
+    artifact_record, branch_record, check_run_record, comment_record, commit_comment_record,
+    commit_file_record, commit_record, commit_status_record, deployment_record,
+    derive_commit_people, derive_issue_people, derive_pull_people, issue_event_record,
+    issue_reaction_record, issue_record, issue_timeline_record, label_record, milestone_record,
+    pull_request_commit_record, pull_request_file_record, pull_request_record, release_record,
+    repository_record, review_comment_record, review_records, review_thread_record, tag_record,
+    workflow_job_record, workflow_record, workflow_run_record,
 };
+use super::pull_batch::{pull_batch_entries, pull_batch_query, pull_batch_variables};
 use super::{FIRST_PAGE_SIZE, FetchedPage, GithubClient, updated_after_param};
 
 /// The query text is fixed; `owner`, `name` and the pull number travel as
@@ -682,20 +685,23 @@ impl GithubPort for GithubClient {
         let url =
             format!("/repos/{owner}/{name}/pulls/{number}/reviews?per_page={FIRST_PAGE_SIZE}");
         let (page, _): (Vec<GhReview>, bool) = self.get_json_all(&url, options).await?;
-        let mut reviewers = DerivedContributors::default();
-        for review in &page {
-            reviewers.track(
-                repo_id,
-                review.user.as_ref(),
-                roles::REVIEWER,
-                review.submitted_at.as_deref(),
-            );
-        }
-        let reviews = page
-            .into_iter()
-            .map(|r| review_record(repo_id, number, r))
-            .collect();
-        Ok((reviews, reviewers.into_records()))
+        Ok(review_records(repo_id, number, page))
+    }
+
+    async fn get_pull_request_batch(
+        &self,
+        repo: RepoRef<'_>,
+        numbers: &[i64],
+        options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+        let answer = self
+            .post_graphql(
+                &pull_batch_query(numbers.len()),
+                pull_batch_variables(repo.owner, repo.name, numbers),
+                options,
+            )
+            .await?;
+        Ok(pull_batch_entries(repo.repo_id, numbers.len(), &answer))
     }
 
     async fn get_pull_request_files(

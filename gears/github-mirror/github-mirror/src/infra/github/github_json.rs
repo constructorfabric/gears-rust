@@ -1343,6 +1343,27 @@ pub(super) fn review_record(repo_id: i64, pull_number: i64, r: GhReview) -> Revi
     }
 }
 
+pub(super) fn review_records(
+    repo_id: i64,
+    pull_number: i64,
+    reviews: Vec<GhReview>,
+) -> (Vec<ReviewRecord>, Vec<ContributorRecord>) {
+    let mut reviewers = DerivedContributors::default();
+    for review in &reviews {
+        reviewers.track(
+            repo_id,
+            review.user.as_ref(),
+            roles::REVIEWER,
+            review.submitted_at.as_deref(),
+        );
+    }
+    let records = reviews
+        .into_iter()
+        .map(|review| review_record(repo_id, pull_number, review))
+        .collect();
+    (records, reviewers.into_records())
+}
+
 pub(super) fn commit_record(repo_id: i64, c: GhCommit) -> CommitRecord {
     CommitRecord {
         repo_id,

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use strum::IntoEnumIterator;
@@ -251,6 +251,19 @@ pub struct PullDetail {
     /// People seen reviewing; the review objects do not survive the mapping
     /// to `ReviewRecord`, so they are harvested here.
     pub contributors: Vec<ContributorRecord>,
+}
+
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullBatchEntry {
+    pub updated_at: String,
+    pub lines_added: i64,
+    pub lines_removed: i64,
+    pub comments_count: i64,
+    pub declared: DeclaredCounts,
+    pub reviews: Option<(Vec<ReviewRecord>, Vec<ContributorRecord>)>,
+    pub commits: Option<Vec<PullRequestCommitRecord>>,
+    pub review_threads: Option<Vec<ReviewThreadRecord>>,
 }
 
 /// What indexing the commit family lists.
@@ -658,6 +671,15 @@ pub trait GithubPort: Send + Sync {
         number: i64,
         options: &FetchOptions,
     ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError>;
+
+    async fn get_pull_request_batch(
+        &self,
+        _repo: RepoRef<'_>,
+        _numbers: &[i64],
+        _options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+        Ok(HashMap::new())
+    }
 
     /// Every review of pull request `number`, and the people who wrote them:
     /// `GET /repos/{owner}/{name}/pulls/{number}/reviews`, all pages.

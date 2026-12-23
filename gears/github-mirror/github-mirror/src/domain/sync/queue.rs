@@ -240,6 +240,29 @@ impl TaskQueue {
         Some(task.clone())
     }
 
+    #[must_use]
+    pub fn next_pending_entity_ids(
+        &self,
+        session_id: Uuid,
+        kind: TaskKind,
+        limit: usize,
+    ) -> Vec<String> {
+        let inner = self.lock();
+        let Some(bucket) = inner
+            .pending
+            .get(&(session_id, kind.phase(), Lane::of(kind)))
+        else {
+            return Vec::new();
+        };
+        bucket
+            .values()
+            .filter_map(|id| inner.by_id.get(id))
+            .filter(|task| task.kind == kind)
+            .filter_map(|task| task.entity_id.clone())
+            .take(limit)
+            .collect()
+    }
+
     pub fn complete_task(&self, task_id: Uuid) {
         self.finish_task(task_id, TaskStatus::Done);
     }

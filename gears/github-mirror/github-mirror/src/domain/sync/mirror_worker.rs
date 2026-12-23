@@ -26,8 +26,9 @@ use super::verification::{CountGap, GapOutcome, pull_gaps};
 use super::worker::{Worker, WorkerContext};
 use crate::domain::error::DomainError;
 use crate::domain::ports::github::{
-    ActionsListing, CommitDetail, CommitListing, FetchOptions, GithubPort, IssueDetail, Listing,
-    ListingCompleteness, ListingState, MetadataListing, PullDetail, RepoRef,
+    ActionsListing, CommitDetail, CommitListing, FetchOptions, ForceMode, GithubPort, IssueDetail,
+    Listing, ListingCompleteness, ListingState, MetadataListing, PullBatchEntry, PullDetail,
+    RepoRef,
 };
 use crate::domain::repo::{
     CommitRecord, ContributorRecord, IssueRecord, PullRequestRecord, PullRequestRepository,
@@ -35,7 +36,14 @@ use crate::domain::repo::{
 };
 use crate::domain::scope::{CollectionMode, ScopeConfig};
 
-const PAGES_AT_ONCE: u32 = 2;
+const PULLS_PER_BATCH: usize = 20;
+
+#[domain_model]
+#[derive(Debug)]
+struct PullBatch {
+    size: usize,
+    entries: HashMap<i64, PullBatchEntry>,
+}
 
 /// What a family's walk leaves for the next run once it reached its end.
 #[domain_model]
@@ -320,6 +328,7 @@ pub struct MirrorWorker {
     run: Arc<RunState>,
     configured_scope: ScopeConfig,
     session: Option<JobSession>,
+    pull_batch: tokio::sync::Mutex<PullBatch>,
 }
 
 impl MirrorWorker {
@@ -342,6 +351,10 @@ impl MirrorWorker {
             run,
             configured_scope,
             session: None,
+            pull_batch: tokio::sync::Mutex::new(PullBatch {
+                size: PULLS_PER_BATCH,
+                entries: HashMap::new(),
+            }),
         }
     }
 
@@ -661,29 +674,25 @@ impl MirrorWorker {
         let repo = run.repo_ref()?;
         let options = &run.options;
         let mut page = 1;
-        'walk: while !ctx.cancel.is_cancelled() {
-            let pages_at_once = pages_from(page);
-            let end = page + pages_at_once;
-            let requests =
-                (page..end).map(|p| github.get_issue_comments_page(repo, since, p, options));
-            for listing in futures::future::join_all(requests).await {
-                let mut listing = listing?;
-                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
-                    break 'walk;
-                }
-                run.record_completeness(&listing.complete);
-                run.absorb_contributors(std::mem::take(&mut listing.contributors));
-                let comments = count(&listing.comments);
-                let last_page = listing.swept_to_end;
-                self.writer
-                    .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
-                    .await?;
-                run.tally(|s| s.comments_synced += comments);
-                if last_page {
-                    break 'walk;
-                }
+        while !ctx.cancel.is_cancelled() {
+            let mut listing = github
+                .get_issue_comments_page(repo, since, page, options)
+                .await?;
+            if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                break;
             }
-            page += pages_at_once;
+            run.record_completeness(&listing.complete);
+            run.absorb_contributors(std::mem::take(&mut listing.contributors));
+            let comments = count(&listing.comments);
+            let last_page = listing.swept_to_end;
+            self.writer
+                .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                .await?;
+            run.tally(|s| s.comments_synced += comments);
+            if last_page {
+                break;
+            }
+            page += 1;
         }
         Ok(())
     }
@@ -701,31 +710,26 @@ impl MirrorWorker {
         let repo = run.repo_ref()?;
         let options = &run.options;
         let mut page = 1;
-        'walk: while !ctx.cancel.is_cancelled() {
-            let pages_at_once = pages_from(page);
-            let end = page + pages_at_once;
-            let requests = (page..end).map(|p| github.get_issue_events_page(repo, p, options));
-            for listing in futures::future::join_all(requests).await {
-                let mut listing = listing?;
-                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
-                    break 'walk;
-                }
-                let all_older = !listing.issue_events.is_empty()
-                    && listing
-                        .issue_events
-                        .iter()
-                        .all(|e| is_stale(Some(&e.created_at), stop_at));
-                let events = count(&listing.issue_events);
-                let last_page = listing.swept_to_end || all_older;
-                self.writer
-                    .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
-                    .await?;
-                run.tally(|s| s.issue_events_synced += events);
-                if last_page {
-                    break 'walk;
-                }
+        while !ctx.cancel.is_cancelled() {
+            let mut listing = github.get_issue_events_page(repo, page, options).await?;
+            if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                break;
             }
-            page += pages_at_once;
+            let all_older = !listing.issue_events.is_empty()
+                && listing
+                    .issue_events
+                    .iter()
+                    .all(|e| is_stale(Some(&e.created_at), stop_at));
+            let events = count(&listing.issue_events);
+            let last_page = listing.swept_to_end || all_older;
+            self.writer
+                .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                .await?;
+            run.tally(|s| s.issue_events_synced += events);
+            if last_page {
+                break;
+            }
+            page += 1;
         }
         Ok(())
     }
@@ -842,50 +846,46 @@ impl MirrorWorker {
         let repo = run.repo_ref()?;
         let options = &run.options;
         let mut page = 1;
-        'walk: while !ctx.cancel.is_cancelled() {
-            let pages_at_once = pages_from(page);
-            let end = page + pages_at_once;
-            let requests =
-                (page..end).map(|p| github.get_pull_requests_page(repo, state, p, options));
-            for listing in futures::future::join_all(requests).await {
-                let mut listing = listing?;
-                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
-                    break 'walk;
-                }
-                if stop_before.is_none() {
-                    run.record_completeness(&listing.complete);
-                }
-                let all_older = !listing.pull_requests.is_empty()
-                    && listing
-                        .pull_requests
-                        .iter()
-                        .all(|p| is_stale(Some(&p.updated_at), stop_before));
-                let last_page = listing.swept_to_end || all_older;
-                listing.pull_requests.retain(|p| {
-                    let wanted = p.state == "open" || !is_stale(Some(&p.updated_at), options.since);
-                    wanted && swept.insert(p.number)
-                });
-                let seen: Vec<&str> = listing
+        while !ctx.cancel.is_cancelled() {
+            let mut listing = github
+                .get_pull_requests_page(repo, state, page, options)
+                .await?;
+            if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                break;
+            }
+            if stop_before.is_none() {
+                run.record_completeness(&listing.complete);
+            }
+            let all_older = !listing.pull_requests.is_empty()
+                && listing
                     .pull_requests
                     .iter()
-                    .map(|p| p.updated_at.as_str())
-                    .collect();
-                high = high_water(&seen, high);
+                    .all(|p| is_stale(Some(&p.updated_at), stop_before));
+            let last_page = listing.swept_to_end || all_older;
+            listing.pull_requests.retain(|p| {
+                let wanted = p.state == "open" || !is_stale(Some(&p.updated_at), options.since);
+                wanted && swept.insert(p.number)
+            });
+            let seen: Vec<&str> = listing
+                .pull_requests
+                .iter()
+                .map(|p| p.updated_at.as_str())
+                .collect();
+            high = high_water(&seen, high);
 
-                let candidates = pull_candidates(&listing.pull_requests, start.updated_after);
-                run.absorb_contributors(std::mem::take(&mut listing.contributors));
-                let pulls = count(&listing.pull_requests);
-                self.writer
-                    .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
-                    .await?;
-                self.seed_refinements(ctx, Entity::PullRequest, candidates)
-                    .await?;
-                run.tally(|s| s.pull_requests_synced += pulls);
-                if last_page {
-                    break 'walk;
-                }
+            let candidates = pull_candidates(&listing.pull_requests, start.updated_after);
+            run.absorb_contributors(std::mem::take(&mut listing.contributors));
+            let pulls = count(&listing.pull_requests);
+            self.writer
+                .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
+                .await?;
+            self.seed_refinements(ctx, Entity::PullRequest, candidates)
+                .await?;
+            run.tally(|s| s.pull_requests_synced += pulls);
+            if last_page {
+                break;
             }
-            page += pages_at_once;
+            page += 1;
         }
         Ok(high)
     }
@@ -903,29 +903,25 @@ impl MirrorWorker {
         let repo = run.repo_ref()?;
         let options = &run.options;
         let mut page = 1;
-        'walk: while !ctx.cancel.is_cancelled() {
-            let pages_at_once = pages_from(page);
-            let end = page + pages_at_once;
-            let requests =
-                (page..end).map(|p| github.get_pull_request_comments_page(repo, since, p, options));
-            for listing in futures::future::join_all(requests).await {
-                let mut listing = listing?;
-                if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
-                    break 'walk;
-                }
-                run.record_completeness(&listing.complete);
-                run.absorb_contributors(std::mem::take(&mut listing.contributors));
-                let comments = count(&listing.review_comments);
-                let last_page = listing.swept_to_end;
-                self.writer
-                    .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
-                    .await?;
-                run.tally(|s| s.review_comments_synced += comments);
-                if last_page {
-                    break 'walk;
-                }
+        while !ctx.cancel.is_cancelled() {
+            let mut listing = github
+                .get_pull_request_comments_page(repo, since, page, options)
+                .await?;
+            if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
+                break;
             }
-            page += pages_at_once;
+            run.record_completeness(&listing.complete);
+            run.absorb_contributors(std::mem::take(&mut listing.contributors));
+            let comments = count(&listing.review_comments);
+            let last_page = listing.swept_to_end;
+            self.writer
+                .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
+                .await?;
+            run.tally(|s| s.review_comments_synced += comments);
+            if last_page {
+                break;
+            }
+            page += 1;
         }
         Ok(())
     }
@@ -938,7 +934,11 @@ impl MirrorWorker {
         let run = &self.run;
         let repo_id = run.repo_id()?;
         let number = entity_number(task)?;
-        let mut detail = self.fetch_pull_detail(number).await?;
+        let batched = self.fetch_batched_pull_detail(ctx, task, number).await?;
+        let mut detail = match batched {
+            Some(detail) => detail,
+            None => self.fetch_pull_detail(number).await?,
+        };
 
         let gaps = pull_gaps(&detail);
         let threads_complete = detail.review_threads_complete;
@@ -972,6 +972,113 @@ impl MirrorWorker {
         }
         self.mark_refined(Entity::PullRequest, &number.to_string())
             .await
+    }
+
+    async fn fetch_batched_pull_detail(
+        &self,
+        ctx: &WorkerContext,
+        task: &ExtractionTask,
+        number: i64,
+    ) -> Result<Option<PullDetail>, DomainError> {
+        let run = &self.run;
+        let github = &self.github;
+        let repo = run.repo_ref()?;
+        let options = &run.options;
+        if options.force == ForceMode::Full || task.attempt > 0 {
+            return Ok(None);
+        }
+        let Some(batched) = self.take_batched_pull(ctx, number).await? else {
+            return Ok(None);
+        };
+        let stored = self
+            .pull_requests
+            .find_record_by_number(&run.scope, repo.repo_id, number)
+            .await?;
+        let Some(stored) = stored.filter(|pull| pull.updated_at == batched.updated_at) else {
+            return Ok(None);
+        };
+        let (reviews, contributors) = match batched.reviews {
+            Some(reviews) => reviews,
+            None => {
+                github
+                    .get_pull_request_reviews(repo, number, options)
+                    .await?
+            }
+        };
+        let files = github.get_pull_request_files(repo, number, options).await?;
+        let commits = match batched.commits {
+            Some(commits) => commits,
+            None => {
+                github
+                    .get_pull_request_commits(repo, number, options)
+                    .await?
+            }
+        };
+        let (review_threads, review_threads_complete) = match batched.review_threads {
+            Some(threads) => (threads, true),
+            None => github.get_review_threads(repo, number, options).await?,
+        };
+        Ok(Some(PullDetail {
+            pull_request: PullRequestRecord {
+                lines_added: batched.lines_added,
+                lines_removed: batched.lines_removed,
+                comments_count: Some(batched.comments_count),
+                ..stored
+            },
+            reviews,
+            files,
+            commits,
+            review_threads,
+            review_threads_complete,
+            declared: batched.declared,
+            contributors,
+        }))
+    }
+
+    async fn take_batched_pull(
+        &self,
+        ctx: &WorkerContext,
+        number: i64,
+    ) -> Result<Option<PullBatchEntry>, DomainError> {
+        let run = &self.run;
+        let mut batch = self.pull_batch.lock().await;
+        if let Some(entry) = batch.entries.remove(&number) {
+            return Ok(Some(entry));
+        }
+        if batch.size == 0 {
+            return Ok(None);
+        }
+        let waiting = ctx.queue.next_pending_entity_ids(
+            run.session_id,
+            TaskKind::Refine(Entity::PullRequest),
+            batch.size + batch.entries.len(),
+        );
+        let mut numbers = vec![number];
+        numbers.extend(
+            waiting
+                .iter()
+                .filter_map(|id| id.parse::<i64>().ok())
+                .filter(|waiting| !batch.entries.contains_key(waiting))
+                .take(batch.size - 1),
+        );
+        match self
+            .github
+            .get_pull_request_batch(run.repo_ref()?, &numbers, &run.options)
+            .await
+        {
+            Ok(entries) => batch.entries.extend(entries),
+            Err(DomainError::Cancelled) => return Err(DomainError::Cancelled),
+            Err(e) => {
+                batch.size /= 2;
+                tracing::warn!(
+                    pulls = numbers.len(),
+                    next_size = batch.size,
+                    error = %e.public_text(),
+                    "a batched pull request read failed; reading this pull over REST"
+                );
+            }
+        }
+        Ok(batch.entries.remove(&number))
     }
 
     async fn fetch_pull_detail(&self, number: i64) -> Result<PullDetail, DomainError> {
@@ -1110,19 +1217,14 @@ impl MirrorWorker {
         let repo = self.run.repo_ref()?;
         let options = &self.run.options;
         let mut page = from_page;
-        'walk: while !ctx.cancel.is_cancelled() {
-            let pages_at_once = pages_from(page);
-            let end = page + pages_at_once;
-            let requests = (page..end).map(|p| github.get_commits_page(repo, p, options));
-            for listing in futures::future::join_all(requests).await {
-                let listing = listing?;
-                let last_page = listing.swept_to_end;
-                self.save_commit_listing(ctx, listing, swept).await?;
-                if last_page {
-                    break 'walk;
-                }
+        while !ctx.cancel.is_cancelled() {
+            let listing = github.get_commits_page(repo, page, options).await?;
+            let last_page = listing.swept_to_end;
+            self.save_commit_listing(ctx, listing, swept).await?;
+            if last_page {
+                break;
             }
-            page += pages_at_once;
+            page += 1;
         }
         Ok(())
     }
@@ -1164,19 +1266,14 @@ impl MirrorWorker {
         let repo = self.run.repo_ref()?;
         let options = &self.run.options;
         let mut page = 1;
-        'walk: while !ctx.cancel.is_cancelled() {
-            let pages_at_once = pages_from(page);
-            let end = page + pages_at_once;
-            let requests = (page..end).map(|p| github.get_commit_comments_page(repo, p, options));
-            for listing in futures::future::join_all(requests).await {
-                let listing = listing?;
-                let last_page = listing.swept_to_end;
-                self.save_commit_listing(ctx, listing, swept).await?;
-                if last_page {
-                    break 'walk;
-                }
+        while !ctx.cancel.is_cancelled() {
+            let listing = github.get_commit_comments_page(repo, page, options).await?;
+            let last_page = listing.swept_to_end;
+            self.save_commit_listing(ctx, listing, swept).await?;
+            if last_page {
+                break;
             }
-            page += pages_at_once;
+            page += 1;
         }
         Ok(())
     }
@@ -1519,12 +1616,6 @@ fn pull_candidates(
             },
         })
         .collect()
-}
-
-/// How many pages to ask for at once from `page` on: page one alone, so an
-/// unchanged or one-page listing costs one request, then two at a time.
-fn pages_from(page: u32) -> u32 {
-    if page == 1 { 1 } else { PAGES_AT_ONCE }
 }
 
 fn page_one_unchanged(

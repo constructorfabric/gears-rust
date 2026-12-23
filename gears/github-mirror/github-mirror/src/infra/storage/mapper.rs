@@ -5,6 +5,8 @@ use github_mirror_sdk::{
     Review, ReviewComment, ReviewThread, Tag, Workflow, WorkflowJob, WorkflowRun, WorkflowStep,
 };
 
+use crate::domain::repo::PullRequestRecord;
+
 use super::entity::{
     artifacts, branches, check_runs, comments, commit_comments, commit_files, commit_statuses,
     commits, contributors, deployments, issue_events, issue_reactions, issue_timeline, issues,
@@ -265,6 +267,40 @@ impl From<issues::Model> for Issue {
             labels: decode_list::<StoredLabel, _>("labels_json", row, m.labels_json.as_deref()),
             comments_count: m.comments_count,
             locked: m.locked,
+        }
+    }
+}
+
+impl From<pull_requests::Model> for PullRequestRecord {
+    fn from(m: pull_requests::Model) -> Self {
+        Self {
+            id: m.id,
+            node_id: m.node_id,
+            repo_id: m.repo_id,
+            number: m.number,
+            title: m.title,
+            body: m.body,
+            state: m.state,
+            draft: m.draft,
+            merged: m.merged,
+            head_sha: m.head_sha,
+            base_sha: m.base_sha,
+            lines_added: m.lines_added,
+            lines_removed: m.lines_removed,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            closed_at: m.closed_at,
+            merged_at: m.merged_at,
+            html_url: m.html_url,
+            head_ref: m.head_ref,
+            base_ref: m.base_ref,
+            author_login: m.author_login,
+            author_json: m.author_json,
+            assignees_json: m.assignees_json,
+            labels_json: m.labels_json,
+            comments_count: m.comments_count,
+            locked: m.locked,
+            requested_reviewers_json: m.requested_reviewers_json,
         }
     }
 }

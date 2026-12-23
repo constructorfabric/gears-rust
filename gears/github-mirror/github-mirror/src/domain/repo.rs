@@ -519,6 +519,12 @@ pub trait PullRequestRepository: Send + Sync {
         repo_id: i64,
         number: i64,
     ) -> Result<Option<PullRequest>, DomainError>;
+    async fn find_record_by_number(
+        &self,
+        scope: &AccessScope,
+        repo_id: i64,
+        number: i64,
+    ) -> Result<Option<PullRequestRecord>, DomainError>;
     async fn open_head_shas(
         &self,
         scope: &AccessScope,

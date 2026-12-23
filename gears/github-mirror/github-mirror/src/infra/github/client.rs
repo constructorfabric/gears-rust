@@ -1376,6 +1376,9 @@ mod github_port;
 #[path = "github_json.rs"]
 mod github_json;
 
+#[path = "pull_batch.rs"]
+mod pull_batch;
+
 #[cfg(test)]
 #[path = "client_tests.rs"]
 #[allow(
