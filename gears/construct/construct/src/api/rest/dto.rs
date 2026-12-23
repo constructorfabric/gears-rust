@@ -371,6 +371,9 @@ pub struct ProfileDto {
     #[schema(value_type = String)]
     pub subject_id: Uuid,
     pub categories: Vec<ProfileCategoryDto>,
+    /// How many stored facts are kept but not shown: facts of an earlier release's categories, or of a kind removed
+    /// since. A profile with no categories and a count above zero is not empty.
+    pub unshown_facts: u64,
 }
 
 impl From<StoredFact> for ProfileFactDto {
@@ -492,6 +495,7 @@ impl From<ProfileView> for ProfileDto {
                     facts: group.facts.into_iter().map(Into::into).collect(),
                 })
                 .collect(),
+            unshown_facts: view.unshown as u64,
         }
     }
 }
@@ -915,6 +919,9 @@ pub struct SubjectFactsPageDto {
     pub page_info: toolkit_odata::PageInfo,
     /// The profile's version; none for a subject without a profile.
     pub version: Option<u64>,
+    /// How many stored facts are kept but not listed: facts of an earlier release's categories, or of a kind
+    /// removed since. They can be forgotten, not read.
+    pub unshown_facts: u64,
 }
 
 impl From<SubjectFactsPage> for SubjectFactsPageDto {
@@ -923,6 +930,7 @@ impl From<SubjectFactsPage> for SubjectFactsPageDto {
             items: page.page.items.into_iter().map(Into::into).collect(),
             page_info: page.page.page_info,
             version: page.version,
+            unshown_facts: page.unshown as u64,
         }
     }
 }

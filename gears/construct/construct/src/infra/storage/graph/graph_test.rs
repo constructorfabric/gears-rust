@@ -1181,7 +1181,7 @@ async fn a_fact_stored_before_the_linked_schema_is_no_defect_and_new_facts_are_s
     assert_eq!(stored.len(), 2, "{stored:?}");
     assert!(!logs_contain("cannot be read"));
 
-    // The subject sees the legacy nodes as orphans, so it can export and forget them.
+    // The subject sees the legacy nodes as orphans, so it can forget them.
     let read = profiles
         .reader()
         .facts(&profiles.ctx, profiles.subject_key())
@@ -1192,6 +1192,15 @@ async fn a_fact_stored_before_the_linked_schema_is_no_defect_and_new_facts_are_s
     orphans.sort();
     legacy.sort();
     assert_eq!(orphans, legacy);
+
+    // The profile read counts them, so a profile of only such facts is not taken for an empty one.
+    use crate::domain::profile_read::StoredProfiles as _;
+    let unshown = profiles
+        .reader()
+        .unshown(&profiles.ctx, profiles.subject_key())
+        .await
+        .unwrap();
+    assert_eq!(unshown, 4);
 }
 
 #[tokio::test]

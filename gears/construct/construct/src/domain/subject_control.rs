@@ -92,6 +92,9 @@ pub struct SubjectFact {
 pub struct SubjectFactsPage {
     pub version: Option<u64>,
     pub page: Page<SubjectFact>,
+    /// The stored facts the profile keeps and does not list: those of an earlier release's categories or of a kind
+    /// removed since.
+    pub unshown: usize,
 }
 
 /// A subject's data as the export gives it: the settings, every live fact
@@ -190,6 +193,7 @@ impl SubjectControlService {
         let (key, scope) = own(&self.policy_enforcer, ctx, subject_id, actions::READ).await?;
         let facts = self.ports.writes.facts(key).await?;
         let Page { items, page_info } = page(facts.facts, query, &SUBJECT_FACTS_LISTING)?;
+        let unshown = facts.orphans.len();
         let items = with_requests(self.ports.reviews.as_ref(), &scope, key, items).await?;
         // @cpt-end:cpt-cf-construct-flow-subject-control-view:p1:inst-view-read
         // @cpt-begin:cpt-cf-construct-flow-subject-control-view:p1:inst-view-event
@@ -203,6 +207,7 @@ impl SubjectControlService {
         Ok(SubjectFactsPage {
             version: facts.version,
             page: Page { items, page_info },
+            unshown,
         })
     }
 

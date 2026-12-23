@@ -156,6 +156,7 @@ impl AdminFactsService {
         // @cpt-end:cpt-cf-construct-flow-admin-facts-read:p2:inst-read-authorize
         // @cpt-begin:cpt-cf-construct-flow-admin-facts-read:p2:inst-read-facts
         let facts = self.ports.writes.facts(key).await?;
+        let unshown = facts.orphans.len();
         let Page { items, page_info } = page(facts.facts, query, &SUBJECT_FACTS_LISTING)?;
         let items = with_requests(self.ports.review_queue.requests(), &scope, key, items).await?;
         // @cpt-end:cpt-cf-construct-flow-admin-facts-read:p2:inst-read-facts
@@ -170,6 +171,7 @@ impl AdminFactsService {
         Ok(SubjectFactsPage {
             version: facts.version,
             page: Page { items, page_info },
+            unshown,
         })
     }
 
