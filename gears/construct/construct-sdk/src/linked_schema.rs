@@ -594,7 +594,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "team",
-            "A team of people the person works with.",
+            "A team of people the person works with, or an internal group they meet or hand work to or get work from (\"sync with Finance\", \"handoff for Research\"), even in one short message and when the word is a plain one. A customer, a partner or one person is not a team.",
             vec![name("The team's name."), summary("What the team does.")],
         ),
         thing(
@@ -623,7 +623,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "competitor",
-            "A competitor of a product.",
+            "A competitor of a product: a company the person compares their own product with, even in one short message.",
             vec![
                 name("The competitor's name."),
                 opt("price", text("What the competitor charges.", 200)),
