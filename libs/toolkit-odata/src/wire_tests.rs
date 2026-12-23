@@ -147,6 +147,24 @@ fn lists_carry_no_optional_whitespace() {
     assert_eq!(round_trip(&call), "contains(name,'a, b')");
 }
 
+/// Only the whole word is a keyword.
+#[test]
+fn identifiers_that_start_with_a_keyword_round_trip() {
+    for name in [
+        "notes",
+        "nullable",
+        "true_flag",
+        "falsey",
+        "order",
+        "android",
+        "not/flag",
+        "x/not",
+    ] {
+        let expr = eq(id("a"), s("1")).and(eq(id(name), s("x")));
+        assert_eq!(round_trip(&expr), format!("a eq '1' and {name} eq 'x'"));
+    }
+}
+
 #[test]
 fn rejects_what_does_not_round_trip() {
     // A logical expression as a comparison operand.
@@ -157,10 +175,10 @@ fn rejects_what_does_not_round_trip() {
     );
     // Not a property path.
     let bad_path = eq(id("a b"), s("1"));
-    // The parser reads a leading `not` of an identifier as the operator.
+    // The parser reads `not` before a space as the operator.
     let keyword = Expr::And(
         Box::new(eq(id("a"), s("1"))),
-        Box::new(eq(id("notes"), s("x"))),
+        Box::new(eq(id("not"), s("x"))),
     );
     let bad_function = Expr::Function("1st".to_owned(), vec![]);
     let far_year = val(Value::Date(NaiveDate::from_ymd_opt(12_000, 1, 1).unwrap()));
