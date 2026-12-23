@@ -5,9 +5,7 @@ use serde::Deserialize;
 use crate::domain::ports::github::{DeclaredCounts, PullBatchEntry};
 use crate::domain::repo::PullRequestCommitRecord;
 
-use super::github_json::{
-    GhActor, GhReview, pull_request_commit_record, review_records, review_thread_record,
-};
+use super::github_json::{GhActor, GhReview, review_records, review_thread_record};
 
 const WEB_FLOW_LOGIN: &str = "web-flow";
 
