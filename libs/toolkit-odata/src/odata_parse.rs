@@ -38,11 +38,11 @@ pub fn parse_str(query: impl AsRef<str>) -> Result<Expr, ParseError> {
 }
 
 /// Adds the operators of one chain to the operators of the whole filter.
-/// Called before the chain becomes a tree, so the depth of the AST is bounded. The
-/// code that reads the AST needs its own stack for each level. The conversion into
-/// a database condition (`expr_to_condition` in `toolkit-db`) of a chain at the limit
-/// fits in 1 MiB of stack in a release build. In a debug build it needs more than
-/// 4 MiB, and overflows a 2 MiB stack after about 300 operators.
+/// Called before the chain becomes a tree, so the depth of the AST is bounded. A
+/// chain is as deep as it is long, so code that reads the AST must read the left
+/// side of a chain in a loop, or it needs stack for each operator. The derived `Clone`,
+/// `PartialEq` and `Debug`, and the drop of the tree, do need it: up to 1 MiB in a debug
+/// build for a chain at the limit.
 fn count_operators(total: &Cell<usize>, chain: usize) -> Result<(), ParseError> {
     total.set(total.get().saturating_add(chain));
     if total.get() > MAX_LOGICAL_OPERATORS {

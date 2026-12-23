@@ -112,18 +112,45 @@ fn unrepresentable(detail: String) -> Error {
 /// Write `expr`. `and` binds tighter than `or` and both are left-associative,
 /// so an operand is parenthesized exactly when the parser would otherwise
 /// group it differently.
+///
+/// A chain of `and`/`or` is as deep as it is long, so its left side is read in a
+/// loop: first the opening parentheses, then the operands from left to right.
 fn write_expr(out: &mut String, expr: &Expr) -> Result<(), Error> {
+    let mut chain = Vec::new();
+    let mut first = expr;
+    loop {
+        match first {
+            Expr::Or(left, right) => {
+                let group_right = matches!(**right, Expr::Or(..));
+                chain.push((" or ", &**right, group_right));
+                first = left;
+            }
+            Expr::And(left, right) => {
+                let group_right = matches!(**right, Expr::Or(..) | Expr::And(..));
+                if matches!(**left, Expr::Or(..)) {
+                    out.push('(');
+                    chain.push((") and ", &**right, group_right));
+                } else {
+                    chain.push((" and ", &**right, group_right));
+                }
+                first = left;
+            }
+            _ => break,
+        }
+    }
+
+    write_term(out, first)?;
+    for (operator, right, group_right) in chain.into_iter().rev() {
+        out.push_str(operator);
+        write_grouped_if(out, right, group_right)?;
+    }
+    Ok(())
+}
+
+/// Write an expression that is not an `and` or an `or`.
+fn write_term(out: &mut String, expr: &Expr) -> Result<(), Error> {
     match expr {
-        Expr::Or(left, right) => {
-            write_expr(out, left)?;
-            out.push_str(" or ");
-            write_grouped_if(out, right, matches!(**right, Expr::Or(..)))?;
-        }
-        Expr::And(left, right) => {
-            write_grouped_if(out, left, matches!(**left, Expr::Or(..)))?;
-            out.push_str(" and ");
-            write_grouped_if(out, right, matches!(**right, Expr::Or(..) | Expr::And(..)))?;
-        }
+        Expr::Or(..) | Expr::And(..) => write_expr(out, expr)?,
         Expr::Not(inner) => {
             out.push_str("not (");
             write_expr(out, inner)?;

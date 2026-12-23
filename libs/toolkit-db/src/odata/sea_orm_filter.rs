@@ -4,6 +4,7 @@
 //! into `SeaORM` conditions. Concrete gears only need to provide a mapping from
 //! their DTO field enum to `SeaORM` Column types via the `FieldToColumn` trait.
 
+use super::core::join_balanced;
 use crate::secure::{Scoped, SecureSelect};
 use bigdecimal::ToPrimitive;
 use chrono::SecondsFormat;
@@ -221,7 +222,19 @@ where
     F: FilterField,
     M: FieldToColumn<F>,
 {
+    filter_node_to_condition_with(filter, &predicate_to_condition::<F, M>)
+}
+
+/// Converts a predicate (`Binary` or `InList`) with the `FieldToColumn` mapping.
+fn predicate_to_condition<F, M>(filter: &FilterNode<F>) -> Result<Condition, String>
+where
+    F: FilterField,
+    M: FieldToColumn<F>,
+{
     match filter {
+        FilterNode::Composite { .. } | FilterNode::Not(_) => {
+            filter_node_to_condition::<F, M>(filter)
+        }
         FilterNode::Binary { field, op, value } => {
             // Map DTO field to database column. The `map_value` hook
             // runs per-field-instance and per-operator so a mapper can
@@ -251,22 +264,62 @@ where
                 .collect::<Result<_, _>>()?;
             Ok(Condition::all().add(Expr::col(column).is_in(sea_values)))
         }
+    }
+}
+
+/// Converts a `FilterNode` like [`filter_node_to_condition`], but with the caller's own
+/// conversion of a predicate.
+///
+/// Use it when a field needs SQL that a `FieldToColumn` mapping cannot express, such as a
+/// subquery. This function joins the predicates, so a long filter needs little stack.
+/// `predicate` receives only `Binary` and `InList` nodes, in the order of the filter, and
+/// can pass the ones it does not handle to [`filter_node_to_condition`].
+///
+/// # Errors
+/// Returns the first error of `predicate`, or an error string if a composite node has an
+/// operator other than `and` and `or`.
+pub fn filter_node_to_condition_with<F, P>(
+    filter: &FilterNode<F>,
+    predicate: &P,
+) -> Result<Condition, String>
+where
+    F: FilterField,
+    P: Fn(&FilterNode<F>) -> Result<Condition, String>,
+{
+    match filter {
+        FilterNode::Binary { .. } | FilterNode::InList { .. } => predicate(filter),
         FilterNode::Composite { op, children } => {
             // Combine child conditions with AND or OR
-            let base = match op {
-                FilterOp::And => Condition::all(),
-                FilterOp::Or => Condition::any(),
+            let any = match op {
+                FilterOp::And => false,
+                FilterOp::Or => true,
                 _ => return Err(format!("Invalid composite operator: {op:?}")),
             };
 
-            children.iter().try_fold(base, |acc, child| {
-                let child_cond = filter_node_to_condition::<F, M>(child)?;
-                Ok(acc.add(child_cond))
-            })
+            // A chain of one operator is nested in the first child and is as deep as it
+            // is long, so it is read in a loop.
+            let mut operands: Vec<&FilterNode<F>> = children.iter().rev().collect();
+            while let Some(FilterNode::Composite {
+                op: inner,
+                children,
+            }) = operands.last()
+                && inner == op
+                && !children.is_empty()
+            {
+                operands.pop();
+                operands.extend(children.iter().rev());
+            }
+
+            let parts = operands
+                .into_iter()
+                .rev()
+                .map(|operand| filter_node_to_condition_with(operand, predicate))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(join_balanced(any, parts))
         }
         FilterNode::Not(inner) => {
             // FIXED: Call .not() AFTER adding the inner condition
-            let inner_cond = filter_node_to_condition::<F, M>(inner)?;
+            let inner_cond = filter_node_to_condition_with(inner, predicate)?;
             Ok(Condition::all().add(inner_cond).not())
         }
     }

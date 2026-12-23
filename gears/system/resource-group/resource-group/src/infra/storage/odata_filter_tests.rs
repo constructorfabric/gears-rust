@@ -148,3 +148,64 @@ fn type_predicates_match_dictionary_keys_in_a_subquery() {
         "{list}"
     );
 }
+
+/// Runs `f` with 1 MiB of stack, half of what a worker thread has. An overflow aborts the
+/// test process.
+fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(f)
+        .expect("thread")
+        .join()
+        .expect("no panic");
+}
+
+/// The REST extractor accepts 2000 nodes, which is 500 comparisons.
+#[test]
+fn the_longest_rest_filter_needs_little_stack() {
+    on_small_stack(|| {
+        for (operator, keyword) in [(" or ", " OR "), (" and ", " AND ")] {
+            let mut terms = vec!["resource_id eq 'r'"; 499];
+            terms.push("resource_type eq 'gts.a~'");
+            let filter = terms.join(operator);
+            let parsed = parse_filter_string(&filter).expect("valid syntax");
+            let node = validate_filter::<MembershipFilterField>(parsed.as_expr()).expect("valid");
+            assert_eq!(filter_bind_count(&node), 500);
+
+            let sql = render(&filter);
+            assert_eq!(sql.matches(r#""resource_id" = 'r'"#).count(), 499);
+            assert_eq!(sql.matches(r#""gts_type_id" IN (SELECT"#).count(), 1);
+            assert_eq!(sql.matches(keyword).count(), 499);
+        }
+    });
+}
+
+#[test]
+fn bind_count_covers_lists_and_nested_expressions() {
+    let parsed = parse_filter_string(
+        "not (resource_id in ('a', 'b', 'c') or resource_id eq 'd') and resource_type ne 't'",
+    )
+    .expect("valid syntax");
+    let node = validate_filter::<MembershipFilterField>(parsed.as_expr()).expect("valid");
+    assert_eq!(filter_bind_count(&node), 5);
+}
+
+/// Of several errors, the first in the text of the filter is the one reported.
+#[test]
+fn the_first_wrong_operand_is_reported() {
+    let parsed = parse_filter_string("id eq 'bad' or tenant_id eq 'bad' or id eq 'bad'")
+        .expect("valid syntax");
+    let error = validate_filter::<GroupFilterField>(parsed.as_expr()).expect_err("not UUIDs");
+    assert!(error.to_string().contains("field id expects"), "{error}");
+
+    let wrong = |op, value| FilterNode::binary(MembershipFilterField::ResourceType, op, value);
+    let node = FilterNode::or(vec![
+        wrong(FilterOp::Eq, Value::Null),
+        wrong(FilterOp::Gt, Value::String("t".into())),
+    ]);
+    let error = lower(&node).expect_err("both are wrong").to_string();
+    assert!(
+        error.contains("invalid $filter: field resource_type expects a GTS type path string"),
+        "{error}"
+    );
+}

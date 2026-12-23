@@ -7,14 +7,38 @@ use chrono::SecondsFormat;
 /// Produces a stable string representation for deterministic hashing
 #[must_use]
 pub fn normalize_filter_for_hash(expr: &ast::Expr) -> String {
-    fn normalize_expr(expr: &ast::Expr) -> String {
+    /// Writes a chain of `and`/`or` in a loop, because it is as deep as it is long:
+    /// `AND(OR(a,b),c)` is the operators, the first operand, and then the others.
+    fn normalize_expr(mut expr: &ast::Expr) -> String {
+        let mut out = String::new();
+        let mut operands = Vec::new();
+        loop {
+            match expr {
+                ast::Expr::And(left, right) => {
+                    out.push_str("AND(");
+                    operands.push(right);
+                    expr = left;
+                }
+                ast::Expr::Or(left, right) => {
+                    out.push_str("OR(");
+                    operands.push(right);
+                    expr = left;
+                }
+                _ => break,
+            }
+        }
+        out.push_str(&normalize_operand(expr));
+        for operand in operands.into_iter().rev() {
+            out.push(',');
+            out.push_str(&normalize_expr(operand));
+            out.push(')');
+        }
+        out
+    }
+
+    fn normalize_operand(expr: &ast::Expr) -> String {
         match expr {
-            ast::Expr::And(left, right) => {
-                format!("AND({},{})", normalize_expr(left), normalize_expr(right))
-            }
-            ast::Expr::Or(left, right) => {
-                format!("OR({},{})", normalize_expr(left), normalize_expr(right))
-            }
+            ast::Expr::And(..) | ast::Expr::Or(..) => normalize_expr(expr),
             ast::Expr::Not(inner) => {
                 format!("NOT({})", normalize_expr(inner))
             }

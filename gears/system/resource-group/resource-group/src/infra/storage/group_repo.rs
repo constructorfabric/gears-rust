@@ -1336,11 +1336,24 @@ impl HierarchyFilter {
     }
 
     fn add(&mut self, node: FilterNode<HierarchyFilterField>) -> Result<(), DomainError> {
-        match node {
-            FilterNode::Composite {
+        // A chain of `and` is as deep as it is long, so it is read in a loop.
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if let FilterNode::Composite {
                 op: FilterOp::And,
                 children,
-            } => children.into_iter().try_for_each(|child| self.add(child)),
+            } = node
+            {
+                pending.extend(children.into_iter().rev());
+            } else {
+                self.add_predicate(node)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_predicate(&mut self, node: FilterNode<HierarchyFilterField>) -> Result<(), DomainError> {
+        match node {
             FilterNode::Binary {
                 field: HierarchyFilterField::HierarchyDepth,
                 op,

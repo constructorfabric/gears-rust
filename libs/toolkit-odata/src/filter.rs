@@ -327,21 +327,42 @@ pub fn convert_expr_to_filter_node<F: FilterField>(
 ) -> FilterResult<FilterNode<F>> {
     use odata_ast::Expr as E;
 
+    // A chain of `and`/`or` is as deep as it is long, so its left side is read in a
+    // loop. The result keeps the shape of the AST: two children for each operator.
+    let mut chain = Vec::new();
+    let mut first = expr;
+    loop {
+        match first {
+            E::And(left, right) => {
+                chain.push((FilterOp::And, &**right));
+                first = left;
+            }
+            E::Or(left, right) => {
+                chain.push((FilterOp::Or, &**right));
+                first = left;
+            }
+            _ => break,
+        }
+    }
+
+    let mut node = match first {
+        E::Not(inner) => FilterNode::not(convert_expr_to_filter_node::<F>(inner)?),
+        predicate => convert_predicate::<F>(predicate)?,
+    };
+    for (op, right) in chain.into_iter().rev() {
+        let children = vec![node, convert_expr_to_filter_node::<F>(right)?];
+        node = FilterNode::Composite { op, children };
+    }
+    Ok(node)
+}
+
+/// Converts an expression without logical operators. It is a function of its own, so
+/// its large stack frame is not repeated for each nested level.
+fn convert_predicate<F: FilterField>(expr: &odata_ast::Expr) -> FilterResult<FilterNode<F>> {
+    use odata_ast::Expr as E;
+
     match expr {
-        E::And(left, right) => {
-            let left_node = convert_expr_to_filter_node::<F>(left)?;
-            let right_node = convert_expr_to_filter_node::<F>(right)?;
-            Ok(FilterNode::and(vec![left_node, right_node]))
-        }
-        E::Or(left, right) => {
-            let left_node = convert_expr_to_filter_node::<F>(left)?;
-            let right_node = convert_expr_to_filter_node::<F>(right)?;
-            Ok(FilterNode::or(vec![left_node, right_node]))
-        }
-        E::Not(inner) => {
-            let inner_node = convert_expr_to_filter_node::<F>(inner)?;
-            Ok(FilterNode::not(inner_node))
-        }
+        E::And(..) | E::Or(..) | E::Not(_) => convert_expr_to_filter_node::<F>(expr),
 
         E::Compare(left, op, right) => {
             let (field_name, value) = match (&**left, &**right) {
