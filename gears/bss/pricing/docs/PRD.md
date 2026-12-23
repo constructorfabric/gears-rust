@@ -490,7 +490,8 @@ Phase 6 adds the operator reads and edits: where a SKU is priced and sold (a SKU
 that name it, one plan item, D-434), the reset of a kind's quorum override (D-435), the one-key edit of dimension
 values with each value's use (D-436), and settings that offer currencies and say who changed them (D-438; the settings
 doors were removed later, and the offered currencies are a setting in the Settings Service, D-558; the read is back
-for a time, D-573).
+for a time, but it does not say who changed them: its version is always 0, and its updated_at, updated_by and
+updated_by_name are always null, D-573).
 Phase 7 adds the Price Books screen's reads: an entry's prices with their status today, its price in force and its
 approved prices by date (D-440), every book read's stats (D-441), and a book list that pages on the toolkit's OData
 pager and is searched by q and sku_id (D-442); and its writes: the dates of a temporary draft, whose pair follows
@@ -510,7 +511,7 @@ currency spec (D-527 to D-533).
 The frozen consumer contract is named `/pricing/v1/resolve` and `/pricing/v1/prices/{id}` in spec §7.1;
 phase 4 must explicitly wire that public surface. Wire fields and query parameters are snake_case.
 Doors use headers + Bytes and preconditions::parse_body with correlation::establish on mutations. Errors expose
-code/field/message through canonical RFC-9457 Problem responses. Reads expose ETag, and so does every write answer that sets one, declared in the served contract; mutation preconditions are required. Every operation declares its 503, and the operations that read Products hard name REGISTRY_UNAVAILABLE (D-469).
+code/field/message through canonical RFC-9457 Problem responses. The served contract declares the ETag of each read that exposes one, and of every write answer that sets one; the temporary `GET /settings` exposes none (D-573). Mutation preconditions are required. Every operation declares its 503, and the operations that read Products hard name REGISTRY_UNAVAILABLE (D-469).
 
 D-504 defines the pure new-sale profile, narrower than the readable catalog:
 
