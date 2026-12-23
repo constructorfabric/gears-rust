@@ -25,7 +25,9 @@ k8s-auth = ["dep:toolkit-k8s-auth"]
 workspace = true
 
 [dependencies]
-toolkit = { workspace = true }
+# `tls-listener`: the shared TLS accept loop of inter-process listeners
+# (ADR-0013).
+toolkit = { workspace = true, features = ["tls-listener"] }
 toolkit-transport-grpc = { workspace = true }
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
 toolkit-k8s-auth = { workspace = true, optional = true }
@@ -46,6 +48,10 @@ http = { workspace = true }
 # gRPC server
 tonic = { workspace = true }
 
+# The TLS stream type of the listener (ADR-0013); tonic's own TLS features
+# stay off.
+tokio-rustls = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 # The effective uid, to replace only a stale socket this service owns.
 rustix = { workspace = true }
@@ -56,3 +62,9 @@ uuid = { workspace = true }
 bytes = { workspace = true }
 secrecy = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
+# TLS tests: a CA and leaves, the contract gRPC client over TLS, raw TLS
+# clients.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+toolkit-contract = { workspace = true, features = ["grpc-client"] }
+toolkit-http = { workspace = true }

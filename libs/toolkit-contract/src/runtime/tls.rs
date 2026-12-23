@@ -74,6 +74,17 @@ impl ClientTlsContext {
         })
     }
 
+    /// These settings with the bundle named `name` as the default one: the view
+    /// of a process-level client ([`Self::process_grpc_connector`]) that has its
+    /// own `tls.bundle`. `None` keeps the default bundle.
+    ///
+    /// # Errors
+    /// `name` is not a defined bundle.
+    pub fn with_default_bundle(mut self, name: Option<&str>) -> Result<Self, String> {
+        self.default_bundle = self.resolve(name)?;
+        Ok(self)
+    }
+
     /// The inter-process protection mode.
     #[must_use]
     pub fn mode(&self) -> BetweenProcesses {
@@ -182,6 +193,97 @@ impl ClientTlsContext {
                 bundle.name()
             )),
             Some(_) => Ok(()),
+        }
+    }
+
+    /// The TLS connector of a gRPC client to the `DirectoryService` at
+    /// `endpoint` (`TOOLKIT_DIRECTORY_ENDPOINT`, api-gateway's
+    /// `gateway_proxy.directory_endpoint`), for the client named `directory`.
+    ///
+    /// The directory client has no `require_tls` of its own, so it gets the
+    /// full [`Self::requirement`] of an unset one: besides the `native` rule of
+    /// [`Self::process_grpc_connector`], the FIPS-build default refuses every
+    /// plaintext endpoint in mode `none` too, loopback included. `mesh` allows
+    /// plaintext.
+    ///
+    /// # Errors
+    /// See [`Self::process_grpc_connector`]; also a plaintext endpoint in mode
+    /// `none` of a FIPS build.
+    pub fn directory_connector(
+        &self,
+        endpoint: &str,
+    ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        self.grpc_connector("directory", endpoint, &self.requirement(None))
+    }
+
+    /// The TLS connector of a process-level gRPC client (the directory client,
+    /// the cluster remote client), for `endpoint`, checked against the mode
+    /// before any channel exists, so no credential is sent to a refused
+    /// endpoint:
+    ///
+    /// - `https`: a connector on the default client bundle
+    ///   (`tls.client.bundle`), or the `WebPKI` roots without one.
+    /// - anything else: `None` (tonic's own connector). Under `native` only a
+    ///   loopback IP literal, a UDS or a named pipe is allowed, and only when
+    ///   no FIPS-build default keeps loopback on TLS ([`Self::requirement`]); a
+    ///   host name, `localhost` included, is always refused (ADR-0013
+    ///   "Exemptions").
+    ///
+    /// Outside `native` plaintext passes here: a caller with its own
+    /// `require_tls` (the cluster client, whose explicit `false` holds even in
+    /// a FIPS build) applies it itself, and [`Self::directory_connector`]
+    /// applies the build default.
+    ///
+    /// `client` names the client in messages.
+    ///
+    /// # Errors
+    /// The endpoint is refused under `native`, or the TLS config cannot be
+    /// built from the bundle.
+    pub fn process_grpc_connector(
+        &self,
+        client: &str,
+        endpoint: &str,
+    ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        let requirement = match self.mode {
+            BetweenProcesses::Native => self.requirement(None),
+            BetweenProcesses::Mesh | BetweenProcesses::None => TlsRequirement::Optional,
+        };
+        self.grpc_connector(client, endpoint, &requirement)
+    }
+
+    /// The connector of a gRPC client named `client` for `endpoint` under
+    /// `requirement`: TLS for `https`, else `None` when `requirement` allows
+    /// plaintext to `endpoint`.
+    fn grpc_connector(
+        &self,
+        client: &str,
+        endpoint: &str,
+        requirement: &TlsRequirement,
+    ) -> Result<Option<toolkit_http::H2TlsConnector>, String> {
+        if crate::runtime::config::is_https(endpoint) {
+            return toolkit_http::H2TlsConnector::new(self.default_bundle.clone(), None)
+                .map(Some)
+                .map_err(|e| format!("{client} client: cannot build the TLS config: {e}"));
+        }
+        let local = toolkit_security::tls::is_local_endpoint(endpoint);
+        match (requirement, self.mode) {
+            (TlsRequirement::Optional, _) => Ok(None),
+            (TlsRequirement::RequiredExceptLocal, _) if local => Ok(None),
+            (TlsRequirement::RequiredExceptLocal, _) => Err(format!(
+                "{client} endpoint {endpoint}: tls.between_processes is native, so it must be \
+                 dialled over https, or in plaintext only at a loopback IP literal, a UDS or a \
+                 named pipe (a host name, localhost included, gets no exemption)"
+            )),
+            (TlsRequirement::Required, BetweenProcesses::Native) => Err(format!(
+                "{client} endpoint {endpoint}: tls.between_processes is native and this FIPS \
+                 build requires TLS by default (require_tls defaults to true), so it must be \
+                 dialled over https (no plaintext exemption, loopback included)"
+            )),
+            (TlsRequirement::Required, _) => Err(format!(
+                "{client} endpoint {endpoint}: this FIPS build requires TLS by default \
+                 (require_tls defaults to true), so it must be dialled over https (loopback \
+                 included)"
+            )),
         }
     }
 

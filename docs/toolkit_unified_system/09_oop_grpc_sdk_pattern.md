@@ -68,13 +68,13 @@ gears:
 
 The decision of record is
 [ADR-0013](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)
-(`cpt-cf-adr-encryption-between-processes`). Implemented so far: TLS bundles, their reload,
-the REST client and the client-side checks of each mode (TLS-1 of #6470), and the TLS listener
-of `oop_http` with its listener-side checks (TLS-2a; see
-[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)). Flight Control's internal
-listener and gRPC follow, so start-up refuses `native` and `mesh` until those checks exist; use
-`none` with a bundle to serve `oop_http` over TLS and to give REST clients a private CA and a
-client certificate today.
+(`cpt-cf-adr-encryption-between-processes`). Implemented: TLS bundles, their reload, the REST
+client and the client-side checks of each mode (TLS-1 of #6470), the TLS listener of
+`oop_http` with its listener-side checks (TLS-2a; see
+[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)), Flight Control's internal
+listener (TLS-2b), and gRPC client and server TLS (TLS-3; see [gRPC over TLS](#grpc-over-tls)).
+Start-up accepts all three modes. Helm and cert-manager wiring, the TLS e2e suite and the
+secure-profile check follow in TLS-4.
 
 Each process reads its own `tls` section; an OoP child does not take it from the host.
 
@@ -103,11 +103,11 @@ gears:
 
 | Key | Meaning |
 |-----|---------|
-| `tls.between_processes` | `none`: no declaration, clients follow `require_tls` and the build default. `native`: every inter-process REST client requires TLS and has a bundle with `ca`. `mesh`: you declare that a mesh protects the hops. The process cannot verify this: an unset `require_tls` is `false`, also in a FIPS build, so a client then accepts a plaintext `http` endpoint, and a missing or partly deployed mesh leaves that hop unencrypted without an error. A FIPS build logs that the channel is outside its FIPS boundary. Declare `mesh` only when its mTLS, peer identity included, is enforced on every hop the gears dial; prefer `native` where you cannot confirm that, or where the channel must stay inside the FIPS boundary. |
+| `tls.between_processes` | `none`: no declaration, clients follow `require_tls` and the build default. `native`: every inter-process client, REST and gRPC, requires TLS and has a bundle with `ca`. `mesh`: you declare that a mesh protects the hops. The process cannot verify this: an unset `require_tls` is `false`, also in a FIPS build, so a client then accepts a plaintext `http` endpoint, and a missing or partly deployed mesh leaves that hop unencrypted without an error. A FIPS build logs that the channel is outside its FIPS boundary. Declare `mesh` only when its mTLS, peer identity included, is enforced on every hop the gears dial; prefer `native` where you cannot confirm that, or where the channel must stay inside the FIPS boundary. |
 | `tls.mesh` | The declared mesh. Required, and non-empty, with `mesh`; ignored with a warning otherwise. |
 | `tls.bundles.<name>` | A named bundle. `certificate` and `private_key` go together (the identity presented for mTLS); `ca` replaces the WebPKI roots and any `tls_roots`. A bundle needs an identity, a `ca`, or both. |
 | `tls.client.bundle` | The bundle of every inter-process client that names none, including clients wired through the directory, the edge reverse proxy, the `OpenAPI` spec fetcher and the `publish-gts` job. |
-| `clients.*.tls.bundle` | Under `gears.<gear>.clients.defaults`, `.consumes.<dep>` or `.provides.<contract>`: the bundle of that client. REST only for now; a gRPC client logs that it ignores the key. |
+| `clients.*.tls.bundle` | Under `gears.<gear>.clients.defaults`, `.consumes.<dep>` or `.provides.<contract>`: the bundle of that client, for REST and gRPC (`https`) clients alike. |
 
 Start-up stops with an error naming the config path when:
 
@@ -165,7 +165,7 @@ oop_http:
   start-up logs a warning, since probes without a client certificate fail on the TLS listener.
 - The default `advertise_uri` is `https://…`; an explicit `http://` one is a start-up error. An
   `https` advertise without `oop_http.tls` (an external TLS terminator) stays accepted.
-- Mode rules, checked at start-up (they take effect once `native` and `mesh` are accepted):
+- Mode rules, checked at start-up:
   under `native`, a listener not bound to loopback needs `oop_http.tls`, any advertised URI that
   is not `https` is refused unless its host is a loopback IP literal, and a listener bound to
   `0.0.0.0`, `::` or another non-loopback IP needs an explicit `advertise_uri` whose host
@@ -341,8 +341,9 @@ gears:
 
 grpc-hub accepts `permissive` only on a loopback, UDS, Windows named-pipe or `none` listener. On a network
 address it refuses to start without `required` enforcement; `allow_unauthenticated_tcp` lifts that check
-for development only. The gRPC client has no TLS yet, so the bearer would also cross the network in clear
-text. A tenant-plane gRPC service is therefore reachable only from the same host.
+for development only. Without `tls` on the hub and an `https` endpoint, the bearer would also cross the
+network in clear text (see [gRPC over TLS](#grpc-over-tls)). A tenant-plane gRPC service is therefore
+reachable only from the same host.
 
 The `api-contracts` example (`api-contracts/src/grpc_gear.rs`, `config/oop-api-contracts.yaml`) runs this
 setup in the OoP E2E suite.
@@ -381,6 +382,30 @@ gears:
 `endpoint` also works for a gRPC-only consumer; a gear that consumes the same dep over both REST and gRPC
 must set `grpc_endpoint` for the gRPC client. REST pool and concurrency knobs have no effect on a gRPC
 client. See [binding ADR-0004 § Consumer wiring: endpoint override + client tuning](../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#consumer-wiring-endpoint-override--client-tuning) and [binding ADR-0009 § Configuration](../arch/toolkit-contract-binding/ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md#configuration).
+
+### gRPC over TLS
+
+gRPC uses the rustls configuration of [`tls`](#tls-between-processes-tls) (ADR-0013, TLS-3 of
+#6470); tonic's own TLS features stay off, and CI fails if one is enabled
+(`tools/scripts/check_tonic_tls.py`).
+
+- **Client.** An `https` endpoint (`grpc_endpoint`, or one resolved from the directory) connects
+  through `toolkit_http::H2TlsConnector`: hyper-rustls on the process provider, ALPN `h2`, the
+  client's bundle (`clients.*.tls.bundle`, else `tls.client.bundle`) with its `ca` and client
+  certificate, one rustls config per bundle generation, so a reload applies to new connections.
+  Without a bundle the WebPKI roots apply. `http` and `unix` endpoints keep tonic's plaintext
+  connector. `check_tls` refuses `http` when TLS is required (`require_tls`, the FIPS default,
+  `native`), except, under `native`, a loopback IP literal, a UDS or a named pipe. A hand-written
+  client gets the same channel from `toolkit_contract::grpc::lazy_channel` or `connect_channel`.
+- **Directory client.** The bootstrap directory client and api-gateway's REST-proxy directory
+  channel take the process `tls.client.bundle` for an `https` directory endpoint. Under `native`
+  an `http` directory endpoint is refused before any connection, unless its host is a loopback
+  IP literal (`localhost` by name is refused), a UDS or a named pipe.
+- **Server.** grpc-hub serves TLS on its TCP listener from `grpc-hub.config.tls` (`bundle`,
+  `client_auth`), the same block shape, listener machinery and mode rules as `oop_http.tls`,
+  with ALPN `h2` only; with it, the endpoints the hub
+  registers and hands to Profile 2 children are `https`. Configuration, mode checks and the
+  handshake audit: [grpc-hub README](../../gears/system/grpc-hub/README.md#tls).
 
 ## Hand-written gRPC client
 

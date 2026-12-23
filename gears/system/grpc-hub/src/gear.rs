@@ -129,6 +129,14 @@ pub struct GrpcHubConfig {
     /// the platform plane.
     /// Off by default for development; a production deployment sets it.
     pub strict_socket_dir: bool,
+
+    /// TLS on the TCP listener (ADR-0013): `bundle` names a bundle in the
+    /// process's `tls.bundles`, `client_auth` is `none` (default), `optional`
+    /// or `required`. With it the hub serves TLS with ALPN `h2` and writes
+    /// `https://` endpoints. Only for a TCP `listen_addr`; refused under
+    /// `tls.between_processes: mesh`, required under `native` for a
+    /// non-loopback bind.
+    pub tls: Option<crate::tls::ListenerTlsConfig>,
 }
 
 impl Default for GrpcHubConfig {
@@ -142,6 +150,7 @@ impl Default for GrpcHubConfig {
             internal_auth_cache_ttl_secs: DEFAULT_INTERNAL_AUTH_CACHE_TTL_SECS,
             allow_unauthenticated_tcp: false,
             strict_socket_dir: false,
+            tls: None,
         }
     }
 }
@@ -292,8 +301,23 @@ pub struct GrpcHub {
     /// Gears whose services are served: the initial batch and every late one
     /// installed since; deregistered together on shutdown.
     pub(crate) installed: parking_lot::Mutex<Vec<GearRecord>>,
-    fallback_presence: OnceLock<Arc<PresenceManager>>,
-    fallback_presence_cancel: CancellationToken,
+    pub(crate) fallback_presence: OnceLock<Arc<PresenceManager>>,
+    pub(crate) fallback_presence_cancel: CancellationToken,
+    /// Server TLS of the TCP listener, set once during init from
+    /// [`GrpcHubConfig::tls`].
+    pub(crate) server_tls: OnceLock<Arc<crate::tls::ServerTls>>,
+    /// How long a client has to complete its TLS handshake.
+    pub(crate) handshake_timeout: std::time::Duration,
+}
+
+/// The host IP of the bound endpoint of a TLS listener without an
+/// `advertise_addr`: the bound IP, loopback for an unspecified bind.
+fn bound_ip_host(bound_addr: SocketAddr) -> std::net::IpAddr {
+    match bound_addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    }
 }
 
 /// What the directory record of one gear needs: its name and service names.
@@ -332,6 +356,8 @@ impl Default for GrpcHub {
             installed: parking_lot::Mutex::new(Vec::new()),
             fallback_presence: OnceLock::new(),
             fallback_presence_cancel: CancellationToken::new(),
+            server_tls: OnceLock::new(),
+            handshake_timeout: toolkit::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
 }
@@ -394,21 +420,122 @@ impl GrpcHub {
         })
     }
 
-    /// Pick the endpoint to register with Directory for a TCP listener.
+    /// `https` when the TCP listener serves TLS, else `http`.
+    fn tcp_scheme(&self) -> &'static str {
+        if self.server_tls.get().is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
+    /// Pick the endpoint to register with Directory for a TCP listener:
+    /// `https://` when the listener serves TLS (ADR-0013 "Advertised scheme").
     ///
     /// Returns `None` when the bound address is unspecified (e.g. `0.0.0.0`)
     /// and no explicit `advertise_addr` is configured — in that case the
     /// endpoint is not routable and registration must be skipped.
     fn tcp_directory_endpoint(&self, bound_addr: SocketAddr) -> Option<String> {
+        let scheme = self.tcp_scheme();
         if let Some((host, port)) = self.advertise_addr.get() {
             let resolved = format!("{}:{}", host, port.unwrap_or(bound_addr.port()));
 
-            Some(format!("http://{resolved}"))
+            Some(format!("{scheme}://{resolved}"))
         } else if !bound_addr.ip().is_unspecified() {
-            Some(format!("http://{bound_addr}"))
+            Some(format!("{scheme}://{bound_addr}"))
         } else {
             None
         }
+    }
+
+    /// The bound endpoint of a TCP listener, handed to Profile 2 children as
+    /// `TOOLKIT_DIRECTORY_ENDPOINT`.
+    ///
+    /// Without TLS: `http://<bound address>`, as before. With TLS (ADR-0013
+    /// "TLS bundles"): `https://`, with the `advertise_addr` host when one is
+    /// set, since the certificate names that host and not the bind address,
+    /// and the bound port, since the children run on this host. Without an
+    /// `advertise_addr` the bound address is used, an unspecified one as
+    /// loopback; that loopback fallback is the Profile 2 single-host case,
+    /// exempt from the `native` advertise rule (a non-loopback bind under
+    /// `native` needs `advertise_addr`, checked at init).
+    fn tcp_bound_endpoint(&self, bound_addr: SocketAddr) -> String {
+        if self.server_tls.get().is_none() {
+            return format!("http://{bound_addr}");
+        }
+        let host = match self.advertise_addr.get() {
+            Some((host, _)) => host.clone(),
+            None => match bound_ip_host(bound_addr) {
+                std::net::IpAddr::V4(ip) => ip.to_string(),
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            },
+        };
+        format!("https://{host}:{}", bound_addr.port())
+    }
+
+    /// Build the listener's server TLS from `tls` and the process bundles,
+    /// and check the listener against `tls.between_processes` (ADR-0013).
+    ///
+    /// # Errors
+    /// The bundle is not defined or cannot serve (no identity, no `ca` for
+    /// `client_auth`), or a mode check fails ([`crate::tls::check_mode`]).
+    fn init_tls(
+        &self,
+        tls: Option<&crate::tls::ListenerTlsConfig>,
+        process: Option<&toolkit::contract_support::runtime::tls::ClientTlsContext>,
+    ) -> anyhow::Result<()> {
+        let server_tls = tls
+            .map(|tls| {
+                let bundle = process
+                    .and_then(|process| process.bundle(&tls.bundle))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "grpc-hub tls.bundle: TLS bundle `{}` is not defined in tls.bundles",
+                            tls.bundle
+                        )
+                    })?;
+                crate::tls::server_tls(Arc::clone(bundle), tls.client_auth)
+                    .map(Arc::new)
+                    .map_err(|e| anyhow::anyhow!("grpc-hub tls: {e:#}"))
+            })
+            .transpose()?;
+        let mode = process.map_or(
+            toolkit_security::tls::BetweenProcesses::None,
+            toolkit::contract_support::runtime::tls::ClientTlsContext::mode,
+        );
+        crate::tls::check_mode(
+            mode,
+            &crate::tls::ListenerFacts {
+                tcp: self.listen_addr_tcp(),
+                tls: server_tls.as_deref(),
+                advertise_host: self.advertise_addr.get().map(|(host, _)| host.as_str()),
+            },
+        )?;
+        if let Some(server_tls) = server_tls {
+            if let (None, Some(addr)) = (self.advertise_addr.get(), self.listen_addr_tcp()) {
+                let host = bound_ip_host(addr).to_string();
+                if !server_tls.bundle().current().leaf_matches_host(&host) {
+                    tracing::warn!(
+                        bundle = server_tls.bundle().name(),
+                        host = %host,
+                        "grpc-hub serves TLS without advertise_addr and the certificate does not \
+                         name {host}; Profile 2 children that dial the bound endpoint \
+                         https://{host}:<port> will refuse the handshake"
+                    );
+                }
+            }
+            tracing::info!(
+                listener = crate::tls::LISTENER,
+                bundle = server_tls.bundle().name(),
+                client_auth = %server_tls.client_auth(),
+                fips = server_tls.fips(),
+                "grpc-hub serves TLS on its TCP listener"
+            );
+            self.server_tls
+                .set(server_tls)
+                .map_err(|_| anyhow::anyhow!("server_tls already set (init called twice?)"))?;
+        }
+        Ok(())
     }
 
     /// Resolve `DirectoryClient` lazily from the stored `ClientHub`.
@@ -861,11 +988,19 @@ impl GrpcHub {
         cancel: CancellationToken,
         ready: ReadySignal,
     ) -> anyhow::Result<()> {
-        let incoming = TcpIncoming::bind(addr)?.with_nodelay(Some(true));
-        let bound_addr = incoming.local_addr()?;
-        tracing::info!(%bound_addr, transport = "tcp", "gRPC hub listening");
+        let tls = self.server_tls.get().cloned();
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("grpc-hub cannot bind {addr}"))?;
+        let bound_addr = listener.local_addr()?;
+        tracing::info!(
+            %bound_addr,
+            transport = "tcp",
+            tls = tls.is_some(),
+            "gRPC hub listening"
+        );
 
-        self.set_bound_endpoint(format!("http://{bound_addr}"));
+        self.set_bound_endpoint(self.tcp_bound_endpoint(bound_addr));
 
         let endpoint = self.tcp_directory_endpoint(bound_addr);
         if endpoint.is_none() {
@@ -882,12 +1017,43 @@ impl GrpcHub {
         ready.notify();
 
         let shutdown = cancel.clone();
-        let server = Server::builder()
-            .layer(self.effective_auth_layer()?)
-            .serve_with_incoming_shutdown(routes.clone(), incoming, async move {
+        let layer = self.effective_auth_layer()?;
+        let late = late.map(|r| (r, endpoint));
+        if let Some(tls) = tls {
+            let incoming = crate::tls::TlsIncoming::new(listener, tls, self.handshake_timeout)?;
+            // tonic ends serving cleanly when its incoming stream ends, so a
+            // dead accept loop is reported here, through the failure token,
+            // as an error (the stream itself stays pending).
+            let failure = incoming.failure();
+            // Boxed: the tonic server future is large, and it is wrapped here.
+            let serving = Box::pin(Server::builder().layer(layer).serve_with_incoming_shutdown(
+                routes.clone(),
+                incoming,
+                async move {
+                    shutdown.cancelled().await;
+                },
+            ));
+            let server = async move {
+                tokio::select! {
+                    served = serving => served.map_err(std::io::Error::other),
+                    () = failure.cancelled() => Err(std::io::Error::other(
+                        "grpc-hub TLS accept loop ended; the listener accepts no more connections",
+                    )),
+                }
+            };
+            return self
+                .serve_beside_registration(server, retry, late, &cancel)
+                .await;
+        }
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server = Server::builder().layer(layer).serve_with_incoming_shutdown(
+            routes.clone(),
+            incoming,
+            async move {
                 shutdown.cancelled().await;
-            });
-        self.serve_beside_registration(server, retry, late.map(|r| (r, endpoint)), &cancel)
+            },
+        );
+        self.serve_beside_registration(server, retry, late, &cancel)
             .await
     }
 
@@ -1430,6 +1596,8 @@ impl Gear for GrpcHub {
                 .set(parsed)
                 .map_err(|_| anyhow::anyhow!("advertise_addr already set (init called twice?)"))?;
         }
+
+        self.init_tls(cfg.tls.as_ref(), ctx.client_tls().as_ref())?;
 
         // Store ClientHub reference for lazy DirectoryClient resolution during serve phase.
         self.client_hub
@@ -3494,5 +3662,221 @@ mod tests {
 
         cancel.cancel();
         task.await.unwrap().expect("clean shutdown");
+    }
+
+    // --- TLS (ADR-0013) ---------------------------------------------------
+
+    fn tls_hub(pki: &crate::tls::tests::Pki) -> GrpcHub {
+        let hub = GrpcHub::default();
+        hub.server_tls
+            .set(Arc::new(
+                crate::tls::server_tls(pki.server_bundle(), crate::tls::ClientAuth::Required)
+                    .unwrap(),
+            ))
+            .unwrap();
+        hub
+    }
+
+    /// With TLS both endpoints the hub writes are `https`; the bound endpoint
+    /// takes the advertise host and the bound port, or falls back to the
+    /// bound address (loopback for an unspecified bind). Without TLS both are
+    /// written as before.
+    #[test]
+    fn tls_endpoints_are_https_and_use_the_advertise_host() {
+        let pki = crate::tls::tests::Pki::new("installation");
+        let bound: SocketAddr = "0.0.0.0:4000".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+
+        let advertised = tls_hub(&pki);
+        advertised
+            .advertise_addr
+            .set(("hub.example".to_owned(), Some(50051)))
+            .unwrap();
+        assert_eq!(
+            advertised.tcp_directory_endpoint(bound).as_deref(),
+            Some("https://hub.example:50051")
+        );
+        assert_eq!(
+            advertised.tcp_bound_endpoint(bound),
+            "https://hub.example:4000"
+        );
+
+        let fallback = tls_hub(&pki);
+        assert_eq!(fallback.tcp_directory_endpoint(bound), None);
+        assert_eq!(fallback.tcp_bound_endpoint(bound), "https://127.0.0.1:4000");
+        assert_eq!(
+            fallback.tcp_bound_endpoint("[::]:4000".parse().unwrap()),
+            "https://[::1]:4000"
+        );
+        assert_eq!(
+            fallback.tcp_directory_endpoint(loopback).as_deref(),
+            Some("https://127.0.0.1:4000")
+        );
+        assert_eq!(
+            fallback.tcp_bound_endpoint(loopback),
+            "https://127.0.0.1:4000"
+        );
+
+        let plain = GrpcHub::default();
+        plain
+            .advertise_addr
+            .set(("hub.example".to_owned(), None))
+            .unwrap();
+        assert_eq!(
+            plain.tcp_directory_endpoint(bound).as_deref(),
+            Some("http://hub.example:4000")
+        );
+        assert_eq!(plain.tcp_bound_endpoint(bound), "http://0.0.0.0:4000");
+    }
+
+    /// A TLS hub registers `https` endpoints and hands `https` to Profile 2
+    /// children.
+    #[tokio::test]
+    async fn a_tls_hub_registers_https() {
+        let pki = crate::tls::tests::Pki::new("installation");
+        let directory = ScriptedDirectory::opened();
+        let hub = hub_with_directory(&directory, tls_hub(&pki)).await;
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = {
+            let hub = Arc::clone(&hub);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                hub.run_with_installers(
+                    GrpcInstallerData {
+                        gears: vec![service_b_gear("test")],
+                        more_batches: false,
+                    },
+                    cancel,
+                    ReadySignal::from_sender(tx),
+                )
+                .await
+            })
+        };
+        await_ready(rx).await;
+        let record = directory.record_of("test").expect("registered");
+        let endpoint = &record.grpc_services[0].1.uri;
+        assert!(endpoint.starts_with("https://127.0.0.1:"), "{endpoint}");
+        let bound = toolkit::contracts::GrpcHubCapability::bound_endpoint(hub.as_ref()).unwrap();
+        assert!(bound.starts_with("https://127.0.0.1:"), "{bound}");
+        cancel.cancel();
+        task.await.unwrap().expect("clean shutdown");
+    }
+
+    fn tls_ctx(
+        config: serde_json::Value,
+        mode: toolkit_security::tls::BetweenProcesses,
+        pki: &crate::tls::tests::Pki,
+    ) -> GearCtx {
+        let bundles =
+            std::collections::BTreeMap::from([("internal".to_owned(), pki.server_bundle())]);
+        let process = toolkit::contract_support::runtime::tls::ClientTlsContext::new(
+            mode,
+            bundles,
+            Some("internal"),
+        )
+        .unwrap();
+        GearCtx::new(
+            "grpc-hub",
+            Uuid::new_v4(),
+            Arc::new(config_provider_with(config)),
+            Arc::new(ClientHub::default()),
+            CancellationToken::new(),
+        )
+        .with_client_tls(Some(process))
+    }
+
+    /// `init` resolves `tls` from the process bundles and applies the mode
+    /// checks: an undefined bundle, a missing advertise host under `native`
+    /// and `tls` under `mesh` stop it; a complete `native` setup passes.
+    #[tokio::test]
+    async fn init_builds_the_listener_tls_and_checks_the_mode() {
+        use toolkit_security::tls::BetweenProcesses;
+
+        let pki = crate::tls::tests::Pki::new("installation");
+        let base = serde_json::json!({
+            "listen_addr": "0.0.0.0:0",
+            "allow_unauthenticated_tcp": true,
+            "tls": { "bundle": "internal", "client_auth": "required" },
+        });
+        let with = |extra: serde_json::Value| {
+            let mut config = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                config[k] = v.clone();
+            }
+            config
+        };
+        let init = |config, mode| {
+            let ctx = tls_ctx(config, mode, &pki);
+            async move {
+                let hub = GrpcHub::default();
+                hub.init(&ctx)
+                    .await
+                    .map(|()| hub.server_tls.get().is_some())
+            }
+        };
+
+        let err = init(
+            with(serde_json::json!({ "tls": { "bundle": "nope" } })),
+            BetweenProcesses::None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`nope` is not defined"),
+            "{err:#}"
+        );
+
+        let err = init(base.clone(), BetweenProcesses::Native)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("set advertise_addr"), "{err:#}");
+
+        let err = init(base.clone(), BetweenProcesses::Mesh)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("mesh"), "{err:#}");
+
+        let err = init(
+            serde_json::json!({ "listen_addr": "0.0.0.0:0", "allow_unauthenticated_tcp": true }),
+            BetweenProcesses::Native,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("set grpc-hub tls"), "{err:#}");
+
+        let serves_tls = init(
+            with(serde_json::json!({ "advertise_addr": "localhost:50051" })),
+            BetweenProcesses::Native,
+        )
+        .await
+        .unwrap();
+        assert!(serves_tls, "the listener serves TLS");
+
+        let serves_tls = init(
+            serde_json::json!({ "listen_addr": "127.0.0.1:0" }),
+            BetweenProcesses::Native,
+        )
+        .await
+        .unwrap();
+        assert!(!serves_tls, "a loopback hub is exempt");
+    }
+
+    /// `tls` on a UDS listener is refused in every mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_refuses_tls_on_a_uds_listener() {
+        let pki = crate::tls::tests::Pki::new("installation");
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "listen_addr": format!("uds://{}", dir.path().join("hub.sock").display()),
+            "tls": { "bundle": "internal" },
+        });
+        let ctx = tls_ctx(config, toolkit_security::tls::BetweenProcesses::None, &pki);
+        let err = GrpcHub::default().init(&ctx).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("TCP listen_addr only"),
+            "{err:#}"
+        );
     }
 }

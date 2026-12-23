@@ -73,6 +73,20 @@ fn unknown_default_bundle_is_refused() {
 }
 
 #[test]
+fn with_default_bundle_replaces_the_default_and_keeps_the_mode() {
+    let f = fixture();
+    let ctx = context(&f, BetweenProcesses::Native, Some("public"));
+    let name = |ctx: &ClientTlsContext| ctx.default_bundle().map(|b| b.name().to_owned());
+
+    let own = ctx.clone().with_default_bundle(Some("internal")).unwrap();
+    assert_eq!(name(&own).as_deref(), Some("internal"));
+    assert_eq!(own.mode(), BetweenProcesses::Native);
+    let kept = ctx.clone().with_default_bundle(None).unwrap();
+    assert_eq!(name(&kept).as_deref(), Some("public"));
+    assert!(ctx.with_default_bundle(Some("nope")).is_err());
+}
+
+#[test]
 fn per_client_bundle_overrides_the_default() {
     let f = fixture();
     let ctx = context(&f, BetweenProcesses::None, Some("public"));
@@ -128,22 +142,25 @@ fn native_client_checks() {
     assert!(none.check_client(Some("public"), None).is_ok());
 }
 
+/// `native` requires TLS; plaintext to a loopback literal, a UDS or a named
+/// pipe is exempt unless the FIPS-build default keeps loopback on TLS too.
 #[tokio::test]
 async fn native_requires_tls_with_the_local_exemption() {
     let f = fixture();
-    if crate::runtime::config::default_require_tls() {
-        // FIPS builds: the default requirement keeps loopback on TLS; the
-        // cross-product test below covers that case.
-        return;
-    }
+    let fips = crate::runtime::config::default_require_tls();
     let ctx = context(&f, BetweenProcesses::Native, Some("internal"));
     let t = ClientTuning::default().with_client_tls(Some(ctx));
     assert!(t.effective_require_tls());
     let cfg = t.apply_to("http://127.0.0.1:8080");
-    assert!(cfg.require_tls && cfg.allow_local_plaintext);
-    assert!(cfg.tls_scheme_violation().is_none());
-    if let Err(err) = crate::runtime::client::build_default_http_client("t", &cfg) {
-        panic!("plaintext to a loopback literal under native: {err:?}");
+    assert!(cfg.require_tls);
+    assert_eq!(cfg.allow_local_plaintext, !fips, "fips {fips}");
+    assert_eq!(cfg.tls_scheme_violation().is_some(), fips, "fips {fips}");
+    match crate::runtime::client::build_default_http_client("t", &cfg) {
+        Ok(_) => assert!(!fips, "FIPS native must refuse plaintext to loopback"),
+        Err(err) => assert!(
+            fips && matches!(err, toolkit_http::HttpError::InvalidScheme { .. }),
+            "plaintext to a loopback literal under native, fips {fips}: {err:?}"
+        ),
     }
 
     for endpoint in [
@@ -153,7 +170,8 @@ async fn native_requires_tls_with_the_local_exemption() {
     ] {
         let cfg = t.apply_to(endpoint);
         let violation = cfg.tls_scheme_violation().expect(endpoint);
-        assert!(violation.contains("native"), "{violation}");
+        let why = if fips { "require_tls" } else { "native" };
+        assert!(violation.contains(why), "{violation}");
         let err = crate::runtime::client::build_default_http_client("t", &cfg)
             .err()
             .unwrap();
@@ -162,16 +180,18 @@ async fn native_requires_tls_with_the_local_exemption() {
             "{endpoint}: {err:?}"
         );
     }
-    for endpoint in [
-        "unix:///run/gears.sock",
-        "http://[::1]:1",
-        "https://orders:8443",
-    ] {
-        assert!(
-            t.apply_to(endpoint).tls_scheme_violation().is_none(),
-            "{endpoint}"
+    for endpoint in ["unix:///run/gears.sock", "http://[::1]:1"] {
+        assert_eq!(
+            t.apply_to(endpoint).tls_scheme_violation().is_some(),
+            fips,
+            "{endpoint}, fips {fips}"
         );
     }
+    assert!(
+        t.apply_to("https://orders:8443")
+            .tls_scheme_violation()
+            .is_none()
+    );
 }
 
 /// #6509: every mode × `require_tls` (unset, `true`, `false`) × endpoint
@@ -439,9 +459,122 @@ fn tls_is_a_known_tuning_key_and_rejects_unknown_subkeys() {
     let t: ClientTuning =
         serde_json::from_value(serde_json::json!({ "tls": { "bundle": "internal" } })).unwrap();
     assert_eq!(t.tls_bundle_name(), Some("internal"));
-    assert!(t.grpc_ignored_knobs().contains(&"tls"));
+    // gRPC clients apply `tls` too (TLS-3).
+    assert!(!t.grpc_ignored_knobs().contains(&"tls"));
     assert!(
         serde_json::from_value::<ClientTuning>(serde_json::json!({ "tls": { "bundel": "x" } }))
             .is_err()
     );
+}
+
+/// The directory client's connector (TLS-3): `https` gets the default
+/// bundle in every mode. Plaintext follows [`ClientTlsContext::requirement`]
+/// of an unset `require_tls`: under `native` only a loopback IP literal, a
+/// UDS or a named pipe, and none of them in a FIPS build; under `none` every
+/// endpoint, and none in a FIPS build; under `mesh` every endpoint.
+#[tokio::test]
+async fn directory_connector_follows_the_mode() {
+    let f = fixture();
+    let fips = crate::runtime::config::default_require_tls();
+    let local = [
+        "http://127.0.0.1:50051",
+        "http://[::1]:50051",
+        "unix:///run/gears/hub.sock",
+    ];
+    let remote = ["http://localhost:50051", "http://directory.gears.svc:50051"];
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let case = format!("{mode}, fips {fips}");
+        let ctx = context(&f, mode, Some("internal"));
+        assert!(
+            ctx.directory_connector("https://directory.gears.svc:50051")
+                .unwrap()
+                .is_some(),
+            "{case}"
+        );
+        let (local_refused, remote_refused) = match mode {
+            BetweenProcesses::Native => (fips, true),
+            BetweenProcesses::None => (fips, fips),
+            BetweenProcesses::Mesh => (false, false),
+        };
+        for (endpoints, refused) in [(&local[..], local_refused), (&remote[..], remote_refused)] {
+            for endpoint in endpoints {
+                match ctx.directory_connector(endpoint) {
+                    Ok(connector) => {
+                        assert!(!refused, "{case}, {endpoint} must be refused");
+                        assert!(connector.is_none(), "{case}, {endpoint}");
+                    }
+                    Err(err) => {
+                        assert!(refused, "{case}, {endpoint}: {err}");
+                        assert!(err.contains("https"), "{case}, {endpoint}: {err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #6523: the process-level gRPC connector follows the effective `native`
+/// requirement, so a FIPS build gives loopback no plaintext exemption. In
+/// `none` it leaves plaintext to the caller's own `require_tls` (the cluster
+/// client's explicit `false` holds in a FIPS build); `mesh` allows it.
+#[tokio::test]
+async fn process_grpc_connector_follows_the_native_requirement() {
+    let f = fixture();
+    let fips = crate::runtime::config::default_require_tls();
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let case = format!("{mode}, fips {fips}");
+        let ctx = context(&f, mode, Some("internal"));
+        assert!(
+            ctx.process_grpc_connector("cluster", "https://cluster.gears.svc:50051")
+                .unwrap()
+                .is_some(),
+            "{case}"
+        );
+        let loopback = ctx.process_grpc_connector("cluster", "http://127.0.0.1:50051");
+        let host = ctx.process_grpc_connector("cluster", "http://localhost:50051");
+        if mode == BetweenProcesses::Native {
+            assert_eq!(loopback.is_err(), fips, "{case}: {loopback:?}");
+            if let Err(err) = loopback {
+                assert!(err.contains("FIPS") && err.contains("cluster"), "{err}");
+            }
+            assert!(host.unwrap_err().contains("native"), "{case}");
+        } else {
+            assert!(loopback.unwrap().is_none(), "{case}");
+            assert!(host.unwrap().is_none(), "{case}");
+        }
+    }
+}
+
+/// A gRPC client applies the TLS bundle of its tuning (TLS-3): `apply_to`
+/// puts it on the config, and `lazy_channel` builds an `https` channel with
+/// it while a plaintext host is refused under `native`, and a loopback
+/// literal too in a FIPS build.
+#[cfg(feature = "grpc-client")]
+#[tokio::test]
+async fn grpc_client_applies_the_bundle_and_the_mode() {
+    let f = fixture();
+    let fips = crate::runtime::config::default_require_tls();
+    let native = context(&f, BetweenProcesses::Native, Some("internal"));
+    let tuning = ClientTuning::default().with_client_tls(Some(native));
+    let https = tuning.apply_to("https://orders.gears.svc:50051");
+    assert_eq!(
+        https.tls_bundle.as_ref().map(|b| b.name()),
+        Some("internal")
+    );
+    assert!(crate::grpc::lazy_channel(&https).is_ok());
+    let err = crate::grpc::lazy_channel(&tuning.apply_to("http://localhost:50051"))
+        .unwrap_err()
+        .to_string();
+    let why = if fips { "require_tls" } else { "native" };
+    assert!(err.contains(why), "{err}");
+    let loopback = crate::grpc::lazy_channel(&tuning.apply_to("http://127.0.0.1:50051"));
+    assert_eq!(loopback.is_err(), fips, "fips {fips}: {loopback:?}");
 }

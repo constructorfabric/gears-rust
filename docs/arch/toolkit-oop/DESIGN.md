@@ -344,7 +344,8 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
   loopback; under `native` an `https` advertised URI unless it is a loopback IP literal, and an explicit advertised
   host that matches a SAN of the leaf for a non-loopback bind) are implemented in
   `libs/toolkit/src/bootstrap/tls.rs`; the same checks apply to Flight Control's internal listener (§ Flight
-  Control Composition). Start-up refuses `native` and `mesh` until the gRPC checks exist (TLS-3 of #6470).
+  Control Composition), and grpc-hub's listener applies them too (TLS-3 of #6470). With every check in place,
+  start-up accepts `native` and `mesh`.
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
   gear returns **one composite healthcheck** from its REST capability:

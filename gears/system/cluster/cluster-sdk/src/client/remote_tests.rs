@@ -7,7 +7,10 @@
 //! `cluster/tests/remote_backends.rs`, because only the gear crate can serve the
 //! four services.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext, TlsRequirement};
 
 use super::RemoteClusterClient;
 use crate::cache::CacheConsistency;
@@ -43,7 +46,8 @@ fn connect_lazy_touches_no_network() {
     // over.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None).expect("a valid endpoint");
+    let client =
+        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
 
     assert!(client.cache_backend("orders").is_ok());
     assert!(client.lock_backend("orders").is_ok());
@@ -58,18 +62,151 @@ fn a_factory_call_names_no_bound_profile_and_still_succeeds() {
     // `ProfileNotBound` - the same answer a bound-then-removed profile gives.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None).expect("a valid endpoint");
+    let client =
+        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
     assert!(client.cache_backend("no-such-profile").is_ok());
 }
 
 #[test]
 fn an_invalid_endpoint_is_the_only_construction_failure() {
-    let err = RemoteClusterClient::connect_lazy("not a uri at all", None)
+    let err = RemoteClusterClient::connect_lazy("not a uri at all", None, None)
         .expect_err("a malformed endpoint cannot build a channel");
     assert!(
         matches!(err, ClusterError::InvalidConfig { .. }),
         "expected InvalidConfig, got: {err}"
     );
+}
+
+fn tls_context(mode: BetweenProcesses) -> ClientTlsContext {
+    ClientTlsContext::new(mode, BTreeMap::new(), None).expect("no default bundle to resolve")
+}
+
+/// The plaintext shape of the endpoint `wiring::derive_endpoint` produces: a
+/// cluster-internal host name, so not local. The wiring derives `https` under
+/// `native`; this constant checks the client's own refusal of the `http` form.
+const DERIVED: &str = "http://cluster.platform.svc.cluster.local:9090";
+
+/// Under `native` a plaintext endpoint at a host name is refused by the
+/// constructor, so no channel exists and the platform credential is never
+/// sent (ADR-0013). Construction is the only place a channel is built, and it
+/// runs with no reactor here: a constructor that got as far as tonic's
+/// `connect_lazy` would panic instead of returning the error.
+#[test]
+fn native_refuses_a_plaintext_host_name_before_any_channel_exists() {
+    let tls = tls_context(BetweenProcesses::Native);
+    for endpoint in [DERIVED, "http://localhost:9090", "http://192.0.2.1:9999"] {
+        let err = RemoteClusterClient::connect_lazy(endpoint, None, Some(&tls))
+            .expect_err("no plaintext channel off the host under native");
+        assert!(
+            matches!(err, ClusterError::InvalidConfig { ref reason }
+                if reason.contains("cluster endpoint") && reason.contains("native")),
+            "{endpoint}: expected InvalidConfig naming native, got: {err}"
+        );
+    }
+}
+
+/// Whether `native` keeps the loopback exemption for a client with no
+/// `require_tls` of its own: not on a FIPS build, whose default `require_tls`
+/// keeps loopback on TLS too (ADR-0013 "Exemptions"). Read from the toolkit,
+/// not restated here.
+fn native_default_exempts_loopback() -> bool {
+    tls_context(BetweenProcesses::Native).requirement(None) == TlsRequirement::RequiredExceptLocal
+}
+
+/// The local exemption: a loopback IP literal is plaintext under `native`
+/// unless the FIPS default requires TLS, in which case it is refused before
+/// any channel exists.
+#[test]
+fn native_exempts_a_loopback_ip_literal_only_without_the_fips_default() {
+    let runtime = entered();
+    let _reactor = runtime.enter();
+    let tls = tls_context(BetweenProcesses::Native);
+    let exempt = native_default_exempts_loopback();
+    for endpoint in ["http://127.0.0.1:9090", "http://[::1]:9090"] {
+        let result = RemoteClusterClient::connect_lazy(endpoint, None, Some(&tls));
+        if exempt {
+            result.unwrap_or_else(|err| panic!("{endpoint}: loopback is exempt, got: {err}"));
+        } else {
+            let err = result.expect_err("the FIPS default keeps loopback on TLS");
+            assert!(
+                matches!(err, ClusterError::InvalidConfig { ref reason }
+                    if reason.contains("require_tls")),
+                "{endpoint}: expected InvalidConfig naming require_tls, got: {err}"
+            );
+        }
+    }
+}
+
+/// The policy of a client with no `require_tls` of its own: only `native`
+/// with the FIPS default adds a requirement beyond the mode's rule. Modes
+/// `none` and `mesh` keep plaintext, as the toolkit's process-level clients do.
+#[test]
+fn the_process_default_adds_a_requirement_only_under_native_with_the_fips_default() {
+    assert!(
+        !super::AddressTls::process_default(None).require_tls,
+        "no context is mode none"
+    );
+    for mode in [BetweenProcesses::None, BetweenProcesses::Mesh] {
+        assert!(
+            !super::AddressTls::process_default(Some(&tls_context(mode))).require_tls,
+            "{mode:?}"
+        );
+    }
+    assert_eq!(
+        super::AddressTls::process_default(Some(&tls_context(BetweenProcesses::Native)))
+            .require_tls,
+        !native_default_exempts_loopback(),
+    );
+}
+
+/// Mode `none` (and no TLS context at all) keeps the plaintext channel.
+#[test]
+fn mode_none_keeps_a_plaintext_channel_to_a_host_name() {
+    let runtime = entered();
+    let _reactor = runtime.enter();
+    let tls = tls_context(BetweenProcesses::None);
+    RemoteClusterClient::connect_lazy(DERIVED, None, Some(&tls))
+        .expect("mode none sends plaintext");
+    RemoteClusterClient::connect_lazy(DERIVED, None, None).expect("no context is mode none");
+}
+
+/// An `https` endpoint goes through the TLS connector, under every mode: the
+/// first bytes on the wire are a TLS handshake record, not an h2c preface
+/// carrying the platform credential in cleartext.
+#[tokio::test]
+async fn an_https_endpoint_speaks_tls_on_the_wire() {
+    for mode in [BetweenProcesses::None, BetweenProcesses::Native] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let port = listener.local_addr().expect("a bound address").port();
+        let tls = tls_context(mode);
+        let client = RemoteClusterClient::connect_lazy(
+            &format!("https://127.0.0.1:{port}"),
+            None,
+            Some(&tls),
+        )
+        .expect("an https endpoint is accepted with a TLS connector");
+
+        let call = tokio::spawn(async move { client.descriptor("orders").await });
+        let (mut socket, _) = listener.accept().await.expect("the client dials");
+        let mut first = [0_u8; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut first)
+            .await
+            .expect("the client writes first");
+        // A TLS handshake record: content type 22, legacy version 3.x.
+        assert_eq!(
+            first[0], 0x16,
+            "{mode:?}: expected a TLS record, got {first:?}"
+        );
+        assert_eq!(
+            first[1], 0x03,
+            "{mode:?}: expected a TLS record, got {first:?}"
+        );
+        drop(socket);
+        let result = call.await.expect("the call task completes");
+        assert!(result.is_err(), "{mode:?}: no handshake was answered");
+    }
 }
 
 #[test]
@@ -80,7 +217,8 @@ fn the_sync_accessors_fail_safe_before_a_descriptor_is_fetched() {
     // being falsely satisfied.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None).expect("a valid endpoint");
+    let client =
+        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
 
     let cache = client.cache_backend("orders").expect("a handle");
     assert_eq!(cache.consistency(), CacheConsistency::EventuallyConsistent);
@@ -103,7 +241,8 @@ fn every_factory_hands_back_a_trait_object() {
     // these bindings are the compile-time statement of it.
     let runtime = entered();
     let _reactor = runtime.enter();
-    let client = RemoteClusterClient::connect_lazy(UNROUTABLE, None).expect("a valid endpoint");
+    let client =
+        RemoteClusterClient::connect_lazy(UNROUTABLE, None, None).expect("a valid endpoint");
 
     let _cache: Arc<dyn crate::cache::ClusterCacheBackend> =
         client.cache_backend("orders").expect("a handle");
@@ -122,8 +261,8 @@ async fn an_unreachable_cluster_is_a_retryable_provider_error() {
     //
     // Port 1 on loopback refuses immediately, which keeps the test fast and makes
     // the failure a connection error rather than a timeout.
-    let client =
-        RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None).expect("a valid endpoint");
+    let client = RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None, None)
+        .expect("a valid endpoint");
     let cache = client.cache_backend("orders").expect("a handle");
 
     let err = cache
@@ -148,8 +287,8 @@ async fn a_descriptor_fetch_against_an_unreachable_cluster_reports_the_same() {
     // `descriptor()` is the only `async` member of the trait and the only thing
     // `resolve()` awaits. It must fail like any other call rather than hanging:
     // startup never blocks on cluster reachability (invariant I6).
-    let client =
-        RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None).expect("a valid endpoint");
+    let client = RemoteClusterClient::connect_lazy("http://127.0.0.1:1", None, None)
+        .expect("a valid endpoint");
 
     let err = client
         .descriptor("orders")
@@ -256,6 +395,8 @@ fn resolving_channel(
     Arc::new(super::ResolvingChannel {
         resolver,
         target: toolkit::discovery::ResolveTarget::grpc(crate::wiring::CLUSTER_GEAR, "cluster"),
+        tls: super::AddressTls::default(),
+        interceptor: super::credential_interceptor(None),
         channels: std::sync::Mutex::new(Vec::new()),
         last_invalidated: std::sync::Mutex::new(None),
     })
@@ -309,6 +450,186 @@ async fn a_body_that_ends_cleanly_keeps_the_cached_address() {
 
     assert_eq!(drain(body).await, 0);
     assert_eq!(resolver.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+// Addresses from a resolver under the TLS mode (ADR-0013)
+
+/// A resolver that returns whatever address the test put in last, as a
+/// directory whose record changes.
+struct MovingResolver(std::sync::Mutex<String>);
+
+impl MovingResolver {
+    fn at(uri: &str) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(uri.to_owned())))
+    }
+
+    fn move_to(&self, uri: &str) {
+        uri.clone_into(&mut self.0.lock().expect("not poisoned"));
+    }
+}
+
+#[async_trait::async_trait]
+impl toolkit::discovery::EndpointResolver for MovingResolver {
+    async fn resolve_endpoint(
+        &self,
+        _gear: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        Ok(None)
+    }
+
+    async fn resolve_grpc_endpoint(
+        &self,
+        _service: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        Ok(Some(self.0.lock().expect("not poisoned").clone()))
+    }
+}
+
+/// A platform credential that counts how often it is read.
+fn counted_credential() -> (
+    toolkit_contract::runtime::config::InternalTokenProvider,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use toolkit_contract::runtime::config::{CredentialState, InternalTokenProvider};
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
+    let provider = InternalTokenProvider::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CredentialState::Available("platform-credential".to_owned().into())
+    });
+    (provider, reads)
+}
+
+async fn loopback_listener() -> (tokio::net::TcpListener, u16) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback listener");
+    let port = listener.local_addr().expect("a bound address").port();
+    (listener, port)
+}
+
+/// Under `native` a plaintext host name the directory returns is refused for
+/// the RPC that resolved it: no connection is opened and the platform
+/// credential is not even read. `localhost` gets no exemption by name.
+#[tokio::test]
+async fn native_refuses_a_plaintext_host_name_from_the_directory() {
+    let fixture = crate::tls_fixture::TlsFixture::new();
+    let (listener, port) = loopback_listener().await;
+    let (credential, reads) = counted_credential();
+    let resolver = MovingResolver::at(DERIVED);
+    let client = RemoteClusterClient::resolving(
+        Arc::clone(&resolver) as Arc<dyn toolkit::discovery::EndpointResolver>,
+        "cluster",
+        Some(&credential),
+        super::AddressTls::new(Some(&fixture.context(BetweenProcesses::Native)), false),
+    );
+
+    for uri in [DERIVED.to_owned(), format!("http://localhost:{port}")] {
+        resolver.move_to(&uri);
+        let err = client
+            .descriptor("orders")
+            .await
+            .expect_err("no plaintext call off the host under native");
+        let message = err.to_string();
+        assert!(
+            message.contains(&uri) && message.contains("native"),
+            "the error names the address and the mode: {message}"
+        );
+    }
+    let dialled =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(dialled.is_err(), "the refused address was dialled");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The local exemption holds for a resolved address too, while no independent
+/// requirement applies: a loopback IP literal is dialled in plaintext (the
+/// HTTP/2 preface is the first thing written). On a FIPS build the default
+/// `require_tls` refuses it like any other plaintext address.
+#[tokio::test]
+async fn native_exempts_a_loopback_literal_from_the_directory_without_the_fips_default() {
+    let fixture = crate::tls_fixture::TlsFixture::new();
+    let (listener, port) = loopback_listener().await;
+    let (credential, reads) = counted_credential();
+    let client = RemoteClusterClient::resolving(
+        MovingResolver::at(&format!("http://127.0.0.1:{port}")),
+        "cluster",
+        Some(&credential),
+        super::AddressTls::process_default(Some(&fixture.context(BetweenProcesses::Native))),
+    );
+
+    if !native_default_exempts_loopback() {
+        assert_loopback_refused(&client, &listener, &reads).await;
+        return;
+    }
+    let call = tokio::spawn(async move { client.descriptor("orders").await });
+    let (mut socket, _) = listener.accept().await.expect("the client dials");
+    let mut first = [0_u8; 3];
+    tokio::io::AsyncReadExt::read_exact(&mut socket, &mut first)
+        .await
+        .expect("the client writes first");
+    assert_eq!(&first, b"PRI", "an HTTP/2 preface in plaintext");
+    call.abort();
+}
+
+/// An explicit `require_tls: true` removes the loopback exemption under
+/// `native` on every build: the loopback address the directory returns is
+/// refused, nothing is dialled and the platform credential is not read.
+#[tokio::test]
+async fn native_with_an_explicit_require_tls_refuses_a_loopback_address_from_the_directory() {
+    let fixture = crate::tls_fixture::TlsFixture::new();
+    let (listener, port) = loopback_listener().await;
+    let (credential, reads) = counted_credential();
+    let client = RemoteClusterClient::resolving(
+        MovingResolver::at(&format!("http://127.0.0.1:{port}")),
+        "cluster",
+        Some(&credential),
+        super::AddressTls::new(Some(&fixture.context(BetweenProcesses::Native)), true),
+    );
+    assert_loopback_refused(&client, &listener, &reads).await;
+}
+
+/// Asserts that a call of `client` is refused for `require_tls`, that nothing
+/// dialled `listener`, and that the platform credential was never read.
+async fn assert_loopback_refused(
+    client: &RemoteClusterClient,
+    listener: &tokio::net::TcpListener,
+    reads: &std::sync::atomic::AtomicUsize,
+) {
+    let err = client
+        .descriptor("orders")
+        .await
+        .expect_err("TLS is required for loopback too");
+    assert!(err.to_string().contains("require_tls"), "{err}");
+    let dialled =
+        tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(dialled.is_err(), "the refused address was dialled");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// An `https` address from the directory connects over mTLS with the client's
+/// bundle. Each address is checked on its own: the plaintext record the
+/// directory held before is refused, the corrected one works.
+#[tokio::test]
+async fn an_https_address_from_the_directory_connects_over_mtls() {
+    let fixture = crate::tls_fixture::TlsFixture::new();
+    let mut listener = fixture.mtls_listener().await;
+    let resolver = MovingResolver::at(DERIVED);
+    let client = RemoteClusterClient::resolving(
+        Arc::clone(&resolver) as Arc<dyn toolkit::discovery::EndpointResolver>,
+        "cluster",
+        None,
+        super::AddressTls::new(Some(&fixture.context(BetweenProcesses::Native)), false),
+    );
+    client
+        .descriptor("orders")
+        .await
+        .expect_err("the plaintext record is refused");
+
+    resolver.move_to(&listener.uri());
+    let call = tokio::spawn(async move { client.descriptor("orders").await });
+    listener.assert_mtls_connection().await;
+    call.abort();
 }
 
 /// A directory that takes every lookup and never answers.

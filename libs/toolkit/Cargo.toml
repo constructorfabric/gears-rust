@@ -79,14 +79,19 @@ bootstrap = [
     # OoP HTTP server middleware
     "dep:toolkit-http-middleware",
     "dep:tower-http",
+    # OoP outbound platform-plane credential (InternalAuthInterceptor), directory TLS channel
+    "dep:toolkit-transport-grpc",
     # Builds that credential from `internal_auth` config (host, OoP, publish-gts).
     "toolkit-contract/platform-credential",
     "dep:secrecy",
     # Polling reload of the process TLS bundles (ADR-0013).
     "toolkit-security/tls-reload",
     # The TLS listener of `oop_http.tls` (ADR-0013).
-    "dep:tokio-rustls",
+    "tls-listener",
 ]
+# The TLS listener of inter-process servers (ADR-0013): `oop_http.tls` under
+# `bootstrap`, and grpc-hub's tonic server, which needs nothing else of it.
+tls-listener = ["dep:tokio-rustls"]
 
 [dependencies]
 # `x-toolkit-request-timeout` vendor-extension values use humantime strings.
@@ -109,6 +114,9 @@ toolkit-contract = { workspace = true, features = ["rest-client"] }
 toolkit-security = { workspace = true }
 # OoP HTTP server (bootstrap feature): two-plane auth middleware
 toolkit-http-middleware = { workspace = true, optional = true }
+# OoP outbound platform-plane credential attachment and the directory client's
+# TLS channel (bootstrap feature).
+toolkit-transport-grpc = { workspace = true, optional = true }
 # Wrapping the shared-secret / SA token as a redacting SecretString (bootstrap).
 secrecy = { workspace = true, optional = true }
 # Concrete K8s TokenReview InternalAuthenticator (k8s-auth feature).
