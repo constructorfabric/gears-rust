@@ -85,6 +85,7 @@ impl PrincipalLifecycleNotifier for HookDispatcher {
                 tracing::warn!(
                     target: "am.principal_lifecycle",
                     event = event.kind(),
+                    tenant_id = %event.tenant_id(),
                     error = %err,
                     "principal-lifecycle hooks could not be resolved"
                 );
@@ -101,6 +102,7 @@ impl PrincipalLifecycleNotifier for HookDispatcher {
                     tracing::debug!(
                         target: "am.principal_lifecycle",
                         event = event.kind(),
+                        tenant_id = %event.tenant_id(),
                         hook = %gts_id,
                         "principal-lifecycle hook handled event"
                     );
@@ -110,6 +112,7 @@ impl PrincipalLifecycleNotifier for HookDispatcher {
                     tracing::warn!(
                         target: "am.principal_lifecycle",
                         event = event.kind(),
+                        tenant_id = %event.tenant_id(),
                         hook = %gts_id,
                         error = %err,
                         "principal-lifecycle hook failed"

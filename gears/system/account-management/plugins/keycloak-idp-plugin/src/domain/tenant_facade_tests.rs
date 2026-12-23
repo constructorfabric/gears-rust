@@ -247,9 +247,32 @@ fn build_facade_with_tenant_metrics(
     hook: Arc<dyn TenantAccountPurgeHook>,
     tenant_metrics: Arc<dyn TenantLifecycleMetricsPort>,
 ) -> TenantFacade {
+    build_facade_from_parts(server, client, hook, tenant_metrics, tenant_facade_cfg())
+}
+
+/// [`build_facade`] with `provision_timeout_ms` set to `ms`.
+fn build_facade_with_provision_timeout(server: &MockServer, ms: u64) -> TenantFacade {
+    build_facade_from_parts(
+        server,
+        Arc::new(StubCredStore),
+        noop_purge_hook(),
+        noop_tenant_metrics(),
+        TenantFacadeConfig {
+            provision_timeout_ms: ms,
+            ..tenant_facade_cfg()
+        },
+    )
+}
+
+fn build_facade_from_parts(
+    server: &MockServer,
+    client: Arc<dyn CredStoreClientV1>,
+    hook: Arc<dyn TenantAccountPurgeHook>,
+    tenant_metrics: Arc<dyn TenantLifecycleMetricsPort>,
+    tenant_cfg: TenantFacadeConfig,
+) -> TenantFacade {
     let kc_cfg = keycloak_cfg(&server.uri());
     let realm_admin_cfg = kc_cfg.realm_admin.clone();
-    let tenant_cfg = tenant_facade_cfg();
 
     let cs_reader = CredStoreReader::new(Arc::clone(&client), build_system_ctx(Uuid::nil()));
     let cs_writer = CredStoreWriter::new(client, build_system_ctx(Uuid::nil()));
@@ -5810,4 +5833,476 @@ mod effective_realm {
             Err(PluginError::ProvisionInputRejected { .. })
         ));
     }
+}
+
+// ── Tenant erasure: the created realm's display name ─────────────────────
+
+/// The `PUT /admin/realms/{realm}` requests the server received.
+async fn realm_puts(server: &MockServer, realm: &str) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .expect("recorded")
+        .iter()
+        .filter(|r| {
+            r.method == wiremock::http::Method::PUT
+                && r.url.path() == format!("/admin/realms/{realm}")
+        })
+        .map(|r| serde_json::from_slice(&r.body).expect("PUT body is JSON"))
+        .collect()
+}
+
+/// A created realm carries the tenant's name as its display name; after
+/// AM erases the name, the plugin sets the tenant id as the display name.
+/// The update also carries, as read, the fields Keycloak would reset or
+/// drop if the body left them out: the device-flow pair, the whole
+/// attributes map (CIBA and PAR settings, the ownership marker) and the
+/// browser security headers. Nothing else.
+#[tokio::test]
+async fn erasure_replaces_the_display_name_of_our_created_realm() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        let attributes = serde_json::json!({
+            "cf.provisioning.tenant_id": tenant_uuid.to_string(),
+            "cibaBackchannelTokenDeliveryMode": "ping",
+            "cibaExpiresIn": "300",
+            "cibaInterval": "7",
+            "cibaAuthRequestedUserHint": "login_hint",
+            "parRequestUriLifespan": "90",
+        });
+        let headers = serde_json::json!({ "xFrameOptions": "DENY" });
+        let mut stored = realm_body_with_owner(&realm, tenant_uuid);
+        stored["attributes"] = attributes.clone();
+        stored["displayName"] = serde_json::json!("Jane Doe Consulting");
+        stored["oauth2DeviceCodeLifespan"] = serde_json::json!(120);
+        stored["oauth2DevicePollingInterval"] = serde_json::json!(10);
+        stored["browserSecurityHeaders"] = headers.clone();
+        stored["sslRequired"] = serde_json::json!("external");
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(stored))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let updated = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect("erasure");
+
+        assert!(updated);
+        let expected = serde_json::json!({
+            "displayName": tenant_uuid.to_string(),
+            "oauth2DeviceCodeLifespan": 120,
+            "oauth2DevicePollingInterval": 10,
+            "attributes": attributes,
+            "browserSecurityHeaders": headers,
+        });
+        assert_eq!(realm_puts(&server, &realm).await, vec![expected]);
+    })
+    .await;
+}
+
+/// Realm security settings the erasure read can be stale when its update
+/// lands: an operator may disable the realm or revoke its sessions (a
+/// not-before) in between. Keycloak applies each of these fields when the
+/// body carries it, so the erasure's update carries none of them.
+#[tokio::test]
+async fn erasure_does_not_write_back_realm_security_settings() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        let mut stored = realm_body_with_owner(&realm, tenant_uuid);
+        stored["displayName"] = serde_json::json!("Jane Doe Consulting");
+        stored["enabled"] = serde_json::json!(true);
+        stored["notBefore"] = serde_json::json!(0);
+        stored["bruteForceProtected"] = serde_json::json!(false);
+        stored["passwordPolicy"] = serde_json::json!("length(8)");
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(stored))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect("erasure");
+
+        let puts = realm_puts(&server, &realm).await;
+        assert_eq!(puts.len(), 1, "one update");
+        assert_eq!(
+            puts[0]["displayName"],
+            serde_json::json!(tenant_uuid.to_string())
+        );
+        let replayed: Vec<&str> = [
+            "enabled",
+            "notBefore",
+            "bruteForceProtected",
+            "passwordPolicy",
+        ]
+        .into_iter()
+        .filter(|k| puts[0].get(*k).is_some())
+        .collect();
+        assert_eq!(
+            replayed,
+            Vec::<&str>::new(),
+            "security settings written back"
+        );
+    })
+    .await;
+}
+
+/// A realm that goes between the read and the update answers the update
+/// with 404: nothing holds the name any more, so the erasure succeeds, and
+/// reports that it replaced no display name.
+#[tokio::test]
+async fn erasure_of_a_realm_gone_before_the_update_replaces_nothing() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let updated = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect("a realm that is gone holds no name");
+
+        assert!(!updated);
+        assert_eq!(realm_puts(&server, &realm).await.len(), 1);
+    })
+    .await;
+}
+
+/// No realm, or a realm that does not carry this tenant's marker (a
+/// shared or adopted binding, where the plugin wrote no display name from
+/// the tenant name): nothing to replace, nothing written.
+#[tokio::test]
+async fn erasure_leaves_absent_and_foreign_realms_alone() {
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    let cases = [
+        (
+            "absent",
+            ResponseTemplate::new(404).set_body_string("not found"),
+        ),
+        (
+            "foreign",
+            ResponseTemplate::new(200).set_body_json(realm_body_with_owner(&realm, Uuid::new_v4())),
+        ),
+    ];
+    for (case, probe) in cases {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(probe)
+                .mount(&server)
+                .await;
+
+            let updated = build_facade(&server)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+            assert!(!updated, "{case}");
+            assert!(realm_puts(&server, &realm).await.is_empty(), "{case}");
+        })
+        .await;
+    }
+}
+
+/// A 2xx realm read whose body is not a realm is a failed read, not a
+/// foreign realm: the erasure must not report success while the former
+/// tenant name is still on the sign-in pages.
+#[tokio::test]
+async fn erasure_undecodable_realm_body_is_a_retryable_error() {
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    for body in ["{broken", "[]"] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+
+            let err = build_facade(&server)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .expect_err("a body that is not a realm must fail the erasure");
+            assert!(
+                matches!(
+                    err,
+                    PluginError::KcRest {
+                        method: "GET",
+                        status: KcStatusKind::Http(200),
+                        ..
+                    }
+                ),
+                "{body}: {err}"
+            );
+            assert!(realm_puts(&server, &realm).await.is_empty(), "{body}");
+        })
+        .await;
+    }
+}
+
+/// A failed update surfaces as `KcRest` with the status, so the hook can
+/// tell AM to retry.
+#[tokio::test]
+async fn erasure_update_failure_surfaces_the_status() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+            .mount(&server)
+            .await;
+
+        let err = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect_err("503 on the update");
+        assert!(
+            matches!(
+                err,
+                PluginError::KcRest {
+                    method: "PUT",
+                    status: KcStatusKind::Http(503),
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    })
+    .await;
+}
+
+/// A failed realm read surfaces too: 403 as `BootstrapPermsMissing`, so a
+/// read the plugin may not make never passes for an absent realm, and any
+/// other failure as `KcRest` with its status. Nothing is written.
+#[tokio::test]
+async fn erasure_read_failure_surfaces_and_writes_nothing() {
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    for status in [403_u16, 503] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(ResponseTemplate::new(status).set_body_string("no"))
+                .mount(&server)
+                .await;
+
+            let err = build_facade(&server)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .expect_err("a failed read fails the erasure");
+            let expected = if status == 403 {
+                matches!(err, PluginError::BootstrapPermsMissing { .. })
+            } else {
+                matches!(
+                    err,
+                    PluginError::KcRest {
+                        method: "GET",
+                        status: KcStatusKind::Http(503),
+                        ..
+                    }
+                )
+            };
+            assert!(expected, "{status}: {err}");
+            assert!(realm_puts(&server, &realm).await.is_empty(), "{status}");
+        })
+        .await;
+    }
+}
+
+/// A 403 on the update is `BootstrapPermsMissing`, not success.
+#[tokio::test]
+async fn erasure_update_forbidden_is_bootstrap_perms_missing() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let err = build_facade(&server)
+            .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+            .await
+            .expect_err("403 on the update");
+        assert!(
+            matches!(err, PluginError::BootstrapPermsMissing { .. }),
+            "{err}"
+        );
+    })
+    .await;
+}
+
+/// The erasure is bounded by `provision_timeout_ms`, and the timeout names
+/// the request it cut short.
+#[tokio::test]
+async fn erasure_timeout_names_the_request_in_flight() {
+    use std::time::Duration;
+
+    let tenant_uuid = Uuid::new_v4();
+    let realm = format!("realm-{tenant_uuid}");
+    for slow in ["GET", "PUT"] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+            mount_token_endpoints(&server, &realm).await;
+            let read = ResponseTemplate::new(200)
+                .set_body_json(realm_body_with_owner(&realm, tenant_uuid));
+            let read = if slow == "GET" {
+                read.set_delay(Duration::from_secs(5))
+            } else {
+                read
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(read)
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path(format!("/admin/realms/{realm}")))
+                .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(5)))
+                .mount(&server)
+                .await;
+
+            let err = build_facade_with_provision_timeout(&server, 500)
+                .erase_realm_display_name(&build_system_ctx(Uuid::nil()), tenant_uuid)
+                .await
+                .expect_err("the erasure must time out");
+            assert!(
+                matches!(
+                    err,
+                    PluginError::KcRest {
+                        method,
+                        status: KcStatusKind::Timeout,
+                        ..
+                    } if method == slow
+                ),
+                "{slow}: {err}"
+            );
+        })
+        .await;
+    }
+}
+
+/// The plugin's principal-lifecycle hook acts on `TenantErased` and
+/// accepts every other event without calling Keycloak.
+#[tokio::test]
+async fn the_lifecycle_hook_acts_on_tenant_erased_only() {
+    use account_management_sdk::{PrincipalLifecycleEvent, PrincipalLifecycleHookV1};
+
+    use crate::lifecycle_hook::KeycloakLifecycleHook;
+
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_BOOTSTRAP_SECRET", Some("topsecret"))], async {
+        let tenant_uuid = Uuid::new_v4();
+        let realm = format!("realm-{tenant_uuid}");
+        mount_token_endpoints(&server, &realm).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(realm_body_with_owner(&realm, tenant_uuid)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/admin/realms/{realm}")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let hook = KeycloakLifecycleHook {
+            tenant_facade: Arc::new(build_facade(&server)),
+        };
+        let ctx = build_system_ctx(Uuid::nil());
+
+        hook.on_event(
+            &ctx,
+            &PrincipalLifecycleEvent::UserDeprovisioned {
+                tenant_id: tenant_uuid,
+                user_id: Uuid::new_v4(),
+            },
+        )
+        .await
+        .expect("a user deprovision is handled");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("recorded")
+                .is_empty(),
+            "no Keycloak call for an event the plugin does not act on"
+        );
+
+        hook.on_event(
+            &ctx,
+            &PrincipalLifecycleEvent::TenantErased {
+                tenant_id: tenant_uuid,
+            },
+        )
+        .await
+        .expect("erasure is handled");
+        assert_eq!(realm_puts(&server, &realm).await.len(), 1);
+    })
+    .await;
 }

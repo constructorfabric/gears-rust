@@ -122,7 +122,8 @@ pub struct RetentionConfig {
 
     /// Default retention window applied at soft-delete time when the
     /// caller does not specify one. `0` disables retention (immediate
-    /// hard-delete eligibility).
+    /// hard-delete eligibility), which leaves next to no time to erase a
+    /// deleted tenant's name: an erasure works only until the hard delete.
     pub default_window_secs: u64,
 
     /// Maximum tenants processed per retention tick. Must be `> 0`
