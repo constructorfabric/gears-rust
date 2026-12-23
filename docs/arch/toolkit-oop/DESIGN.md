@@ -324,9 +324,9 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       return `200`. See [ADR-0005](ADR/0005-cpt-cf-adr-eventual-readiness.md#health-endpoint-responses).
     - `/health` → full per-component `HealthcheckReport` (`status` + `components`). `200` for `Healthy`/`Degraded`,
       `503` for `Unhealthy` — identical to the in-process `api-gateway` `/health` body.
-    - `probe_bind_addr` adds another listener for the same probes and OpenAPI paths on main.
-      The main listener retains those paths. Keep the probe port off the public Service.
-      ADR-0013 proposes a health-only plaintext probe port for TLS workers.
+    - `probe_bind_addr` adds a plaintext listener for the same probes; the main listener keeps them too. Without
+      `oop_http.tls` the probe listener also serves the OpenAPI documents. With it, the probe listener serves only the
+      probes (see the TLS listener below). Keep the probe port off the public Service.
     - **`advertise_uri` is fail-fast on loopback.** `oop_http.advertise_uri` is the REST endpoint registered with
       DirectoryService. When unset, the bootstrap derives it from `listen_addr` and rewrites an unspecified host
       (`0.0.0.0` / `[::]`) to loopback. `oop_http.allow_loopback_advertise` **defaults to `false`**: a loopback or

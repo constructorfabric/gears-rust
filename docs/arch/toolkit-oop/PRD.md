@@ -131,8 +131,8 @@ application code remains deployment-agnostic. ToolKit Distributed Gears bring th
 
 - OoP Workers MUST run on Linux, macOS, or Windows. K8s Native profile requires Linux containers.
 - On-premise single-host communication uses UDS (Unix) or named pipes (Windows). Multi-host communication uses TCP and
-  requires transport protection (P2). The secure installation profile requires native mTLS or a declared mesh for it;
-  both are proposed in [ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md) and are not on main.
+  requires transport protection (P2). The secure installation profile requires native mTLS or a declared mesh for it
+  ([ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md)).
 - K8s Native profile requires Kubernetes 1.26+ with DNS-based service discovery.
 - The built-in api-gateway is Axum-based and runs inside the Flight Control process. External gateways are configured via
   the GatewayProvider abstraction.
@@ -782,9 +782,9 @@ Details body. The caller process MUST NOT crash.
 ## 11. Assumptions
 
 - All OoP communication within a single host or k8s cluster occurs over a trusted network. Where that does not hold,
-  including multi-host on-premise (P2), traffic between processes needs transport protection.
-  [ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md) proposes native TLS, mesh support and a secure profile
-  for it; they are not on main. Tenant calls default to REST; gRPC is a supported opt-in only.
+  including multi-host on-premise (P2), traffic between processes is protected as
+  [ADR-0013](ADR/0013-cpt-cf-adr-encryption-between-processes.md) defines. Tenant calls default to REST; gRPC is a
+  supported opt-in only.
 - The existing `OperationBuilder` (type-state builder pattern with compile-time enforcement of handler + response +
   auth) already generates correct OpenAPI 3.x specs via `utoipa` and `OpenApiRegistryImpl.build_openapi()`. No major
   changes to OpenAPI generation are needed.
