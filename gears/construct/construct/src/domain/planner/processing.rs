@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use construct_sdk::gts::{CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, SCREEN_TEXT_TYPE};
@@ -34,6 +35,9 @@ const PLANNED_TYPES: [&str; 3] = [
 /// The record types whose plans only add: a fact candidate is a connector's guess, and a screen text is what the
 /// person saw, not what they said, so neither takes a value away.
 pub(super) const ADDING_TYPES: [&str; 2] = [SCREEN_TEXT_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE];
+
+/// How long before the end of the budget the planner stops, for the checks and the admission of what it made.
+const CHECKS_MARGIN: Duration = Duration::from_secs(4);
 
 /// The chat message role of the subject's own messages.
 const USER_ROLE: &str = "user";
@@ -576,9 +580,16 @@ impl Processing {
         deadlines: ManageDeadlines,
     ) -> Result<Managed, DomainError> {
         for _ in 0..=self.max_reruns {
-            let Ok(prepared) =
-                timeout_at(deadlines.before_write, self.prepare(ctx, scope, message)).await
+            let Ok(prepared) = timeout_at(
+                deadlines.before_write,
+                self.prepare(ctx, scope, message, deadlines.before_write),
+            )
+            .await
             else {
+                tracing::warn!(
+                    event = "manage_timed_out",
+                    "the steps before the write ran out of time; nothing is stored"
+                );
                 return Ok(nothing_stored(message, NothingStored::Timeout));
             };
             let plan = match prepared? {
@@ -609,6 +620,7 @@ impl Processing {
         ctx: &SecurityContext,
         scope: &AccessScope,
         message: &AgentMessage,
+        before_write: Instant,
     ) -> Result<Prepared, DomainError> {
         let profile = self
             .ports
@@ -617,7 +629,14 @@ impl Processing {
             .await?;
         let owners = ownership(&profile.facts);
         let held = profile.candidates.clone();
-        let mut plan = match self.planner.plan_message(ctx, message, profile).await {
+        // The planner stops a little before the budget ends, so the checks and the admission still have time
+        // for the steps it made.
+        let plan_by = before_write.checked_sub(CHECKS_MARGIN);
+        let mut plan = match self
+            .planner
+            .plan_message(ctx, message, profile, plan_by)
+            .await
+        {
             Ok(plan) => plan,
             Err(reason) => return Ok(Prepared::Nothing(NothingStored::Dropped(reason))),
         };
