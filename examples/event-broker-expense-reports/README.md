@@ -184,8 +184,7 @@ examples/event-broker-expense-reports/
       demo/                  # the auto and manual demos that drive this stack
     docker/                  # event-broker-expense-reports.Dockerfile and event-broker-expense-reports.Dockerfile.dockerignore (the one image)
   testing/
-    process-tests/           # the example's processes together on loopback, no Docker
-    test-idp/                # HTTPS OIDC provider double for those tests and the worker sign-in tests
+    test-idp/                # HTTPS OIDC provider double for the worker sign-in tests
 ```
 
 `reports/reports-sdk` holds only the events other gears consume. A full gear SDK also carries what other gears call, an API trait for the reports service and its REST client; the example leaves them out to keep the reading short.

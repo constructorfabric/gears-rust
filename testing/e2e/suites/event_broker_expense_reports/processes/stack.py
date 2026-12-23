@@ -433,6 +433,20 @@ class Stack:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def stored_event_counts(self, broker: str, tenant: str) -> dict[str, int]:
+        """How many events of each type the broker stored for the tenant, whoever owns them."""
+        log = self._home(broker) / "event-broker" / "events.db"
+        with closing(
+            sqlite3.connect(f"file:{log}?mode=ro", uri=True, timeout=DATABASE_BUSY_SECONDS)
+        ) as database:
+            return dict(
+                database.execute(
+                    "SELECT json_extract(CAST(body AS TEXT), '$.type_id') AS type_id, COUNT(*) "
+                    "FROM evbk__event WHERE subject_tenant = ? GROUP BY type_id",
+                    [uuid.UUID(tenant).bytes],
+                ).fetchall()
+            )
+
     async def api_log_records(
         self, message: str, tenant: str, *other_tenants: str, count: int
     ) -> list[dict]:

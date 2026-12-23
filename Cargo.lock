@@ -6938,23 +6938,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "event-broker-expense-reports-process-tests"
-version = "0.1.0"
-dependencies = [
- "cf-gears-toolkit-contract",
- "cf-gears-toolkit-db",
- "cf-gears-toolkit-security",
- "cf-gears-types-registry-sdk",
- "event-broker-expense-reports-test-idp",
- "reqwest",
- "sea-orm",
- "secrecy",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "event-broker-expense-reports-test-idp"
 version = "0.1.0"
 dependencies = [

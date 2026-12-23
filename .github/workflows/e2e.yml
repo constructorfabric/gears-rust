@@ -572,12 +572,7 @@ jobs:
 
       # Builds flight-control, the broker and the expense-reports example's two
       # binaries, then runs the example's processes together on loopback (no
-      # Docker).
-      - name: Run event-broker expense-reports Rust process tests
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: tools/scripts/with_rust_annotations.sh make test-event-broker-expense-reports
-
-      # The same four binaries, as one stack that the whole pytest run shares.
+      # Docker), as one stack that the whole pytest run shares.
       - name: Run event-broker expense-reports pytest process tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:

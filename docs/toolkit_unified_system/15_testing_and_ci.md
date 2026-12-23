@@ -319,9 +319,8 @@ The `e2e.yml` workflow runs:
   the OoP (loopback) suite (`make e2e-oop`) and the event-broker suites (`make e2e-event-broker`,
   `make e2e-event-broker-pg`).
 - **Event-broker process job** (`e2e-event-broker-process`): a separate job that runs the
-  split-process Rust tests (`make test-event-broker-cutover`), the expense-reports example
-  (`make test-event-broker-expense-reports`, and in pytest
-  `make e2e-event-broker-expense-reports-processes`) and the current-source cutover matrix
+  split-process Rust tests (`make test-event-broker-cutover`), the expense-reports example in pytest
+  (`make e2e-event-broker-expense-reports-processes`) and the current-source cutover matrix
   (`make test-event-broker-cutover-current`).
 
 The `tr-authz` lane is ordinary local mode with a full-config profile
