@@ -9,7 +9,7 @@ use std::time::Duration;
 use authn_resolver_sdk::{AuthNResolverApi, AuthNResolverBearerAuthenticator};
 use event_broker_sdk::EventBrokerApi;
 use event_broker_sdk::EventBrokerError;
-use event_broker_sdk::rest::RestBroker;
+use event_broker_sdk::rest::{RestBroker, RestTls};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::{self, PemObject};
 use secrecy::ExposeSecret;
@@ -89,6 +89,8 @@ impl TokenIssuer {
 pub struct WorkerSignIn {
     issuer: TokenIssuer,
     broker_url: String,
+    /// The TLS policy of every tenant's broker client.
+    broker_tls: RestTls,
     authn: AuthNResolverBearerAuthenticator,
 }
 
@@ -97,13 +99,15 @@ impl fmt::Debug for WorkerSignIn {
         f.debug_struct("WorkerSignIn")
             .field("issuer", &self.issuer.url.as_str())
             .field("broker_url", &self.broker_url)
+            .field("broker_tls", &self.broker_tls)
             .finish_non_exhaustive()
     }
 }
 
 impl WorkerSignIn {
     /// Reads the issuer's CA files once; `authn` is the authentication resolver's
-    /// client from the `ClientHub`.
+    /// client from the `ClientHub`. The broker clients keep the `toolkit-http`
+    /// TLS defaults until [`with_broker_tls`](Self::with_broker_tls) names a policy.
     ///
     /// # Errors
     ///
@@ -117,8 +121,27 @@ impl WorkerSignIn {
         Ok(Self {
             issuer: TokenIssuer::load(issuer)?,
             broker_url: broker_url.as_str().to_owned(),
+            broker_tls: RestTls::default(),
             authn: AuthNResolverBearerAuthenticator::new(authn),
         })
+    }
+
+    /// Builds every tenant's broker client under `tls`, the process's
+    /// inter-process TLS settings in the gear. The broker URL is checked
+    /// against the policy once here, so a URL it refuses stops start-up
+    /// instead of failing each sign-in. Builds one client, so it needs a
+    /// Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`WorkerSignInSetupError::BrokerRefused`] when `tls` refuses the broker
+    /// URL or the client cannot be built under it.
+    pub fn with_broker_tls(mut self, tls: RestTls) -> Result<Self, WorkerSignInSetupError> {
+        RestBroker::new(self.broker_url.as_str())
+            .and_then(|broker| broker.with_tls(tls.clone()))
+            .map_err(|source| WorkerSignInSetupError::BrokerRefused { source })?;
+        self.broker_tls = tls;
+        Ok(self)
     }
 
     /// Signs `tenant`'s client in: its token provider gets the first token,
@@ -159,8 +182,9 @@ impl WorkerSignIn {
         let token = tokens.get().await?;
         let context = self.authn.authenticate(token.expose()).await?;
         Self::check_identity(&context, tenant_id)?;
-        let broker =
-            RestBroker::new(self.broker_url.as_str())?.with_token_provider(tokens.clone())?;
+        let broker = RestBroker::new(self.broker_url.as_str())?
+            .with_tls(self.broker_tls.clone())?
+            .with_token_provider(tokens.clone())?;
         Ok((context, Arc::new(broker)))
     }
 
@@ -275,8 +299,10 @@ impl From<TokenError> for SignInFailure {
     }
 }
 
-/// `RestBroker::new` and `with_token_provider` do no I/O: they fail only when
-/// the local HTTP client cannot be built, reported as an invalid response.
+/// `RestBroker::new`, `with_tls` and `with_token_provider` do no I/O: they fail
+/// only when the local HTTP client cannot be built, reported as an invalid
+/// response. The TLS policy refused no broker URL here: `with_broker_tls`
+/// checked it at start-up.
 impl From<EventBrokerError> for SignInFailure {
     fn from(_: EventBrokerError) -> Self {
         Self::InvalidResponse
@@ -300,6 +326,13 @@ pub enum WorkerSignInSetupError {
         .path.display()
     )]
     EmptyCa { path: PathBuf },
+    /// The TLS policy refuses `broker_url`, or no broker client can be built
+    /// under it. The reason never quotes the URL.
+    #[error("broker_url: the broker client cannot be built under the TLS settings: {source}")]
+    BrokerRefused {
+        #[source]
+        source: EventBrokerError,
+    },
 }
 
 #[cfg(test)]

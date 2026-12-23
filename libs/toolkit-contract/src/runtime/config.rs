@@ -264,6 +264,13 @@ pub struct ClientConfig {
     /// endpoint, loopback included, in every mode.
     pub allow_local_plaintext: bool,
 
+    /// Dial only a local endpoint (a loopback IP literal, a UDS or a named
+    /// pipe); any other endpoint is refused. A host rule on top of
+    /// [`Self::require_tls`]: plaintext stays refused when that is set. Set
+    /// under the secure profile with `tls.between_processes: none` (ADR-0013
+    /// "Secure installation profile").
+    pub local_only: bool,
+
     /// A TLS setting that could not be resolved (an undefined bundle name).
     /// Building the client fails with it instead of running without the
     /// bundle.
@@ -301,6 +308,7 @@ impl ClientConfig {
             on_endpoint_failure: None,
             tls_bundle: None,
             allow_local_plaintext: false,
+            local_only: false,
             tls_error: None,
         }
     }
@@ -322,6 +330,13 @@ impl ClientConfig {
     pub fn with_local_plaintext(mut self, allow: bool) -> Self {
         self.allow_local_plaintext = allow;
         self.keep_client_tls_default()
+    }
+
+    /// Allow only local endpoints. See [`Self::local_only`].
+    #[must_use]
+    pub fn with_local_only(mut self, local_only: bool) -> Self {
+        self.local_only = local_only;
+        self
     }
 
     /// Make building this client fail with `error`: a TLS setting could not
@@ -424,6 +439,14 @@ impl ClientConfig {
     /// plaintext endpoint fails once there instead of on every call.
     #[must_use]
     pub(crate) fn tls_scheme_violation(&self) -> Option<String> {
+        if self.local_only && !toolkit_security::tls::is_local_endpoint(&self.base_url) {
+            return Some(format!(
+                "the secure profile (tls.secure_profile) with tls.between_processes none allows \
+                 only an inter-process endpoint at a loopback IP literal, a UDS or a named pipe \
+                 (a host name, localhost included, gets no exemption): {}",
+                self.base_url
+            ));
+        }
         if !self.require_tls || is_https(&self.base_url) {
             return None;
         }

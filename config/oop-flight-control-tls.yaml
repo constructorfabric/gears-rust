@@ -1,0 +1,106 @@
+# Local multi-process over native mTLS: flight-control (edge + DirectoryService).
+# The TLS variant of config/oop-flight-control.yaml (ADR-0013,
+# docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md "Native mTLS between the
+# example processes"), used by `make e2e-oop-tls`.
+#
+# Run (from the repository root; the bundle paths are relative to it):
+#   python3 testing/e2e/suites/oop/tls_pki.py target/oop-tls-pki
+#   cargo run -p cf-gears-flight-control -- --config config/oop-flight-control-tls.yaml run
+#
+# - DirectoryService (grpc-hub) serves TLS with client_auth: required; workers
+#   dial https://localhost:50051 (TOOLKIT_DIRECTORY_ENDPOINT).
+# - The edge listener (bind_addr) stays plaintext: it serves external clients and
+#   the probes, outside ADR-0013. The routes workers call (types-registry,
+#   service-discovery, platform-plane routes) are served on the internal listener
+#   over mTLS, and the directory advertises internal_advertise_uri for them.
+# - tls.secure_profile is on: the edge answers 404 for those internal routes.
+#
+# Every endpoint names the host `localhost`, never 127.0.0.1: a loopback IP
+# literal is exempt from the TLS requirement of `native`, a host name is not, so
+# a missing TLS setting would fail instead of silently falling back to plaintext.
+
+server:
+  home_dir: "~/.cf-gears-flight-control"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-flight-control-tls.log"
+    file_level: info
+
+tls:
+  between_processes: native
+  secure_profile: true
+  bundles:
+    internal:
+      certificate: target/oop-tls-pki/tls.crt
+      private_key: target/oop-tls-pki/tls.key
+      ca: target/oop-tls-pki/ca.crt
+  client:
+    bundle: internal
+
+database:
+  servers:
+    sqlite:
+      engine: "sqlite"
+      params:
+        busy_timeout: "5000"
+
+gears:
+  api-gateway:
+    config:
+      bind_addr: "127.0.0.1:8087"
+      internal_bind_addr: "127.0.0.1:8443"
+      internal_advertise_uri: "https://localhost:8443"
+      internal_tls:
+        bundle: internal
+        client_auth: required
+      enable_docs: true
+      cors_enabled: false
+      openapi:
+        title: "CF/Gears Flight Control API"
+        version: "0.1.0"
+        description: "CF/Gears Flight Control API Documentation"
+      defaults:
+        body_limit_bytes: 64000000
+      auth_disabled: false
+      require_auth_by_default: true
+      # Platform-plane credential of this host: validates the workload token
+      # OoP units present on co-hosted internal routes. Every OoP unit of the
+      # local topology shares it: they publish and read their GTS documents
+      # (e.g. AuthN plugin instances) in this host's types registry, the only
+      # registry in the directory.
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
+      gateway_proxy:
+        enabled: true
+        directory_endpoint: "https://localhost:50051"
+        sync_interval_secs: 1
+
+  service-discovery:
+    config: {}
+
+  grpc-hub:
+    config:
+      listen_addr: "127.0.0.1:50051"
+      advertise_addr: "localhost:50051"
+      tls:
+        bundle: internal
+        client_auth: required
+
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: accept_all
+
+  types-registry:
+    database:
+      server: "sqlite"
+      file: "types_registry.db"
+    config: {}

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use clap::Parser;
+use toolkit_security::tls::TlsBundleSpec;
 use url::Url;
 
 use super::{BrokerEndpoint, CallLog, RawBrokerUrl};
@@ -168,4 +169,65 @@ fn the_shared_rendering_drops_the_query_and_fragment() {
         panic!("the URL without a query is refused");
     };
     assert_eq!(format!("{plain}"), "https://broker.example:8443/base");
+}
+
+/// A directory holding `ca.crt`, a self-signed CA certificate.
+fn ca_dir() -> tempfile::TempDir {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+
+    let (Ok(dir), Ok(mut params), Ok(key)) = (
+        tempfile::TempDir::new(),
+        CertificateParams::new(Vec::<String>::new()),
+        KeyPair::generate(),
+    ) else {
+        panic!("cannot prepare the CA fixture");
+    };
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let Ok(ca) = CertifiedIssuer::self_signed(params, key) else {
+        panic!("cannot self-sign the CA");
+    };
+    let written = std::fs::write(dir.path().join("ca.crt"), ca.pem());
+    assert!(written.is_ok(), "cannot write the CA: {written:?}");
+    dir
+}
+
+fn with_ca(url: &str, dir: &tempfile::TempDir) -> BrokerEndpoint {
+    let Ok(endpoint) = BrokerEndpoint::parse(url) else {
+        panic!("{url} does not parse");
+    };
+    let spec = TlsBundleSpec::new(None, None, Some(dir.path().join("ca.crt")));
+    endpoint.with_tls(Some(spec))
+}
+
+/// A client under the endpoint's bundle builds for `https`, and is refused
+/// for `http` before any request, the loopback included; without a bundle the
+/// endpoint keeps the SDK's standalone defaults.
+#[tokio::test]
+async fn connect_applies_the_endpoints_tls_bundle() {
+    let dir = ca_dir();
+    assert!(
+        with_ca("https://broker.example:8443", &dir)
+            .connect()
+            .is_ok()
+    );
+    for url in ["http://127.0.0.1:8080", "http://10.0.0.1:8080"] {
+        let Err(error) = with_ca(url, &dir).connect() else {
+            panic!("{url} connected under an https-only bundle");
+        };
+        let text = error.to_string();
+        assert!(text.contains("over https"), "{url}: {text}");
+    }
+
+    let absent = TlsBundleSpec::new(None, None, Some(dir.path().join("absent.crt")));
+    let missing = with_ca("https://broker.example:8443", &dir).with_tls(Some(absent));
+    let Err(error) = missing.connect() else {
+        panic!("an unreadable ca connected");
+    };
+    assert!(error.to_string().starts_with("transport: tls: "), "{error}");
+
+    let Ok(standalone) = BrokerEndpoint::parse("http://127.0.0.1:8080") else {
+        panic!("the loopback URL does not parse");
+    };
+    assert_eq!(standalone.tls(), None);
+    assert!(standalone.connect().is_ok());
 }

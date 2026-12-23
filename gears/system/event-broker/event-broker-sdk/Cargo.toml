@@ -46,6 +46,7 @@ rest-client = [
     "dep:secrecy",
     "dep:http-body-util",
     "dep:toolkit-auth",
+    "dep:toolkit-contract",
 ]
 
 [dependencies]
@@ -86,8 +87,14 @@ serde_html_form = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 toolkit-auth = { workspace = true, optional = true }
+# The process's inter-process TLS settings (ADR-0013) a `RestTls::process`
+# policy applies to the HTTP client.
+toolkit-contract = { workspace = true, optional = true, features = ["runtime-client"] }
 
 [dev-dependencies]
+# A CA and a leaf for the `RestTls` bundle tests.
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "net", "test-util"] }
 # Serve the gear's axum router in-process for the REST transport round-trip test.
 axum = { workspace = true }

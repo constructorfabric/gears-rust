@@ -320,6 +320,15 @@ impl ClientTuning {
         self.tls_requirement() == crate::runtime::tls::TlsRequirement::RequiredExceptLocal
     }
 
+    /// Whether only local endpoints may be dialled, over any scheme the TLS
+    /// requirement allows (the secure profile with mode `none`).
+    #[must_use]
+    pub fn local_only(&self) -> bool {
+        self.client_tls
+            .as_ref()
+            .is_some_and(crate::runtime::tls::ClientTlsContext::local_only)
+    }
+
     fn tls_requirement(&self) -> crate::runtime::tls::TlsRequirement {
         use crate::runtime::tls::TlsRequirement;
         match &self.client_tls {
@@ -396,7 +405,8 @@ impl ClientTuning {
         }
         cfg = cfg
             .with_resolved_require_tls(self.effective_require_tls(), self.require_tls)
-            .with_local_plaintext(self.allows_local_plaintext());
+            .with_local_plaintext(self.allows_local_plaintext())
+            .with_local_only(self.local_only());
         let bundle = match &self.client_tls {
             Some(tls) => tls.resolve(self.tls_bundle_name()),
             None => self.tls_bundle_name().map_or(Ok(None), |name| {
