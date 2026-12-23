@@ -14,6 +14,14 @@ via the types registry.
 > the addendum document that used to carry this history was folded into that
 > ADR and removed (see git history for its prior content).
 
+## Upgrading from v1
+
+This version starts on a new database, but refuses one that holds v1 credentials: their
+values and type ids have to be moved first, with the service stopped, by the one-off
+`credstore-value-migration` tool. The tool is kept in the `credstore-v2-migration`
+branch, together with its
+[runbook](https://github.com/constructorfabric/gears-rust/blob/credstore-v2-migration/gears/credstore/docs/migration/value-migration.md).
+
 ## Overview
 
 The `cf-gears-credstore` module provides:

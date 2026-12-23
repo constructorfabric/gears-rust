@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef, SharingMode};
+use credstore_sdk::{
+    CredStoreClientV2, CredStoreError, Credential, Secret, SecretRef, SecretValidator, SharingMode,
+};
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
 use toolkit_security::SecurityContext;
@@ -140,7 +142,10 @@ impl CredentialClients {
     }
 
     /// Read the secret `reference` names, as `ctx`: the record first, for its
-    /// sharing mode (the value does not carry it), then the value.
+    /// sharing mode (the value does not carry it), then the value. The caller
+    /// needs both `read` and `read_secret`. A value served under another
+    /// record than the one checked is refused: a private record created
+    /// between the two reads would otherwise slip past the sharing check.
     async fn token(
         &self,
         ctx: &SecurityContext,
@@ -178,6 +183,15 @@ impl CredentialClients {
             .await
             .map_err(|e| store_error(&reference.key, &CredStoreError::from(e)))?
             .ok_or_else(no_secret)?;
+        if !same_record(&record, &found) {
+            return Err(DomainError::Unavailable {
+                message: format!(
+                    "the credential `{}` changed while it was being read; try again",
+                    reference.key
+                ),
+                retry_after_secs: None,
+            });
+        }
         let token = std::str::from_utf8(found.secret.as_bytes())
             .ok()
             .filter(|token| !token.is_empty())
@@ -222,6 +236,17 @@ impl CredentialClients {
         }
         clients.keep(fingerprint, Arc::clone(&built), now, self.capacity);
         Ok(built)
+    }
+}
+
+/// Whether `secret` was served under the state of the caller's own record
+/// that `record` shows. Without an own record both reads resolved to an
+/// ancestor's one, which is never private.
+fn same_record(record: &Credential, secret: &Secret) -> bool {
+    match (&record.own, &secret.validator) {
+        (Some(own), SecretValidator::Strong(validator)) => own.validator == *validator,
+        (None, SecretValidator::Weak(_)) => true,
+        _ => false,
     }
 }
 

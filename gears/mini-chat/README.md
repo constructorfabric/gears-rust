@@ -70,6 +70,8 @@ read -s -p 'azure key: ' KEY && printf '{"type":"gts.cf.core.credstore.credentia
 
 The config references the host via `${AZURE_OPENAI_API_HOST}` and the key by the credential name `azure-openai-key` (`secret_ref`), so there is no need to edit the YAML for basic setup. When the `PUT` answers `409` (the record is left from an earlier run), send `If-Match: *` instead of `If-None-Match: *`.
 
+The Helm chart does this write itself: its `postStart` hook stores `secrets.azureOpenaiApiKey` and `secrets.vllmLocalApiKey` after every container start.
+
 #### Per-tenant provider overrides (optional)
 
 Each provider entry in `mini-chat.config.providers` can include a `tenant_overrides` map to give specific tenants their own host and/or auth. See the commented examples in `config/mini-chat.yaml`.

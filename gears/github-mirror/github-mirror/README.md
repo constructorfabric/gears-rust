@@ -78,7 +78,8 @@ curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/credentials/github-token -H
 curl -s -X POST "http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync?credential_key=github-token"
 ```
 
-`credential_key` names the credential saved above. The repository keeps that name, so later
+`credential_key` names the credential saved above; the caller needs the CredStore actions `read`
+and `read_secret` on it. The repository keeps that name, so later
 syncs of it may leave `credential_key` out. A repository that was never synced with a
 secret syncs with no token when `credential_key` is left out:
 

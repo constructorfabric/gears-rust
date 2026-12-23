@@ -8,6 +8,7 @@ service), per ``docs/toolkit_unified_system/13_e2e_testing.md``.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 
 import httpx
@@ -276,7 +277,50 @@ async def test_tenant_isolation_seam(
     assert suppressed_body["inheritance"] == "suppressed"
 
 
-# ── S4: Error shape (RFC 9457) ──────────────────────────────────────────────
+# ── S4: Optimistic lock under real overlap ──────────────────────────────────
+
+
+async def test_racing_guarded_puts_exactly_one_wins(
+    base_url, l1a_headers, unique_ref, create_credential,
+):
+    """Seam: N parallel `If-Match` PUTs sharing one validator through the real
+    server. Exactly one commits, the rest get 409, and the version advances by
+    one: no lost update, no double apply."""
+    racers = 8
+    ref = unique_ref("race")
+    created = create_credential(l1a_headers, ref, type_id=GENERIC_TYPE, value="v0")
+    assert created.status_code == 201, created.text
+    etag = created.headers["etag"]
+    record_id, version = ETAG_RE.match(etag).groups()
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+
+        async def guarded_put(i: int) -> httpx.Response:
+            return await c.put(
+                f"{base_url}{_credential(ref)}",
+                headers={**l1a_headers, "If-Match": etag},
+                json={"sharing": "tenant", "secret": f"racer-{i}"},
+            )
+
+        responses = await asyncio.gather(*(guarded_put(i) for i in range(racers)))
+        statuses = [r.status_code for r in responses]
+        winners = [i for i, status in enumerate(statuses) if status == 204]
+        assert len(winners) == 1, f"exactly one guarded PUT must win, got {statuses}"
+        assert statuses.count(409) == racers - 1, f"losers must all get 409, got {statuses}"
+
+        read = await c.get(
+            f"{base_url}{_credential(ref)}",
+            headers=l1a_headers,
+            params={"$select": "secret"},
+        )
+    assert read.status_code == 200, read.text
+    assert read.json()["secret"] == f"racer-{winners[0]}"
+    new_id, new_version = ETAG_RE.match(read.headers["etag"]).groups()
+    assert new_id == record_id, "a replace keeps the record"
+    assert int(new_version) == int(version) + 1, "one commit, not one per racer"
+
+
+# ── S5: Error shape (RFC 9457) ──────────────────────────────────────────────
 
 
 async def test_error_response_is_problem_json(base_url, l1a_headers, unique_ref):

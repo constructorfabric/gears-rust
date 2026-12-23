@@ -12,6 +12,8 @@ service:
 secrets:
   azureOpenaiApiKey: "REPLACE_ME"
   azureOpenaiApiHost: "REPLACE_ME"
+  # Key of the `vllm_local` provider; a local vLLM server accepts any value.
+  vllmLocalApiKey: "local-dev-key"
 
 leaderElection:
   enabled: true

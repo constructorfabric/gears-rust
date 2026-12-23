@@ -529,20 +529,26 @@ impl Runtime {
             .wait_for(ClientHub::try_get::<dyn CredStoreClientV2>)
             .await?;
         let key = SecretRef::new(key.to_owned())?;
-        let write = || CredentialWrite {
-            secret_type: Some(SecretType::generic().into()),
+        let write = |secret_type| CredentialWrite {
+            secret_type,
             sharing: SharingMode::Tenant,
             fallback: Fallback::Inherit,
             expires_at: None,
             secret: SecretWrite::Set(SecretValue::from(token.expose())),
         };
         let saved = match credstore
-            .put(ctx, &key, write(), PutPrecondition::CreateOnly)
+            .put(
+                ctx,
+                &key,
+                write(Some(SecretType::generic().into())),
+                PutPrecondition::CreateOnly,
+            )
             .await
             .map_err(CredStoreError::from)
         {
+            // A replace names no type, so a record of any type keeps its own.
             Err(CredStoreError::AlreadyExists) => credstore
-                .put(ctx, &key, write(), PutPrecondition::Exists)
+                .put(ctx, &key, write(None), PutPrecondition::Exists)
                 .await
                 .map_err(CredStoreError::from),
             other => other,

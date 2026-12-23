@@ -25,7 +25,8 @@ const INSTANCE_SEGMENT: &str = "cf.core._.static_credstore.v1";
 
 /// Static credstore plugin gear.
 ///
-/// Serves pre-configured secrets from YAML configuration for development and testing.
+/// Keeps the values written through the credstore API in memory, for development and
+/// testing. It takes no secrets from configuration, and a restart loses every value.
 #[toolkit::gear(
     name = "static-credstore-plugin",
     gts_publication(entities = Self::plugin_instance),
