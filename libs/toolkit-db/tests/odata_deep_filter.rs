@@ -10,8 +10,8 @@
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, DbBackend, QueryFilter, QueryTrait};
 use toolkit_db::odata::{
-    FieldMap, FieldToColumn, FilterPredicate, expr_to_condition, filter_node_to_condition,
-    filter_node_to_condition_with, filter_predicate_to_condition,
+    FieldMap, FieldToColumn, FilterConditionError, FilterPredicate, expr_to_condition,
+    filter_node_to_condition, filter_node_to_condition_with, filter_predicate_to_condition,
 };
 use toolkit_odata::filter::{
     FieldKind, FilterField, FilterNode, FilterOp, ODataValue, parse_odata_filter,
@@ -131,10 +131,11 @@ fn the_longest_chain_is_a_shallow_condition() {
     }
 }
 
-/// The nesting limit of the parser is 100, and `not (` is two levels.
+/// The nesting limit of the parser is 100, and `not (` is two levels. As above, 1 MiB leaves
+/// room for the callers.
 #[test]
-fn the_deepest_nesting_fits_the_stack_of_a_worker_thread() {
-    on_stack(2, || {
+fn the_deepest_nesting_fits_half_the_stack_of_a_worker_thread() {
+    on_stack(1, || {
         for raw in [
             format!("{}id eq 1{}", "not (".repeat(50), ")".repeat(50)),
             format!("{}id eq 1{}", "id eq 0 or (".repeat(100), ")".repeat(100)),
@@ -233,12 +234,6 @@ fn the_error_names_the_first_wrong_operand() {
 enum Refused {
     Value(ODataValue),
     List,
-    Shared(String),
-}
-impl From<String> for Refused {
-    fn from(detail: String) -> Self {
-        Self::Shared(detail)
-    }
 }
 
 /// The caller converts the predicates and only those, and this crate joins them.
@@ -253,7 +248,7 @@ fn a_caller_can_convert_the_predicates_itself() {
         }
     };
     assert_eq!(
-        render(filter_node_to_condition_with(&node, &predicate).unwrap()),
+        render(filter_node_to_condition_with(&node, predicate).unwrap()),
         "(NOT (id = 1 OR t.id IS NULL)) AND id = 4 AND id = 5"
     );
 
@@ -263,13 +258,14 @@ fn a_caller_can_convert_the_predicates_itself() {
             FilterPredicate::InList { .. } => Refused::List,
         })
     };
-    let error = filter_node_to_condition_with(&node, &refuse).unwrap_err();
-    assert_eq!(error, Refused::Value(ODataValue::Number(1.into())));
+    let error = filter_node_to_condition_with(&node, refuse).unwrap_err();
+    let first = Refused::Value(ODataValue::Number(1.into()));
+    assert_eq!(error, FilterConditionError::Predicate(first));
 
     let bad = FilterNode::Composite {
         op: FilterOp::Eq,
         children: vec![],
     };
-    let error = filter_node_to_condition_with(&bad, &refuse).unwrap_err();
-    assert!(matches!(error, Refused::Shared(_)), "{error:?}");
+    let error = filter_node_to_condition_with(&bad, refuse).unwrap_err();
+    assert_eq!(error, FilterConditionError::InvalidComposite(FilterOp::Eq));
 }

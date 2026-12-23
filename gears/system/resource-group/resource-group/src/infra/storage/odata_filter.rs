@@ -4,7 +4,8 @@
 use sea_orm::sea_query::Expr as SqlExpr;
 use sea_orm::{Condition, EntityTrait, ExprTrait};
 use toolkit_db::odata::sea_orm_filter::{
-    FieldToColumn, FilterPredicate, filter_node_to_condition_with, filter_predicate_to_condition,
+    FieldToColumn, FilterConditionError, FilterPredicate, filter_node_to_condition_with,
+    filter_predicate_to_condition,
 };
 use toolkit_db::secure::{Scoped, SecureSelect};
 use toolkit_odata::ODataQuery;
@@ -117,21 +118,6 @@ fn normalize_uuid_literal<F: FilterField>(
     Ok(())
 }
 
-/// Lets the shared lowering, whose errors are strings, return a [`DomainError`].
-struct LoweringError(DomainError);
-
-impl From<String> for LoweringError {
-    fn from(detail: String) -> Self {
-        Self(invalid_filter(detail))
-    }
-}
-
-impl From<DomainError> for LoweringError {
-    fn from(error: DomainError) -> Self {
-        Self(error)
-    }
-}
-
 /// Lower GTS type filters (`eq`, `ne` and `in` on strings) through a dictionary
 /// subquery. Unknown identifiers contribute no keys, so `eq` and `in` match
 /// nothing for them and `ne` matches every row. Non-null keys preserve this
@@ -141,7 +127,7 @@ where
     F: FilterField,
     M: FieldToColumn<F>,
 {
-    filter_node_to_condition_with(node, &|predicate| match predicate {
+    filter_node_to_condition_with(node, |predicate| match predicate {
         FilterPredicate::Binary { field, op, value } if field == type_field => {
             let keys = gts_type_dict::keys_subquery([type_path(value, field.name())?.to_owned()]);
             let column = SqlExpr::col(M::map_field(field));
@@ -151,13 +137,12 @@ where
                 _ => Err(invalid_filter(format!(
                     "field {} supports only eq, ne, and in",
                     field.name()
-                ))
-                .into()),
+                ))),
             }
         }
         FilterPredicate::InList { field, values } if field == type_field => {
             if values.is_empty() {
-                return Err(invalid_filter("IN list must not be empty").into());
+                return Err(invalid_filter("IN list must not be empty"));
             }
             let paths = values
                 .iter()
@@ -166,9 +151,12 @@ where
             let column = SqlExpr::col(M::map_field(field));
             Ok(Condition::all().add(column.in_subquery(gts_type_dict::keys_subquery(paths))))
         }
-        other => Ok(filter_predicate_to_condition::<F, M>(other)?),
+        other => filter_predicate_to_condition::<F, M>(other).map_err(invalid_filter),
     })
-    .map_err(|LoweringError(error)| error)
+    .map_err(|error| match error {
+        FilterConditionError::Predicate(error) => error,
+        FilterConditionError::InvalidComposite(_) => invalid_filter(error),
+    })
 }
 
 pub(super) fn type_path<'a>(value: &'a Value, field: &str) -> Result<&'a str, DomainError> {

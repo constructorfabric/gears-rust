@@ -222,7 +222,8 @@ where
     F: FilterField,
     M: FieldToColumn<F>,
 {
-    filter_node_to_condition_with(filter, &filter_predicate_to_condition::<F, M>)
+    filter_node_to_condition_with(filter, filter_predicate_to_condition::<F, M>)
+        .map_err(|error| error.to_string())
 }
 
 /// A [`FilterNode`] without logical operators: a comparison of one field.
@@ -283,42 +284,74 @@ where
     }
 }
 
+/// Why [`filter_node_to_condition_with`] could not convert a filter.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FilterConditionError<E> {
+    /// The caller's conversion of a predicate failed.
+    #[error("{0}")]
+    Predicate(E),
+    /// A composite node has an operator other than `and` and `or`. The parser never makes one.
+    #[error("Invalid composite operator: {0:?}")]
+    InvalidComposite(FilterOp),
+}
+
 /// Converts a `FilterNode` like [`filter_node_to_condition`], but with the caller's own
 /// conversion of a predicate.
 ///
 /// Use it when a field needs SQL that a `FieldToColumn` mapping cannot express, such as a
-/// subquery. This function joins the predicates, so a long filter needs little stack.
-/// `predicate` receives the predicates in the order of the filter, and can pass the ones it
-/// does not handle to [`filter_predicate_to_condition`]. Its error type is the caller's own.
+/// subquery. `predicate` receives the predicates in the order of the filter, and can pass
+/// the ones it does not handle to [`filter_predicate_to_condition`]. Its error type is the
+/// caller's own.
+///
+/// # Stack use
+/// A chain of one operator that is nested in the first child, which is what the parser makes
+/// of `a or b or c ...`, is read in a loop and needs little stack however long it is. Every
+/// other level of nesting costs one call. A `FilterNode` built in code as
+/// `or(a, or(b, or(c, ...)))`, or one that alternates `and` and `or` in the first child, is
+/// not limited by the parser, so the caller must limit its depth.
 ///
 /// # Errors
-/// Returns the first error of `predicate`, or an error made from a string if a composite
-/// node has an operator other than `and` and `or`.
+/// Returns the first error of `predicate` as [`FilterConditionError::Predicate`], or
+/// [`FilterConditionError::InvalidComposite`] if a composite node has an operator other than
+/// `and` and `or`.
 pub fn filter_node_to_condition_with<F, P, E>(
     filter: &FilterNode<F>,
-    predicate: &P,
-) -> Result<Condition, E>
+    predicate: P,
+) -> Result<Condition, FilterConditionError<E>>
 where
     F: FilterField,
     P: Fn(FilterPredicate<'_, F>) -> Result<Condition, E>,
-    E: From<String>,
+{
+    node_to_condition(filter, &predicate)
+}
+
+/// The recursive part of [`filter_node_to_condition_with`].
+fn node_to_condition<F, P, E>(
+    filter: &FilterNode<F>,
+    predicate: &P,
+) -> Result<Condition, FilterConditionError<E>>
+where
+    F: FilterField,
+    P: Fn(FilterPredicate<'_, F>) -> Result<Condition, E>,
 {
     match filter {
         FilterNode::Binary { field, op, value } => predicate(FilterPredicate::Binary {
             field: *field,
             op: *op,
             value,
-        }),
+        })
+        .map_err(FilterConditionError::Predicate),
         FilterNode::InList { field, values } => predicate(FilterPredicate::InList {
             field: *field,
             values,
-        }),
+        })
+        .map_err(FilterConditionError::Predicate),
         FilterNode::Composite { op, children } => {
             // Combine child conditions with AND or OR
             let any = match op {
                 FilterOp::And => false,
                 FilterOp::Or => true,
-                _ => return Err(format!("Invalid composite operator: {op:?}").into()),
+                _ => return Err(FilterConditionError::InvalidComposite(*op)),
             };
 
             // A chain of one operator is nested in the first child and is as deep as it
@@ -338,13 +371,13 @@ where
             let parts = operands
                 .into_iter()
                 .rev()
-                .map(|operand| filter_node_to_condition_with(operand, predicate))
-                .collect::<Result<Vec<_>, E>>()?;
+                .map(|operand| node_to_condition(operand, predicate))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(join_balanced(any, parts))
         }
         FilterNode::Not(inner) => {
             // FIXED: Call .not() AFTER adding the inner condition
-            let inner_cond = filter_node_to_condition_with(inner, predicate)?;
+            let inner_cond = node_to_condition(inner, predicate)?;
             Ok(Condition::all().add(inner_cond).not())
         }
     }
