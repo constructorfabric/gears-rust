@@ -73,6 +73,12 @@ Outbound HTTP support depends on the client.
 * The contract gRPC client refuses `https` endpoints rather than connect in plaintext (#4615). grpc-hub serves TCP, UDS
   and named pipes without TLS and registers `http://` endpoints, and the directory client and cluster-sdk's remote
   client have no TLS path.
+* The directory client does not refuse an `https` endpoint. tonic is built without its TLS features, so the client
+  opens a plaintext connection to the `https://` address. Against a TLS listener registration fails, and the client may
+  send `X-ToolKit-Internal-Token` in cleartext on that attempt. See step 0 of the [rollout order](#rollout-order).
+* The AuthN REST clients require TLS by default in every build and refuse an `http` endpoint unless the dependency sets
+  `require_tls: false` ([ADR-0008](0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)). Other REST clients
+  require TLS by default only in FIPS builds.
 
 ADR-0006 separates platform authentication from channel protection. The secure installation
 profile (#6292) needs an explicit rule for each hop, including hops initiated by SDK clients.
@@ -144,7 +150,7 @@ tls:
 |---|---|---|
 | `none` (default) | Nothing is declared. Individual listeners and clients can enable TLS. A FIPS build still requires TLS by default; read the [FIPS upgrade steps](#rollout-order) before upgrading one. | With the secure profile only local listeners and destinations are allowed. See [Secure installation profile](#secure-installation-profile). |
 | `native` | ToolKit requires TLS on non-local inter-process hops. | Each non-local inter-process TCP listener has a `tls` block. Every process that runs api-gateway (Flight Control) has a separate [internal listener](#flight-control-internal-listener). Every process sets `tls.client` to a bundle with `ca`, even if all its destinations are local, and each client's own bundle has a `ca` too. Non-local advertised URIs use `https` and name a host covered by the certificate. Reject explicit `require_tls: false` on inter-process clients, and a configured static `endpoint` or `grpc_endpoint` that is neither `https` nor local. See [Exemptions](#exemptions) for local addresses. |
-| `mesh` | A mesh encrypts and authenticates every inter-process hop; ToolKit speaks plaintext to its local proxy. | `mesh` is non-empty; no non-local inter-process listener has a `tls` block (no double encryption). Clients follow the endpoint scheme. The internal listener of Flight Control is optional. |
+| `mesh` | A mesh encrypts and authenticates every inter-process hop; ToolKit speaks plaintext to its local proxy. | `mesh` is non-empty; no non-local inter-process listener has a `tls` block (no double encryption). Clients follow the endpoint scheme; [AuthN REST clients](#exemptions) still refuse `http` without their own opt-in. The internal listener of Flight Control is optional. |
 
 ToolKit cannot verify that a declared mesh exists or is configured strictly; `mesh` is the operator's statement, and
 the operator carries the conditions in [Mesh mode](#mesh-mode).
@@ -222,7 +228,9 @@ Rules:
   Its default is in [Client authentication](#client-authentication-and-the-auth-planes).
 * Any certificate the `ca` issues is accepted as a peer, so the CA must be dedicated to the installation: never a
   corporate root that also signs unrelated hosts. A CA that also issues certificates to an external gateway should not
-  be in the `ca` of Flight Control's internal listener; see [Consequences](#consequences).
+  be in the `ca` of Flight Control's internal listener; see [Consequences](#consequences). A bundle that only clients
+  use may hold another CA for `https` endpoints that existed before the rollout; see step 1 of the
+  [rollout order](#rollout-order).
 * Clients verify the server name against the endpoint host. Certificates must carry SANs for every host a peer dials:
   the Service DNS names in Profile 3, the per-instance names of instance-addressable roles
   ([ADR-0009](0009-cpt-cf-adr-instance-addressable-discovery.md), for example
@@ -235,14 +243,14 @@ Rules:
   [Exemptions](#exemptions)), and a non-loopback bind under `native` requires the explicit advertise host.
 * `tls` keys are added to `ClientTuning` (and to its key allowlist), to
   `OopHttpConfig` and to grpc-hub's config; `ApiGatewayConfig` gains `internal_bind_addr`, `internal_advertise_uri`,
-  `internal_allow_loopback_advertise`, `internal_tls` and `internal_routes_on_edge`. `oop_http.tls`, grpc-hub's `tls` and api-gateway's `internal_tls`
-  have the same shape. Unknown keys are rejected as elsewhere.
+  `internal_allow_loopback_advertise`, `internal_tls` and `internal_routes_on_edge`. `oop_http.tls`, grpc-hub's `tls`
+  and api-gateway's `internal_tls` have the same shape. Unknown keys are rejected as elsewhere.
 * A bundle name that is not defined is a start-up error.
 
 ### Hop inventory
 
-Every inter-process hop and the setting that covers it. A hop without a setting is a hole in `native` mode; the one
-known case is marked as not covered.
+Every inter-process hop and the setting that covers it. A hop without a setting is a hole in `native` mode; the two
+known cases are marked as not covered.
 
 | Hop | Transport | Server side | Client side |
 |---|---|---|---|
@@ -252,9 +260,11 @@ known case is marked as not covered.
 | Gateway proxy → DirectoryService (route synchronization) | gRPC | `grpc-hub.config.tls` on the configured Directory host | `tls.client` in Flight Control (endpoint from `gears.api-gateway.config.gateway_proxy.directory_endpoint`) |
 | Edge → gear: reverse proxy and `/.well-known/openapi.json` fetch | REST | `oop_http.tls` | `tls.client` in Flight Control |
 | Worker → types-registry in Flight Control, including the GTS publication job (`libs/toolkit/src/gts_publication_deployment.rs`) | REST | `api-gateway.config.internal_tls` | `clients.*.tls` or the job's client tuning, default `tls.client` |
-| Worker → authn-resolver remote role, where Flight Control hosts it (optional; intended hop, the gear has no REST surface yet) | REST | `api-gateway.config.internal_tls` | `clients.*.tls`, default `tls.client` |
+| Worker, or Flight Control's gateway when it is built without a local resolver → authn-resolver remote role (optional, [ADR-0008](0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology)) | REST | `oop_http.tls` of a dedicated resolver process, or `api-gateway.config.internal_tls` where Flight Control hosts it | `clients.*.tls`, default `tls.client`. This client requires TLS on its own; see [Exemptions](#exemptions) |
 | Worker → authz-resolver (`/evaluate`) | REST | `oop_http.tls` of the AuthZ plane process, or `api-gateway.config.internal_tls` where it is linked into Flight Control | `clients.*.tls`, default `tls.client` |
 | Worker → cluster (event-broker and every other cluster-sdk consumer: `RemoteClusterClient`, `gears/system/cluster/cluster-sdk/src/client/remote.rs`) | gRPC | `grpc-hub.config.tls` in the cluster process | `gears.cluster-sdk.clients.consumes.cluster.tls`, default `tls.client`. This client builds its own channel, plaintext only on main; it needs the TLS connector and the mode checks for every address source (static, Kubernetes DNS, directory) |
+| `RestBroker` (the REST client of the event-broker SDK) → event-broker | REST | `oop_http.tls` of the broker process | The code that builds the client passes it the process TLS policy, or a bundle of its own outside a Gears process (#6527). ToolKit does not configure this client; without that step it keeps the `toolkit-http` defaults (WebPKI roots, `http` accepted outside FIPS builds) and has no `native` guarantee |
+| Event-broker dispatcher → ingest and delivery roles, where the broker runs as split roles (`gears/system/event-broker/event-broker/src/infra/dispatcher/proxy_client.rs`) | REST | **Not covered by this ADR in 1.0** | None. See [Event-broker dispatcher](#event-broker-dispatcher) |
 | External gateway or ingress → gear, where it proxies directly to gear Services (ADR-0007) | REST | `oop_http.tls` | The gateway's own upstream settings: HTTPS, trusted CA, server name and client certificate. ToolKit cannot check them; see [Consequences](#consequences) |
 | Kubelet → probe listener | HTTP | `oop_http.probe_bind_addr`, plaintext, probes only | — |
 | Kubelet → Flight Control `/healthz`, `/readyz` | HTTP | edge listener, outside this ADR | — |
@@ -270,6 +280,27 @@ including retries. It applies the same mode, secure-profile and TLS rules as the
 including the [local exemptions](#exemptions). Under `native`, it refuses a non-local HTTP endpoint before
 sending the platform credential.
 
+#### Event-broker dispatcher
+
+When the event-broker runs as split roles, the dispatcher resolves `event-broker-ingest` and `event-broker-delivery`
+through the directory and forwards each request to them, the caller's bearer included. It uses its own `ProxyClient`,
+which `tls.client` does not reach. It always connects in plaintext and refuses an `https` endpoint, so a request
+forwarded to a role that serves TLS fails with 503. A role that registers itself from inside another process always
+advertises `http://`.
+
+**Decision.** Split event-broker roles are not supported under `tls.between_processes: native` or under the secure
+profile until the dispatcher takes the process TLS policy and the roles advertise the scheme they really serve. Both
+changes are needed. They are work to be done under
+[#6470](https://github.com/constructorfabric/gears-rust/issues/6470), next to `RestBroker`. ToolKit does not
+detect this topology at start-up, so the operator must not combine it with `native` or with the secure profile.
+
+* Until then, run the broker as a single process (`mode: standalone`, the default of its Helm chart), which has no such
+  hop, or protect the hop with a [mesh](#mesh-mode). ToolKit does not check this client, so verify that the mesh covers
+  the hop.
+* The secure profile excludes split roles under `mesh` too. The profile requires every client inside a Gears process
+  to take the process TLS policy, and the dispatcher does not take it.
+* In every mode, leave `oop_http.tls` off on the ingest and delivery roles: the dispatcher cannot reach them over TLS.
+
 ### Flight Control internal listener
 
 On main, Flight Control serves edge routes and inter-process routes on one listener. mTLS with `client_auth: required`
@@ -278,25 +309,35 @@ therefore gains an optional second listener, the internal listener (`internal_bi
 `internal_tls`):
 
 * It serves the internal routes. In Flight Control these are types-registry including GTS publication,
-  `/service-discovery/v1/gears`, authz-resolver when it is linked in, and the authn-resolver remote role once it
-  has a REST surface. It serves no docs, OpenAPI document or probe, and it does not proxy.
+  `/service-discovery/v1/gears`, authz-resolver when it is linked in, and the authn-resolver remote role when it is
+  enabled there (`rest.enabled: true`). It serves no docs, OpenAPI document or probe, and it does not proxy.
 * **Classification.** A route is internal when its operation is not exposed (no `.exposed()`) or is
   platform-authenticated (`OperationSpec::is_internal`). The test is the route's declaration, not whether another
   process calls it. A route registered without an operation specification is not classified; only the edge serves it.
 * **Edge.** `gears.api-gateway.config.internal_routes_on_edge` decides whether the edge listener also serves the
   internal routes. The default is `true`, so workers with a static endpoint keep working during the rollout. With
   `false`, which needs `internal_bind_addr`, the edge answers 404 for them, and its `/openapi.json` leaves them out.
-  The secure profile acts as `false` whatever the key says.
+  With an internal listener configured, the secure profile acts as `false` whatever the key says. Without one (possible
+  under `mesh`, or on a loopback edge under `none`) the edge keeps serving them.
+* **Types-registry reads and `eventctl`.** The tenant reads of types-registry are not exposed, so they are internal and
+  stay internal. `eventctl type list --source registry` (or `both`) and `eventctl type describe --source registry` call
+  them. With the registry URL on the edge these commands get 404 when the secure profile is on and the internal listener
+  is configured, which `native` requires. `eventctl` must call the internal listener instead, and for that it needs TLS
+  settings for the registry: trust and a client certificate. #6527 gives it these settings for the broker only. The
+  registry settings are work to be done under
+  [#6470](https://github.com/constructorfabric/gears-rust/issues/6470), next to `RestBroker`. Until they exist, the
+  registry-backed `eventctl` commands are unsupported under the secure profile in `native` mode. Commands that read from
+  the broker are not affected.
 * **Exposed routes.** The directory holds one URI per hosted REST gear, the internal one, while the exposed routes of
   that gear are served on the edge only. A process that resolves such a gear through the directory gets 404 for them.
   Flight Control hosts no such gear.
 * **Hosts other than Flight Control.** The rule is the same in every process that runs api-gateway, and `native`
-  requires the internal listener there too. Under the secure profile such a host stops serving on the edge every
-  business API that is not exposed. Before enabling the profile, mark each route that external clients call with
-  `.exposed()`. A raw route without an operation specification stays on the edge and is not reachable through
+  requires the internal listener there too. Under the secure profile, a host with an internal listener stops serving on
+  the edge every business API that is not exposed. Before enabling the profile, mark each route that external clients
+  call with `.exposed()`. A raw route without an operation specification stays on the edge and is not reachable through
   `internal_advertise_uri`.
-* Directory entries for the REST gears that the process hosts advertise `internal_advertise_uri`, so workers that resolve through the
-  directory move to the internal listener without configuration changes.
+* Directory entries for the REST gears that the process hosts advertise `internal_advertise_uri`, so workers that
+  resolve through the directory move to the internal listener without configuration changes.
 * It is an inter-process listener: it counts in the mode check and the
   [secure-profile check](#secure-installation-profile) like `oop_http` and grpc-hub. That section also defines what
   applies to the edge when no internal listener is configured.
@@ -327,8 +368,17 @@ Whenever `oop_http.tls` is set, the Helm charts point the probes at `probe_bind_
   literals (`127.0.0.0/8`, `::1`) and Unix sockets (`unix:`). ToolKit has no client for named pipes, so a `pipe:` or
   `npipe:` endpoint gets no exemption. A hostname, including `localhost`, never qualifies.
   Check the actual destination on each connection. This exemption does not relax an independent TLS
-  requirement such as explicit `require_tls: true` or the effective FIPS default. Under `native`, leave
-  `require_tls` unset for the mode's local exception. An explicit `false` is invalid even for local clients.
+  requirement: an explicit `require_tls: true`, the effective FIPS default, or a client's own stricter default. Under
+  `native`, an unset `require_tls` gives the local exemption only when neither the build (FIPS) nor the client itself
+  requires TLS. An explicit `false` is invalid even for local clients.
+* **AuthN REST clients.** The clients of the authn-resolver remote role carry bearer tokens and client secrets, so they
+  require TLS in every build, independently of the FIPS default. An unset `require_tls` keeps this requirement in every
+  mode, `mesh` included, and for local endpoints too. Declaring `mesh` does not opt AuthN into plaintext. Plaintext
+  AuthN needs an explicit `require_tls: false` on that dependency, as
+  [ADR-0008](0008-cpt-cf-adr-two-plane-auth.md#remote-authn-topology) decides, and under `native` an explicit `false` is
+  a start-up error. Under `native`, remote AuthN therefore needs `https`, loopback included.
+  [`config/oop-flight-control-remote-authn.yaml`](../../../../config/oop-flight-control-remote-authn.yaml) sets
+  `require_tls: false` for a loopback test. It is valid as shipped, in `none`, and does not start under `native`.
 * **Directory client in a FIPS build.** The `DirectoryService` clients (of a worker and of the gateway proxy) have no
   `require_tls` of their own, so there is no per-client opt-out from the FIPS default. In `none` and `native` they
   refuse every plaintext directory endpoint, loopback IP literals and Unix sockets included. Only `mesh`
@@ -427,11 +477,16 @@ notifications, works the same on Linux, macOS and Windows and with the atomic sy
   1. Add the new CA alongside the old one in each affected ToolKit trust bundle and in the upstream trust store of
      every external gateway that connects directly to workers. Start rolling leaves only after all affected ToolKit
      and gateway replicas have loaded both CAs.
-  2. Roll the leaf certificates issued by the installation CA. Keep both CAs trusted until each affected process
-     replica has loaded its new leaf. Verify that each gateway replica can establish a fresh upstream TLS connection
-     to workers presenting the new leaf.
+  2. Replace every leaf certificate that the retiring CA issued. This includes the client certificates of external
+     gateways if the installation CA issued them. Keep both CAs trusted until each affected process replica and each
+     gateway replica uses its new leaf. Verify that each gateway replica can establish a fresh upstream TLS connection
+     to workers presenting the new leaf. This connection does not prove which client certificate the gateway presents,
+     because the workers still trust both CAs. Check the fingerprint of the gateway's active client certificate, or
+     connect from the gateway to a canary worker that trusts only the new CA (and the separate gateway CA, if there is
+     one).
   3. Remove the old installation CA from the affected ToolKit bundles and gateway upstream trust stores. Confirm that
      each replica has loaded the remaining trust set. Preserve any separate CA used for gateway client certificates.
+     Finish with a fresh connection from every gateway replica to the workers.
 
   At startup and on each successful reload (`TLS bundle reloaded`), log the active bundle at `INFO`
   with its name, generation, leaf fingerprint if present, and sorted fingerprints of the trusted CA
@@ -512,7 +567,8 @@ included, counts in the metric `toolkit.tls.handshake.failures` (attributes `lis
   each client bundle when the first client of that bundle is built, which can be after start-up.
 * The FIPS-build default `require_tls: true` stays for every mode except `mesh`. Under `mesh` the client talks
   plaintext to its local proxy, so declaring `mesh` is the explicit opt-in to plaintext for inter-process clients
-  (other clients keep the FIPS default). ToolKit logs a warning at start-up that the inter-process channel is outside
+  (other clients keep the FIPS default). [AuthN REST clients](#exemptions) are the exception: they need their own
+  opt-in in every build. ToolKit logs a warning at start-up that the inter-process channel is outside
   this binary's FIPS boundary; the FIPS claim for that channel then rests on the operator's mesh build.
 
 ### Mesh mode
@@ -529,6 +585,9 @@ channel other than ToolKit's own mTLS:
   copies. ToolKit reads none today; both auth planes keep validating their own credentials.
 
 The Helm charts and the install guide state these conditions; ToolKit does not and cannot check them.
+
+A remote AuthN client keeps requiring TLS under `mesh`. If the mesh exposes the resolver to it over `http`, set
+`require_tls: false` on that dependency; see [Exemptions](#exemptions).
 
 Neither mesh mode nor native mTLS at CA level meets requirement 7 in full. Both meet its channel conditions:
 integrity, confidentiality and authentication of the peer to the installation's trust root. Neither delivers a
@@ -553,7 +612,14 @@ The [local exemptions](#exemptions) apply. They never relax a stricter client po
 The secure profile rejects `client_auth: optional` even on loopback. A shared mesh listener needs an ingress policy
 that excludes internal routes from external traffic. ToolKit cannot check that policy.
 
-These guarantees cover clients that ToolKit configures. Audit every independently constructed SDK client before enabling the profile for a deployment. Such a client must receive the process TLS policy before it can join a protected topology. Track SDK integration and verification in [#6470](https://github.com/constructorfabric/gears-rust/issues/6470).
+These guarantees cover clients that ToolKit configures. Audit every independently constructed SDK client before enabling
+the profile for a deployment. Inside a Gears process such a client must receive the process TLS policy before it can
+join a protected topology. A tool outside a Gears process, such as `eventctl`, needs TLS settings of its own under
+`native`; under `mesh` its connection must go through the mesh.
+Track SDK integration and verification in [#6470](https://github.com/constructorfabric/gears-rust/issues/6470). Three
+such clients are known: `RestBroker`, the forwarding client of the
+[event-broker dispatcher](#event-broker-dispatcher) and the registry client of `eventctl`. The work on the last two is
+to be done under the same issue, next to `RestBroker`.
 
 The transport check alone cannot certify a production installation. #6292 also requires a real IdP and platform
 authentication. A trusted certificate does not confer application permissions. Workload identity derived from
@@ -579,7 +645,7 @@ ADR-0007. Datastore client policy is outside this decision.
 
 ### Rollout order
 
-**Before upgrading a FIPS build**, plan for two kinds of client that accept plaintext on main. After the upgrade they
+**Before upgrading a FIPS build**, plan for three kinds of client that accept plaintext on main. After the upgrade they
 apply the FIPS default (TLS required), even in `none`:
 
 * **Every directory client.** This covers each worker, Profile 2 children included (`TOOLKIT_DIRECTORY_ENDPOINT`), and
@@ -590,17 +656,38 @@ apply the FIPS default (TLS required), even in `none`:
 * **Cluster clients on Kubernetes** that use the DNS source (`POD_NAMESPACE` set, no static override) with
   `require_tls` unset. On main this path checks only an explicit `true` and uses HTTP by default. The proposed client
   selects HTTPS.
+* **The event-broker process's cluster client** (`process.cluster.mode: remote`). On main it ignores `require_tls` and
+  the FIPS default. After the upgrade, an `http` `grpc_endpoint` with `require_tls` unset stops start-up. The shipped
+  `config/oop-event-broker.yaml` has such an endpoint.
 
-For native TLS, stage the files first (step 1). Then, in the same step as the upgrade, switch grpc-hub to TLS and set
-both directory endpoints to `https`, with `127.0.0.1` as an IP SAN of the hub certificate for the proxy's loopback hop,
-and upgrade the cluster clients together with the cluster listener; step 2 has the details. A FIPS installation whose
+For native TLS, stage the certificate files first, without the new configuration keys: the old release rejects them.
+Then upgrade Flight Control and all workers in one maintenance window. In the same window switch grpc-hub to TLS and
+set both directory endpoints to `https`, with `127.0.0.1` as an IP SAN of the hub certificate for the proxy's loopback
+hop. Upgrade the cluster clients together with the cluster listener. Step 2 has the details. A FIPS installation whose
 hub listens on a Unix socket must move it to TCP with TLS. For an existing mesh that meets the
 [mesh requirements](#mesh-mode), configure the mesh declaration for the first start of the upgraded processes instead.
 
 To move a running installation from `none` to `native`:
 
+0. **Upgrade the callers first.** Before an endpoint or an advertised URI changes to `https`, every caller on that
+   communication path must run a release with TLS support. Include workers, Profile 2 children, the gateway proxy,
+   independently built clients and deployment jobs such as the GTS publication job. Upgrade them with their existing
+   configuration; an older release refuses to start with the new keys. An older directory client that gets an `https`
+   endpoint fails to register and may send its platform token in cleartext (see
+   [current behavior](#context-and-problem-statement)). FIPS processes that cannot start against the old plaintext
+   endpoint are the exception: they switch together with that endpoint, as described above.
 1. **Prepare trust and identities.** Keep `between_processes: none` and `secure_profile: false`.
-   Distribute bundles and set `tls.client`. Existing TLS requirements still apply. If an external gateway
+   Before setting `tls.client`, list the `https` endpoints that processes already use, for example a worker behind an
+   external TLS terminator, and the CA chain that issued each server certificate. The `ca` of a bundle replaces the
+   public roots for every client that selects the bundle, so an endpoint whose chain is missing fails in this step.
+   Contract clients can select their own bundle (`clients.*.tls.bundle`). The edge proxy, the OpenAPI fetch and the
+   directory clients have only `tls.client`. If one of them needs another CA, point `tls.client` at a client-only
+   bundle with the process's own `certificate` and `private_key` and a `ca` file that holds the installation CA and the
+   other CA. Without the certificate and key its clients fail in step 3. Never put that other CA in a bundle that a
+   listener uses: the listener would accept client certificates from it. A client offers the certificate of its bundle
+   to every destination that asks for one, so check which destinations share the bundle.
+   Then distribute the bundles, set `tls.client` and verify new connections to the listed endpoints. Existing TLS
+   requirements still apply. If an external gateway
    connects directly to workers, configure upstream trust and server name verification first. Provision
    a client certificate from a separate gateway CA and add that CA only to the worker trust sets that need it.
 2. **Switch one service at a time.** Enable listener TLS with `client_auth: optional` and advertise
@@ -608,6 +695,11 @@ To move a running installation from `none` to `native`:
    and `grpc_endpoint` entries for the service. A configured `grpc_endpoint` takes precedence for gRPC.
    When the cluster listener switches, set `require_tls: true` for Kubernetes DNS consumers so they derive
    HTTPS before `native` is enabled. Verify a connection using the Service DNS name.
+   Cluster consumers with a static or Kubernetes DNS address fix the scheme once, at wiring. Switch the cluster
+   listener together with a restart of these consumers. Consumers that resolve the cluster through the directory pick
+   up the new address without a restart. Until a consumer uses the new scheme, its cache, lock and election calls fail.
+   A leader that cannot renew its claim loses leadership at the latest when the claim expires, which is 30 s after the
+   last renewal with the default election TTL. Plan for a new election.
    When Flight Control's grpc-hub switches, every worker's directory endpoint (`TOOLKIT_DIRECTORY_ENDPOINT`, static
    worker configuration) is changed to `https` in the same step; Profile 2 children get it from grpc-hub's bound
    endpoint. If the built-in gateway proxy uses this hub, also change
@@ -628,9 +720,11 @@ To move a running installation from `none` to `native`:
    Kubernetes DNS clients. Move all internal callers off the public edge. Remove explicit
    `require_tls: false` overrides before enabling `between_processes: native`. On FIPS builds this
    restores the TLS default, so complete the HTTPS cutover first, including any loopback HTTP clients
-   subject to that default. Verify new connections under `native`.
+   subject to that default. In every build the [AuthN REST clients](#exemptions) need `https`, so a remote resolver must
+   serve TLS before this step, on loopback too. Verify new connections under `native`.
 5. **Enable the secure profile.** Set `tls.secure_profile: true` after verifying mTLS for every non-local
-   hop. Flight Control removes internal routes from the edge. Stale callers there receive a 404. To test this
+   hop. Flight Control removes internal routes from the edge. Stale callers there receive a 404, and so do the
+   registry-backed [`eventctl` commands](#flight-control-internal-listener). To test this
    beforehand, set `internal_routes_on_edge: false`. On any other host that runs api-gateway, first check
    [which routes leave the edge](#flight-control-internal-listener).
 
@@ -643,6 +737,55 @@ a maintenance window or callers that tolerate them. The directory endpoint has t
 restarts with the `https` endpoint, its registration and heartbeats fail and it re-registers once it reaches Flight
 Control again ([ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md)), so Flight Control's grpc-hub
 switch is best done together with a restart of its workers.
+
+### Rollback order
+
+The rollout steps do not undo one at a time. A non-local listener cannot return to `http` while its own process is on
+`native`, a caller on `native` or with `require_tls: true` refuses the restored `http` endpoint, and an older release
+refuses to start with the new keys. Always do step 1. Then start at the step that matches how far the rollout got, and
+verify new connections after each step.
+
+1. **Restore the previous protection.** Check that whatever protected the traffic before the rollout is in place again:
+   a mesh, network policy or an external TLS terminator. The next steps put credentials back on plaintext connections
+   and internal routes back on the edge.
+2. **Leave the secure profile and `native`.** In every process set `secure_profile: false` and
+   `between_processes: none` in one change; the profile with `none` accepts only local endpoints. Keep the TLS
+   listeners, the `https` endpoints and the bundles. First set `require_tls: true` for cluster consumers that use the
+   Kubernetes DNS source. Without it a build without FIPS derives `http` in `none`, and the cluster listener still
+   serves TLS.
+3. **Return the internal routes to the edge.** Turning the profile off is not enough if `internal_routes_on_edge: false`
+   is set: remove that key. Check that the edge answers an authorized request to an internal route. Then move static
+   endpoints of internal routes, the GTS publication job's included, back to the edge address with the client settings
+   they had before the rollout. Restore these settings on callers that resolve through the directory too. Last, remove
+   all `internal_*` keys in one change, because a leftover one is a start-up error without `internal_bind_addr`. Check
+   that the directory returns the edge address for the gears that Flight Control hosts, and that its callers use it.
+4. **Switch one service at a time, each in its own window.** Remove the listener's `tls` block and return its advertised
+   URI, the static `endpoint` and `grpc_endpoint` entries and the direct gateway upstreams to their previous values.
+   Check the advertised URI in the directory: a listener without `tls` may advertise `https`, so ToolKit does not report
+   a forgotten one. In the same window remove `require_tls: true` from the clients of this service. Set
+   `require_tls: false` only on clients that require TLS by default and must use `http` again: AuthN REST clients in
+   every build, contract and cluster clients in FIPS builds. Clients that used `https` before the rollout keep it.
+   For the cluster listener, restart the consumers with a static or Kubernetes DNS address, as in the rollout. For
+   Flight Control's grpc-hub, also switch every worker's directory endpoint and the gateway proxy's
+   `directory_endpoint`, and restart the workers. In a FIPS build leave this grpc-hub for step 5.
+5. **Remove the remaining keys, then downgrade.** When no listener or client needs a bundle, remove `clients.*.tls`,
+   `tls.client`, `tls.bundles` and the rest of the `tls` section, environment overrides included. After that the older
+   release accepts the configuration. The order of rollout step 0 applies in reverse: no process may return to a release
+   without TLS support while an endpoint that it calls is still `https` on a ToolKit listener.
+
+**FIPS builds.** Some clients have no `require_tls` key, and the FIPS default stays on in `none`:
+
+* **Directory clients.** The new release refuses an `http` directory endpoint, and the older release cannot use an
+  `https` one. In step 4 keep TLS on Flight Control's grpc-hub, both directory endpoints on `https`, and `tls.client`
+  with its bundle. In step 5 use one maintenance window for Flight Control and all workers: remove the hub's `tls`
+  block and the remaining keys, return both directory endpoints to their previous values and deploy the older release,
+  which accepts `http` there.
+* **Edge proxy, OpenAPI fetch and `RestBroker`.** In a FIPS build they refuse `http` in the older release too. A
+  listener that they call must return to whatever served `https` before the rollout, for example an external TLS
+  terminator.
+* **Cluster clients that use Kubernetes DNS.** With `require_tls` unset the new release derives `https`, the older one
+  `http`. Set `require_tls: false` when the cluster listener returns to plaintext in step 4. The older release accepts
+  that value.
 
 ### Certificate sources
 
@@ -686,6 +829,10 @@ Both examples use the existing PEM file support in Gears 1.0 and require no chan
   grpc-hub and every client (`tls.client`). `ca` is set per bundle and the bundle per use site, so this needs no new
   setting. The install guide describes the steps.
 * The OpenAPI documents leave the plaintext probe listener when `oop_http.tls` is set.
+* Three things stay unsupported until they get TLS support: split event-broker roles and file-storage with its sidecar
+  under `native` and under the secure profile, and registry-backed `eventctl` commands under the secure profile in
+  `native` mode. The first and the last are work to be done under #6470, next to `RestBroker`. The sidecar is outside
+  this ADR.
 * Under a mesh nothing changes on the wire: ToolKit stays plaintext to the proxy and pays no TLS cost.
 * Each process re-reads the three files of every bundle every 30 s by default and compares their content.
 * Established connections outlive a rotation or a revocation until they close. A maximum connection age, which would
@@ -735,6 +882,12 @@ Both examples use the existing PEM file support in Gears 1.0 and require no chan
   registers `https`.
 * **Mode tests:** each start-up error in [Failure behaviour](#failure-behaviour), each secure-profile refusal, and the
   FIPS warning under `mesh`.
+* **AuthN client tests:** with `require_tls` unset, `true` and `false`, in each mode, with and without FIPS, and against
+  a loopback and a non-local `http` endpoint. An unset value refuses `http` in every case. `false` is a start-up error
+  under `native` and allows `http` in the other modes, to local endpoints only where the secure profile runs with
+  `none`.
+* **Rollback tests:** a process on `none` with `https` endpoints and TLS listeners keeps working after it leaves
+  `native`, and internal routes are back on the edge only when `internal_routes_on_edge` is not `false`.
 * **FIPS smoke:** a FIPS build completes an mTLS handshake through the bundle path for REST and gRPC, and both configs
   report `fips()`.
 * **FIPS upgrade:** a FIPS build with the default Flight Control config (mode `none`, `gateway_proxy.directory_endpoint`
@@ -748,6 +901,10 @@ Both examples use the existing PEM file support in Gears 1.0 and require no chan
 [Implementation and deployment verification](https://github.com/constructorfabric/gears-rust/issues/6470)
 cover the [hop inventory](#hop-inventory). Reject each mode and the secure profile until the runtime
 can enforce all of its checks. The installation guide must describe any operator-enforced mesh conditions.
+
+Client wiring must keep an unset `require_tls` distinct from an explicit `false`. Passing the effective value to
+`ClientConfig::with_require_tls` would count as an opt-out and turn off the default of the
+[AuthN REST clients](#exemptions).
 
 ## Pros and Cons of the Options
 

@@ -25,7 +25,8 @@ pub struct ContextEntry {
     token: Option<TokenSource>,
     identity: Option<ContextIdentity>,
     allow_insecure_http: bool,
-    tls: Option<ContextTls>,
+    // Boxed: most contexts set no `tls`.
+    tls: Option<Box<ContextTls>>,
 }
 
 /// The TLS settings a context gives for its broker (the `tls` key): the CA
@@ -312,8 +313,8 @@ impl ContextEntry {
 
     /// The context's TLS settings for its broker, when it gives any.
     #[must_use]
-    pub const fn tls(&self) -> Option<&ContextTls> {
-        self.tls.as_ref()
+    pub fn tls(&self) -> Option<&ContextTls> {
+        self.tls.as_deref()
     }
 
     /// This entry with the token's file and the TLS files joined to `dir`; an
@@ -324,7 +325,7 @@ impl ContextEntry {
                 TokenSource::File(path) => TokenSource::File(dir.join(path)),
                 other @ TokenSource::Env(_) => other,
             }),
-            tls: self.tls.map(|tls| tls.joined_to(dir)),
+            tls: self.tls.map(|tls| Box::new(tls.joined_to(dir))),
             ..self
         }
     }
@@ -432,7 +433,10 @@ impl ContextDocument {
                 context: name.to_owned(),
             });
         }
-        let tls = self.tls.map(|tls| tls.into_tls(name)).transpose()?;
+        let tls = self
+            .tls
+            .map(|tls| tls.into_tls(name).map(Box::new))
+            .transpose()?;
         Ok(ContextEntry {
             broker: self.broker,
             registry: self.registry,
@@ -546,7 +550,7 @@ impl<'a> From<&'a ContextEntry> for ContextDocumentOut<'a> {
             auth: entry.token.as_ref().map(AuthDocumentOut::from),
             identity: entry.identity.as_ref(),
             allow_insecure_http: entry.allow_insecure_http.then_some(true),
-            tls: entry.tls.as_ref().map(TlsDocumentOut::from),
+            tls: entry.tls().map(TlsDocumentOut::from),
         }
     }
 }

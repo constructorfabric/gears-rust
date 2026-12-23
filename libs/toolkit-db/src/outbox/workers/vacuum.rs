@@ -77,9 +77,9 @@ struct Chunk {
 /// the counter by the snapshot value, then idles until poked.
 /// Partitions dirtied during the sweep are picked up in the next cycle.
 ///
-/// Resilient to transient DB errors: a failed snapshot or per-partition
-/// error is logged and the sweep continues (or retries after backoff).
-/// The vacuum never kills itself on a transient failure.
+/// A partition that fails to drain is logged and the sweep goes on; it keeps its
+/// counter, so a later sweep drains it. A failed snapshot fails the pass, which the
+/// worker runs again after its backoff. A database error never stops the worker.
 pub struct VacuumTask {
     db: Db,
     statements: Arc<OutboxStatements>,

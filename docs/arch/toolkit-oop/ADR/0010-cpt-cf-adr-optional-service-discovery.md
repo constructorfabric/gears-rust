@@ -163,8 +163,8 @@ The example sets `require_tls: true` deliberately. A wired client forwards the t
 `X-ToolKit-Internal-Token` on platform-plane methods) over whatever scheme the endpoint uses, and `require_tls`
 defaults to `false` - so a plaintext `http://` endpoint would carry those credentials in cleartext. In production the
 static override therefore requires `require_tls: true`, `tls.between_processes: native`
-([ADR-0013](0013-cpt-cf-adr-encryption-between-processes.md)) or a protected transport boundary (e.g. an mTLS mesh);
-this ADR recommends one of the first two for anything crossing a node or network boundary.
+([ADR-0013](0013-cpt-cf-adr-encryption-between-processes.md), proposed) or a protected transport boundary (e.g. an mTLS
+mesh); this ADR recommends one of the first two for anything crossing a node or network boundary.
 
 When `endpoint` is set, the proxy-wiring phase uses `StaticEndpointResolver` and never contacts the directory.
 
