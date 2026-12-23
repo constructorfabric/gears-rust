@@ -265,3 +265,136 @@ async fn delivery_preserves_sources_but_redacts_persisted_display_and_debug() {
     assert!(root_preserved);
     assert!(context_preserved);
 }
+
+#[tokio::test]
+async fn sqlite_worker_survives_a_lock_that_outlasts_the_busy_timeout() {
+    use sqlx::ConnectOptions as _;
+    struct Record(tokio::sync::mpsc::UnboundedSender<String>);
+    #[async_trait]
+    impl DeliveryHandler for Record {
+        async fn execute(&self, delivery: Delivery, _: CancellationToken) -> anyhow::Result<()> {
+            self.0.send(delivery.run_id)?;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let pool = Queue::sqlite_pool(&url, std::time::Duration::from_millis(100))
+        .await
+        .unwrap();
+    let mut queue = Queue::from_sqlite_pool(pool, "lock-test", 1);
+    let mut blocker = url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(queue.clone().run(Arc::new(Record(tx)), stop.clone(), 1));
+    // Longer than one poll interval: the worker has written to the locked
+    // file and failed at least once.
+    tokio::time::sleep(POLL_INTERVAL + std::time::Duration::from_secs(2)).await;
+    assert!(!worker.is_finished(), "the worker stopped on a held lock");
+    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+
+    let run_id = uuid::Uuid::new_v4().to_string();
+    queue
+        .push_at(
+            Delivery {
+                instance: crate::ActivityInstanceId {
+                    step: crate::ActivityId("step".into()),
+                    item_index: None,
+                    phase: crate::ExecutionPhase::Forward,
+                },
+                run_id: run_id.clone(),
+                generation: 1,
+                activity_id: "step".into(),
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered, run_id);
+    stop.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn only_lock_contention_restarts_the_sqlite_worker() {
+    type Poll =
+        apalis_core::backend::finalize::DurableError<apalis_sqlite::Error, serde_json::Error>;
+    assert!(sqlite_error_is_lock(&sqlx::Error::PoolTimedOut));
+    assert!(!sqlite_error_is_lock(&sqlx::Error::RowNotFound));
+    assert!(!sqlite_lock_contention(&WorkerError::PanicError(
+        "boom".into()
+    )));
+    assert!(sqlite_lock_contention(&WorkerError::BackendError(
+        Box::new(apalis_sqlite::Error::Database(sqlx::Error::PoolTimedOut))
+    )));
+    assert!(!sqlite_lock_contention(&WorkerError::BackendError(
+        Box::new(apalis_sqlite::Error::Database(sqlx::Error::RowNotFound))
+    )));
+    assert!(sqlite_lock_contention(&WorkerError::BackendError(
+        Box::new(Poll::PollNextError(apalis_sqlite::Error::Database(
+            sqlx::Error::PoolTimedOut
+        )))
+    )));
+    assert!(!sqlite_lock_contention(&WorkerError::BackendError(
+        Box::new(Poll::PollNextError(apalis_sqlite::Error::Database(
+            sqlx::Error::RowNotFound
+        )))
+    )));
+}
+
+#[tokio::test]
+async fn sqlite_worker_stops_cleanly_while_the_file_is_locked() {
+    use sqlx::ConnectOptions as _;
+    struct Never;
+    #[async_trait]
+    impl DeliveryHandler for Never {
+        async fn execute(&self, _: Delivery, _: CancellationToken) -> anyhow::Result<()> {
+            anyhow::bail!("no delivery is expected")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let pool = Queue::sqlite_pool(&url, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    let queue = Queue::from_sqlite_pool(pool, "locked-stop-test", 1);
+    let mut blocker = url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(queue.run(Arc::new(Never), stop.clone(), 1));
+    // Cancel while the worker's first write still waits for the lock.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    stop.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+}

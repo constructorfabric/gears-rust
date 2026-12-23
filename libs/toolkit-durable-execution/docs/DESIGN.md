@@ -127,8 +127,11 @@ The adapter's workers also hold the single write lock often enough that journal 
 The engine opens the queue file in WAL mode with `synchronous = FULL` and a five-second busy timeout.
 It applies the adapter migrations itself and does not call the adapter's `setup`, which sets `synchronous = OFF`.
 It inspects the file before it applies these settings, so a rejected file stays unchanged.
-A lock on the queue file that outlasts the busy timeout fails the queue worker, and `Runner::run` returns a worker error.
-The host restarts the engine; the journal re-publishes the deliveries that were not claimed.
+A lock on the queue file that outlasts the busy timeout ends the Apalis worker, which stops on the first backend poll error.
+The engine treats `SQLITE_BUSY`, `SQLITE_LOCKED`, and a pool wait behind such a lock as transient.
+It starts a new worker after a pause that doubles from one second to thirty seconds, and `Runner::run` keeps running.
+Activities that the lost worker was executing are cancelled; the journal re-publishes them after their attempt leases expire.
+Any other worker error still fails `Runner::run`.
 Journal and catalog access uses scoped ToolKit DB operations.
 Direct SQLx access applies only to the official adapters' own tables: the `apalis` schema on PostgreSQL and the queue file on SQLite.
 The adapters use workspace SQLx and TLS settings.

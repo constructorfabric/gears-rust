@@ -68,6 +68,11 @@ const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// enqueue happened before this worker existed.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// First pause before a `SQLite` worker that lost the file's lock is started
+/// again; doubled per consecutive failure up to [`SQLITE_RESTART_MAX`].
+const SQLITE_RESTART_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const SQLITE_RESTART_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Enqueues `$delivery` as a single-attempt task runnable at `$at`. The task
 /// type differs per adapter, so the shared steps are a macro, not a function.
 macro_rules! enqueue {
@@ -94,7 +99,6 @@ macro_rules! consume {
             .build(deliver)
             .run_until($signal)
             .await
-            .map_err(anyhow::Error::from)
     };
 }
 
@@ -260,15 +264,108 @@ impl Queue {
             handler,
             shutdown: shutdown.clone(),
         };
-        let signal = async move {
+        let signal = |shutdown: CancellationToken| async move {
             shutdown.cancelled().await;
             Ok::<(), WorkerError>(())
         };
         match self.backend {
-            Backend::Postgres { storage, .. } => consume!(storage, data, signal, concurrency),
-            Backend::Sqlite { storage, .. } => consume!(storage, data, signal, concurrency),
+            Backend::Postgres { storage, .. } => {
+                consume!(storage, data, signal(shutdown), concurrency).map_err(anyhow::Error::from)
+            }
+            Backend::Sqlite { storage, .. } => {
+                // Apalis ends a worker on the first backend poll error. Another
+                // connection can hold the file's write lock longer than the busy
+                // timeout (a backup, a checkpoint), so that error is transient:
+                // start a new worker instead of failing the runtime. Deliveries
+                // the lost worker held are republished from the journal.
+                let mut pause = SQLITE_RESTART_MIN;
+                loop {
+                    let started = std::time::Instant::now();
+                    let result = consume!(
+                        storage.clone(),
+                        data.clone(),
+                        signal(shutdown.clone()),
+                        concurrency
+                    );
+                    let error = match result {
+                        Err(error) if sqlite_lock_contention(&error) => error,
+                        other => return other.map_err(anyhow::Error::from),
+                    };
+                    // A worker that closes under a held lock reports the same
+                    // error; during shutdown that is a clean stop.
+                    if shutdown.is_cancelled() {
+                        return Ok(());
+                    }
+                    if started.elapsed() >= SQLITE_RESTART_MAX {
+                        pause = SQLITE_RESTART_MIN;
+                    }
+                    tracing::warn!(
+                        error = %error,
+                        retry_in_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+                        "durable SQLite queue worker lost the database lock; restarting"
+                    );
+                    tokio::select! {
+                        () = shutdown.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(pause) => {}
+                    }
+                    pause = pause.saturating_mul(2).min(SQLITE_RESTART_MAX);
+                }
+            }
         }
     }
+}
+
+/// Whether a worker failure is `SQLITE_BUSY` or `SQLITE_LOCKED` from the
+/// queue file, or a pool wait that timed out behind such a lock.
+#[allow(
+    unknown_lints,
+    de0706_no_direct_sqlx,
+    reason = "ADR 0001 permits the official Apalis SQLx adapters for their private schema; the custom lint is absent on native toolchains."
+)]
+fn sqlite_lock_contention(error: &WorkerError) -> bool {
+    // Apalis wraps the adapter's poll error in `DurableError`, which exposes
+    // no `source()`, so the wrapper is matched by its concrete type.
+    type Poll =
+        apalis_core::backend::finalize::DurableError<apalis_sqlite::Error, serde_json::Error>;
+    let WorkerError::BackendError(source) = error else {
+        return false;
+    };
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
+    while let Some(error) = current {
+        let adapter = match error.downcast_ref::<Poll>() {
+            Some(Poll::PollNextError(adapter)) => Some(adapter),
+            Some(_) => return false,
+            None => error.downcast_ref::<apalis_sqlite::Error>(),
+        };
+        let database = match adapter {
+            Some(apalis_sqlite::Error::Database(database)) => Some(database),
+            Some(_) => return false,
+            None => error.downcast_ref::<sqlx::Error>(),
+        };
+        if let Some(database) = database {
+            return sqlite_error_is_lock(database);
+        }
+        current = error.source();
+    }
+    false
+}
+
+#[allow(
+    unknown_lints,
+    de0706_no_direct_sqlx,
+    reason = "ADR 0001 permits the official Apalis SQLx adapters for their private schema; the custom lint is absent on native toolchains."
+)]
+fn sqlite_error_is_lock(error: &sqlx::Error) -> bool {
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        return true;
+    }
+    // SQLx reports the extended result code; its low byte is the primary one:
+    // 5 is SQLITE_BUSY, 6 is SQLITE_LOCKED.
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .and_then(|code| code.parse::<u32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
 }
 
 /// Connection failure of the `SQLite` queue without its source: the message of
