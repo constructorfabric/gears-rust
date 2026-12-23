@@ -286,9 +286,11 @@ The Audit SDK **MUST NOT** accept the secret types of the platform, for example 
 A reader **MUST** see personal data only with a separate permission, also for people of the own tenant. The library `toolkit-data-classification` says which fields contain personal data. These rules apply:
 
 - The actor ID, the client ID, the ID in "on behalf of", the client IP address, and the user agent are always personal data. A gear cannot change this. The only exception is an actor of the kind `service` or `system` that works for itself. If it works on behalf of a person, only its own actor ID and client ID are visible.
-- A gear **MUST** be able to mark its payload fields and the object name in its event type. A field without a mark is public. The gear is responsible for its marks, and the Audit gear does not check if one is missing. If only some values of a payload field are personal data, the gear uses two fields.
-- A mark with a typing error **MUST** hide the field.
-- The operator **MUST** be able to mark a field of an event type in the configuration, because a vendor can forget a mark. This **MUST** only make a field stricter, never visible.
+- A gear **MUST** be able to mark its payload fields, the object ID, and the object name in its event type. If the object can be a person, the gear marks the object ID. A field without a mark is public. The gear is responsible for its marks, and the Audit gear does not check if one is missing. If only some values of a payload field are personal data, the gear uses two fields.
+- A mark with a typing error **MUST** hide the field, if the system can still recognize it as a mark. A keyword that looks like one of another vendor is not a mark.
+- A mark that gets lost when the schema is resolved **MUST** hide the field too.
+- Data that an enricher added **MUST** be hidden if it can describe a hidden person: the actor, the person on whose behalf it works, or the object.
+- The operator **MUST** be able to mark a payload field, the object ID, or the object name of an event type in the configuration, because a vendor can forget a mark. This **MUST** only make a field stricter, never visible.
 - The answer **MUST** say which fields are hidden, and a reader **MUST NOT** be able to find a hidden value with a search.
 - If the system cannot read the event type, it **MUST** hide the whole payload and the ID and name of the object.
 
@@ -708,7 +710,7 @@ The system **MUST** always show that an actor is from outside. The operator **MU
 - only the organization (tenant) of the actor, but not the person. This is the default
 - nothing more
 
-A reader **MUST NOT** be able to find a hidden value with a search. An administrator of the tenant of the actor **MUST** be able to see the actor, if this administrator can read the event (with `p2` also its personal data).
+A reader **MUST NOT** be able to find a hidden value with a search. If the hidden person is also the object of the action, the object ID **MUST** be hidden too. An administrator of the tenant of the actor **MUST** be able to see the actor, if this administrator can read the event (with `p2` also its personal data).
 
 - **Rationale**: Customers must know that somebody from outside changed their tenant, and whom to ask. The names and IP addresses of people in a parent tenant are personal data. Vendors have different rules and contracts, so one fixed behavior is not enough.
 - **Actors**: `cpt-cf-audit-actor-auditor`, `cpt-cf-audit-actor-platform-operator`
@@ -939,6 +941,7 @@ A search for the actions of one user across many tenants **MUST** be fast.
 - [ ] A tenant is removed from the tenant tree. An administrator of the root tenant with the separate permission can read its events, and nobody else can.
 - [ ] `p2`: A payload field is marked as personal data. A reader without the separate permission sees that this field and the actor ID are hidden, and cannot find their values. The kind and the tenant of the actor stay visible.
 - [ ] `p2`: The class of a payload field has a typing error. The field is hidden.
+- [ ] `p2`: A service gives a role to a person, and the event type marks the object ID. A reader without the permission for personal data does not see the ID of this person or the data of enrichers, and cannot find the ID with a filter.
 - [ ] `p2`: A gear forgot to mark a field. The operator sets the class in the configuration, and the field is also hidden in old events.
 - [ ] `p2`: A service works on behalf of a person. A reader without the permission for personal data sees the ID of the service, but not the ID of the person or the IP address.
 - [ ] An event larger than 60 KiB is rejected with a clear error, and the business change is not saved.

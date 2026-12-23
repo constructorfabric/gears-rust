@@ -91,6 +91,9 @@ Chosen option: "Class at each personal field, with corrections in the configurat
 * The owner of the event type marks personal fields with the keyword `x-cf-data-classification`. The rules are in ADR 0007 of ToolKit.
 * **A field without a class is public.** The Audit gear does not report it, and the gear that sends the event starts normally. The owner of the event type is responsible for its classes.
 * A class with a mistake, for example `"PII"`, counts as `secret`. The field is hidden.
+* A misspelled keyword counts as `secret` too, if it looks like `x-cf-data-classification` or starts with `x-cf-`. Other unknown keywords can belong to other vendors, so they are ignored.
+* A class must not be directly next to a `$ref`, because it gets lost in the resolved schema. The `$ref` must be inside `allOf`. Query Service also checks every schema of the event type as its author wrote it. A field with a class next to a `$ref` counts as `secret`.
+* The owner can also mark `subject` and `subject_label`. If the subject can be a person, the owner marks `subject` as `pii`. It is then hidden in the answer and in a search, together with `subject_home_tenant_id` and the attributes of enrichments.
 * Query Service hides `pii` from a reader without the permission. It hides `secret` from every reader. A secret must still never be in an audit event, because the stored event contains it.
 
 ### Corrections in the Configuration
@@ -107,7 +110,7 @@ gears:
           class: pii
 ```
 
-* `field` is the path of the field inside `data` of the event.
+* `field` is the path of the field inside `data` of the event. The only exception is `/subject`, which is a header field and not a part of `data`.
 * The entry also applies to types that are derived from this event type.
 * **It can only make a class stricter.** The strictest class wins, as in the schema. An entry with `public` for a field that the vendor marked as `pii` has no effect, and the Audit gear reports it when it starts. A mistake in the configuration can therefore never show data that the vendor wanted to hide.
 * It is used when an event is read or searched, so it also hides the field in old events.
@@ -119,7 +122,7 @@ gears:
 * Good, because a gear only marks its personal fields and does nothing else.
 * Good, because the operator does not have to wait for the vendor to correct a class.
 * Bad, because **a forgotten class shows the data until somebody notices it**. Then the operator can correct it in the configuration.
-* `subject_label` has no class in the base audit event, so it is visible. A gear that puts names of people into it must mark it as `pii` in its own event type.
+* `subject` and `subject_label` have no class in the base audit event, so they are visible. A gear with events about people must mark `subject` as `pii` in its own event type. A gear that puts names of people into `subject_label` must mark it too.
 * If the event type is not available, the whole payload, `subject`, and `subject_label` are hidden, because the classes are not known.
 * The personal data in the common fields, for example the actor ID and the IP address, is fixed in the code of the Audit gear. No event type and no configuration can make it visible.
 * A gear uses two fields if only some values are personal. Settings Service chooses the field from the class of the setting when it sends the event. If the class of a setting changes later, old events stay as they are.
@@ -131,7 +134,9 @@ gears:
 * A test reads an event with a `pii` field, with and without the permission.
 * A test searches for a hidden value and gets no result.
 * A test corrects a missing class in a later revision of the event type and checks an old event.
-* A test reads a field with a misspelled class. The field is hidden.
+* A test reads a field with a misspelled class, and one with a misspelled keyword. Both fields are hidden.
+* A test reads a field with a class next to a `$ref`. The field is hidden.
+* A test reads an event of a service about a person. Without the permission, `subject`, `subject_home_tenant_id`, and the attributes of enrichments are hidden, and a search for `subject` finds nothing.
 * A test hides a field without a class through the configuration, also in an old event and in a search. Another test sets `public` for a `pii` field, and the field stays hidden.
 
 ## Pros and Cons of the Options
@@ -305,7 +310,7 @@ It can help as a warning in tests, but not as the rule.
 | An event type unlocks or deletes a common field in the trait | Rejected |
 | A path in the trait leads to a field that does not exist | Accepted |
 | A keyword at a field, also over several levels of types | Works. The keyword is in the resolved schema |
-| The keyword is misspelled | Accepted |
+| The keyword is misspelled | GTS accepts the schema. `toolkit-data-classification` hides the field, see [Classes in the Event Type](#classes-in-the-event-type) |
 | The keyword is directly next to a `$ref` | Lost in the resolved schema. It stays if the `$ref` is inside `allOf` |
 | The keyword is removed, or `pii` becomes `public` | Compatible, so nothing reports it |
 | The keyword starts with `x-gts-` | Rejected, because GTS reserves this prefix |

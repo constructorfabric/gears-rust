@@ -441,12 +441,14 @@ pub new_personal_value: Option<String>,
 
 - The personal data in the common fields is fixed in the code of the Audit gear: `actor.id`, `actor.client_id`, `on_behalf_of.id`, `origin.ip`, and `origin.user_agent`. No event type and no setting can make them visible.
 - An actor of the kind `service` or `system` is not a person, so its `actor.id` and `actor.client_id` are not hidden. `origin.ip` and `origin.user_agent` are not hidden either, but only if `on_behalf_of` is `null`. If not, they can belong to the person. `on_behalf_of.id` is always hidden.
-- A gear can also mark `subject_label` in its event type, for example if a title can name a person.
-- **A field without a mark is public.** The Audit gear does not report it. A mark with a typing error counts as `secret`, so the field is hidden.
-- If a vendor forgot a mark, the operator can set the class in the configuration of the Audit gear, for an event type and a field. It can only make a field stricter.
+- A gear can also mark `subject` and `subject_label` in its event type. **If the subject of an event type can be a person, the gear marks `subject` as `pii`.** It marks `subject_label`, for example, if a title can name a person.
+- **A field without a mark is public.** The Audit gear does not report it.
+- A mark with a typing error counts as `secret`, so the field is hidden. This is true for a wrong class, for a keyword that looks like `x-cf-data-classification`, and for every unknown keyword that starts with `x-cf-`. Other unknown keywords can belong to other vendors and are ignored.
+- **A mark must not be directly next to a `$ref`**, because it gets lost when the schema is resolved. The `$ref` must be inside `allOf`. The Rust functions do this. For a schema that is written by hand, Query Service also checks every schema of the event type as its author wrote it, and a field with a mark next to a `$ref` counts as `secret`.
+- If a vendor forgot a mark, the operator can set the class in the configuration of the Audit gear, for an event type and a field. This also works for `subject` and `subject_label`. It can only make a field stricter.
 - Query Service hides `pii` from a reader without the permission `read_personal_data`, and `secret` from everybody. The stored event stays complete, so a mark that is added later also works for old events.
 - If only some values of a payload field are personal data, the gear uses two fields, for example `new_value` and `new_personal_value`. The other one is `null`.
-- If the event type cannot be read, the whole payload, `subject`, and `subject_label` are hidden. If `subject` is hidden, `subject_home_tenant_id` is hidden too.
+- If the event type cannot be read, the whole payload, `subject`, and `subject_label` are hidden. If `subject` is hidden for any reason, `subject_home_tenant_id` is hidden too.
 - Tags are never hidden, so a gear must not put personal data into them, also not the ID of a user. This rule is `p1`.
 
 #### Tenant Tree at the Time of the Action
@@ -1044,12 +1046,13 @@ Then the setting `outside_actor_visibility` decides what the reader sees of an o
 - The field `outside` of the result lists who is from outside: `actor`, `on_behalf_of`, or both.
 - `subject_tenant_path` always starts at the home tenant of the reader. If this tenant is not in the path, only the affected tenant is shown. So a reader never sees the tree above the own tenant.
 - Attributes of enrichments are hidden because they can describe the person, for example the location of the IP address.
+- A person can do something with the own account, for example change a role. Then `subject` is the same ID as `actor.id` or `on_behalf_of.id`. If this ID is hidden, `subject` and `subject_home_tenant_id` are hidden too. Upper and lower case and the hyphens of the UUID make no difference.
 - A gear must not put the identity of the actor into the payload or the tags, because they stay visible.
 - To learn who it was, the reader gives the audit event ID to the other organization. An administrator there sees the actor in the same event, but only if this administrator can still read the events of the affected tenant. If not, the other organization must find the person in its own records.
 
 **Personal data (`p2`)**
 
-Query Service asks AuthZ Resolver a second time, for the permission `read_personal_data`. The answer is a second access filter. In every event that does not match it, the personal data in the common fields and all fields with the class `pii` (section 3.1) are hidden, with the exceptions for services in section 3.1. The attributes of enrichments are hidden too, except if a `service` or `system` works for itself. If AuthZ Resolver is not available, the request is denied.
+Query Service asks AuthZ Resolver a second time, for the permission `read_personal_data`. The answer is a second access filter. In every event that does not match it, the personal data in the common fields and all fields with the class `pii` (section 3.1) are hidden, with the exceptions for services in section 3.1. The attributes of enrichments are hidden too, because they can describe the actor or the subject. They stay visible only if a `service` or `system` works for itself **and** `subject` is not hidden. If AuthZ Resolver is not available, the request is denied.
 
 **Payload of events from before a move (`p2`)**
 
