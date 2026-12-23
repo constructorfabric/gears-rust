@@ -299,9 +299,9 @@ def categorize_file(rel_path):
         # Use the submodule name so each one gets its own report row.
         parts = rel_path.split('/')
         if len(parts) >= 3 and parts[1] == 'system':
-            return 'module', parts[2]
+            return 'gear', parts[2]
         if len(parts) >= 2:
-            return 'module', parts[1]
+            return 'gear', parts[1]
         return 'file', None
     elif rel_path.startswith('apps/'):
         # Apps are individual files
@@ -345,7 +345,7 @@ def aggregate_coverage_data(files_data, project_root):
     Returns: (individual_files, aggregated_groups, total)
     """
     individual_files = []
-    groups = {}  # module/lib name -> aggregated stats
+    groups = {}  # gear/lib name -> aggregated stats
     total_stats = {
         'regions': {'covered': 0, 'total': 0},
         'functions': {'covered': 0, 'total': 0},
@@ -383,7 +383,7 @@ def aggregate_coverage_data(files_data, project_root):
         individual_files.append(file_stats)
 
         # Aggregate into groups (gears/libs)
-        if category in ['module', 'lib'] and group_name:
+        if category in ['gear', 'lib'] and group_name:
             if group_name not in groups:
                 groups[group_name] = {
                     'name': group_name,
@@ -515,7 +515,7 @@ def format_custom_coverage_report(json_data,
                 "lines": {"covered": 0, "total": loc_total},
             }
             individual_files.append(file_stats)
-            if category in ["module", "lib"] and group_name:
+            if category in ["gear", "lib"] and group_name:
                 found = None
                 for g in groups:
                     if g["name"] == group_name and g["type"] == category:
@@ -1267,8 +1267,8 @@ def validate_environment(command):
         print("\nERROR: Environment validation failed for "
               "{} coverage.".format(command))
         print("Please install missing prerequisites and try again.")
-        print("You can run 'python3 scripts/check_local_env.py --mode core' "
-              "or 'python3 scripts/check_local_env.py --mode e2e-local' "
+        print("You can run 'python3 tools/scripts/check_local_env.py --mode core' "
+              "or 'python3 tools/scripts/check_local_env.py --mode e2e-local' "
               "to see detailed requirements.")
         sys.exit(1)
 
