@@ -1113,7 +1113,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports e2e-event-broker-expense-reports-processes
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1329,18 +1329,27 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
 
-## Build the expense-reports example's four binaries and run its process tests against them
-.PHONY: test-event-broker-expense-reports
-test-event-broker-expense-reports:
+.PHONY: event-broker-expense-reports-build test-event-broker-expense-reports
+## Build the expense-reports example's four binaries
+event-broker-expense-reports-build:
 	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
 		-p cf-gears-flight-control -p cf-gears-event-broker-server \
 		-p expense-pdp -p reports \
 		--bin flight-control --bin cf-gears-event-broker-server \
 		--bin expense-pdp-oop --bin reports-oop \
 		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn,reports/oidc-authn
+
+## Run the expense-reports example's Rust process tests
+test-event-broker-expense-reports: event-broker-expense-reports-build
 	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" $(EB_E2E_BUILD_DIR) \
 		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/ebxr" \
 		-p event-broker-expense-reports-process-tests --features process-tests
+
+## Run the expense-reports example's pytest process tests (no Docker)
+e2e-event-broker-expense-reports-processes: py-env event-broker-expense-reports-build
+	$(call print_target_banner)
+	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" \
+		$(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports/processes -vv
 
 ## Run the full Event Broker E2E suite on the default memory backend
 e2e-event-broker: py-env e2e-event-broker-build
@@ -1407,10 +1416,12 @@ e2e-oop: py-env
 # included) and tears it down, so it runs pytest directly. `timeout_func_only`
 # keeps the per-test timeout from counting the fixture's build and boot. The
 # 420 s per-test cap is a bound for the longest test (a feed that ends at its
-# 240 s lifetime and then reopens), not a latency target.
+# 240 s lifetime and then reopens), not a latency target. The process tests in
+# processes/ have a target of their own.
 e2e-event-broker-expense-reports: py-env
 	$(call print_target_banner)
 	EBXR_E2E=1 $(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports \
+		--ignore=testing/e2e/suites/event_broker_expense_reports/processes \
 		-o timeout_func_only=true --timeout=420 -vv
 
 # -------- Code coverage --------
