@@ -89,7 +89,22 @@ pub trait LazyErrorStream<S, E> {
 /// whose error converts with `From` into the error type of each method. A
 /// contract the adapter cannot implement or forward gets no implementation: one
 /// with supertraits other than `Send`, `Sync` and `'static`, or with a method
-/// that does not take `&self`, has a `where` clause or is behind a `cfg`.
+///
+/// - that does not take `&self`, or has a `where` clause;
+/// - that is behind a `cfg`, has a parameter behind one, or a `cfg_attr` adds it;
+/// - whose result borrows from the provider, which lives only for the call. A
+///   result that borrows from an argument is fine;
+/// - with a parameter that fixes the lifetime of the provider, as in
+///   `(&'a self, out: &mut Vec<&'a str>)`. It may be in shared references,
+///   slices, arrays, tuples, `Option`, `Vec`, `Box`, `Arc` and `Cow<'a, _>`. A
+///   parameter can also be a `&'a mut T`, but not contain one, as in
+///   `Option<&'a mut T>`. In any other type it counts as fixed. Lifetimes not
+///   tied to `self` are fine anywhere;
+/// - whose error, or the item of a stream with an immediate open, names a
+///   lifetime of the method.
+///
+/// Write such a lifetime out, `Name<'_>` and not `Name`: the attribute cannot
+/// see a hidden one, and the contract then does not compile.
 pub trait LazyContract<R>: Send + Sync + 'static {
     /// A client of `Self` that finds its provider through `resolver`.
     fn lazy(resolver: R) -> Arc<Self>;

@@ -1,6 +1,7 @@
 use heck::{ToShoutySnakeCase, ToSnakeCase};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use syn::visit::{self, Visit};
 
 use crate::model::{
     ContractKind, ContractModel, Idempotency, MethodKind, MethodModel, ParamRole, StreamOpen,
@@ -28,9 +29,6 @@ pub fn generate(model: &ContractModel) -> TokenStream {
 /// Whether an adapter that implements nothing but the contract can forward
 /// every call through `&dyn Trait`. A contract that fails this compiles as
 /// before; it has no lazy client, so binding it is refused.
-///
-/// A method behind a `cfg` counts as failing: its error type may not exist in
-/// this build, and a bound cannot carry the `cfg`.
 fn has_lazy_client(model: &ContractModel) -> bool {
     let plain_supertraits = model.supertraits.iter().all(|bound| match bound {
         syn::TypeParamBound::Lifetime(_) => true,
@@ -41,12 +39,233 @@ fn has_lazy_client(model: &ContractModel) -> bool {
             .is_some_and(|s| s.ident == "Send" || s.ident == "Sync"),
         _ => false,
     });
-    plain_supertraits
-        && model.methods.iter().all(|m| {
-            m.sig.generics.where_clause.is_none()
-                && !m.attrs.iter().any(|a| a.path().is_ident("cfg"))
-                && m.sig.receiver().is_some_and(is_shared_ref)
-        })
+    plain_supertraits && model.methods.iter().all(is_forwardable)
+}
+
+/// See [`has_lazy_client`]. A lifetime hidden in a type of the author, as in
+/// `Result<Name, E>` for `Name<'_>`, cannot be seen here.
+fn is_forwardable(method: &MethodModel) -> bool {
+    let sig = &method.sig;
+    let Some(receiver) = sig.receiver().filter(|r| is_shared_ref(r)) else {
+        return false;
+    };
+    let param_attrs = sig.inputs.iter().filter_map(|arg| match arg {
+        syn::FnArg::Typed(param) => Some(&param.attrs),
+        syn::FnArg::Receiver(_) => None,
+    });
+    // A method or parameter that may be absent: its types may not exist in this
+    // build either, and a bound cannot carry the `cfg`.
+    let mut attrs = method.attrs.iter().chain(param_attrs.flatten());
+    if sig.generics.where_clause.is_some() || attrs.any(|a| may_remove(&a.meta)) {
+        return false;
+    }
+
+    // Each call borrows a provider that is dropped when the call returns.
+    let borrowed = provider_lifetimes(receiver, method);
+    if borrowed.iter().any(|l| l.ident == "static")
+        || !method.params.iter().all(|p| can_pass(&p.ty, &borrowed))
+    {
+        return false;
+    }
+    // The bounds of the client are outside the method, where its lifetimes are
+    // not declared. They name the error and the item of an immediate stream.
+    let declared: Vec<_> = sig
+        .generics
+        .lifetimes()
+        .map(|p| p.lifetime.clone())
+        .collect();
+    let item_in_bounds =
+        method.kind == MethodKind::ServerStreaming && method.open == StreamOpen::Immediate;
+    let in_result = if item_in_bounds { &declared } else { &borrowed };
+    !Lifetimes::of(&method.error_type).mentions(&declared)
+        && !Lifetimes::of(&method.output_type).mentions(in_result)
+}
+
+/// `cfg`, or a `cfg_attr` that can turn into one. Any other `cfg_attr`, such as
+/// `cfg_attr(docsrs, doc(cfg(..)))`, keeps the item.
+fn may_remove(meta: &syn::Meta) -> bool {
+    if !meta.path().is_ident("cfg_attr") {
+        return meta.path().is_ident("cfg");
+    }
+    let syn::Meta::List(list) = meta else {
+        return true;
+    };
+    let added = list.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+        // The condition need not be a `Meta`: it can be `true`.
+        while !input.peek(syn::Token![,]) {
+            input.parse::<proc_macro2::TokenTree>()?;
+        }
+        input.parse::<syn::Token![,]>()?;
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)
+    });
+    added.map_or(true, |attrs| attrs.iter().any(may_remove))
+}
+
+/// The named lifetimes a value borrowed from the provider can have: the
+/// receiver's, and those it outlives. `<'a: 'b, 'b>` declares that `'a` outlives
+/// `'b`, and a parameter of type `&'b &'a str` implies it.
+fn provider_lifetimes(receiver: &syn::Receiver, method: &MethodModel) -> Vec<syn::Lifetime> {
+    let mut found = Lifetimes::default();
+    found.visit_receiver(receiver);
+    let mut borrowed = found.named;
+
+    let mut params = Lifetimes::default();
+    for param in &method.params {
+        params.visit_type(&param.ty);
+    }
+    let mut outlives = params.outlives;
+    for param in method.sig.generics.lifetimes() {
+        let bounds = param.bounds.iter().cloned();
+        outlives.extend(bounds.map(|shorter| (param.lifetime.clone(), shorter)));
+    }
+
+    let mut next = 0;
+    while let Some(lifetime) = borrowed.get(next).cloned() {
+        next += 1;
+        for (_, shorter) in outlives.iter().filter(|(longer, _)| *longer == lifetime) {
+            if !borrowed.contains(shorter) {
+                borrowed.push(shorter.clone());
+            }
+        }
+    }
+    borrowed
+}
+
+/// Whether an argument of type `ty` can be passed on with each of `lifetimes`
+/// shortened to the borrow of the provider. The call reborrows an argument that
+/// is itself a `&'a mut T`; any other has to be covariant in them.
+fn can_pass(ty: &syn::Type, lifetimes: &[syn::Lifetime]) -> bool {
+    match ty {
+        syn::Type::Reference(r) if r.mutability.is_some() => {
+            !Lifetimes::of(&r.elem).names(lifetimes)
+        }
+        _ => can_shrink(ty, lifetimes),
+    }
+}
+
+/// Whether `ty` is known to be covariant in each of `lifetimes`. `&'a str` is;
+/// `&mut Vec<&'a str>` is not. The variance of a type of the author cannot be
+/// seen here, so it counts as not. So does a `&'a mut T` inside another type:
+/// for a trait object `T`, `'a` is also its unwritten bound, which is invariant.
+fn can_shrink(ty: &syn::Type, lifetimes: &[syn::Lifetime]) -> bool {
+    let absent = |ty: &syn::Type| !Lifetimes::of(ty).names(lifetimes);
+    if absent(ty) {
+        return true;
+    }
+    match ty {
+        syn::Type::Reference(r) => r.mutability.is_none() && can_shrink(&r.elem, lifetimes),
+        syn::Type::Slice(t) => can_shrink(&t.elem, lifetimes),
+        syn::Type::Array(t) => can_shrink(&t.elem, lifetimes),
+        syn::Type::Paren(t) => can_shrink(&t.elem, lifetimes),
+        syn::Type::Group(t) => can_shrink(&t.elem, lifetimes),
+        syn::Type::Tuple(t) => t.elems.iter().all(|t| can_shrink(t, lifetimes)),
+        syn::Type::Path(t) if t.qself.is_none() => {
+            let Some(segment) = t.path.segments.last() else {
+                return false;
+            };
+            let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+                return false;
+            };
+            let is_cow = segment.ident == "Cow";
+            let is_container = ["Option", "Vec", "Box", "Arc"]
+                .iter()
+                .any(|name| segment.ident == name);
+            args.args.iter().all(|arg| match arg {
+                syn::GenericArgument::Lifetime(_) => is_cow,
+                // `Cow` is invariant in its type.
+                syn::GenericArgument::Type(t) if is_cow => absent(t),
+                syn::GenericArgument::Type(t) => is_container && can_shrink(t, lifetimes),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The lifetimes in a type.
+#[derive(Default)]
+struct Lifetimes {
+    named: Vec<syn::Lifetime>,
+    /// One is `'_` or left out. In the result of a `&self` method it is the
+    /// receiver's.
+    elided: bool,
+    /// Inside `fn(..)` or `Fn(..)`, where an elided one is that function's own.
+    in_fn: bool,
+    /// `('a, 'b)` for `&'b T` with `'a` in `T`, which is valid only if `'a`
+    /// outlives `'b`.
+    outlives: Vec<(syn::Lifetime, syn::Lifetime)>,
+}
+
+impl Lifetimes {
+    fn of(ty: &syn::Type) -> Self {
+        let mut found = Self::default();
+        found.visit_type(ty);
+        found
+    }
+
+    /// Whether the type has an elided lifetime or one of `lifetimes`.
+    fn mentions(&self, lifetimes: &[syn::Lifetime]) -> bool {
+        self.elided || self.names(lifetimes)
+    }
+
+    fn names(&self, lifetimes: &[syn::Lifetime]) -> bool {
+        self.named.iter().any(|l| lifetimes.contains(l))
+    }
+
+    fn elide(&mut self) {
+        self.elided |= !self.in_fn;
+    }
+
+    fn within_fn(&mut self, visit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.in_fn, true);
+        visit(self);
+        self.in_fn = outer;
+    }
+}
+
+impl<'ast> Visit<'ast> for Lifetimes {
+    fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {
+        if lifetime.ident == "_" {
+            self.elide();
+        } else {
+            self.named.push(lifetime.clone());
+        }
+    }
+
+    fn visit_type_reference(&mut self, reference: &'ast syn::TypeReference) {
+        if reference.lifetime.is_none() {
+            self.elide();
+        }
+        let first = self.named.len();
+        visit::visit_type_reference(self, reference);
+        if let Some(shorter) = &reference.lifetime {
+            let inner = self.named[first..].iter().cloned();
+            self.outlives
+                .extend(inner.map(|longer| (longer, shorter.clone())));
+        }
+    }
+
+    fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
+        // `Cow<str>`: the one common type known to hide a lifetime.
+        if segment.ident == "Cow"
+            && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+            && !matches!(args.args.first(), Some(syn::GenericArgument::Lifetime(_)))
+        {
+            self.elide();
+        }
+        visit::visit_path_segment(self, segment);
+    }
+
+    fn visit_type_fn_ptr(&mut self, function: &'ast syn::TypeFnPtr) {
+        self.within_fn(|v| visit::visit_type_fn_ptr(v, function));
+    }
+
+    fn visit_parenthesized_generic_arguments(
+        &mut self,
+        function: &'ast syn::ParenthesizedGenericArguments,
+    ) {
+        self.within_fn(|v| visit::visit_parenthesized_generic_arguments(v, function));
+    }
 }
 
 /// `&self` or `&'a self`, and not `&mut self` or `self: Type`.
@@ -563,6 +782,34 @@ mod lazy_client_tests {
             "trait FooApi: Send + Sync { async fn a(&mut self) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { async fn a(&self) -> Result<(), E> where Self: Sized; }",
             "trait FooApi: Send + Sync { #[cfg(unix)] async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { #[cfg_attr(x, cfg(y))] fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { #[cfg_attr(x, cfg_attr(y, cfg(z)))] fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a(&self, #[cfg(x)] n: u8) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&self, s: &'a str) -> Result<(), E<'a>>; }",
+            "trait FooApi: Send + Sync { fn a(&self) -> Result<(), Box<dyn Error + '_>>; }",
+            "trait FooApi: Send + Sync { fn a(&self) -> Result<Vec<&str>, E>; }",
+            "trait FooApi: Send + Sync { fn a(&self) -> Result<Cow<str>, E>; }",
+            "trait FooApi: Send + Sync { async fn a<'a>(&'a self) -> Result<T<'a>, E>; }",
+            "trait FooApi: Send + Sync { fn a<'a: 'b, 'b: 'c, 'c>(&'a self) -> Result<&'c str, E>; }",
+            "trait FooApi: Send + Sync { fn a(&'static self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { #[streaming] fn a<'a>(&self, s: &'a str) -> Result<&'a str, E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: &mut Vec<&'a str>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a<'a>(&'a self, o: &mut Vec<&'a str>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: &Cell<&'a str>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: &mut dyn FnMut(&'a str)) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, f: fn(&'a str)) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, r: Req<'a>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, c: Cow<'a, [&'a str]>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a: 'b, 'b>(&'a self, o: &mut Vec<&'b str>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a, 'b>(&'a self, k: &'b &'a str) -> Result<&'b str, E>; }",
+            "trait FooApi: Send + Sync { async fn a<'a, 'b>(&'a self, k: &'b &'a str) -> Result<&'b str, E>; }",
+            "trait FooApi: Send + Sync { fn a<'a, 'b: 'c, 'c>(&'a self, k: &'b [&'a str]) -> Result<&'c str, E>; }",
+            "trait FooApi: Send + Sync { fn a<'a, 'b>(&'a self, k: &'b &'a str, o: &mut Vec<&'b str>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, k: &'static &'a str) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: Option<&'a mut dyn W>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: (&'a mut dyn W, u8)) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a, 'b>(&'a self, o: &'b [&'a mut dyn W]) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a<'a>(&'a self, o: Option<&'a mut (dyn W + Send)>) -> Result<(), E>; }",
         ] {
             let out = expand(item);
             assert!(!out.contains("LazyClient"), "{item}: {out}");
@@ -571,6 +818,22 @@ mod lazy_client_tests {
         for item in [
             "trait FooApi: Send + Sync + 'static { async fn a(&self) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { async fn a<'a>(&'a self, s: &'a str) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&self, s: &'a str) -> Result<&'a str, E>; }",
+            "trait FooApi: Send + Sync { fn a<'a: 'b, 'b>(&'b self, s: &'a str) -> Result<&'a str, E>; }",
+            "trait FooApi: Send + Sync { fn a(&self) -> Result<Cow<'static, str>, E<'static>>; }",
+            "trait FooApi: Send + Sync { fn a(&self) -> Result<Box<dyn Fn(&str) -> &str>, E>; }",
+            "trait FooApi: Send + Sync { fn a(&self) -> Result<for<'x> fn(&'x str) -> &'x str, E>; }",
+            "trait FooApi: Send + Sync { #[streaming(open = fallible)] async fn a<'a>(&self, s: &'a str) -> Result<&'a str, E>; }",
+            "trait FooApi: Send + Sync { #[cfg_attr(docsrs, doc(cfg(feature = \"x\")))] fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { #[cfg_attr(true, doc = \"x\", must_use)] fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: &'a mut Vec<String>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, o: &'a mut dyn W) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&self, o: Option<&'a mut dyn W>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { async fn a<'a>(&'a self, k: &[&'a str], n: Option<(&'a str, u8)>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&'a self, c: Cow<'a, str>, v: std::vec::Vec<Box<&'a str>>) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync { fn a<'a, 'b>(&'b self, k: &'b &'a str) -> Result<&'a str, E>; }",
+            "trait FooApi: Send + Sync { fn a<'a>(&self, o: &mut Vec<&'a str>, r: Req<'a>) -> Result<&'a str, E>; }",
+            "trait FooApi: Send + Sync { async fn a<'s, 'a>(&'s self, o: &mut Vec<&'a str>) -> Result<&'a str, E>; }",
         ] {
             assert!(expand(item).contains("LazyClient"), "{item}");
         }

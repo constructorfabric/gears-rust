@@ -778,7 +778,11 @@ call. `bind()` returns an error that names the reason in these cases:
   A generic gear type submits no registration;
 - the contract has no lazy client. It needs `#[contract]`, no supertraits
   other than `Send`, `Sync` and `'static`, `&self` methods without `where` or
-  `cfg`, and error types that implement `From<CanonicalError>`;
+  `cfg`, results that do not borrow from the provider, parameters that do not fix
+  its lifetime, and error types that name no lifetime of the method and implement
+  `From<CanonicalError>`. A contract without a lazy client still compiles and
+  keeps `get()`. Its lifetimes have to be visible, `Name<'_>` and not `Name`. See
+  `LazyContract` for the exact rules;
 - the call uses the process-wide hub, or comes before planning or after shutdown.
 
 #### Owner and peers

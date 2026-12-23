@@ -400,8 +400,9 @@ impl BindingPlan {
             Refusal::NoLazyClient => format!(
                 "gear '{owner}' cannot bind `{name}`: the contract has no lazy client. It needs \
                  `#[toolkit::contract]`, only `Send`, `Sync` and `'static` supertraits, `&self` \
-                 methods without `where` or `cfg`, and error types that implement \
-                 `From<CanonicalError>`"
+                 methods without `where` or `cfg`, results that do not borrow from the provider, \
+                 parameters that do not fix its lifetime, and error types that name no lifetime \
+                 of the method and implement `From<CanonicalError>`"
             ),
             Refusal::Undeclared => format!(
                 "gear '{owner}' cannot bind `{name}`: gear '{dep}' runs in this process but its \

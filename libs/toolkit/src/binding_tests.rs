@@ -878,12 +878,19 @@ async fn a_nested_deadline_only_shortens_the_outer_one() {
 /// Has no `LazyContract`.
 trait PlainApi: Send + Sync {}
 
+/// A contract whose result borrows from the provider cannot be forwarded.
+#[toolkit_contract::contract(gear = "billing", version = "v1")]
+trait BorrowingApi: Send + Sync {
+    fn name(&self) -> Result<&str, CanonicalError>;
+}
+
 #[test]
 fn the_probe_finds_an_installer_only_for_a_lazy_contract() {
     #[allow(unused_imports)]
     use ProbeFallback as _;
     assert!(Probe::<dyn BillingApi>::INSTALL.is_some());
     assert!(Probe::<dyn PlainApi>::INSTALL.is_none());
+    assert!(Probe::<dyn BorrowingApi>::INSTALL.is_none());
 }
 
 struct BillingGear;

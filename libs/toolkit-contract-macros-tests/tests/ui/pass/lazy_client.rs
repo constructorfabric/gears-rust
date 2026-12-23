@@ -5,7 +5,8 @@
 //! A contract the client cannot forward, or whose errors do not convert, must
 //! still compile.
 
-use std::fmt::Debug;
+use std::borrow::Cow;
+use std::fmt::{Debug, Write};
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,8 @@ impl From<Missing> for DemoError {
 
 type Numbers = Pin<Box<dyn Stream<Item = Result<u64, DemoError>> + Send + 'static>>;
 
+pub struct Text<'a>(&'a str);
+
 #[contract(gear = "demo", version = "v1")]
 pub trait DemoApi: Send + Sync {
     async fn double(&self, n: u64) -> Result<u64, DemoError>;
@@ -40,6 +43,26 @@ pub trait DemoApi: Send + Sync {
     fn ticks(&self, n: u64) -> Result<u64, DemoError>;
     #[streaming(open = fallible)]
     async fn opened(&self, n: u64) -> Result<u64, DemoError>;
+    /// Borrows from an argument, not from the provider.
+    fn head<'a>(&self, text: &'a str) -> Result<&'a str, DemoError>;
+    async fn tail<'s, 'a>(&'s self, text: &'a str) -> Result<&'a str, DemoError>;
+    /// Shares the provider's lifetime, which the client can shorten.
+    fn total<'a>(&'a self, words: &[&'a str], last: Option<&'a str>) -> Result<usize, DemoError>;
+    async fn copy<'a>(&'a self, text: Cow<'a, str>, to: &'a mut String) -> Result<(), DemoError>;
+    fn print<'a>(&'a self, to: &'a mut dyn Write) -> Result<(), DemoError>;
+    async fn print_later<'a>(&'a self, to: &'a mut (dyn Write + Send)) -> Result<(), DemoError>;
+    /// Not tied to the provider, so the lifetime may be fixed.
+    fn print_some<'a>(&self, to: Option<&'a mut dyn Write>) -> Result<(), DemoError>;
+    fn split<'a>(&self, text: &'a str, to: &mut Vec<&'a str>) -> Result<(), DemoError>;
+    async fn keep<'s, 'a>(&'s self, text: Text<'a>, to: &Mutex<Text<'a>>) -> Result<(), DemoError>;
+    fn inner<'s, 'a>(&'s self, text: &'s &'a str) -> Result<&'a str, DemoError>;
+    fn label(&self) -> Result<&'static str, DemoError>;
+    /// The argument's lifetime is elided inside the function type.
+    fn measure(&self) -> Result<fn(&str) -> usize, DemoError>;
+    /// `cfg_attr` that adds anything but a `cfg` keeps the method.
+    #[cfg_attr(all(), doc = "Always here.", allow(clippy::unused_async))]
+    #[cfg_attr(any(), doc(cfg(feature = "demo")))]
+    async fn documented(&self, #[cfg_attr(all(), allow(unused))] n: u64) -> Result<u64, DemoError>;
 }
 
 /// One item.
@@ -74,6 +97,49 @@ impl DemoApi for Provider {
     }
     async fn opened(&self, n: u64) -> Result<Numbers, DemoError> {
         Ok(Box::pin(Once(Some(Ok(n)))))
+    }
+    fn head<'a>(&self, text: &'a str) -> Result<&'a str, DemoError> {
+        Ok(&text[..1])
+    }
+    async fn tail<'s, 'a>(&'s self, text: &'a str) -> Result<&'a str, DemoError> {
+        Ok(&text[1..])
+    }
+    fn total<'a>(&'a self, words: &[&'a str], last: Option<&'a str>) -> Result<usize, DemoError> {
+        Ok(words.iter().copied().chain(last).map(str::len).sum())
+    }
+    async fn copy<'a>(&'a self, text: Cow<'a, str>, to: &'a mut String) -> Result<(), DemoError> {
+        to.push_str(&text);
+        Ok(())
+    }
+    fn print<'a>(&'a self, to: &'a mut dyn Write) -> Result<(), DemoError> {
+        to.write_str("now ").map_err(|_| DemoError("write"))
+    }
+    async fn print_later<'a>(&'a self, to: &'a mut (dyn Write + Send)) -> Result<(), DemoError> {
+        to.write_str("later ").map_err(|_| DemoError("write"))
+    }
+    fn print_some<'a>(&self, to: Option<&'a mut dyn Write>) -> Result<(), DemoError> {
+        to.map_or(Ok(()), |to| to.write_str("some"))
+            .map_err(|_| DemoError("write"))
+    }
+    fn split<'a>(&self, text: &'a str, to: &mut Vec<&'a str>) -> Result<(), DemoError> {
+        to.extend(text.split(' '));
+        Ok(())
+    }
+    async fn keep<'s, 'a>(&'s self, text: Text<'a>, to: &Mutex<Text<'a>>) -> Result<(), DemoError> {
+        *to.lock().unwrap() = text;
+        Ok(())
+    }
+    fn inner<'s, 'a>(&'s self, text: &'s &'a str) -> Result<&'a str, DemoError> {
+        Ok(*text)
+    }
+    fn label(&self) -> Result<&'static str, DemoError> {
+        Ok("label")
+    }
+    fn measure(&self) -> Result<fn(&str) -> usize, DemoError> {
+        Ok(str::len)
+    }
+    async fn documented(&self, n: u64) -> Result<u64, DemoError> {
+        Ok(n)
     }
 }
 
@@ -146,4 +212,26 @@ fn main() {
     assert_eq!(DemoApi::clone(&*client), Ok(2));
     assert_eq!(first(client.ticks(3)), Some(Ok(3)));
     assert_eq!(ready(client.opened(3)).ok().and_then(first), Some(Ok(3)));
+    let text = String::from("abc");
+    assert_eq!(client.head(&text), Ok("a"));
+    assert_eq!(ready(client.tail(&text)), Ok("bc"));
+    assert_eq!(client.total(&["a", &text], Some("bc")), Ok(6));
+    let mut copy = String::new();
+    assert_eq!(ready(client.copy(Cow::Borrowed(&text), &mut copy)), Ok(()));
+    assert_eq!(copy, "abc");
+    let mut printed = String::new();
+    assert_eq!(client.print(&mut printed), Ok(()));
+    assert_eq!(ready(client.print_later(&mut printed)), Ok(()));
+    assert_eq!(client.print_some(Some(&mut printed)), Ok(()));
+    assert_eq!(printed, "now later some");
+    let mut words = Vec::new();
+    assert_eq!(client.split(&text, &mut words), Ok(()));
+    assert_eq!(words, ["abc"]);
+    let kept = Mutex::new(Text(""));
+    assert_eq!(ready(client.keep(Text(&text), &kept)), Ok(()));
+    assert_eq!(kept.into_inner().unwrap().0, "abc");
+    assert_eq!(client.inner(&text.as_str()), Ok("abc"));
+    assert_eq!(client.label(), Ok("label"));
+    assert_eq!(client.measure().map(|measure| measure("abc")), Ok(3));
+    assert_eq!(ready(client.documented(5)), Ok(5));
 }
