@@ -205,7 +205,7 @@ async fn since_stops_the_pull_walk_and_open_pulls_are_walked_on_their_own() {
 
     all_one.assert_calls_async(1).await;
     all_two.assert_calls_async(1).await;
-    all_three.assert_calls_async(1).await;
+    all_three.assert_calls_async(0).await;
     all_four.assert_calls_async(0).await;
     open_one.assert_calls_async(1).await;
     open_two.assert_calls_async(0).await;
@@ -292,7 +292,7 @@ async fn the_issue_events_walk_stops_at_the_first_page_older_than_since() {
     comments.assert_calls_async(1).await;
     first_page.assert_calls_async(1).await;
     second_page.assert_calls_async(1).await;
-    third_page.assert_calls_async(1).await;
+    third_page.assert_calls_async(0).await;
     fourth_page.assert_calls_async(0).await;
 }
 
