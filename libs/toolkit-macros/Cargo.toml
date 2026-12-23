@@ -24,4 +24,4 @@ proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }
 heck = { workspace = true }
-strsim = { workspace = true }
+toolkit-macro-model = { workspace = true }

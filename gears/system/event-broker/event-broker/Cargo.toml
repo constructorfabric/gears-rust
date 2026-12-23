@@ -191,6 +191,10 @@ tracing-test = { workspace = true }
 # tests reach the harness, matching the `http`/`tower` pattern above.
 cluster-sdk = { workspace = true, features = ["test-util"] }
 standalone-cluster-plugin = { workspace = true }
+# `tests/macro_model_parity.rs`: reads `src/module.rs` as a source tool does and
+# compares the result with this build's consumer registrations (ADR toolkit/0006).
+toolkit-macro-model = { workspace = true }
+syn = { workspace = true }
 # `src/infra/storage/migrations/migrations_tests.rs`: a temp-file SQLite DB the
 # migration DDL is recorded against.
 tempfile = { workspace = true }

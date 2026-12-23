@@ -2655,6 +2655,7 @@ dependencies = [
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-http-proxy",
+ "cf-gears-toolkit-macro-model",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
@@ -2678,6 +2679,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "syn 3.0.10",
  "tempfile",
  "testcontainers",
  "testcontainers-modules",
@@ -5010,6 +5012,7 @@ dependencies = [
 name = "cf-gears-toolkit-contract-macros"
 version = "0.3.0"
 dependencies = [
+ "cf-gears-toolkit-macro-model",
  "heck 0.5.0",
  "proc-macro-crate",
  "proc-macro2",
@@ -5336,13 +5339,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "cf-gears-toolkit-macros"
-version = "0.8.0"
+name = "cf-gears-toolkit-macro-model"
+version = "0.1.0"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
  "quote",
  "strsim",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "cf-gears-toolkit-macros"
+version = "0.8.0"
+dependencies = [
+ "cf-gears-toolkit-macro-model",
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
  "syn 3.0.10",
 ]
 
