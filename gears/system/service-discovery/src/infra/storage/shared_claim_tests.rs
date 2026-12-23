@@ -92,8 +92,15 @@ async fn concurrent_publishers_share_the_service_across_replicas() {
     }
 
     // Sharing is limited to the listed gears, and no retry can succeed.
-    let denied = conflict_of(register(&a, "other", Uuid::new_v4()).await);
-    assert!(!denied.recoverable, "{denied:?}");
+    let denied = register(&a, "other", Uuid::new_v4()).await.unwrap_err();
+    let DirectoryBackendError::NotPublisher(denied) = denied else {
+        panic!("expected a publisher refusal, got {denied}");
+    };
+    assert_eq!(
+        (denied.service_name.as_str(), denied.gear.as_str()),
+        (SERVICE, "other")
+    );
+    assert_eq!(denied.publishers, [BANK, ECB]);
 
     // Every other service keeps one owner.
     let ordinary = |gear: &str| {
@@ -259,6 +266,68 @@ async fn an_exclusive_takeover_fences_an_unfinished_publisher() {
     assert_eq!(lost.owner, "other");
     assert_eq!(visible(&without).await, gears(&["other"]));
     assert_eq!(visible(&scoped(plugin.cache())).await, gears(&[]));
+    plugin.stop().await;
+}
+
+/// The exclusive owner updates its record through a replica without the policy
+/// while another replica shares the claim. The refusal must say why the owner
+/// lost the name instead of blaming an unknown gear.
+#[tokio::test]
+async fn an_exclusive_update_overtaken_by_sharing_names_the_shared_claim() {
+    let plugin = start_cache();
+    let (with_policy, without) = (scoped(plugin.cache()), plain(plugin.cache()));
+    let id = Uuid::new_v4();
+    register(&without, ECB, id)
+        .await
+        .expect("register the exclusive owner");
+
+    let gate = MutationGate::any_value(CacheDirectoryBackend::instance_key(ECB, id));
+    let mut delayed = CountingCache::new(plugin.cache());
+    delayed.gate = Some(Arc::clone(&gate));
+    let updating = plain(Arc::new(delayed));
+    let update = tokio::spawn(async move { register(&updating, ECB, id).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the update reaches its metadata write");
+    register(&with_policy, BANK, Uuid::new_v4())
+        .await
+        .expect("a publisher shares the claim");
+    gate.resume.notify_one();
+
+    let lost = conflict_of(update.await.expect("join the update"));
+    assert_eq!(lost.owner, SHARED_CLAIM_HOLDER);
+    assert!(lost.recoverable, "the claim can become exclusive again");
+    plugin.stop().await;
+}
+
+/// The same, when the claim is shared before the record is written.
+#[tokio::test]
+async fn a_reservation_superseded_by_sharing_names_the_shared_claim() {
+    let plugin = start_cache();
+    let (with_policy, without) = (scoped(plugin.cache()), plain(plugin.cache()));
+    let id = Uuid::new_v4();
+    register(&with_policy, ECB, id)
+        .await
+        .expect("register a publisher");
+    let (stored, ..) = without
+        .load_instance(ECB, id)
+        .await
+        .expect("read the record")
+        .expect("the record exists");
+    let mut superseded = vec![ClaimReservation {
+        key: CacheDirectoryBackend::claim_key(SERVICE),
+        owner: ECB.to_owned(),
+        pending_version: 1,
+        previous_value: Vec::new(),
+    }];
+    let error = without
+        .reserve_instance_claims(&stored, &mut superseded, GRACE)
+        .await
+        .unwrap_err();
+    let DirectoryBackendError::Conflict(lost) = error else {
+        panic!("expected an ownership conflict, got {error}");
+    };
+    assert_eq!(lost.owner, SHARED_CLAIM_HOLDER);
     plugin.stop().await;
 }
 

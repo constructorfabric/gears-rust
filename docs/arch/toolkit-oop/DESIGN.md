@@ -1075,6 +1075,7 @@ Key design decisions:
 pair differs from every excluded pair. A different host or a different port is enough. The response then sets
 `exclusions_applied = 3`. `route_valid_for_ms = 2` is unchanged. For an endpoint returned without the acknowledgement,
 the client returns `DirectoryExclusionsUnsupported`, so a response from an older server cannot authorize a replay.
+`NOT_FOUND` means that no such instance exists. If the replica cannot evaluate the lookup, it answers `UNAVAILABLE`.
 Selection stays within the requested gear or service and does not change service ownership or label lookups. See the
 [SDK contract](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
 
@@ -1970,7 +1971,9 @@ snapshot `list_all_instances()` still omits labels.
   every match across gears in one request, including state and endpoints.
   An empty selector is an invalid argument. The Directory scans its records,
   so one network call does not imply constant lookup cost. Records whose
-  reserved labels the policy does not allow are left out.
+  reserved labels the policy does not allow are left out. While the Directory
+  cannot trust its clock it answers `UNAVAILABLE` (`DirectoryUnavailable` in the
+  SDK), not an empty list. An older client treats that code as a failed lookup.
 - **Wire format.** `ListInstancesRequest.all_gears` (field 3) requires an
   empty gear name and a nonempty valid `match_labels`. Without it a gear
   name is required, as before. `InstanceInfo.grpc_services` (field 11)
@@ -1990,7 +1993,9 @@ snapshot `list_all_instances()` still omits labels.
   [service-discovery configuration](../../../gears/system/service-discovery/README.md#scoped_contracts)
   lists the gears that may publish each contract, and their scopes. Labels
   alone grant nothing: a claim outside this list is `PERMISSION_DENIED`, and
-  the default list is empty. A registration over the network that claims a
+  the default list is empty. A gear outside the list that advertises the scoped
+  gRPC service gets the same answer. If such a gear is compiled into the
+  process, startup fails. A registration over the network that claims a
   scope or advertises a scoped service needs an authenticated platform
   identity, even on a listener that does not enforce authentication.
 - **Selection.** `ScopedContract::resolve` keeps `Ready` or `Healthy`

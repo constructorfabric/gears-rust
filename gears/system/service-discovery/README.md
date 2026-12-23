@@ -281,16 +281,33 @@ gears:
   `UNAUTHENTICATED` and keeps retrying, because a rotated token can become
   valid again.
 - A `grpc_service_owners` entry or a compiled-in provider still restricts the
-  service to that one gear. An entry that names a gear outside `publishers` fails
-  at startup.
+  service to that one gear. If that gear is not in `publishers`, startup fails,
+  because no gear could publish the service.
 - Two serving instances with the same scope leave no single target, and the lookup
   fails. This includes two replicas of one provider that register separately,
   and the old and new pod of a rolling update while both are serving. Run one
   replica per scope and replace it with the `Recreate` strategy, or drain the
   old instance before the new one reports serving.
-- A refused claim is logged with `reason = "scoped_claim_denied"`, the contract
-  key and the encoded scope. The encoded scope is the UUIDv5 described in the
-  design, so compare it with `ScopedContract::labels` for the configured string.
+- A refusal is `PERMISSION_DENIED` and is logged with
+  `reason = "scoped_claim_denied"`. For a claim, `detail` has the contract key and
+  the encoded scope. The encoded scope is the UUIDv5 described in the design, so
+  compare it with `ScopedContract::labels` for the configured string. For a gear
+  that advertises `grpc_service` without being a publisher, `detail` has the
+  service, the gear and the configured publishers. `grpc_service_name_conflict`
+  means that another gear owns the name.
+- A replica without this setting refuses a service that other replicas share
+  while another gear has a stored registration that advertises it. It logs
+  `grpc_service_name_conflict` with that gear as the owner. Otherwise it takes
+  the service exclusively for the registering gear, and publishers on other
+  replicas can then be refused. The owner is
+  `several gears (shared under scoped_contracts)` only when another replica
+  starts sharing the service during the registration.
+- A lookup leaves out a stored instance whose claim the policy does not allow, and
+  logs the gear, instance ID and reason at `debug` level.
+- A lookup by scope fails with `UNAVAILABLE` while the directory cannot trust its
+  clock. It does not report that the scope has no provider. With the `k8s` store,
+  a clock step makes the replica distrust its clock until it restarts: restore
+  clock synchronization, then restart the replica.
 - Give every replica that shares storage the same value, and set it before the
   publishers start. A publisher whose first registration is refused as
   unauthorized stops registering until it restarts. If it already holds a lease
@@ -333,7 +350,10 @@ Upgrade directory replicas and callers together. See the
 `ResolveRestService` and `ResolveGrpcService` accept `exclude_uris`, the
 endpoints a caller saw fail. A request with exclusions returns only a serving
 instance at another address and sets `exclusions_applied`. It returns
-`NOT_FOUND` when there is none, without the fallback described above. More than
+`NOT_FOUND` when there is none, without the fallback described above. It returns
+`UNAVAILABLE` when it cannot tell, because the directory clock is not trusted or
+the alternatives kept changing during the lookup. Only the second case is logged
+as a warning. More than
 16 URIs or a malformed URI is `INVALID_ARGUMENT`. Exclusions apply to that
 request only. They change neither the registry nor the ordinary rotation.
 

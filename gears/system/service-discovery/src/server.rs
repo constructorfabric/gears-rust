@@ -12,13 +12,14 @@ use cf_system_sdks::directory::labels::is_valid_label_segment;
 use cf_system_sdks::directory::{
     DeregisterInstanceRequest, DirectoryClient, DirectoryExclusionsUnsupported,
     DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
-    DirectoryScopeRequired, DirectoryService, DirectoryServiceNameConflict, DirectoryUnsupported,
-    EndpointExclusions, GrpcServiceEndpoint, HeartbeatRequest, InstanceInfo, InstanceState,
-    LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse, ListInstancesRequest,
-    ListInstancesResponse, ProtoInstanceState, ProtoRegistrationLease, ProtoReportedState,
-    RegisterInstanceInfo, RegisterInstanceRequest, RegisterInstanceResponse, RegistrationLease,
-    ReportedState, ResolveGrpcServiceRequest, ResolveGrpcServiceResponse,
-    ResolveRestServiceRequest, ResolveRestServiceResponse, ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryScopeRequired, DirectoryService, DirectoryServiceNameConflict, DirectoryUnavailable,
+    DirectoryUnsupported, EndpointExclusions, GrpcServiceEndpoint, HeartbeatRequest, InstanceInfo,
+    InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
+    ListInstancesRequest, ListInstancesResponse, MAX_ENDPOINT_URI_LEN, ProtoInstanceState,
+    ProtoRegistrationLease, ProtoReportedState, RegisterInstanceInfo, RegisterInstanceRequest,
+    RegisterInstanceResponse, RegistrationLease, ReportedState, ResolveGrpcServiceRequest,
+    ResolveGrpcServiceResponse, ResolveRestServiceRequest, ResolveRestServiceResponse,
+    ServiceEndpoint, ServiceInstanceInfo,
 };
 use std::collections::BTreeMap;
 use toolkit::runtime::ScopedContractPolicy;
@@ -47,6 +48,9 @@ fn lookup_status(err: &anyhow::Error) -> Status {
         Status::failed_precondition("this gRPC service requires a contract and scope")
     } else if err.is::<DirectoryUnsupported>() || err.is::<DirectoryExclusionsUnsupported>() {
         Status::unimplemented(err.to_string())
+    } else if err.is::<DirectoryUnavailable>() {
+        // Older clients keep this code as an ordinary lookup failure and retry.
+        Status::unavailable(err.to_string())
     } else {
         Status::internal(err.to_string())
     }
@@ -211,8 +215,9 @@ impl DirectoryServiceImpl {
     /// name and owning gear are logged server-side, never reflected back) whose
     /// code follows the conflict's `recoverable` flag — `failed_precondition` if
     /// it can clear, `permission_denied` if pinned (see that type). A scoped
-    /// claim the gear may not make is `permission_denied` too. Every other
-    /// store error falls through to [`lookup_status`].
+    /// claim or scoped gRPC service the gear may not publish is
+    /// `permission_denied` too, and is logged with the refused contract or
+    /// service. Every other store error falls through to [`lookup_status`].
     fn register_status(gear_name: &str, err: &anyhow::Error) -> Status {
         if let Some(conflict) = err.downcast_ref::<DirectoryServiceNameConflict>() {
             tracing::warn!(
@@ -235,7 +240,7 @@ impl DirectoryServiceImpl {
                 gear_name,
                 reason = "scoped_claim_denied",
                 detail = %denied.message,
-                "registration denied: scoped contract claim is not authorized"
+                "registration denied: the gear may not publish this scoped contract"
             );
             return Status::permission_denied(
                 "this gear is not authorized for the scoped contract in this registration",
@@ -648,11 +653,6 @@ fn domain_state_to_proto(state: InstanceState) -> ProtoInstanceState {
         InstanceState::Unknown => ProtoInstanceState::Unspecified,
     }
 }
-
-/// Upper bound on a single registrant-supplied endpoint URI. Endpoint URIs are
-/// echoed verbatim to every `resolve_*` / `list_*` consumer, so they are
-/// bounded and screened for control characters at the trust boundary.
-const MAX_ENDPOINT_URI_LEN: usize = 2048;
 
 /// Schemes accepted for a registered endpoint URI.
 ///
@@ -1258,6 +1258,33 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unqualified.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// A gear outside the publisher list is told and logged the same way
+    /// whether it claims a scope or only advertises the scoped service.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn an_unlisted_publisher_of_a_scoped_service_is_a_denied_scoped_claim() {
+        let svc = scoped_service();
+        let request = RegisterInstanceRequest {
+            grpc_services: vec![GrpcServiceEndpoint {
+                service_name: SCOPED_SERVICE.to_owned(),
+                endpoint_uri: "http://bank:9000".to_owned(),
+            }],
+            ..register_req("bank")
+        };
+        let denied = svc
+            .register_instance(with_identity(Request::new(request), sa_identity("bank")))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            denied.message(),
+            "this gear is not authorized for the scoped contract in this registration"
+        );
+        assert!(logs_contain("scoped_claim_denied"));
+        assert!(logs_contain(SCOPED_SERVICE) && logs_contain("configured publishers: ecb"));
+        assert!(!logs_contain("grpc_service_name_conflict"));
     }
 
     #[tokio::test]

@@ -324,10 +324,11 @@ async fn removes_and_replaces_one_provider(ecb: &Provider, ledger: &DirectoryGrp
         scope(ECB_SCOPE).resolve(ledger, GRPC).await.err()
     })
     .await;
-    assert_eq!(
-        ambiguous.downcast_ref::<DirectoryAmbiguousTarget>(),
-        Some(&DirectoryAmbiguousTarget { eligible: 2 })
-    );
+    let ambiguous = ambiguous
+        .downcast_ref::<DirectoryAmbiguousTarget>()
+        .unwrap();
+    assert_eq!(ambiguous.targets.len(), 2);
+    assert!(ambiguous.targets.iter().all(|target| target.gear == ECB));
     resolves_to(ledger, BANK_SCOPE, BANK, "bank").await;
 }
 

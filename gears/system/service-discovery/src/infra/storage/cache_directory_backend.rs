@@ -725,6 +725,7 @@ impl CacheDirectoryBackend {
     }
 
     /// The one gear that owns `service`, if its claim is settled and exclusive.
+    #[cfg(test)]
     async fn claim_owner(&self, service: &str) -> Result<Option<String>, DirectoryBackendError> {
         Ok(match self.observe_claim(service).await?.1 {
             ClaimOwner::Gear(owner) => Some(owner),
@@ -807,13 +808,7 @@ impl CacheDirectoryBackend {
         gear: &str,
         grace: Duration,
     ) -> Result<(), DirectoryBackendError> {
-        if !self.scoped.allows_service(service, gear) {
-            return Err(DirectoryBackendError::Conflict(GrpcServiceNameConflict {
-                service_name: service.to_owned(),
-                owner: self.scoped.service_publishers(service).join(", "),
-                recoverable: false,
-            }));
-        }
+        self.scoped.check_service(service, gear)?;
         let key = Self::claim_key(service);
         let value = Self::encode(&StoredClaim::shared())?;
         for _ in 0..MAX_CAS_RETRIES {
@@ -1060,6 +1055,9 @@ impl CacheDirectoryBackend {
             };
             match Self::decode::<StoredClaim>(&entry.value)? {
                 claim if self.admits(&claim.settled_owner(), service, gear) => {}
+                claim if claim.is_shared() => {
+                    return Err(conflict(service, SHARED_CLAIM_HOLDER.to_owned()));
+                }
                 StoredClaim::Stable { owner } | StoredClaim::Pending { owner, .. } => {
                     let owner = if owner.is_empty() {
                         "unknown".to_owned()
@@ -1619,12 +1617,12 @@ impl CacheDirectoryBackend {
                 .claim_matches_registration(service, &stored.gear)
                 .await?
             {
-                return Err(conflict(
-                    service,
-                    self.claim_owner(service)
-                        .await?
-                        .unwrap_or_else(|| "unknown".to_owned()),
-                ));
+                let holder = match self.observe_claim(service).await?.1 {
+                    ClaimOwner::Gear(owner) => owner,
+                    ClaimOwner::Shared => SHARED_CLAIM_HOLDER.to_owned(),
+                    ClaimOwner::Unclaimed => "unknown".to_owned(),
+                };
+                return Err(conflict(service, holder));
             }
         }
         Ok(())
@@ -3141,6 +3139,10 @@ fn from_millis(millis: u64) -> Result<SystemTime, DirectoryBackendError> {
         .checked_add(Duration::from_millis(millis))
         .ok_or_else(|| unavailable(anyhow::anyhow!("stored lease deadline overflow")))
 }
+
+/// Names the holder of a shared claim in a conflict. The claim does not record
+/// its publishers, and this replica has no policy that lists them.
+const SHARED_CLAIM_HOLDER: &str = "several gears (shared under scoped_contracts)";
 
 fn conflict(service: &str, owner: String) -> DirectoryBackendError {
     DirectoryBackendError::Conflict(GrpcServiceNameConflict {

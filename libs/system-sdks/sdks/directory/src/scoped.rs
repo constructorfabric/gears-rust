@@ -100,19 +100,32 @@ pub struct ScopedTarget {
 }
 
 /// Sentinel error: a scoped lookup did not identify a single serving target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DirectoryAmbiguousTarget {
-    /// Number of eligible targets.
-    pub eligible: usize,
+    /// The versioned contract key.
+    pub contract: String,
+    /// The [encoded](encode_scope) scope.
+    pub scope: String,
+    /// The eligible targets. An instance with several endpoints for the
+    /// requested service appears once per endpoint.
+    pub targets: Vec<ScopedTarget>,
 }
 
 impl std::fmt::Display for DirectoryAmbiguousTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "directory: {} serving targets match one contract and scope",
-            self.eligible
-        )
+            "directory: {} serving targets match contract '{}' and encoded scope '{}':",
+            self.targets.len(),
+            self.contract,
+            self.scope
+        )?;
+        for (index, target) in self.targets.iter().enumerate() {
+            let separator = if index == 0 { "" } else { "," };
+            write!(f, "{separator} {}/{}", target.gear, target.instance_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -134,11 +147,16 @@ impl ScopedContract {
     /// key that is not a valid, nonempty label value.
     pub fn new(contract: impl Into<String>, scope: &str) -> Result<Self, DirectoryInvalidArgument> {
         let contract = contract.into();
-        if contract.is_empty() || validate_label_pair(SCOPED_CONTRACT_LABEL, &contract).is_err() {
+        if contract.is_empty() {
             return Err(DirectoryInvalidArgument::new(
-                "a scoped contract key must be a nonempty label value",
+                "a scoped contract key must not be empty",
             ));
         }
+        validate_label_pair(SCOPED_CONTRACT_LABEL, &contract).map_err(|error| {
+            DirectoryInvalidArgument::new(format!(
+                "a scoped contract key must be a valid label value: {error}"
+            ))
+        })?;
         if scope.is_empty() {
             return Err(DirectoryInvalidArgument::new("a scope must not be empty"));
         }
@@ -193,9 +211,14 @@ impl ScopedContract {
     ) -> Result<ScopedTarget> {
         let selector = self.selector();
         let now = Instant::now();
+        let mut matching = 0_usize;
         let mut eligible: Vec<ScopedTarget> = Vec::new();
         for instance in instances {
-            if !instance.state.is_serving() || !selector.matches(&instance.labels) {
+            if !selector.matches(&instance.labels) {
+                continue;
+            }
+            matching += 1;
+            if !instance.state.is_serving() {
                 continue;
             }
             let endpoints: Vec<ServiceEndpoint> = match transport {
@@ -224,14 +247,35 @@ impl ScopedContract {
             );
         }
         match eligible.len() {
-            0 => Err(DirectoryNotFound::new(format!(
-                "serving target of contract {} in the requested scope",
-                self.contract
-            ))
-            .into()),
+            0 => Err(self.no_target(transport, matching).into()),
             1 => Ok(eligible.swap_remove(0)),
-            eligible => Err(DirectoryAmbiguousTarget { eligible }.into()),
+            _ => Err(DirectoryAmbiguousTarget {
+                contract: self.contract.clone(),
+                scope: self.scope.clone(),
+                targets: eligible,
+            }
+            .into()),
         }
+    }
+
+    /// Describe a lookup in which none of the `matching` instances was eligible.
+    fn no_target(&self, transport: ScopedTransport<'_>, matching: usize) -> DirectoryNotFound {
+        let transport = match transport {
+            ScopedTransport::Rest => "REST".to_owned(),
+            ScopedTransport::Grpc { service_name } => format!("gRPC service '{service_name}'"),
+        };
+        let reason = if matching == 0 {
+            "the directory returned no matching instance".to_owned()
+        } else {
+            format!(
+                "{matching} matching instance(s), none serving with an unexpired endpoint for \
+                 this transport"
+            )
+        };
+        DirectoryNotFound::new(format!(
+            "serving target of contract '{}' in encoded scope '{}' over {transport}: {reason}",
+            self.contract, self.scope
+        ))
     }
 }
 
@@ -240,6 +284,7 @@ impl ScopedContract {
 mod tests {
     use super::*;
     use crate::api::InstanceState;
+    use crate::labels::LabelValidationError;
     use std::time::Duration;
 
     const CONTRACT: &str = "bss.ledger.RateProvider.v1";
@@ -288,7 +333,15 @@ mod tests {
         for (key, scope) in [("", ECB), ("bad key", ECB), (CONTRACT, "")] {
             assert!(ScopedContract::new(key, scope).is_err());
         }
-        assert!(ScopedContract::new("k".repeat(64), ECB).is_err());
+        // The violated rule reaches the operator, the rejected key does not.
+        for (key, rule) in [
+            ("bad key".to_owned(), LabelValidationError::ValueCharset),
+            ("k".repeat(64), LabelValidationError::ValueLength),
+        ] {
+            let error = ScopedContract::new(key.clone(), ECB).unwrap_err();
+            assert!(error.message.contains(&rule.to_string()), "{error}");
+            assert!(!error.message.contains(&key), "{error}");
+        }
     }
 
     #[test]
@@ -324,6 +377,32 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_target_says_what_was_requested_and_whether_anything_matched() {
+        let not_found = |instances: Vec<ServiceInstanceInfo>, transport| {
+            let error = contract(ECB).select(instances, transport).unwrap_err();
+            error.downcast::<DirectoryNotFound>().unwrap().resource
+        };
+        let absent = not_found(vec![provider("bank", BANK)], ScopedTransport::Rest);
+        assert!(absent.contains(CONTRACT), "{absent}");
+        assert!(absent.contains(&encode_scope(ECB)), "{absent}");
+        assert!(absent.contains("over REST"), "{absent}");
+        assert!(
+            absent.contains("the directory returned no matching instance"),
+            "{absent}"
+        );
+
+        let draining = provider("ecb", ECB).with_state(InstanceState::Draining);
+        let mut rest_only = provider("ecb", ECB);
+        rest_only.grpc_services.clear();
+        let ineligible = not_found(vec![draining, rest_only], GRPC);
+        assert!(ineligible.contains(SERVICE), "{ineligible}");
+        assert!(
+            ineligible.contains("2 matching instance(s), none serving"),
+            "{ineligible}"
+        );
+    }
+
+    #[test]
     fn only_serving_unexpired_records_are_eligible() {
         for state in [
             InstanceState::Registered,
@@ -356,9 +435,16 @@ mod tests {
         let error = contract(ECB)
             .select([provider("ecb", ECB), provider("other", ECB)], GRPC)
             .unwrap_err();
+        let ambiguous = error.downcast_ref::<DirectoryAmbiguousTarget>().unwrap();
+        assert_eq!(ambiguous.contract, CONTRACT);
+        assert_eq!(ambiguous.scope, encode_scope(ECB));
         assert_eq!(
-            error.downcast_ref::<DirectoryAmbiguousTarget>(),
-            Some(&DirectoryAmbiguousTarget { eligible: 2 })
+            ambiguous.to_string(),
+            format!(
+                "directory: 2 serving targets match contract '{CONTRACT}' and encoded scope \
+                 '{}': ecb/ecb-1, other/other-1",
+                encode_scope(ECB)
+            )
         );
         // An unhealthy duplicate does not hide the one serving target.
         let standby = provider("other", ECB).with_state(InstanceState::Draining);
@@ -376,7 +462,9 @@ mod tests {
             ServiceEndpoint::new("http://elsewhere:9000"),
         ));
         let error = contract(ECB).select([split], GRPC).unwrap_err();
-        assert!(error.is::<DirectoryAmbiguousTarget>());
+        let ambiguous = error.downcast_ref::<DirectoryAmbiguousTarget>().unwrap();
+        let uris = ambiguous.targets.iter().map(|target| &target.endpoint.uri);
+        assert!(uris.eq(["http://ecb:9000", "http://elsewhere:9000"]));
     }
 
     #[test]

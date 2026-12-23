@@ -24,7 +24,8 @@ mod tests;
 pub use client_cleanup::{ClientCleanup, ClientCleanupError, ClientCleanupFuture};
 
 pub use gear_manager::{
-    Endpoint, GearInstance, GearManager, GrpcServiceNameConflict, InstanceState, ReportedState,
+    Endpoint, GearInstance, GearManager, GrpcServiceClaimError, GrpcServiceNameConflict,
+    InstanceState, ReportedState,
 };
 pub use grpc_installers::{GearInstallers, GrpcInstallerData, GrpcInstallerStore, LateBatch};
 pub use host_runtime::{
@@ -58,5 +59,7 @@ pub use runner::run_oop_serving;
 pub use runner::{
     ClientRegistration, OopGearSpawnConfig, OopSpawnOptions, RunOptions, ShutdownOptions, run,
 };
-pub use scoped_contracts::{InvalidScopedContract, ScopedClaimError, ScopedContractPolicy};
+pub use scoped_contracts::{
+    InvalidScopedContract, ScopedClaimError, ScopedContractPolicy, ScopedServiceDenied,
+};
 pub use system_context::SystemContext;

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use toolkit::directory::RegistrationLease;
-use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict, ScopedContractPolicy};
+use toolkit::runtime::{GearInstance, GearManager, GrpcServiceClaimError, ScopedContractPolicy};
 use uuid::Uuid;
 
 use crate::directory_backend::{ClaimOwner, DirectoryRecord, ServiceClaim};
@@ -224,9 +224,10 @@ impl DirectoryReplica {
     /// fences delayed writes for the generation.
     ///
     /// # Errors
-    /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
-    /// service name pinned to a different gear; nothing is applied.
-    pub fn apply_write(&self, record: DirectoryRecord) -> Result<(), GrpcServiceNameConflict> {
+    /// Returns [`GrpcServiceClaimError`] if the record advertises a gRPC
+    /// service name that the configuration reserves for other gears; nothing
+    /// is applied.
+    pub fn apply_write(&self, record: DirectoryRecord) -> Result<(), GrpcServiceClaimError> {
         self.apply(record, false).map(|_| ())
     }
 
@@ -234,9 +235,10 @@ impl DirectoryReplica {
     /// newer version is held or its generation was removed.
     ///
     /// # Errors
-    /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
-    /// service name pinned to a different gear; nothing is applied.
-    pub fn apply_change(&self, record: DirectoryRecord) -> Result<(), GrpcServiceNameConflict> {
+    /// Returns [`GrpcServiceClaimError`] if the record advertises a gRPC
+    /// service name that the configuration reserves for other gears; nothing
+    /// is applied.
+    pub fn apply_change(&self, record: DirectoryRecord) -> Result<(), GrpcServiceClaimError> {
         self.apply(record, false).map(|_| ())
     }
 
@@ -247,8 +249,9 @@ impl DirectoryReplica {
     /// because the read model lacks this generation or metadata revision.
     ///
     /// # Errors
-    /// Returns a conflict if the record violates a pinned gRPC service owner.
-    pub fn apply_renewal(&self, record: DirectoryRecord) -> Result<bool, GrpcServiceNameConflict> {
+    /// Returns [`GrpcServiceClaimError`] if the record violates the configured
+    /// gRPC service ownership.
+    pub fn apply_renewal(&self, record: DirectoryRecord) -> Result<bool, GrpcServiceClaimError> {
         self.apply(record, true)
     }
 
@@ -256,7 +259,7 @@ impl DirectoryReplica {
         &self,
         mut record: DirectoryRecord,
         renewal: bool,
-    ) -> Result<bool, GrpcServiceNameConflict> {
+    ) -> Result<bool, GrpcServiceClaimError> {
         let key = (record.instance.gear.clone(), record.instance.instance_id);
         let mut state = self.state.lock();
         let versions = &mut state.versions;
@@ -336,7 +339,7 @@ impl DirectoryReplica {
         service: String,
         version: u64,
         owner: ClaimOwner,
-    ) -> Result<(), GrpcServiceNameConflict> {
+    ) -> Result<(), GrpcServiceClaimError> {
         let policy = self.manager.scoped_contracts();
         let mut state = self.state.lock();
         if state
@@ -364,11 +367,11 @@ impl DirectoryReplica {
             let mut projected = Arc::clone(current);
             let mut claims = Arc::clone(&held.claims);
             claim.apply(&service, &policy, &mut projected, &mut claims);
-            if let Err(conflict) = self
+            if let Err(error) = self
                 .manager
                 .upsert_record(Arc::clone(&projected), held.lease_expires_at)
             {
-                result = Err(conflict);
+                result = Err(error);
                 continue;
             }
             held.projection = Some(projected);
@@ -417,8 +420,8 @@ impl DirectoryReplica {
     /// applied a write-through or feed record after the scan began, since the
     /// scan may predate that write. A local instance missing from the
     /// snapshot is removed and tombstoned unless it was written after the
-    /// scan began. Records that violate pinned gRPC service ownership are
-    /// skipped and treated as missing.
+    /// scan began. Records that violate the configured gRPC service ownership
+    /// are skipped and treated as missing.
     pub fn replace_snapshot(&self, records: Vec<DirectoryRecord>, started: Instant) {
         let mut state = self.state.lock();
         let ReplicaState { versions, claims } = &mut *state;

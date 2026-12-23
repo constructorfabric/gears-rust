@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use toolkit::directory::RegistrationLease;
-use toolkit::runtime::{Endpoint, GearInstance, GrpcServiceNameConflict, ScopedContractPolicy};
+use toolkit::runtime::{
+    Endpoint, GearInstance, GrpcServiceNameConflict, ScopedContractPolicy, ScopedServiceDenied,
+};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -21,9 +23,14 @@ pub type DirectoryChangeStream = std::pin::Pin<
 #[derive(Debug, thiserror::Error)]
 pub enum DirectoryBackendError {
     /// The registration advertises a gRPC service name claimed by another
-    /// gear. Returned to the caller as `ALREADY_EXISTS`.
+    /// gear. Returned to the caller as `FAILED_PRECONDITION` when the claim can
+    /// be released, or `PERMISSION_DENIED` when the name is pinned.
     #[error(transparent)]
     Conflict(#[from] GrpcServiceNameConflict),
+    /// The registration advertises a scoped gRPC service that its gear may not
+    /// publish. Permanent. Returned to the caller as `PERMISSION_DENIED`.
+    #[error(transparent)]
+    NotPublisher(#[from] ScopedServiceDenied),
     /// The caller does not own the active registration, or replayed a spent session.
     #[cfg_attr(
         not(any(
@@ -284,7 +291,8 @@ pub trait DirectoryBackend: Send + Sync {
     ///    claims, so competing registrations cannot both advertise a name.
     ///    On conflict, release only reservations acquired by this call.
     ///    For a scoped service, refuse a gear that is not one of its
-    ///    publishers with `recoverable: false`, and admit the others together.
+    ///    publishers with [`DirectoryBackendError::NotPublisher`], and admit
+    ///    the others together.
     /// 4. **Assign versions** per [`DirectoryRecord`]: keep the stored
     ///    generation for a live record, start a new one otherwise, and bump
     ///    the revision.
@@ -542,15 +550,9 @@ impl MemoryDirectoryBackend {
         records: &HashMap<(String, Uuid), DirectoryRecord>,
         record: &GearInstance,
         grace: Duration,
-    ) -> Result<(), GrpcServiceNameConflict> {
-        if let Some(name) = record.grpc_services.keys().find(|name| {
-            self.scoped.is_scoped_service(name) && !self.scoped.allows_service(name, &record.gear)
-        }) {
-            return Err(GrpcServiceNameConflict {
-                service_name: name.clone(),
-                owner: self.scoped.service_publishers(name).join(", "),
-                recoverable: false,
-            });
+    ) -> Result<(), DirectoryBackendError> {
+        for name in record.grpc_services.keys() {
+            self.scoped.check_service(name, &record.gear)?;
         }
         let now = SystemTime::now();
         for entry in records.values().filter(|entry| {
@@ -565,7 +567,8 @@ impl MemoryDirectoryBackend {
                     service_name: name.clone(),
                     owner: other.gear.clone(),
                     recoverable: true,
-                });
+                }
+                .into());
             }
         }
         Ok(())

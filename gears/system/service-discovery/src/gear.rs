@@ -540,8 +540,8 @@ pub(crate) fn apply_feed_item(
                     Ok(())
                 }
             };
-            if let Err(conflict) = result {
-                tracing::warn!(%conflict, "skipping directory backend change that violates pinned gRPC service ownership");
+            if let Err(error) = result {
+                tracing::warn!(%error, "skipping directory backend change that violates the configured gRPC service ownership");
             }
             true
         }
@@ -1807,7 +1807,7 @@ mod tests {
 
     #[tokio::test]
     async fn init_installs_configured_grpc_service_owners() {
-        use toolkit::runtime::{Endpoint, GearInstance};
+        use toolkit::runtime::{Endpoint, GearInstance, GrpcServiceClaimError};
 
         let service = "cf.authz.v1.AuthzService";
         let gear = init_with_config(serde_json::json!({
@@ -1829,6 +1829,9 @@ mod tests {
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9001)),
             ))
             .expect_err("a non-owner must not claim a configured service name");
+        let GrpcServiceClaimError::NameConflict(conflict) = conflict else {
+            panic!("expected an ownership conflict, got {conflict}");
+        };
         assert_eq!(conflict.owner, "authz");
         assert!(manager.instances_of("evil").is_empty());
 

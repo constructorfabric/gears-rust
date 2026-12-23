@@ -87,6 +87,45 @@ impl ScopedClaimError {
     }
 }
 
+/// A gear advertises a scoped gRPC service but is not one of its configured
+/// publishers. Only a configuration change can lift the refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScopedServiceDenied {
+    /// The scoped gRPC service.
+    pub service_name: String,
+    /// The gear that may not publish it.
+    pub gear: String,
+    /// The gears that may, sorted.
+    pub publishers: Vec<String>,
+}
+
+impl std::fmt::Display for ScopedServiceDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "gear '{}' is not a configured publisher of the scoped gRPC service '{}' \
+             (configured publishers: {})",
+            self.gear,
+            self.service_name,
+            self.publishers.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ScopedServiceDenied {}
+
+impl ScopedServiceDenied {
+    /// The permanent directory error a registrar receives.
+    ///
+    /// [`DirectoryPermissionDenied`] crosses the wire as a status message, so
+    /// it carries this refusal as text.
+    #[must_use]
+    pub fn into_directory_error(self) -> DirectoryPermissionDenied {
+        DirectoryPermissionDenied::new(self.to_string())
+    }
+}
+
 impl ScopedContractPolicy {
     /// Allow `publishers` (gear name -> complete scope strings) to publish
     /// `contract`, and to share `grpc_service` when the contract has one.
@@ -108,7 +147,9 @@ impl ScopedContractPolicy {
         let mut allowed = HashMap::with_capacity(publishers.len());
         for (gear, scopes) in publishers {
             if !is_valid_label_segment(gear) {
-                return Err(invalid(format!("'{contract}' has a malformed gear name")));
+                return Err(invalid(format!(
+                    "'{contract}' has a malformed gear name {gear:?}"
+                )));
             }
             if scopes.is_empty() {
                 return Err(invalid(format!(
@@ -126,7 +167,7 @@ impl ScopedContractPolicy {
         if let Some(service) = grpc_service {
             if !is_valid_label_segment(service) {
                 return Err(invalid(format!(
-                    "'{contract}' has a malformed gRPC service name"
+                    "'{contract}' has a malformed gRPC service name {service:?}"
                 )));
             }
             if let Some(other) = self
@@ -162,6 +203,27 @@ impl ScopedContractPolicy {
             .get(name)
             .and_then(|contract| self.contracts.get(contract))
             .is_some_and(|publishers| publishers.contains_key(gear))
+    }
+
+    /// Check that `gear` may advertise the gRPC service `name`. A service that
+    /// is not scoped is open to every gear as far as this policy is concerned.
+    ///
+    /// # Errors
+    /// Returns [`ScopedServiceDenied`] when the service is scoped and `gear` is
+    /// not one of its publishers.
+    pub fn check_service(&self, name: &str, gear: &str) -> Result<(), ScopedServiceDenied> {
+        if !self.is_scoped_service(name) || self.allows_service(name, gear) {
+            return Ok(());
+        }
+        Err(ScopedServiceDenied {
+            service_name: name.to_owned(),
+            gear: gear.to_owned(),
+            publishers: self
+                .service_publishers(name)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        })
     }
 
     /// The gears that may publish the scoped gRPC service `name`, sorted.
@@ -318,6 +380,46 @@ mod tests {
         assert_eq!(policy.service_publishers(SERVICE), ["bank", "ecb"]);
         assert!(!policy.is_scoped_service("billing.v1.Ledger"));
         assert!(!policy.allows_service("billing.v1.Ledger", "ecb"));
+    }
+
+    #[test]
+    fn a_denied_service_names_the_gear_and_the_configured_publishers() {
+        let policy = policy();
+        policy.check_service(SERVICE, "ecb").unwrap();
+        policy.check_service("billing.v1.Ledger", "other").unwrap();
+
+        let denied = policy.check_service(SERVICE, "other").unwrap_err();
+        assert_eq!(
+            denied,
+            ScopedServiceDenied {
+                service_name: SERVICE.to_owned(),
+                gear: "other".to_owned(),
+                publishers: vec!["bank".to_owned(), "ecb".to_owned()],
+            }
+        );
+        let denied = denied.into_directory_error();
+        for part in [SERVICE, "'other'", "bank, ecb"] {
+            assert!(denied.message.contains(part), "{denied}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_name_is_quoted_in_the_startup_error() {
+        let gear = ScopedContractPolicy::default()
+            .with_contract(CONTRACT, None, &publishers(&[("bad gear", &["gts:ecb"])]))
+            .unwrap_err();
+        assert!(gear.to_string().contains(r#""bad gear""#), "{gear}");
+        let service = ScopedContractPolicy::default()
+            .with_contract(
+                CONTRACT,
+                Some("bad service"),
+                &publishers(&[("ecb", &["gts:ecb"])]),
+            )
+            .unwrap_err();
+        assert!(
+            service.to_string().contains(r#""bad service""#),
+            "{service}"
+        );
     }
 
     #[test]

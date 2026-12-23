@@ -43,6 +43,7 @@ message ResolveGrpcServiceRequest {
   // URIs of endpoints that failed on this route, at most 16. When nonempty,
   // only a serving (Ready/Healthy) endpoint at another address is returned,
   // with no fallback to a non-serving instance. NOT_FOUND means there is none.
+  // UNAVAILABLE means the lookup could not be evaluated, so one may exist.
   repeated string exclude_uris = 2;
 }
 

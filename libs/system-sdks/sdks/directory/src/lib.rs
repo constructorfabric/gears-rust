@@ -15,13 +15,13 @@ mod scoped;
 pub use api::{
     DirectoryClient, DirectoryExpiredRegistrationSession, DirectoryInvalidArgument,
     DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied, DirectoryScopeRequired,
-    DirectoryServiceNameConflict, DirectoryUnsupported, GrpcServiceInfo, InstanceState,
-    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
-    ServiceEndpoint, ServiceInstanceInfo, registration_session_expires_at,
+    DirectoryServiceNameConflict, DirectoryUnavailable, DirectoryUnsupported, GrpcServiceInfo,
+    InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo, registration_session_expires_at,
 };
 pub use exclusions::{
-    DirectoryExclusionsUnsupported, EndpointExclusions, MAX_EXCLUDED_ENDPOINTS,
-    MAX_EXCLUDED_URI_LEN,
+    DirectoryExclusionsUnsupported, EndpointExclusions, MAX_ENDPOINT_URI_LEN,
+    MAX_EXCLUDED_ENDPOINTS,
 };
 #[cfg(feature = "grpc")]
 pub use grpc::*;

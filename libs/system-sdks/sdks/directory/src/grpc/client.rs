@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use crate::api::{
     DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
-    DirectoryPermissionDenied, DirectoryScopeRequired, DirectoryUnsupported, InstanceState,
-    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
-    ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryPermissionDenied, DirectoryScopeRequired, DirectoryUnavailable, DirectoryUnsupported,
+    InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo,
 };
 use crate::exclusions::{DirectoryExclusionsUnsupported, EndpointExclusions};
 use crate::scoped::validate_cross_gear_selector;
@@ -59,11 +59,16 @@ type AuthedChannel = InterceptedService<Channel, InternalAuthInterceptor>;
 /// throws it away. Callers downcast the result: `DirectoryEndpointResolver`
 /// turns `DirectoryNotFound` into `Ok(None)` (a provider that has not come up
 /// yet — routine during startup) and anything else into a real error.
+/// `Unavailable` covers both an unreachable directory and one that cannot
+/// answer at the moment.
 fn lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
     match status.code() {
         tonic::Code::NotFound => DirectoryNotFound::new(resource.to_owned()).into(),
         tonic::Code::InvalidArgument => {
             DirectoryInvalidArgument::new(status.message().to_owned()).into()
+        }
+        tonic::Code::Unavailable => {
+            DirectoryUnavailable::new(format!("lookup for {resource}: {}", status.message())).into()
         }
         code => anyhow::anyhow!(
             "directory lookup for {resource} failed: gRPC {code:?}: {}",
@@ -80,11 +85,14 @@ fn scope_required(service_name: &str, status: &tonic::Status) -> Option<anyhow::
 }
 
 /// Map a filtered lookup's `tonic::Status`. A server whose Directory cannot
-/// apply exclusions answers `Unimplemented`. Other codes keep their ordinary
-/// lookup meaning.
+/// apply exclusions answers `Unimplemented`, and its message is kept as context.
+/// Other codes keep their ordinary lookup meaning.
 fn filtered_lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Error {
     if status.code() == tonic::Code::Unimplemented {
-        return DirectoryExclusionsUnsupported.into();
+        return anyhow::Error::new(DirectoryExclusionsUnsupported).context(format!(
+            "directory cannot apply exclusions to the lookup for {resource}: {}",
+            status.message()
+        ));
     }
     lookup_error(resource, status)
 }
@@ -92,14 +100,25 @@ fn filtered_lookup_error(resource: &str, status: &tonic::Status) -> anyhow::Erro
 /// Accept a filtered response only if the server acknowledged the exclusions
 /// and the endpoint honors them. A server that predates exclusions ignores the
 /// request field and returns an ordinary, unacknowledged endpoint.
-fn check_exclusions(excluded: &EndpointExclusions, applied: bool, uri: &str) -> Result<()> {
+fn check_exclusions(
+    resource: &str,
+    excluded: &EndpointExclusions,
+    applied: bool,
+    uri: &str,
+) -> Result<()> {
     if !applied {
-        return Err(DirectoryExclusionsUnsupported.into());
+        return Err(
+            anyhow::Error::new(DirectoryExclusionsUnsupported).context(format!(
+                "directory did not acknowledge the exclusions in the lookup for {resource}"
+            )),
+        );
     }
-    anyhow::ensure!(
-        !excluded.excludes(uri),
-        "directory acknowledged exclusions but returned an excluded or invalid endpoint"
-    );
+    if let Some(reason) = excluded.exclusion_reason(uri) {
+        anyhow::bail!(
+            "directory acknowledged the exclusions in the lookup for {resource}, \
+             but the endpoint it returned is {reason}"
+        );
+    }
     Ok(())
 }
 
@@ -375,7 +394,12 @@ impl DirectoryClient for DirectoryGrpcClient {
                     .unwrap_or_else(|| filtered_lookup_error(&resource, &e))
             })?
             .into_inner();
-        check_exclusions(excluded, proto.exclusions_applied, &proto.endpoint_uri)?;
+        check_exclusions(
+            &resource,
+            excluded,
+            proto.exclusions_applied,
+            &proto.endpoint_uri,
+        )?;
         resolved_endpoint(
             proto.endpoint_uri,
             started,
@@ -402,7 +426,12 @@ impl DirectoryClient for DirectoryGrpcClient {
             .await
             .map_err(|e| filtered_lookup_error(&resource, &e))?
             .into_inner();
-        check_exclusions(excluded, proto.exclusions_applied, &proto.endpoint_uri)?;
+        check_exclusions(
+            &resource,
+            excluded,
+            proto.exclusions_applied,
+            &proto.endpoint_uri,
+        )?;
         resolved_endpoint(
             proto.endpoint_uri,
             started,
@@ -921,19 +950,62 @@ mod tests {
     #[test]
     fn filtered_responses_need_an_acknowledgement_and_an_allowed_endpoint() {
         let excluded = EndpointExclusions::new(["http://failed:8080"]).unwrap();
+        let check = |applied, uri| check_exclusions("gear a", &excluded, applied, uri);
 
-        assert!(
-            check_exclusions(&excluded, false, "http://other:8080")
-                .unwrap_err()
-                .is::<DirectoryExclusionsUnsupported>()
-        );
-        for invalid in ["http://failed:8080", "http://FAILED:8080/", ""] {
-            assert!(check_exclusions(&excluded, true, invalid).is_err());
+        assert!(check(true, "http://other:8080").is_ok());
+
+        let unacknowledged = check(false, "http://other:8080").unwrap_err();
+        assert!(unacknowledged.is::<DirectoryExclusionsUnsupported>());
+        assert!(unacknowledged.to_string().contains("gear a"));
+
+        // The server supports exclusions and did not say that nothing is left,
+        // so neither sentinel applies.
+        for (uri, reason) in [
+            ("http://failed:8080", "is excluded"),
+            ("http://FAILED:8080/", "is excluded"),
+            ("", "is not an absolute http(s) URI"),
+            ("http://other:", "is not an absolute http(s) URI"),
+        ] {
+            let error = check(true, uri).unwrap_err();
+            assert!(!error.is::<DirectoryExclusionsUnsupported>(), "{error:?}");
+            assert!(!error.is::<DirectoryNotFound>(), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("gear a"), "{message}");
+            assert!(message.ends_with(reason), "{message}");
         }
-        assert!(check_exclusions(&excluded, true, "http://other:8080").is_ok());
+    }
+
+    #[test]
+    fn a_filtered_lookup_failure_keeps_its_type_and_server_message() {
+        type IsExpected = fn(&anyhow::Error) -> bool;
+        let cases: [(tonic::Status, IsExpected); 4] = [
+            (tonic::Status::unimplemented("reason"), |e| {
+                e.is::<DirectoryExclusionsUnsupported>()
+            }),
+            (tonic::Status::unavailable("reason"), |e| {
+                e.is::<DirectoryUnavailable>()
+            }),
+            (tonic::Status::invalid_argument("reason"), |e| {
+                e.is::<DirectoryInvalidArgument>()
+            }),
+            // Lookups have no sentinel for a denial.
+            (tonic::Status::permission_denied("reason"), |e| {
+                e.to_string().contains("PermissionDenied") && !e.is::<DirectoryPermissionDenied>()
+            }),
+        ];
+        for (status, is_expected) in cases {
+            let error = filtered_lookup_error("gear a", &status);
+            assert!(is_expected(&error), "{status:?} became {error:?}");
+            assert!(!error.is::<DirectoryNotFound>(), "{error:?}");
+            assert_eq!(
+                error.is::<DirectoryExclusionsUnsupported>(),
+                status.code() == tonic::Code::Unimplemented
+            );
+            assert!(error.to_string().contains("reason"), "{error}");
+        }
 
         let unsupported = filtered_lookup_error("gear a", &tonic::Status::unimplemented("no"));
-        assert!(unsupported.is::<DirectoryExclusionsUnsupported>());
+        assert!(unsupported.to_string().contains("gear a"));
         let absent = filtered_lookup_error("gear a", &tonic::Status::not_found("no"));
         assert!(absent.is::<DirectoryNotFound>());
     }
@@ -1128,6 +1200,15 @@ mod tests {
             proto_state_to_domain(ProtoInstanceState::Healthy as i32),
             InstanceState::Healthy
         );
+    }
+
+    #[test]
+    fn lookup_error_keeps_unavailable_distinct_from_not_found() {
+        let error = lookup_error("gear a", &tonic::Status::unavailable("untrusted clock"));
+        assert!(!error.is::<DirectoryNotFound>());
+        let unavailable = error.downcast_ref::<DirectoryUnavailable>().unwrap();
+        assert!(unavailable.message.contains("gear a"));
+        assert!(unavailable.message.contains("untrusted clock"));
     }
 
     #[test]

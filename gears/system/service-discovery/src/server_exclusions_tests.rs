@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 use std::time::{Duration, Instant, SystemTime};
 
 use cf_system_sdks::directory::{
@@ -355,18 +353,60 @@ async fn an_acknowledged_but_excluded_endpoint_is_rejected() {
     register(&client, "a", ReportedState::Serving).await;
 
     let failed = excluding(&["http://a:8080", "http://a:9000"]);
-    assert!(
-        client
+    for (result, resource) in [
+        (
+            client.resolve_rest_service_excluding(GEAR, &failed).await,
+            GEAR,
+        ),
+        (
+            client
+                .resolve_grpc_service_excluding(SERVICE, &failed)
+                .await,
+            SERVICE,
+        ),
+    ] {
+        // Neither "nothing is left" nor "not supported": the server misbehaved.
+        let error = result.unwrap_err();
+        assert!(!error.is::<DirectoryNotFound>(), "{error:?}");
+        assert!(!error.is::<DirectoryExclusionsUnsupported>(), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(resource), "{message}");
+        assert!(message.ends_with("is excluded"), "{message}");
+    }
+}
+
+/// "Could not evaluate" must not read as "there is no alternative": the caller
+/// decides on the answer whether its failed request has anywhere else to go.
+#[tokio::test]
+async fn an_untrusted_clock_is_not_a_missing_alternative() {
+    let manager = Arc::new(GearManager::new());
+    let in_process = local(&manager);
+    register(in_process.as_ref(), "a", ReportedState::Serving).await;
+    let remote = connect(DirectoryServiceImpl::new(Arc::clone(&in_process))).await;
+    let failed = excluding(&["http://failed:8080", "http://failed:9000"]);
+
+    for client in [in_process.as_ref(), &remote as &dyn DirectoryClient] {
+        manager.set_directory_clock_check(Arc::new(|| false));
+        for result in [
+            client.resolve_rest_service_excluding(GEAR, &failed).await,
+            client
+                .resolve_grpc_service_excluding(SERVICE, &failed)
+                .await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.is::<DirectoryUnavailable>(), "{error:?}");
+        }
+        // By-name lookups keep reporting the hidden instances as not found.
+        let ordinary = client.resolve_rest_service(GEAR).await.unwrap_err();
+        assert!(ordinary.is::<DirectoryNotFound>(), "{ordinary:?}");
+
+        manager.set_directory_clock_check(Arc::new(|| true));
+        let endpoint = client
             .resolve_rest_service_excluding(GEAR, &failed)
             .await
-            .is_err()
-    );
-    assert!(
-        client
-            .resolve_grpc_service_excluding(SERVICE, &failed)
-            .await
-            .is_err()
-    );
+            .unwrap();
+        assert_eq!(endpoint.uri, "http://a:8080");
+    }
 }
 
 #[tokio::test]
@@ -435,4 +475,39 @@ async fn invalid_exclusions_are_rejected_without_reflecting_them() {
 fn a_directory_without_exclusion_support_is_reported_as_unimplemented() {
     let status = lookup_status(&DirectoryExclusionsUnsupported.into());
     assert_eq!(status.code(), tonic::Code::Unimplemented);
+}
+
+/// The directory cannot evaluate leases, so the consumer must not conclude that
+/// no provider exists. `UNAVAILABLE` is what an older client already treats as
+/// a failed lookup.
+#[tokio::test]
+async fn an_untrusted_clock_reaches_a_scoped_consumer_as_unavailable() {
+    let manager = Arc::new(GearManager::new());
+    manager.set_directory_clock_check(Arc::new(|| false));
+    let service = DirectoryServiceImpl::new(local(&manager));
+    let scope = ScopedContract::new("billing.Rates.v1", "gts:ecb").unwrap();
+
+    let status = service
+        .list_instances(Request::new(ListInstancesRequest {
+            gear_name: String::new(),
+            match_labels: scope.labels().into_iter().collect(),
+            all_gears: true,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+
+    let client = connect(service).await;
+    let error = scope
+        .resolve(&client, ScopedTransport::Rest)
+        .await
+        .unwrap_err();
+    assert!(error.is::<DirectoryUnavailable>(), "{error:#}");
+
+    manager.set_directory_clock_check(Arc::new(|| true));
+    let error = scope
+        .resolve(&client, ScopedTransport::Rest)
+        .await
+        .unwrap_err();
+    assert!(error.is::<DirectoryNotFound>(), "{error:#}");
 }

@@ -525,7 +525,8 @@ impl std::error::Error for DirectoryInvalidArgument {}
 /// [`DirectoryClient`] boundary (otherwise lost when a `tonic::Status` is
 /// stringified) so the presence loop stops retrying and logs loudly instead of
 /// spinning at `warn!`. Reached when the peer is not authorized for the gear, its
-/// namespace / trust domain is not allowlisted, or a service name is *pinned* to
+/// namespace / trust domain is not allowlisted, the gear is not a configured
+/// publisher of a scoped contract or service, or a service name is *pinned* to
 /// another gear (a non-recoverable [`DirectoryServiceNameConflict`]; a recoverable
 /// one is `FailedPrecondition`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -649,6 +650,34 @@ impl std::fmt::Display for DirectoryUnsupported {
 
 impl std::error::Error for DirectoryUnsupported {}
 
+/// Sentinel error: the directory cannot answer the lookup at the moment, for
+/// example because it cannot trust the clock its leases depend on. It says
+/// nothing about whether a provider exists, so it is never a
+/// [`DirectoryNotFound`]. A later lookup can succeed, but the condition can
+/// also last until an operator restores the directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DirectoryUnavailable {
+    /// Human-readable description of why the lookup has no answer.
+    pub message: String,
+}
+
+impl DirectoryUnavailable {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DirectoryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "directory: unavailable: {}", self.message)
+    }
+}
+
+impl std::error::Error for DirectoryUnavailable {}
+
 /// Directory API trait for service discovery and instance management
 ///
 /// This trait defines the contract for interacting with the gear directory.
@@ -680,6 +709,8 @@ pub trait DirectoryClient: Send + Sync {
     ///
     /// # Errors
     /// - [`DirectoryNotFound`] when there is no serving alternative.
+    /// - [`DirectoryUnavailable`] when the directory is unreachable or could
+    ///   not evaluate the lookup. An alternative may exist.
     /// - [`DirectoryScopeRequired`] for a service shared between gears, as in
     ///   [`resolve_grpc_service`](Self::resolve_grpc_service).
     /// - [`DirectoryExclusionsUnsupported`] when the implementation or the
@@ -788,10 +819,12 @@ pub trait DirectoryClient: Send + Sync {
     /// contract, use [`ScopedContract::resolve`](crate::ScopedContract::resolve).
     ///
     /// # Errors
-    /// Fails with [`DirectoryInvalidArgument`] for an empty or malformed
-    /// selector and with [`DirectoryUnsupported`] when the directory cannot
-    /// answer. The default body is unsupported because the other lookups
-    /// cannot express this query: the cross-gear snapshot carries no labels.
+    /// - [`DirectoryInvalidArgument`] for an empty or malformed selector.
+    /// - [`DirectoryUnavailable`] when the directory cannot answer now. An
+    ///   empty list always means that no instance matches.
+    /// - [`DirectoryUnsupported`] when the directory lacks this lookup. The
+    ///   default body returns it because the other lookups cannot express this
+    ///   query: the cross-gear snapshot carries no labels.
     async fn resolve_instances(
         &self,
         selector: &LabelSelector,

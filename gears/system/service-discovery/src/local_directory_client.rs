@@ -6,11 +6,11 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use toolkit::directory::{
     DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryScopeRequired,
-    DirectoryServiceNameConflict, EndpointExclusions, LabelSelector, RegisterAck,
-    RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
-    instance_from_registration, project_instance, resolve_instances, validate_grpc_services,
+    EndpointExclusions, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo, instance_from_registration,
+    project_instance, resolve_instances, validate_grpc_services,
 };
-use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict};
+use toolkit::runtime::{GearInstance, GearManager};
 use uuid::Uuid;
 
 /// In-process [`DirectoryClient`] backed by the host's [`GearManager`].
@@ -40,11 +40,6 @@ impl LocalDirectoryClient {
         }
         Ok(())
     }
-}
-
-/// Convert a gRPC service-name conflict into a [`DirectoryServiceNameConflict`] error.
-pub fn conflict_error(conflict: GrpcServiceNameConflict) -> anyhow::Error {
-    DirectoryServiceNameConflict::from(conflict).into()
 }
 
 /// Parse an instance ID, mapping malformed input to an invalid-argument error.
@@ -99,7 +94,7 @@ impl DirectoryClient for LocalDirectoryClient {
     ) -> Result<ServiceEndpoint> {
         self.require_unscoped(service_name)?;
         self.manager
-            .resolve_service_excluding(service_name, excluded)
+            .resolve_service_excluding(service_name, excluded)?
             .map(|(endpoint, cutoff)| {
                 ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
             })
@@ -115,7 +110,7 @@ impl DirectoryClient for LocalDirectoryClient {
         excluded: &EndpointExclusions,
     ) -> Result<ServiceEndpoint> {
         self.manager
-            .resolve_rest_route_excluding(gear_name, excluded)
+            .resolve_rest_route_excluding(gear_name, excluded)?
             .map(|(endpoint, cutoff)| {
                 ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
             })
@@ -151,7 +146,7 @@ impl DirectoryClient for LocalDirectoryClient {
         &self,
         selector: &LabelSelector,
     ) -> Result<Vec<ServiceInstanceInfo>> {
-        Ok(resolve_instances(&self.manager, selector)?)
+        resolve_instances(&self.manager, selector)
     }
 
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {

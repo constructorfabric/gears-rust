@@ -32,6 +32,7 @@ After an endpoint fails, build an `EndpointExclusions` from the failed URIs
 |---|---|
 | `Ok(endpoint)` | The Directory applied the exclusions. The endpoint is serving and at another address. |
 | `DirectoryNotFound` | There is no serving alternative. |
+| `DirectoryUnavailable` | The directory is unreachable or could not evaluate the lookup. An alternative may exist. A later lookup can succeed, but the condition can last until an operator restores the directory. |
 | `DirectoryScopeRequired` | Several gears share the gRPC service. Resolve it by [contract and scope](#scoped-contracts). |
 | `DirectoryExclusionsUnsupported` | The implementation or server did not acknowledge the exclusions. |
 | Any other error | The lookup failed. |
@@ -68,9 +69,16 @@ let target = source
 ```
 
 `resolve` makes one directory request and returns the only serving target.
-It fails with `DirectoryNotFound` for no target, `DirectoryAmbiguousTarget` for
-several, and `DirectoryUnsupported` for a directory without this lookup. A
-publisher adds `source.labels()` to its registration, and the directory must
+Otherwise it fails with one of these errors:
+
+| Error | Meaning |
+|---|---|
+| `DirectoryNotFound` | There is no serving target. The message says whether any instance matched the contract and scope. |
+| `DirectoryAmbiguousTarget` | Several targets are serving. `targets` lists them. |
+| `DirectoryUnavailable` | The directory is unreachable or cannot evaluate its leases now. A provider may exist. A later lookup can succeed, but the condition can last until an operator restores the directory. |
+| `DirectoryUnsupported` | The directory does not have this lookup. |
+
+A publisher adds `source.labels()` to its registration, and the directory must
 [allow the claim](../../../../gears/system/service-discovery/README.md#scoped_contracts).
 `resolve_grpc_service` fails with `DirectoryScopeRequired` for a shared service.
 

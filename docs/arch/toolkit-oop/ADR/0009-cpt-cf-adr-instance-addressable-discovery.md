@@ -383,7 +383,8 @@ contract, are:
     not-ready. Both transports share this fallback: `resolve_rest_service` and `resolve_grpc_service` prefer
     serving instances and fall back to the not-ready set, returning `None` only on an empty candidate set.
     A lookup that excludes failed addresses (`resolve_rest_service_excluding` / `resolve_grpc_service_excluding`)
-    keeps the same name scope but has no fallback: it returns a serving instance at another address or not found.
+    keeps the same name scope but has no fallback: it returns a serving instance at another address or not found,
+    or unavailable when the directory cannot evaluate the lookup.
   * **`resolve_by_labels(name, selector)`** returns the **full** matching set **regardless of health**, each
     entry carrying its `state` (`InstanceState`) so the caller can filter; a matched-but-unhealthy instance is
     still returned (`Ok(non-empty)`, distinct from `Ok(empty)` and from a backend error), and applying the
