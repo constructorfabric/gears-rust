@@ -661,10 +661,11 @@ def test_a_refused_batch_stops_the_run_and_names_its_lines(test_env):
     """A batch carrying an event whose subject_tenant the caller does not reach
     is refused whole: the lines before it are stored, nothing after them is
     sent, and the run names the refused range and the line to re-run from. The
-    refused batch is the one carrying line 120, the first line of the second
-    tenant; where exactly the batcher cut the first 100-event batch out decides
-    the range's ends (see the batching row), so the row asserts the range it
-    names against the stdout it left and the bounds the cut cannot leave."""
+    refused batch is the one carrying line 120, the only line of the second
+    tenant; where the batcher cuts, at 100 events or earlier on its linger,
+    decides the range's ends (see the batching row), so the row asserts the
+    range it names against the stdout it left and the bounds no cut can
+    pass."""
     # The lines are of the demo spread type, which no other test and no other
     # row of this module publishes, so the read-back below sees exactly this
     # run's stored events and no other row's.
@@ -696,10 +697,12 @@ def test_a_refused_batch_stops_the_run_and_names_its_lines(test_env):
     )
     assert refused is not None, stderr_lines[0]
     first, last, rerun = (int(group) for group in refused.groups())
-    # The first batch fills to the 100-event cut, so the refused batch starts at
-    # line 101 or later; it is refused because it carries line 120, and the run
-    # stops at it, so it cannot end past line 150.
-    assert first == rerun and 101 <= first <= 120 <= last <= 150
+    # The linger may send a batch before it is full, so the refused batch has no
+    # fixed start. The first batch starts at line 1 and holds at most 100 events,
+    # so it never carries line 120: the refused batch starts after line 1. It
+    # carries line 120 and at most 100 lines, and the input ends at line 150, so
+    # it cannot end later.
+    assert first == rerun and 1 < first <= 120 <= last <= 150 and last - first < 100
     results = _produce_result_lines(run.stdout)
     assert [line["line"] for line in results] == list(range(1, first))
     assert len({line["id"] for line in results}) == first - 1
