@@ -1,5 +1,6 @@
 //! The tenant settings every pricing decision reads come from the Settings Service: resolve, the
-//! acceptance of a sale, the currency of a new book and the checks of a plan revision. A decision
+//! acceptance of a sale, the currency of a new book and the checks of a plan revision, and so does
+//! the temporary `GET /settings` (D-573). A decision
 //! that needs a setting it cannot read is refused as unavailable; the checks, which only show two
 //! of them, stay readable. No decision asks the Settings Service from inside a database
 //! transaction, where its reader cannot answer.
@@ -24,6 +25,7 @@ use bss_pricing_sdk::read::{CatalogRef, PricingReadV1, ResolveQuery};
 use bss_pricing_sdk::terms::{BillingTiming, InputSource, MeterRef};
 use bss_products_sdk::models::SkuType;
 use plan_support::entry_support::policy_support::MeterProvider;
+use plan_support::entry_support::request;
 use plan_support::{
     Catalog, Fixture, book, holding, id_of, item, plan, policy_entry, publish, scope, setup,
 };
@@ -705,6 +707,119 @@ async fn the_batch_of_checks_reads_the_settings_once_for_the_whole_set() {
     );
 }
 
+// ------------------------------------------------------------------ the temporary settings read (D-573)
+
+async fn read_settings(f: &Fixture, who: &SecurityContext) -> (u16, Value, String) {
+    f.call_as(who, "GET", "/settings", json!({}), None, None)
+        .await
+}
+
+#[tokio::test]
+async fn the_settings_read_with_nothing_set_answers_the_declared_defaults() {
+    let (f, _) = setup().await;
+
+    let (status, body, tag) = read_settings(&f, &f.ctx).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "default_timing": "advance",
+            "default_gl": null,
+            "default_tax_category": null,
+            "invoice_line_templates": {},
+            "currencies": [],
+            "version": 0,
+            "updated_at": null,
+            "updated_by": null,
+            "updated_by_name": null,
+        }),
+        "the answer the door gave a tenant that set nothing, null fields included"
+    );
+    assert_eq!(
+        tag, "",
+        "no ETag: a constant one would confirm a stale copy"
+    );
+}
+
+#[tokio::test]
+async fn the_settings_read_shows_each_value_the_settings_service_holds_now() {
+    let (f, _) = setup().await;
+    let settings = f.settings();
+    set_invoice_defaults(&f, "usage", "{sku} used");
+    f.set_setting(
+        "offered_currencies",
+        json!({ "currencies": ["USD", "EUR"] }),
+    );
+    let before = settings.bulk_reads().len();
+
+    let (status, body, _) = read_settings(&f, &f.ctx).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["default_timing"], "arrears");
+    assert_eq!(body["default_gl"], "9000");
+    assert_eq!(body["default_tax_category"], "std");
+    assert_eq!(
+        body["invoice_line_templates"],
+        json!({ "usage": "{sku} used" })
+    );
+    assert_eq!(
+        body["currencies"],
+        json!(["USD", "EUR"]),
+        "in the stored order"
+    );
+    let reads = settings.bulk_reads();
+    assert_eq!(reads.len() - before, 1, "one bulk read answers the door");
+    let read = reads.last().unwrap();
+    let tenant = f.ctx.subject_tenant_id();
+    assert_eq!(read.scope, format!("/tenants/{tenant}"));
+    assert_eq!(read.subject_id, bss_products_sdk::PRICING_SYSTEM_ACTOR);
+    assert_eq!(read.subject_tenant_id, tenant);
+
+    // A changed value is in the next answer: pricing keeps no copy.
+    f.set_setting("offered_currencies", json!({ "currencies": ["GBP"] }));
+    let (_, body, _) = read_settings(&f, &f.ctx).await;
+    assert_eq!(body["currencies"], json!(["GBP"]));
+}
+
+/// The caller needs pricing's config read and nothing in the Settings Service: the values are read
+/// as pricing's system actor. Without the grant the Settings Service is not asked at all.
+#[tokio::test]
+async fn the_settings_read_asks_for_config_read_before_it_reads_anything() {
+    let (f, _) = setup().await;
+    let settings = f.settings();
+
+    let (status, body, _) = read_settings(&f, &holding(&f, "config:read")).await;
+    assert_eq!(status, 200, "{body}");
+
+    let before = settings.bulk_reads().len();
+    for grant in ["config:settings", "price_book:read", "plan:read"] {
+        let (status, body, _) = read_settings(&f, &holding(&f, grant)).await;
+        assert_eq!(status, 403, "{grant}: {body}");
+    }
+    // The refusal does not depend on the Settings Service: it is 403 while the settings cannot be
+    // read too.
+    settings.fail_reads(Some(Failure::Unavailable));
+    let (status, body, _) =
+        request(&f.denied, &f.ctx, "GET", "/settings", json!({}), None, None).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(settings.bulk_reads().len(), before);
+}
+
+#[tokio::test]
+async fn the_settings_read_is_unavailable_while_the_settings_are() {
+    let (f, _) = setup().await;
+    let settings = f.settings();
+    for outage in OUTAGES {
+        start(&settings, outage);
+        let (status, body, _) = read_settings(&f, &f.ctx).await;
+        assert_eq!(status, 503, "{outage:?}: {body}");
+        assert_eq!(body["detail"], SETTINGS_UNAVAILABLE, "{outage:?}");
+        end(&settings, outage);
+    }
+    assert_eq!(read_settings(&f, &f.ctx).await.0, 200);
+}
+
 // ------------------------------------------------------------------ never inside a transaction
 
 /// The reader double refuses, and counts, a read made inside a transaction, as the Settings
@@ -784,6 +899,9 @@ async fn no_decision_asks_the_settings_service_inside_a_transaction() {
     asked_since("the checks of a revision");
     let (status, body) = submit(&f.fixture, revision).await;
     assert_eq!(status, 201, "{body}");
+
+    assert_eq!(read_settings(&f.fixture, &f.ctx).await.0, 200);
+    asked_since("the settings read");
 
     assert_eq!(
         settings.reads_in_transaction(),

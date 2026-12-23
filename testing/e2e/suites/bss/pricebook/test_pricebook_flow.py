@@ -22,8 +22,8 @@ reads the lifecycle moves its audit rows carry since migration 000008 (P-D-213),
 force has its own path (P-D-214), and a category reads alone with its SKU count (P-D-215). Pricing
 says where a SKU is priced and sold (D-434), a kind's quorum override is reset in both gears
 (D-435, P-D-216), and dimension values are edited one at a time with their use (D-436). The
-tenant settings live in the Settings Service (D-556 to D-558): pricing serves no ``/settings``
-path, and a tenant that set nothing there is offered every currency.
+tenant settings live in the Settings Service (D-556 to D-558): pricing only reads them, on a
+temporary ``/settings`` too (D-573), and a tenant that set nothing there is offered every currency.
 
 Phase 9: a plan item is a SKU and its entry (D-467) and a new plan's code is upper case (D-468); the
 plans list names each plan's current revision and the one in effect (D-460); a plan submit and a
@@ -1163,10 +1163,11 @@ def test_a_skus_history_its_version_in_force_and_its_category_read(api):
 
 @pytest.mark.timeout(120)
 def test_where_a_sku_is_priced_and_sold(api):
-    """D-434 to D-436, D-558 and P-D-216 on the real binary.
+    """D-434 to D-436, D-558, D-573 and P-D-216 on the real binary.
 
-    Pricing serves no ``/settings`` path: the tenant settings are edited through the Settings
-    Service (D-558). The tenant set none there, so the declared ``offered_currencies`` default, an
+    Pricing answers the tenant settings from the Settings Service on a temporary, read-only
+    ``/settings`` (D-573): they are edited through the Settings Service (D-558). The tenant set none
+    there, so the read answers the declared defaults, and the ``offered_currencies`` default, an
     empty list, offers every currency and the EUR book below is created (D-557). A kind's quorum
     override is reset by DELETE in both gears, and the default is never deleted. A SKU priced today
     in a EUR book and sold by a published plan reads where it is priced (its entry with its book,
@@ -1180,9 +1181,22 @@ def test_where_a_sku_is_priced_and_sold(api):
     code = f"E2E-SOLD-{run}"
     policy_before, _ = _policy(api)
     try:
-        # The tenant settings have no door in pricing: the path is an unknown route.
+        # The tenant settings, read from the Settings Service; pricing has no write of them.
         r = api.get(f"{PRICING}/settings")
-        assert r.status_code == 404, r.text
+        assert r.status_code == 200, r.text
+        assert r.json() == {
+            "default_timing": "advance",
+            "default_gl": None,
+            "default_tax_category": None,
+            "invoice_line_templates": {},
+            "currencies": [],
+            "version": 0,
+            "updated_at": None,
+            "updated_by": None,
+            "updated_by_name": None,
+        }, r.text
+        r = api.put(f"{PRICING}/settings", json={}, headers={"If-Match": '"0"'})
+        assert r.status_code == 405, r.text
 
         # Products: an override reset by DELETE; the default is never deleted (P-D-216).
         _products_quorum_zero(api)
