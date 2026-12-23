@@ -1,15 +1,17 @@
-//! Atomic dimension registry operations, and the offered-currency rule of a new book.
+//! Atomic dimension registry operations, the offered-currency rule of a new book, and the answer
+//! of the temporary settings read.
 //!
 //! @cpt-dod:cpt-cf-bss-pricing-dod-dimension-registry:p1
 use super::{
     dto::{
         PricingDimensionKey, PricingDimensionKeyPatch, PricingDimensionRegistry,
-        PricingDimensionValue, PricingDimensionValueUsage, PricingDimensions,
+        PricingDimensionValue, PricingDimensionValueUsage, PricingDimensions, PricingSettingsDto,
     },
     support::{DoorError, audit, conflict, conflict_because, invalid, response, value},
 };
 use crate::{
-    domain::dimension,
+    api::rest::closed_sets::PricingBillingTiming,
+    domain::{dimension, tenant_settings::TenantSettings},
     infra::storage::{
         RepoError,
         entity::dimension_key,
@@ -23,6 +25,27 @@ use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+/// D-573: the tenant settings as `GET /settings` answers them. The Settings Service's reader tells
+/// no version, time or author, so those fields keep the values a read without them had.
+/// # Errors
+/// `CorruptRow` for a billing timing outside the set, which the settings read refuses first.
+pub fn settings_answer(settings: TenantSettings) -> Result<PricingSettingsDto, RepoError> {
+    let defaults = settings.defaults;
+    Ok(PricingSettingsDto {
+        default_timing: PricingBillingTiming::stored(
+            &defaults.default_timing,
+            &"the default_timing setting",
+        )?,
+        default_gl: defaults.default_gl,
+        default_tax_category: defaults.default_tax_category,
+        invoice_line_templates: defaults.invoice_line_templates,
+        currencies: settings.offered_currencies,
+        version: 0,
+        updated_at: None,
+        updated_by: None,
+        updated_by_name: None,
+    })
+}
 /// D-438: a NEW book takes a currency the tenant offers; an empty list offers every currency.
 /// `offered` is the tenant's list as the Settings Service told it before the transaction
 /// (D-557): the book author needs no grant on the settings.

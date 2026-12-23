@@ -1,9 +1,9 @@
 //! Pricing authoring wire contracts, with unique `OpenAPI` names and `snake_case` fields. A closed
 //! set on a response is its `enum` (D-439); a request keeps `string`, so its door's code refuses.
 use crate::api::rest::closed_sets::{
-    PricingApprovalKind, PricingChangeKind, PricingChargeKind, PricingDecisionKind,
-    PricingEligibility, PricingEntryReferenceState, PricingItemReferenceState, PricingModel,
-    PricingPeriod, PricingPlanChange, PricingPriceState, PricingPriceStatus,
+    PricingApprovalKind, PricingBillingTiming, PricingChangeKind, PricingChargeKind,
+    PricingDecisionKind, PricingEligibility, PricingEntryReferenceState, PricingItemReferenceState,
+    PricingModel, PricingPeriod, PricingPlanChange, PricingPriceState, PricingPriceStatus,
     PricingReferenceOpKind, PricingReferenceOpReason, PricingReferenceOpRefKind,
     PricingReferenceOpState, PricingRevisionState, PricingSkuEntryStatus, PricingUnitState,
     PricingVoteOutcome,
@@ -633,6 +633,28 @@ impl From<&crate::domain::currency::KnownCurrency> for PricingCurrency {
 #[toolkit_macros::api_dto(response)]
 pub struct PricingCurrencyTable {
     pub items: Vec<PricingCurrency>,
+}
+/// The response of the temporary `GET /settings` (D-573): the tenant settings the Settings Service
+/// answers, in the shape the door had while pricing stored them.
+#[toolkit_macros::api_dto(response)]
+pub struct PricingSettingsDto {
+    pub default_timing: PricingBillingTiming,
+    pub default_gl: Option<String>,
+    pub default_tax_category: Option<String>,
+    /// One template per SKU type; a type without a template is absent.
+    pub invoice_line_templates: std::collections::BTreeMap<String, String>,
+    /// The currencies a new book may take; empty means any (D-438).
+    pub currencies: Vec<String>,
+    /// Always 0: the settings have no common version, and no write takes one here.
+    pub version: i64,
+    /// Always null: the Settings Service's own record of a setting says when it was changed. Null
+    /// does not mean that nothing was changed.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub updated_at: Option<time::OffsetDateTime>,
+    /// Always null: the Settings Service's own record of a setting says who changed it.
+    pub updated_by: Option<Uuid>,
+    /// Always null, as `updated_by` is.
+    pub updated_by_name: Option<String>,
 }
 #[toolkit_macros::api_dto(request)]
 #[derive(Debug, Clone, serde::Serialize)]
