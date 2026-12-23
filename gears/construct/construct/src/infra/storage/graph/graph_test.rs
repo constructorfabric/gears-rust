@@ -1204,6 +1204,57 @@ async fn a_fact_stored_before_the_linked_schema_is_no_defect_and_new_facts_are_s
 }
 
 #[tokio::test]
+async fn forgetting_the_facts_stored_before_the_linked_schema_removes_them_and_keeps_the_live_ones()
+{
+    use crate::domain::profile_read::StoredProfiles as _;
+    use crate::domain::profile_writes::{SubjectProfiles as _, add_orphan_removals, removals};
+
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Go")]).await;
+    for kind in ["identity", "role", "skill", "preference"] {
+        given_a_legacy_fact(&profiles, kind).await;
+    }
+    let read = profiles
+        .reader()
+        .facts(&profiles.ctx, profiles.subject_key())
+        .await
+        .unwrap();
+    assert_eq!(read.orphans.len(), 4);
+
+    let mut forget = removals(
+        profiles.subject_key(),
+        read.version,
+        &[],
+        Origin::Subject {
+            subject: profiles.subject,
+        },
+    );
+    add_orphan_removals(&mut forget, &read.orphans);
+    let written = profiles
+        .writer()
+        .write(&profiles.ctx, &forget)
+        .await
+        .unwrap();
+
+    assert_eq!(written, Written::Stored);
+    let after = profiles
+        .reader()
+        .facts(&profiles.ctx, profiles.subject_key())
+        .await
+        .unwrap();
+    assert!(after.orphans.is_empty(), "{:?}", after.orphans);
+    assert_eq!(after.facts.len(), 1);
+    assert_eq!(
+        profiles
+            .reader()
+            .unshown(&profiles.ctx, profiles.subject_key())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn the_subjects_read_serves_the_live_facts_with_the_version() {
     use crate::domain::profile_writes::SubjectProfiles as _;
 
