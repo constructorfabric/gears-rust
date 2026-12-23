@@ -192,3 +192,43 @@ async fn the_static_plugin_answers_both_operations_remotely() {
         "a wrong secret is a rejection"
     );
 }
+
+/// A static plaintext endpoint stops start-up in every mode unless `require_tls: false` is
+/// explicit. It would count as resolved, so the host would report ready while the client refuses
+/// every call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plaintext_static_endpoint_stops_the_consumer_host() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let directory = Arc::new(Directory::default());
+    let endpoint = "http://user:s3cret@127.0.0.1:9095";
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let tls = ClientTlsContext::new(mode, std::collections::BTreeMap::new(), None).unwrap();
+        let (runtime, hub, _cancel) =
+            remote_fixture::consumer_host(&directory, &json!({ "endpoint": endpoint }));
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.with_client_tls(Some(tls)).run_gear_phases(),
+        )
+        .await
+        .expect("start-up ends");
+        let message = format!("{:#}", refused.expect_err("start-up is refused"));
+        assert!(
+            message.contains(
+                "gears.consumes-fixture.clients.consumes.authn-resolver.endpoint: \
+                 this client requires TLS by default"
+            ),
+            "{mode:?}: {message}"
+        );
+        assert!(!message.contains("s3cret"), "{mode:?}: {message}");
+        assert!(
+            !hub.for_gear("consumes-fixture")
+                .has_remote_proxy::<dyn authn_resolver_sdk::AuthNResolverApi>(),
+            "{mode:?}: no client is wired"
+        );
+    }
+}

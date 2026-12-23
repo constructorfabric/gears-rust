@@ -121,6 +121,10 @@ Start-up stops with an error naming the config path when:
 - under `native`: `tls.client.bundle` is missing or has no `ca`, a client names a bundle without
   `ca`, a client sets `require_tls: false`, or a static `endpoint` or `grpc_endpoint` is plaintext
   and not exempt (see the exemption below);
+- in every mode: the static `endpoint` of a client that requires TLS by its own default (a remote
+  AuthN resolver) is plaintext, loopback included, and `require_tls: false` is not set. This is
+  checked when the client is wired, before the process reports ready; a co-located provider needs
+  no client and skips it;
 - under `mesh`: `tls.mesh` is missing or empty.
 
 Every `reload_interval`, the bundle files are re-read. New material is checked like at start-up
@@ -133,8 +137,8 @@ material, logs an error naming the bundle and the file, and counts the failure
 every poll is logged and counted once, but the files are validated again on every poll, so a
 renewal staged before its `notBefore` is picked up once it becomes valid.
 
-Under `native`, a client still allows plaintext to a loopback IP literal (`127.0.0.0/8`, `::1`)
-or a UDS. A host name gets no exemption, `localhost` included. An explicit
+Under `native`, a client without a TLS default of its own still allows plaintext to a loopback IP
+literal (`127.0.0.0/8`, `::1`) or a UDS. A host name gets no exemption, `localhost` included. An explicit
 `require_tls: true` refuses every plaintext endpoint in every mode, loopback included; under
 `native` it therefore removes this exemption. In a FIPS build an unset `require_tls` has the same
 effect under `native` and `none`. The directory client has no `require_tls` of its own; see

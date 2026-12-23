@@ -375,6 +375,62 @@ fn only_an_explicit_false_opts_out_of_a_stricter_tls_default() {
     }
 }
 
+/// The start-up check of a static endpoint decides as the client does when it
+/// is built, in every mode and build, and never repeats the endpoint.
+#[tokio::test]
+async fn the_static_endpoint_check_decides_as_a_client_with_its_own_tls_default() {
+    let f = fixture();
+    let none = context(&f, BetweenProcesses::None, Some("internal"));
+    let contexts = [
+        ("no settings", None),
+        ("none", Some(none.clone())),
+        ("none, secure profile", Some(none.with_secure_profile(true))),
+        (
+            "native",
+            Some(context(&f, BetweenProcesses::Native, Some("internal"))),
+        ),
+        (
+            "mesh",
+            Some(context(&f, BetweenProcesses::Mesh, Some("internal"))),
+        ),
+    ];
+    for (mode, ctx) in contexts {
+        for explicit in [None, Some(true), Some(false)] {
+            let t = tuning(None, explicit).with_client_tls(ctx.clone());
+            let opted_out = mode != "native" && explicit == Some(false);
+            let local_only = mode == "none, secure profile";
+            for (endpoint, https, local) in [
+                ("http://user:s3cret@127.0.0.1:8080", false, true),
+                ("http://user:s3cret@[::1]:8080", false, true),
+                ("http://user:s3cret@localhost:8080", false, false),
+                ("http://user:s3cret@authn:8080", false, false),
+                ("https://user:s3cret@127.0.0.1:8443", true, true),
+                ("https://user:s3cret@authn:8443", true, false),
+            ] {
+                let case = format!("{mode}, require_tls {explicit:?}, {endpoint}");
+                let checked = t.check_tls_required_endpoint(endpoint);
+                let accepted = (https || opted_out) && (local || !local_only);
+                assert_eq!(checked.is_ok(), accepted, "{case}: {checked:?}");
+
+                let cfg = t.apply_to(endpoint).with_tls_required_by_default();
+                let built = crate::runtime::client::build_default_http_client("t", &cfg);
+                // Only the scheme decision: a FIPS build without a FIPS
+                // provider refuses to build any TLS client.
+                let refused = matches!(built, Err(toolkit_http::HttpError::InvalidScheme { .. }));
+                assert_eq!(checked.is_err(), refused, "{case}");
+
+                if let Err(message) = checked {
+                    assert!(!message.contains("s3cret"), "{case}: {message}");
+                    assert!(!message.contains("require_tls is"), "{case}: {message}");
+                }
+            }
+        }
+    }
+
+    let unknown = tuning(Some("nope"), None).check_tls_required_endpoint("https://authn:8443");
+    assert!(unknown.unwrap_err().contains("`nope`"));
+}
+
 /// The client's own default holds whichever setter runs last; a client without
 /// one keeps the local exemption.
 #[test]

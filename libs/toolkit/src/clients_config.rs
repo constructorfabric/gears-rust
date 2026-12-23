@@ -188,6 +188,10 @@ fn check_rest_endpoint(endpoint: &str) -> Result<(), &'static str> {
 /// `https` URL. Run at start-up for the gears linked into the binary, before
 /// any is wired; gears of other binaries in a shared config are not checked.
 ///
+/// This check does not know which client a dependency gets. The static endpoint
+/// of one that requires TLS by its own default is checked when it is wired, also
+/// during start-up ([`check_static_rest_endpoint`](crate::discovery::check_static_rest_endpoint)).
+///
 /// # Errors
 /// A section is malformed, or a client breaks a rule; the message names the
 /// config path.

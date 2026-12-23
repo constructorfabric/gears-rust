@@ -439,13 +439,21 @@ impl ClientConfig {
     /// plaintext endpoint fails once there instead of on every call.
     #[must_use]
     pub(crate) fn tls_scheme_violation(&self) -> Option<String> {
+        self.tls_scheme_violation_reason()
+            .map(|reason| format!("{reason}: {}", self.base_url))
+    }
+
+    /// [`Self::tls_scheme_violation`] without `base_url`, which may carry
+    /// credentials.
+    #[must_use]
+    pub(crate) fn tls_scheme_violation_reason(&self) -> Option<String> {
         if self.local_only && !toolkit_security::tls::is_local_endpoint(&self.base_url) {
-            return Some(format!(
+            return Some(
                 "the secure profile (tls.secure_profile) with tls.between_processes none allows \
                  only an inter-process endpoint at a loopback IP literal or a UDS \
-                 (a host name, localhost included, gets no exemption): {}",
-                self.base_url
-            ));
+                 (a host name, localhost included, gets no exemption)"
+                    .to_owned(),
+            );
         }
         if !self.require_tls || is_https(&self.base_url) {
             return None;
@@ -454,23 +462,24 @@ impl ClientConfig {
             if toolkit_security::tls::is_local_endpoint(&self.base_url) {
                 return None;
             }
-            return Some(format!(
+            return Some(
                 "tls.between_processes is native: an inter-process endpoint must be https, \
                  or plaintext to a loopback IP literal or a UDS (a host name, \
-                 localhost included, gets no exemption): {}",
-                self.base_url
-            ));
+                 localhost included, gets no exemption)"
+                    .to_owned(),
+            );
         }
-        let why = if default_require_tls() {
+        let why = if self.tls_policy.required_by_client && !self.tls_policy.plaintext_opt_in {
+            "this client requires TLS by default for every endpoint, loopback included \
+             (only an explicit `require_tls: false` allows plaintext, and \
+             `tls.between_processes: native` refuses that setting)"
+        } else if default_require_tls() {
             "require_tls is on (the default in FIPS builds); set `require_tls: false` \
              to opt in to plaintext"
         } else {
             "require_tls is set"
         };
-        Some(format!(
-            "{why}, but the endpoint scheme is not https: {}",
-            self.base_url
-        ))
+        Some(format!("{why}, but the endpoint scheme is not https"))
     }
 
     /// Check `base_url` against [`Self::require_tls`], for a transport that
@@ -787,6 +796,31 @@ mod tests {
             let tls = ClientConfig::new(url).with_require_tls(true);
             assert!(tls.tls_scheme_violation().is_none(), "{url}");
         }
+    }
+
+    /// The refusal names the client's own default, not a setting the operator
+    /// never made; the opt-out restores the ordinary messages.
+    #[test]
+    fn a_client_default_is_named_as_the_reason_of_the_refusal() {
+        let client = ClientConfig::new("http://127.0.0.1:8080").with_tls_required_by_default();
+        let message = client.tls_scheme_violation().expect("refused");
+        assert_eq!(
+            message,
+            "this client requires TLS by default for every endpoint, loopback included (only an \
+             explicit `require_tls: false` allows plaintext, and `tls.between_processes: native` \
+             refuses that setting), but the endpoint scheme is not https: http://127.0.0.1:8080"
+        );
+        let reason = client.tls_scheme_violation_reason().expect("refused");
+        assert!(!reason.contains("127.0.0.1"), "{reason}");
+
+        let ordinary = ClientConfig::new("http://127.0.0.1:8080").with_require_tls(true);
+        let message = ordinary.tls_scheme_violation().expect("refused");
+        let why = if default_require_tls() {
+            "require_tls is on (the default in FIPS builds)"
+        } else {
+            "require_tls is set"
+        };
+        assert!(message.starts_with(why), "{message}");
     }
 
     #[test]

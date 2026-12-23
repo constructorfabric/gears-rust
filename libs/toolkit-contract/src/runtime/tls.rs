@@ -243,6 +243,12 @@ impl ClientTlsContext {
     /// here; under the secure profile with mode `none` ([`Self::local_only`]) a
     /// non-local endpoint is refused later, when the client is built.
     ///
+    /// This check sees only the settings, not the client. A client that
+    /// requires TLS by its own default (the `AuthN` REST clients) also refuses
+    /// a local plaintext endpoint, in every mode. Its static endpoint is
+    /// checked at start-up too, when `#[toolkit::consumes]` wires the client
+    /// ([`ClientTuning::check_tls_required_endpoint`](crate::wiring::ClientTuning::check_tls_required_endpoint)).
+    ///
     /// # Errors
     /// The endpoint is plaintext and not exempt. The message does not repeat
     /// the endpoint, which may carry credentials.

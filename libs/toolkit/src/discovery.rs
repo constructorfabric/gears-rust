@@ -215,6 +215,10 @@ impl EndpointResolver for StaticEndpointResolver {
         Ok(self.static_grpc_endpoint().map(str::to_owned))
     }
 
+    fn static_rest_endpoint(&self) -> Option<&str> {
+        Some(&self.endpoint)
+    }
+
     fn static_grpc_endpoint(&self) -> Option<&str> {
         Some(self.grpc_endpoint.as_deref().unwrap_or(&self.endpoint))
     }
@@ -252,12 +256,65 @@ impl EndpointResolver for OverrideResolver {
         self.fallback.invalidate(target);
     }
 
+    /// The REST override, else whatever the fallback pins (a directory: none).
+    fn static_rest_endpoint(&self) -> Option<&str> {
+        self.rest
+            .as_deref()
+            .or_else(|| self.fallback.static_rest_endpoint())
+    }
+
     /// The gRPC override, else whatever the fallback pins (a directory: none).
     fn static_grpc_endpoint(&self) -> Option<&str> {
         self.grpc
             .as_deref()
             .or_else(|| self.fallback.static_grpc_endpoint())
     }
+}
+
+/// Whether a REST resolving client requires TLS by its own default, whatever
+/// the build and `tls.between_processes` (ADR-0013 "Exemptions").
+///
+/// Every client gets `false` from the blanket impl. A client whose transport
+/// calls `ClientConfig::with_tls_required_by_default` declares an inherent
+/// `pub const REQUIRES_TLS_BY_DEFAULT: bool = true`, which takes precedence
+/// over this one. `#[toolkit::consumes]` reads the constant and passes it to
+/// [`check_static_rest_endpoint`].
+pub trait ClientTlsDefault {
+    /// The client refuses plaintext, loopback included, unless `require_tls`
+    /// is explicitly `false`.
+    const REQUIRES_TLS_BY_DEFAULT: bool = false;
+}
+
+impl<T: ?Sized> ClientTlsDefault for T {}
+
+/// Start-up check of the REST client that `owner` wires for `dep`, called by
+/// the wire fn of `#[toolkit::consumes]`. When the client requires TLS by its
+/// own default (`requires_tls`, see [`ClientTlsDefault`]) and `resolver` pins a
+/// static endpoint, the endpoint must be one the client accepts: a static
+/// endpoint counts as resolved for readiness, so otherwise the process would
+/// report ready and fail every call. Any other client passes; its static
+/// endpoint is covered by
+/// [`check_client_tls`](crate::clients_config::check_client_tls).
+///
+/// # Errors
+/// The client would refuse the endpoint. The message names the config path and
+/// does not repeat the endpoint, which may carry credentials.
+pub fn check_static_rest_endpoint(
+    requires_tls: bool,
+    owner: &str,
+    dep: &str,
+    resolver: &dyn EndpointResolver,
+    tuning: &toolkit_contract::wiring::ClientTuning,
+) -> anyhow::Result<()> {
+    if !requires_tls {
+        return Ok(());
+    }
+    let Some(endpoint) = resolver.static_rest_endpoint() else {
+        return Ok(());
+    };
+    tuning
+        .check_tls_required_endpoint(endpoint)
+        .map_err(|e| anyhow::anyhow!("gears.{owner}.clients.consumes.{dep}.endpoint: {e}"))
 }
 
 /// Outcome of a [`ConsumerRegistration::wire`] call: whether the dependency was
@@ -532,6 +589,78 @@ mod tests {
             0,
             "reporting a fixed address never looks the directory up"
         );
+    }
+
+    /// Only a fixed REST address is reported: not a gRPC-only override, a
+    /// directory or the null resolver.
+    #[test]
+    fn static_rest_endpoint_reports_only_a_fixed_rest_address() {
+        let pinned = |rest: Option<&str>, fallback: Arc<dyn EndpointResolver>| OverrideResolver {
+            rest: rest.map(str::to_owned),
+            grpc: Some("http://svc:50051".to_owned()),
+            fallback,
+        };
+        let fixed = StaticEndpointResolver::new("http://svc:8080");
+        assert_eq!(fixed.static_rest_endpoint(), Some("http://svc:8080"));
+        assert_eq!(NullEndpointResolver.static_rest_endpoint(), None);
+        let null: Arc<dyn EndpointResolver> = Arc::new(NullEndpointResolver);
+        assert_eq!(
+            pinned(Some("http://a:1"), Arc::clone(&null)).static_rest_endpoint(),
+            Some("http://a:1")
+        );
+        assert_eq!(pinned(None, null).static_rest_endpoint(), None);
+        assert_eq!(
+            pinned(None, Arc::new(fixed)).static_rest_endpoint(),
+            Some("http://svc:8080")
+        );
+    }
+
+    /// A client's inherent constant wins over the blanket `false`, in the form
+    /// `#[toolkit::consumes]` reads it.
+    #[test]
+    fn a_client_declares_its_own_tls_default() {
+        struct Ordinary;
+        struct Strict;
+        impl Strict {
+            const REQUIRES_TLS_BY_DEFAULT: bool = true;
+        }
+        let read = [
+            <Ordinary>::REQUIRES_TLS_BY_DEFAULT,
+            <Strict>::REQUIRES_TLS_BY_DEFAULT,
+        ];
+        assert_eq!(read, [false, true]);
+    }
+
+    /// Only a client that requires TLS by default is checked, only against a
+    /// fixed endpoint; the refusal names the config path, not the endpoint.
+    #[test]
+    fn a_plaintext_static_endpoint_of_a_tls_only_client_is_refused() {
+        let check = |requires_tls, resolver: &dyn EndpointResolver, require_tls| {
+            let tuning = toolkit_contract::wiring::ClientTuning {
+                require_tls,
+                ..Default::default()
+            };
+            check_static_rest_endpoint(requires_tls, "orders", "authn", resolver, &tuning)
+        };
+        let plain = StaticEndpointResolver::new("http://user:s3cret@127.0.0.1:8080");
+        let err = check(true, &plain, None).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "gears.orders.clients.consumes.authn.endpoint: this client requires TLS"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("s3cret"), "{err}");
+
+        check(false, &plain, None).unwrap();
+        check(true, &plain, Some(false)).unwrap();
+        check(true, &NullEndpointResolver, None).unwrap();
+        check(
+            true,
+            &StaticEndpointResolver::new("https://authn:8443"),
+            None,
+        )
+        .unwrap();
     }
 
     #[tokio::test]

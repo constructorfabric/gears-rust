@@ -374,6 +374,22 @@ impl ClientTuning {
         }
     }
 
+    /// Check a static `endpoint` of a client that requires TLS by its own
+    /// default, with the decision that client makes when it is built: this
+    /// tuning applied to `endpoint`, then
+    /// [`ClientConfig::with_tls_required_by_default`](crate::runtime::config::ClientConfig::with_tls_required_by_default).
+    ///
+    /// # Errors
+    /// The client would refuse the endpoint. The message says why and does not
+    /// repeat the endpoint, which may carry credentials.
+    pub fn check_tls_required_endpoint(&self, endpoint: &str) -> Result<(), String> {
+        let config = self.apply_to(endpoint).with_tls_required_by_default();
+        match config.tls_error() {
+            Some(error) => Err(error.to_owned()),
+            None => config.tls_scheme_violation_reason().map_or(Ok(()), Err),
+        }
+    }
+
     /// Apply tuning overrides onto a fresh [`ClientConfig`] built from `endpoint`.
     #[must_use]
     pub fn apply_to(&self, endpoint: impl Into<String>) -> crate::runtime::config::ClientConfig {

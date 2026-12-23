@@ -633,8 +633,12 @@ impl Drop for Consumer {
     }
 }
 
-/// Boot a consumer host resolving `authn-resolver` through `directory`.
-pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
+/// A consumer host whose `clients.consumes.authn-resolver` entry is `client`, with its Hub and
+/// the token that stops it. The caller runs its phases.
+pub fn consumer_host(
+    directory: &Arc<Directory>,
+    client: &Value,
+) -> (HostRuntime, Arc<ClientHub>, CancellationToken) {
     let mut builder = RegistryBuilder::default();
     builder.register_core_with_meta(CONSUMER, &[], Arc::new(ConsumesFixture) as Arc<dyn Gear>);
     let registry = builder.build_topo_sorted().expect("registry");
@@ -651,7 +655,7 @@ pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
             CONSUMER.to_owned(),
             json!({
                 "config": {},
-                "clients": { "consumes": { (GEAR): { "require_tls": false } } }
+                "clients": { "consumes": { (GEAR): client } }
             }),
         )]))),
         DbOptions::None,
@@ -661,6 +665,12 @@ pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
         None,
     )
     .with_internal_token_provider(Some(internal_token()));
+    (runtime, hub, cancel)
+}
+
+/// Boot a consumer host resolving `authn-resolver` through `directory`.
+pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
+    let (runtime, hub, cancel) = consumer_host(directory, &json!({ "require_tls": false }));
     tokio::spawn(runtime.run_gear_phases());
 
     let hub = hub.for_gear(CONSUMER);

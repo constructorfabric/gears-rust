@@ -6,6 +6,8 @@
 //! `contract = [sdk::Api, sdk::OtherApi(from = "other", resolving_client = ...)]`.
 //! A top-level `from` applies to every entry unless the entry sets its own;
 //! `resolving_client` names one contract, so with several it goes on the entry.
+//! With `transport = rest` (the default) the path is also used as a type, so it
+//! names a complete type: a generic client is written with its arguments.
 //! The list expands exactly like one attribute per contract.
 //!
 //! `transport = grpc` (top level, or on an entry) wires the contract's
@@ -20,7 +22,10 @@
 //!   1. short-circuits if a compile-time (local) impl is already in the
 //!      `ClientHub` — a co-located provider wins;
 //!   2. otherwise registers a directory-resolving REST or gRPC client under the
-//!      contract trait, which lazily resolves the provider endpoint per call.
+//!      contract trait, which lazily resolves the provider endpoint per call. A
+//!      REST client with `REQUIRES_TLS_BY_DEFAULT`
+//!      (`toolkit::discovery::ClientTlsDefault`) and a static endpoint it would
+//!      refuse is an error instead, which stops start-up.
 //!
 //! The runtime passes the consuming gear's view of the hub
 //! (`ClientHub::for_gear`), so the proxy belongs to that gear and is built from
@@ -309,6 +314,27 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
         },
     };
 
+    // A static endpoint skips discovery and counts as resolved, so one that the
+    // client refuses on every call must stop start-up. No gRPC client has a TLS
+    // default of its own.
+    let static_endpoint_check = match attr.transport {
+        Transport::Rest => quote! {
+            {
+                // Unused when the client declares the constant itself.
+                #[allow(unused_imports)]
+                use ::toolkit::discovery::ClientTlsDefault as _;
+                ::toolkit::discovery::check_static_rest_endpoint(
+                    <#resolving_client_path>::REQUIRES_TLS_BY_DEFAULT,
+                    #owner_gear,
+                    #from,
+                    ::std::convert::AsRef::as_ref(&__resolver),
+                    &__tuning,
+                )?;
+            }
+        },
+        Transport::Grpc => TokenStream::new(),
+    };
+
     let wire_fn = format_ident!(
         "__toolkit_wire_{}_from_{}",
         contract_ident.to_string().to_snake_case(),
@@ -349,6 +375,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                 }
                 return ::std::result::Result::Ok(#remote);
             }
+            #static_endpoint_check
             // Otherwise register the directory-resolving client. The tuning
             // is prepared by the runtime's proxy-wiring phase from the consumer's
             // `clients.consumes.<dep>` config and carries the process's platform-plane
@@ -458,6 +485,33 @@ mod tests {
             let out = expand(&item);
             assert!(out.contains(r#"owner_gear : "orders-gear""#), "got:\n{out}");
         }
+    }
+
+    /// The static-endpoint check reads the constant of the client it wires and
+    /// runs after a local provider has won; gRPC clients have no such check.
+    #[test]
+    fn a_rest_client_is_checked_against_its_static_endpoint() {
+        let item: syn::ItemStruct = parse_quote!(
+            pub struct Orders;
+        );
+        let out = expand(&item);
+        let check = out.find("check_static_rest_endpoint").expect("the check");
+        assert!(
+            out.contains(
+                "< billing_sdk :: BillingApiRestResolvingClient > :: REQUIRES_TLS_BY_DEFAULT"
+            ),
+            "{out}"
+        );
+        assert!(out.find("try_get_local").expect("local lookup") < check);
+        assert!(check < out.find("register_remote_proxy").expect("registration"));
+
+        let grpc: ConsumesAttr = parse_quote!(
+            contract = billing_sdk::BillingApi,
+            from = "billing",
+            transport = grpc
+        );
+        let out = generate(&grpc, &item).unwrap().to_string();
+        assert!(!out.contains("check_static_rest_endpoint"), "{out}");
     }
 
     #[test]
