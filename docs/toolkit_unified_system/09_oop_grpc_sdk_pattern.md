@@ -341,8 +341,8 @@ gears:
 
 grpc-hub accepts `permissive` only on a loopback, UDS, Windows named-pipe or `none` listener. On a network
 address it refuses to start without `required` enforcement; `allow_unauthenticated_tcp` lifts that check
-for development only. The gRPC client has no TLS yet, so the bearer would also cross the network in clear
-text. A tenant-plane gRPC service is therefore reachable only from the same host.
+for development only. Without `tls` on the hub and an `https` endpoint, the bearer would also cross the
+network in clear text (see [gRPC over TLS](#grpc-over-tls)). A tenant-plane gRPC service is therefore reachable only from the same host.
 
 The `api-contracts` example (`api-contracts/src/grpc_gear.rs`, `config/oop-api-contracts.yaml`) runs this
 setup in the OoP E2E suite.
