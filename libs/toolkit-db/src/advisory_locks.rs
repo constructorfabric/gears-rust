@@ -576,6 +576,8 @@ trait NativeBackend: Sized + Send + Sync + 'static {
     type ConnectOptions: sqlx::ConnectOptions<Connection = <Self::Db as sqlx::Database>::Connection>
         + Clone
         + std::fmt::Debug;
+    /// Server parameters the lock session sets for itself, as every pooled session does.
+    type SessionSettings: Clone + Default + Send + Sync + std::fmt::Debug + 'static;
 
     /// Structured `backend=` log field.
     const BACKEND: &'static str;
@@ -595,24 +597,37 @@ trait NativeBackend: Sized + Send + Sync + 'static {
         key_fingerprint: String,
     ) -> GuardInner;
 
+    /// Set `settings` on a new lock session. The server has `limit` to answer.
+    fn apply_settings(
+        conn: &mut <Self::Db as sqlx::Database>::Connection,
+        settings: &Self::SessionSettings,
+        limit: Duration,
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send;
+
     /// Dedicated single-connection lock pool: no reaping, generation-bumping `after_connect`, and a
     /// liveness ping before hand-out so a dead session forces a reconnect. DB-agnostic, hence a
     /// provided default both backends inherit unchanged.
-    fn pool_options(generation: Arc<AtomicU64>) -> sqlx::pool::PoolOptions<Self::Db> {
-        sqlx::pool::PoolOptions::<Self::Db>::new()
+    fn pool_options(
+        generation: Arc<AtomicU64>,
+        settings: Self::SessionSettings,
+    ) -> sqlx::pool::PoolOptions<Self::Db> {
+        let options = sqlx::pool::PoolOptions::<Self::Db>::new()
             .max_connections(1)
             .min_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-            .test_before_acquire(true)
-            .after_connect(move |_conn, _meta| {
-                let generation = Arc::clone(&generation);
-                Box::pin(async move {
-                    // Release-ordered so a subsequent Acquire-load after `acquire()` observes the bump.
-                    generation.fetch_add(1, Ordering::Release);
-                    Ok(())
-                })
+            .test_before_acquire(true);
+        let limit = options.get_acquire_timeout();
+        options.after_connect(move |conn, _meta| {
+            let generation = Arc::clone(&generation);
+            let settings = settings.clone();
+            Box::pin(async move {
+                Self::apply_settings(conn, &settings, limit).await?;
+                // Release-ordered so a subsequent Acquire-load after `acquire()` observes the bump.
+                generation.fetch_add(1, Ordering::Release);
+                Ok(())
             })
+        })
     }
 
     /// Classify an `sqlx` error as "the session is gone". Defaults to the shared classifier; a
@@ -699,7 +714,7 @@ impl<B: NativeBackend> Drop for Session<B> {
 #[derive(Debug)]
 enum ConnectSpec<B: NativeBackend> {
     Dsn(String),
-    Options(Box<B::ConnectOptions>),
+    Options(Box<B::ConnectOptions>, B::SessionSettings),
 }
 
 /// Lazily-established lock session.
@@ -731,12 +746,12 @@ where
                 let generation = Arc::new(AtomicU64::new(0));
                 let pool = match &self.spec {
                     ConnectSpec::Dsn(dsn) => {
-                        B::pool_options(Arc::clone(&generation))
+                        B::pool_options(Arc::clone(&generation), B::SessionSettings::default())
                             .connect(dsn)
                             .await?
                     }
-                    ConnectSpec::Options(opts) => {
-                        B::pool_options(Arc::clone(&generation))
+                    ConnectSpec::Options(opts, settings) => {
+                        B::pool_options(Arc::clone(&generation), settings.clone())
                             .connect_with((**opts).clone())
                             .await?
                     }
@@ -1049,6 +1064,7 @@ impl NativeBackend for PgBackend {
     type Db = sqlx::Postgres;
     type Key = i64;
     type ConnectOptions = sqlx::postgres::PgConnectOptions;
+    type SessionSettings = crate::pg_session::PgSessionSettings;
 
     const BACKEND: &'static str = "postgres";
     const ACQUIRE_FN: &'static str = "pg_try_advisory_lock";
@@ -1056,6 +1072,14 @@ impl NativeBackend for PgBackend {
 
     fn lock_key(canonical: &str) -> i64 {
         stable_lock_key(canonical)
+    }
+
+    async fn apply_settings(
+        conn: &mut sqlx::PgConnection,
+        settings: &Self::SessionSettings,
+        limit: Duration,
+    ) -> Result<(), sqlx::Error> {
+        settings.apply(conn, limit).await
     }
 
     fn build_guard_inner(
@@ -1143,6 +1167,8 @@ impl NativeBackend for MySqlBackend {
     type Db = sqlx::MySql;
     type Key = String;
     type ConnectOptions = sqlx::mysql::MySqlConnectOptions;
+    /// `params` has no runtime parameters on `MySQL`.
+    type SessionSettings = ();
 
     const BACKEND: &'static str = "mysql";
     const ACQUIRE_FN: &'static str = "GET_LOCK";
@@ -1150,6 +1176,14 @@ impl NativeBackend for MySqlBackend {
 
     fn lock_key(canonical: &str) -> String {
         mysql_lock_name(canonical)
+    }
+
+    async fn apply_settings(
+        _conn: &mut sqlx::MySqlConnection,
+        _settings: &Self::SessionSettings,
+        _limit: Duration,
+    ) -> Result<(), sqlx::Error> {
+        Ok(())
     }
 
     fn build_guard_inner(
@@ -1507,11 +1541,12 @@ impl LockManager {
     #[cfg(feature = "pg")]
     pub fn postgres_lazy(
         opts: sqlx::postgres::PgConnectOptions,
+        settings: crate::pg_session::PgSessionSettings,
         database_scope: u64,
         keepalive: Duration,
     ) -> Result<Self, DbLockError> {
         Ok(Self::from_pg_source(
-            ConnectSpec::Options(Box::new(opts)),
+            ConnectSpec::Options(Box::new(opts), settings),
             database_scope,
             validate_keepalive(keepalive)?,
         ))
@@ -1563,7 +1598,7 @@ impl LockManager {
         keepalive: Duration,
     ) -> Result<Self, DbLockError> {
         Ok(Self::from_mysql_source(
-            ConnectSpec::Options(Box::new(opts)),
+            ConnectSpec::Options(Box::new(opts), ()),
             database_scope,
             validate_keepalive(keepalive)?,
         ))
@@ -1875,6 +1910,34 @@ mod tests {
 
         // Non-connection sqlx errors are NOT connection-lost.
         assert!(!is_connection_lost(&sqlx::Error::RowNotFound));
+    }
+
+    /// The lock session is not one of the pool's: it sets the database's `params` for itself.
+    #[cfg(all(feature = "integration", feature = "pg"))]
+    #[tokio::test]
+    async fn the_lock_session_has_the_runtime_parameters() {
+        use crate::pg_session_live_tests::{params, start_postgres};
+
+        let (_container, config) = start_postgres().await;
+        let handle = crate::options::build_db_handle(
+            crate::DbConnConfig {
+                params: Some(params(&[("lock_timeout", "7s")])),
+                ..config
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let LockBackend::Postgres(source) = &handle.locks.backend else {
+            panic!("not the PostgreSQL lock backend");
+        };
+        let session = source.session().await.unwrap();
+        let lock_timeout: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&session.pool)
+            .await
+            .unwrap();
+        assert_eq!(lock_timeout, "7s");
     }
 
     #[cfg(any(feature = "pg", feature = "mysql"))]

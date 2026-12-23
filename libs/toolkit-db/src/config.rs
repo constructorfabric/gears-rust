@@ -95,8 +95,11 @@ pub struct DbConnConfig {
     ///
     /// Recognized keys are mapped to typed `sqlx` options (`sslmode`,
     /// `application_name`, `statement_cache_capacity`, ...). **Anything else
-    /// is passed to `PostgreSQL` as a server runtime parameter**, i.e. applied
-    /// as if by `SET` on every connection in the pool.
+    /// is a `PostgreSQL` server runtime parameter**, set as if by `SET` on
+    /// every session right after it connects. A pooler in session mode (e.g.
+    /// `PgBouncer`) keeps it for that session; one in transaction mode does not.
+    /// A parameter the server takes only at connection start, such as
+    /// `log_disconnections`, goes in the DSN's `options` instead.
     ///
     /// That catch-all is how session GUCs are configured, and it is easy to
     /// miss because nothing names them:
