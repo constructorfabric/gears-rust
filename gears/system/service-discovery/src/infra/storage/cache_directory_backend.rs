@@ -52,6 +52,18 @@ pub enum StoragePluginHandle {
 
 impl StoragePluginHandle {
     /// Stops the selected storage plugin.
+    #[cfg_attr(
+        not(any(
+            feature = "storage-k8s",
+            feature = "storage-postgres",
+            feature = "storage-redis"
+        )),
+        expect(
+            clippy::unused_async,
+            reason = "without a storage feature the enum has no variant and nothing to await; \
+                      the signature stays the same for every feature set"
+        )
+    )]
     pub async fn stop(self) {
         match self {
             #[cfg(feature = "storage-k8s")]
