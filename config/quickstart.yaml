@@ -82,6 +82,11 @@ logging:
     console_level: debug
     file: "logs/sql.log"
     file_level: debug
+  # Keys are log target prefixes: `<key>` and every `<key>::…` below it. A
+  # hyphen also matches an underscore, so `api-gateway` selects the
+  # `api_gateway` crate. The shared server-side HTTP layers log as
+  # `toolkit_http_middleware`; that section has no file of its own, so its
+  # file output follows `default`.
   api-gateway:
     console_level: debug
     file: "logs/api.log"
@@ -89,6 +94,8 @@ logging:
     max_age_days: 28
     max_backups: 3
     max_size_mb: 100
+  toolkit_http_middleware:
+    console_level: debug
 
 
 # Per-gear configurations using new structure
@@ -124,7 +131,7 @@ gears:
       # (/cf) before matching, so the runtime path is "/mini-chat/v1/chats"
       # (the public URL is "/cf/mini-chat/v1/chats").
       #
-      # NOTE on enforcement (see middleware/throttling.rs): enforcement is driven
+      # NOTE on enforcement (see libs/toolkit-http-middleware/src/throttling.rs): enforcement is driven
       # by the `ThrottlingSpec` attached to the operation IN CODE, which references
       # these zone names. That binding is already wired in the mini-chat gear at
       # gears/mini-chat/.../api/rest/routes/chats.rs (create_chat):

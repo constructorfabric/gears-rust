@@ -50,6 +50,7 @@ use toolkit_security::{
 /// Listener auth policy derived from `OperationSpec`, installed before both auth planes.
 pub use toolkit_security::RouteAuth;
 
+use crate::common::{BearerChallenge, append_bearer_challenge, policy_path};
 use crate::security::{
     InternalTokenHttpError, SecurityContextHttpError, extract_bearer_http,
     extract_internal_token_http,
@@ -458,6 +459,7 @@ pub fn retain_route_plane(auth: RouteAuth, request: &mut Request) -> Result<(), 
             request.headers_mut().remove(INTERNAL_TOKEN_HEADER);
             request.extensions_mut().remove::<PlatformSecurityContext>();
             request.extensions_mut().remove::<PeerAuthenticated>();
+            request.extensions_mut().remove::<PlatformAdmitted>();
         }
         RouteAuth::Platform => {
             request.headers_mut().remove(AUTHORIZATION);
@@ -478,13 +480,31 @@ fn matched_route(request: &Request) -> &str {
 /// Always install inside both auth planes; applies only to [`RouteAuth::Platform`].
 /// Requires a validated platform caller; handlers receive `Extension<PlatformSecurityContext>`
 /// and never a tenant [`SecurityContext`], since [`retain_route_plane`] drops the bearer.
-pub async fn platform_route_middleware(request: Request, next: Next) -> Response {
+/// An admitted request carries [`PlatformAdmitted`].
+pub async fn platform_route_middleware(mut request: Request, next: Next) -> Response {
     if request.extensions().get::<RouteAuth>() == Some(&RouteAuth::Platform)
-        && let Err(refusal) = admit_platform(&request)
+        && let Err(refusal) = admit_platform_request(&mut request)
     {
         return refusal.into_response();
     }
     next.run(request).await
+}
+
+/// Request extension proving that a platform gate admitted the request
+/// ([`admit_platform_request`]); tenant-plane policy layers inside the gate,
+/// such as scope enforcement, skip such a request. Only [`admit_platform_request`]
+/// constructs it, and [`retain_route_plane`] removes it from a tenant route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformAdmitted(());
+
+/// [`admit_platform`], and mark an admitted request with [`PlatformAdmitted`].
+///
+/// # Errors
+/// [`PlatformRefusal`] for both credentials or without a validated platform caller.
+pub fn admit_platform_request(request: &mut Request) -> Result<(), PlatformRefusal> {
+    admit_platform(request)?;
+    request.extensions_mut().insert(PlatformAdmitted(()));
+    Ok(())
 }
 
 /// Canonical 401 refusal from [`admit_platform`], identified by [`Self::reason`].
@@ -561,8 +581,9 @@ pub fn admit_platform(request: &Request) -> Result<(), PlatformRefusal> {
 ///   validated by [`internal_auth_middleware`] when it is installed.
 /// - [`RouteAuth::Platform`] is never bearer-validated: it is admitted here as by
 ///   [`platform_route_middleware`], so it fails closed without the gate.
-/// - A rejected token is `401`; an unreachable backend is `503`; any other
-///   unexpected authentication failure is `500`.
+/// - A refused bearer is `401` with an RFC 6750 challenge; an unreachable
+///   backend is `503`; any other unexpected authentication failure is `500`
+///   (see [`authenticate_tenant_bearer`]).
 ///
 /// Rejections are rendered as canonical RFC 9457 `application/problem+json`
 /// responses (via [`CanonicalError`]) so they match the platform-wide error
@@ -571,13 +592,6 @@ pub fn admit_platform(request: &Request) -> Result<(), PlatformRefusal> {
 ///
 /// The handler is generic over `A`; the concrete authenticator is supplied via
 /// Axum state as `Arc<A>` at the gear/bootstrap layer.
-///
-/// TODO: Rework to align with the gateway's `authn_middleware`
-/// (`gears/system/api-gateway/src/middleware/auth.rs`), the more mature
-/// implementation: route-policy-driven auth requirements (vs. the binary
-/// `AnonymousRoute` marker), CORS-preflight handling, and RFC 6750
-/// `WWW-Authenticate` Bearer challenges. Part of consolidating all gateway
-/// middlewares into this crate.
 pub async fn security_context_middleware<A>(
     State(authenticator): State<Arc<A>>,
     mut request: Request,
@@ -589,7 +603,7 @@ where
     // The tenant plane has no say on a platform route; admitting here keeps it closed
     // without the gate.
     if request.extensions().get::<RouteAuth>() == Some(&RouteAuth::Platform) {
-        return match admit_platform(&request) {
+        return match admit_platform_request(&mut request) {
             Ok(()) => next.run(request).await,
             Err(refusal) => refusal.into_response(),
         };
@@ -599,54 +613,161 @@ where
         return next.run(request).await;
     }
 
-    match extract_bearer_http(request.headers()) {
-        Ok(token) => match authenticator.authenticate(token.expose_secret()).await {
-            Ok(secctx) => {
-                request.extensions_mut().insert(secctx);
-            }
-            Err(err) => return authn_error_to_response(&err),
-        },
-        Err(SecurityContextHttpError::MissingAuthHeader) => {
-            return unauthenticated("MISSING_BEARER");
-        }
-        Err(SecurityContextHttpError::InvalidAuthHeader | SecurityContextHttpError::EmptyToken) => {
-            return unauthenticated("INVALID_BEARER");
+    match authenticate_tenant_bearer(authenticator.as_ref(), &mut request).await {
+        Ok(()) => next.run(request).await,
+        Err(refusal) => {
+            log_backend_refusal(refusal);
+            refusal.into_response()
         }
     }
-    next.run(request).await
 }
 
-/// Map a neutral [`AuthNError`] to a canonical `problem+json` response.
+/// The `OoP` listener's log line for an authenticator outcome. The neutral
+/// [`BearerAuthenticator`] carries no diagnostics, so this generic line is the
+/// only record of it; a malformed or missing bearer is a client error logged at
+/// debug by [`authenticate_tenant_bearer`].
+fn log_backend_refusal(refusal: TenantBearerRefusal) {
+    match refusal {
+        TenantBearerRefusal::MissingBearer | TenantBearerRefusal::InvalidBearer => {}
+        TenantBearerRefusal::Rejected => {
+            tracing::warn!("bearer token rejected: invalid or expired");
+        }
+        TenantBearerRefusal::Unavailable => {
+            tracing::warn!("bearer token validation: authentication backend unavailable");
+        }
+        TenantBearerRefusal::Failed => {
+            tracing::error!("bearer token validation: unexpected infrastructure failure");
+        }
+    }
+}
+
+/// Why [`authenticate_tenant_bearer`] refused a request, rendered by its
+/// [`IntoResponse`] as the canonical `problem+json` the gateway and the `OoP`
+/// listeners answer with.
 ///
-/// The token and any provider-specific detail are never surfaced on the wire.
-fn authn_error_to_response(err: &AuthNError) -> Response {
+/// The three bearer refusals are `401` with an RFC 6750 `WWW-Authenticate`
+/// challenge; a backend failure carries none, since a new token would not help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TenantBearerRefusal {
+    /// No `Authorization` header: `401` `MISSING_BEARER`, `Bearer realm="api"`.
+    MissingBearer,
+    /// A malformed `Authorization` input — duplicate fields, another scheme, an
+    /// empty token or whitespace inside it: `401` `INVALID_BEARER`,
+    /// `Bearer error="invalid_token"`.
+    InvalidBearer,
+    /// The authenticator rejected the token: `401` `AUTHN_FAILED`,
+    /// `Bearer error="invalid_token"`.
+    Rejected,
+    /// The authentication backend is unavailable: `503` with `Retry-After`.
+    Unavailable,
+    /// Any other authentication-infrastructure failure: `500`.
+    Failed,
+}
+
+impl IntoResponse for TenantBearerRefusal {
+    fn into_response(self) -> Response {
+        // Exhaustive on purpose: a new refusal must be given its wire answer.
+        let (reason, challenge) = match self {
+            Self::MissingBearer => ("MISSING_BEARER", BearerChallenge::NoCredentials),
+            Self::InvalidBearer => ("INVALID_BEARER", BearerChallenge::InvalidToken),
+            Self::Rejected => ("AUTHN_FAILED", BearerChallenge::InvalidToken),
+            Self::Unavailable => {
+                return CanonicalError::service_unavailable()
+                    .with_retry_after_seconds(AUTH_RETRY_AFTER_SECONDS)
+                    .create()
+                    .into_response();
+            }
+            Self::Failed => {
+                return CanonicalError::internal(AUTH_INFRA_FAILURE_DETAIL)
+                    .create()
+                    .into_response();
+            }
+        };
+        let mut response = unauthenticated(reason);
+        append_bearer_challenge(&mut response, challenge);
+        response
+    }
+}
+
+/// Validate the request's tenant bearer with `authenticator` and insert the
+/// reconstructed [`SecurityContext`] into its extensions.
+///
+/// The one tenant-plane check both the gateway and the `OoP` listeners run: the
+/// receiving hop parses `Authorization` itself (a forwarded single bearer would
+/// otherwise hide ambiguous headers) and re-validates the token, with no
+/// trusted-peer fast path. A rejection is never anonymity, and an unavailable
+/// backend is never a `401`. Neither the token nor backend diagnostics reach the
+/// response.
+///
+/// Only the client-side outcomes (a missing or malformed bearer, success) are
+/// logged here, at debug. The authenticator's own outcome is left to the
+/// caller: the gateway's authenticator logs the resolver's detail, and the
+/// `OoP` [`security_context_middleware`] logs a generic line for its neutral
+/// authenticator, so each failure is logged once.
+///
+/// # Errors
+/// [`TenantBearerRefusal`] when the bearer is missing, malformed or rejected,
+/// or the backend fails.
+pub async fn authenticate_tenant_bearer<A>(
+    authenticator: &A,
+    request: &mut Request,
+) -> Result<(), TenantBearerRefusal>
+where
+    A: BearerAuthenticator,
+{
+    // `policy_path` allocates, so it is evaluated inside the `debug!` fields,
+    // which `tracing` skips when the level is disabled.
+    let presented = match extract_bearer_http(request.headers()) {
+        Ok(presented) => presented,
+        Err(SecurityContextHttpError::MissingAuthHeader) => {
+            tracing::debug!(
+                method = %request.method(),
+                path = %policy_path(request),
+                "authentication failed: missing bearer token"
+            );
+            return Err(TenantBearerRefusal::MissingBearer);
+        }
+        Err(SecurityContextHttpError::InvalidAuthHeader | SecurityContextHttpError::EmptyToken) => {
+            tracing::debug!(
+                method = %request.method(),
+                path = %policy_path(request),
+                "authentication failed: malformed bearer"
+            );
+            return Err(TenantBearerRefusal::InvalidBearer);
+        }
+    };
+    match authenticator.authenticate(presented.expose_secret()).await {
+        Ok(security_context) => {
+            tracing::debug!(
+                method = %request.method(),
+                path = %policy_path(request),
+                subject_id = %security_context.subject_id(),
+                "authentication succeeded"
+            );
+            request.extensions_mut().insert(security_context);
+            Ok(())
+        }
+        Err(err) => Err(bearer_refusal(&err)),
+    }
+}
+
+/// Map a neutral [`AuthNError`] to its refusal. The token and any
+/// provider-specific detail are never surfaced on the wire.
+fn bearer_refusal(err: &AuthNError) -> TenantBearerRefusal {
     match err {
         // A reachable backend that rejected the token: the caller's credential
         // is bad (401).
-        AuthNError::InvalidToken => {
-            tracing::warn!("bearer token rejected: invalid or expired");
-            unauthenticated("AUTHN_FAILED")
-        }
+        AuthNError::InvalidToken => TenantBearerRefusal::Rejected,
         // The backend could not be reached: surface 503 with a retry hint so
         // callers can distinguish "try later" from "your token is bad".
-        AuthNError::Unavailable => {
-            tracing::warn!("bearer token validation: authentication backend unavailable");
-            CanonicalError::service_unavailable()
-                .with_retry_after_seconds(AUTH_RETRY_AFTER_SECONDS)
-                .create()
-                .into_response()
-        }
+        AuthNError::Unavailable => TenantBearerRefusal::Unavailable,
         // `Other` (and, defensively, any future neutral variant) is an
         // unexpected authentication-infrastructure failure, not a bad
         // credential — surface 500 rather than blaming the caller. The
         // diagnostic detail is redacted on the wire by `CanonicalError`.
         // `AuthNError` is `#[non_exhaustive]`, so the wildcard is required.
-        _ => {
-            tracing::error!("bearer token validation: unexpected infrastructure failure");
-            CanonicalError::internal(AUTH_INFRA_FAILURE_DETAIL)
-                .create()
-                .into_response()
-        }
+        _ => TenantBearerRefusal::Failed,
     }
 }
 

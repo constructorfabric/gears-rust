@@ -972,6 +972,8 @@ from that error alone.
 3. Temporarily exclude the failing URI on that route. Ask Directory for a
    different serving address and require acknowledgement of filtering. An old
    server can answer ordinary discovery but cannot authorize this replay.
+   Directory supports this through the
+   [filtered lookups](../../../libs/system-sdks/sdks/directory/README.md#replace-a-failed-endpoint).
    A late failure from an excluded URI must not evict the replacement.
 4. Concurrent retries share the filtered lookup within one resolver, route
    generation and exclusion set. Each caller retains its deadline. If the task
@@ -1022,6 +1024,7 @@ Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-
 - `#[toolkit::consumes]` generates a `ConsumerRegistration`. HostRuntime wires system and GTS publication clients early, then remaining consumers after application `init` and before `post_init`. A shared provider registration, including a provider-selected transport client, wins (`WireOutcome::Local`); otherwise the owner gets its own resolving client (`Remote` over REST by default, `RemoteGrpc` when declared `transport = grpc`) with its own `clients.consumes` tuning, including `require_tls`. The batch shares the discovery resolver unless overridden. The process supplies platform credentials. Unregistered owners use the process-wide hub. Consumers use `get()`/`try_get()` unchanged.
 - Only discovery-bound remote dependencies add discovery gates to `/readyz`. Local and static-endpoint (`endpoint`/`grpc_endpoint`) bindings are resolved at wiring time.
 - `#[toolkit::consumes]` adds no startup or drain edges. Legacy `#[toolkit::gear(deps = [...])]` still links the provider and orders initialization.
+- What `#[toolkit::provides]` and `#[toolkit::consumes]` declare is read by `toolkit-macro-model` ([ADR toolkit/0006](../../adrs/toolkit/0006-toolkit-shared-macro-model.md)): one record per contract with its provider and transport. The model also derives the owner gear the runtime keys `clients.consumes` on (`source::Consumer`). The macros generate the wiring from those records; source tools read the same records without building the gear.
 - An eager provider that must be visible before consumer wiring registers its implementation directly or calls its generated `wire_*` methods explicitly in `init`.
 
 ### D1: Two-Layer Trait Architecture

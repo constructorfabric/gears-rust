@@ -33,5 +33,7 @@ pub(crate) mod streaming;
 pub(crate) mod upload_drain;
 /// WebSocket tunnel relay.
 pub(crate) mod websocket;
+#[cfg(test)]
+mod websocket_sdk_tests;
 
 pub(crate) use service::DataPlaneServiceImpl;

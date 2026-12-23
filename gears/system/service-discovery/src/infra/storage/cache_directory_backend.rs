@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,9 @@ use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use toolkit::directory::RegistrationLease;
-use toolkit::runtime::{Endpoint, GearInstance, GrpcServiceNameConflict, ReportedState};
+use toolkit::runtime::{
+    Endpoint, GearInstance, GrpcServiceNameConflict, ReportedState, ScopedContractPolicy,
+};
 #[cfg(any(
     feature = "storage-k8s",
     feature = "storage-postgres",
@@ -31,7 +33,7 @@ use uuid::Uuid;
 
 use crate::config::{StorageBackend, StorageConfig};
 use crate::directory_backend::{
-    DirectoryBackend, DirectoryBackendError, DirectoryChange, DirectoryChangeStream,
+    ClaimOwner, DirectoryBackend, DirectoryBackendError, DirectoryChange, DirectoryChangeStream,
     DirectoryRecord, RegistrationRequest, ServiceClaim,
 };
 
@@ -69,13 +71,14 @@ impl StoragePluginHandle {
 pub async fn build_selected_backend(
     config: StorageConfig,
     grace: Duration,
+    scoped: Arc<ScopedContractPolicy>,
 ) -> anyhow::Result<Option<(Arc<dyn DirectoryBackend>, StoragePluginHandle)>> {
     #[cfg(not(any(
         feature = "storage-k8s",
         feature = "storage-postgres",
         feature = "storage-redis"
     )))]
-    let _ = (&config.k8s, &config.postgres, &config.redis, grace);
+    let _ = (&config.k8s, &config.postgres, &config.redis, grace, &scoped);
     match config.backend {
         StorageBackend::Memory => Ok(None),
         StorageBackend::K8s => {
@@ -93,9 +96,14 @@ pub async fn build_selected_backend(
                     .build_and_start()
                     .await
                     .context("failed to start Kubernetes cache plugin")?;
-                started_directory_backend(handle.cache(), StoragePluginHandle::K8s(handle), grace)
-                    .await
-                    .map(Some)
+                started_directory_backend(
+                    handle.cache(),
+                    StoragePluginHandle::K8s(handle),
+                    grace,
+                    scoped,
+                )
+                .await
+                .map(Some)
             }
             #[cfg(not(feature = "storage-k8s"))]
             {
@@ -123,6 +131,7 @@ pub async fn build_selected_backend(
                     handle.cache(),
                     StoragePluginHandle::Postgres(handle),
                     grace,
+                    scoped,
                 )
                 .await
                 .map(Some)
@@ -157,9 +166,14 @@ pub async fn build_selected_backend(
                     .build_and_start()
                     .await
                     .context("failed to start Redis cache plugin")?;
-                started_directory_backend(handle.cache(), StoragePluginHandle::Redis(handle), grace)
-                    .await
-                    .map(Some)
+                started_directory_backend(
+                    handle.cache(),
+                    StoragePluginHandle::Redis(handle),
+                    grace,
+                    scoped,
+                )
+                .await
+                .map(Some)
             }
             #[cfg(not(feature = "storage-redis"))]
             {
@@ -179,9 +193,10 @@ async fn started_directory_backend(
     cache: Arc<dyn ClusterCacheBackend>,
     handle: StoragePluginHandle,
     grace: Duration,
+    scoped: Arc<ScopedContractPolicy>,
 ) -> anyhow::Result<(Arc<dyn DirectoryBackend>, StoragePluginHandle)> {
     match CacheDirectoryBackend::new(cache, grace) {
-        Ok(backend) => Ok((Arc::new(backend), handle)),
+        Ok(backend) => Ok((Arc::new(backend.with_scoped_contracts(scoped)), handle)),
         Err(error) => {
             handle.stop().await;
             Err(error.into())
@@ -198,6 +213,9 @@ const CLAIM_PREFIX: &str = "directory/claim/";
 const PREFIX_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CAS_RETRIES: usize = 16;
 const CLAIM_RESERVATION_TTL: Duration = Duration::from_secs(60);
+/// The end of the year 9999: a reservation time that never expires in practice
+/// and that `SystemTime` can represent on every platform.
+const SHARED_CLAIM_STARTED_AT_MS: u64 = 253_402_300_799_000;
 // A replica can close a lease after its clock has passed the cutoff by the
 // deployment's maximum clock skew. Cache TTL is only a reclamation backstop.
 const CLOSURE_CLOCK_MARGIN: Duration = Duration::from_secs(1);
@@ -368,7 +386,62 @@ enum StoredClaim {
         previous_owner: Option<String>,
         token: Uuid,
         started_at_ms: u64,
+        /// Marks a [shared](StoredClaim::shared) claim, not a reservation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared: bool,
     },
+}
+
+impl StoredClaim {
+    /// The claim of a scoped service, held by all its configured publishers.
+    ///
+    /// A replica that predates shared claims ignores the marker. It then sees a
+    /// reservation by an unnamed gear that never expires, so it hides the
+    /// service, refuses to register it and leaves the claim alone. The value is
+    /// constant, so concurrent publishers write the same bytes.
+    fn shared() -> Self {
+        Self::Pending {
+            owner: String::new(),
+            previous_owner: None,
+            token: Uuid::nil(),
+            started_at_ms: SHARED_CLAIM_STARTED_AT_MS,
+            shared: true,
+        }
+    }
+
+    fn vacant() -> Self {
+        Self::Stable {
+            owner: String::new(),
+        }
+    }
+
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Pending { shared: true, .. })
+    }
+
+    fn settled_owner(&self) -> ClaimOwner {
+        match self {
+            Self::Pending { shared: true, .. } => ClaimOwner::Shared,
+            Self::Stable { owner } if !owner.is_empty() => ClaimOwner::Gear(owner.clone()),
+            Self::Stable { .. } | Self::Pending { .. } => ClaimOwner::Unclaimed,
+        }
+    }
+
+    /// The gears that hold, reserve or would regain this claim.
+    fn holders(&self) -> impl Iterator<Item = &str> {
+        let (owner, previous) = match self {
+            Self::Stable { owner } => (owner, None),
+            Self::Pending {
+                owner,
+                previous_owner,
+                ..
+            } => (owner, previous_owner.as_ref()),
+        };
+        std::iter::once(owner)
+            .chain(previous)
+            .map(String::as_str)
+            .filter(|holder| !holder.is_empty())
+    }
 }
 
 type InstanceKey = (String, Uuid);
@@ -400,6 +473,8 @@ pub struct CacheDirectoryBackend {
     /// Claim-filtered starting point for the next feed poll after a snapshot.
     snapshot: Arc<Mutex<Vec<DirectoryRecord>>>,
     grace: Duration,
+    /// Services that several gears may publish at the same time.
+    scoped: Arc<ScopedContractPolicy>,
 }
 
 impl CacheDirectoryBackend {
@@ -423,7 +498,16 @@ impl CacheDirectoryBackend {
             registrations: Arc::new(Mutex::new(HashMap::new())),
             snapshot: Arc::new(Mutex::new(Vec::new())),
             grace,
+            scoped: Arc::default(),
         })
+    }
+
+    /// Share the gRPC services named in `policy` between their publishers.
+    /// Every replica of one store must use the same policy.
+    #[must_use]
+    pub fn with_scoped_contracts(mut self, policy: Arc<ScopedContractPolicy>) -> Self {
+        self.scoped = policy;
+        self
     }
 
     fn check_deadline_clock(&self) -> Result<(), DirectoryBackendError> {
@@ -640,22 +724,29 @@ impl CacheDirectoryBackend {
         Ok(records)
     }
 
+    /// The one gear that owns `service`, if its claim is settled and exclusive.
+    #[cfg(test)]
     async fn claim_owner(&self, service: &str) -> Result<Option<String>, DirectoryBackendError> {
-        Ok(self.observe_claim(service).await?.1)
+        Ok(match self.observe_claim(service).await?.1 {
+            ClaimOwner::Gear(owner) => Some(owner),
+            ClaimOwner::Unclaimed | ClaimOwner::Shared => None,
+        })
     }
 
     async fn observe_claim(
         &self,
         service: &str,
-    ) -> Result<(u64, Option<String>), DirectoryBackendError> {
+    ) -> Result<(u64, ClaimOwner), DirectoryBackendError> {
         let Some(entry) = self.get_entry(&Self::claim_key(service)).await? else {
-            return Ok((0, None));
+            return Ok((0, ClaimOwner::Unclaimed));
         };
-        let owner = match Self::decode::<StoredClaim>(&entry.value)? {
-            StoredClaim::Stable { owner } if !owner.is_empty() => Some(owner),
-            StoredClaim::Stable { .. } | StoredClaim::Pending { .. } => None,
-        };
+        let owner = Self::decode::<StoredClaim>(&entry.value)?.settled_owner();
         Ok((entry.version, owner))
+    }
+
+    /// Whether `owner` lets `gear` advertise `service` under this replica's policy.
+    fn admits(&self, owner: &ClaimOwner, service: &str, gear: &str) -> bool {
+        owner.admits(service, gear, &self.scoped)
     }
 
     async fn claim_matches_registration(
@@ -667,8 +758,113 @@ impl CacheDirectoryBackend {
             return Ok(false);
         };
         Ok(match Self::decode::<StoredClaim>(&entry.value)? {
+            claim if claim.is_shared() => self.admits(&ClaimOwner::Shared, service, gear),
             StoredClaim::Stable { owner } | StoredClaim::Pending { owner, .. } => owner == gear,
         })
+    }
+
+    /// Gears with a stored registration that advertises `service`. Like
+    /// [`live_owner_for_gear`](Self::live_owner_for_gear), this follows durable
+    /// lease closure rather than the local cutoff.
+    async fn advertisers(&self, service: &str) -> Result<BTreeSet<String>, DirectoryBackendError> {
+        Ok(self
+            .load_records(false)
+            .await?
+            .into_iter()
+            .filter(|record| record.instance.grpc_services.contains_key(service))
+            .map(|record| record.instance.gear.clone())
+            .collect())
+    }
+
+    /// Whether a live gear outside the publisher list holds the claim of a
+    /// scoped `service`.
+    async fn has_live_unlisted_holder(
+        &self,
+        service: &str,
+        claim: &StoredClaim,
+        grace: Duration,
+    ) -> Result<Option<String>, DirectoryBackendError> {
+        for holder in claim.holders() {
+            if !self.scoped.allows_service(service, holder)
+                && self.live_owner_for_gear(service, holder, grace).await?
+            {
+                return Ok(Some(holder.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Put the claim of a scoped `service` into the shared state, so that every
+    /// configured publisher can advertise it. There is nothing to roll back: a
+    /// shared claim without a live publisher exposes nothing.
+    ///
+    /// The write is conditional on the claim version read here. A registration
+    /// advances that version after publishing its record, so an exclusive owner
+    /// that this check did not see either fails the write or fails its own
+    /// confirmation.
+    async fn share_claim(
+        &self,
+        service: &str,
+        gear: &str,
+        grace: Duration,
+    ) -> Result<(), DirectoryBackendError> {
+        self.scoped.check_service(service, gear)?;
+        let key = Self::claim_key(service);
+        let value = Self::encode(&StoredClaim::shared())?;
+        for _ in 0..MAX_CAS_RETRIES {
+            let current = self.get_entry(&key).await?;
+            if let Some(entry) = &current {
+                let claim = Self::decode::<StoredClaim>(&entry.value)?;
+                if claim.is_shared() {
+                    return Ok(());
+                }
+                if let StoredClaim::Pending { owner, .. } = claim {
+                    return Err(conflict(service, owner));
+                }
+                if let Some(holder) = self
+                    .has_live_unlisted_holder(service, &claim, grace)
+                    .await?
+                {
+                    return Err(conflict(service, holder));
+                }
+            }
+            if self.replace_claim(&key, current.as_ref(), &value).await? {
+                return Ok(());
+            }
+        }
+        Err(unavailable(anyhow::anyhow!(
+            "shared claim contention exceeded retry limit for service {service}"
+        )))
+    }
+
+    /// Write `value` over the claim observed as `current`. Returns `false` when
+    /// the claim changed in the meantime.
+    async fn replace_claim(
+        &self,
+        key: &str,
+        current: Option<&CacheEntry>,
+        value: &[u8],
+    ) -> Result<bool, DirectoryBackendError> {
+        let written = match current {
+            Some(entry) => self
+                .cache
+                .compare_and_swap(key, entry.version, value, Ttl::Indefinite)
+                .await
+                .map(|_| true),
+            None => self
+                .cache
+                .put_if_absent(PutRequest {
+                    key,
+                    value,
+                    ttl: Ttl::Indefinite,
+                })
+                .await
+                .map(|entry| entry.is_some()),
+        };
+        match written {
+            Err(cluster_sdk::ClusterError::CasConflict { .. }) => Ok(false),
+            result => result.map_err(Self::cache_error),
+        }
     }
 
     async fn live_owner_for_gear(
@@ -710,6 +906,10 @@ impl CacheDirectoryBackend {
         gear: &str,
         grace: Duration,
     ) -> Result<Option<ClaimReservation>, DirectoryBackendError> {
+        if self.scoped.is_scoped_service(service) {
+            self.share_claim(service, gear, grace).await?;
+            return Ok(None);
+        }
         let key = Self::claim_key(service);
         for _ in 0..MAX_CAS_RETRIES {
             let current = self.get_entry(&key).await?;
@@ -726,6 +926,17 @@ impl CacheDirectoryBackend {
                     }
                     Some(owner)
                 }
+                // The service is not scoped here, but replicas with another
+                // policy shared it. Take it over only from no one. A publisher
+                // this scan misses advances the claim version, or finds the
+                // claim gone, when it confirms its registration.
+                Some(claim) if claim.is_shared() => {
+                    let other = self.advertisers(service).await?;
+                    if let Some(other) = other.into_iter().find(|other| other != gear) {
+                        return Err(conflict(service, other));
+                    }
+                    None
+                }
                 Some(StoredClaim::Pending { owner, .. }) => {
                     return Err(conflict(service, owner));
                 }
@@ -736,6 +947,7 @@ impl CacheDirectoryBackend {
                 previous_owner: previous_owner.clone(),
                 token: Uuid::new_v4(),
                 started_at_ms: to_millis(SystemTime::now())?,
+                shared: false,
             };
             let pending_value = Self::encode(&pending)?;
             let reserved = match current.as_ref() {
@@ -761,11 +973,7 @@ impl CacheDirectoryBackend {
                         owner: gear.to_owned(),
                         pending_version: reserved_entry.version,
                         previous_value: current.map_or_else(
-                            || {
-                                Self::encode(&StoredClaim::Stable {
-                                    owner: String::new(),
-                                })
-                            },
+                            || Self::encode(&StoredClaim::vacant()),
                             |entry| Ok(entry.value),
                         )?,
                     };
@@ -846,7 +1054,10 @@ impl CacheDirectoryBackend {
                 return Err(conflict(service, "unknown".to_owned()));
             };
             match Self::decode::<StoredClaim>(&entry.value)? {
-                StoredClaim::Stable { owner } if owner == gear => {}
+                claim if self.admits(&claim.settled_owner(), service, gear) => {}
+                claim if claim.is_shared() => {
+                    return Err(conflict(service, SHARED_CLAIM_HOLDER.to_owned()));
+                }
                 StoredClaim::Stable { owner } | StoredClaim::Pending { owner, .. } => {
                     let owner = if owner.is_empty() {
                         "unknown".to_owned()
@@ -870,7 +1081,7 @@ impl CacheDirectoryBackend {
                     ..
                 }) if current.version > entry.version && current.value == entry.value => {
                     // This read came after publication. Claim keys are retained,
-                    // so another writer advanced exactly this stable claim
+                    // so another writer advanced exactly this settled claim
                     // after our read and fenced any older cleanup version.
                     return Ok(current.version);
                 }
@@ -1068,9 +1279,7 @@ impl CacheDirectoryBackend {
                     .live_owner_for_gear(service, &stored.gear, self.grace)
                     .await?
             {
-                let empty_claim = Self::encode(&StoredClaim::Stable {
-                    owner: String::new(),
-                })?;
+                let empty_claim = Self::encode(&StoredClaim::vacant())?;
                 if let Err(error) = self
                     .cache
                     .compare_and_swap(&claim_key, entry.version, &empty_claim, Ttl::Indefinite)
@@ -1408,12 +1617,12 @@ impl CacheDirectoryBackend {
                 .claim_matches_registration(service, &stored.gear)
                 .await?
             {
-                return Err(conflict(
-                    service,
-                    self.claim_owner(service)
-                        .await?
-                        .unwrap_or_else(|| "unknown".to_owned()),
-                ));
+                let holder = match self.observe_claim(service).await?.1 {
+                    ClaimOwner::Gear(owner) => owner,
+                    ClaimOwner::Shared => SHARED_CLAIM_HOLDER.to_owned(),
+                    ClaimOwner::Unclaimed => "unknown".to_owned(),
+                };
+                return Err(conflict(service, holder));
             }
         }
         Ok(())
@@ -1529,7 +1738,7 @@ impl CacheDirectoryBackend {
         let mut claims = HashMap::new();
         for (service, endpoint) in std::mem::take(&mut instance.grpc_services) {
             let (version, owner) = self.observe_claim(&service).await?;
-            let visible = owner.as_deref() == Some(instance.gear.as_str());
+            let visible = self.admits(&owner, &service, &instance.gear);
             if visible {
                 instance
                     .grpc_services
@@ -1838,6 +2047,18 @@ impl CacheDirectoryBackend {
                 continue;
             };
             let current = Self::decode::<StoredClaim>(&entry.value)?;
+            if current.is_shared() || self.scoped.is_scoped_service(&service) {
+                if let Some(target) = self
+                    .scoped_claim_target(&service, &current, live_records, grace, now)
+                    .await?
+                    && let Err(error) = self
+                        .replace_claim(&key, Some(&entry), &Self::encode(&target)?)
+                        .await
+                {
+                    tracing::warn!(%key, %error, "failed to reconcile scoped service claim");
+                }
+                continue;
+            }
             // The owner of an already-stable claim, captured before
             // `claim_reconciliation_target` consumes `current`.
             let stable_owner = match &current {
@@ -1872,6 +2093,53 @@ impl CacheDirectoryBackend {
         Ok(())
     }
 
+    /// The state the janitor should give the claim of a service that is scoped
+    /// here or is already shared, or `None` to leave it as it is.
+    async fn scoped_claim_target(
+        &self,
+        service: &str,
+        claim: &StoredClaim,
+        live_records: &[DirectoryRecord],
+        grace: Duration,
+        now: SystemTime,
+    ) -> Result<Option<StoredClaim>, DirectoryBackendError> {
+        if claim.is_shared() {
+            if self.scoped.is_scoped_service(service) {
+                return Ok(None);
+            }
+            // The service is no longer scoped here. Return it to exclusive
+            // ownership once at most one gear advertises it. This scan follows
+            // the claim read, so a later publisher fails the versioned write.
+            let mut advertisers = self.advertisers(service).await?;
+            return Ok(match advertisers.len() {
+                0 => Some(StoredClaim::vacant()),
+                1 => advertisers
+                    .pop_first()
+                    .map(|owner| StoredClaim::Stable { owner }),
+                _ => None,
+            });
+        }
+        if let StoredClaim::Pending { started_at_ms, .. } = claim
+            && !reservation_expired(*started_at_ms, now)?
+        {
+            return Ok(None);
+        }
+        if self
+            .has_live_unlisted_holder(service, claim, grace)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        // Share the claim even without a live publisher. Sharing exposes
+        // nothing by itself, and `live_records` can predate a registration.
+        let published = live_records.iter().any(|record| {
+            record.instance.grpc_services.contains_key(service)
+                && self.scoped.allows_service(service, &record.instance.gear)
+        });
+        Ok((published || claim.holders().next().is_some()).then(StoredClaim::shared))
+    }
+
     async fn restore_missing_claims(
         &self,
         live_records: &[DirectoryRecord],
@@ -1879,9 +2147,17 @@ impl CacheDirectoryBackend {
         for record in live_records {
             for service in record.instance.grpc_services.keys() {
                 let key = Self::claim_key(service);
-                let value = Self::encode(&StoredClaim::Stable {
-                    owner: record.instance.gear.clone(),
-                })?;
+                let gear = &record.instance.gear;
+                let restored = if !self.scoped.is_scoped_service(service) {
+                    StoredClaim::Stable {
+                        owner: gear.clone(),
+                    }
+                } else if self.scoped.allows_service(service, gear) {
+                    StoredClaim::shared()
+                } else {
+                    continue;
+                };
+                let value = Self::encode(&restored)?;
                 match self.get_entry(&key).await? {
                     Some(entry) => {
                         if let StoredClaim::Stable { owner } =
@@ -1912,6 +2188,13 @@ impl CacheDirectoryBackend {
     }
 }
 
+/// Whether a claim reservation is old enough for the janitor to resolve it.
+fn reservation_expired(started_at_ms: u64, now: SystemTime) -> Result<bool, DirectoryBackendError> {
+    Ok(from_millis(started_at_ms)?
+        .checked_add(CLAIM_RESERVATION_TTL)
+        .is_some_and(|expires| expires <= now))
+}
+
 fn claim_reconciliation_target(
     claim: StoredClaim,
     service: &str,
@@ -1930,10 +2213,7 @@ fn claim_reconciliation_target(
             started_at_ms,
             ..
         } => {
-            if from_millis(started_at_ms)?
-                .checked_add(CLAIM_RESERVATION_TTL)
-                .is_none_or(|expires| expires > now)
-            {
+            if !reservation_expired(started_at_ms, now)? {
                 return Ok(None);
             }
             let owner = if has_owner(&owner) {
@@ -2860,6 +3140,10 @@ fn from_millis(millis: u64) -> Result<SystemTime, DirectoryBackendError> {
         .ok_or_else(|| unavailable(anyhow::anyhow!("stored lease deadline overflow")))
 }
 
+/// Names the holder of a shared claim in a conflict. The claim does not record
+/// its publishers, and this replica has no policy that lists them.
+const SHARED_CLAIM_HOLDER: &str = "several gears (shared under scoped_contracts)";
+
 fn conflict(service: &str, owner: String) -> DirectoryBackendError {
     DirectoryBackendError::Conflict(GrpcServiceNameConflict {
         service_name: service.to_owned(),
@@ -2884,6 +3168,11 @@ fn unavailable(error: anyhow::Error) -> DirectoryBackendError {
 mod integration_tests;
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "shared_claim_tests.rs"]
+mod shared_claim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cluster_sdk::cache::{CacheFeatures, CacheWatch, ClusterCacheBackend};
@@ -2906,11 +3195,11 @@ mod tests {
         Any,
     }
 
-    struct MutationGate {
+    pub(super) struct MutationGate {
         key: String,
         value: MutationValue,
-        entered: tokio::sync::Notify,
-        resume: tokio::sync::Notify,
+        pub(super) entered: tokio::sync::Notify,
+        pub(super) resume: tokio::sync::Notify,
         armed: std::sync::atomic::AtomicBool,
     }
 
@@ -2919,7 +3208,7 @@ mod tests {
             Self::with_value_match(key, MutationValue::Exact(value))
         }
 
-        fn any_value(key: String) -> Arc<Self> {
+        pub(super) fn any_value(key: String) -> Arc<Self> {
             Self::with_value_match(key, MutationValue::Any)
         }
 
@@ -2975,7 +3264,7 @@ mod tests {
         clock_trusted: std::sync::atomic::AtomicBool,
         pub(super) reads: AtomicUsize,
         pub(super) mutations: AtomicUsize,
-        gate: Option<Arc<MutationGate>>,
+        pub(super) gate: Option<Arc<MutationGate>>,
         read_gate: Option<Arc<MutationGate>>,
         read_fault: Option<ReadFault>,
         delete_fault: Option<ReadFault>,
@@ -4391,6 +4680,7 @@ mod tests {
             previous_owner: None,
             token: Uuid::new_v4(),
             started_at_ms: to_millis(SystemTime::now()).unwrap(),
+            shared: false,
         })
         .await;
         let replica = crate::replica::DirectoryReplica::new(Arc::new(
@@ -5476,6 +5766,7 @@ mod tests {
                     previous_owner: None,
                     token: Uuid::new_v4(),
                     started_at_ms: 0,
+                    shared: false,
                 },
             ),
             (

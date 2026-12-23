@@ -10,15 +10,19 @@ use tonic::{Extensions, Request, Response, Status};
 use cf_system_sdks::directory::DirectoryServiceServer;
 use cf_system_sdks::directory::labels::is_valid_label_segment;
 use cf_system_sdks::directory::{
-    DeregisterInstanceRequest, DirectoryClient, DirectoryInvalidArgument, DirectoryLeaseConflict,
-    DirectoryNotFound, DirectoryService, DirectoryServiceNameConflict, HeartbeatRequest,
-    InstanceInfo, InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
-    ListInstancesRequest, ListInstancesResponse, ProtoInstanceState, ProtoRegistrationLease,
-    ProtoReportedState, RegisterInstanceInfo, RegisterInstanceRequest, RegisterInstanceResponse,
-    RegistrationLease, ReportedState, ResolveGrpcServiceRequest, ResolveGrpcServiceResponse,
-    ResolveRestServiceRequest, ResolveRestServiceResponse, ServiceEndpoint, ServiceInstanceInfo,
+    DeregisterInstanceRequest, DirectoryClient, DirectoryExclusionsUnsupported,
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
+    DirectoryScopeRequired, DirectoryService, DirectoryServiceNameConflict, DirectoryUnavailable,
+    DirectoryUnsupported, EndpointExclusions, GrpcServiceEndpoint, HeartbeatRequest, InstanceInfo,
+    InstanceState, LabelSelector, ListAllInstancesRequest, ListAllInstancesResponse,
+    ListInstancesRequest, ListInstancesResponse, MAX_ENDPOINT_URI_LEN, ProtoInstanceState,
+    ProtoRegistrationLease, ProtoReportedState, RegisterInstanceInfo, RegisterInstanceRequest,
+    RegisterInstanceResponse, RegistrationLease, ReportedState, ResolveGrpcServiceRequest,
+    ResolveGrpcServiceResponse, ResolveRestServiceRequest, ResolveRestServiceResponse,
+    ServiceEndpoint, ServiceInstanceInfo,
 };
 use std::collections::BTreeMap;
+use toolkit::runtime::ScopedContractPolicy;
 use toolkit_security::{PlatformAuthEnforced, PlatformSecurityContext};
 
 use crate::domain::authz::{RegistrationPolicy, registration_authorized};
@@ -38,9 +42,28 @@ fn lookup_status(err: &anyhow::Error) -> Status {
         Status::already_exists(err.to_string())
     } else if err.downcast_ref::<DirectoryInvalidArgument>().is_some() {
         Status::invalid_argument(err.to_string())
+    } else if err.is::<DirectoryScopeRequired>() {
+        // The client rebuilds `DirectoryScopeRequired` from this code, so no
+        // other lookup failure may use it.
+        Status::failed_precondition("this gRPC service requires a contract and scope")
+    } else if err.is::<DirectoryUnsupported>() || err.is::<DirectoryExclusionsUnsupported>() {
+        Status::unimplemented(err.to_string())
+    } else if err.is::<DirectoryUnavailable>() {
+        // Older clients keep this code as an ordinary lookup failure and retry.
+        Status::unavailable(err.to_string())
     } else {
         Status::internal(err.to_string())
     }
+}
+
+/// The exclusions a resolve request asks for, or `None` for an ordinary lookup.
+fn requested_exclusions(uris: Vec<String>) -> Result<Option<EndpointExclusions>, Status> {
+    if uris.is_empty() {
+        return Ok(None);
+    }
+    EndpointExclusions::new(uris)
+        .map(Some)
+        .map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
 /// gRPC service implementation of Directory Service.
@@ -62,6 +85,7 @@ fn lookup_status(err: &anyhow::Error) -> Status {
 pub struct DirectoryServiceImpl {
     api: Arc<dyn DirectoryClient>,
     policy: Arc<RegistrationPolicy>,
+    scoped: Arc<ScopedContractPolicy>,
     child_tracker: Option<Arc<toolkit::runtime::ChildRegistrationTracker>>,
 }
 
@@ -76,8 +100,20 @@ impl DirectoryServiceImpl {
         Self {
             api,
             policy: Arc::new(RegistrationPolicy::default()),
+            scoped: Arc::default(),
             child_tracker: None,
         }
+    }
+
+    /// Set the scoped-contract policy, which must be the one `api` enforces.
+    ///
+    /// The store decides which gear may publish which scope. This server uses
+    /// the policy to recognize a scoped registration and require an
+    /// authenticated peer for it.
+    #[must_use]
+    pub fn with_scoped_contracts(mut self, scoped: Arc<ScopedContractPolicy>) -> Self {
+        self.scoped = scoped;
+        self
     }
 
     /// Set the registration-authorization policy.
@@ -145,14 +181,43 @@ impl DirectoryServiceImpl {
         }
     }
 
+    /// Require an authenticated peer for a registration that claims a scope or
+    /// advertises a scoped gRPC service, even on a listener that does not
+    /// enforce authentication. The publisher list names gears, so it protects
+    /// nothing when the gear name itself is unverified.
+    fn authenticate_scoped_registration(
+        &self,
+        extensions: &Extensions,
+        info: &RegisterInstanceInfo,
+    ) -> Result<(), Status> {
+        let scoped = ScopedContractPolicy::has_claim(&info.labels)
+            || info
+                .grpc_services
+                .iter()
+                .any(|(name, _)| self.scoped.is_scoped_service(name));
+        if !scoped || extensions.get::<PlatformSecurityContext>().is_some() {
+            return Ok(());
+        }
+        tracing::warn!(
+            gear_name = %info.gear,
+            reason = "unauthenticated_scoped_claim",
+            "registration denied: publishing a scoped contract requires an authenticated platform peer"
+        );
+        Err(Status::unauthenticated(
+            "publishing a scoped contract requires an authenticated platform peer",
+        ))
+    }
+
     /// Map a `register_instance` store error onto a gRPC status.
     ///
     /// A gRPC-service-name ownership conflict surfaces as the typed
     /// [`DirectoryServiceNameConflict`], mapped to a *static* status (the service
     /// name and owning gear are logged server-side, never reflected back) whose
     /// code follows the conflict's `recoverable` flag — `failed_precondition` if
-    /// it can clear, `permission_denied` if pinned (see that type). Every other
-    /// store error falls through to [`lookup_status`].
+    /// it can clear, `permission_denied` if pinned (see that type). A scoped
+    /// claim or scoped gRPC service the gear may not publish is
+    /// `permission_denied` too, and is logged with the refused contract or
+    /// service. Every other store error falls through to [`lookup_status`].
     fn register_status(gear_name: &str, err: &anyhow::Error) -> Status {
         if let Some(conflict) = err.downcast_ref::<DirectoryServiceNameConflict>() {
             tracing::warn!(
@@ -169,6 +234,17 @@ impl DirectoryServiceImpl {
             } else {
                 Status::permission_denied(msg)
             };
+        }
+        if let Some(denied) = err.downcast_ref::<DirectoryPermissionDenied>() {
+            tracing::warn!(
+                gear_name,
+                reason = "scoped_claim_denied",
+                detail = %denied.message,
+                "registration denied: the gear may not publish this scoped contract"
+            );
+            return Status::permission_denied(
+                "this gear is not authorized for the scoped contract in this registration",
+            );
         }
         lookup_status(err)
     }
@@ -200,18 +276,27 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<ResolveGrpcServiceRequest>,
     ) -> Result<Response<ResolveGrpcServiceResponse>, Status> {
-        let service_name = request.into_inner().service_name;
+        let ResolveGrpcServiceRequest {
+            service_name,
+            exclude_uris,
+        } = request.into_inner();
         validate_lookup_name("service_name", &service_name)?;
+        let excluded = requested_exclusions(exclude_uris)?;
 
-        let endpoint = self
-            .api
-            .resolve_grpc_service(&service_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let endpoint = match &excluded {
+            Some(excluded) => {
+                self.api
+                    .resolve_grpc_service_excluding(&service_name, excluded)
+                    .await
+            }
+            None => self.api.resolve_grpc_service(&service_name).await,
+        }
+        .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(ResolveGrpcServiceResponse {
             endpoint_uri: endpoint.uri,
             route_valid_for_ms: route_valid_for_ms(endpoint.route_valid_until),
+            exclusions_applied: excluded.is_some(),
         }))
     }
 
@@ -219,18 +304,27 @@ impl DirectoryService for DirectoryServiceImpl {
         &self,
         request: Request<ResolveRestServiceRequest>,
     ) -> Result<Response<ResolveRestServiceResponse>, Status> {
-        let gear_name = request.into_inner().gear_name;
+        let ResolveRestServiceRequest {
+            gear_name,
+            exclude_uris,
+        } = request.into_inner();
         validate_lookup_name("gear_name", &gear_name)?;
+        let excluded = requested_exclusions(exclude_uris)?;
 
-        let endpoint = self
-            .api
-            .resolve_rest_service(&gear_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let endpoint = match &excluded {
+            Some(excluded) => {
+                self.api
+                    .resolve_rest_service_excluding(&gear_name, excluded)
+                    .await
+            }
+            None => self.api.resolve_rest_service(&gear_name).await,
+        }
+        .map_err(|e| lookup_status(&e))?;
 
         Ok(Response::new(ResolveRestServiceResponse {
             endpoint_uri: endpoint.uri,
             route_valid_for_ms: route_valid_for_ms(endpoint.route_valid_until),
+            exclusions_applied: excluded.is_some(),
         }))
     }
 
@@ -240,7 +334,16 @@ impl DirectoryService for DirectoryServiceImpl {
     ) -> Result<Response<ListInstancesResponse>, Status> {
         let req = request.into_inner();
         let gear_name = req.gear_name;
-        validate_lookup_name("gear_name", &gear_name)?;
+        // An empty gear name alone never widens the lookup, so a request that
+        // merely forgot it keeps failing. Naming a gear and asking for all of
+        // them is ambiguous.
+        if !req.all_gears {
+            validate_lookup_name("gear_name", &gear_name)?;
+        } else if !gear_name.is_empty() {
+            return Err(Status::invalid_argument(
+                "gear_name must be empty when all_gears is set",
+            ));
+        }
         let selector = LabelSelector::from_match_labels(
             req.match_labels.into_iter().collect::<BTreeMap<_, _>>(),
         );
@@ -258,11 +361,13 @@ impl DirectoryService for DirectoryServiceImpl {
         // multi-instance response regardless of spec size, matching
         // `resolve_by_labels` / `list_all_instances` (ADR-0009); the hash still
         // lets a consumer detect a spec change.
-        let mut instances = self
-            .api
-            .list_instances(&gear_name)
-            .await
-            .map_err(|e| lookup_status(&e))?;
+        let mut instances = if req.all_gears {
+            // Rejects an empty selector.
+            self.api.resolve_instances(&selector).await
+        } else {
+            self.api.list_instances(&gear_name).await
+        }
+        .map_err(|e| lookup_status(&e))?;
         instances.retain(|inst| selector.matches(&inst.labels));
 
         let resp = ListInstancesResponse {
@@ -292,8 +397,11 @@ impl DirectoryService for DirectoryServiceImpl {
                 // `without_labels` is the shared transform (see the
                 // `list_all_instances` trait doc). The full OpenAPI document is
                 // never inlined into any enumeration — `InstanceInfo` carries
-                // only the `openapi_spec_hash`.
-                .map(|inst| domain_instance_to_proto(inst.without_labels()))
+                // only the `openapi_spec_hash`. Per-service gRPC endpoints are
+                // omitted too: the edge only proxies REST.
+                .map(|inst| {
+                    domain_instance_to_proto(inst.without_labels().with_grpc_services(Vec::new()))
+                })
                 .collect(),
         };
 
@@ -367,6 +475,7 @@ impl DirectoryService for DirectoryServiceImpl {
         if let Some(reported) = proto_reported_to_domain(req.reported_state) {
             info = info.with_reported_state(reported);
         }
+        self.authenticate_scoped_registration(&extensions, &info)?;
 
         // The store enforces single-gear gRPC service-name ownership atomically;
         // a conflict maps to a static status whose code reflects whether it is
@@ -521,6 +630,14 @@ fn domain_instance_to_proto(i: ServiceInstanceInfo) -> InstanceInfo {
         openapi_spec_hash: i.openapi_spec_hash,
         labels: i.labels.into_iter().collect(),
         state: domain_state_to_proto(i.state) as i32,
+        grpc_services: i
+            .grpc_services
+            .into_iter()
+            .map(|(service_name, endpoint)| GrpcServiceEndpoint {
+                service_name,
+                endpoint_uri: endpoint.uri,
+            })
+            .collect(),
     }
 }
 
@@ -536,11 +653,6 @@ fn domain_state_to_proto(state: InstanceState) -> ProtoInstanceState {
         InstanceState::Unknown => ProtoInstanceState::Unspecified,
     }
 }
-
-/// Upper bound on a single registrant-supplied endpoint URI. Endpoint URIs are
-/// echoed verbatim to every `resolve_*` / `list_*` consumer, so they are
-/// bounded and screened for control characters at the trust boundary.
-const MAX_ENDPOINT_URI_LEN: usize = 2048;
 
 /// Schemes accepted for a registered endpoint URI.
 ///
@@ -699,11 +811,15 @@ pub fn make_directory_service(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "server_exclusions_tests.rs"]
+mod exclusions_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::local_directory_client::LocalDirectoryClient;
-    use cf_system_sdks::directory::GrpcServiceEndpoint;
     use cf_system_sdks::directory::labels::{
         MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS, is_valid_label_segment,
     };
@@ -1068,6 +1184,148 @@ mod tests {
         );
     }
 
+    const SCOPED_SERVICE: &str = "billing.v1.Rates";
+
+    /// A directory without authentication enforcement, where only `ecb` may
+    /// publish the scope `gts:ecb`.
+    fn scoped_service() -> DirectoryServiceImpl {
+        let publishers = [("ecb".to_owned(), vec!["gts:ecb".to_owned()])].into();
+        let scoped = Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract("billing.Rates.v1", Some(SCOPED_SERVICE), &publishers)
+                .unwrap(),
+        );
+        let manager = Arc::new(GearManager::new());
+        manager.set_scoped_contracts(Arc::clone(&scoped));
+        let api: Arc<dyn DirectoryClient> = Arc::new(LocalDirectoryClient::new(manager));
+        DirectoryServiceImpl::new(api).with_scoped_contracts(scoped)
+    }
+
+    fn scoped_labels(scope: &str) -> std::collections::HashMap<String, String> {
+        cf_system_sdks::directory::ScopedContract::new("billing.Rates.v1", scope)
+            .unwrap()
+            .labels()
+            .into_iter()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn scoped_registration_needs_an_authenticated_peer_on_any_listener() {
+        let svc = scoped_service();
+        let labelled = RegisterInstanceRequest {
+            labels: scoped_labels("gts:ecb"),
+            ..register_req("ecb")
+        };
+        let service_only = RegisterInstanceRequest {
+            grpc_services: vec![GrpcServiceEndpoint {
+                service_name: SCOPED_SERVICE.to_owned(),
+                endpoint_uri: "http://ecb:9000".to_owned(),
+            }],
+            ..register_req("ecb")
+        };
+        for request in [labelled, service_only] {
+            let anonymous = svc
+                .register_instance(Request::new(request.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
+            svc.register_instance(with_identity(Request::new(request), sa_identity("ecb")))
+                .await
+                .unwrap();
+        }
+        // Ordinary registrations stay open on a listener without enforcement.
+        svc.register_instance(Request::new(register_req("billing")))
+            .await
+            .unwrap();
+
+        let unauthorized = RegisterInstanceRequest {
+            labels: scoped_labels("gts:bank"),
+            ..register_req("ecb")
+        };
+        let denied = svc
+            .register_instance(with_identity(
+                Request::new(unauthorized),
+                sa_identity("ecb"),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let unqualified = svc
+            .resolve_grpc_service(Request::new(ResolveGrpcServiceRequest {
+                service_name: SCOPED_SERVICE.to_owned(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(unqualified.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// A gear outside the publisher list is told and logged the same way
+    /// whether it claims a scope or only advertises the scoped service.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn an_unlisted_publisher_of_a_scoped_service_is_a_denied_scoped_claim() {
+        let svc = scoped_service();
+        let request = RegisterInstanceRequest {
+            grpc_services: vec![GrpcServiceEndpoint {
+                service_name: SCOPED_SERVICE.to_owned(),
+                endpoint_uri: "http://bank:9000".to_owned(),
+            }],
+            ..register_req("bank")
+        };
+        let denied = svc
+            .register_instance(with_identity(Request::new(request), sa_identity("bank")))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            denied.message(),
+            "this gear is not authorized for the scoped contract in this registration"
+        );
+        assert!(logs_contain("scoped_claim_denied"));
+        assert!(logs_contain(SCOPED_SERVICE) && logs_contain("configured publishers: ecb"));
+        assert!(!logs_contain("grpc_service_name_conflict"));
+    }
+
+    #[tokio::test]
+    async fn cross_gear_lookup_requires_a_selector_and_no_gear_name() {
+        let svc = scoped_service();
+        let register = |gear: &str| {
+            with_identity(
+                Request::new(RegisterInstanceRequest {
+                    labels: [("tier".to_owned(), "gold".to_owned())].into(),
+                    ..register_req(gear)
+                }),
+                sa_identity(gear),
+            )
+        };
+        svc.register_instance(register("ecb")).await.unwrap();
+        svc.register_instance(register("bank")).await.unwrap();
+
+        let tier: std::collections::HashMap<String, String> =
+            [("tier".to_owned(), "gold".to_owned())].into();
+        let list = |gear: &str, labels: &std::collections::HashMap<_, _>, all_gears| {
+            svc.list_instances(Request::new(ListInstancesRequest {
+                gear_name: gear.to_owned(),
+                match_labels: labels.clone(),
+                all_gears,
+            }))
+        };
+        // The last request is what an older client that forgot the name sends.
+        for (gear, labels, all_gears) in [
+            ("ecb", &tier, true),
+            ("", &std::collections::HashMap::new(), true),
+            ("", &tier, false),
+        ] {
+            let error = list(gear, labels, all_gears).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
+        let named = list("ecb", &tier, false).await.unwrap().into_inner();
+        assert_eq!(named.instances.len(), 1);
+        let across = list("", &tier, true).await.unwrap().into_inner();
+        assert_eq!(across.instances.len(), 2);
+    }
+
     #[tokio::test]
     async fn register_then_resolve_rest_and_openapi_hash() {
         let svc = service();
@@ -1093,6 +1351,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1126,6 +1385,7 @@ mod tests {
         let status = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "missing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1598,6 +1858,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "bad\r\nname".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1607,6 +1868,7 @@ mod tests {
         let grpc = svc
             .resolve_grpc_service(Request::new(ResolveGrpcServiceRequest {
                 service_name: "bad\r\nservice".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1631,6 +1893,7 @@ mod tests {
         let rest = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -1688,6 +1951,7 @@ mod tests {
             .list_instances(Request::new(ListInstancesRequest {
                 gear_name: "ingest".to_owned(),
                 match_labels: [("shard".to_owned(), "1".to_owned())].into(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1712,6 +1976,7 @@ mod tests {
             .list_instances(Request::new(ListInstancesRequest {
                 gear_name: "ingest".to_owned(),
                 match_labels: [("shard".to_owned(), "99".to_owned())].into(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1726,6 +1991,7 @@ mod tests {
             .list_instances(Request::new(ListInstancesRequest {
                 gear_name: "ingest".to_owned(),
                 match_labels: std::collections::HashMap::new(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1999,6 +2265,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -2060,6 +2327,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -2133,6 +2401,7 @@ mod tests {
         let resolved = svc
             .resolve_rest_service(Request::new(ResolveRestServiceRequest {
                 gear_name: "billing".to_owned(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();

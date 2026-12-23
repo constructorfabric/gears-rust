@@ -151,6 +151,8 @@ test-containers = { workspace = true }
 tracing-test = { workspace = true }
 # Capture every crate's events in the private_key_jwt leak tests.
 tracing-subscriber = { workspace = true }
+# Server-role WebSocket upstreams for the SDK WebSocket pipeline tests.
+tokio-tungstenite = { workspace = true }
 # Seeded random writes for the proxy cache's model test (ADR-0020).
 rand = { workspace = true }
 # Properties of the proxy cache's change-log decoder (ADR-0020).

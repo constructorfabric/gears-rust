@@ -76,6 +76,7 @@ pub struct AppHarnessBuilder {
     skip_upstream_tls_verify: bool,
     websocket_idle_timeout: Option<Duration>,
     websocket_close_timeout: Option<Duration>,
+    websocket_rejection_body_limit: Option<usize>,
     credstore: Option<Arc<dyn CredStoreClientV1>>,
     tenant_resolver: Option<MockTenantResolverClient>,
     metrics: Option<Arc<dyn crate::domain::ports::OagwMetricsPort>>,
@@ -172,6 +173,12 @@ impl AppHarnessBuilder {
         self
     }
 
+    /// Override the relayed body limit of a refused WebSocket upgrade.
+    pub fn with_websocket_rejection_body_limit(mut self, bytes: usize) -> Self {
+        self.websocket_rejection_body_limit = Some(bytes);
+        self
+    }
+
     /// Override the SSE streaming idle timeout.
     pub fn with_streaming_idle_timeout(mut self, timeout: Duration) -> Self {
         self.streaming_idle_timeout = Some(timeout);
@@ -216,6 +223,9 @@ impl AppHarnessBuilder {
         }
         if let Some(timeout) = self.websocket_close_timeout {
             dp_builder = dp_builder.with_websocket_close_timeout(timeout);
+        }
+        if let Some(bytes) = self.websocket_rejection_body_limit {
+            dp_builder = dp_builder.with_websocket_rejection_body_limit(bytes);
         }
         if let Some(metrics) = self.metrics {
             dp_builder = dp_builder.with_metrics(metrics);

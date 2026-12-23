@@ -525,14 +525,15 @@ pub async fn admin_add_fact(
     // @cpt-end:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-parse
 ) -> ApiResult<impl IntoResponse> {
     let fact = async {
-        let (property, value, links) = body
+        let (property, value, owner, links) = body
             .into_parts()
             .map_err(|mistake| bad_fact_body(&mistake))?;
+        let owner = owner.map(|raw| fact_key(subject_id, raw)).transpose()?;
         let links = links
             .into_iter()
             .map(|link| Ok((link.kind, fact_key(subject_id, link.to)?)))
             .collect::<Result<Vec<_>, CanonicalError>>()?;
-        svc.add(&ctx, subject_id, &property, &value, &links)
+        svc.add(&ctx, subject_id, &property, &value, owner.as_ref(), &links)
             .await
             .map_err(|e| for_admin_facts(e, subject_id))
     }

@@ -182,8 +182,10 @@ impl AdminFactsService {
     ///
     /// # Errors
     ///
-    /// [`DomainError::InvalidValue`] for a property no person type has, or a
-    /// value its schema does not take; [`DomainError::FactHeld`] when the
+    /// [`DomainError::InvalidValue`] for a property no person type has, a
+    /// value its schema does not take, an owner for a node the person owns,
+    /// no owner for a node another node owns, or an owner that is not a live
+    /// fact of a kind that may own the node; [`DomainError::FactHeld`] when the
     /// subject holds the value, or a value of a one-valued property,
     /// already; [`DomainError::NotStored`] when the checks or Admission
     /// refuse it; not configured without the opt-in or a processing
@@ -199,6 +201,7 @@ impl AdminFactsService {
         subject_id: Uuid,
         property: &str,
         value: &Value,
+        owner: Option<&NodeKey>,
         links: &[(String, NodeKey)],
     ) -> Result<NewFact, DomainError> {
         // @cpt-begin:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-authorize
@@ -217,6 +220,7 @@ impl AdminFactsService {
                 &Origin::Administrator { administrator: by },
                 property,
                 value,
+                owner,
                 links,
                 deadline,
             )

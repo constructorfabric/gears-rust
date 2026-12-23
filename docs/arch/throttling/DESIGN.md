@@ -1,6 +1,6 @@
 # Technical Design — Throttling Follow-Up: Config-Owned Keys, a Real `max_keys` Bound, and OpenAPI Extension Recovery
 
-Status: implemented (W1–W3). The three defects described below are fixed: `ThrottlingSpec` has no closure field (W1), `RateZone::admit` and `InFlightZone::gate` in `gears/system/api-gateway/src/middleware/throttling.rs` enforce `max_keys` (W2), and `x-throttling-*-zone` (`libs/toolkit/src/api/openapi_registry.rs`) plus `enrich_openapi_with_zone_limits` (`gears/system/api-gateway/src/gear.rs`) restore the `x-rate-limit-*` extensions (W3). The text keeps the pre-fix analysis.
+Status: implemented (W1–W3). The three defects described below are fixed: `ThrottlingSpec` has no closure field (W1), `RateZone::admit` and `InFlightZone::gate` enforce `max_keys` (W2), and `x-throttling-*-zone` (`libs/toolkit/src/api/openapi_registry.rs`) plus `enrich_openapi_with_zone_limits` (`gears/system/api-gateway/src/gear.rs`) restore the `x-rate-limit-*` extensions (W3). The text keeps the pre-fix analysis. The enforcement and the zone config types now live in `libs/toolkit-http-middleware/src/throttling.rs`; `gears/system/api-gateway/src/middleware/throttling.rs` projects the gateway's specs and config into it (`build_maps`).
 Authorizing decisions: [ADR-0002](ADR/0002-throttling-model-config-boundary-and-portability.md), [ADR-0001](ADR/0001-distributed-throttling-cluster-cache.md)
 Supersedes nothing. Scoped follow-up to the zone-based throttling middleware.
 

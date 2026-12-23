@@ -1,8 +1,11 @@
 use syn::{FnArg, ItemTrait, Meta, Pat, ReturnType, TraitItem, TraitItemFn, Type};
 
+/// Parsed arguments of the `#[contract(...)]` attribute (shared model).
+pub use toolkit_macro_model::contract::ContractAttr;
+use toolkit_macro_model::contract::ContractDecl;
+
 use crate::model::{
-    ContractKind, ContractModel, Idempotency, MethodKind, MethodModel, ParamModel, ParamRole,
-    StreamOpen,
+    ContractModel, Idempotency, MethodKind, MethodModel, ParamModel, ParamRole, StreamOpen,
 };
 
 /// Param-level attributes the macro consumes and must NOT leak into the
@@ -14,89 +17,11 @@ fn is_secctx_attr(attr: &syn::Attribute) -> bool {
     SECCTX_ATTRS.iter().any(|n| attr.path().is_ident(n))
 }
 
-/// Parsed arguments of the `#[contract(...)]` attribute.
-pub struct ContractAttr {
-    /// Owning gear name the contract belongs to.
-    pub gear: String,
-    /// Contract version string (the major version is also encoded in versioned trait names).
-    pub version: String,
-}
-
-mod kw {
-    syn::custom_keyword!(gear);
-    syn::custom_keyword!(version);
-}
-
-impl syn::parse::Parse for ContractAttr {
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-        let mut gear: Option<String> = None;
-        let mut version: Option<String> = None;
-
-        while !input.is_empty() {
-            let lookahead = input.lookahead1();
-            if lookahead.peek(kw::gear) {
-                let _kw = input.parse::<kw::gear>()?;
-                let _eq = input.parse::<syn::Token![=]>()?;
-                let lit = input.parse::<syn::LitStr>()?;
-                if gear.is_some() {
-                    return Err(syn::Error::new(lit.span(), "duplicate `gear` parameter"));
-                }
-                gear = Some(lit.value());
-            } else if lookahead.peek(kw::version) {
-                let _kw = input.parse::<kw::version>()?;
-                let _eq = input.parse::<syn::Token![=]>()?;
-                let lit = input.parse::<syn::LitStr>()?;
-                if version.is_some() {
-                    return Err(syn::Error::new(lit.span(), "duplicate `version` parameter"));
-                }
-                version = Some(lit.value());
-            } else {
-                return Err(lookahead.error());
-            }
-
-            if input.peek(syn::Token![,]) {
-                let _comma = input.parse::<syn::Token![,]>()?;
-            }
-        }
-
-        let gear =
-            gear.ok_or_else(|| input.error("missing required `gear = \"...\"` parameter"))?;
-        let version =
-            version.ok_or_else(|| input.error("missing required `version = \"...\"` parameter"))?;
-
-        Ok(Self { gear, version })
-    }
-}
-
 /// Builds a [`ContractModel`] from the attribute arguments and the annotated trait, validating the name suffix and methods.
 pub fn parse_trait(attr: ContractAttr, item: &ItemTrait) -> syn::Result<ContractModel> {
-    let trait_name = item.ident.to_string();
-    let kind = ContractKind::from_suffix(&trait_name).ok_or_else(|| {
-        syn::Error::new(
-            item.ident.span(),
-            "contract trait name must end with one of: `Api`, `Embedded`, `Backend`, `Extension` \
-             (PRD #1536 D6: contract type encoded in trait-name suffix)",
-        )
-    })?;
-
-    // A trailing major-version marker on the trait name is allowed (ADR-0007
-    // parallel versioned contracts) but must not disagree with the declared
-    // `version` — otherwise the name a reader trusts and the descriptor/IR a
-    // consumer resolves would claim different major versions. An unmarked name
-    // (`PaymentApi` with `version = "v1"`) is unconstrained.
-    if let Some(marker) = crate::support::version_marker(&trait_name)
-        && marker != attr.version
-    {
-        return Err(syn::Error::new(
-            item.ident.span(),
-            format!(
-                "trait name declares major version `{marker}` but the contract declares \
-                 `version = \"{}\"`; they must agree (ADR-0007: the trait-name marker, \
-                 `version`, and the projection `base_path` all spell the same version)",
-                attr.version
-            ),
-        ));
-    }
+    // Identity: the trait-name suffix and a version marker that agrees with
+    // `version` (ADR-0007). Shared with source tools.
+    let identity = ContractDecl::new(attr, item)?;
 
     let mut methods = Vec::new();
 
@@ -110,14 +35,14 @@ pub fn parse_trait(attr: ContractAttr, item: &ItemTrait) -> syn::Result<Contract
     let attrs = item.attrs.clone();
 
     Ok(ContractModel {
-        gear: attr.gear,
-        version: attr.version,
-        trait_name: item.ident.clone(),
+        gear: identity.gear,
+        version: identity.version,
+        trait_name: identity.trait_name,
         vis: item.vis.clone(),
         supertraits: item.supertraits.clone(),
         methods,
         attrs,
-        kind,
+        kind: identity.kind,
     })
 }
 

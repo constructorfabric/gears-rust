@@ -4,9 +4,14 @@ use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::{format_ident, quote};
 use syn::{
-    DeriveInput, Expr, Ident, ImplItem, ItemImpl, Lit, LitBool, LitStr, Meta, MetaList,
-    MetaNameValue, Path, Token, TypePath, parse::Parse, parse::ParseStream, parse_macro_input,
-    punctuated::Punctuated,
+    DeriveInput, Expr, Ident, ImplItem, ItemImpl, Lit, LitStr, Meta, Path, Token, TypePath,
+    parse_macro_input, punctuated::Punctuated,
+};
+// The arguments of `#[toolkit::gear]` are read by the shared model
+// (ADR `docs/adrs/toolkit/0006-toolkit-shared-macro-model.md`); this crate
+// only generates code from it.
+use toolkit_macro_model::gear::{
+    Capability, DurationUnit, GearDecl, HumanDuration, Lifecycle, StopTimeout,
 };
 
 /// Implementation of the `api_dto` attribute macro.
@@ -18,553 +23,6 @@ mod gts_publication;
 mod temporary;
 /// Implementation of the `temporary` attribute macro.
 mod utils;
-
-/// Configuration parsed from #[gear(...)] attribute
-struct GearConfig {
-    name: String,
-    deps: Vec<Ident>,
-    caps: Vec<Capability>,
-    ctor: Option<Expr>,           // arbitrary constructor expression
-    client: Option<Path>,         // trait path for client DX helpers
-    lifecycle: Option<LcGearCfg>, // optional lifecycle config (on type)
-    gts_publication: Option<gts_publication::GtsPublicationCfg>,
-}
-
-#[derive(Debug, PartialEq, Clone)]
-enum Capability {
-    Db,
-    Rest,
-    RestHost,
-    Stateful,
-    System,
-    GrpcHub,
-    Grpc,
-}
-
-impl Capability {
-    const VALID_CAPABILITIES: &'static [&'static str] = &[
-        "db",
-        "rest",
-        "rest_host",
-        "stateful",
-        "system",
-        "grpc_hub",
-        "grpc",
-    ];
-
-    fn suggest_similar(input: &str) -> Vec<&'static str> {
-        let mut suggestions: Vec<(&str, f64)> = Self::VALID_CAPABILITIES
-            .iter()
-            .map(|&cap| (cap, strsim::jaro_winkler(input, cap)))
-            .filter(|(_, score)| *score > 0.6) // Only suggest if reasonably similar
-            .collect();
-
-        suggestions.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        suggestions
-            .into_iter()
-            .take(2)
-            .map(|(cap, _)| cap)
-            .collect()
-    }
-
-    fn from_ident(ident: &Ident) -> syn::Result<Self> {
-        let input = ident.to_string();
-        match input.as_str() {
-            "db" => Ok(Capability::Db),
-            "rest" => Ok(Capability::Rest),
-            "rest_host" => Ok(Capability::RestHost),
-            "stateful" => Ok(Capability::Stateful),
-            "system" => Ok(Capability::System),
-            "grpc_hub" => Ok(Capability::GrpcHub),
-            "grpc" => Ok(Capability::Grpc),
-            other => {
-                let suggestions = Self::suggest_similar(other);
-                let error_msg = if suggestions.is_empty() {
-                    format!(
-                        "unknown capability '{other}', expected one of: db, rest, rest_host, stateful, system, grpc_hub, grpc"
-                    )
-                } else {
-                    format!(
-                        "unknown capability '{other}'\n       = help: did you mean one of: {}?",
-                        suggestions.join(", ")
-                    )
-                };
-                Err(syn::Error::new_spanned(ident, error_msg))
-            }
-        }
-    }
-
-    fn from_str_lit(lit: &LitStr) -> syn::Result<Self> {
-        let input = lit.value();
-        match input.as_str() {
-            "db" => Ok(Capability::Db),
-            "rest" => Ok(Capability::Rest),
-            "rest_host" => Ok(Capability::RestHost),
-            "stateful" => Ok(Capability::Stateful),
-            "system" => Ok(Capability::System),
-            "grpc_hub" => Ok(Capability::GrpcHub),
-            "grpc" => Ok(Capability::Grpc),
-            other => {
-                let suggestions = Self::suggest_similar(other);
-                let error_msg = if suggestions.is_empty() {
-                    format!(
-                        "unknown capability '{other}', expected one of: db, rest, rest_host, stateful, system, grpc_hub, grpc"
-                    )
-                } else {
-                    format!(
-                        "unknown capability '{other}'\n       = help: did you mean one of: {}?",
-                        suggestions.join(", ")
-                    )
-                };
-                Err(syn::Error::new_spanned(lit, error_msg))
-            }
-        }
-    }
-}
-
-/// Validates that a gear name follows kebab-case naming convention.
-///
-/// # Rules
-/// - Must contain only lowercase letters (a-z), digits (0-9), and hyphens (-)
-/// - Must start with a lowercase letter
-/// - Must not end with a hyphen
-/// - Must not contain consecutive hyphens
-/// - Must not contain underscores (use hyphens instead)
-///
-/// # Examples
-/// Valid: "file-parser", "api-gateway", "simple-user-settings", "types-registry"
-/// Invalid: "`file_parser`" (underscores), "`FileParser`" (uppercase), "-parser" (starts with hyphen)
-fn validate_kebab_case(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("gear name cannot be empty".to_owned());
-    }
-
-    // Check for underscores (common mistake)
-    if name.contains('_') {
-        let suggested = name.replace('_', "-");
-        return Err(format!(
-            "gear name must use kebab-case, not snake_case\n       = help: use '{suggested}' instead of '{name}'"
-        ));
-    }
-
-    // Must start with a lowercase letter
-    if let Some(first_char) = name.chars().next() {
-        if !first_char.is_ascii_lowercase() {
-            return Err(format!(
-                "gear name must start with a lowercase letter, found '{first_char}'"
-            ));
-        }
-    } else {
-        // This should never happen due to the empty check above
-        return Err("gear name cannot be empty".to_owned());
-    }
-
-    // Must not end with hyphen
-    if name.ends_with('-') {
-        return Err("gear name must not end with a hyphen".to_owned());
-    }
-
-    // Check for invalid characters and consecutive hyphens
-    let mut prev_was_hyphen = false;
-    for ch in name.chars() {
-        if ch == '-' {
-            if prev_was_hyphen {
-                return Err("gear name must not contain consecutive hyphens".to_owned());
-            }
-            prev_was_hyphen = true;
-        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
-            prev_was_hyphen = false;
-        } else {
-            return Err(format!(
-                "gear name must contain only lowercase letters, digits, and hyphens, found '{ch}'"
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-struct LcGearCfg {
-    entry: String,                // entry method name (e.g., "serve")
-    stop_timeout: Option<String>, // human duration (e.g., "30s")
-    stop_timeout_fn: Option<Ident>,
-    await_ready: bool,                // require ReadySignal gating
-    ready_warn_after: Option<String>, // human duration bounding the ready signal
-}
-
-impl Default for LcGearCfg {
-    fn default() -> Self {
-        Self {
-            entry: "serve".to_owned(),
-            stop_timeout: None,
-            stop_timeout_fn: None,
-            await_ready: false,
-            ready_warn_after: None,
-        }
-    }
-}
-
-impl Parse for GearConfig {
-    #[allow(clippy::too_many_lines)]
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        let mut name: Option<String> = None;
-        let mut deps: Vec<Ident> = Vec::new();
-        let mut caps: Vec<Capability> = Vec::new();
-        let mut ctor: Option<Expr> = None;
-        let mut client: Option<Path> = None;
-        let mut lifecycle: Option<LcGearCfg> = None;
-        let mut gts_publication: Option<gts_publication::GtsPublicationCfg> = None;
-
-        let mut seen_name = false;
-        let mut seen_deps = false;
-        let mut seen_caps = false;
-        let mut seen_ctor = false;
-        let mut seen_client = false;
-        let mut seen_lifecycle = false;
-        let mut seen_one_per_installation = false;
-
-        let punctuated: Punctuated<Meta, Token![,]> =
-            input.parse_terminated(Meta::parse, Token![,])?;
-
-        for meta in punctuated {
-            match meta {
-                Meta::NameValue(nv) if nv.path.is_ident("name") => {
-                    if seen_name {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "duplicate `name` parameter",
-                        ));
-                    }
-                    seen_name = true;
-                    match nv.value {
-                        Expr::Lit(syn::ExprLit {
-                            lit: Lit::Str(s), ..
-                        }) => {
-                            let gear_name = s.value();
-                            // Validate kebab-case format
-                            if let Err(err) = validate_kebab_case(&gear_name) {
-                                return Err(syn::Error::new_spanned(s, err));
-                            }
-                            name = Some(gear_name);
-                        }
-                        other => {
-                            return Err(syn::Error::new_spanned(
-                                other,
-                                "name must be a string literal, e.g. name = \"my-gear\"",
-                            ));
-                        }
-                    }
-                }
-                Meta::NameValue(nv) if nv.path.is_ident("ctor") => {
-                    if seen_ctor {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "duplicate `ctor` parameter",
-                        ));
-                    }
-                    seen_ctor = true;
-
-                    // Reject string literals with a clear message.
-                    match &nv.value {
-                        Expr::Lit(syn::ExprLit {
-                            lit: Lit::Str(s), ..
-                        }) => {
-                            return Err(syn::Error::new_spanned(
-                                s,
-                                "ctor must be a Rust expression, not a string literal. \
-                 Use: ctor = MyType::new()  (with parentheses), \
-                 or:  ctor = Default::default()",
-                            ));
-                        }
-                        _ => {
-                            ctor = Some(nv.value.clone());
-                        }
-                    }
-                }
-                Meta::NameValue(nv) if nv.path.is_ident("client") => {
-                    if seen_client {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "duplicate `client` parameter",
-                        ));
-                    }
-                    seen_client = true;
-                    let value = nv.value.clone();
-                    match value {
-                        Expr::Path(ep) => {
-                            client = Some(ep.path);
-                        }
-                        other => {
-                            return Err(syn::Error::new_spanned(
-                                other,
-                                "client must be a trait path, e.g. client = crate::api::MyClient",
-                            ));
-                        }
-                    }
-                }
-                // `one_per_installation = <bool>`: this gear may exist only once in
-                // a running installation.
-                //
-                // Validated here and deliberately not stored. There is nothing
-                // for the runtime to do with it: a process can refuse a second
-                // `rest_host` because it can see its own gears, and no process
-                // can see another, so an installation-wide claim has no runtime
-                // vantage point. What acts on it is composition tooling, which
-                // reads this attribute's source rather than this macro's output.
-                //
-                // So the macro's job here is to make a typo a compile error
-                // instead of a silently ignored argument -- which is what the
-                // fallthrough below would otherwise make it.
-                Meta::NameValue(nv) if nv.path.is_ident("one_per_installation") => {
-                    if seen_one_per_installation {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "duplicate `one_per_installation` parameter",
-                        ));
-                    }
-                    seen_one_per_installation = true;
-                    if !matches!(
-                        nv.value,
-                        Expr::Lit(syn::ExprLit {
-                            lit: Lit::Bool(_),
-                            ..
-                        })
-                    ) {
-                        return Err(syn::Error::new_spanned(
-                            nv.value,
-                            "one_per_installation must be a bool, e.g. one_per_installation = true",
-                        ));
-                    }
-                }
-                Meta::NameValue(nv) if nv.path.is_ident("deps") => {
-                    if seen_deps {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "duplicate `deps` parameter",
-                        ));
-                    }
-                    seen_deps = true;
-                    let value = nv.value.clone();
-                    match value {
-                        Expr::Array(arr) => {
-                            for elem in arr.elems {
-                                match elem {
-                                    Expr::Path(ref path) => {
-                                        if let Some(ident) = path.path.get_ident() {
-                                            deps.push(ident.clone());
-                                        } else {
-                                            return Err(syn::Error::new_spanned(
-                                                path,
-                                                "deps must be crate identifiers, e.g. deps = [authn_resolver, types_registry]",
-                                            ));
-                                        }
-                                    }
-                                    other => {
-                                        return Err(syn::Error::new_spanned(
-                                            other,
-                                            "deps must be crate identifiers, e.g. deps = [authn_resolver, types_registry]",
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        other => {
-                            return Err(syn::Error::new_spanned(
-                                other,
-                                "deps must be an array, e.g. deps = [authn_resolver, types_registry]",
-                            ));
-                        }
-                    }
-                }
-                Meta::NameValue(nv) if nv.path.is_ident("capabilities") => {
-                    if seen_caps {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "duplicate `capabilities` parameter",
-                        ));
-                    }
-                    seen_caps = true;
-                    let value = nv.value.clone();
-                    match value {
-                        Expr::Array(arr) => {
-                            for elem in arr.elems {
-                                match elem {
-                                    Expr::Path(ref path) => {
-                                        if let Some(ident) = path.path.get_ident() {
-                                            caps.push(Capability::from_ident(ident)?);
-                                        } else {
-                                            return Err(syn::Error::new_spanned(
-                                                path,
-                                                "capability must be a simple identifier (db, rest, rest_host, stateful)",
-                                            ));
-                                        }
-                                    }
-                                    Expr::Lit(syn::ExprLit {
-                                        lit: Lit::Str(s), ..
-                                    }) => {
-                                        caps.push(Capability::from_str_lit(&s)?);
-                                    }
-                                    other => {
-                                        return Err(syn::Error::new_spanned(
-                                            other,
-                                            "capability must be an identifier or string literal (\"db\", \"rest\", \"rest_host\", \"stateful\")",
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        other => {
-                            return Err(syn::Error::new_spanned(
-                                other,
-                                "capabilities must be an array, e.g. capabilities = [db, rest]",
-                            ));
-                        }
-                    }
-                }
-                // Accept `lifecycle(...)` and also namespaced like `toolkit::gear::lifecycle(...)`
-                Meta::List(list) if path_last_is(&list.path, "lifecycle") => {
-                    if seen_lifecycle {
-                        return Err(syn::Error::new_spanned(
-                            list.path,
-                            "duplicate `lifecycle(...)` parameter",
-                        ));
-                    }
-                    seen_lifecycle = true;
-                    lifecycle = Some(parse_lifecycle_list(&list)?);
-                }
-                Meta::List(list) if list.path.is_ident("gts_publication") => {
-                    if gts_publication.is_some() {
-                        return Err(syn::Error::new_spanned(
-                            list.path,
-                            "duplicate `gts_publication(...)` parameter",
-                        ));
-                    }
-                    gts_publication = Some(gts_publication::parse(&list)?);
-                }
-                other => {
-                    return Err(syn::Error::new_spanned(
-                        other,
-                        "unknown attribute parameter",
-                    ));
-                }
-            }
-        }
-
-        let name = name.ok_or_else(|| {
-            syn::Error::new(
-                Span::call_site(),
-                "name parameter is required, e.g. #[gear(name = \"my-gear\", ...)]",
-            )
-        })?;
-
-        Ok(GearConfig {
-            name,
-            deps,
-            caps,
-            ctor,
-            client,
-            lifecycle,
-            gts_publication,
-        })
-    }
-}
-
-fn parse_lifecycle_list(list: &MetaList) -> syn::Result<LcGearCfg> {
-    let mut cfg = LcGearCfg::default();
-
-    let inner: Punctuated<Meta, Token![,]> =
-        list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
-
-    for m in inner {
-        match m {
-            Meta::NameValue(MetaNameValue { path, value, .. }) if path.is_ident("entry") => {
-                if let Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    cfg.entry = s.value();
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "entry must be a string literal, e.g. entry = \"serve\"",
-                    ));
-                }
-            }
-            Meta::NameValue(MetaNameValue { path, value, .. }) if path.is_ident("stop_timeout") => {
-                if let Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    cfg.stop_timeout = Some(s.value());
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "stop_timeout must be a string literal like \"45s\"",
-                    ));
-                }
-            }
-            Meta::NameValue(MetaNameValue { path, value, .. })
-                if path.is_ident("stop_timeout_fn") =>
-            {
-                if let Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    cfg.stop_timeout_fn = Some(s.parse()?);
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "stop_timeout_fn must name a method in a string literal",
-                    ));
-                }
-            }
-            Meta::NameValue(MetaNameValue { path, value, .. })
-                if path.is_ident("ready_warn_after") =>
-            {
-                if let Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    cfg.ready_warn_after = Some(s.value());
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "ready_warn_after must be a string literal like \"90s\"",
-                    ));
-                }
-            }
-            Meta::Path(p) if p.is_ident("await_ready") => {
-                cfg.await_ready = true;
-            }
-            Meta::NameValue(MetaNameValue { path, value, .. }) if path.is_ident("await_ready") => {
-                if let Expr::Lit(syn::ExprLit {
-                    lit: Lit::Bool(LitBool { value: b, .. }),
-                    ..
-                }) = value
-                {
-                    cfg.await_ready = b;
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        value,
-                        "await_ready must be a bool literal (true/false) or a bare flag",
-                    ));
-                }
-            }
-            other => {
-                return Err(syn::Error::new_spanned(
-                    other,
-                    "expected lifecycle args: entry=\"...\", stop_timeout=\"...\" or stop_timeout_fn=\"...\", await_ready[=true|false], ready_warn_after=\"...\"",
-                ));
-            }
-        }
-    }
-
-    lifecycle_timeout_tokens(cfg.stop_timeout.as_deref(), cfg.stop_timeout_fn.as_ref())?;
-    validate_ready_warn_after(cfg.ready_warn_after.as_deref(), cfg.await_ready)?;
-    ready_warn_after_tokens(cfg.ready_warn_after.as_deref())?;
-    Ok(cfg)
-}
 
 /// Main #[gear] attribute macro
 ///
@@ -589,8 +47,12 @@ fn parse_lifecycle_list(list: &MetaList) -> syn::Result<LcGearCfg> {
 #[proc_macro_attribute]
 #[allow(clippy::too_many_lines)]
 pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let config = parse_macro_input!(attr as GearConfig);
+    let config = parse_macro_input!(attr as GearDecl);
     let input = parse_macro_input!(item as DeriveInput);
+    // `gts_publication(...)` needs a non-generic, non-system struct.
+    if let Err(err) = config.check_item(&input.generics) {
+        return err.to_compile_error().into();
+    }
 
     // --- Clone all needed pieces early to avoid use-after-move issues ---
     let struct_ident = input.ident.clone();
@@ -599,19 +61,21 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let name_owned: String = config.name.clone();
     let deps_idents: Vec<Ident> = config.deps.clone();
-    let caps_for_asserts: Vec<Capability> = config.caps.clone();
-    let caps_for_regs: Vec<Capability> = config.caps.clone();
+    // Runtime dep names (`authn_resolver` -> "authn-resolver"): the model's
+    // rule, so source tools and the registry agree.
+    let dep_gear_names: Vec<String> = config.dep_gear_names();
+    let caps_for_asserts: Vec<Capability> = config.capabilities.clone();
+    let caps_for_regs: Vec<Capability> = config.capabilities.clone();
     let ctor_expr_opt: Option<Expr> = config.ctor.clone();
     let client_trait_opt: Option<Path> = config.client.clone();
-    let lifecycle_cfg_opt: Option<LcGearCfg> = config.lifecycle;
+    let lifecycle_cfg_opt: Option<Lifecycle> = config.lifecycle;
     let gts_publication_cfg = config.gts_publication;
 
     // Prepare string literals for name/deps
     let name_lit = LitStr::new(&name_owned, Span::call_site());
-    // Derive runtime dep names from crate identifiers: authn_resolver -> "authn-resolver"
-    let deps_lits: Vec<LitStr> = deps_idents
+    let deps_lits: Vec<LitStr> = dep_gear_names
         .iter()
-        .map(|ident| LitStr::new(&ident.to_string().replace('_', "-"), Span::call_site()))
+        .map(|name| LitStr::new(name, Span::call_site()))
         .collect();
 
     // Constructor expression (provided or Default::default())
@@ -709,23 +173,6 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let gts_publication_items = match &gts_publication_cfg {
-        Some(_) if !input.generics.params.is_empty() => {
-            return syn::Error::new_spanned(
-                &input.generics,
-                "`gts_publication(...)` is not supported on a generic gear struct",
-            )
-            .to_compile_error()
-            .into();
-        }
-        Some(_) if caps_for_asserts.contains(&Capability::System) => {
-            return syn::Error::new(
-                proc_macro2::Span::call_site(),
-                "`gts_publication(...)` is not supported on a `system` gear: the system group \
-                 initializes before the GTS barrier",
-            )
-            .to_compile_error()
-            .into();
-        }
         Some(cfg) => gts_publication::expand(cfg, &struct_ident, &name_lit),
         None => proc_macro2::TokenStream::new(),
     };
@@ -748,11 +195,8 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
     if let Some(lc) = &lifecycle_cfg_opt {
         // If the type declares lifecycle(...), we generate Runnable at top-level.
         let entry_ident = format_ident!("{}", lc.entry);
-        let timeout_config =
-            lifecycle_timeout_tokens(lc.stop_timeout.as_deref(), lc.stop_timeout_fn.as_ref())
-                .unwrap_or_else(|e| e.to_compile_error());
-        let ready_warn_after_config = ready_warn_after_tokens(lc.ready_warn_after.as_deref())
-            .unwrap_or_else(|e| e.to_compile_error());
+        let timeout_config = lifecycle_timeout_tokens(&lc.stop_timeout);
+        let ready_warn_after_config = ready_warn_after_tokens(lc.ready_warn_after);
         let await_ready_bool = lc.await_ready;
 
         if await_ready_bool {
@@ -833,10 +277,8 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
             },
             Capability::Stateful => {
                 if let Some(lc) = &lifecycle_cfg_opt {
-                    let timeout_config = lifecycle_timeout_tokens(lc.stop_timeout.as_deref(), lc.stop_timeout_fn.as_ref())
-                        .unwrap_or_else(|e| e.to_compile_error());
-                    let ready_warn_after_config = ready_warn_after_tokens(lc.ready_warn_after.as_deref())
-                        .unwrap_or_else(|e| e.to_compile_error());
+                    let timeout_config = lifecycle_timeout_tokens(&lc.stop_timeout);
+                    let ready_warn_after_config = ready_warn_after_tokens(lc.ready_warn_after);
                     let await_ready_bool = lc.await_ready;
                     let ready_shim_ident =
                         format_ident!("__toolkit_run_ready_shim_for_{}", struct_name_snake);
@@ -983,15 +425,6 @@ pub fn gear(attr: TokenStream, item: TokenStream) -> TokenStream {
 // Lifecycle Macro (impl-block attribute) — still supported for opt-in usage
 // ============================================================================
 
-#[derive(Debug)]
-struct LcCfg {
-    method: String,
-    stop_timeout: Option<String>,
-    stop_timeout_fn: Option<Ident>,
-    await_ready: bool,
-    ready_warn_after: Option<String>,
-}
-
 #[proc_macro_attribute]
 pub fn lifecycle(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr with Punctuated::<Meta, Token![,]>::parse_terminated);
@@ -1012,7 +445,7 @@ pub fn lifecycle(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
 
-    let runner_ident = format_ident!("{}", cfg.method);
+    let runner_ident = format_ident!("{}", cfg.entry);
     let mut has_runner = false;
     let mut takes_ready_signal = false;
     for it in &impl_item.items {
@@ -1070,22 +503,15 @@ pub fn lifecycle(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !has_runner {
         return syn::Error::new(
             Span::call_site(),
-            format!("runner method `{}` not found in impl", cfg.method),
+            format!("runner method `{}` not found in impl", cfg.entry),
         )
         .to_compile_error()
         .into();
     }
 
     // Fixed timeout or a provider evaluated at stop
-    let timeout_config =
-        match lifecycle_timeout_tokens(cfg.stop_timeout.as_deref(), cfg.stop_timeout_fn.as_ref()) {
-            Ok(ts) => ts,
-            Err(e) => return e.to_compile_error().into(),
-        };
-    let ready_warn_after_config = match ready_warn_after_tokens(cfg.ready_warn_after.as_deref()) {
-        Ok(ts) => ts,
-        Err(e) => return e.to_compile_error().into(),
-    };
+    let timeout_config = lifecycle_timeout_tokens(&cfg.stop_timeout);
+    let ready_warn_after_config = ready_warn_after_tokens(cfg.ready_warn_after);
 
     // Generated additions (outside of impl-block)
     let ty_ident = match ty.segments.last() {
@@ -1163,7 +589,7 @@ pub fn lifecycle(attr: TokenStream, item: TokenStream) -> TokenStream {
     out.into()
 }
 
-fn parse_lifecycle_args(args: Punctuated<Meta, Token![,]>) -> syn::Result<LcCfg> {
+fn parse_lifecycle_args(args: Punctuated<Meta, Token![,]>) -> syn::Result<Lifecycle> {
     let mut method: Option<String> = None;
     let mut stop_timeout = None;
     let mut stop_timeout_fn = None;
@@ -1271,88 +697,48 @@ fn parse_lifecycle_args(args: Punctuated<Meta, Token![,]>) -> syn::Result<LcCfg>
             "missing required arg: method=\"runner_name\"",
         )
     })?;
-    lifecycle_timeout_tokens(stop_timeout.as_deref(), stop_timeout_fn.as_ref())?;
-    validate_ready_warn_after(ready_warn_after.as_deref(), await_ready)?;
-    ready_warn_after_tokens(ready_warn_after.as_deref())?;
-    Ok(LcCfg {
+    // The same validation and defaults as `lifecycle(...)` in `#[toolkit::gear]`.
+    Lifecycle::resolve(
         method,
-        stop_timeout,
+        stop_timeout.as_deref(),
         stop_timeout_fn,
         await_ready,
-        ready_warn_after,
-    })
+        ready_warn_after.as_deref(),
+    )
 }
 
-fn lifecycle_timeout_tokens(
-    fixed: Option<&str>,
-    provider: Option<&Ident>,
-) -> syn::Result<proc_macro2::TokenStream> {
-    match (fixed, provider) {
-        (Some(_), Some(_)) => Err(syn::Error::new(
-            Span::call_site(),
-            "stop_timeout and stop_timeout_fn are mutually exclusive",
-        )),
-        (None, Some(method)) => Ok(quote! { .with_stop_timeout_fn(|gear| gear.#method()) }),
-        (fixed, None) => {
-            let duration = parse_duration_tokens(fixed.unwrap_or("30s"))?;
-            Ok(quote! { .with_stop_timeout(#duration) })
+/// Builder call for the stop timeout: a fixed duration or a method on the gear
+/// evaluated at stop.
+fn lifecycle_timeout_tokens(stop_timeout: &StopTimeout) -> proc_macro2::TokenStream {
+    match stop_timeout {
+        StopTimeout::Method(method) => quote! { .with_stop_timeout_fn(|gear| gear.#method()) },
+        StopTimeout::Fixed(duration) => {
+            let duration = duration_tokens(*duration);
+            quote! { .with_stop_timeout(#duration) }
         }
     }
 }
 
 /// Builder tokens for a per-gear readiness warning period. Emits nothing when
 /// unset, so the lifecycle's `DEFAULT_READY_WARN_AFTER` applies.
-fn ready_warn_after_tokens(
-    ready_warn_after: Option<&str>,
-) -> syn::Result<proc_macro2::TokenStream> {
+fn ready_warn_after_tokens(ready_warn_after: Option<HumanDuration>) -> proc_macro2::TokenStream {
     match ready_warn_after {
-        None => Ok(quote! {}),
-        Some(s) => {
-            let duration = parse_duration_tokens(s)?;
-            Ok(quote! { .with_ready_warn_after(#duration) })
+        None => quote! {},
+        Some(duration) => {
+            let duration = duration_tokens(duration);
+            quote! { .with_ready_warn_after(#duration) }
         }
     }
 }
 
-/// `ready_warn_after` only bounds the readiness-signal wait, which exists only
-/// under `await_ready`; without it the value is silently dropped, so reject it at
-/// compile time instead of expanding to a no-op.
-fn validate_ready_warn_after(ready_warn_after: Option<&str>, await_ready: bool) -> syn::Result<()> {
-    if ready_warn_after.is_some() && !await_ready {
-        return Err(syn::Error::new(
-            Span::call_site(),
-            "ready_warn_after requires await_ready (it bounds the readiness signal, which only applies when await_ready is set)",
-        ));
+fn duration_tokens(duration: HumanDuration) -> proc_macro2::TokenStream {
+    let v = duration.value;
+    match duration.unit {
+        DurationUnit::Millis => quote! { ::std::time::Duration::from_millis(#v) },
+        DurationUnit::Secs => quote! { ::std::time::Duration::from_secs(#v) },
+        DurationUnit::Mins => quote! { ::std::time::Duration::from_secs(#v * 60) },
+        DurationUnit::Hours => quote! { ::std::time::Duration::from_secs(#v * 3600) },
     }
-    Ok(())
-}
-
-fn parse_duration_tokens(s: &str) -> syn::Result<proc_macro2::TokenStream> {
-    let err = || {
-        syn::Error::new(
-            Span::call_site(),
-            format!("invalid duration: {s}. Use e.g. \"500ms\", \"45s\", \"2m\", \"1h\""),
-        )
-    };
-    if let Some(stripped) = s.strip_suffix("ms") {
-        let v: u64 = stripped.parse().map_err(|_| err())?;
-        Ok(quote! { ::std::time::Duration::from_millis(#v) })
-    } else if let Some(stripped) = s.strip_suffix('s') {
-        let v: u64 = stripped.parse().map_err(|_| err())?;
-        Ok(quote! { ::std::time::Duration::from_secs(#v) })
-    } else if let Some(stripped) = s.strip_suffix('m') {
-        let v: u64 = stripped.parse().map_err(|_| err())?;
-        Ok(quote! { ::std::time::Duration::from_secs(#v * 60) })
-    } else if let Some(stripped) = s.strip_suffix('h') {
-        let v: u64 = stripped.parse().map_err(|_| err())?;
-        Ok(quote! { ::std::time::Duration::from_secs(#v * 3600) })
-    } else {
-        Err(err())
-    }
-}
-
-fn path_last_is(path: &syn::Path, want: &str) -> bool {
-    path.segments.last().is_some_and(|s| s.ident == want)
 }
 
 // ============================================================================
@@ -1560,50 +946,73 @@ mod lifecycle_timeout_tests {
     use super::*;
     use syn::parse::Parser;
 
+    /// The gear's `lifecycle(...)` section, read by the shared model.
+    fn gear_lifecycle(section: proc_macro2::TokenStream) -> syn::Result<Lifecycle> {
+        let mut tokens = quote!(name = "x",);
+        tokens.extend(section);
+        let decl: GearDecl = syn::parse2(tokens)?;
+        Ok(decl
+            .lifecycle
+            .unwrap_or_else(|| unreachable!("lifecycle(...) is given")))
+    }
+
+    fn impl_lifecycle(tokens: proc_macro2::TokenStream) -> syn::Result<Lifecycle> {
+        parse_lifecycle_args(Punctuated::<Meta, Token![,]>::parse_terminated.parse2(tokens)?)
+    }
+
+    fn both_fail(gear: proc_macro2::TokenStream, imp: proc_macro2::TokenStream, expected: &str) {
+        for err in [gear_lifecycle(gear), impl_lifecycle(imp)] {
+            let msg = err.unwrap_err().to_string();
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
     #[test]
     fn rejects_fixed_and_computed_timeouts_in_both_macros() {
-        let list: MetaList = syn::parse_quote!(lifecycle(
-            stop_timeout = "30s",
-            stop_timeout_fn = "shutdown_timeout"
-        ));
-        assert!(
-            parse_lifecycle_list(&list)
-                .unwrap_err()
-                .to_string()
-                .contains("mutually exclusive")
-        );
-        let args = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(quote!(
-            method = "serve",
-            stop_timeout_fn = "shutdown_timeout",
-            stop_timeout = "30s"
-        ));
-        assert!(
-            parse_lifecycle_args(args.unwrap())
-                .unwrap_err()
-                .to_string()
-                .contains("mutually exclusive")
+        both_fail(
+            quote!(lifecycle(
+                stop_timeout = "30s",
+                stop_timeout_fn = "shutdown_timeout"
+            )),
+            quote!(
+                method = "serve",
+                stop_timeout_fn = "shutdown_timeout",
+                stop_timeout = "30s"
+            ),
+            "mutually exclusive",
         );
     }
 
     #[test]
     fn parses_ready_warn_after_in_both_macros() {
-        let list: MetaList = syn::parse_quote!(lifecycle(
+        let cfg = gear_lifecycle(quote!(lifecycle(
             entry = "serve",
             await_ready,
             ready_warn_after = "30s"
-        ));
-        let cfg = parse_lifecycle_list(&list).unwrap();
-        assert_eq!(cfg.ready_warn_after.as_deref(), Some("30s"));
+        )))
+        .unwrap();
+        assert_eq!(
+            cfg.ready_warn_after,
+            Some(HumanDuration {
+                value: 30,
+                unit: DurationUnit::Secs
+            })
+        );
 
-        let args = Punctuated::<Meta, Token![,]>::parse_terminated
-            .parse2(quote!(
-                method = "serve",
-                await_ready = true,
-                ready_warn_after = "90s"
-            ))
-            .unwrap();
-        let cfg = parse_lifecycle_args(args).unwrap();
-        assert_eq!(cfg.ready_warn_after.as_deref(), Some("90s"));
+        let cfg = impl_lifecycle(quote!(
+            method = "serve",
+            await_ready = true,
+            ready_warn_after = "90s"
+        ))
+        .unwrap();
+        assert_eq!(cfg.entry, "serve");
+        assert_eq!(
+            cfg.ready_warn_after,
+            Some(HumanDuration {
+                value: 90,
+                unit: DurationUnit::Secs
+            })
+        );
     }
 
     #[test]
@@ -1611,53 +1020,49 @@ mod lifecycle_timeout_tests {
         // `ready_warn_after` only bounds the readiness-signal wait, which exists
         // only under `await_ready`; without it the value would silently expand to
         // a no-op, so it must be a compile error.
-        let list: MetaList =
-            syn::parse_quote!(lifecycle(entry = "serve", ready_warn_after = "30s"));
-        assert!(
-            parse_lifecycle_list(&list)
-                .unwrap_err()
-                .to_string()
-                .contains("ready_warn_after requires await_ready")
-        );
-
-        let args = Punctuated::<Meta, Token![,]>::parse_terminated
-            .parse2(quote!(method = "serve", ready_warn_after = "90s"))
-            .unwrap();
-        assert!(
-            parse_lifecycle_args(args)
-                .unwrap_err()
-                .to_string()
-                .contains("ready_warn_after requires await_ready")
+        both_fail(
+            quote!(lifecycle(entry = "serve", ready_warn_after = "30s")),
+            quote!(method = "serve", ready_warn_after = "90s"),
+            "ready_warn_after requires await_ready",
         );
     }
 
     #[test]
     fn rejects_non_string_ready_warn_after_in_both_macros() {
-        let list: MetaList = syn::parse_quote!(lifecycle(entry = "serve", ready_warn_after = 30));
-        assert!(
-            parse_lifecycle_list(&list)
-                .unwrap_err()
-                .to_string()
-                .contains("ready_warn_after must be a string literal")
-        );
-
         // A non-string literal and a non-literal expression both fail.
-        for tokens in [
+        both_fail(
+            quote!(lifecycle(entry = "serve", ready_warn_after = 30)),
             quote!(method = "serve", ready_warn_after = 30),
-            quote!(
-                method = "serve",
-                ready_warn_after = std::time::Duration::from_secs(30)
-            ),
+            "ready_warn_after must be a string literal",
+        );
+        let msg = impl_lifecycle(quote!(
+            method = "serve",
+            ready_warn_after = std::time::Duration::from_secs(30)
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            msg.contains("ready_warn_after must be a string literal"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn duration_tokens_keep_their_unit() {
+        for (s, expected) in [
+            ("500ms", "from_millis (500u64)"),
+            ("45s", "from_secs (45u64)"),
+            ("2m", "from_secs (2u64 * 60)"),
+            ("1h", "from_secs (1u64 * 3600)"),
         ] {
-            let args = Punctuated::<Meta, Token![,]>::parse_terminated
-                .parse2(tokens)
-                .unwrap();
-            assert!(
-                parse_lifecycle_args(args)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ready_warn_after must be a string literal")
-            );
+            let tokens = duration_tokens(HumanDuration::parse(s).unwrap()).to_string();
+            assert!(tokens.contains(expected), "{s}: {tokens}");
         }
+        let default = impl_lifecycle(quote!(method = "serve")).unwrap();
+        assert!(
+            lifecycle_timeout_tokens(&default.stop_timeout)
+                .to_string()
+                .contains("from_secs (30u64)")
+        );
     }
 }

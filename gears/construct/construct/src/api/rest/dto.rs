@@ -775,7 +775,7 @@ pub struct AdminFactRequest {
     #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
     pub property: String,
     /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
-    /// for a `project`. A node that needs an owner is not added here.
+    /// for a `project`.
     pub value: serde_json::Value,
 }
 
@@ -792,8 +792,13 @@ pub struct AdminAddFactRequest {
     #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9_]+$")]
     pub property: String,
     /// The value: the object of the node's fields, such as `{"name": "Atlas"}`
-    /// for a `project`. A node that needs an owner is not added here.
+    /// for a `project`.
     pub value: serde_json::Value,
+    /// The id of the stored fact that owns the node, for a node another node
+    /// owns, such as a `commitment` under its `activity` or `project`. Not
+    /// for a node the person owns.
+    #[serde(default)]
+    pub owner: Option<String>,
     /// Links from the new fact to facts the subject holds already.
     #[serde(default)]
     pub links: Vec<AdminLinkRequest>,
@@ -848,17 +853,23 @@ impl AdminFactRequest {
     }
 }
 
+/// The property, value, owner and links of a fact an administrator adds.
+pub type AddParts = (
+    String,
+    serde_json::Value,
+    Option<String>,
+    Vec<AdminLinkRequest>,
+);
+
 impl AdminAddFactRequest {
     /// The property, its value and the links of the added fact.
     ///
     /// # Errors
     ///
     /// As [`AdminFactRequest::into_property`].
-    pub fn into_parts(
-        self,
-    ) -> Result<(String, serde_json::Value, Vec<AdminLinkRequest>), BodyMistake> {
+    pub fn into_parts(self) -> Result<AddParts, BodyMistake> {
         plausible_property(&self.property)?;
-        Ok((self.property, self.value, self.links))
+        Ok((self.property, self.value, self.owner, self.links))
     }
 }
 

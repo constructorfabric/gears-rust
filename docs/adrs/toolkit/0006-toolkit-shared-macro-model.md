@@ -61,10 +61,13 @@ both the macro and source tools can read. Start with `gear`, `contract`,
 
 | Attribute | ToolKit | Gearbox |
 | --- | --- | --- |
-| [`gear`](../../../libs/toolkit-macros/src/lib.rs) | `GearConfig` validates names, capabilities and nested arguments. A lifecycle without an entry uses `serve`. | `GearArgs` parses a subset of the options and rejects `gts_publication(...)`. |
-| [`contract`](../../../libs/toolkit-contract-macros/src/parse.rs) | `parse_trait` derives the kind from the trait name and checks a trailing version marker against the declared version. | `project_contracts` strips the marker and classifies the trait using its own suffix rules. |
-| [`provides`](../../../libs/toolkit-contract-macros/src/provides.rs) | `ProvidesAttr` defaults to local access only when the transport list is omitted. | `project_provides` adds local access even to an explicit gRPC-only list. |
-| [`consumes`](../../../libs/toolkit-contract-macros/src/consumes.rs) | `ConsumesAttr` accepts a list and applies defaults and overrides per client. | `project_consumes` expects one path and discards the transport setting. |
+| [`gear`](../../../libs/toolkit-macro-model/src/gear/mod.rs) | `GearDecl` validates names, capabilities and nested arguments. A lifecycle without an entry uses `serve`. | `GearArgs` parses a subset of the options and rejects `gts_publication(...)`. |
+| [`contract`](../../../libs/toolkit-macro-model/src/contract/mod.rs) | `ContractDecl` derives the kind from the trait name and checks a trailing version marker against the declared version. | `project_contracts` strips the marker and classifies the trait using its own suffix rules. |
+| [`provides`](../../../libs/toolkit-macro-model/src/contract/provides.rs) | `ProvidesDecl` defaults to local access only when the transport list is omitted. | `project_provides` adds local access even to an explicit gRPC-only list. |
+| [`consumes`](../../../libs/toolkit-macro-model/src/contract/consumes.rs) | `ConsumesDecl` accepts a list and applies defaults and overrides per client. | `project_consumes` expects one path and discards the transport setting. |
+
+Before P01 the ToolKit column lived inside the two proc-macro crates
+(`GearConfig`, `parse_trait`, `ProvidesAttr`, `ConsumesAttr`).
 
 ### How the library works
 
@@ -143,9 +146,10 @@ Later changes extend the model where they introduce new syntax.
 ### Consequences
 
 ToolKit owns the grammar. A change to it ships with a library release.
-Gearbox must update its dependency to read new syntax. An older reader should
-report the unsupported declaration and its location without claiming that the
-gear fails to compile.
+Gearbox must update its dependency to read new syntax. A `syn::Error` does not
+say whether a declaration is invalid or only newer than the reader. A reader
+therefore reports, at the declaration's location, that its model version cannot
+read the declaration.
 
 The library exposes `syn` types. Gearbox must use the same major version of
 `syn` at this boundary. It converts the result to its own catalogue types
@@ -169,6 +173,23 @@ depend on the build configuration and the Rust compiler.
 - Check that a gRPC-only provider has no local transport in either tool.
 - Check that both callers reject a generic gear with `gts_publication(...)`.
 
+In gears-rust these checks are:
+
+- the unit tests of [the library](../../../libs/toolkit-macro-model/README.md), for
+  defaults, overrides, naming rules and diagnostics;
+- [`workspace_gears.rs`](../../../libs/toolkit-macro-model/tests/workspace_gears.rs),
+  which reads Event Broker, the gRPC-only cluster provider and service-discovery's
+  `one_per_installation` from source;
+- [`macro_model_parity.rs`](../../../gears/system/event-broker/event-broker/tests/macro_model_parity.rs),
+  which compares that reading with a test build of Event Broker;
+- the trybuild suites in `libs/toolkit-macros-tests` and
+  `libs/toolkit-contract-macros-tests`. The existing cases are unchanged. Three
+  fixtures were added: `pass/gear_model_declarations`, `fail/provides_missing_local`
+  and `fail/provides_local_without_local_transport`.
+
+Gearbox runs the same checks against its own catalogue when it adopts the
+published library.
+
 ## Pros and Cons of the Options
 
 Separate parsers let the projects release independently, but a comparison test
@@ -183,12 +204,13 @@ The cost is coordinating library and `syn` upgrades across repositories.
 
 ## More Information
 
-Start with [gear arguments](../../../libs/toolkit-macros/src/lib.rs) and
-[GTS publication](../../../libs/toolkit-macros/src/gts_publication.rs).
-Then move the [contract parser](../../../libs/toolkit-contract-macros/src/parse.rs)
-and the parsing parts of [provides](../../../libs/toolkit-contract-macros/src/provides.rs)
-and [consumes](../../../libs/toolkit-contract-macros/src/consumes.rs).
-Leave REST and gRPC method generation in place.
+The library is [`libs/toolkit-macro-model`](../../../libs/toolkit-macro-model/README.md).
+Its `gear` module holds what was the gear argument parser in
+`libs/toolkit-macros/src/lib.rs` and the `gts_publication(...)` parser. Its
+`contract` module holds the contract identity rules from
+`libs/toolkit-contract-macros/src/parse.rs` and the argument parsing of
+`provides` and `consumes`. The contract method parser and REST and gRPC
+method generation stay in the macro crate.
 
 ## Traceability
 

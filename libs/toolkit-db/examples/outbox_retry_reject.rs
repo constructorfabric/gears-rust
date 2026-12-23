@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
     println!("Enqueued 1 message, watching retries:");
 
     // wait for retries + final reject
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
 
     let items = handle
         .outbox()

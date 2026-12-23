@@ -115,6 +115,8 @@ jobs:
               - 'libs/toolkit-http-proxy/**'
               - 'libs/toolkit-contract/**'
               - 'libs/toolkit-contract-macros/**'
+              # Parses every #[provides]/#[consumes] the contract macros expand.
+              - 'libs/toolkit-macro-model/**'
               - 'libs/rustls-*/**'
               # Native FIPS consumers the job builds and tests ("Check FIPS
               # sidecar configuration", "Test native FIPS consumers"): without

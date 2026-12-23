@@ -260,9 +260,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_outage_stops_reads_even_with_time_to_spare() {
         let mut products = Products::assessment(Duration::from_secs(1));
-        let _ = products.failure(CanonicalError::internal("bad SKU").create());
+        assert!(
+            products
+                .failure(CanonicalError::internal("bad SKU").create())
+                .is_ok()
+        );
         assert!(products.read(async { Ok(()) }).await.is_ok());
-        let _ = products.failure(CanonicalError::service_unavailable().create());
+        assert!(
+            products
+                .failure(CanonicalError::service_unavailable().create())
+                .is_ok()
+        );
         assert!(products.read(async { Ok(()) }).await.is_err());
     }
 }

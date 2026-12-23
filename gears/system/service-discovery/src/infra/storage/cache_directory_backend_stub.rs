@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use toolkit::runtime::ScopedContractPolicy;
+
 use crate::config::{StorageBackend, StorageConfig};
 use crate::directory_backend::DirectoryBackend;
 
@@ -21,6 +23,7 @@ impl StoragePluginHandle {
 pub async fn build_selected_backend(
     config: StorageConfig,
     _grace: Duration,
+    _scoped: Arc<ScopedContractPolicy>,
 ) -> anyhow::Result<Option<(Arc<dyn DirectoryBackend>, StoragePluginHandle)>> {
     let _ = (&config.k8s, &config.postgres, &config.redis);
     match config.backend {

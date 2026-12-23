@@ -6,9 +6,11 @@
 //! The broker runs out of process after both jobs, with the policy running:
 //! it authenticates each token through the OIDC plugin it finds in
 //! flight-control's registry and asks the policy process over REST for every
-//! decision. Its listener sends no `WWW-Authenticate` challenge with a 401, as
-//! a note there says (`libs/toolkit-http-middleware/src/auth.rs:575-580`), so
-//! every answer asserts an empty list of challenges. No answer carries
+//! decision. Its listener answers a refused bearer with the same RFC 6750
+//! challenge the gateway sends (`authenticate_tenant_bearer` in
+//! `libs/toolkit-http-middleware/src/auth.rs`): a token the plugin rejects
+//! gets exactly `Bearer error="invalid_token"`, and an accepted call gets no
+//! challenge. No answer carries
 //! `Cache-Control` either: the problem response sets none
 //! (libs/toolkit-canonical-errors/src/problem.rs:739-762), so every answer
 //! asserts an empty list.
@@ -67,6 +69,9 @@ const WORKER_A: &str = "22000000-0000-4000-8000-000000000001";
 
 /// The nil UUID: a tenant or subject that names no one.
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The one challenge sent with a bearer the plugin rejects (RFC 6750 §3.1).
+const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\"";
 
 /// One answer of the broker: its status, every `WWW-Authenticate` value, every
 /// `Cache-Control` value, and its body.
@@ -235,7 +240,7 @@ fn is_uuid_text(text: &str) -> bool {
 }
 
 /// Each token the OIDC plugin refuses gets a 401 at the broker port with its
-/// whole body and no challenge: expired 600 s ago (past the 60 s leeway),
+/// whole body and the `invalid_token` challenge: expired 600 s ago (past the 60 s leeway),
 /// issued by an identity provider the broker does not trust, another audience,
 /// no tenant, a subject that is not a UUID, and a key the JWKS does not hold.
 /// Alice's own token publishes first, so a broker that refuses everything
@@ -315,7 +320,7 @@ async fn every_bent_token_is_refused_at_the_broker() {
             (
                 case,
                 StatusCode::UNAUTHORIZED,
-                Vec::new(),
+                vec![INVALID_TOKEN_CHALLENGE.to_owned()],
                 Vec::new(),
                 Some(json!({
                     "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",
@@ -491,7 +496,7 @@ async fn a_nil_tenant_or_subject_is_refused_at_authentication() {
                 caller,
                 "publish",
                 StatusCode::UNAUTHORIZED,
-                Vec::new(),
+                vec![INVALID_TOKEN_CHALLENGE.to_owned()],
                 Vec::new(),
                 Some(refused("/event-broker/v1/events"))
             )
@@ -505,7 +510,7 @@ async fn a_nil_tenant_or_subject_is_refused_at_authentication() {
                 caller,
                 "register",
                 StatusCode::UNAUTHORIZED,
-                Vec::new(),
+                vec![INVALID_TOKEN_CHALLENGE.to_owned()],
                 Vec::new(),
                 Some(refused("/event-broker/v1/producers"))
             )
@@ -519,7 +524,7 @@ async fn a_nil_tenant_or_subject_is_refused_at_authentication() {
                 caller,
                 "join",
                 StatusCode::UNAUTHORIZED,
-                Vec::new(),
+                vec![INVALID_TOKEN_CHALLENGE.to_owned()],
                 Vec::new(),
                 Some(refused("/event-broker/v1/subscriptions"))
             )

@@ -5,11 +5,12 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 use toolkit::directory::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryServiceNameConflict,
-    LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState,
-    ServiceEndpoint, ServiceInstanceInfo, instance_from_registration, project_instance,
+    DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryScopeRequired,
+    EndpointExclusions, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo, instance_from_registration,
+    project_instance, resolve_instances, validate_grpc_services,
 };
-use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict};
+use toolkit::runtime::{GearInstance, GearManager};
 use uuid::Uuid;
 
 /// In-process [`DirectoryClient`] backed by the host's [`GearManager`].
@@ -26,11 +27,19 @@ impl LocalDirectoryClient {
     pub fn new(manager: Arc<GearManager>) -> Self {
         Self { manager }
     }
-}
 
-/// Convert a gRPC service-name conflict into a [`DirectoryServiceNameConflict`] error.
-pub fn conflict_error(conflict: GrpcServiceNameConflict) -> anyhow::Error {
-    DirectoryServiceNameConflict::from(conflict).into()
+    /// Refuse to resolve a scoped gRPC service by name alone. Even a single
+    /// registered provider may serve another scope.
+    fn require_unscoped(&self, service_name: &str) -> Result<()> {
+        if self
+            .manager
+            .scoped_contracts()
+            .is_scoped_service(service_name)
+        {
+            return Err(DirectoryScopeRequired::new(service_name).into());
+        }
+        Ok(())
+    }
 }
 
 /// Parse an instance ID, mapping malformed input to an invalid-argument error.
@@ -50,6 +59,7 @@ pub fn not_found(gear: &str, instance_id: &str) -> anyhow::Error {
 pub fn registered_instance(info: RegisterInstanceInfo) -> Result<GearInstance> {
     cf_system_sdks::directory::validate_labels(&info.labels)
         .map_err(|error| anyhow::Error::from(DirectoryInvalidArgument::new(error.to_string())))?;
+    validate_grpc_services(&info.grpc_services)?;
     let id = parse_instance_id(&info.instance_id)?;
     Ok(instance_from_registration(info, id))
 }
@@ -57,6 +67,7 @@ pub fn registered_instance(info: RegisterInstanceInfo) -> Result<GearInstance> {
 #[async_trait]
 impl DirectoryClient for LocalDirectoryClient {
     async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint> {
+        self.require_unscoped(service_name)?;
         self.manager
             .pick_service_round_robin(service_name)
             .and_then(|(_, instance, endpoint)| {
@@ -74,6 +85,38 @@ impl DirectoryClient for LocalDirectoryClient {
                 Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
             })
             .ok_or_else(|| DirectoryNotFound::new(format!("gear {gear_name}")).into())
+    }
+
+    async fn resolve_grpc_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.require_unscoped(service_name)?;
+        self.manager
+            .resolve_service_excluding(service_name, excluded)?
+            .map(|(endpoint, cutoff)| {
+                ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
+            })
+            .ok_or_else(|| {
+                DirectoryNotFound::new(format!("alternative endpoint for service {service_name}"))
+                    .into()
+            })
+    }
+
+    async fn resolve_rest_service_excluding(
+        &self,
+        gear_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.manager
+            .resolve_rest_route_excluding(gear_name, excluded)?
+            .map(|(endpoint, cutoff)| {
+                ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
+            })
+            .ok_or_else(|| {
+                DirectoryNotFound::new(format!("alternative endpoint for gear {gear_name}")).into()
+            })
     }
 
     async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
@@ -97,6 +140,13 @@ impl DirectoryClient for LocalDirectoryClient {
             .filter_map(|instance| project_instance(&self.manager, instance))
             .filter(|instance| selector.matches(&instance.labels))
             .collect())
+    }
+
+    async fn resolve_instances(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<ServiceInstanceInfo>> {
+        resolve_instances(&self.manager, selector)
     }
 
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {

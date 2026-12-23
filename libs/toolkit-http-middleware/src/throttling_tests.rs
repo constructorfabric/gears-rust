@@ -1,7 +1,6 @@
 //! Unit tests for the zone-based throttling middleware.
 
 use super::*;
-use crate::config::{KeyConfig, RateSpec};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -10,36 +9,20 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use toolkit::api::operation_builder::{RouteTimeout, VendorExtensions};
-
-fn op(method: Method, path: &str, throttling: Option<ThrottlingSpec>) -> OperationSpec {
-    OperationSpec {
+fn op(method: Method, path: &str, throttling: Option<RouteThrottling>) -> ThrottledRoute {
+    ThrottledRoute {
         method,
         path: path.to_owned(),
-        operation_id: None,
-        summary: None,
-        description: None,
-        tags: vec![],
-        params: vec![],
-        request_body: None,
-        responses: vec![],
-        handler_id: "test".to_owned(),
         // Identity zones need an authenticated operation; IP zones do not care.
         auth: if throttling
             .as_ref()
             .is_some_and(|t| t.require_security_context)
         {
-            toolkit::api::RouteAuth::Authenticated
+            RouteAuth::Authenticated
         } else {
-            toolkit::api::RouteAuth::Anonymous
+            RouteAuth::Anonymous
         },
-        exposed: true,
         throttling,
-        allowed_request_content_types: None,
-        vendor_extensions: VendorExtensions::default(),
-        license_requirement: None,
-        request_timeout: RouteTimeout::Inherit,
-        max_request_body: None,
     }
 }
 
@@ -48,8 +31,8 @@ fn zone(name: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-fn thr(rate_zone: &str, inflight_zone: &str, require_ctx: bool) -> ThrottlingSpec {
-    ThrottlingSpec {
+fn thr(rate_zone: &str, inflight_zone: &str, require_ctx: bool) -> RouteThrottling {
+    RouteThrottling {
         rate_limit_zone: zone(rate_zone),
         in_flight_limit_zone: zone(inflight_zone),
         require_security_context: require_ctx,
@@ -57,8 +40,8 @@ fn thr(rate_zone: &str, inflight_zone: &str, require_ctx: bool) -> ThrottlingSpe
     }
 }
 
-fn thr_dry(rate_zone: &str, inflight_zone: &str) -> ThrottlingSpec {
-    ThrottlingSpec {
+fn thr_dry(rate_zone: &str, inflight_zone: &str) -> RouteThrottling {
+    RouteThrottling {
         rate_limit_zone: zone(rate_zone),
         in_flight_limit_zone: zone(inflight_zone),
         require_security_context: false,
@@ -89,15 +72,15 @@ fn inflight_zone_cfg(in_flight: u32, key: KeyType, excluded: Vec<String>) -> InF
     }
 }
 
-fn cfg_with_rate(name: &str, zone: RateLimitZone) -> ApiGatewayConfig {
-    let mut cfg = ApiGatewayConfig::default();
+fn cfg_with_rate(name: &str, zone: RateLimitZone) -> ThrottlingSettings {
+    let mut cfg = ThrottlingSettings::default();
     cfg.rate_limit_zones.insert(name.to_owned(), zone);
     cfg
 }
 
 #[test]
 fn partitions_specs_by_require_security_context() {
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.rate_limit_zones
         .insert("ip".to_owned(), rate_zone_cfg(10, 10, KeyType::Ip));
     cfg.rate_limit_zones
@@ -142,7 +125,7 @@ fn pre_auth_identity_zone_is_rejected() {
 
 #[test]
 fn undefined_zone_is_rejected() {
-    let cfg = ApiGatewayConfig::default();
+    let cfg = ThrottlingSettings::default();
     let specs = vec![op(Method::GET, "/x", Some(thr("missing", "", false)))];
     let err = ThrottlingMapNoAuth::from_specs(&specs, &cfg)
         .err()
@@ -293,7 +276,7 @@ fn compute_key_identity_returns_subject_id() {
 fn identity_zone_rejects_anonymous_operation_and_auth_disabled() {
     let mut cfg = cfg_with_rate("id", rate_zone_cfg(10, 10, KeyType::Identity));
     let mut anon = op(Method::GET, "/x", Some(thr("id", "", true)));
-    anon.auth = toolkit::api::RouteAuth::Anonymous;
+    anon.auth = RouteAuth::Anonymous;
     let err = ThrottlingMap::from_specs(&[anon], &cfg)
         .err()
         .expect("should error")
@@ -387,7 +370,7 @@ async fn dry_run_in_flight_does_not_wait_for_backlog() {
     let mut zone = inflight_zone_cfg(1, KeyType::Ip, vec![]);
     zone.backlog_limit = 1;
     zone.backlog_timeout = Duration::from_millis(500);
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones.insert("ifl".to_owned(), zone);
     let specs = vec![op(Method::GET, "/x", Some(thr_dry("", "ifl")))];
     let map = ThrottlingMapNoAuth::from_specs(&specs, &cfg).unwrap();
@@ -528,7 +511,7 @@ async fn rate_limit_max_keys_rejects_new_keys_when_saturated() {
 
 #[tokio::test]
 async fn inflight_rejection_sets_retry_after() {
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     // in_flight_limit = 0 with no backlog => first request is rejected.
     cfg.in_flight_limit_zones
         .insert("ifl".to_owned(), inflight_zone_cfg(0, KeyType::Ip, vec![]));
@@ -560,7 +543,7 @@ async fn inflight_rejection_sets_retry_after() {
 
 #[tokio::test]
 async fn inflight_excluded_key_bypasses_limit() {
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones.insert(
         "ifl".to_owned(),
         inflight_zone_cfg(1, KeyType::Ip, vec!["unknown".to_owned()]),
@@ -694,7 +677,7 @@ async fn dry_run_does_not_grow_limiter_past_max_keys() {
 async fn dry_run_in_flight_serves_over_limit() {
     // in_flight_limit = 0 with no backlog => the request would normally be
     // rejected (429), but dry-run serves it and logs instead.
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones
         .insert("ifl".to_owned(), inflight_zone_cfg(0, KeyType::Ip, vec![]));
     let specs = vec![op(Method::GET, "/x", Some(thr_dry("", "ifl")))];
@@ -720,7 +703,7 @@ async fn dry_run_in_flight_serves_over_limit() {
 #[test]
 fn throttle_key_pruner_without_zones_spawns_nothing() {
     // No throttling zones => empty pruner => nothing to spawn (no runtime needed).
-    let (_, _, pruner) = build_maps(&[], &ApiGatewayConfig::default()).unwrap();
+    let (_, _, pruner) = build_maps(&[], &ThrottlingSettings::default()).unwrap();
     assert!(pruner.spawn(CancellationToken::new()).is_none());
 }
 
@@ -867,7 +850,7 @@ fn inflight_prune_idle_keys_skips_scan_under_cap() {
 async fn in_flight_max_keys_rejects_new_keys_when_saturated() {
     let mut zone = inflight_zone_cfg(4, KeyType::Ip, vec![]);
     zone.max_keys = 2;
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones.insert("ifl".to_owned(), zone);
     let specs = vec![op(Method::GET, "/x", Some(thr("", "ifl", false)))];
     let map = ThrottlingMapNoAuth::from_specs(&specs, &cfg).unwrap();
@@ -917,7 +900,7 @@ async fn dry_run_in_flight_does_not_grow_gates_past_max_keys() {
     // never create a gate, so the map stays capped in observe mode too.
     let mut zone = inflight_zone_cfg(4, KeyType::Ip, vec![]);
     zone.max_keys = 1;
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones.insert("ifl".to_owned(), zone);
     let specs = vec![op(Method::GET, "/x", Some(thr_dry("", "ifl")))];
     let map = ThrottlingMapNoAuth::from_specs(&specs, &cfg).unwrap();
@@ -974,14 +957,14 @@ fn tenant_context() -> SecurityContext {
         .unwrap()
 }
 
-fn platform_op(throttling: ThrottlingSpec) -> OperationSpec {
+fn platform_op(throttling: RouteThrottling) -> ThrottledRoute {
     let mut spec = op(Method::GET, "/p", Some(throttling));
     spec.auth = RouteAuth::Platform;
     spec
 }
 
 /// Serve `/p` behind the post-auth throttling map built from `cfg`.
-fn platform_app(spec: OperationSpec, cfg: &ApiGatewayConfig) -> Router {
+fn platform_app(spec: ThrottledRoute, cfg: &ThrottlingSettings) -> Router {
     let map = ThrottlingMap::from_specs(&[spec], cfg).unwrap();
     Router::new()
         .route("/p", get(|| async { "ok" }))
@@ -1164,7 +1147,7 @@ async fn platform_rate_limit_is_shared_by_workload_replicas() {
 
 #[tokio::test]
 async fn platform_inflight_excluded_key_bypasses_limit() {
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones.insert(
         "ifl".to_owned(),
         inflight_zone_cfg(1, KeyType::Identity, vec!["platform:k8s:ns/sa".to_owned()]),
@@ -1209,7 +1192,7 @@ async fn platform_inflight_excluded_key_bypasses_limit() {
 #[tokio::test]
 async fn tenant_inflight_excluded_raw_uuid_still_bypasses_limit() {
     let subject = tenant_context().subject_id().to_string();
-    let mut cfg = ApiGatewayConfig::default();
+    let mut cfg = ThrottlingSettings::default();
     cfg.in_flight_limit_zones.insert(
         "ifl".to_owned(),
         inflight_zone_cfg(1, KeyType::Identity, vec![subject.clone()]),
@@ -1331,5 +1314,82 @@ async fn platform_zone_without_keyable_identity_is_internal_error_even_in_dry_ru
                 );
             }
         }
+    }
+}
+
+#[test]
+fn build_maps_rejects_invalid_zones_even_when_unbound() {
+    let rate = |edit: fn(&mut RateLimitZone)| {
+        let mut zone = rate_zone_cfg(10, 10, KeyType::Ip);
+        edit(&mut zone);
+        cfg_with_rate("bad", zone)
+    };
+    let inflight = |edit: fn(&mut InFlightLimitZone)| {
+        let mut zone = inflight_zone_cfg(1, KeyType::Ip, vec![]);
+        edit(&mut zone);
+        let mut cfg = ThrottlingSettings::default();
+        cfg.in_flight_limit_zones.insert("bad".to_owned(), zone);
+        cfg
+    };
+    let cases = [
+        (
+            rate(|z| z.rate_limit.rps = 0),
+            "rate_limit_zone 'bad': rate_limit must be greater than 0",
+        ),
+        (
+            rate(|z| z.burst_limit = 0),
+            "rate_limit_zone 'bad': burst_limit must be greater than 0",
+        ),
+        (
+            rate(|z| z.max_keys = 0),
+            "rate_limit_zone 'bad': max_keys must be greater than 0",
+        ),
+        (
+            rate(|z| z.response_status_code = 200),
+            "zone 'bad': response_status_code 200 must be a 4xx or 5xx error status",
+        ),
+        (
+            // Parseable (100..=999) but not an error status.
+            rate(|z| z.response_status_code = 999),
+            "zone 'bad': response_status_code 999 must be a 4xx or 5xx error status",
+        ),
+        (
+            rate(|z| z.response_status_code = 1000),
+            "zone 'bad': invalid response_status_code 1000",
+        ),
+        (
+            inflight(|z| z.in_flight_limit = 0),
+            "in_flight_limit_zone 'bad': in_flight_limit must be greater than 0",
+        ),
+        (
+            inflight(|z| z.max_keys = 0),
+            "in_flight_limit_zone 'bad': max_keys must be greater than 0",
+        ),
+        (
+            inflight(|z| z.response_status_code = 302),
+            "zone 'bad': response_status_code 302 must be a 4xx or 5xx error status",
+        ),
+    ];
+    for (cfg, expected) in cases {
+        // No route binds the zone: its definition alone is refused.
+        let err = build_maps(&[], &cfg).err().expect(expected).to_string();
+        assert_eq!(err, expected);
+        let err = validate_zones(&cfg.rate_limit_zones, &cfg.in_flight_limit_zones)
+            .expect_err(expected)
+            .to_string();
+        assert_eq!(err, expected);
+    }
+}
+
+#[test]
+fn validate_zones_accepts_4xx_and_5xx_statuses() {
+    for status in [400, 429, 503, 599] {
+        let mut rate = rate_zone_cfg(10, 10, KeyType::Ip);
+        rate.response_status_code = status;
+        let mut inflight = inflight_zone_cfg(1, KeyType::Ip, vec![]);
+        inflight.response_status_code = status;
+        let mut cfg = cfg_with_rate("ok", rate);
+        cfg.in_flight_limit_zones.insert("ok".to_owned(), inflight);
+        assert!(build_maps(&[], &cfg).is_ok(), "status {status}");
     }
 }
