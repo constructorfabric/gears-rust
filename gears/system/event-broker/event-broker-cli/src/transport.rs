@@ -51,7 +51,8 @@ pub const TLS_BUNDLE: &str = "eventctl";
 #[derive(Clone, PartialEq, Eq)]
 pub struct BrokerEndpoint {
     url: Url,
-    tls: Option<TlsBundleSpec>,
+    // Boxed: the endpoint is a field of the CLI's error types.
+    tls: Option<Box<TlsBundleSpec>>,
 }
 
 impl BrokerEndpoint {
@@ -76,13 +77,16 @@ impl BrokerEndpoint {
     /// certificate when it has one. `None` keeps the defaults.
     #[must_use]
     pub fn with_tls(self, tls: Option<TlsBundleSpec>) -> Self {
-        Self { tls, ..self }
+        Self {
+            tls: tls.map(Box::new),
+            ..self
+        }
     }
 
     /// The TLS bundle the client uses, when one is set.
     #[must_use]
-    pub const fn tls(&self) -> Option<&TlsBundleSpec> {
-        self.tls.as_ref()
+    pub fn tls(&self) -> Option<&TlsBundleSpec> {
+        self.tls.as_deref()
     }
 
     /// Whether the scheme is `https`.
@@ -130,7 +134,7 @@ impl BrokerEndpoint {
     /// be built.
     pub fn connect(&self) -> Result<RestBroker, EventBrokerError> {
         let broker = RestBroker::new(self.url())?;
-        let Some(spec) = &self.tls else {
+        let Some(spec) = self.tls() else {
             return Ok(broker);
         };
         let bundle = TlsBundle::load(TLS_BUNDLE, spec.clone())

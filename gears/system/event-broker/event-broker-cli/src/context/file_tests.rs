@@ -292,7 +292,7 @@ fn a_tls_block_needs_a_ca_or_a_whole_identity() {
                     token: None,
                     identity: None,
                     allow_insecure_http: false,
-                    tls: Some(tls),
+                    tls: Some(Box::new(tls)),
                 },
             )]),
         })
@@ -328,7 +328,11 @@ fn a_tls_block_needs_a_ca_or_a_whole_identity() {
             "contexts:\n  a:\n    tls:\n      private-key: c.key\n",
             incomplete(),
         ),
-        ("an empty block", "contexts:\n  a:\n    tls: {}\n", incomplete()),
+        (
+            "an empty block",
+            "contexts:\n  a:\n    tls: {}\n",
+            incomplete(),
+        ),
         (
             "an empty ca alone",
             "contexts:\n  a:\n    tls:\n      ca: \"\"\n",

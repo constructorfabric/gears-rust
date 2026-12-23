@@ -52,7 +52,10 @@ impl Fixture {
     /// when `identity`.
     fn bundle(&self, name: &str, identity: bool) -> Arc<TlsBundle> {
         let (certificate, private_key) = if identity {
-            (Some(self.certificate.clone()), Some(self.private_key.clone()))
+            (
+                Some(self.certificate.clone()),
+                Some(self.private_key.clone()),
+            )
         } else {
             (None, None)
         };

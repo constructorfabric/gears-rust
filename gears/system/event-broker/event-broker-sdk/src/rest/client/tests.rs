@@ -1774,7 +1774,10 @@ async fn redirecting_server() -> (String, Arc<AtomicUsize>) {
 
     let moved = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&moved);
-    let cursors = format!("/event-broker/v1/producers/{}/cursors", REDIRECTED_PRODUCER.0);
+    let cursors = format!(
+        "/event-broker/v1/producers/{}/cursors",
+        REDIRECTED_PRODUCER.0
+    );
     let base_url = serve(
         Router::new()
             .route(
@@ -1833,7 +1836,11 @@ async fn a_tls_policy_follows_no_redirect_after_any_rebuild() {
     };
     if fips_default {
         assert_ne!(text, "broker returned 307 with an unrecognized body");
-        assert_eq!(moved.load(Ordering::SeqCst), 0, "no request reached the server");
+        assert_eq!(
+            moved.load(Ordering::SeqCst),
+            0,
+            "no request reached the server"
+        );
     } else {
         assert_eq!(text, "broker returned 404 with an unrecognized body");
         assert_eq!(moved.load(Ordering::SeqCst), 1);
