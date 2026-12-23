@@ -573,9 +573,9 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "product",
-            "A product the person works on, uses or follows.",
+            "A product the person works on, uses or follows. A thing people use, often every day, is a product, with or without a goal or a deadline, even when its name has a word such as rollout, relaunch, migration or study.",
             vec![
-                name("The product's name."),
+                name("The product's name, with every word the person gives it."),
                 status("Where the product stands, in a word or two."),
                 opt("platform", text("The platform the product runs on.", 200)),
                 summary("What the product is."),
