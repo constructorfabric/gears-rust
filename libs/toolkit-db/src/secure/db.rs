@@ -493,8 +493,8 @@ impl Db {
         self.begin_tx_with_config(TxConfig::default()).await
     }
 
-    /// Begin a transaction that reads first and then always writes, at the database's default
-    /// isolation. On `SQLite` it begins `IMMEDIATE` whatever the database's `transaction_mode`,
+    /// Begin a transaction that reads first and writes when it finds rows, at the database's
+    /// default isolation. On `SQLite` it begins `IMMEDIATE` whatever the database's `transaction_mode`,
     /// so it waits for the write lock under `busy_timeout`; begun deferred, its first write
     /// would be refused at once while another connection writes (see `tx_begin`).
     ///

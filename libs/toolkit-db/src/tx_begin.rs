@@ -43,7 +43,8 @@
 //! transactions are savepoints, where `SeaORM` ignores the mode.
 //!
 //! The outbox sequencer and vacuum ask for [`SqliteBeginMode::Immediate`] on every database:
-//! their transactions always write after a read, are short, and run no caller's code.
+//! their transactions read first and write when they find rows, are short, and run no
+//! caller's code.
 //!
 //! The default stays deferred: with immediate transactions only one that may
 //! write is open at a time, so code that holds one open while another

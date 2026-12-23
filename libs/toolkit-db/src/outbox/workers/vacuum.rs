@@ -445,26 +445,41 @@ mod tests {
     }
 
     /// While another connection holds the write lock of a `SQLite` file, a cleanup chunk waits
-    /// for it and then deletes, although the database has the default deferred
-    /// `transaction_mode`. A chunk that read first was refused at once, and its partition kept
-    /// its processed messages until a later sweep.
+    /// in its `BEGIN` without reading anything, although the database has the default deferred
+    /// `transaction_mode`. Once the lock is released, a chunk deletes. A deferred chunk would
+    /// read at once and then have its write refused, and its partition would keep its processed
+    /// messages until a later sweep.
     ///
-    /// The lock is held until the chunk has had time to be refused, so a chunk that does not
-    /// wait always fails here; one that waits passes however slow the machine is.
+    /// The lock stays held for the whole first chunk, so the outcome does not depend on timing.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn a_chunk_waits_for_the_sqlite_write_lock_on_a_deferred_database() {
         use crate::outbox::Outbox;
         use crate::outbox::types::OutboxConfig;
+        use std::sync::{Arc, Mutex};
 
         let dir = tempfile::tempdir().expect("a directory");
-        let dsn = format!(
-            "sqlite://{}?mode=rwc&journal_mode=WAL&busy_timeout=30000",
-            dir.path().join("outbox.sqlite3").display()
-        );
-        let db = crate::connect_db(&dsn, crate::ConnectOpts::default())
-            .await
-            .expect("connect");
+        let path = dir.path().join("outbox.sqlite3");
+        // The statements on processed messages, as SeaORM reports them once each has run.
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&statements);
+        let db = crate::connect_db_with_metric_callback(
+            &format!(
+                "sqlite://{}?mode=rwc&journal_mode=WAL&busy_timeout=500",
+                path.display()
+            ),
+            crate::ConnectOpts::default(),
+            move |info: &sea_orm::metric::Info<'_>| {
+                if info.statement.sql.contains("toolkit_outbox_outgoing") {
+                    recorded
+                        .lock()
+                        .expect("the statements")
+                        .push(info.statement.sql.clone());
+                }
+            },
+        )
+        .await
+        .expect("connect");
         crate::migration_runner::run_migrations_for_testing(
             &db,
             crate::outbox::outbox_migrations(),
@@ -486,23 +501,28 @@ mod tests {
             .await
             .expect("a processed message");
 
+        let store = OutboxStore::new(outbox.statements());
+        let delete_chunk =
+            || VacuumTask::delete_chunk(&db, &store, store.vacuum_cleanup(), partition_id, 1, 10);
+
         let holder = db
             .begin_read_then_write_tx()
             .await
             .expect("take the write lock");
-        let store = OutboxStore::new(outbox.statements());
-        let chunk =
-            VacuumTask::delete_chunk(&db, &store, store.vacuum_cleanup(), partition_id, 1, 10);
-        tokio::pin!(chunk);
-        tokio::select! {
-            early = &mut chunk => panic!(
-                "the chunk did not wait for the write lock: {:?}",
-                early.map(|chunk| chunk.deleted)
-            ),
-            () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
-        }
+        statements.lock().expect("the statements").clear();
+        let behind_writer = delete_chunk().await;
+        assert_eq!(
+            *statements.lock().expect("the statements"),
+            Vec::<String>::new(),
+            "the chunk read processed messages while another connection held the write lock"
+        );
+        assert!(behind_writer.is_err());
         holder.rollback().await.expect("release the write lock");
 
-        assert_eq!(chunk.await.expect("the chunk").deleted, 1);
+        assert_eq!(delete_chunk().await.expect("the chunk").deleted, 1);
+        assert!(
+            !statements.lock().expect("the statements").is_empty(),
+            "the callback reports the statements of a chunk"
+        );
     }
 }
