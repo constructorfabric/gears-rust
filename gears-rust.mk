@@ -1339,7 +1339,8 @@ event-broker-expense-reports-build:
 e2e-event-broker-expense-reports-processes: py-env event-broker-expense-reports-build
 	$(call print_target_banner)
 	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" \
-		$(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports/processes -vv
+		$(PYTHON) -m pytest testing/e2e/suites/event_broker_expense_reports/processes -vv \
+		-n 4 --dist loadfile --max-worker-restart=0
 
 ## Run the full Event Broker E2E suite on the default memory backend
 e2e-event-broker: py-env e2e-event-broker-build

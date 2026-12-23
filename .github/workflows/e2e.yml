@@ -572,7 +572,8 @@ jobs:
 
       # Builds flight-control, the broker and the expense-reports example's two
       # binaries, then runs the example's processes together on loopback (no
-      # Docker), as one stack that the whole pytest run shares.
+      # Docker). The tests run in four pytest-xdist workers, and each worker has
+      # its own stack.
       - name: Run event-broker expense-reports pytest process tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:
@@ -625,10 +626,10 @@ jobs:
           path: |
             ${{ github.workspace }}/testing/e2e/logs/**
             ${{ runner.home }}/.constructorfabric/logs/**
-            ${{ runner.temp }}/ebxr/expense-reports-stack0/*/output.log
-            ${{ runner.temp }}/ebxr/expense-reports-platform[0-9]*/*/output.log
-            ${{ runner.temp }}/ebxr/expense-reports-pods0/*/output.log
-            ${{ runner.temp }}/ebxr/test_*[0-9]/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/expense-reports-*[0-9]/*/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/expense-reports-*[0-9]/*/logs/*
+            ${{ runner.temp }}/ebxr/popen-gw*/test_*[0-9]/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/test_*[0-9]/logs/*
 
       - name: Mint gears-rust-nightly app token
         id: app

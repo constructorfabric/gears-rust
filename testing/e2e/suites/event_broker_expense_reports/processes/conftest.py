@@ -11,6 +11,7 @@ from .stack import BINARIES, Stack
 
 HERE = Path(__file__).resolve().parent
 BINARIES_VARIABLE = "EBXR_BIN_DIR"
+CRASHED_WORKERS = pytest.StashKey[list[str]]()
 
 
 def pytest_collection_modifyitems(items):
@@ -22,6 +23,29 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if HERE in Path(str(item.fspath)).resolve().parents:
             item.add_marker(pytest.mark.timeout(60, func_only=True))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    """Notes a pytest-xdist worker that died; a worker that finished has no error."""
+    if error:
+        node.config.stash.setdefault(CRASHED_WORKERS, []).append(node.gateway.id)
+
+
+def pytest_sessionfinish(session):
+    """Fails a run that lost a worker but would pass or report that it found no tests.
+
+    pytest-xdist reports a failed test only for a worker that dies during a test, not for one
+    that dies while it collects, or after its last test but before it reports that it finished.
+    """
+    crashed = session.config.stash.get(CRASHED_WORKERS, [])
+    if crashed and session.exitstatus in (
+        pytest.ExitCode.OK,
+        pytest.ExitCode.NO_TESTS_COLLECTED,
+    ):
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        reporter.write_line(f"The run fails: worker {', '.join(crashed)} crashed", red=True)
 
 
 @pytest.fixture(scope="session")
