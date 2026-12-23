@@ -241,6 +241,7 @@ async fn delivery_preserves_sources_but_redacts_persisted_display_and_debug() {
         Data::new(HandlerData {
             handler: Arc::new(FailedDelivery),
             shutdown: CancellationToken::new(),
+            detached: None,
         }),
     )
     .await
@@ -397,4 +398,231 @@ async fn sqlite_worker_stops_cleanly_while_the_file_is_locked() {
         .unwrap()
         .unwrap();
     sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_worker_restart_does_not_drop_a_running_delivery() {
+    use sqlx::ConnectOptions as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct State {
+        dropped: AtomicBool,
+        cancelled: AtomicBool,
+        release: tokio::sync::Notify,
+    }
+    struct DropFlag(Arc<State>, bool);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    struct Slow(Arc<State>, tokio::sync::mpsc::UnboundedSender<&'static str>);
+    #[async_trait]
+    impl DeliveryHandler for Slow {
+        async fn execute(&self, _: Delivery, stop: CancellationToken) -> anyhow::Result<()> {
+            let mut flag = DropFlag(self.0.clone(), false);
+            self.1.send("started")?;
+            self.0.release.notified().await;
+            self.0
+                .cancelled
+                .store(stop.is_cancelled(), Ordering::SeqCst);
+            flag.1 = true;
+            self.1.send("finished")?;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let pool = Queue::sqlite_pool(&url, std::time::Duration::from_millis(100))
+        .await
+        .unwrap();
+    // Two slots: the worker keeps polling while one delivery runs.
+    let mut queue = Queue::from_sqlite_pool(pool.clone(), "in-flight-test", 2);
+    let state = Arc::new(State::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(queue.clone().run(
+        Arc::new(Slow(state.clone(), tx)),
+        stop.clone(),
+        2,
+    ));
+    queue
+        .push_at(
+            Delivery {
+                instance: crate::ActivityInstanceId {
+                    step: crate::ActivityId("step".into()),
+                    item_index: None,
+                    phase: crate::ExecutionPhase::Forward,
+                },
+                run_id: uuid::Uuid::new_v4().to_string(),
+                generation: 1,
+                activity_id: "step".into(),
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(60);
+    assert_eq!(
+        tokio::time::timeout(wait, rx.recv()).await.unwrap(),
+        Some("started")
+    );
+
+    let mut blocker = url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+    // Longer than one poll interval: the worker that fetched the delivery
+    // has failed on the locked file.
+    tokio::time::sleep(POLL_INTERVAL + std::time::Duration::from_secs(2)).await;
+    assert!(!worker.is_finished(), "the queue stopped on a held lock");
+    assert!(
+        !state.dropped.load(Ordering::SeqCst),
+        "the running delivery was dropped with its worker"
+    );
+    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+
+    state.release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(wait, rx.recv()).await.unwrap(),
+        Some("finished")
+    );
+    assert!(!state.cancelled.load(Ordering::SeqCst));
+    // A second registered worker proves that the first one was replaced
+    // while the delivery was running.
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let (workers,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM Workers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if workers >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no worker restart");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    stop.cancel();
+    tokio::time::timeout(wait, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_worker_fails_when_the_lock_never_clears() {
+    use sqlx::ConnectOptions as _;
+    struct Never;
+    #[async_trait]
+    impl DeliveryHandler for Never {
+        async fn execute(&self, _: Delivery, _: CancellationToken) -> anyhow::Result<()> {
+            anyhow::bail!("no delivery is expected")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let pool = Queue::sqlite_pool(&url, std::time::Duration::from_millis(100))
+        .await
+        .unwrap();
+    let queue = Queue::from_sqlite_pool(pool, "limit-test", 1);
+    let mut blocker = url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut blocker)
+        .await
+        .unwrap();
+    let restart = SqliteRestart {
+        min: std::time::Duration::from_millis(300),
+        max: std::time::Duration::from_secs(30),
+        limit: 3,
+    };
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        queue.run_with(Arc::new(Never), CancellationToken::new(), 1, restart),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "SQLite queue database stayed locked; queue worker stopped"
+    );
+    // Three failures include two pauses: 300 ms and 600 ms.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "gave up after {:?}",
+        started.elapsed()
+    );
+    sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_sqlite_queue_run_stops_a_running_delivery() {
+    struct Stuck(
+        tokio::sync::mpsc::UnboundedSender<()>,
+        Arc<tokio::sync::Notify>,
+    );
+    struct Signal(Arc<tokio::sync::Notify>);
+    impl Drop for Signal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    #[async_trait]
+    impl DeliveryHandler for Stuck {
+        async fn execute(&self, _: Delivery, _: CancellationToken) -> anyhow::Result<()> {
+            let _dropped = Signal(self.1.clone());
+            self.0.send(())?;
+            std::future::pending().await
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let mut queue = Queue::connect(&url, "drop-test", 1).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let worker = tokio::spawn(queue.clone().run(
+        Arc::new(Stuck(tx, dropped.clone())),
+        CancellationToken::new(),
+        1,
+    ));
+    queue
+        .push_at(
+            Delivery {
+                instance: crate::ActivityInstanceId {
+                    step: crate::ActivityId("step".into()),
+                    item_index: None,
+                    phase: crate::ExecutionPhase::Forward,
+                },
+                run_id: uuid::Uuid::new_v4().to_string(),
+                generation: 1,
+                activity_id: "step".into(),
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let wait = std::time::Duration::from_secs(60);
+    tokio::time::timeout(wait, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    worker.abort();
+    tokio::time::timeout(wait, dropped.notified())
+        .await
+        .expect("the handler kept running after the queue run was dropped");
 }

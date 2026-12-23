@@ -563,6 +563,8 @@ impl Runner {
     /// and dropping the future aborts them. [`Readiness::is_ready`] is `true`
     /// while it serves and turns `false` as soon as `cancel` fires or a component
     /// fails. Authorization failures pause background work instead of failing it.
+    /// A `SQLite` queue worker that loses the file's lock is restarted and
+    /// counts as failed only after repeated consecutive losses.
     ///
     /// # Errors
     /// A [`LifecycleError`] when storage keeps failing, a worker stops or the

@@ -130,8 +130,11 @@ It inspects the file before it applies these settings, so a rejected file stays 
 A lock on the queue file that outlasts the busy timeout ends the Apalis worker, which stops on the first backend poll error.
 The engine treats `SQLITE_BUSY`, `SQLITE_LOCKED`, and a pool wait behind such a lock as transient.
 It starts a new worker after a pause that doubles from one second to thirty seconds, and `Runner::run` keeps running.
-Activities that the lost worker was executing are cancelled; the journal re-publishes them after their attempt leases expire.
-Any other worker error still fails `Runner::run`.
+Activities run as tasks of the queue, not of the worker that fetched them, so a worker restart does not interrupt them or cost them an attempt.
+The queue's concurrency limit covers these tasks across restarts.
+After eight consecutive workers lost to the lock, about two minutes, `Runner::run` returns the worker error and readiness turns `false`.
+A worker that ran for thirty seconds resets that count.
+Any other worker error fails `Runner::run` at once.
 Journal and catalog access uses scoped ToolKit DB operations.
 Direct SQLx access applies only to the official adapters' own tables: the `apalis` schema on PostgreSQL and the queue file on SQLite.
 The adapters use workspace SQLx and TLS settings.

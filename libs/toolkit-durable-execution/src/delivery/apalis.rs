@@ -68,10 +68,25 @@ const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// enqueue happened before this worker existed.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// First pause before a `SQLite` worker that lost the file's lock is started
-/// again; doubled per consecutive failure up to [`SQLITE_RESTART_MAX`].
-const SQLITE_RESTART_MIN: std::time::Duration = std::time::Duration::from_secs(1);
-const SQLITE_RESTART_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// How the `SQLite` worker is restarted after it lost the file's lock.
+#[derive(Clone, Copy)]
+pub(super) struct SqliteRestart {
+    /// First pause; doubled per consecutive failure.
+    pub(super) min: std::time::Duration,
+    /// Longest pause. A worker that ran at least this long was healthy, and
+    /// the failure count starts again.
+    pub(super) max: std::time::Duration,
+    /// Consecutive failures after which the worker error is returned.
+    pub(super) limit: u32,
+}
+
+/// With the busy timeout this fails the runtime after about two minutes of a
+/// lock that never clears.
+const SQLITE_RESTART: SqliteRestart = SqliteRestart {
+    min: std::time::Duration::from_secs(1),
+    max: std::time::Duration::from_secs(30),
+    limit: 8,
+};
 
 /// Enqueues `$delivery` as a single-attempt task runnable at `$at`. The task
 /// type differs per adapter, so the shared steps are a macro, not a function.
@@ -181,8 +196,12 @@ impl Queue {
             "durable SQLite queue requires its own database file"
         );
 
+        // A pool wait must not outlast the lock wait: a worker that only
+        // waited for a connection would otherwise look like a healthy one
+        // to the restart limit.
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(4)
+            .acquire_timeout(busy_timeout)
             .connect_with(
                 options
                     .journal_mode(SqliteJournalMode::Wal)
@@ -260,58 +279,116 @@ impl Queue {
         shutdown: CancellationToken,
         concurrency: usize,
     ) -> anyhow::Result<()> {
-        let data = HandlerData {
-            handler,
-            shutdown: shutdown.clone(),
-        };
-        let signal = |shutdown: CancellationToken| async move {
-            shutdown.cancelled().await;
-            Ok::<(), WorkerError>(())
-        };
+        self.run_with(handler, shutdown, concurrency, SQLITE_RESTART)
+            .await
+    }
+
+    pub(super) async fn run_with(
+        self,
+        handler: Arc<dyn DeliveryHandler>,
+        shutdown: CancellationToken,
+        concurrency: usize,
+        restart: SqliteRestart,
+    ) -> anyhow::Result<()> {
         match self.backend {
             Backend::Postgres { storage, .. } => {
-                consume!(storage, data, signal(shutdown), concurrency).map_err(anyhow::Error::from)
+                let data = HandlerData {
+                    handler,
+                    shutdown: shutdown.clone(),
+                    detached: None,
+                };
+                consume!(storage, data, stop_signal(shutdown), concurrency)
+                    .map_err(anyhow::Error::from)
             }
             Backend::Sqlite { storage, .. } => {
-                // Apalis ends a worker on the first backend poll error. Another
-                // connection can hold the file's write lock longer than the busy
-                // timeout (a backup, a checkpoint), so that error is transient:
-                // start a new worker instead of failing the runtime. Deliveries
-                // the lost worker held are republished from the journal.
-                let mut pause = SQLITE_RESTART_MIN;
-                loop {
-                    let started = std::time::Instant::now();
-                    let result = consume!(
-                        storage.clone(),
-                        data.clone(),
-                        signal(shutdown.clone()),
-                        concurrency
-                    );
-                    let error = match result {
-                        Err(error) if sqlite_lock_contention(&error) => error,
-                        other => return other.map_err(anyhow::Error::from),
-                    };
-                    // A worker that closes under a held lock reports the same
-                    // error; during shutdown that is a clean stop.
-                    if shutdown.is_cancelled() {
-                        return Ok(());
-                    }
-                    if started.elapsed() >= SQLITE_RESTART_MAX {
-                        pause = SQLITE_RESTART_MIN;
-                    }
-                    tracing::warn!(
-                        error = %error,
-                        retry_in_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
-                        "durable SQLite queue worker lost the database lock; restarting"
-                    );
-                    tokio::select! {
-                        () = shutdown.cancelled() => return Ok(()),
-                        () = tokio::time::sleep(pause) => {}
-                    }
-                    pause = pause.saturating_mul(2).min(SQLITE_RESTART_MAX);
+                let detached = Detached {
+                    tasks: tokio_util::task::TaskTracker::new(),
+                    permits: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+                    abort: CancellationToken::new(),
+                };
+                let data = HandlerData {
+                    handler,
+                    shutdown: shutdown.clone(),
+                    detached: Some(detached.clone()),
+                };
+                // Dropping this future must stop the handlers too, as it did
+                // when they ran inside the worker. On the normal path the guard
+                // fires after every handler has finished.
+                let _abort_on_drop = detached.abort.clone().drop_guard();
+                let result = supervise_sqlite(storage, data, shutdown, concurrency, restart).await;
+                // Handlers that outlived their worker stop with the shutdown
+                // token; after a worker failure nothing would wait for them.
+                if result.is_err() {
+                    detached.abort.cancel();
                 }
+                detached.tasks.close();
+                detached.tasks.wait().await;
+                result
             }
         }
+    }
+}
+
+async fn stop_signal(shutdown: CancellationToken) -> Result<(), WorkerError> {
+    shutdown.cancelled().await;
+    Ok(())
+}
+
+/// Runs `SQLite` workers one after another until shutdown or a failure that is
+/// not lock contention.
+///
+/// Apalis ends a worker on the first backend poll error. Another connection
+/// can hold the file's write lock longer than the busy timeout (a backup, a
+/// checkpoint), so that error is transient: a new worker is started after a
+/// pause. Handlers run as tasks of their own and are not affected. A lock that
+/// does not clear within `restart.limit` consecutive workers is returned as
+/// the worker's error.
+async fn supervise_sqlite(
+    storage: SqliteStorage<Delivery>,
+    data: HandlerData,
+    shutdown: CancellationToken,
+    concurrency: usize,
+    restart: SqliteRestart,
+) -> anyhow::Result<()> {
+    let mut pause = restart.min;
+    let mut failures = 0_u32;
+    loop {
+        let started = std::time::Instant::now();
+        let result = consume!(
+            storage.clone(),
+            data.clone(),
+            stop_signal(shutdown.clone()),
+            concurrency
+        );
+        let error = match result {
+            Err(error) if sqlite_lock_contention(&error) => error,
+            other => return other.map_err(anyhow::Error::from),
+        };
+        // A worker that closes under a held lock reports the same error;
+        // during shutdown that is a clean stop.
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        if started.elapsed() >= restart.max {
+            pause = restart.min;
+            failures = 0;
+        }
+        failures = failures.saturating_add(1);
+        if failures >= restart.limit {
+            return Err(anyhow::Error::from(error)
+                .context("SQLite queue database stayed locked; queue worker stopped"));
+        }
+        tracing::warn!(
+            error = %error,
+            consecutive_failures = failures,
+            retry_in_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+            "durable SQLite queue worker lost the database lock; restarting"
+        );
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = tokio::time::sleep(pause) => {}
+        }
+        pause = pause.saturating_mul(2).min(restart.max);
     }
 }
 
@@ -389,18 +466,75 @@ fn sqlite_unavailable(error: &sqlx::Error) -> anyhow::Error {
 struct HandlerData {
     handler: Arc<dyn DeliveryHandler>,
     shutdown: CancellationToken,
+    /// Set for `SQLite`: handlers run outside the worker that fetched them.
+    detached: Option<Detached>,
+}
+
+/// Handler tasks that outlive a restarted `SQLite` worker. Dropping a worker
+/// drops its in-flight futures; an activity dropped that way would keep its
+/// journal claim until the lease expired and lose an attempt to a queue lock.
+#[derive(Clone)]
+struct Detached {
+    tasks: tokio_util::task::TaskTracker,
+    /// Caps running handlers across worker restarts.
+    permits: Arc<tokio::sync::Semaphore>,
+    /// Cancelled when the queue stops on a worker failure.
+    abort: CancellationToken,
 }
 
 async fn deliver(delivery: Delivery, data: Data<HandlerData>) -> Result<(), BoxDynError> {
-    data.handler
-        .execute(delivery, data.shutdown.child_token())
-        .await
+    let result = match &data.detached {
+        None => {
+            data.handler
+                .execute(delivery, data.shutdown.child_token())
+                .await
+        }
+        Some(detached) => deliver_detached(delivery, &data, detached).await,
+    };
+    result
         .context("durable delivery handler failed")
         .map_err(|source| {
             Box::new(DeliveryFailure {
                 source: source.into_boxed_dyn_error(),
             }) as BoxDynError
         })
+}
+
+async fn deliver_detached(
+    delivery: Delivery,
+    data: &HandlerData,
+    detached: &Detached,
+) -> anyhow::Result<()> {
+    let permit = detached
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .context("durable queue is stopping")?;
+    let handler = data.handler.clone();
+    let shutdown = data.shutdown.child_token();
+    let abort = detached.abort.clone();
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    detached.tasks.spawn(async move {
+        let _permit = permit;
+        // Abort first: a task scheduled after the queue was dropped must
+        // not start its handler.
+        let result = tokio::select! {
+            biased;
+            () = abort.cancelled() => return,
+            result = handler.execute(delivery, shutdown) => result,
+        };
+        // The receiver is gone when the worker was restarted meanwhile. The
+        // journal already holds the outcome; a transport failure is retried
+        // by journal reconciliation. Backend errors can carry SQL values, so
+        // only the fact is logged.
+        if let Err(Err(_)) = done.send(result) {
+            tracing::warn!("durable delivery failed after its queue worker was restarted");
+        }
+    });
+    outcome
+        .await
+        .map_err(|_| anyhow::anyhow!("durable delivery was aborted"))?
 }
 
 // Apalis may persist either Display or Debug. Keep both redacted while retaining
