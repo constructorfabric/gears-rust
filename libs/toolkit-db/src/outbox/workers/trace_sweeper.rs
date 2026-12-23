@@ -133,9 +133,10 @@ impl WorkerAction for TraceSweeper {
                     Ok(Directive::Idle(collected))
                 }
             }
-            // Surfaced rather than swallowed: the worker loop clears the
-            // backoff on a success and escalates on a failure, so returning
-            // `Ok` here would make an outage a warning every second forever.
+            // Surfaced rather than swallowed: the worker loop backs off on a
+            // failure and then runs the pass again. Returning `Ok` here would
+            // leave the sweeper idle until the next vacuum nudge or its own
+            // timer.
             Err(e) => Err(e),
         }
     }

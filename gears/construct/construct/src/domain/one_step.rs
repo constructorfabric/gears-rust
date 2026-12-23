@@ -12,10 +12,11 @@ use toolkit_macros::domain_model;
 
 use super::admission::{Admission, AdmissionOutcome};
 use super::error::DomainError;
-use super::plan::{Change, NodeKey, Origin, Plan, Property, Step};
+use super::plan::{Change, Forgetting, NodeKey, Origin, Plan, Property, Step};
 use super::planner::catalog::{Catalog, Catalogs, KindSpec};
 use super::planner::processing::Written;
 use super::profile::Category;
+use super::profile_read::StoredFact;
 use super::profile_writes::{Attempt, ProfileWrites, SubjectFacts, WriteError};
 use super::record_intake::DropReason;
 use super::sensitive_data::{Checked, SensitiveDataChecks};
@@ -92,7 +93,8 @@ pub(crate) enum OneStepDone<E> {
 #[domain_model]
 enum Built<E> {
     Skipped(E),
-    Step(Category, Change),
+    /// The step, and the links from its new node to nodes held already.
+    Step(Category, Change, Vec<Step>),
 }
 
 /// A plan ready to write, or what was done instead.
@@ -107,9 +109,8 @@ impl OneStepPath {
     ///
     /// # Errors
     ///
-    /// [`DomainError::InvalidValue`] for a property that is no kind of the schema, a kind owned by another node (the
-    /// planner adds those, with their owner), or a value its schema does not take. The message never repeats the
-    /// caller's property or value.
+    /// [`DomainError::InvalidValue`] for a property that is no kind of the schema, or a value its schema does not
+    /// take. The message never repeats the caller's property or value.
     pub(crate) fn check<'c>(
         catalog: &'c Catalog,
         property: &str,
@@ -121,13 +122,6 @@ impl OneStepPath {
                 field: "property",
                 rule: "the profile schema has no such kind".to_owned(),
             })?;
-        if !matches!(spec.kind().owner, Owner::Root) {
-            return Err(DomainError::InvalidValue {
-                field: "property",
-                rule: "a node of this kind is owned by another node, and only the planner adds it"
-                    .to_owned(),
-            });
-        }
         spec.check(value)
             .map_err(|rule| DomainError::InvalidValue {
                 field: "value",
@@ -145,6 +139,10 @@ impl OneStepPath {
     ///
     /// [`DomainError::InvalidValue`] for a property or value the person types
     /// do not take; otherwise as [`Self::replace`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the write and what it adds: the subject, the origin, the value, its owner and its links"
+    )]
     pub(crate) async fn add(
         &self,
         writes: &ProfileWrites,
@@ -152,10 +150,36 @@ impl OneStepPath {
         origin: &Origin,
         property: &str,
         value: &Value,
+        owner: Option<&NodeKey>,
+        links: &[(String, NodeKey)],
         deadline: Instant,
     ) -> Result<OneStepDone<Held>, WriteError> {
         let catalog = self.catalogs.of(key).await?;
         let spec = Self::check(&catalog, property, value)?;
+        let owners = match &spec.kind().owner {
+            Owner::Root => None,
+            Owner::Kinds(kinds) => Some(kinds.clone()),
+        };
+        match (&owners, owner) {
+            (None, Some(_)) => {
+                return Err(DomainError::InvalidValue {
+                    field: "owner",
+                    rule: "a node of this kind is owned by the person, not by another node"
+                        .to_owned(),
+                }
+                .into());
+            }
+            (Some(_), None) => {
+                return Err(DomainError::InvalidValue {
+                    field: "owner",
+                    rule:
+                        "a node of this kind is owned by another node, which the request must name"
+                            .to_owned(),
+                }
+                .into());
+            }
+            _ => {}
+        }
         self.write(
             writes,
             key,
@@ -163,25 +187,56 @@ impl OneStepPath {
             "add",
             deadline,
             |current, new_key| {
+                let owner_key = match (&owners, owner) {
+                    (Some(kinds), Some(owner)) => {
+                        let Some(held) = current.facts.iter().find(|fact| &fact.node_key == owner)
+                        else {
+                            return Err(DomainError::InvalidValue {
+                                field: "owner",
+                                rule: "the subject holds no such fact".to_owned(),
+                            });
+                        };
+                        if !kinds.contains(&held.category.name()) {
+                            return Err(DomainError::InvalidValue {
+                                field: "owner",
+                                rule: format!(
+                                    "a node of this kind is owned by a node of: {}",
+                                    kinds.join(", ")
+                                ),
+                            });
+                        }
+                        Some(owner.clone())
+                    }
+                    _ => None,
+                };
                 let named = value.get(spec.kind().key);
                 let held = current.facts.iter().find(|fact| {
                     fact.category == spec.category
                         && (spec.kind().single
-                            || named.is_some_and(|named| {
-                                fact.value
-                                    .get(spec.kind().key)
-                                    .is_some_and(|held| same_name(held, named))
-                            }))
+                            || (fact.owner == owner_key
+                                && named.is_some_and(|named| {
+                                    fact.value
+                                        .get(spec.kind().key)
+                                        .is_some_and(|held| same_name(held, named))
+                                })))
                 });
                 Ok(match held {
+                    Some(_) if !links.is_empty() => {
+                        return Err(DomainError::InvalidValue {
+                            field: "links",
+                            rule: "the profile holds this value already, so it takes no links"
+                                .to_owned(),
+                        });
+                    }
                     Some(held) => Built::Skipped(Held(held.node_key.clone())),
                     None => Built::Step(
                         spec.category,
                         Change::AddEntity {
                             key: new_key.clone(),
-                            owner: None,
+                            owner: owner_key,
                             properties: vec![Property::new(property, value.clone())],
                         },
+                        link_steps(&catalog, property, new_key, links, &current.facts)?,
                     ),
                 })
             },
@@ -254,6 +309,7 @@ impl OneStepPath {
                         owner: old.owner,
                         properties: vec![Property::new(old.property, value.clone())],
                     },
+                    Vec::new(),
                 ))
             },
             pend,
@@ -298,22 +354,26 @@ impl OneStepPath {
                     // @cpt-begin:cpt-cf-construct-algo-review-queue-correct:p1:inst-correct-plan
                     let new_key = NodeKey::new_in(key.tenant_id);
                     let version = current.version;
-                    let (category, change) = match build(current, &new_key)? {
+                    let (category, change, links) = match build(current, &new_key)? {
                         Built::Skipped(why) => {
                             return Ok(Prepared::Done(OneStepDone::Skipped(why)));
                         }
-                        Built::Step(category, change) => (category, change),
+                        Built::Step(category, change, links) => (category, change, links),
                     };
                     let plan = Plan {
                         tenant_id: key.tenant_id,
                         subject_id: key.subject_id,
                         origin: origin.clone(),
+                        restated: Vec::new(),
+                        forgetting: Forgetting::default(),
                         profile_version: version,
-                        steps: vec![Step {
+                        steps: std::iter::once(Step {
                             entity_kind: category.name().to_owned(),
                             change,
                             confidence: None,
-                        }],
+                        })
+                        .chain(links)
+                        .collect(),
                         candidates: None,
                     };
                     // @cpt-end:cpt-cf-construct-algo-review-queue-correct:p1:inst-correct-plan
@@ -337,6 +397,7 @@ impl OneStepPath {
                     let Some(property) = admitted
                         .steps
                         .first()
+                        .filter(|step| !matches!(step.change, Change::AddLink { .. }))
                         .and_then(|step| step.change.properties().first())
                         .cloned()
                     else {
@@ -384,6 +445,53 @@ impl OneStepPath {
             })
             .await
     }
+}
+
+/// The steps that link the new node `from` to the nodes `links` name, which the profile holds already.
+///
+/// # Errors
+///
+/// [`DomainError::InvalidValue`] for a link kind the schema does not have, one the new node's kind or the target's
+/// kind does not fit, or a target the profile does not hold.
+fn link_steps(
+    catalog: &Catalog,
+    property: &str,
+    from: &NodeKey,
+    links: &[(String, NodeKey)],
+    held: &[StoredFact],
+) -> Result<Vec<Step>, DomainError> {
+    let refused = |rule: &str| DomainError::InvalidValue {
+        field: "links",
+        rule: rule.to_owned(),
+    };
+    links
+        .iter()
+        .map(|(kind, to)| {
+            let spec = catalog
+                .link(kind)
+                .ok_or_else(|| refused("the profile schema has no such link kind"))?;
+            let target = held
+                .iter()
+                .find(|fact| &fact.node_key == to)
+                .ok_or_else(|| refused("the subject holds no such fact"))?;
+            let fields = serde_json::json!({});
+            spec.check(&fields).map_err(|rule| refused(&rule))?;
+            let ends = spec.kind();
+            if !ends.from.contains(&property) || !ends.to.contains(&target.category.name()) {
+                return Err(refused("the link kind does not join these two kinds"));
+            }
+            Ok(Step {
+                entity_kind: kind.clone(),
+                change: Change::AddLink {
+                    kind: kind.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    properties: vec![Property::new(kind, fields)],
+                },
+                confidence: None,
+            })
+        })
+        .collect()
 }
 
 /// Whether two values name the same thing: text compared without case and spacing.

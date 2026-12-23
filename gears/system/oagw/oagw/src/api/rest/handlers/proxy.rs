@@ -4,14 +4,14 @@ use bytes::Bytes;
 use crate::domain::error::{Dispatch, DomainError};
 use crate::infra::proxy::headers;
 use crate::infra::proxy::upload_drain::{ClientUpload, UploadDrain};
-use crate::infra::proxy::websocket::{WebSocketBridgeHandle, websocket_bridge};
 use axum::body::Body;
 use axum::extract::{Extension, Request};
 use axum::response::Response;
 use futures_util::StreamExt as _;
 use http::StatusCode;
-use oagw_sdk::api::ErrorSource;
+use oagw_sdk::api::{BodyTruncated, ErrorSource};
 use oagw_sdk::field;
+use oagw_sdk::ws::WebSocketTunnelSlot;
 use toolkit_canonical_errors::ForeignPassthrough;
 use toolkit_security::SecurityContext;
 use tracing::Instrument;
@@ -121,12 +121,16 @@ async fn proxy(
 
     // Handle WebSocket 101 Switching Protocols.
     if resp_parts.status == StatusCode::SWITCHING_PROTOCOLS {
-        let bridge = resp_parts
+        // The session already runs (counted, idle timeout, gateway stop);
+        // the client's upgraded connection is attached to it directly, so the
+        // relay copies between the client and the upstream with no buffer in
+        // between.
+        let attacher = resp_parts
             .extensions
-            .remove::<WebSocketBridgeHandle>()
-            .and_then(|h| h.take())
+            .remove::<WebSocketTunnelSlot>()
+            .and_then(|slot| slot.take_attacher())
             .ok_or_else(|| DomainError::Internal {
-                message: "101 Switching Protocols but WebSocket bridge handle is missing".into(),
+                message: "101 Switching Protocols but the WebSocket session is missing".into(),
             })?;
         let on_upgrade = on_upgrade.ok_or_else(|| DomainError::ProtocolError {
             detail: "WebSocket upgrade requested but connection does not support upgrades".into(),
@@ -147,16 +151,14 @@ async fn proxy(
                 message: format!("failed to build WebSocket upgrade response: {e}"),
             })?;
 
-        // Spawn the bidirectional bridge task. It awaits the upgrade
-        // (which completes after hyper sends the 101 to the client),
-        // then copies raw bytes between the client and the upstream tunnel.
+        // Await the upgrade (it completes after hyper sends the 101 to the
+        // client) and hand the connection to the session. A failed upgrade
+        // drops the attacher, which ends the session.
         let span = tracing::Span::current();
         tokio::spawn(
             async move {
                 match on_upgrade.await {
-                    Ok(upgraded) => {
-                        websocket_bridge(upgraded, bridge).await;
-                    }
+                    Ok(upgraded) => attacher.attach(hyper_util::rt::TokioIo::new(upgraded)),
                     Err(e) => {
                         tracing::warn!(error = %e, "WebSocket upgrade failed");
                     }
@@ -184,6 +186,11 @@ async fn proxy(
 
     // Add error source header.
     builder = builder.header("x-oagw-error-source", error_source.as_str());
+    // A body the gateway cut at a limit (an upstream's refusal of a
+    // WebSocket upgrade) says so.
+    if resp_parts.extensions.get::<BodyTruncated>().is_some() {
+        builder = builder.header(oagw_sdk::BODY_TRUNCATED_HEADER, "true");
+    }
 
     // The upstream may have answered before the client sent its whole body.
     // Keep reading that body, or the client's connection closes under its

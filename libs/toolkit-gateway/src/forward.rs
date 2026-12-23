@@ -21,7 +21,7 @@ use toolkit_http::{HttpClient, HttpError, HttpResponse, RequestBuilder};
 use toolkit_security::SecurityContext;
 use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
 
-use crate::registry::{ProxyRegistry, RouteMatch};
+use crate::registry::{ProxyRegistry, ProxySelection, RouteMatch};
 
 /// Maximum request body buffered in memory before forwarding (100 MiB).
 ///
@@ -59,7 +59,27 @@ impl Forwarder {
     /// `502`/`503`/`504` for upstream failures.
     pub async fn forward(&self, req: Request) -> Response {
         let path = req.uri().path().to_owned();
-        let Some(target) = self.registry.match_path(&path) else {
+        let selection = req
+            .extensions()
+            .get::<ProxySelection>()
+            .cloned()
+            .unwrap_or_else(|| self.registry.select_request(req.method(), &path));
+        let Some(target) = self
+            .registry
+            .confirmed_target(&selection, req.method(), &path)
+        else {
+            if let Some(allowed) = self
+                .registry
+                .allowed_methods(&selection, req.method(), &path)
+                && let Ok(header) = HeaderValue::from_str(&allowed)
+            {
+                let mut response = problem(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    format!("method '{}' is not allowed for '{path}'", req.method()),
+                );
+                response.headers_mut().insert(http::header::ALLOW, header);
+                return response;
+            }
             return problem(
                 StatusCode::NOT_FOUND,
                 format!("no upstream route registered for '{path}'"),
@@ -95,6 +115,16 @@ impl Forwarder {
         }
         .body_bytes(body);
 
+        if self
+            .registry
+            .confirmed_target(&selection, &method, &path)
+            .is_none()
+        {
+            return problem(
+                StatusCode::NOT_FOUND,
+                format!("no upstream route registered for '{path}'"),
+            );
+        }
         match builder.send().await {
             Ok(resp) => upstream_to_response(resp),
             Err(err) => {
@@ -578,6 +608,39 @@ mod tests {
             .expect("request builds");
         let response = forwarder.forward(req).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn wrong_method_is_405_only_while_the_directory_route_is_live() {
+        use crate::{DirectoryRoute, GearInstance};
+        use std::time::{Duration, Instant};
+
+        let (endpoint, received) = recording_upstream().await;
+        let (registry, forwarder) = forwarder_with_route(&endpoint);
+        let set_cutoff = |cutoff| {
+            registry.update_directory_routes(vec![DirectoryRoute {
+                instance: GearInstance::new(GearName::from("p"), "p-1"),
+                endpoint: Endpoint::parse(&endpoint).unwrap(),
+                valid_until: Some(cutoff),
+            }]);
+        };
+        let request = || {
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/p/v1/x")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        set_cutoff(Instant::now() + Duration::from_secs(30));
+        let response = forwarder.forward(request()).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[http::header::ALLOW], "GET, HEAD, POST");
+
+        set_cutoff(Instant::now());
+        let response = forwarder.forward(request()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(received.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

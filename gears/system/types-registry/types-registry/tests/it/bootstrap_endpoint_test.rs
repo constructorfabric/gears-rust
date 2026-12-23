@@ -112,14 +112,36 @@ impl DirectoryClient for RecordingDirectory {
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<toolkit::directory::RegisterAck> {
+        let session_id = info.session_id;
         self.registered.lock().push(info.gear);
+        Ok(toolkit::directory::RegisterAck {
+            lease: toolkit::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
+    }
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: toolkit::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: toolkit::directory::RegistrationLease,
+        _reported: Option<toolkit::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -162,13 +184,22 @@ async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
 #[tokio::test]
 async fn the_registry_serves_platform_publications_while_its_application_group_waits() {
     let dir = common::TestDir::new("tr-bootstrap-endpoint");
-    let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("registry.db").display()
-    );
+    // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
+    let database_file = dir.path().join("registry.db");
     let sections = HashMap::from([(
         "types-registry".to_owned(),
-        json!({ "database": { "dsn": dsn, "pool": { "max_conns": 4 } }, "config": {} }),
+        json!({
+            "database": {
+                "engine": "sqlite",
+                "path": std::path::absolute(&database_file)
+                .expect("absolute SQLite test path")
+                .to_str()
+                .expect("SQLite test path is UTF-8")
+                .to_owned(),
+                "pool": { "max_conns": 4 },
+            },
+            "config": {},
+        }),
     )]);
     let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
         json!({ "gears": sections }),

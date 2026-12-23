@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use toolkit::directory::{
     DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryServiceNameConflict,
-    LabelSelector, RegisterAck, RegisterInstanceInfo, ReportedState, ServiceEndpoint,
-    ServiceInstanceInfo, instance_from_registration, project_instance,
+    EndpointExclusions, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo, instance_from_registration,
+    project_instance,
 };
 use toolkit::runtime::{GearInstance, GearManager, GrpcServiceNameConflict};
 use uuid::Uuid;
@@ -59,15 +60,52 @@ impl DirectoryClient for LocalDirectoryClient {
     async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint> {
         self.manager
             .pick_service_round_robin(service_name)
-            .map(|(_, _, endpoint)| ServiceEndpoint::new(endpoint.uri))
+            .and_then(|(_, instance, endpoint)| {
+                let cutoff = self.manager.confirmed_route_cutoff(&instance)?;
+                Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+            })
             .ok_or_else(|| DirectoryNotFound::new(format!("service {service_name}")).into())
     }
 
     async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint> {
         self.manager
-            .pick_rest_endpoint_round_robin(gear_name)
-            .map(|endpoint| ServiceEndpoint::new(endpoint.uri))
+            .pick_rest_route_round_robin(gear_name)
+            .and_then(|(instance, endpoint)| {
+                let cutoff = self.manager.confirmed_route_cutoff(&instance)?;
+                Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+            })
             .ok_or_else(|| DirectoryNotFound::new(format!("gear {gear_name}")).into())
+    }
+
+    async fn resolve_grpc_service_excluding(
+        &self,
+        service_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.manager
+            .resolve_service_excluding(service_name, excluded)
+            .map(|(endpoint, cutoff)| {
+                ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
+            })
+            .ok_or_else(|| {
+                DirectoryNotFound::new(format!("alternative endpoint for service {service_name}"))
+                    .into()
+            })
+    }
+
+    async fn resolve_rest_service_excluding(
+        &self,
+        gear_name: &str,
+        excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        self.manager
+            .resolve_rest_route_excluding(gear_name, excluded)
+            .map(|(endpoint, cutoff)| {
+                ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
+            })
+            .ok_or_else(|| {
+                DirectoryNotFound::new(format!("alternative endpoint for gear {gear_name}")).into()
+            })
     }
 
     async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
@@ -75,7 +113,7 @@ impl DirectoryClient for LocalDirectoryClient {
             .manager
             .instances_of(gear)
             .iter()
-            .map(|instance| project_instance(instance))
+            .filter_map(|instance| project_instance(&self.manager, instance))
             .collect())
     }
 
@@ -88,7 +126,7 @@ impl DirectoryClient for LocalDirectoryClient {
             .manager
             .instances_of(gear)
             .iter()
-            .map(|instance| project_instance(instance))
+            .filter_map(|instance| project_instance(&self.manager, instance))
             .filter(|instance| selector.matches(&instance.labels))
             .collect())
     }
@@ -99,7 +137,7 @@ impl DirectoryClient for LocalDirectoryClient {
             .all_instances()
             .iter()
             .filter_map(|instance| {
-                let info = project_instance(instance);
+                let info = project_instance(&self.manager, instance)?;
                 if info.endpoint.is_none() {
                     tracing::debug!(
                         gear = %instance.gear,
@@ -113,41 +151,36 @@ impl DirectoryClient for LocalDirectoryClient {
             .collect())
     }
 
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
-        self.manager
-            .register_instance(Arc::new(registered_instance(info)?))
-            .map_err(conflict_error)
-    }
-
     async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
-        self.register_instance(info).await?;
-        Ok(RegisterAck {
-            lease_ttl: Some(self.manager.lease_ttl()),
-        })
+        let session_id = info.session_id;
+        let lease = info.lease;
+        self.manager
+            .register_leased(Arc::new(registered_instance(info)?), session_id, lease)
     }
 
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()> {
-        let id = parse_instance_id(instance_id)?;
-        self.manager.deregister(gear, id);
-        Ok(())
-    }
-
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()> {
-        self.heartbeat(gear, instance_id, None).await
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        lease: RegistrationLease,
+    ) -> Result<()> {
+        self.manager
+            .deregister_leased(gear, parse_instance_id(instance_id)?, lease)
     }
 
     async fn heartbeat(
         &self,
         gear: &str,
         instance_id: &str,
+        lease: RegistrationLease,
         reported: Option<ReportedState>,
     ) -> Result<()> {
-        let id = parse_instance_id(instance_id)?;
-        if self.manager.heartbeat(gear, id, reported.map(Into::into)) {
-            Ok(())
-        } else {
-            Err(not_found(gear, instance_id))
-        }
+        self.manager.heartbeat_leased(
+            gear,
+            parse_instance_id(instance_id)?,
+            lease,
+            reported.map(Into::into),
+        )
     }
 }
 
@@ -228,8 +261,14 @@ mod tests {
             } else {
                 [&presence, &hub, &hub, &presence]
             };
+            let mut lease = None;
             for info in order {
-                api.register_instance(info.clone()).await.unwrap();
+                let mut info = info.clone();
+                info.lease = lease;
+                if let Some(owner) = lease {
+                    info.session_id = owner.session_id;
+                }
+                lease = Some(api.register_with_lease(info).await.unwrap().lease);
             }
             let instances = api.list_instances("worker").await.unwrap();
             assert_eq!(instances.len(), 1);
@@ -317,15 +356,20 @@ mod tests {
         let api = LocalDirectoryClient::new(dir.clone());
 
         let instance_id = Uuid::new_v4();
-        // Register an instance first
-        let inst = Arc::new(GearInstance::new("test_gear", instance_id));
-        dir.register_instance(inst).unwrap();
+        let lease = api
+            .register_with_lease(RegisterInstanceInfo::new(
+                "test_gear",
+                instance_id.to_string(),
+            ))
+            .await
+            .unwrap()
+            .lease;
 
         // Verify it exists
         assert_eq!(dir.instances_of("test_gear").len(), 1);
 
         // Deregister via API
-        api.deregister_instance("test_gear", &instance_id.to_string())
+        api.deregister_instance("test_gear", &instance_id.to_string(), lease)
             .await
             .unwrap();
 
@@ -341,16 +385,21 @@ mod tests {
         let api = LocalDirectoryClient::new(dir.clone());
 
         let instance_id = Uuid::new_v4();
-        // Register an instance first
-        let inst = Arc::new(GearInstance::new("test_gear", instance_id));
-        dir.register_instance(inst).unwrap();
+        let lease = api
+            .register_with_lease(RegisterInstanceInfo::new(
+                "test_gear",
+                instance_id.to_string(),
+            ))
+            .await
+            .unwrap()
+            .lease;
 
         // Verify initial state is Registered
         let instances = dir.instances_of("test_gear");
         assert_eq!(instances[0].state(), InstanceState::Registered);
 
         // Send heartbeat via API
-        api.send_heartbeat("test_gear", &instance_id.to_string())
+        api.heartbeat("test_gear", &instance_id.to_string(), lease, None)
             .await
             .unwrap();
 
@@ -483,22 +532,23 @@ mod tests {
         let api = LocalDirectoryClient::new(Arc::clone(&dir));
 
         let instance_id = Uuid::new_v4().to_string();
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", instance_id.clone())
-                .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
+        let lease = api
+            .register_with_lease(
+                RegisterInstanceInfo::new("worker", instance_id.clone())
+                    .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
+                    .with_labels(labels(&[("shard", "7")])),
+            )
+            .await
+            .unwrap()
+            .lease;
 
         // A label-less re-registration (e.g. self-heal) must not wipe the shard.
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", instance_id)
-                .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
-                .with_version("2.0.0"),
-        )
-        .await
-        .unwrap();
+        let mut update = RegisterInstanceInfo::new("worker", instance_id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
+            .with_version("2.0.0");
+        update.session_id = lease.session_id;
+        update.lease = Some(lease);
+        api.register_instance(update).await.unwrap();
 
         let listed = api.list_instances("worker").await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -522,16 +572,18 @@ mod tests {
         let api = LocalDirectoryClient::new(Arc::clone(&dir));
 
         let instance_id = Uuid::new_v4();
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", instance_id.to_string())
-                .with_grpc_services(vec![(
-                    "worker.Svc".to_owned(),
-                    ServiceEndpoint::new("http://worker:7000"),
-                )])
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
+        let lease = api
+            .register_with_lease(
+                RegisterInstanceInfo::new("worker", instance_id.to_string())
+                    .with_grpc_services(vec![(
+                        "worker.Svc".to_owned(),
+                        ServiceEndpoint::new("http://worker:7000"),
+                    )])
+                    .with_labels(labels(&[("shard", "7")])),
+            )
+            .await
+            .unwrap()
+            .lease;
 
         // A freshly-registered instance is not yet serving.
         let matched = api
@@ -544,7 +596,9 @@ mod tests {
 
         // A heartbeat transitions it to Healthy; the state must be projected
         // onto the resolve result so a caller can filter on it.
-        assert!(dir.heartbeat("worker", instance_id, None));
+        api.heartbeat("worker", &instance_id.to_string(), lease, None)
+            .await
+            .unwrap();
         let matched = api
             .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
             .await

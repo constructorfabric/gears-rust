@@ -456,16 +456,32 @@ impl DirectoryClient for Directory {
         Ok(self.instances(None))
     }
 
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<toolkit::directory::RegisterAck> {
+        let session_id = info.session_id;
         if let Some(endpoint) = info.rest_endpoint {
             let mut registered = self.0.lock().unwrap();
             registered.retain(|(_, instance_id, _)| *instance_id != info.instance_id);
             registered.push((info.gear, info.instance_id, endpoint.uri));
         }
-        Ok(())
+        Ok(toolkit::directory::RegisterAck {
+            lease: toolkit::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
 
-    async fn deregister_instance(&self, _gear: &str, instance_id: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        instance_id: &str,
+        _lease: toolkit::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.0
             .lock()
             .unwrap()
@@ -473,7 +489,13 @@ impl DirectoryClient for Directory {
         Ok(())
     }
 
-    async fn send_heartbeat(&self, _gear: &str, _instance_id: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance_id: &str,
+        _lease: toolkit::directory::RegistrationLease,
+        _reported: Option<toolkit::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }

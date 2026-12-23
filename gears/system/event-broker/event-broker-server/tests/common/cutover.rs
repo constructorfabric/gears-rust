@@ -1,6 +1,7 @@
 //! Owns the loopback processes used by the executable cutover tests.
 
 use std::fs::{self, File};
+#[cfg(feature = "e2e-flight-control")]
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -551,7 +552,8 @@ impl Pair {
         "logging":{"default":{"console_level":"info","console_format":"json"}},
         "database":{"servers":{"sqlite":{"engine":"sqlite"}}},
         "oop_http":{"listen_addr":addr.to_string(),"advertise_uri":base,"allow_loopback_advertise":true,"auth_disabled":false,"internal_auth":auth},
-        "gears":{"event-broker":{"database":{"server":"sqlite","file":"event_broker.db"},
+        "gears":{"event-broker":{"database":{"server":"sqlite","file":"event_broker.db",
+            "params":{"journal_mode":"WAL","busy_timeout":"5000","synchronous":"NORMAL","transaction_mode":"immediate"}},
             "clients":{"consumes":{"types-registry":{"endpoint":gateway.as_str()},"authz-resolver":{"endpoint":gateway.as_str()}}},
             "config":{"mode":"standalone","process":{"cluster":{"mode":"memory"}},
                 "backends":{"main":{"type":"gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"}},

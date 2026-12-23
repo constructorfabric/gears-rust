@@ -18,13 +18,8 @@
 //! `payload` and cannot tie one payload member to another, are in
 //! [`check_type_rules`], which intake runs after the schema.
 //!
-//! The payload structs define the schemas; reading records into them has a
-//! limit. `gts-macros` 0.12 (de)serializes a derived struct with its own code,
-//! which ignores `#[serde(default)]` and `skip_serializing_if`: it reads every
-//! payload member as required and writes an absent optional one as `null`,
-//! which the schema refuses. A record whose payload leaves an optional member
-//! out is valid but cannot be read into its payload struct. Intake checks the
-//! JSON against the schemas and never reads the payload structs.
+//! The payload structs define the schemas. Intake checks the JSON against the
+//! schemas and never reads the payload structs.
 //!
 //! @cpt-dod:cpt-cf-construct-dod-record-intake-types:p1
 
@@ -34,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use toolkit_gts::local::gts_type_schema;
 use toolkit_gts::{GtsTraitsSchema, gts_id};
+use toolkit_security::crypto::hash::Sha256;
 use uuid::Uuid;
 
 /// The root of one subject's profile, from which every fact hangs.
@@ -51,6 +47,9 @@ pub const RECORD_BASE_TYPE: &str = <RecordV1<()> as GtsSchema>::TYPE_ID;
 /// A raw chat message from the chat export.
 pub const CHAT_MESSAGE_TYPE: &str = ChatMessageV1::TYPE_ID;
 
+/// The text a person saw in a window on their computer.
+pub const SCREEN_TEXT_TYPE: &str = ScreenTextV1::TYPE_ID;
+
 /// A fact candidate from an enrichment connector.
 pub const ENRICHMENT_FACT_CANDIDATE_TYPE: &str = FactCandidateV1::TYPE_ID;
 
@@ -61,9 +60,10 @@ pub const MASTERY_COURSE_CATALOG_TYPE: &str = CourseCatalogV1::TYPE_ID;
 pub const MASTERY_STUDENT_MASTERY_TYPE: &str = StudentMasteryV1::TYPE_ID;
 
 /// Every record type this crate registers: the base and its derived types.
-pub const RECORD_TYPES: [&str; 5] = [
+pub const RECORD_TYPES: [&str; 6] = [
     RECORD_BASE_TYPE,
     CHAT_MESSAGE_TYPE,
+    SCREEN_TEXT_TYPE,
     ENRICHMENT_FACT_CANDIDATE_TYPE,
     MASTERY_COURSE_CATALOG_TYPE,
     MASTERY_STUDENT_MASTERY_TYPE,
@@ -86,6 +86,7 @@ pub fn record_type_schema(type_id: &str) -> Option<serde_json::Value> {
     Some(match type_id {
         RECORD_BASE_TYPE => record_base_schema(),
         CHAT_MESSAGE_TYPE => ChatMessageV1::gts_schema_with_refs(),
+        SCREEN_TEXT_TYPE => ScreenTextV1::gts_schema_with_refs(),
         ENRICHMENT_FACT_CANDIDATE_TYPE => FactCandidateV1::gts_schema_with_refs(),
         MASTERY_COURSE_CATALOG_TYPE => CourseCatalogV1::gts_schema_with_refs(),
         MASTERY_STUDENT_MASTERY_TYPE => StudentMasteryV1::gts_schema_with_refs(),
@@ -238,6 +239,35 @@ pub struct ChatMessageV1 {
     /// Who wrote the message.
     pub role: ChatRole,
     /// The message text.
+    pub text: String,
+}
+
+/// The payload of a screen text record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = RecordV1,
+    type_id = gts_id!("cf.connectors.core.record.v1~cf.construct.screen.text.v1~"),
+    description = "Text the person saw in a window on their computer, not words of their own. It can hold messages and comments of other people, a page, a document or a tracker issue. text is only what is new in the window since it was last read, so a window read again carries the lines it did not show before. application is the application the window belongs to, title the window's title, empty when it has none, and address the address of the browser tab when the window is a browser's: http or https, with no query and no fragment. The record's version is sha256: plus the 64 lower-case hex digits of the SHA-256 digest of the UTF-8 bytes of text. Its provenance is the record's subject_id in lower case, then /, an opaque id or a hash of the window that the reader forms, never the window's title, address or text, then / and the version. The subject_id keeps apart two people who see the same text in a shared window. The provenance never holds the time of the read, so the same text read again from the same window is the same record. Intake checks the version and both ends of the provenance, which this schema cannot express. The record's subject_id is always set: it is the person who saw the window.",
+    properties = "application,title,address,text",
+    traits = about_a_person()
+)]
+pub struct ScreenTextV1 {
+    /// The application the window belongs to.
+    #[schemars(length(min = 1))]
+    pub application: String,
+    /// The window's title; empty when it has none.
+    pub title: String,
+    /// The address of the browser tab, when the window is a browser's: http or https, with no query and no fragment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "String",
+        length(min = 1),
+        regex(pattern = r"^https?://[^\s?#]+$")
+    )]
+    pub address: Option<String>,
+    /// What is new in the window since it was last read.
+    #[schemars(length(min = 1), regex(pattern = r"\S"))]
     pub text: String,
 }
 
@@ -402,7 +432,12 @@ impl std::error::Error for TypeRuleViolation {}
 /// Checks the rules of `type_id` that its generated schema cannot carry: a
 /// derived schema can only refine `payload`, and cannot tie one payload
 /// member to another. Intake runs it for the record's type and every type it
-/// derives from, after the schema. Only the fact candidate has such rules:
+/// derives from, after the schema. The screen text's rules:
+///
+/// - `version` is `sha256:` plus the 64 lower-case hex digits of the SHA-256 digest of the UTF-8 bytes of `text`;
+/// - `subject_id` is set, and `provenance` is it in lower case, then `/`, a window part, `/` and the `version`.
+///
+/// The fact candidate's rules:
 ///
 /// - `provenance` and `version` are `sha256:` plus 64 lower-case hex digits;
 /// - `value` is a list for the list fields ([`FactField::is_list`]), and one
@@ -421,10 +456,43 @@ pub fn check_type_rules(
     type_id: &str,
     record: &serde_json::Value,
 ) -> Result<(), TypeRuleViolation> {
-    if type_id != ENRICHMENT_FACT_CANDIDATE_TYPE {
-        return Ok(());
+    match type_id {
+        SCREEN_TEXT_TYPE => check_screen_text(record),
+        ENRICHMENT_FACT_CANDIDATE_TYPE => check_fact_candidate(record),
+        _ => Ok(()),
     }
-    let broken = |place: String, rule| Err(TypeRuleViolation { place, rule });
+}
+
+fn broken(place: String, rule: TypeRule) -> Result<(), TypeRuleViolation> {
+    Err(TypeRuleViolation { place, rule })
+}
+
+fn check_screen_text(record: &serde_json::Value) -> Result<(), TypeRuleViolation> {
+    let subject = match record["subject_id"].as_str() {
+        None => return broken("/subject_id".to_owned(), TypeRule::Type),
+        Some("") => return broken("/subject_id".to_owned(), TypeRule::Pattern),
+        Some(subject) => subject.to_ascii_lowercase(),
+    };
+    let text = record["payload"]["text"].as_str().unwrap_or_default();
+    let version = format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())));
+    if record["version"].as_str() != Some(version.as_str()) {
+        return broken("/version".to_owned(), TypeRule::Pattern);
+    }
+    let subject_window_version = record["provenance"].as_str().is_some_and(|provenance| {
+        provenance
+            .strip_prefix(subject.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_suffix(version.as_str()))
+            .and_then(|window| window.strip_suffix('/'))
+            .is_some_and(|window| !window.is_empty())
+    });
+    if !subject_window_version {
+        return broken("/provenance".to_owned(), TypeRule::Pattern);
+    }
+    Ok(())
+}
+
+fn check_fact_candidate(record: &serde_json::Value) -> Result<(), TypeRuleViolation> {
     for member in ["provenance", "version"] {
         if !record[member].as_str().is_some_and(is_sha256_digest) {
             return broken(format!("/{member}"), TypeRule::Pattern);

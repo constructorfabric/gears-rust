@@ -37,17 +37,43 @@ pub enum PanicPolicy {
     /// Catch the panic, treat it as an error (bulkhead escalates), and keep
     /// the worker running. Use this when losing a worker is unacceptable
     /// (e.g., singleton sequencer).
+    ///
+    /// The action is reused after a panic, so a panic at any point must leave
+    /// it usable.
     CatchAndRetry,
     /// Let the panic propagate, killing the worker's tokio task. Follows
     /// Rust convention that panics indicate invariant violations.
+    ///
+    /// The task ends with the panic as its `JoinError`. Neither `on_error`
+    /// nor `on_stop` is called for the panic. Siblings keep running: a death
+    /// ends only this task.
     #[default]
     Propagate,
+}
+
+/// What a worker does after a failed pass: one that returned `Err`, or one
+/// that panicked under [`PanicPolicy::CatchAndRetry`] (a panic caught under
+/// `CatchAndRetry` is a failed pass). Either way the bulkhead backoff runs
+/// first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ErrorPolicy {
+    /// Wait out what is left of the backoff, counted from the start of the
+    /// failed pass, then wait for the next notification.
+    #[default]
+    Idle,
+    /// Run the pass again once the backoff has passed since the failed pass
+    /// ended, and at least 1 ms, without a notification.
+    Retry,
 }
 
 /// How long a pass may keep running once the worker is cancelled before its
 /// future is dropped. Short, so shutdown never waits on a pass that ignores
 /// the token; a caller whose passes need longer to wind down sets its own.
 pub const DEFAULT_STOP_GRACE: Duration = Duration::from_millis(100);
+
+/// The shortest wait before a retry: tokio's timer resolution, so a backoff
+/// that jitter or rounding brings to zero still yields to other work.
+const MIN_RETRY_WAIT: Duration = Duration::from_millis(1);
 
 /// Resolves once `cancel` has been cancelled for `grace`: the point past which
 /// work still running at shutdown is dropped rather than awaited.
@@ -71,9 +97,9 @@ pub struct WorkerBuilder<P = ()> {
     cancel: CancellationToken,
     bulkhead: Bulkhead,
     notifiers: Vec<Arc<Notify>>,
-    idle_notifiers: Vec<Arc<Notify>>,
     listeners: Vec<Arc<dyn WorkerListener<P>>>,
     panic_policy: PanicPolicy,
+    error_policy: ErrorPolicy,
     pacing: Option<PacingConfig>,
     stop_grace: Duration,
 }
@@ -86,38 +112,18 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
             cancel,
             bulkhead: Bulkhead::default(),
             notifiers: Vec::new(),
-            idle_notifiers: Vec::new(),
             listeners: Vec::new(),
             panic_policy: PanicPolicy::default(),
+            error_policy: ErrorPolicy::default(),
             pacing: None,
             stop_grace: DEFAULT_STOP_GRACE,
         }
     }
 
     /// Subscribe to an external notification source.
-    ///
-    /// It wakes the worker from [`Directive::Idle`] and also ends a
-    /// [`Directive::Sleep`] early.
     #[must_use]
     pub fn notifier(mut self, notify: Arc<Notify>) -> Self {
         self.notifiers.push(notify);
-        self
-    }
-
-    /// Subscribe to a notification source that only wakes the worker from
-    /// [`Directive::Idle`]; a [`Directive::Sleep`] runs to its full length
-    /// regardless of it.
-    ///
-    /// Use this for a safety-net timer such as a [`poker`](crate::poker):
-    /// a `Sleep` is usually a deliberate pause (a retry backoff, say), and a
-    /// periodic tick shorter than that pause would otherwise cut it short.
-    /// A wake sent with [`Notify::notify_one`] during a `Sleep` is not lost:
-    /// it is kept as a permit, so the next `Idle` after the sleep wakes at
-    /// once. The [`poker`](crate::poker) sends its ticks that way. A wake sent
-    /// with [`Notify::notify_waiters`] while nobody is idle is dropped.
-    #[must_use]
-    pub fn idle_notifier(mut self, notify: Arc<Notify>) -> Self {
-        self.idle_notifiers.push(notify);
         self
     }
 
@@ -143,6 +149,17 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
         self
     }
 
+    /// Set what a failed pass does next. With [`ErrorPolicy::Retry`] it runs
+    /// again once the bulkhead backoff has passed since it ended, and at least
+    /// 1 ms, without waiting for a notifier; a notification during the backoff
+    /// does not end it early. A bulkhead without a backoff gets the default
+    /// one: see `build()`.
+    #[must_use]
+    pub fn on_error(mut self, policy: ErrorPolicy) -> Self {
+        self.error_policy = policy;
+        self
+    }
+
     /// Bound a pass that is running when the worker is cancelled: once
     /// `grace` has elapsed since cancellation, the pass future is dropped and
     /// the worker stops. Defaults to [`DEFAULT_STOP_GRACE`].
@@ -160,8 +177,20 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
     }
 
     /// Build the worker task.
+    ///
+    /// With [`ErrorPolicy::Retry`], a bulkhead whose backoff starts at, or is
+    /// capped at, zero gets the default backoff instead
+    /// ([`BackoffConfig::default`](crate::BackoffConfig)), and a warning is
+    /// logged. Its name and concurrency limit stay.
     #[must_use]
-    pub fn build<A: WorkerAction<Payload = P>>(self, action: A) -> WorkerTask<A> {
+    pub fn build<A: WorkerAction<Payload = P>>(mut self, action: A) -> WorkerTask<A> {
+        if self.error_policy == ErrorPolicy::Retry && !self.bulkhead.backs_off() {
+            tracing::warn!(
+                worker = %self.name,
+                "ErrorPolicy::Retry needs a backoff above zero, using the default backoff"
+            );
+            self.bulkhead.use_default_backoff();
+        }
         let pacing = self.pacing.unwrap_or_default();
 
         // Pokers (periodic wake timers) are the caller's responsibility
@@ -170,11 +199,11 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
             name: self.name,
             action,
             notifiers: self.notifiers,
-            idle_notifiers: self.idle_notifiers,
             cancel: self.cancel,
             bulkhead: self.bulkhead,
             listeners: self.listeners,
             panic_policy: self.panic_policy,
+            error_policy: self.error_policy,
             pacing,
             stop_grace: self.stop_grace,
         }
@@ -184,18 +213,18 @@ impl<P: Send + Sync + 'static> WorkerBuilder<P> {
 /// A generic worker that repeatedly executes an action and uses the returned
 /// directive to decide when to execute again.
 ///
-/// The worker never exits on action errors — the [`Bulkhead`] absorbs them
-/// with escalating backoff. The loop only exits on cancellation.
+/// The worker never exits on action errors: the [`Bulkhead`] absorbs them
+/// with escalating backoff. The loop exits on cancellation, or when a pass
+/// panics under [`PanicPolicy::Propagate`]: `run()` then re-raises the panic.
 pub struct WorkerTask<A: WorkerAction> {
     name: String,
     action: A,
     notifiers: Vec<Arc<Notify>>,
-    /// Consulted only while Idle, never during a Sleep.
-    idle_notifiers: Vec<Arc<Notify>>,
     cancel: CancellationToken,
     bulkhead: Bulkhead,
     listeners: Vec<Arc<dyn WorkerListener<A::Payload>>>,
     panic_policy: PanicPolicy,
+    error_policy: ErrorPolicy,
     pacing: PacingConfig,
     stop_grace: Duration,
 }
@@ -218,13 +247,7 @@ impl<A: WorkerAction> WorkerTask<A> {
     /// Run the worker loop until cancellation.
     pub async fn run(mut self) {
         let span = tracing::info_span!("worker", name = %self.name);
-        let result = AssertUnwindSafe(self.run_inner().instrument(span))
-            .catch_unwind()
-            .await;
-
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
+        self.run_inner().instrument(span).await;
     }
 
     fn notify_listeners<F: Fn(&dyn WorkerListener<A::Payload>)>(&self, f: F) {
@@ -237,6 +260,7 @@ impl<A: WorkerAction> WorkerTask<A> {
         self.notify_listeners(|l| l.on_start());
 
         let mut directive = Directive::idle();
+        let mut retry = false;
         let mut last_execute = tokio::time::Instant::now();
         let mut current_pace = self.pacing.active_interval;
         loop {
@@ -252,35 +276,54 @@ impl<A: WorkerAction> WorkerTask<A> {
                         .max(self.pacing.min_interval);
                 }
                 Directive::Idle(()) => {
-                    // No work — wait for external signal.
+                    // No work: wait for a notifier, or the retry backoff after a failure.
                     current_pace = self.pacing.active_interval;
-                    self.notify_listeners(|l| l.on_idle());
-                    // Bulkhead error backoff floor
+                    if !retry {
+                        self.notify_listeners(|l| l.on_idle());
+                    }
+                    // Bulkhead error backoff floor: counted from the end of a
+                    // failed pass that retries, from the pass start otherwise.
                     let error_floor = self.bulkhead.min_interval();
-                    if !error_floor.is_zero() {
-                        let elapsed = last_execute.elapsed();
-                        if elapsed < error_floor {
-                            tokio::select! {
-                                () = self.cancel.cancelled() => break,
-                                () = tokio::time::sleep(error_floor.saturating_sub(elapsed)) => {}
-                            }
+                    // Progress invariant: a retry waits at least
+                    // `MIN_RETRY_WAIT`, even when jitter or rounding brings
+                    // the backoff to zero.
+                    let wait = if retry {
+                        error_floor.max(MIN_RETRY_WAIT)
+                    } else {
+                        error_floor.saturating_sub(last_execute.elapsed())
+                    };
+                    if !wait.is_zero() {
+                        tokio::select! {
+                            () = self.cancel.cancelled() => break,
+                            () = tokio::time::sleep(wait) => {}
                         }
                     }
-                    tokio::select! {
-                        () = self.cancel.cancelled() => break,
-                        () = wait_any(&self.notifiers) => {}
-                        () = wait_any(&self.idle_notifiers) => {}
+                    if !retry {
+                        tokio::select! {
+                            () = self.cancel.cancelled() => break,
+                            () = wait_any(&self.notifiers) => {}
+                        }
                     }
+                    retry = false;
                 }
                 Directive::Sleep(d, ()) => {
-                    // Soft sleep — rest for up to d, wake early on a notifier.
-                    // Idle-only notifiers (pokers) are deliberately not raced.
+                    // Soft sleep — rest for up to d, wake early on notification.
                     current_pace = self.pacing.active_interval;
                     self.notify_listeners(|l| l.on_sleep(d));
                     tokio::select! {
                         () = self.cancel.cancelled() => break,
                         () = wait_any(&self.notifiers) => {}
                         () = tokio::time::sleep(d) => {}
+                    }
+                }
+                Directive::Backoff(d, ()) => {
+                    // The action asked for this pause, so a notification must not end it.
+                    // It stays stored and is served by the next wait.
+                    current_pace = self.pacing.active_interval;
+                    self.notify_listeners(|l| l.on_sleep(d));
+                    tokio::select! {
+                        () = self.cancel.cancelled() => break,
+                        () = tokio::time::sleep(d.max(MIN_RETRY_WAIT)) => {}
                     }
                 }
             }
@@ -342,6 +385,7 @@ impl<A: WorkerAction> WorkerTask<A> {
                         l.on_error(duration, &error_str, failures, backoff);
                     });
                     directive = Directive::idle();
+                    retry = self.error_policy == ErrorPolicy::Retry;
                 }
                 Err(panic_payload) => {
                     let duration = last_execute.elapsed();
@@ -353,6 +397,7 @@ impl<A: WorkerAction> WorkerTask<A> {
                         l.on_error(duration, &panic_msg, failures, backoff);
                     });
                     directive = Directive::idle();
+                    retry = self.error_policy == ErrorPolicy::Retry;
                 }
             }
         }
@@ -765,66 +810,6 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
         // Total elapsed: ~50ms (cancel), well under 100ms of original sleep
         assert!(start.elapsed() < Duration::from_millis(100));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sleep_ignores_idle_poker() {
-        // A retry-style Sleep (100ms) longer than the poker interval (10ms)
-        // must run to its full length: only Idle listens to the poker.
-        let cancel = CancellationToken::new();
-        let start_notify = Arc::new(Notify::new());
-        start_notify.notify_one(); // break the initial Idle
-        let action = MockAction::new(vec![
-            Ok(Directive::sleep(Duration::from_millis(100))),
-            Ok(Directive::idle()),
-        ]);
-        let count = action.call_count();
-        let (poke, _poker) = crate::poker(Duration::from_millis(10), cancel.clone());
-        let worker = WorkerBuilder::new("test", cancel.clone())
-            .pacing(zero_pacing())
-            .notifier(start_notify)
-            .idle_notifier(poke)
-            .build(action);
-        let handle = tokio::spawn(worker.run());
-
-        // Nine poker ticks into the sleep: still only the first pass.
-        tokio::time::sleep(Duration::from_millis(95)).await;
-        assert_eq!(count.load(Ordering::SeqCst), 1, "poker cut the sleep short");
-
-        // The sleep ends on its own timer; the pass after it returns Idle,
-        // and the poker (its tick kept as a permit) wakes Idle at once.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            3,
-            "poker must still wake Idle"
-        );
-
-        cancel.cancel();
-        handle.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_wakes_on_idle_notifier() {
-        let cancel = CancellationToken::new();
-        let idle_notify = Arc::new(Notify::new());
-        idle_notify.notify_one(); // break the initial Idle
-        let action = MockAction::new(vec![Ok(Directive::idle())]);
-        let count = action.call_count();
-        let worker = WorkerBuilder::new("test", cancel.clone())
-            .pacing(zero_pacing())
-            .idle_notifier(Arc::clone(&idle_notify))
-            .build(action);
-        let handle = tokio::spawn(worker.run());
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        idle_notify.notify_one();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(count.load(Ordering::SeqCst), 2);
-
-        cancel.cancel();
-        handle.await.unwrap();
     }
 
     // ---- Multi-Notifier Tests ----
@@ -1834,5 +1819,785 @@ mod tests {
         worker.run().await;
         let log = shared.lock().unwrap();
         assert_eq!(&log[..], &["A:start", "B:start", "A:stop", "B:stop"]);
+    }
+
+    // ---- Error policy ----
+
+    /// Upper bound on a whole worker run in the error-policy tests; every one
+    /// of them cancels or ends well before it on the paused clock.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    /// A listener event, with the arguments the error-policy tests assert.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TimedEvent {
+        Start,
+        Stop,
+        ExecuteStart,
+        Complete,
+        Error {
+            message: String,
+            failures: u32,
+            backoff: Duration,
+        },
+        Idle,
+        Sleep(Duration),
+    }
+
+    /// Records each event with its virtual-clock offset from `start`.
+    struct TimedListener {
+        start: Instant,
+        log: Arc<Mutex<Vec<(Duration, TimedEvent)>>>,
+    }
+
+    impl TimedListener {
+        fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                log: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn log(&self) -> Arc<Mutex<Vec<(Duration, TimedEvent)>>> {
+            self.log.clone()
+        }
+
+        fn record(&self, event: TimedEvent) {
+            let offset = self.start.elapsed();
+            self.log.lock().unwrap().push((offset, event));
+        }
+    }
+
+    impl WorkerListener for TimedListener {
+        fn on_start(&self) {
+            self.record(TimedEvent::Start);
+        }
+        fn on_stop(&self) {
+            self.record(TimedEvent::Stop);
+        }
+        fn on_execute_start(&self) {
+            self.record(TimedEvent::ExecuteStart);
+        }
+        fn on_complete(&self, _dur: Duration, _dir: &Directive) {
+            self.record(TimedEvent::Complete);
+        }
+        fn on_error(&self, _dur: Duration, err: &str, failures: u32, backoff: Duration) {
+            self.record(TimedEvent::Error {
+                message: err.to_owned(),
+                failures,
+                backoff,
+            });
+        }
+        fn on_idle(&self) {
+            self.record(TimedEvent::Idle);
+        }
+        fn on_sleep(&self, dur: Duration) {
+            self.record(TimedEvent::Sleep(dur));
+        }
+    }
+
+    /// One scripted pass of [`ScriptedAction`].
+    enum Step {
+        Idle,
+        Backoff(Duration),
+        Fail(&'static str),
+        FailAfter(Duration, &'static str),
+        Panic(&'static str),
+    }
+
+    /// Runs its steps in order, then sleeps a minute per pass, as `MockAction`
+    /// does; unlike it, a step can panic or take time.
+    struct ScriptedAction {
+        steps: VecDeque<Step>,
+        call_count: Arc<AtomicU32>,
+    }
+
+    impl ScriptedAction {
+        fn new(steps: Vec<Step>) -> Self {
+            Self {
+                steps: steps.into(),
+                call_count: Arc::new(AtomicU32::new(0)),
+            }
+        }
+
+        fn call_count(&self) -> Arc<AtomicU32> {
+            self.call_count.clone()
+        }
+    }
+
+    impl WorkerAction for ScriptedAction {
+        type Payload = ();
+        type Error = String;
+
+        async fn execute(&mut self, _cancel: &CancellationToken) -> Result<Directive, String> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            match self.steps.pop_front() {
+                None => Ok(Directive::sleep(Duration::from_mins(1))),
+                Some(Step::Idle) => Ok(Directive::idle()),
+                Some(Step::Backoff(d)) => Ok(Directive::backoff(d)),
+                Some(Step::Fail(message)) => Err(message.to_owned()),
+                Some(Step::FailAfter(work, message)) => {
+                    tokio::time::sleep(work).await;
+                    Err(message.to_owned())
+                }
+                Some(Step::Panic(message)) => panic!("{message}"),
+            }
+        }
+    }
+
+    /// A bulkhead whose backoff is 50 ms, then 100 ms, 200 ms, ... (no jitter).
+    fn bulkhead_50ms() -> Bulkhead {
+        use crate::bulkhead::{BackoffConfig, BulkheadConfig, ConcurrencyLimit};
+        Bulkhead::new(
+            "test",
+            BulkheadConfig {
+                semaphore: ConcurrencyLimit::Unlimited,
+                backoff: BackoffConfig {
+                    initial: ms(50),
+                    max: Duration::from_secs(10),
+                    multiplier: 2.0,
+                    jitter: 0.0,
+                },
+            },
+        )
+    }
+
+    /// A builder with the 50 ms bulkhead, zero pacing, the listener and one
+    /// notifier holding a stored permit that ends the initial Idle.
+    fn error_policy_builder(
+        cancel: CancellationToken,
+        listener: TimedListener,
+    ) -> (WorkerBuilder, Arc<Notify>) {
+        let notify = Arc::new(Notify::new());
+        notify.notify_one();
+        let builder = WorkerBuilder::new("test", cancel)
+            .bulkhead(bulkhead_50ms())
+            .pacing(zero_pacing())
+            .notifier(notify.clone())
+            .listener(listener);
+        (builder, notify)
+    }
+
+    fn cancel_after(cancel: &CancellationToken, after: Duration) {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            cancel.cancel();
+        });
+    }
+
+    fn notify_after(notify: &Arc<Notify>, after: Duration) {
+        let notify = notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            notify.notify_one();
+        });
+    }
+
+    fn error(message: &str, failures: u32, backoff: Duration) -> TimedEvent {
+        TimedEvent::Error {
+            message: message.to_owned(),
+            failures,
+            backoff,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pass_runs_again_after_its_backoff_without_a_wakeup() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Fail("e1"), Step::Fail("e2"), Step::Idle]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("e1", 1, ms(50))),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), error("e2", 2, ms(100))),
+                (ms(150), TimedEvent::ExecuteStart),
+                (ms(150), TimedEvent::Complete),
+                (ms(150), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_during_the_retry_backoff_does_not_end_it_early() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Fail("e1"), Step::Idle, Step::Idle]);
+        let count = action.call_count();
+        let (builder, notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        notify_after(&notify, ms(10));
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        // The third pass serves the permit stored at 10 ms.
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("e1", 1, ms(50))),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), TimedEvent::Complete),
+                (ms(50), TimedEvent::Idle),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), TimedEvent::Complete),
+                (ms(50), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_the_retry_backoff_stops_the_worker() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Fail("e1")]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        cancel_after(&cancel, ms(10));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("e1", 1, ms(50))),
+                (ms(10), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caught_panic_runs_again_after_its_backoff_under_error_policy_retry() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Panic("p1"), Step::Idle]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder
+            .on_panic(PanicPolicy::CatchAndRetry)
+            .on_error(ErrorPolicy::Retry)
+            .build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("panic: p1", 1, ms(50))),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), TimedEvent::Complete),
+                (ms(50), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    fn bulkhead_with_backoff(
+        name: &str,
+        semaphore: crate::bulkhead::ConcurrencyLimit,
+        backoff: crate::bulkhead::BackoffConfig,
+    ) -> Bulkhead {
+        Bulkhead::new(name, crate::bulkhead::BulkheadConfig { semaphore, backoff })
+    }
+
+    /// The events of a worker under `ErrorPolicy::Retry` whose first two passes
+    /// fail.
+    async fn two_failures_under_retry(bulkhead: Bulkhead) -> Vec<(Duration, TimedEvent)> {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Fail("e1"), Step::Fail("e2"), Step::Idle]);
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder
+            .bulkhead(bulkhead)
+            .on_error(ErrorPolicy::Retry)
+            .build(action);
+        cancel_after(&cancel, ms(1000));
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    /// A worker built with `bulkhead` waits exactly as one with the default
+    /// backoff: about 100 ms, then about 200 ms, each with 30% jitter. The
+    /// jitter depends on the bulkhead's name, so both use `name`.
+    async fn assert_default_backoff(name: &str, bulkhead: Bulkhead) {
+        use crate::bulkhead::{BackoffConfig, ConcurrencyLimit};
+        let expected = two_failures_under_retry(bulkhead_with_backoff(
+            name,
+            ConcurrencyLimit::Unlimited,
+            BackoffConfig::default(),
+        ))
+        .await;
+        let waits: Vec<Duration> = expected
+            .iter()
+            .filter_map(|(_, event)| match event {
+                TimedEvent::Error { backoff, .. } => Some(*backoff),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(waits[..], [first, second]
+                if (ms(70)..=ms(130)).contains(&first) && (ms(140)..=ms(260)).contains(&second)),
+            "{waits:?}"
+        );
+        assert_eq!(two_failures_under_retry(bulkhead).await, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn error_policy_retry_without_a_backoff_uses_the_default_backoff() {
+        assert_default_backoff("", Bulkhead::default()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn error_policy_retry_with_a_zero_backoff_cap_uses_the_default_backoff() {
+        use crate::bulkhead::{BackoffConfig, ConcurrencyLimit};
+        let bulkhead = bulkhead_with_backoff(
+            "test",
+            ConcurrencyLimit::Unlimited,
+            BackoffConfig {
+                initial: ms(100),
+                max: Duration::ZERO,
+                multiplier: 2.0,
+                jitter: 0.0,
+            },
+        );
+        assert_default_backoff("test", bulkhead).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn error_policy_retry_with_a_zero_initial_backoff_uses_the_default_backoff() {
+        use crate::bulkhead::{BackoffConfig, ConcurrencyLimit};
+        let bulkhead = bulkhead_with_backoff(
+            "test",
+            ConcurrencyLimit::Unlimited,
+            BackoffConfig {
+                initial: Duration::ZERO,
+                max: Duration::from_secs(30),
+                multiplier: 2.0,
+                jitter: 0.0,
+            },
+        );
+        assert_default_backoff("test", bulkhead).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_default_backoff_keeps_the_bulkheads_concurrency_limit() {
+        use crate::bulkhead::{BackoffConfig, ConcurrencyLimit};
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = semaphore
+            .clone()
+            .try_acquire_owned()
+            .expect("the only permit is free");
+        let bulkhead = bulkhead_with_backoff(
+            "test",
+            ConcurrencyLimit::Fixed(semaphore),
+            BackoffConfig {
+                initial: Duration::ZERO,
+                max: Duration::ZERO,
+                multiplier: 2.0,
+                jitter: 0.0,
+            },
+        );
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Idle]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder
+            .bulkhead(bulkhead)
+            .on_error(ErrorPolicy::Retry)
+            .build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_backoff_counts_from_the_end_of_the_failed_pass() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::FailAfter(ms(80), "e1"), Step::Idle]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(80), error("e1", 1, ms(50))),
+                (ms(130), TimedEvent::ExecuteStart),
+                (ms(130), TimedEvent::Complete),
+                (ms(130), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn under_error_policy_idle_the_floor_still_counts_from_the_pass_start() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::FailAfter(ms(80), "e1"), Step::Idle]);
+        let count = action.call_count();
+        let (builder, notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.build(action);
+        notify_after(&notify, ms(90));
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(80), error("e1", 1, ms(50))),
+                (ms(80), TimedEvent::Idle),
+                (ms(90), TimedEvent::ExecuteStart),
+                (ms(90), TimedEvent::Complete),
+                (ms(90), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_under_propagate_ends_the_worker_even_under_error_policy_retry() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Panic("p1")]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+
+        let handle = tokio::spawn(worker.run());
+        let joined = tokio::time::timeout(BOUND, handle)
+            .await
+            .expect("the worker task ends on the panic");
+
+        let Err(join_error) = joined else {
+            panic!("the worker task returned instead of panicking");
+        };
+        assert!(join_error.is_panic());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caught_panic_waits_for_a_wakeup_under_error_policy_idle() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Panic("p1"), Step::Idle]);
+        let count = action.call_count();
+        let (builder, notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_panic(PanicPolicy::CatchAndRetry).build(action);
+        let count_before_wakeup = Arc::new(AtomicU32::new(0));
+        {
+            let count = count.clone();
+            let count_before_wakeup = count_before_wakeup.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ms(999)).await;
+                count_before_wakeup.store(count.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+        }
+        notify_after(&notify, ms(1000));
+        cancel_after(&cancel, ms(2000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count_before_wakeup.load(Ordering::SeqCst), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("panic: p1", 1, ms(50))),
+                (ms(0), TimedEvent::Idle),
+                (ms(1000), TimedEvent::ExecuteStart),
+                (ms(1000), TimedEvent::Complete),
+                (ms(1000), TimedEvent::Idle),
+                (ms(2000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    /// The bulkhead name whose first 1 ns backoff jitters below half a
+    /// nanosecond and rounds to zero.
+    const ZERO_FLOOR_NAME: &str = "w7";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_backoff_that_rounds_to_zero_still_waits_before_the_next_pass() {
+        use crate::bulkhead::{BackoffConfig, BulkheadConfig, ConcurrencyLimit};
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Fail("e1"), Step::Idle]);
+        let count = action.call_count();
+        let bulkhead = Bulkhead::new(
+            ZERO_FLOOR_NAME,
+            BulkheadConfig {
+                semaphore: ConcurrencyLimit::Unlimited,
+                backoff: BackoffConfig {
+                    initial: Duration::from_nanos(1),
+                    max: Duration::from_nanos(1),
+                    multiplier: 1.0,
+                    jitter: 1.0,
+                },
+            },
+        );
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder
+            .bulkhead(bulkhead)
+            .on_error(ErrorPolicy::Retry)
+            .build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("e1", 1, Duration::ZERO)),
+                (ms(1), TimedEvent::ExecuteStart),
+                (ms(1), TimedEvent::Complete),
+                (ms(1), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_during_a_backoff_does_not_end_it_early() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Backoff(ms(50)), Step::Idle, Step::Idle]);
+        let count = action.call_count();
+        let (builder, notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        notify_after(&notify, ms(10));
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        // The third pass serves the permit stored at 10 ms.
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), TimedEvent::Complete),
+                (ms(0), TimedEvent::Sleep(ms(50))),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), TimedEvent::Complete),
+                (ms(50), TimedEvent::Idle),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), TimedEvent::Complete),
+                (ms(50), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_a_backoff_stops_the_worker_at_once() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Backoff(Duration::from_mins(1))]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        cancel_after(&cancel, ms(10));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), TimedEvent::Complete),
+                (ms(0), TimedEvent::Sleep(Duration::from_mins(1))),
+                (ms(10), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backoff_pass_resets_the_bulkhead_like_any_completed_pass() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![
+            Step::Fail("e1"),
+            Step::Fail("e2"),
+            Step::Backoff(ms(20)),
+            Step::Fail("e3"),
+            Step::Idle,
+        ]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), error("e1", 1, ms(50))),
+                (ms(50), TimedEvent::ExecuteStart),
+                (ms(50), error("e2", 2, ms(100))),
+                (ms(150), TimedEvent::ExecuteStart),
+                (ms(150), TimedEvent::Complete),
+                (ms(150), TimedEvent::Sleep(ms(20))),
+                (ms(170), TimedEvent::ExecuteStart),
+                (ms(170), error("e3", 1, ms(50))),
+                (ms(220), TimedEvent::ExecuteStart),
+                (ms(220), TimedEvent::Complete),
+                (ms(220), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_backoff_still_waits_before_the_next_pass() {
+        let cancel = CancellationToken::new();
+        let listener = TimedListener::new();
+        let log = listener.log();
+        let action = ScriptedAction::new(vec![Step::Backoff(Duration::ZERO), Step::Idle]);
+        let count = action.call_count();
+        let (builder, _notify) = error_policy_builder(cancel.clone(), listener);
+        let worker = builder.on_error(ErrorPolicy::Retry).build(action);
+        cancel_after(&cancel, ms(1000));
+
+        tokio::time::timeout(BOUND, worker.run())
+            .await
+            .expect("the worker stops on cancel");
+
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (ms(0), TimedEvent::Start),
+                (ms(0), TimedEvent::Idle),
+                (ms(0), TimedEvent::ExecuteStart),
+                (ms(0), TimedEvent::Complete),
+                (ms(0), TimedEvent::Sleep(Duration::ZERO)),
+                (ms(1), TimedEvent::ExecuteStart),
+                (ms(1), TimedEvent::Complete),
+                (ms(1), TimedEvent::Idle),
+                (ms(1000), TimedEvent::Stop),
+            ]
+        );
     }
 }

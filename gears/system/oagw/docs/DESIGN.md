@@ -870,7 +870,7 @@ Every gateway 502, 503 or 504 from the upstream exchange carries a dispatch reas
 | | Circuit breaker open | 503, `Retry-After` until the probe | |
 | | Connect timeout; endpoint selection, resolution or signing timed out | 504 | |
 | | Upstream without endpoints; outbound request that cannot be built | 502 | |
-| `REQUEST_MAY_HAVE_BEEN_SENT` | Connection closed by the upstream, read or write error, HTTP/2 error, invalid response (`Protocol`), WebSocket upgrade rejected, any engine error kind added later | 502 | Idempotent requests only |
+| `REQUEST_MAY_HAVE_BEEN_SENT` | Connection closed by the upstream, read or write error, HTTP/2 error, invalid response (`Protocol`), any engine error kind added later (a refused WebSocket upgrade is the upstream's answer, not a gateway error: [ADR-0019](ADR/0019-upstream-proxy-engine.md#websocket)) | 502 | Idempotent requests only |
 | | Read or write timeout; request timeout; WebSocket upgrade timeout | 504 | |
 
 The 502 cases send `retry_after_seconds: 5`. Statuses did not change with the reasons.

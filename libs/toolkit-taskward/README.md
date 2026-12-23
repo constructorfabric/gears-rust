@@ -90,22 +90,23 @@ tasks.spawn(
 // On gear stop: tasks.shutdown().await
 ```
 
-Each of those points is now an explicit choice: `on_panic`, the bulkhead backoff, `Proceed` from the pass, `stop_grace`, the listener.
+Each of those points is now an explicit choice: `on_panic`, `on_error`, the bulkhead backoff, `Proceed` from the pass, `stop_grace`, the listener.
 
 ## Concepts
 
 | Item | Role |
 |---|---|
-| `WorkerAction`, `Directive` | One pass of work, and what happens next: `Proceed` (more to do), `Idle` (wait for a wakeup), `Sleep(d)` (wait up to `d`) |
+| `WorkerAction`, `Directive` | One pass of work, and what happens next: `Proceed` (more to do), `Idle` (wait for a wakeup), `Sleep(d)` (wait up to `d`), `Backoff(d)` (wait all of `d`, whatever wakes it) |
 | `WorkerBuilder`, `WorkerTask` | Assemble a worker from an action and its policies; `run()` is the loop |
-| `poker`, `Signal`, `Arc<Notify>` | Wakeup sources: a timer, a set of subjects, a bare event. Attach one with `notifier()` to wake both `Idle` and `Sleep`, or with `idle_notifier()` to wake only `Idle` (a safety-net timer that must not cut a retry backoff short) |
+| `poker`, `Signal`, `Arc<Notify>` | Wakeup sources: a timer, a set of subjects, a bare event |
 | `PacingConfig` | Delay between back-to-back passes while the action returns `Proceed` |
 | `Bulkhead`, `ConcurrencyLimit`, `BackoffConfig` | A permit per pass from a shared pool, and an error backoff floor |
 | `PanicPolicy` | Whether a panicking pass ends the worker or counts as one more failure |
+| `ErrorPolicy` | What a failed pass does after its backoff: wait for a wakeup, or run again |
 | `TaskSet`, `stop_deadline`, `DEFAULT_STOP_GRACE` | Named tasks under one token, joined on shutdown; the bound on a pass still running at cancellation |
 | `WorkerListener`, `TracingListener` | Lifecycle hooks for metrics and logs |
 
-A worker starts idle: its first pass runs on its first wakeup, not at spawn. A worker with no notifier of either kind never runs. After an error it also goes idle, so the retry needs a wakeup too - usually a timer.
+A worker starts idle: its first pass runs on its first wakeup, not at spawn. A worker with no notifier never runs. After an error it waits out its bulkhead backoff. Under `ErrorPolicy::Retry` it waits the whole backoff, at least 1 ms, from the end of the failed pass, then runs it again. By default it waits out what is left of the backoff from the start of the failed pass, then waits for its next wakeup. A wakeup that comes during `Backoff(d)` does not end it; the worker serves it afterwards.
 
 ## Examples
 
@@ -120,7 +121,7 @@ cargo run -p cf-gears-toolkit-taskward --example <name>
 | [`periodic_sweep`](examples/periodic_sweep.rs) | Replace a hand-rolled `tokio::spawn` cleanup loop | `WorkerBuilder`, `poker`, `Proceed` vs `Idle`, `PacingConfig` |
 | [`wake_on_event`](examples/wake_on_event.rs) | Run jobs as soon as they arrive, with a timer for unannounced ones | several notifiers on one worker |
 | [`wake_on_subject`](examples/wake_on_subject.rs) | Recompute prices only for the products that changed, duplicates collapsed | `Signal` |
-| [`failure_and_backoff`](examples/failure_and_backoff.rs) | A downstream outage, then a panicking pass | `Bulkhead`, `BackoffConfig`, `PanicPolicy` |
+| [`failure_and_backoff`](examples/failure_and_backoff.rs) | A downstream outage, then a panicking pass | `Bulkhead`, `BackoffConfig`, `ErrorPolicy`, `PanicPolicy` |
 | [`shared_concurrency`](examples/shared_concurrency.rs) | Workers sharing a database that takes two queries at a time | `ConcurrencyLimit::Fixed`, `ConcurrencyLimit::Tiered` |
 | [`ordered_shutdown`](examples/ordered_shutdown.rs) | Stop ingest, flush the writer, then stop it; a worker that ignores cancellation | `TaskSet`, `stop_grace`, `stop_deadline` |
 | [`observability`](examples/observability.rs) | Metrics from a custom listener next to tracing logs | `WorkerListener`, `TracingListener`, typed payloads |

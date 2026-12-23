@@ -91,7 +91,11 @@ impl DirectoryClient for RecordingDirectory {
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = info.session_id;
         if let Some(ep) = &info.rest_endpoint {
             *self.registered_endpoint.lock() = Some(ep.uri.clone());
         }
@@ -100,13 +104,31 @@ impl DirectoryClient for RecordingDirectory {
             .push(info.openapi_spec_hash.clone());
         self.registered_gears.lock().push(info.gear);
         self.register_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.deregister_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }

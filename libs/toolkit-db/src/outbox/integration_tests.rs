@@ -29,7 +29,9 @@ use super::handler::{
 use super::prioritizer::SharedPrioritizer;
 use super::record::{Record, Records};
 use super::store::OutboxStore;
-use super::strategy::{LeasedStrategy, ProcessContext, ProcessingStrategy, TransactionalStrategy};
+use super::strategy::{
+    LeasedStrategy, PassOutcome, ProcessContext, ProcessingStrategy, TransactionalStrategy,
+};
 use super::subscription::TraceMailbox;
 use super::tables::OutboxTables;
 use super::trace::TraceState;
@@ -84,6 +86,12 @@ struct DeadLetterSnapshot {
 // ======================================================================
 // Layer A — Infrastructure (create resources)
 // ======================================================================
+
+/// Metrics for a strategy driven without an outbox: no-op instruments from the
+/// global meter provider, which these tests never install.
+fn detached_metrics(partition_id: i64) -> super::metrics::QueueMetrics {
+    super::metrics::OutboxMetrics::new("toolkit_outbox").partition_or_unregistered(partition_id)
+}
 
 async fn setup_db(name: &str) -> Db {
     setup_db_with_migrations(name, super::outbox_migrations()).await
@@ -526,18 +534,6 @@ impl LeasedMessageHandler for AlwaysRetryHandler {
     }
 }
 
-struct CountingRetryHandler {
-    count: Arc<AtomicU32>,
-}
-
-#[async_trait::async_trait]
-impl LeasedMessageHandler for CountingRetryHandler {
-    async fn handle(&self, _msg: &OutboxMessage) -> MessageResult {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        MessageResult::Retry
-    }
-}
-
 struct AlwaysRejectHandler;
 
 #[async_trait::async_trait]
@@ -899,6 +895,28 @@ async fn enqueue_batch_flush_marks_each_partition_once() {
         dirtied, expected,
         "each distinct partition marked dirty exactly once"
     );
+}
+
+/// An untraced batch with no entities asks for nothing, so it gets nothing:
+/// no lookup, no statement and an empty wake, even for a queue this outbox
+/// never registered.
+#[tokio::test]
+async fn an_empty_untraced_batch_is_a_no_op_even_for_an_unknown_queue() {
+    let db = setup_db("ch2_batch_empty_unknown").await;
+    let t = make_default_test_outbox().await;
+
+    let batch = Records::to("never-registered")
+        .payload_type("text/plain")
+        .build()
+        .unwrap();
+    let conn = db.conn().unwrap();
+    let wake = t.outbox.enqueue_batch(&conn, batch).await.unwrap();
+
+    assert!(wake.ids().is_empty());
+    assert!(wake.partitions().is_empty());
+    wake.fire();
+    assert_eq!(count_rows(&db, "toolkit_outbox_body").await, 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_incoming").await, 0);
 }
 
 #[tokio::test]
@@ -1955,121 +1973,6 @@ async fn a_trace_that_produced_dead_letters_is_kept_longer() {
     assert!(surviving_traces(&db).await.is_empty());
 }
 
-/// The idle poker is a safety net for an Idle partition, not a retry timer:
-/// with an `idle_interval` far shorter than the retry backoff, a handler that
-/// keeps failing is still retried only once the backoff has run out. A new
-/// message published to the partition during the backoff queues behind the
-/// failing head and does not cut the backoff short either.
-#[tokio::test]
-async fn a_retry_backoff_is_not_cut_short_by_the_idle_poker_or_a_publish() {
-    let db = setup_db("ch_retry_ignores_poker").await;
-    let count = Arc::new(AtomicU32::new(0));
-    // Long enough that the check below, some 30 poker ticks in, stays well
-    // inside it even on a slow CI runner.
-    let backoff = Duration::from_secs(2);
-
-    let handle = Outbox::builder(db.clone())
-        .processor_tuning(
-            WorkerTuning::processor_default()
-                .idle_interval(Duration::from_millis(10))
-                .retry_base(backoff)
-                .retry_max(backoff),
-        )
-        .sequencer_tuning(
-            WorkerTuning::sequencer_default().idle_interval(Duration::from_millis(10)),
-        )
-        .processors(1)
-        .maintenance(1, 1)
-        .queue("retry-poker-q", Partitions::of(1))
-        .leased(CountingRetryHandler {
-            count: Arc::clone(&count),
-        })
-        .start()
-        .await
-        .unwrap();
-
-    let outbox = handle.outbox();
-    let conn = db.conn().unwrap();
-    let flush = outbox
-        .enqueue(
-            &conn,
-            Record::to("retry-poker-q", 0)
-                .payload(b"fails".to_vec(), "text/plain")
-                .build()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    flush.fire();
-
-    // The first attempt starts the backoff.
-    for _ in 0..400 {
-        if count.load(Ordering::Relaxed) >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(count.load(Ordering::Relaxed), 1, "the first attempt ran");
-    let first_attempt = std::time::Instant::now();
-
-    // A publish to the same partition while the processor backs off.
-    let published = outbox
-        .enqueue(
-            &conn,
-            Record::to("retry-poker-q", 0)
-                .payload(b"queued".to_vec(), "text/plain")
-                .build()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let partition_id = published.partitions()[0];
-    published.fire();
-
-    // Wait until the sequencer has moved it to the partition, which is when
-    // it pokes the processor's publish notify, so that wake is really sent.
-    for _ in 0..200 {
-        if read_outgoing(&db, partition_id).await.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(
-        read_outgoing(&db, partition_id).await.len(),
-        2,
-        "the second message was sequenced during the backoff"
-    );
-
-    // Let some 30 poker ticks pass as well, still well inside the backoff.
-    let checkpoint = Duration::from_millis(300);
-    if let Some(rest) = checkpoint.checked_sub(first_attempt.elapsed()) {
-        tokio::time::sleep(rest).await;
-    }
-    assert!(
-        first_attempt.elapsed() < backoff,
-        "the runner stalled past the backoff; the check below would prove nothing"
-    );
-    assert_eq!(
-        count.load(Ordering::Relaxed),
-        1,
-        "neither the idle poker nor a publish may end a retry backoff early"
-    );
-
-    // Once the backoff has run out the handler is retried.
-    for _ in 0..500 {
-        if count.load(Ordering::Relaxed) >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        count.load(Ordering::Relaxed) >= 2,
-        "the retry still happens when the backoff ends"
-    );
-
-    handle.stop().await;
-}
-
 #[tokio::test]
 async fn a_retrying_trace_is_visible_before_it_completes() {
     // The batch is the unit of notification, so a consumer hears nothing until
@@ -2865,7 +2768,7 @@ async fn run_transactional(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = TransactionalStrategy::new(Box::new(handler));
+    let mut strategy = TransactionalStrategy::new(Box::new(handler));
     let tables = OutboxTables::default();
     let statements = super::statements::OutboxStatements::new(backend, &tables);
     let trace_mailbox = TraceMailbox::new(
@@ -2879,8 +2782,12 @@ async fn run_transactional(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 #[tokio::test]
@@ -2992,7 +2899,7 @@ async fn run_leased(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -3013,8 +2920,12 @@ async fn run_leased(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Like `run_leased`, but drives the ack against a caller-supplied trace mailbox so a
@@ -3032,7 +2943,7 @@ async fn run_leased_sharing_trace_mailbox(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -3049,8 +2960,12 @@ async fn run_leased_sharing_trace_mailbox(
         trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Like `run_leased`, but under a caller-supplied cancellation token, so a test
@@ -3066,7 +2981,7 @@ async fn run_leased_under(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -3087,8 +3002,12 @@ async fn run_leased_under(
         trace_mailbox: &trace_mailbox,
         cancel,
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Steals the partition lease while the handler runs, so the ack that follows
@@ -3198,6 +3117,91 @@ async fn a_lost_lease_before_ack_delivers_no_completion() {
             .await
             .is_err(),
         "a rolled-back ack must leave the subscriber waiting"
+    );
+}
+
+/// Answers `Success` without acking a message, after taking the partition's
+/// lease away when `steal` is set: an ack with no progress, which releases the
+/// lease instead of moving the cursor.
+struct NoProgressHandler {
+    db: Db,
+    partition_id: i64,
+    steal: bool,
+}
+
+#[async_trait::async_trait]
+impl LeasedHandler for NoProgressHandler {
+    async fn handle(&self, _batch: &mut Batch<'_>) -> HandlerResult {
+        if self.steal {
+            self.db
+                .sea_internal()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    format!(
+                        "UPDATE {} SET locked_by = 'thief' WHERE partition_id = $1",
+                        OutboxTables::default().processor()
+                    ),
+                    [self.partition_id.into()],
+                ))
+                .await
+                .expect("steal lease");
+        }
+        HandlerResult::Success
+    }
+}
+
+/// An ack with no progress releases the lease only if this processor still
+/// holds it. The owner's release succeeds; after a takeover the release
+/// matches no row, so the ack is a lost lease (it rolls back and is counted
+/// as one) and the new owner's lease stays.
+#[tokio::test]
+async fn a_release_with_no_progress_after_a_takeover_is_a_lost_lease() {
+    let db = setup_db("ch5_release_after_takeover").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
+
+    let owned = run_leased(
+        &db,
+        pid,
+        NoProgressHandler {
+            db: db.clone(),
+            partition_id: pid,
+            steal: false,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await
+    .expect("the owner's release commits");
+    assert!(matches!(owned.handler_result, HandlerResult::Success));
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.processed_seq, 0, "no progress, no cursor move");
+    assert_eq!(state.locked_by, None, "the owner released its lease");
+
+    let stolen = run_leased(
+        &db,
+        pid,
+        NoProgressHandler {
+            db: db.clone(),
+            partition_id: pid,
+            steal: true,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await;
+    assert!(
+        stolen.is_none(),
+        "a release that finds another holder is a lost lease"
+    );
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.processed_seq, 0);
+    assert_eq!(
+        state.locked_by.as_deref(),
+        Some("thief"),
+        "the new owner keeps its lease"
     );
 }
 
@@ -7064,7 +7068,7 @@ async fn rows_sequenced_before_a_restart_are_delivered_without_the_idle_poke() {
 /// same enqueue, commit and rollback through each so no exit keeps a private
 /// fire or discard path.
 #[derive(Debug, Clone, Copy)]
-enum TxExit {
+pub(super) enum TxExit {
     TransactionRef,
     TransactionRefMapped,
     TransactionRefMappedWithConfig,
@@ -7073,7 +7077,7 @@ enum TxExit {
     TransactionWithConfig,
 }
 
-const TX_EXITS: [TxExit; 6] = [
+pub(super) const TX_EXITS: [TxExit; 6] = [
     TxExit::TransactionRef,
     TxExit::TransactionRefMapped,
     TxExit::TransactionRefMappedWithConfig,
@@ -7139,7 +7143,7 @@ async fn tx_exit_commit_fail_body(
 }
 
 /// Drive one transaction through `exit` with [`tx_exit_body`].
-async fn run_tx_exit(
+pub(super) async fn run_tx_exit(
     db: &Db,
     exit: TxExit,
     outbox: &Arc<Outbox>,
@@ -7211,7 +7215,7 @@ async fn run_tx_exit(
 }
 
 /// Drive one transaction through `exit` with [`tx_exit_commit_fail_body`].
-async fn run_tx_exit_commit_fail(
+pub(super) async fn run_tx_exit_commit_fail(
     db: &Db,
     exit: TxExit,
     outbox: &Arc<Outbox>,
@@ -7283,7 +7287,7 @@ async fn run_tx_exit_commit_fail(
 /// Tables whose deferred foreign key only fails at COMMIT, so a commit-fail
 /// branch can be reached deterministically on `SQLite` (every connection runs
 /// with `PRAGMA foreign_keys = ON`).
-fn fk_probe_migrations() -> Vec<Box<dyn MigrationTrait>> {
+pub(super) fn fk_probe_migrations() -> Vec<Box<dyn MigrationTrait>> {
     struct CreateFkProbe;
     impl sea_orm_migration::prelude::MigrationName for CreateFkProbe {
         fn name(&self) -> &'static str {

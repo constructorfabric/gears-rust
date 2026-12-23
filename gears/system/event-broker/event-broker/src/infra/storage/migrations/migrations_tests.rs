@@ -4,6 +4,8 @@ use super::Migrator;
 
 const TOOLKIT_OUTBOX_MIGRATION: &str =
     "m001_create_toolkit_outbox_schema__event_broker__ob_default";
+const TOOLKIT_OUTBOX_METRICS_MIGRATION: &str =
+    "m002_toolkit_outbox_metrics_indexes__event_broker__ob_default";
 
 /// The `default` outbox group's tables come from the declared migrations
 /// under its fixed prefix, never from toolkit-db's unprefixed default.
@@ -20,6 +22,7 @@ fn the_outbox_tables_are_declared_under_the_default_groups_prefix() {
             "m20260819_000002_storage_facade",
             "m20260819_000003_backend_binding",
             TOOLKIT_OUTBOX_MIGRATION,
+            TOOLKIT_OUTBOX_METRICS_MIGRATION,
         ]
     );
 }
@@ -73,8 +76,9 @@ fn col(name: &str, ty: &str, notnull: bool, pk: i64) -> (String, String, bool, i
 async fn the_binding_and_identity_tables_have_typed_columns() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("schema.db").to_string_lossy()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("schema.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await
@@ -170,8 +174,9 @@ async fn index_info(
 async fn the_spec_cache_holds_a_topic_and_a_subject_type_list_indexed_by_kind_and_topic() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("schema.db").to_string_lossy()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("schema.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
         .await
@@ -246,11 +251,12 @@ async fn migration_sql_matches_the_gear_migrations_on_postgres() {
         ))
         .into_connection();
     let manager = SchemaManager::new(&db);
+    let toolkit_migrations = [TOOLKIT_OUTBOX_MIGRATION, TOOLKIT_OUTBOX_METRICS_MIGRATION];
     let (toolkit, gear): (Vec<_>, Vec<_>) = Migrator::migrations()
         .into_iter()
-        .partition(|migration| migration.name() == TOOLKIT_OUTBOX_MIGRATION);
+        .partition(|migration| toolkit_migrations.contains(&migration.name()));
     let toolkit_names: Vec<&str> = toolkit.iter().map(|migration| migration.name()).collect();
-    assert_eq!(toolkit_names, vec![TOOLKIT_OUTBOX_MIGRATION]);
+    assert_eq!(toolkit_names, toolkit_migrations);
     for migration in &gear {
         migration
             .up(&manager)

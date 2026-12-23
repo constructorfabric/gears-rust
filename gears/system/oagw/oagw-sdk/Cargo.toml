@@ -35,9 +35,12 @@ toolkit-canonical-errors = { workspace = true }
 toolkit-gts = { workspace = true }
 toolkit-security = { workspace = true }
 axum = { workspace = true, features = ["ws"], optional = true }
+# The byte tunnel of a proxied WebSocket session and its client-role codec.
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
 async-openai = { version = "0.41", default-features = false, features = ["chat-completion"] }

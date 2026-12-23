@@ -17,6 +17,9 @@ use super::action::Directive;
 ///
 /// All methods have default no-op implementations; listeners only need to
 /// override the events they care about.
+///
+/// Listener methods must not panic. A panicking one ends the worker under
+/// either panic policy.
 pub trait WorkerListener<P = ()>: Send + Sync {
     /// Called once when the worker loop begins.
     fn on_start(&self) {}
@@ -49,7 +52,7 @@ pub trait WorkerListener<P = ()>: Send + Sync {
     /// Called when the worker enters the Idle wait state.
     fn on_idle(&self) {}
 
-    /// Called when the worker enters the Sleep wait state.
+    /// Called when the worker enters the Sleep or Backoff wait state.
     fn on_sleep(&self, _duration: Duration) {}
 }
 

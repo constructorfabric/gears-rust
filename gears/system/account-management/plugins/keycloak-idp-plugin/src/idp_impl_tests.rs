@@ -525,6 +525,15 @@ mod deprovision_cascade {
                 "clientId": format!("svc-{tenant}-metrics"),
                 "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
             }])))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // The page after it, and the search that follows the deletion.
+        Mock::given(method("GET"))
+            .and(path("/admin/realms/platform/clients"))
+            .and(query_param("search", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -546,6 +555,57 @@ mod deprovision_cascade {
             .deprovision_tenant(&ctx, &deprovision_req(tenant, group_uuid))
             .await
             .expect("deprovision with SP cascade must succeed");
+    }
+
+    /// A client that is still found after every delete pass is a live
+    /// credential: the tenant must not be torn down, and AM must retry.
+    #[tokio::test]
+    async fn deprovision_tenant_with_a_client_left_is_retryable_and_blocks_teardown() {
+        let server = MockServer::start().await;
+        mount_tokens_and_probe(&server).await;
+        let tenant = Uuid::new_v4();
+        let group_uuid = Uuid::new_v4();
+
+        for (first, page) in [
+            (
+                "0",
+                json!([{
+                    "id": Uuid::new_v4(),
+                    "clientId": format!("svc-{tenant}-metrics"),
+                    "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
+                }]),
+            ),
+            ("1", json!([])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/admin/realms/platform/clients"))
+                .and(query_param("first", first))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path(format!("/admin/realms/platform/groups/{group_uuid}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let err = build_plugin(&server)
+            .deprovision_tenant(
+                &build_system_ctx(Uuid::nil()),
+                &deprovision_req(tenant, group_uuid),
+            )
+            .await
+            .expect_err("a surviving client must fail deprovision");
+        assert!(
+            matches!(err, IdpDeprovisionFailure::Retryable { .. }),
+            "expected Retryable, got {err:?}"
+        );
     }
 
     /// A failed purge blocks teardown and surfaces Retryable so AM's

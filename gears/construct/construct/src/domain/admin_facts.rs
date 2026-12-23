@@ -57,6 +57,16 @@ pub enum AdminFactsEvent {
         fact_id: NodeKey,
         category: Category,
     },
+    /// The administrator linked a fact they added to a fact the subject
+    /// holds already; one event per link, after the fact's `Added`.
+    Linked {
+        tenant_id: Uuid,
+        subject_id: Uuid,
+        by: Uuid,
+        fact_id: NodeKey,
+        link: String,
+        to: NodeKey,
+    },
     /// The administrator edited a fact, which has a new id now.
     Edited {
         tenant_id: Uuid,
@@ -172,8 +182,10 @@ impl AdminFactsService {
     ///
     /// # Errors
     ///
-    /// [`DomainError::InvalidValue`] for a property no person type has, or a
-    /// value its schema does not take; [`DomainError::FactHeld`] when the
+    /// [`DomainError::InvalidValue`] for a property no person type has, a
+    /// value its schema does not take, an owner for a node the person owns,
+    /// no owner for a node another node owns, or an owner that is not a live
+    /// fact of a kind that may own the node; [`DomainError::FactHeld`] when the
     /// subject holds the value, or a value of a one-valued property,
     /// already; [`DomainError::NotStored`] when the checks or Admission
     /// refuse it; not configured without the opt-in or a processing
@@ -189,6 +201,8 @@ impl AdminFactsService {
         subject_id: Uuid,
         property: &str,
         value: &Value,
+        owner: Option<&NodeKey>,
+        links: &[(String, NodeKey)],
     ) -> Result<NewFact, DomainError> {
         // @cpt-begin:cpt-cf-construct-flow-admin-facts-add:p2:inst-add-authorize
         let deadline = self.ports.writes.deadline();
@@ -206,6 +220,8 @@ impl AdminFactsService {
                 &Origin::Administrator { administrator: by },
                 property,
                 value,
+                owner,
+                links,
                 deadline,
             )
             .await
@@ -221,6 +237,16 @@ impl AdminFactsService {
                     fact_id: fact.node_key.clone(),
                     category: fact.category,
                 });
+                for (link, to) in links {
+                    self.ports.events.record(AdminFactsEvent::Linked {
+                        tenant_id: key.tenant_id,
+                        subject_id,
+                        by,
+                        fact_id: fact.node_key.clone(),
+                        link: link.clone(),
+                        to: to.clone(),
+                    });
+                }
                 Ok(fact)
             }
             OneStepDone::Skipped(Held(held)) => Err(DomainError::FactHeld(held)),

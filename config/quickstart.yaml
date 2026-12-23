@@ -124,7 +124,7 @@ gears:
       # (/cf) before matching, so the runtime path is "/mini-chat/v1/chats"
       # (the public URL is "/cf/mini-chat/v1/chats").
       #
-      # NOTE on enforcement (see middleware/throttling.rs): enforcement is driven
+      # NOTE on enforcement (see libs/toolkit-http-middleware/src/throttling.rs): enforcement is driven
       # by the `ThrottlingSpec` attached to the operation IN CODE, which references
       # these zone names. That binding is already wired in the mini-chat gear at
       # gears/mini-chat/.../api/rest/routes/chats.rs (create_chat):
@@ -359,6 +359,15 @@ gears:
         # see the plugin — the operator then knows to investigate
         # rather than silently shipping a half-wired stack.
         required: true
+
+  # Products needs a database for its registry and transactional outbox.
+  bss-products:
+    database:
+      server: "sqlite_users"
+      file: "bss_products.db"
+      params:
+        # Wait for the write lock when the outbox worker is active.
+        transaction_mode: "immediate"
 
   chat-engine:
     database:

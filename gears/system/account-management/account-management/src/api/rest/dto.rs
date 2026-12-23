@@ -408,6 +408,13 @@ pub struct ServiceAccountDto {
     /// Attached client scopes as reported by the `IdP` — includes
     /// realm-default scopes, not only the requested ones.
     pub scopes: Vec<String>,
+    /// The account's subject id (`sub` of issued tokens): the id to
+    /// assign a role to. A role assigned to `client_id` never applies.
+    /// Absent, never `null`, when the provider has no subject for this
+    /// account: nothing can be granted to it, but it can still be revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub subject_id: Option<Uuid>,
 }
 
 impl From<IdpServiceAccountSummary> for ServiceAccountDto {
@@ -417,6 +424,7 @@ impl From<IdpServiceAccountSummary> for ServiceAccountDto {
             name: summary.name,
             enabled: summary.enabled,
             scopes: summary.scopes,
+            subject_id: summary.subject_id,
         }
     }
 }

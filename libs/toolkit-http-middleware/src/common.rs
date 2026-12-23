@@ -1,3 +1,6 @@
+//! Helpers shared by the middleware in this crate: RFC 6750 `WWW-Authenticate`
+//! challenges and the route template a static per-route policy is keyed by.
+
 use axum::extract::Request;
 use axum::response::Response;
 use http::HeaderValue;
@@ -8,7 +11,7 @@ use http::header::WWW_AUTHENTICATE;
 /// The `Bearer` scheme MUST be followed by at least one auth-param, so there is
 /// deliberately no bare-`Bearer` variant — each variant below carries exactly
 /// the params RFC 6750 prescribes for its situation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BearerChallenge {
     /// A token was presented but rejected — RFC 6750 §3.1 `invalid_token`. Only
     /// the `error` code is sent; `realm`/`error_description` are omitted so the
@@ -24,7 +27,9 @@ pub enum BearerChallenge {
 }
 
 impl BearerChallenge {
-    fn header_value(self) -> &'static str {
+    /// The `WWW-Authenticate` field value of this challenge.
+    #[must_use]
+    pub const fn header_value(self) -> &'static str {
         match self {
             Self::InvalidToken => r#"Bearer error="invalid_token""#,
             Self::InsufficientScope => r#"Bearer error="insufficient_scope""#,
@@ -41,6 +46,21 @@ pub fn append_bearer_challenge(response: &mut Response, challenge: BearerChallen
     );
 }
 
+/// Use a route template for static policy. On a fallback, Axum has already
+/// stripped the enclosing nest from the URI used by the forwarder.
+#[must_use]
+pub fn policy_path(req: &Request) -> String {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(
+            || req.uri().path().to_owned(),
+            |matched| resolve_path(req, matched.as_str()),
+        )
+}
+
+/// `matched_path` without the enclosing [`NestedPath`](axum::extract::NestedPath)
+/// prefix, when the request was routed through a nest.
+#[must_use]
 pub fn resolve_path(req: &Request, matched_path: &str) -> String {
     req.extensions()
         .get::<axum::extract::NestedPath>()
@@ -73,7 +93,7 @@ mod tests {
     use axum::response::IntoResponse;
 
     fn challenge_header(challenge: BearerChallenge) -> String {
-        let mut response = axum::http::StatusCode::UNAUTHORIZED.into_response();
+        let mut response = http::StatusCode::UNAUTHORIZED.into_response();
         append_bearer_challenge(&mut response, challenge);
         response
             .headers()

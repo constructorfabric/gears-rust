@@ -123,7 +123,7 @@ Design constraints enforced: `cpt-cf-oagw-constraint-https-only`.
 - Close frames propagated cleanly in both directions
 
 **Error Scenarios**:
-- Upstream rejects WebSocket upgrade (502 ProtocolError)
+- Upstream refuses the WebSocket upgrade: its status, headers and bounded body are passed through (`X-OAGW-Error-Source: upstream`)
 - Upstream connection drops during session: the caller's leg is half-closed
 - Idle timeout on WebSocket session: Close 1001 to both sides
 - Auth/guard failures before upgrade (same as base proxy flow)
@@ -135,7 +135,7 @@ Design constraints enforced: `cpt-cf-oagw-constraint-https-only`.
 4. [x] - `p1` - **IF** upstream accepts upgrade (101 Switching Protocols) - `inst-ws-4`
    1. [x] - `p1` - Complete upgrade with caller (101 Switching Protocols) - `inst-ws-4a`
 5. [x] - `p1` - **ELSE** (upstream rejects upgrade) - `inst-ws-5`
-   1. [x] - `p1` - **RETURN** 502 ProtocolError with reason `REQUEST_MAY_HAVE_BEEN_SENT` and `X-OAGW-Error-Source: gateway` — upstream rejected WebSocket upgrade - `inst-ws-5a`
+   1. [x] - `p1` - **RETURN** the upstream's status and headers after the response pipeline, with at most `websocket_rejection_body_limit_bytes` (default 64 KiB) of its body, `Content-Length` set and `X-OAGW-Error-Source: upstream`; a cut body adds `X-OAGW-Body-Truncated: true` (SDK: the `BodyTruncated` extension). For HTTP 204 and 304, OAGW returns an empty body without `Content-Length` or a truncation marker. - `inst-ws-5a`
 6. [x] - `p1` - **FOR EACH** message from caller - `inst-ws-6`
    1. [x] - `p1` - Relay bytes to upstream verbatim — frames are never parsed, so opcode, masking, RSV bits and fragmentation are preserved by construction, and no per-message size limit is applied - `inst-ws-6b`
 7. [x] - `p1` - **FOR EACH** message from upstream - `inst-ws-7`
@@ -272,7 +272,7 @@ The system **MUST** detect SSE responses (`Content-Type: text/event-stream`) fro
 
 - [x] `p1` - **ID**: `cpt-cf-oagw-dod-websocket-streaming`
 
-The system **MUST** handle HTTP Upgrade (`Upgrade: websocket`) by negotiating the WebSocket handshake with both the caller and upstream. After the 101 the connection **MUST** be relayed as an opaque byte stream: frames are not parsed, so opcodes, masking, RSV bits and fragmentation are preserved verbatim, and no per-message or per-frame size limit is enforced. Close frames originated by a peer **MUST** be propagated with status code and reason; Close frame reason strings the gateway itself originates **MUST NOT** include internal gateway details (use standard WebSocket status codes only). The system **MUST** handle unexpected disconnects by propagating them as a half-close rather than a synthesised frame: an upstream drop leaves the caller observing EOF (its stack reports 1006 Abnormal Closure), and a caller drop reaches upstream as EOF. The gateway **MUST** originate Close 1001 (Going Away) toward both sides on idle timeout and on graceful shutdown, announcing to each side independently under its own `websocket_close_timeout_secs` budget so an unresponsive peer cannot suppress the other side's close. Auth and guard plugins **MUST** execute before the upgrade handshake. Transform plugins are NOT executed on individual WebSocket frames. Upstream rejection of the upgrade **MUST** return 502 ProtocolError with `X-OAGW-Error-Source: gateway`.
+The system **MUST** handle HTTP Upgrade (`Upgrade: websocket`) by negotiating the WebSocket handshake with both the caller and upstream. After the 101 the connection **MUST** be relayed as an opaque byte stream: frames are not parsed, so opcodes, masking, RSV bits and fragmentation are preserved verbatim, and no per-message or per-frame size limit is enforced. Close frames originated by a peer **MUST** be propagated with status code and reason; Close frame reason strings the gateway itself originates **MUST NOT** include internal gateway details (use standard WebSocket status codes only). The system **MUST** handle unexpected disconnects by propagating them as a half-close rather than a synthesised frame: an upstream drop leaves the caller observing EOF (its stack reports 1006 Abnormal Closure), and a caller drop reaches upstream as EOF. The gateway **MUST** originate Close 1001 (Going Away) toward both sides on idle timeout and on graceful shutdown, announcing to each side independently under its own `websocket_close_timeout_secs` budget so an unresponsive peer cannot suppress the other side's close. Auth and guard plugins **MUST** execute before the upgrade handshake. Transform plugins are NOT executed on individual WebSocket frames. An upstream refusal of the upgrade **MUST** reach the caller as the upstream's answer: status, headers and at most `websocket_rejection_body_limit_bytes` of the body, with `X-OAGW-Error-Source: upstream` and `X-OAGW-Body-Truncated: true` when the body was cut. A write blocked for `websocket_idle_timeout_secs` **MUST** end the session. In-process SDK callers **MUST** get the same session from `proxy_request`: the relay starts at the `101` and the tunnel is taken once from the response extensions ([ADR-0019](../ADR/0019-upstream-proxy-engine.md#websocket)).
 
 **Implements**:
 - `cpt-cf-oagw-flow-streaming-websocket`
@@ -323,7 +323,8 @@ The system **MUST** implement adaptive per-host HTTP version detection using ALP
 - [x] Upstream WebSocket drop half-closes the caller's leg, so the caller sees EOF and reports 1006 Abnormal Closure itself
 - [x] Caller WebSocket disconnect propagates to upstream as a TCP half-close (EOF), without a synthesised Close frame
 - [x] Idle timeout on WebSocket session sends 1001 Going Away to both sides
-- [x] Upstream rejection of WebSocket upgrade returns 502 ProtocolError with `X-OAGW-Error-Source: gateway`
+- [x] Upstream refusal of a WebSocket upgrade returns the upstream's status, headers and bounded body with `X-OAGW-Error-Source: upstream`, and `X-OAGW-Body-Truncated: true` when the body was cut
+- [x] In-process `proxy_request` WebSocket sessions are taken once from the response as a byte tunnel or a framed stream, with the end reason (idle timeout or gateway stop) reported to the SDK caller
 - [x] Transform plugins are NOT executed on individual WebSocket frames
 - [x] Auth and guard plugins execute before any streaming upgrade/session establishment
 - [ ] WebTransport session establishment requires HTTP/2 (verified via ALPN); failure returns 502 ProtocolError
@@ -361,8 +362,9 @@ All streaming connections are subject to the same auth and guard plugin chain as
 | Parameter | Scope | Default | Description |
 |-----------|-------|---------|-------------|
 | `streaming_idle_timeout_secs` | system | 300 | Idle timeout for SSE responses (no data from upstream); on expiry the body is aborted with an error |
-| `websocket_idle_timeout_secs` | system | 300 | Idle timeout for WebSocket relays (no data in either direction); on expiry both sides get Close 1001 |
+| `websocket_idle_timeout_secs` | system | 300 | Idle timeout for WebSocket relays (no data in either direction, or a write blocked this long); on expiry both sides get Close 1001 |
 | `websocket_close_timeout_secs` | system | 5 | Bound on delivering the gateway's Close 1001 and half-closing both legs at teardown |
+| `websocket_rejection_body_limit_bytes` | system | 65536 (64 KiB) | Largest body of a refused WebSocket upgrade passed to the caller; a longer one is cut and marked as truncated |
 | `protocol_cache_ttl_secs` | system | 3600 (1 hour) | TTL for cached ALPN negotiation results per host |
 
 All parameters are gear configuration (`OagwConfig`), read at startup. There are no per-upstream or per-route streaming timeouts.

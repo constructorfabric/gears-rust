@@ -2771,9 +2771,11 @@ async fn proxy_websocket_upgrade_returns_101() {
     );
 }
 
-// WebSocket upgrade rejected by upstream returns 502 ProtocolError with gateway error source.
+// A WebSocket upgrade the upstream answers without switching protocols
+// returns that answer (status, headers, bounded body) as the upstream's own,
+// not a gateway 502.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn proxy_websocket_upgrade_rejected_returns_502_protocol_error() {
+async fn proxy_websocket_upgrade_refused_returns_the_upstream_answer() {
     let h = AppHarness::builder().build().await;
     let ctx = h.security_context().clone();
 
@@ -2829,16 +2831,27 @@ async fn proxy_websocket_upgrade_rejected_returns_502_protocol_error() {
         .body(Body::Empty)
         .unwrap();
 
-    let err = h
+    let resp = h
         .facade()
         .proxy_request(ctx, req)
         .await
-        .expect_err("expected ProtocolError for rejected WebSocket upgrade");
+        .expect("the upstream's answer is returned");
 
-    assert!(
-        matches!(err, CanonicalError::ServiceUnavailable { .. }),
-        "expected ProtocolError, got {err:?}"
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.extensions().get::<ErrorSource>(),
+        Some(&ErrorSource::Upstream)
     );
+    assert!(resp.extensions().get::<oagw_sdk::BodyTruncated>().is_none());
+    let len: usize = resp.headers()[http::header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = resp.into_body().into_bytes().await.unwrap();
+    assert_eq!(body.len(), len, "Content-Length states the relayed body");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json.is_object(), "the upstream's JSON body: {json}");
 }
 
 // WebSocket E2E: upgrade through real TCP, send text frame, receive echo.
@@ -3082,17 +3095,18 @@ async fn proxy_websocket_auth_injected_during_handshake() {
         .unwrap();
 
     // The MockGuard returns 200 (it can't do a real WebSocket handshake),
-    // so the proxy correctly returns ProtocolError. The upgrade request was
-    // already sent to upstream before the response is checked, so
-    // guard.recorded_requests() still captures the outbound headers we need.
-    let err = h
+    // so the proxy returns that answer as the upstream's own. The upgrade
+    // request was sent first, so guard.recorded_requests() captures the
+    // outbound headers we need.
+    let resp = h
         .facade()
         .proxy_request(ctx, req)
         .await
-        .expect_err("mock returns 200, so upgrade should fail with ProtocolError");
-    assert!(
-        matches!(err, CanonicalError::ServiceUnavailable { .. }),
-        "expected ProtocolError, got {err:?}"
+        .expect("the upstream's non-101 answer is returned");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.extensions().get::<ErrorSource>(),
+        Some(&ErrorSource::Upstream)
     );
 
     let recorded = guard.recorded_requests().await;
@@ -7322,8 +7336,8 @@ async fn circuit_breaker_counts_websocket_handshakes() {
     circuit_breaker_upstream(&h, "cb-ws", 1).await;
     let refused = || ws_upgrade("cb-ws", "status/503");
     let echo = || ws_upgrade("cb-ws", "ws/echo");
-    // The refused handshake is a 502 with the transient hint; the open
-    // circuit a plain 503 with the breaker's.
+    // The refused handshake is the upstream's own 503; the open circuit a
+    // gateway 503 with the breaker's hint.
     let retry_after = |err: CanonicalError| {
         let status = err.http_status_override();
         match err {
@@ -7332,9 +7346,15 @@ async fn circuit_breaker_counts_websocket_handshakes() {
         }
     };
     let proxy = |req| h.facade().proxy_request(ctx.clone(), req);
+    let upstream_503 = |resp: http::Response<Body>| {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.extensions().get::<ErrorSource>(),
+            Some(&ErrorSource::Upstream)
+        );
+    };
     for _ in 0..2 {
-        let err = proxy(refused()).await.expect_err("the upstream refuses");
-        assert_eq!(retry_after(err), (Some(502), Some(5)));
+        upstream_503(proxy(refused()).await.expect("the upstream's own refusal"));
     }
     let err = proxy(echo()).await.expect_err("the circuit is open");
     assert_eq!(retry_after(err), (None, Some(1)));
@@ -7345,8 +7365,7 @@ async fn circuit_breaker_counts_websocket_handshakes() {
 
     // Closed: one refusal does not open it, and a tunnel cut off after it
     // does not count as the second failure.
-    let err = proxy(refused()).await.expect_err("the upstream refuses");
-    assert_eq!(retry_after(err), (Some(502), Some(5)));
+    upstream_503(proxy(refused()).await.expect("the upstream's own refusal"));
     drop(tunnel);
     let tunnel = proxy(echo()).await.expect("the circuit is closed");
     assert_eq!(tunnel.status(), StatusCode::SWITCHING_PROTOCOLS);

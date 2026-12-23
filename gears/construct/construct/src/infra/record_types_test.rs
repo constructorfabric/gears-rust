@@ -305,7 +305,7 @@ fn long_type_id() -> Value {
 async fn every_generated_constraint_refuses_a_record_that_breaks_it() {
     use construct_sdk::gts::{
         ENRICHMENT_FACT_CANDIDATE_TYPE as FACT, MASTERY_COURSE_CATALOG_TYPE as CATALOG,
-        MASTERY_STUDENT_MASTERY_TYPE as MASTERY,
+        MASTERY_STUDENT_MASTERY_TYPE as MASTERY, SCREEN_TEXT_TYPE as SCREEN,
     };
     let long = |n: usize| Some(json!("x".repeat(n)));
     let empty = || Some(json!(""));
@@ -319,6 +319,29 @@ async fn every_generated_constraint_refuses_a_record_that_breaks_it() {
         (CHAT, "/subject_id", Some(json!("not a uuid")), "pattern"),
         // Chat message.
         (CHAT, "/payload/message_id", empty(), "minLength"),
+        // Screen text.
+        (SCREEN, "/payload/application", empty(), "minLength"),
+        (SCREEN, "/payload/text", Some(json!("  ")), "pattern"),
+        (SCREEN, "/payload/text", None, "required"),
+        (SCREEN, "/payload/address", empty(), "minLength"),
+        (
+            SCREEN,
+            "/payload/address",
+            Some(json!("https://x.test/a?q=1")),
+            "pattern",
+        ),
+        (
+            SCREEN,
+            "/payload/address",
+            Some(json!("https://x.test/a#f")),
+            "pattern",
+        ),
+        (
+            SCREEN,
+            "/payload/address",
+            Some(json!("file:///Users/dana")),
+            "pattern",
+        ),
         // Fact candidate.
         (FACT, "/payload/field", Some(json!("hobby")), "enum"),
         (FACT, "/payload/field", None, "required"),
@@ -962,14 +985,13 @@ proptest! {
 /// Every example record, with all its optional payload members present, reads
 /// into its typed envelope and writes back to the same JSON, and passes its
 /// schema, so the Rust types and the generated schemas describe one wire
-/// format. Optional members must be present: `gts-macros` 0.12 reads every
-/// payload member as required and writes an absent one as `null` (see
-/// `construct_sdk::gts`).
+/// format. Optional members must be present: an absent one is written as `null`.
 #[tokio::test]
 async fn every_example_reads_into_its_typed_envelope_and_back() {
     use construct_sdk::gts::{
         ChatMessageV1, CourseCatalogV1, ENRICHMENT_FACT_CANDIDATE_TYPE, FactCandidateV1,
-        MASTERY_COURSE_CATALOG_TYPE, MASTERY_STUDENT_MASTERY_TYPE, RecordV1, StudentMasteryV1,
+        MASTERY_COURSE_CATALOG_TYPE, MASTERY_STUDENT_MASTERY_TYPE, RecordV1, SCREEN_TEXT_TYPE,
+        ScreenTextV1, StudentMasteryV1,
     };
 
     fn round_trip<P>(record: &Value) -> Value
@@ -984,13 +1006,16 @@ async fn every_example_reads_into_its_typed_envelope_and_back() {
 
     let types = types();
     let examples = example_records();
-    assert_eq!(examples.len(), 4, "one example per derived type");
+    assert_eq!(examples.len(), 5, "one example per derived type");
     for mut record in examples {
         let type_id = record["type"].as_str().expect("a type").to_owned();
         let payload = &mut record["payload"];
         match type_id.as_str() {
             ENRICHMENT_FACT_CANDIDATE_TYPE => {
                 payload["rationale"] = json!("Matched by name and institution.");
+            }
+            SCREEN_TEXT_TYPE => {
+                payload["address"] = json!("https://app.slack.com/client/T1/D2");
             }
             MASTERY_COURSE_CATALOG_TYPE => {
                 for concept in payload["concepts"].as_array_mut().expect("concepts") {
@@ -1006,6 +1031,7 @@ async fn every_example_reads_into_its_typed_envelope_and_back() {
 
         let written = match type_id.as_str() {
             CHAT => round_trip::<ChatMessageV1>(&record),
+            SCREEN_TEXT_TYPE => round_trip::<ScreenTextV1>(&record),
             ENRICHMENT_FACT_CANDIDATE_TYPE => round_trip::<FactCandidateV1>(&record),
             MASTERY_COURSE_CATALOG_TYPE => round_trip::<CourseCatalogV1>(&record),
             MASTERY_STUDENT_MASTERY_TYPE => round_trip::<StudentMasteryV1>(&record),

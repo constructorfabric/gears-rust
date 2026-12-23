@@ -77,20 +77,30 @@ async fn rolling_the_index_back_drops_it_and_nothing_else() {
     let db = Database::connect("sqlite::memory:")
         .await
         .expect("in-memory sqlite connects");
-    Migrator::up(&db, None).await.expect("migrations apply");
-    let before: Vec<String> = audit_indexes(&db)
-        .await
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-
-    // The index migration and everything after it, so a later migration
-    // cannot break a test that is about this one.
+    // The chain up to and including the index migration: what it and the
+    // migrations before it leave is what its rollback must keep. A later
+    // migration's own indexes go with that migration's rollback.
     let migrations = Migrator::migrations();
     let at = migrations
         .iter()
         .position(|m| m.name() == "m20261114_000001_audit_records_subtree_history_index")
         .expect("the migration is in the list");
+    Migrator::up(&db, Some(u32::try_from(at + 1).expect("a small list")))
+        .await
+        .expect("the chain applies up to the index migration");
+    let before: Vec<String> = audit_indexes(&db)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        before.contains(&"idx_audit_key_recent".to_owned()),
+        "{before:?}"
+    );
+    Migrator::up(&db, None).await.expect("migrations apply");
+
+    // The index migration and everything after it, so a later migration
+    // cannot break a test that is about this one.
     let steps = u32::try_from(migrations.len() - at).expect("a small list");
     Migrator::down(&db, Some(steps))
         .await

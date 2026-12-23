@@ -11,6 +11,7 @@ use super::handler::{
     LeasedHandler, PerMessageAdapter, TransactionalHandler, TransactionalMessageHandler,
 };
 use super::manager::{OutboxBuilder, QueueDeclaration};
+use super::metrics::Worker;
 use super::stats::StatsRegistry;
 use super::strategy::{LeasedStrategy, TransactionalStrategy, generate_worker_id};
 use super::types::LeaseConfig;
@@ -18,8 +19,8 @@ use super::types::{Partitions, WorkerTuning};
 use super::workers::processor::{PartitionProcessor, ProcessorReport};
 use crate::Db;
 use toolkit_taskward::{
-    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, PanicPolicy, TracingListener,
-    WorkerBuilder,
+    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, ErrorPolicy, PanicPolicy,
+    TracingListener, WorkerBuilder,
 };
 
 /// All runtime context needed to spawn a processor worker.
@@ -67,15 +68,8 @@ fn build_processor_worker<S: super::strategy::ProcessingStrategy + 'static>(
     let mut builder = WorkerBuilder::<ProcessorReport>::new(&name, ctx.cancel.clone())
         .stop_grace(ctx.tuning.stop_grace.saturating_add(wind_down))
         .pacing(&ctx.tuning)
-        // The poker and publish wakes matter only while Idle. A handler
-        // Retry sleeps for its backoff, and neither may cut that short: a
-        // poker tick would retry a failing handler at the idle rate, and a
-        // new message on the partition queues behind the failing head, so
-        // waking for it just retries the head early. Ticks and publishes
-        // that land during the backoff are kept as permits and wake the
-        // next Idle at once.
-        .idle_notifier(poker_notify)
-        .idle_notifier(Arc::clone(&ctx.partition_notify))
+        .notifier(poker_notify)
+        .notifier(Arc::clone(&ctx.partition_notify))
         .notifier(Arc::clone(&ctx.start_notify))
         .bulkhead(Bulkhead::new(
             &name,
@@ -85,7 +79,9 @@ fn build_processor_worker<S: super::strategy::ProcessingStrategy + 'static>(
             },
         ))
         .listener(TracingListener)
-        .on_panic(PanicPolicy::CatchAndRetry);
+        .on_panic(PanicPolicy::CatchAndRetry)
+        .on_error(ErrorPolicy::Retry);
+    builder = ctx.outbox.metrics().listen(builder, Worker::Processor);
 
     builder = super::manager::register_stats(
         builder,

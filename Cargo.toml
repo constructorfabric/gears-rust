@@ -56,6 +56,7 @@ members = [
     "tools/gts-analyze",
     "tools/xtask",
     "libs/toolkit",
+    "libs/toolkit-macro-model",
     "libs/toolkit-macros",
     "libs/toolkit-macros-tests",
     "libs/test-containers",
@@ -391,6 +392,8 @@ toolkit-gts = { package = "cf-gears-toolkit-gts", version = "0.3.2", path = "lib
 toolkit-sea-orm-pgq = { package = "cf-gears-toolkit-sea-orm-pgq", version = "0.2.0", path = "libs/toolkit-sea-orm-pgq" }
 toolkit-gts-macros = { package = "cf-gears-toolkit-gts-macros", version = "0.3.1", path = "libs/toolkit-gts-macros" }
 toolkit-macros = { package = "cf-gears-toolkit-macros", version = "0.8.0", path = "libs/toolkit-macros" }
+# Typed models of the ToolKit attributes, shared by both macro crates and source tools (ADR toolkit/0006).
+toolkit-macro-model = { package = "cf-gears-toolkit-macro-model", version = "0.1.0", path = "libs/toolkit-macro-model" }
 toolkit-node-info = { package = "cf-gears-toolkit-node-info", version = "0.7.0", path = "libs/toolkit-node-info" }
 toolkit-odata = { package = "cf-gears-toolkit-odata", version = "0.10.7", path = "libs/toolkit-odata" }
 toolkit-odata-macros = { package = "cf-gears-toolkit-odata-macros", version = "0.7.1", path = "libs/toolkit-odata-macros" }
@@ -512,8 +515,8 @@ bss-money = { package = "cf-gears-bss-money", version = "0.2.1", path = "gears/b
 aws-lc-rs = "1.17"
 
 # settings-service
-settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.2.8", path = "gears/settings-service/settings-service-sdk" }
-settings-service = { package = "cf-gears-settings-service", version = "0.4.7", path = "gears/settings-service/settings-service" }
+settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.3.0", path = "gears/settings-service/settings-service-sdk" }
+settings-service = { package = "cf-gears-settings-service", version = "0.4.9", path = "gears/settings-service/settings-service" }
 
 # credstore
 credstore-sdk = { package = "cf-gears-credstore-sdk", version = "0.2.28", path = "gears/credstore/credstore-sdk" }
@@ -536,6 +539,7 @@ grpc_hub = { package = "cf-gears-grpc-hub", version = "0.5.6", path = "gears/sys
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
+serde_path_to_error = "0.1.20"
 serde_ignored = "0.1"
 # `toolkit-contract-protogen`'s major; pricing's golden runner inherits it.
 toml = "0.8"
@@ -557,6 +561,9 @@ thiserror = "2.0"
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
+# Client-role WebSocket codec of the OAGW SDK. The same version axum's `ws`
+# feature already links; `handshake` derives and checks `Sec-WebSocket-Accept`.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 # Default features include the `rand`-backed `strategy::jitter` helper used by
 # the gRPC retry schedules.
 tokio-retry = "0.3"
@@ -939,7 +946,7 @@ encoding_rs = "0.8"
 # PDF text through libpdfium, which file-parser's build.rs downloads (pinned build,
 # SHA-256 verified) and embeds. The `pdfium_NNNN` feature must be the highest one not
 # above that build: default features select a newer API and fail to bind.
-pdfium-render = { version = "=0.9.5", default-features = false, features = ["pdfium_7881", "thread_safe"] }
+pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_7881", "thread_safe"] }
 # Build-time only: unpacking the pdfium archive in file-parser's build.rs.
 tar = { version = "0.4", default-features = false }
 # Content-based file type detection (ONNX model, embedded weights). Used
