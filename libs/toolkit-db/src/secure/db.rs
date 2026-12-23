@@ -493,9 +493,29 @@ impl Db {
         self.begin_tx_with_config(TxConfig::default()).await
     }
 
+    /// Begin a transaction that reads first and then always writes, at the database's default
+    /// isolation. On `SQLite` it begins `IMMEDIATE` whatever the database's `transaction_mode`,
+    /// so it waits for the write lock under `busy_timeout`; begun deferred, its first write
+    /// would be refused at once while another connection writes (see `tx_begin`).
+    ///
+    /// Only for short transactions that toolkit-db owns from begin to commit and that run no
+    /// caller's code: they hold the write lock from the start.
+    pub(crate) async fn begin_read_then_write_tx(
+        &self,
+    ) -> Result<DatabaseTransaction, sea_orm::DbErr> {
+        crate::tx_begin::begin(
+            self.handle.sea_internal_ref(),
+            None,
+            None,
+            crate::tx_begin::SqliteBeginMode::Immediate,
+        )
+        .await
+    }
+
     /// Begin a transaction with `config`'s isolation and access mode. On a `SQLite`
     /// database with `transaction_mode=immediate`, one that may write begins
-    /// `IMMEDIATE` (see `tx_begin`). The outbox workers begin theirs here too.
+    /// `IMMEDIATE` (see `tx_begin`). The outbox processors begin theirs here too; its
+    /// sequencer and vacuum use [`Self::begin_read_then_write_tx`].
     pub(crate) async fn begin_tx_with_config(
         &self,
         config: TxConfig,

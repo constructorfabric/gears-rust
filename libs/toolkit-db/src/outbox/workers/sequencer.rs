@@ -29,7 +29,7 @@ pub struct SequencerReport {
 /// Processes only dirty partitions (those with pending incoming rows).
 /// Each partition is processed in its own transaction.
 /// Uses `FOR UPDATE SKIP LOCKED` on Postgres/MySQL to allow concurrent
-/// sequencers without deadlocks.
+/// sequencers without deadlocks. On `SQLite` they queue for the write lock.
 pub struct Sequencer {
     config: SequencerConfig,
     outbox: Arc<Outbox>,
@@ -111,7 +111,10 @@ impl Sequencer {
                 break;
             }
 
-            let txn = self.db.begin_tx().await?;
+            // The claim reads and then deletes. The sequencers wake together, so a
+            // deferred begin on SQLite would have all but one of them refused, and
+            // each refused pass still costs its worker a whole paced turn.
+            let txn = self.db.begin_read_then_write_tx().await?;
 
             // Try to acquire row lock
             if let Some(lock_sql) = store.lock_partition() {
@@ -573,6 +576,81 @@ mod tests {
             .await
             .expect("the worker stops within BOUND")
             .expect("the worker task joins");
+    }
+
+    /// While another connection holds the write lock of a `SQLite` file, a pass waits for it
+    /// and then moves the partition, although the database has the default deferred
+    /// `transaction_mode`. A pass that read first was refused at once, and the refusal cost
+    /// the partition a cooldown and the worker a paced turn.
+    ///
+    /// The lock is held until the pass has had time to be refused, so a pass that does not
+    /// wait always fails here; one that waits passes however slow the machine is.
+    #[tokio::test]
+    async fn a_pass_waits_for_the_sqlite_write_lock_on_a_deferred_database() {
+        use crate::outbox::types::OutboxConfig;
+        use crate::outbox::{Outbox, Record};
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let dsn = format!(
+            "sqlite://{}?mode=rwc&journal_mode=WAL&busy_timeout=30000",
+            dir.path().join("outbox.sqlite3").display()
+        );
+        let db = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect");
+        crate::migration_runner::run_migrations_for_testing(
+            &db,
+            crate::outbox::outbox_migrations(),
+        )
+        .await
+        .expect("migrations");
+        let prioritizer = Arc::new(SharedPrioritizer::new());
+        let outbox = Arc::new(Outbox::new(OutboxConfig::default()));
+        assert!(outbox.prioritizer.set(Arc::clone(&prioritizer)).is_ok());
+        outbox
+            .register_queue(&db, "q", 1)
+            .await
+            .expect("register the queue");
+        let partition_id = outbox.all_partition_ids()[0];
+        outbox
+            .enqueue(
+                &db.conn().expect("a connection"),
+                Record::to("q", 0)
+                    .payload(b"waiting".to_vec(), "text/plain")
+                    .build()
+                    .expect("a complete record"),
+            )
+            .await
+            .expect("enqueue")
+            .fire();
+
+        let holder = db
+            .begin_read_then_write_tx()
+            .await
+            .expect("take the write lock");
+        let mut sequencer = Sequencer::new(
+            SequencerConfig::default(),
+            Arc::clone(&outbox),
+            db.clone(),
+            Arc::clone(&prioritizer),
+        );
+        let cancel = CancellationToken::new();
+        let pass = sequencer.execute(&cancel);
+        tokio::pin!(pass);
+        tokio::select! {
+            early = &mut pass => panic!("the pass did not wait for the write lock: {early:?}"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        holder.rollback().await.expect("release the write lock");
+
+        assert_eq!(
+            pass.await.expect("the pass"),
+            Directive::Proceed(SequencerReport {
+                partition_id,
+                rows_claimed: 1,
+            }),
+        );
     }
 
     /// An error on a second partition does not hand the worker that

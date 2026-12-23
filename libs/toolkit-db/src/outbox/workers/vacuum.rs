@@ -341,7 +341,9 @@ impl VacuumTask {
         processed_seq: i64,
         batch_limit: i64,
     ) -> Result<Chunk, OutboxError> {
-        let txn = db.begin_tx().await?;
+        // Reads and then deletes: on SQLite it must queue for the write lock,
+        // or it is refused whenever another worker writes.
+        let txn = db.begin_read_then_write_tx().await?;
 
         let limit = batch_limit;
 
@@ -440,5 +442,67 @@ mod tests {
             custom_tuning.batch_size as usize, 500,
             "VacuumTask should use the configured batch_size (500)",
         );
+    }
+
+    /// While another connection holds the write lock of a `SQLite` file, a cleanup chunk waits
+    /// for it and then deletes, although the database has the default deferred
+    /// `transaction_mode`. A chunk that read first was refused at once, and its partition kept
+    /// its processed messages until a later sweep.
+    ///
+    /// The lock is held until the chunk has had time to be refused, so a chunk that does not
+    /// wait always fails here; one that waits passes however slow the machine is.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_chunk_waits_for_the_sqlite_write_lock_on_a_deferred_database() {
+        use crate::outbox::Outbox;
+        use crate::outbox::types::OutboxConfig;
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let dsn = format!(
+            "sqlite://{}?mode=rwc&journal_mode=WAL&busy_timeout=30000",
+            dir.path().join("outbox.sqlite3").display()
+        );
+        let db = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect");
+        crate::migration_runner::run_migrations_for_testing(
+            &db,
+            crate::outbox::outbox_migrations(),
+        )
+        .await
+        .expect("migrations");
+        let outbox = Outbox::new(OutboxConfig::default());
+        outbox
+            .register_queue(&db, "q", 1)
+            .await
+            .expect("register the queue");
+        let partition_id = outbox.all_partition_ids()[0];
+        db.sea_internal()
+            .execute_unprepared(&format!(
+                "INSERT INTO toolkit_outbox_body (id, payload, payload_type) VALUES (1, x'00', 't'); \
+                 INSERT INTO toolkit_outbox_outgoing (partition_id, body_id, seq) \
+                 VALUES ({partition_id}, 1, 1)"
+            ))
+            .await
+            .expect("a processed message");
+
+        let holder = db
+            .begin_read_then_write_tx()
+            .await
+            .expect("take the write lock");
+        let store = OutboxStore::new(outbox.statements());
+        let chunk =
+            VacuumTask::delete_chunk(&db, &store, store.vacuum_cleanup(), partition_id, 1, 10);
+        tokio::pin!(chunk);
+        tokio::select! {
+            early = &mut chunk => panic!(
+                "the chunk did not wait for the write lock: {:?}",
+                early.map(|chunk| chunk.deleted)
+            ),
+            () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+        holder.rollback().await.expect("release the write lock");
+
+        assert_eq!(chunk.await.expect("the chunk").deleted, 1);
     }
 }

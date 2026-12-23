@@ -42,6 +42,9 @@
 //! would queue it behind writers it does not conflict with. Nested
 //! transactions are savepoints, where `SeaORM` ignores the mode.
 //!
+//! The outbox sequencer and vacuum ask for [`SqliteBeginMode::Immediate`] on every database:
+//! their transactions always write after a read, are short, and run no caller's code.
+//!
 //! The default stays deferred: with immediate transactions only one that may
 //! write is open at a time, so code that holds one open while another
 //! connection writes (to interleave two transactions on purpose) waits until
@@ -63,7 +66,8 @@ pub enum SqliteBeginMode {
     /// A plain `BEGIN`, which `SQLite` starts deferred.
     Deferred,
     /// `BEGIN IMMEDIATE` for a transaction that may write; a read-only one stays deferred. A
-    /// database configured with `transaction_mode=immediate` asks for this.
+    /// database configured with `transaction_mode=immediate` asks for this, and so do the
+    /// outbox sequencer and vacuum on every database.
     Immediate,
 }
 
