@@ -48,14 +48,23 @@ pub struct HttpSpecFetcher {
 impl HttpSpecFetcher {
     /// Build a fetcher with a dedicated client: a short per-request timeout and
     /// a 1 MiB body cap (the `OpenAPI` document bound) and no retries — a failed
-    /// fetch is simply retried on the next directory poll.
+    /// fetch is simply retried on the next directory poll. With the process
+    /// TLS settings, the client uses the process client bundle and the
+    /// transport rules of `tls.between_processes` (ADR-0013): the instances are
+    /// other processes.
     ///
     /// # Errors
     /// Returns an error if the underlying HTTP client cannot be built.
-    pub fn new() -> anyhow::Result<Self> {
-        let client =
-            toolkit_http::HttpClientBuilder::with_config(toolkit_http::HttpClientConfig::minimal())
-                .build()?;
+    pub fn new(
+        client_tls: Option<&toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> anyhow::Result<Self> {
+        let builder =
+            toolkit_http::HttpClientBuilder::with_config(toolkit_http::HttpClientConfig::minimal());
+        let client = match client_tls {
+            Some(tls) => tls.configure_http_client(builder),
+            None => builder,
+        }
+        .build()?;
         Ok(Self { client })
     }
 }
@@ -829,7 +838,7 @@ mod tests {
     async fn http_spec_fetcher_handles_base_uri_and_rejects_error_status() {
         let router = Router::new().route("/.well-known/openapi.json", get(openapi_document));
         let (base_uri, server) = start_http_server(router).await;
-        let fetcher = HttpSpecFetcher::new().unwrap();
+        let fetcher = HttpSpecFetcher::new(None).unwrap();
         let expected = Bytes::from(r#"{"openapi":"3.1.0"}"#);
 
         assert_eq!(fetcher.fetch(&base_uri).await.unwrap(), expected);
@@ -845,11 +854,33 @@ mod tests {
         server.abort();
     }
 
+    /// Under `tls.between_processes: native` the fetcher reaches an instance
+    /// in plaintext only at a loopback IP literal; `localhost` by name is
+    /// refused before anything is sent (ADR-0013 "Exemptions").
+    #[tokio::test]
+    async fn http_spec_fetcher_follows_the_native_transport_rules() {
+        let router = Router::new().route("/.well-known/openapi.json", get(openapi_document));
+        let (base_uri, server) = start_http_server(router).await;
+        let native = toolkit_contract::runtime::tls::ClientTlsContext::new(
+            toolkit_security::tls::BetweenProcesses::Native,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let fetcher = HttpSpecFetcher::new(Some(&native)).unwrap();
+        assert!(base_uri.starts_with("http://127.0.0.1:"), "{base_uri}");
+        assert!(fetcher.fetch(&base_uri).await.is_ok());
+        let by_name = base_uri.replace("127.0.0.1", "localhost");
+        let err = format!("{:#}", fetcher.fetch(&by_name).await.unwrap_err());
+        assert!(err.contains("loopback IP literal"), "{err}");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn http_spec_fetcher_times_out_while_reading_response_body() {
         let router = Router::new().route("/.well-known/openapi.json", get(slow_body));
         let (base_uri, server) = start_http_server(router).await;
-        let fetcher = HttpSpecFetcher::new().unwrap();
+        let fetcher = HttpSpecFetcher::new(None).unwrap();
 
         let result = tokio::time::timeout(
             SPEC_FETCH_TIMEOUT + Duration::from_secs(2),

@@ -406,6 +406,18 @@ impl HostRuntime {
         self
     }
 
+    /// Set the process's inter-process TLS settings (ADR-0013), applied to
+    /// every [`GearCtx`](crate::context::GearCtx) and every wired consumer
+    /// client.
+    #[must_use]
+    pub fn with_client_tls(
+        mut self,
+        tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> Self {
+        self.ctx_builder = self.ctx_builder.with_client_tls(tls);
+        self
+    }
+
     /// The system group (`system = true`) or the application group, in
     /// topological order.
     fn group(&self, system: bool) -> Vec<&GearEntry> {
@@ -905,7 +917,8 @@ impl HostRuntime {
             // This is the genuine remote inter-gear path (Profile 2/3); a
             // co-located local impl short-circuits before the credential is used.
             tuning = tuning
-                .with_internal_token_provider(self.ctx_builder.internal_token_provider().cloned());
+                .with_internal_token_provider(self.ctx_builder.internal_token_provider().cloned())
+                .with_client_tls(self.ctx_builder.client_tls().cloned());
 
             // ADR-0004 static-endpoint override: a configured `endpoint` (and,
             // for gRPC clients, `grpc_endpoint`) wires the dep directly,

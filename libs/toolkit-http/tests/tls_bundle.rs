@@ -1,0 +1,437 @@
+//! A client with a reloadable TLS bundle (ADR-0013) against real rustls
+//! servers: private CA trust, the client certificate for mTLS, reloads of
+//! trust and identity, and plaintext only to a loopback IP literal.
+
+#[cfg(test)]
+#[allow(dead_code, reason = "shared fixtures; this suite uses part of them")]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use super::common;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::SystemTime;
+
+    use common::{
+        get_text, install_crypto_provider, private_pki, spawn_tls_server, spawn_tls_server_with,
+    };
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls_pki_types::CertificateDer;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use toolkit_http::{HttpClient, HttpClientBuilder, HttpError, TransportSecurity};
+    use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec};
+
+    /// Bundle files in a temporary directory.
+    struct BundleFiles {
+        dir: tempfile::TempDir,
+    }
+
+    impl BundleFiles {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+
+        /// A trust-only bundle for `ca_pem`.
+        fn trust(&self, ca_pem: &str) -> TlsBundleSpec {
+            TlsBundleSpec::new(None, None, Some(self.write("ca.crt", ca_pem)))
+        }
+
+        /// A bundle with a client identity issued by its own CA, trusting
+        /// `ca_pem`. Returns the spec and the client CA (DER) a server checks.
+        fn with_identity(&self, ca_pem: &str) -> (TlsBundleSpec, CertificateDer<'static>) {
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let client_ca =
+                CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec!["worker".to_owned()])
+                .unwrap()
+                .signed_by(&key, &client_ca)
+                .unwrap();
+            let spec = TlsBundleSpec::new(
+                Some(self.write("tls.crt", &cert.pem())),
+                Some(self.write("tls.key", &key.serialize_pem())),
+                Some(self.write("ca.crt", ca_pem)),
+            );
+            (spec, client_ca.der().clone())
+        }
+    }
+
+    /// A client CA, and PEM certificate/key pairs it issues.
+    struct ClientCa {
+        issuer: CertifiedIssuer<'static, KeyPair>,
+    }
+
+    impl ClientCa {
+        fn new() -> Self {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            Self {
+                issuer: CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap(),
+            }
+        }
+
+        fn der(&self) -> CertificateDer<'static> {
+            self.issuer.der().clone()
+        }
+
+        /// Write a fresh client identity and `ca_pem` as the bundle's files.
+        fn write_bundle(&self, files: &BundleFiles, ca_pem: &str) -> TlsBundleSpec {
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec!["worker".to_owned()])
+                .unwrap()
+                .signed_by(&key, &self.issuer)
+                .unwrap();
+            TlsBundleSpec::new(
+                Some(files.write("tls.crt", &cert.pem())),
+                Some(files.write("tls.key", &key.serialize_pem())),
+                Some(files.write("ca.crt", ca_pem)),
+            )
+        }
+    }
+
+    fn reload(bundle: &TlsBundle) {
+        let outcome = bundle.reload_if_changed(SystemTime::now());
+        assert!(
+            matches!(outcome, ReloadOutcome::Reloaded { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    fn load(spec: TlsBundleSpec) -> Arc<TlsBundle> {
+        install_crypto_provider();
+        TlsBundle::load("internal", spec).unwrap()
+    }
+
+    fn client(bundle: &Arc<TlsBundle>) -> HttpClient {
+        HttpClientBuilder::new()
+            .retry(None)
+            .deny_insecure_http()
+            .tls_bundle(Arc::clone(bundle))
+            .build()
+            .unwrap()
+    }
+
+    /// The failure is the server certificate, not some other transport error.
+    fn is_unknown_issuer(err: &HttpError) -> bool {
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        while let Some(e) = source {
+            if let Some(rustls::Error::InvalidCertificate(cert_err)) =
+                e.downcast_ref::<rustls::Error>()
+            {
+                return *cert_err == rustls::CertificateError::UnknownIssuer;
+            }
+            if let Some(io) = e.downcast_ref::<std::io::Error>()
+                && let Some(inner) = io.get_ref()
+            {
+                source = Some(inner as &(dyn std::error::Error + 'static));
+                continue;
+            }
+            source = e.source();
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn bundle_ca_is_trusted_and_a_foreign_ca_is_refused() {
+        let ours = private_pki("ours");
+        let foreign = private_pki("foreign");
+        let files = BundleFiles::new();
+        let bundle = load(files.trust(&ours.ca_pem));
+        let client = client(&bundle);
+
+        let ok = spawn_tls_server(&ours).await;
+        let body = get_text(&client, &format!("https://localhost:{}/", ok.port()))
+            .await
+            .unwrap();
+        assert_eq!(body, "tls-ok");
+
+        let other = spawn_tls_server(&foreign).await;
+        let err = get_text(&client, &format!("https://localhost:{}/", other.port()))
+            .await
+            .expect_err("a server from another CA must be refused");
+        assert!(is_unknown_issuer(&err), "{err:?}");
+    }
+
+    /// The bundle's `ca` replaces the `WebPKI` roots instead of adding to them: a
+    /// bundle trusting only CA-A refuses a server whose CA was added as an extra
+    /// root.
+    #[tokio::test]
+    async fn bundle_ca_replaces_the_other_roots() {
+        let ours = private_pki("ours");
+        let extra = private_pki("extra");
+        let files = BundleFiles::new();
+        let bundle = load(files.trust(&ours.ca_pem));
+        let client = HttpClientBuilder::new()
+            .retry(None)
+            .deny_insecure_http()
+            .add_root_certificates_pem(extra.ca_pem.as_bytes())
+            .unwrap()
+            .tls_bundle(Arc::clone(&bundle))
+            .build()
+            .unwrap();
+        let addr = spawn_tls_server(&extra).await;
+        let err = get_text(&client, &format!("https://localhost:{}/", addr.port()))
+            .await
+            .expect_err("extra roots are not used with a bundle ca");
+        assert!(is_unknown_issuer(&err), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn bundle_identity_is_presented_for_mtls() {
+        let server = private_pki("server");
+        let files = BundleFiles::new();
+        let (spec, client_ca) = files.with_identity(&server.ca_pem);
+        let bundle = load(spec);
+        let (addr, client_certs) =
+            spawn_tls_server_with(server.acceptor_with(Some(client_ca), Vec::new())).await;
+        let body = get_text(
+            &client(&bundle),
+            &format!("https://localhost:{}/", addr.port()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "tls-ok");
+        assert_eq!(client_certs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bundle_and_client_auth_together_are_refused() {
+        let server = private_pki("server");
+        let files = BundleFiles::new();
+        let (spec, _) = files.with_identity(&server.ca_pem);
+        let bundle = load(spec);
+        let cert = files.write("other.crt", "x");
+        let err = HttpClientBuilder::new()
+            .tls_bundle(bundle)
+            .client_auth(toolkit_http::ClientAuthConfig::new(cert.clone(), cert))
+            .build()
+            .err()
+            .expect("ambiguous identity");
+        assert!(matches!(err, HttpError::Tls(_)), "{err:?}");
+    }
+
+    /// After the bundle moves from CA-A to CA-B, the same client refuses a CA-A
+    /// server on a new connection and reaches a CA-B server: the reload applies
+    /// without rebuilding the client.
+    #[tokio::test]
+    async fn reload_applies_to_new_connections() {
+        let pki_a = private_pki("a");
+        let pki_b = private_pki("b");
+        let files = BundleFiles::new();
+        let bundle = load(files.trust(&pki_a.ca_pem));
+        let client = client(&bundle);
+        let server_a = spawn_tls_server(&pki_a).await;
+        let server_b = spawn_tls_server(&pki_b).await;
+        let url_a = format!("https://localhost:{}/", server_a.port());
+        let url_b = format!("https://localhost:{}/", server_b.port());
+
+        assert_eq!(get_text(&client, &url_a).await.unwrap(), "tls-ok");
+        assert!(get_text(&client, &url_b).await.is_err());
+
+        files.trust(&pki_b.ca_pem);
+        assert!(matches!(
+            bundle.reload_if_changed(SystemTime::now()),
+            ReloadOutcome::Reloaded { generation: 2 }
+        ));
+
+        let err = get_text(&client, &url_a)
+            .await
+            .expect_err("CA-A is no longer trusted");
+        assert!(is_unknown_issuer(&err), "{err:?}");
+        assert_eq!(get_text(&client, &url_b).await.unwrap(), "tls-ok");
+    }
+
+    /// A failed reload keeps the client on the previous material.
+    #[tokio::test]
+    async fn failed_reload_keeps_the_client_working() {
+        let pki = private_pki("a");
+        let files = BundleFiles::new();
+        let bundle = load(files.trust(&pki.ca_pem));
+        let client = client(&bundle);
+        let url = format!("https://localhost:{}/", spawn_tls_server(&pki).await.port());
+        files.write("ca.crt", "-----BEGIN CERTIFICATE-----\nhalf");
+        assert!(matches!(
+            bundle.reload_if_changed(SystemTime::now()),
+            ReloadOutcome::Failed(_)
+        ));
+        assert_eq!(get_text(&client, &url).await.unwrap(), "tls-ok");
+        assert_eq!(bundle.reload_failures(), 1);
+    }
+
+    /// Trust and identity rotate against the same host: each new connection
+    /// after a reload uses the new `ca` and the new client certificate.
+    #[tokio::test]
+    async fn rotation_against_the_same_host() {
+        let server = private_pki("server");
+        let foreign = private_pki("foreign");
+        let trusted_clients = ClientCa::new();
+        let other_clients = ClientCa::new();
+        let (addr, client_certs) =
+            spawn_tls_server_with(server.acceptor_requiring(trusted_clients.der())).await;
+        let url = format!("https://localhost:{}/", addr.port());
+        let files = BundleFiles::new();
+
+        // Generation 1: a trusted identity, but the wrong CA for the server.
+        let bundle = load(trusted_clients.write_bundle(&files, &foreign.ca_pem));
+        let client = client(&bundle);
+        let err = get_text(&client, &url)
+            .await
+            .expect_err("server CA not trusted");
+        assert!(is_unknown_issuer(&err), "{err:?}");
+
+        // Generation 2: the server's CA. Same client, same host.
+        trusted_clients.write_bundle(&files, &server.ca_pem);
+        reload(&bundle);
+        assert_eq!(get_text(&client, &url).await.unwrap(), "tls-ok");
+        assert_eq!(client_certs.load(Ordering::SeqCst), 1);
+
+        // Generation 3: an identity the server does not trust.
+        other_clients.write_bundle(&files, &server.ca_pem);
+        reload(&bundle);
+        assert!(get_text(&client, &url).await.is_err());
+
+        // Generation 4: a fresh trusted identity again.
+        trusted_clients.write_bundle(&files, &server.ca_pem);
+        reload(&bundle);
+        assert_eq!(get_text(&client, &url).await.unwrap(), "tls-ok");
+        assert_eq!(client_certs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_requiring_a_client_certificate_refuses_a_client_without_one() {
+        let server = private_pki("server");
+        let files = BundleFiles::new();
+        let bundle = load(files.trust(&server.ca_pem));
+        let (addr, client_certs) =
+            spawn_tls_server_with(server.acceptor_requiring(ClientCa::new().der())).await;
+        let url = format!("https://localhost:{}/", addr.port());
+        assert!(get_text(&client(&bundle), &url).await.is_err());
+        assert_eq!(client_certs.load(Ordering::SeqCst), 0);
+    }
+
+    /// A plaintext server on 127.0.0.1 that redirects to `location`.
+    async fn spawn_redirecting_server(location: String) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let location = location.clone();
+                tokio::spawn(async move {
+                    if common::read_head(&mut tcp).await.is_some() {
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: \
+                             0\r\nconnection: close\r\n\r\n"
+                        );
+                        drop(tcp.write_all(response.as_bytes()).await);
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// The loopback exemption covers the dialled address of every hop: a
+    /// redirect from a loopback literal to a plaintext host name is refused,
+    /// and the target receives nothing.
+    #[tokio::test]
+    async fn a_redirect_from_loopback_to_a_plaintext_host_name_is_refused() {
+        install_crypto_provider();
+        let target = spawn_plain_server().await;
+        let start = spawn_redirecting_server(format!("http://localhost:{}/", target.port())).await;
+        let client = HttpClientBuilder::new()
+            .retry(None)
+            .transport(TransportSecurity::TlsOnlyExceptLoopback)
+            .redirect(toolkit_http::RedirectConfig::for_testing())
+            .build()
+            .unwrap();
+        let err = get_text(&client, &format!("http://127.0.0.1:{}/", start.port()))
+            .await
+            .expect_err("the redirect target is a plaintext host name");
+        let text = format!("{err:?} {err}");
+        assert!(text.contains("loopback IP literal"), "{text}");
+    }
+
+    /// A plaintext server answering `200 plain-ok`.
+    async fn spawn_plain_server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if common::read_head(&mut tcp).await.is_some() {
+                        drop(
+                            tcp.write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nplain-ok",
+                            )
+                            .await,
+                        );
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// `TlsOnlyExceptLoopback` (the client side of `native`): plaintext to a
+    /// loopback IP literal works; `localhost` by name and any other host are
+    /// refused before anything is sent.
+    #[tokio::test]
+    async fn plaintext_only_to_a_loopback_ip_literal() {
+        install_crypto_provider();
+        let addr = spawn_plain_server().await;
+        let client = HttpClientBuilder::new()
+            .retry(None)
+            .transport(TransportSecurity::TlsOnlyExceptLoopback)
+            .build()
+            .unwrap();
+        let body = get_text(&client, &format!("http://127.0.0.1:{}/", addr.port()))
+            .await
+            .unwrap();
+        assert_eq!(body, "plain-ok");
+
+        for url in [
+            format!("http://localhost:{}/", addr.port()),
+            "http://orders.gears.svc:8080/".to_owned(),
+        ] {
+            let err = get_text(&client, &url).await.expect_err(&url);
+            assert!(
+                matches!(err, HttpError::InvalidScheme { .. }),
+                "{url}: {err:?}"
+            );
+        }
+
+        // A strict client refuses the loopback literal too.
+        let strict = HttpClientBuilder::new()
+            .retry(None)
+            .deny_insecure_http()
+            .build()
+            .unwrap();
+        let err = get_text(&strict, &format!("http://127.0.0.1:{}/", addr.port()))
+            .await
+            .expect_err("TlsOnly has no exemption");
+        assert!(matches!(err, HttpError::InvalidScheme { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn allows_plaintext_to_matrix() {
+        let t = TransportSecurity::TlsOnlyExceptLoopback;
+        assert!(t.allows_plaintext_to("127.0.0.1"));
+        assert!(t.allows_plaintext_to("[::1]"));
+        assert!(!t.allows_plaintext_to("localhost"));
+        assert!(!t.allows_plaintext_to("orders"));
+        assert!(!TransportSecurity::TlsOnly.allows_plaintext_to("127.0.0.1"));
+        assert!(TransportSecurity::AllowInsecureHttp.allows_plaintext_to("orders"));
+    }
+}

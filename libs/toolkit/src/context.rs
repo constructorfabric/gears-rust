@@ -26,6 +26,7 @@ pub struct GearCtx {
     client_hub: Arc<crate::client_hub::ClientHub>,
     cancellation_token: CancellationToken,
     internal_token_provider: Option<InternalTokenProvider>,
+    client_tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
     /// This gear's admitted GTS manifest; see [`GearCtx::gts_publication_manifest`].
     gts_publication_manifest: Option<Arc<crate::gts_publication::GtsManifest>>,
     /// Every gear's admitted manifest; see [`GearCtx::admitted_plugin_instance_ids`].
@@ -45,6 +46,7 @@ pub struct GearContextBuilder {
     client_hub: Arc<crate::client_hub::ClientHub>,
     root_token: CancellationToken,
     internal_token_provider: Option<InternalTokenProvider>,
+    client_tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
     /// Admitted manifests by gear, filled once the application group's
     /// publication is admitted and before any application `init`.
     gts_publication_manifests: GtsAdmittedManifests,
@@ -65,6 +67,7 @@ impl GearContextBuilder {
             client_hub,
             root_token,
             internal_token_provider: None,
+            client_tls: None,
             gts_publication_manifests: GtsAdmittedManifests::default(),
             #[cfg(feature = "db")]
             db_manager: None,
@@ -76,6 +79,23 @@ impl GearContextBuilder {
     pub fn with_internal_token_provider(mut self, provider: Option<InternalTokenProvider>) -> Self {
         self.internal_token_provider = provider;
         self
+    }
+
+    /// Set the process's inter-process TLS settings (ADR-0013) applied to
+    /// every built [`GearCtx`]. See [`GearCtx::client_tls`].
+    pub fn with_client_tls(
+        mut self,
+        tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> Self {
+        self.client_tls = tls;
+        self
+    }
+
+    /// The process's inter-process TLS settings, if any. Used by the runtime
+    /// proxy-wiring phase for directory-resolving clients.
+    #[must_use]
+    pub(crate) fn client_tls(&self) -> Option<&toolkit_contract::runtime::tls::ClientTlsContext> {
+        self.client_tls.as_ref()
     }
 
     /// The store the runtime fills with each gear's admitted manifest; every
@@ -119,6 +139,7 @@ impl GearContextBuilder {
             self.root_token.child_token(),
         )
         .with_internal_token_provider(self.internal_token_provider.clone())
+        .with_client_tls(self.client_tls.clone())
     }
 
     /// Build a gear-scoped context, resolving the `DbHandle` for the given
@@ -140,6 +161,7 @@ impl GearContextBuilder {
             self.root_token.child_token(),
         )
         .with_internal_token_provider(self.internal_token_provider.clone())
+        .with_client_tls(self.client_tls.clone())
         .with_gts_admitted(self.gts_publication_manifests.clone());
         let ctx = match self.gts_publication_manifests.get(gear_name) {
             Some(manifest) => ctx.with_gts_publication_manifest(manifest),
@@ -243,6 +265,7 @@ impl GearCtx {
             config_provider,
             cancellation_token,
             internal_token_provider: None,
+            client_tls: None,
             gts_publication_manifest: None,
             gts_admitted: GtsAdmittedManifests::default(),
             #[cfg(feature = "db")]
@@ -281,6 +304,30 @@ impl GearCtx {
     #[must_use]
     pub fn internal_token_provider(&self) -> Option<InternalTokenProvider> {
         self.internal_token_provider.clone()
+    }
+
+    /// Attach the process's inter-process TLS settings.
+    ///
+    /// **Wiring-only** (`#[doc(hidden)]`): set by [`GearContextBuilder::for_gear`].
+    #[doc(hidden)]
+    pub fn with_client_tls(
+        mut self,
+        tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> Self {
+        self.client_tls = tls;
+        self
+    }
+
+    /// The process's inter-process TLS settings (ADR-0013): the mode, the
+    /// named TLS bundles and the default client bundle.
+    ///
+    /// **Wiring-only** (`#[doc(hidden)]`): read by client wiring and by
+    /// process-level clients of system gears (the edge reverse proxy, the
+    /// `OpenAPI` spec fetcher). `None` outside a bootstrapped process.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn client_tls(&self) -> Option<toolkit_contract::runtime::tls::ClientTlsContext> {
+        self.client_tls.clone()
     }
 
     /// Attach the runtime's store of every gear's admitted manifest.
@@ -565,6 +612,7 @@ impl GearCtx {
             client_hub: self.client_hub.clone(),
             cancellation_token: self.cancellation_token.clone(),
             internal_token_provider: self.internal_token_provider.clone(),
+            client_tls: self.client_tls.clone(),
             gts_publication_manifest: self.gts_publication_manifest.clone(),
             gts_admitted: self.gts_admitted.clone(),
             #[cfg(feature = "db")]

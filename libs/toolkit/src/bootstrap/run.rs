@@ -54,6 +54,12 @@ pub async fn run_server(config: AppConfig) -> Result<()> {
         tracing::error!(error = %e, "Initialization failed");
         e
     })?;
+    // TLS bundles and the inter-process mode (ADR-0013): checked before any
+    // gear starts, so a bad bundle or a client breaking the mode stops start-up.
+    let process_tls = super::tls::load_process_tls(&config).map_err(|e| {
+        tracing::error!(error = format!("{e:#}"), "TLS settings rejected");
+        e
+    })?;
     tracing::info!("Initializing gears...");
 
     // Generate process-level instance ID once at startup.
@@ -68,6 +74,7 @@ pub async fn run_server(config: AppConfig) -> Result<()> {
     // Hook OS signals to the root token at the host level.
     // This replaces the use of ShutdownOptions::Signals inside the runtime.
     spawn_signal_handler(cancel.clone(), "server");
+    process_tls.spawn_reloaders(&cancel);
 
     // Build config provider and resolve database options
     let db_options = resolve_db_options(&config)?;
@@ -108,6 +115,7 @@ pub async fn run_server(config: AppConfig) -> Result<()> {
     )
     .with_oop(oop_options)
     .with_internal_token_provider(internal_token_provider)
+    .with_client_tls(Some(process_tls.client_context()))
     .with_init_deadline(init_deadline)
     .with_shutdown_deadline(shutdown_deadline);
 
@@ -255,6 +263,15 @@ async fn publish_gts(
     // Match startup validation without running gear lifecycle hooks.
     let registry = crate::registry::GearRegistry::discover_and_build()?;
     validate_deployment_configuration(&registry, config)?;
+    let process_tls = super::tls::load_process_tls(config)?;
+    process_tls.check_clients(
+        config,
+        registry
+            .gears()
+            .iter()
+            .map(crate::registry::GearEntry::name),
+    )?;
+    process_tls.spawn_reloaders(cancel);
     let internal_auth = platform_credential(config)?;
     let provider = toolkit_contract::runtime::platform_credential::build_internal_token_provider(
         internal_auth,
@@ -262,7 +279,8 @@ async fn publish_gts(
     )
     .await?;
     let tuning = toolkit_contract::wiring::ClientTuning::default()
-        .with_internal_token_provider(Some(provider));
+        .with_internal_token_provider(Some(provider))
+        .with_client_tls(Some(process_tls.client_context()));
     let descriptors = crate::gts_publication::linked_descriptors();
     tracing::info!(
         publishers = descriptors.len(),

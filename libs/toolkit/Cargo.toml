@@ -82,6 +82,8 @@ bootstrap = [
     # Builds that credential from `internal_auth` config (host, OoP, publish-gts).
     "toolkit-contract/platform-credential",
     "dep:secrecy",
+    # Polling reload of the process TLS bundles (ADR-0013).
+    "toolkit-security/tls-reload",
 ]
 
 [dependencies]
@@ -179,6 +181,8 @@ tonic = { workspace = true, optional = true }
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
+# A CA and leaf certificates for the TLS bundle tests of `bootstrap::tls`.
+rcgen = { workspace = true }
 # A platform credential in the deployment publication tests.
 secrecy = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

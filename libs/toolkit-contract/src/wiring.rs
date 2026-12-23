@@ -51,6 +51,13 @@ pub struct ClientTuning {
     #[serde(default)]
     pub require_tls: Option<bool>,
 
+    /// TLS settings of this client (ADR-0013): `tls.bundle` names the bundle
+    /// in the process's `tls.bundles` used instead of `tls.client.bundle`.
+    /// REST only for now; a gRPC client accepts the key but does not apply it
+    /// (a warning is logged when such a client is wired).
+    #[serde(default)]
+    pub tls: Option<ClientTlsSettings>,
+
     /// Circuit breaker for each endpoint this client calls. Missing keeps the
     /// defaults (on: opens when at least half of at least 10 calls in 30s
     /// failed at the transport level, open for 10s, then one probe);
@@ -97,6 +104,22 @@ pub struct ClientTuning {
     #[cfg(feature = "runtime-client")]
     #[serde(skip)]
     pub internal_token_provider: Option<crate::runtime::config::InternalTokenProvider>,
+
+    /// The process's inter-process TLS settings (mode, bundles, default
+    /// bundle). Injected by the runtime like `internal_token_provider`, never
+    /// from config. Without it a client gets no bundle, and naming one in
+    /// `tls.bundle` makes building the client fail.
+    #[cfg(feature = "runtime-client")]
+    #[serde(skip)]
+    pub client_tls: Option<crate::runtime::tls::ClientTlsContext>,
+}
+
+/// `clients.*.tls`: the TLS settings of one client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientTlsSettings {
+    /// Name of a bundle in the process's `tls.bundles`.
+    pub bundle: Option<String>,
 }
 
 impl ClientTuning {
@@ -109,6 +132,7 @@ impl ClientTuning {
         "stream_reconnect",
         "sse_reconnect",
         "require_tls",
+        "tls",
         "circuit_breaker",
         "pool_max_idle_per_host",
         "pool_idle_timeout",
@@ -119,8 +143,9 @@ impl ClientTuning {
     ///
     /// Used to warn when a gRPC client is wired: it reads the endpoint,
     /// `timeout`, `retry`, `require_tls` and `circuit_breaker`. The pool and
-    /// concurrency knobs are REST-only, and gRPC streams do not reconnect yet,
-    /// so `stream_reconnect` (or `sse_reconnect`) is not applied either.
+    /// concurrency knobs are REST-only, gRPC streams do not reconnect yet, so
+    /// `stream_reconnect` (or `sse_reconnect`) is not applied either, and gRPC
+    /// TLS (ADR-0013, a later step) is not there yet, so neither is `tls`.
     /// Returns their names (empty when none are set).
     #[must_use]
     pub fn grpc_ignored_knobs(&self) -> Vec<&'static str> {
@@ -136,6 +161,9 @@ impl ClientTuning {
         }
         if self.max_concurrent_requests.is_some() {
             set.push("max_concurrent_requests");
+        }
+        if self.tls.is_some() {
+            set.push("tls");
         }
         set
     }
@@ -278,10 +306,68 @@ impl ClientTuning {
     /// `require_tls` with the default applied: an unset value is `false`, or
     /// `true` when `toolkit-http/fips` is on. Use this instead of reading the
     /// `Option` directly; [`Self::apply_to`] resolves it the same way.
+    ///
+    /// With the process TLS settings attached, the mode decides
+    /// ([`ClientTlsContext::requirement`](crate::runtime::tls::ClientTlsContext::requirement)):
+    /// always `true` under `native`, `false` when unset under `mesh`.
     #[must_use]
     pub fn effective_require_tls(&self) -> bool {
-        self.require_tls
-            .unwrap_or_else(crate::runtime::config::default_require_tls)
+        !matches!(
+            self.tls_requirement(),
+            crate::runtime::tls::TlsRequirement::Optional
+        )
+    }
+
+    /// Whether plaintext to a local endpoint stays allowed although TLS is
+    /// required (`native` mode with `require_tls` unset, outside FIPS builds).
+    #[must_use]
+    pub fn allows_local_plaintext(&self) -> bool {
+        self.tls_requirement() == crate::runtime::tls::TlsRequirement::RequiredExceptLocal
+    }
+
+    fn tls_requirement(&self) -> crate::runtime::tls::TlsRequirement {
+        use crate::runtime::tls::TlsRequirement;
+        match &self.client_tls {
+            Some(tls) => tls.requirement(self.require_tls),
+            None if self
+                .require_tls
+                .unwrap_or_else(crate::runtime::config::default_require_tls) =>
+            {
+                TlsRequirement::Required
+            }
+            None => TlsRequirement::Optional,
+        }
+    }
+
+    /// The name of the bundle this client asks for in `tls.bundle`.
+    #[must_use]
+    pub fn tls_bundle_name(&self) -> Option<&str> {
+        self.tls.as_ref().and_then(|t| t.bundle.as_deref())
+    }
+
+    /// Attach the process TLS settings. See [`Self::client_tls`].
+    #[must_use]
+    pub fn with_client_tls(mut self, tls: Option<crate::runtime::tls::ClientTlsContext>) -> Self {
+        self.client_tls = tls;
+        self
+    }
+
+    /// Check the TLS settings against the attached process settings: the
+    /// bundle exists and, under `native`, has a `ca` and `require_tls` is not
+    /// `false`. Without process settings, naming a bundle is an error.
+    ///
+    /// # Errors
+    /// The message says which rule failed.
+    pub fn check_tls(&self) -> Result<(), String> {
+        match &self.client_tls {
+            Some(tls) => tls.check_client(self.tls_bundle_name(), self.require_tls),
+            None => match self.tls_bundle_name() {
+                Some(name) => Err(format!(
+                    "TLS bundle `{name}` is named but no process TLS settings are available"
+                )),
+                None => Ok(()),
+            },
+        }
     }
 
     /// Apply tuning overrides onto a fresh [`ClientConfig`] built from `endpoint`.
@@ -313,9 +399,21 @@ impl ClientTuning {
                 max_total_reopens: base.max_total_reopens,
             });
         }
-        if let Some(require_tls) = self.require_tls {
-            cfg = cfg.with_require_tls(require_tls);
-        }
+        cfg = cfg
+            .with_resolved_require_tls(self.effective_require_tls(), self.require_tls)
+            .with_local_plaintext(self.allows_local_plaintext());
+        let bundle = match &self.client_tls {
+            Some(tls) => tls.resolve(self.tls_bundle_name()),
+            None => self.tls_bundle_name().map_or(Ok(None), |name| {
+                Err(format!(
+                    "TLS bundle `{name}` is named but no process TLS settings are available"
+                ))
+            }),
+        };
+        cfg = match bundle {
+            Ok(bundle) => cfg.with_tls_bundle(bundle),
+            Err(error) => cfg.with_tls_error(error),
+        };
         if let Some(max) = self.pool_max_idle_per_host {
             cfg = cfg.with_pool_max_idle_per_host(max);
         }

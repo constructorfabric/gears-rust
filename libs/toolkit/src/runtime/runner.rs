@@ -160,6 +160,10 @@ pub struct RunOptions {
     /// on platform-plane (`PlatformSecurityContext`) methods. `None` (Profile 1
     /// / in-process, or no credential configured) attaches nothing.
     pub internal_token_provider: Option<toolkit_contract::runtime::config::InternalTokenProvider>,
+    /// The process's inter-process TLS settings (ADR-0013), threaded into
+    /// every [`GearCtx`] and every wired client. `None` gives clients no
+    /// bundle and the build's TLS default.
+    pub client_tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
 }
 
 impl RunOptions {
@@ -184,6 +188,7 @@ impl RunOptions {
             shutdown_deadline: None,
             init_deadline: None,
             internal_token_provider: None,
+            client_tls: None,
         }
     }
 
@@ -222,6 +227,16 @@ impl RunOptions {
         provider: Option<toolkit_contract::runtime::config::InternalTokenProvider>,
     ) -> Self {
         self.internal_token_provider = provider;
+        self
+    }
+
+    /// Set the process's inter-process TLS settings (see the field).
+    #[must_use]
+    pub fn with_client_tls(
+        mut self,
+        tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> Self {
+        self.client_tls = tls;
         self
     }
 }
@@ -275,6 +290,20 @@ fn build_host_runtime(opts: RunOptions) -> anyhow::Result<HostRuntime> {
     // 3. Discover gears.
     let registry = GearRegistry::discover_and_build()?;
 
+    // The clients of the linked gears against the process TLS settings
+    // (ADR-0013), before any gear starts or any client is wired.
+    if let Some(tls) = &opts.client_tls {
+        crate::clients_config::check_client_tls(
+            opts.gears_cfg.as_ref(),
+            registry
+                .gears()
+                .iter()
+                .map(crate::registry::GearEntry::name),
+            tls,
+        )
+        .map_err(|e| anyhow::anyhow!("TLS settings of gear clients: {e:#}"))?;
+    }
+
     // 4. Build shared `ClientHub` and inject pre-registered clients.
     let hub = Arc::new(ClientHub::default());
     for registration in opts.clients {
@@ -298,6 +327,7 @@ fn build_host_runtime(opts: RunOptions) -> anyhow::Result<HostRuntime> {
         host = host.with_init_deadline(deadline);
     }
     host = host.with_internal_token_provider(opts.internal_token_provider);
+    host = host.with_client_tls(opts.client_tls);
 
     Ok(host)
 }

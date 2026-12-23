@@ -32,6 +32,7 @@ runtime-client = [
     "dep:async-stream",
     "dep:secrecy",
     "dep:toolkit-resilience",
+    "dep:toolkit-security",
     "dep:tower",
 ]
 # Client-side REST. In the SDK crate the `rest_contract` codegen puts both the
@@ -164,3 +165,6 @@ tracing-subscriber.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
+# runtime::tls tests: a CA for the TLS bundles of the process TLS settings.
+rcgen = { workspace = true }
+tempfile = { workspace = true }

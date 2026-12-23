@@ -86,6 +86,32 @@ impl Pki {
         config.alpn_protocols = alpn;
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
+
+    /// Server side for `localhost` that requires a client certificate issued
+    /// by `client_ca`: a client without one fails the handshake.
+    #[allow(dead_code, reason = "used by the tls_bundle suite only")]
+    pub fn acceptor_requiring(
+        &self,
+        client_ca: CertificateDer<'static>,
+    ) -> tokio_rustls::TlsAcceptor {
+        install_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(client_ca).unwrap();
+        let provider = Arc::new(toolkit_security::tls::configured_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("server TLS versions")
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![self.leaf.clone()], self.leaf_key.clone_key())
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
 }
 
 /// TLS server for `localhost` that answers every request with `200 tls-ok`.
