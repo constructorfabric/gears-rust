@@ -343,8 +343,8 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
   The listener-side mode checks (TLS present under `native` and absent under `mesh` on a listener not bound to
   loopback; under `native` an `https` advertised URI unless it is a loopback IP literal, and an explicit advertised
   host that matches a SAN of the leaf for a non-loopback bind) are implemented in
-  `libs/toolkit/src/bootstrap/tls.rs`; start-up refuses `native` and `mesh` until the remaining checks exist
-  (TLS-2b, TLS-3 of #6470).
+  `libs/toolkit/src/bootstrap/tls.rs`; the same checks apply to Flight Control's internal listener (§ Flight
+  Control Composition). Start-up refuses `native` and `mesh` until the gRPC checks exist (TLS-3 of #6470).
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
   gear returns **one composite healthcheck** from its REST capability:
@@ -2099,9 +2099,40 @@ Flight Control itself.** OoP gears register with Flight Control's directory and 
 |-----------|------|-------|-------|
 | service-discovery (DirectoryService) | Service registration + discovery | In-memory, lease-based read model with optional shared storage (ADR-0011). Each record carries a lease and reported state. The directory derives visibility at read time and hides the record at the confirmed lease deadline plus grace. Cleanup follows separately. `lease.ttl` and `lease.grace` default to 30 s. | Serves gRPC via grpc-hub; its REST surface (co-hosted on api-gateway) enables k8s-native discovery. **One per installation** — see below. |
 | grpc-hub | gRPC transport for the directory + platform-plane RPCs | Stateless. | Hosts the DirectoryService gRPC endpoint. |
-| api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) on one HTTP server | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. |
+| api-gateway | Edge + REST host: reverse-proxies exposed OoP routes and co-hosts the other control-plane gears' REST routes (directory, types-registry) | No DB; in-memory route table populated from directory registrations. | Built-in edge in Profile 2 and Profile 3 Mode A; in Mode B an external gateway (Kong/Tyk) replaces the edge. Two listeners, see below. |
 | types-registry | GTS catalogue | Database-backed admission and reads; the legacy in-memory catalogue remains during migration. | System startup prepares registry seeds; application GTS publication waits for admission before application `init`. Legacy finalization runs after application `init`. |
 | authn-resolver (optional) | Edge bearer validation | In-memory plugin caches | A linked resolver serves the gateway locally and can serve workers remotely. Without a linked resolver, the gateway discovers a dedicated resolver through the directory. |
+
+##### Edge and internal listeners
+
+api-gateway serves the edge listener (`bind_addr`) and, when `internal_bind_addr` is set, an internal listener for the
+routes other processes call (cpt-cf-adr-encryption-between-processes, "Flight Control internal listener"):
+
+- **Classification.** A route is internal when its operation is not exposed (`OperationSpec::is_internal`): every
+  platform-plane route and every route without `.exposed()`, which covers the types-registry routes, GTS publication,
+  `/service-discovery/v1/gears` and the REST projection of a co-hosted authz-resolver. Gateway routes (`/docs`, `/openapi.json`, the health probes),
+  exposed routes and the reverse-proxy fallback are edge routes.
+- **One router, two surfaces.** Both listeners serve the router built once with one middleware stack; a gate inside
+  the access log and metrics layers, and outside CORS, limits and auth, answers 404 for a route the listener does not
+  serve, keyed on the matched route template. The auth layers of a route are therefore the same on both listeners.
+  A listener that refuses routes answers a path that matches no route through the same gate, so a refused route and
+  an unknown path look the same. Known gap: on the edge with the reverse proxy, unknown paths go through
+  authentication to the proxy, so any caller tells them from refused routes by status (no credentials) or by the
+  problem detail (with credentials).
+  `trusted_proxy_hops` is the edge's: on the internal listener the client address is the peer address.
+- **Edge.** Serves every route by default (`internal_routes_on_edge: true`), so workers with a static endpoint keep
+  working during the rollout. The secure installation profile sets `internal_routes_on_edge: false`; the edge then
+  answers 404 for internal routes. The edge listener, its TLS and its `/healthz`/`/readyz` probes stay outside
+  ADR-0013 (ADR-0007).
+- **Internal listener.** Plaintext, or TLS from `internal_tls` (the shape of `oop_http.tls`) on the same TLS listener
+  as `oop_http`, with the handshake audit event labelled `api_gateway_internal`. It is bound with the edge at the
+  start of start-up and serves the system routes from the system-routes stage, so workers reach types-registry during
+  GTS publication; until a route is attached it answers the retryable `503` starting response, as the edge does.
+- **Directory.** The REST providers linked into Flight Control are advertised at `internal_advertise_uri` (or the URI
+  derived from the bound address, `https` with TLS) instead of the edge's `advertise_uri`. An unspecified
+  `internal_bind_addr` without `internal_advertise_uri` is a start-up error.
+- **Checks.** `internal_advertise_uri` follows the `oop_http.advertise_uri` rules, and the listener-side `native` and
+  `mesh` checks apply; under `native` a process that runs api-gateway without its internal listener is refused.
 
 ##### One directory per installation
 

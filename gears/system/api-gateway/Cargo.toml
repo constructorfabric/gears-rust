@@ -19,7 +19,9 @@ name = "api_gateway"
 workspace = true
 
 [dependencies]
-toolkit = { workspace = true }
+# `bootstrap`: the TLS listener and the listener-side checks of the internal
+# listener (ADR-0013).
+toolkit = { workspace = true, features = ["bootstrap"] }
 toolkit-http = { workspace = true }
 toolkit-http-middleware = { workspace = true }
 toolkit-gateway = { workspace = true }
@@ -79,6 +81,9 @@ tracing-test = { workspace = true, features = ["no-env-filter"] }
 uuid = { workspace = true }
 serde-saphyr = { workspace = true }
 toolkit = { workspace = true, features = ["test-support"] }
+# A CA and leaf certificates for the internal listener TLS tests.
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 grpc = []

@@ -8,6 +8,10 @@ fn default_require_auth_by_default() -> bool {
     true
 }
 
+fn default_internal_routes_on_edge() -> bool {
+    true
+}
+
 fn default_throttle_status() -> u16 {
     429
 }
@@ -40,6 +44,37 @@ pub struct ApiGatewayConfig {
     /// `0.0.0.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_uri: Option<String>,
+
+    /// Bind address of the optional internal listener, for the routes other
+    /// processes call (ADR-0013, "Flight Control internal listener"): the
+    /// routes that are not exposed, platform-plane routes included (the
+    /// types-registry, authz-resolver when co-hosted). No edge route
+    /// (`/docs`, `/openapi.json`, health probes, the reverse proxy) is served
+    /// there. Unset (the default): no internal listener. Required under
+    /// `tls.between_processes: native`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_bind_addr: Option<String>,
+
+    /// URI other processes use to reach the internal listener, advertised in
+    /// the service directory for the gears this gateway hosts instead of the
+    /// edge address. Used verbatim (include `prefix_path`). Unset: derived
+    /// from the bound address, `https` when `internal_tls` is set. Same rules
+    /// as `oop_http.advertise_uri`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_advertise_uri: Option<String>,
+
+    /// TLS of the internal listener, the same shape as `oop_http.tls`
+    /// (`bundle` from `tls.bundles`, `client_auth: none | optional | required`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_tls: Option<toolkit_security::tls::ListenerTlsConfig>,
+
+    /// Whether the edge listener keeps serving the internal routes once the
+    /// internal listener is configured. `true` (the default) keeps workers
+    /// with a static edge endpoint working during the rollout; the secure
+    /// installation profile sets `false`, and the edge then answers 404 for
+    /// them. `false` requires `internal_bind_addr`.
+    #[serde(default = "default_internal_routes_on_edge")]
+    pub internal_routes_on_edge: bool,
 
     #[serde(default)]
     pub enable_docs: bool,
@@ -261,6 +296,10 @@ impl Default for ApiGatewayConfig {
         Self {
             bind_addr: String::default(),
             advertise_uri: None,
+            internal_bind_addr: None,
+            internal_advertise_uri: None,
+            internal_tls: None,
+            internal_routes_on_edge: default_internal_routes_on_edge(),
             enable_docs: false,
             cors_enabled: false,
             cors: None,
@@ -695,6 +734,38 @@ pub struct InFlightLimitZone {
 }
 
 impl ApiGatewayConfig {
+    /// Validate that the internal listener's settings come with
+    /// `internal_bind_addr`: without it they would configure nothing, and
+    /// `internal_routes_on_edge: false` would leave the internal routes served
+    /// nowhere.
+    ///
+    /// # Errors
+    /// Returns a human-readable description naming the first setting that is
+    /// set without `internal_bind_addr`.
+    pub fn validate_internal_listener(&self) -> Result<(), String> {
+        if self.internal_bind_addr.is_some() {
+            return Ok(());
+        }
+        let dangling = [
+            (
+                "internal_advertise_uri",
+                self.internal_advertise_uri.is_some(),
+            ),
+            ("internal_tls", self.internal_tls.is_some()),
+            (
+                "internal_routes_on_edge: false",
+                !self.internal_routes_on_edge,
+            ),
+        ];
+        match dangling.iter().find(|(_, set)| *set) {
+            Some((key, _)) => Err(format!(
+                "invalid configuration: `{key}` is set but `internal_bind_addr` is not; the \
+                 internal listener is configured by `internal_bind_addr`"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Validate that an enabled reverse proxy can present an outbound
     /// platform-plane credential on its `DirectoryService` polls.
     ///

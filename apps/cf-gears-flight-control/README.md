@@ -107,6 +107,20 @@ flight-control --config <path> --print-config
 A ready-to-run dev config (the `static-authn` default) lives at
 `config/flight-control.yaml`.
 
+## Edge and internal listeners
+
+api-gateway serves external clients and the kubelet probes on `bind_addr`. An
+optional internal listener (`internal_bind_addr`, `internal_advertise_uri`,
+`internal_tls`) serves the routes workers call (types-registry, GTS
+publication, platform-plane routes, `/service-discovery/v1/gears`), so it can
+require client certificates; the directory then advertises it for the gears
+linked here. The edge keeps serving those routes unless
+`internal_routes_on_edge: false`. A wildcard `internal_bind_addr` needs
+`internal_advertise_uri`. The sample in
+`config/flight-control.yaml` shows the keys commented out; see the
+[api-gateway README](../../gears/system/api-gateway/README.md#internal-listener-flight-control)
+and [ADR-0013](../../docs/arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md).
+
 ## Helm component databases
 
 The Flight Control binary includes SQLite, PostgreSQL and MySQL/MariaDB drivers.
