@@ -157,6 +157,8 @@ fn identifiers_that_start_with_a_keyword_round_trip() {
         "falsey",
         "order",
         "android",
+        "not/flag",
+        "x/not",
     ] {
         let expr = eq(id("a"), s("1")).and(eq(id(name), s("x")));
         assert_eq!(round_trip(&expr), format!("a eq '1' and {name} eq 'x'"));
@@ -173,7 +175,7 @@ fn rejects_what_does_not_round_trip() {
     );
     // Not a property path.
     let bad_path = eq(id("a b"), s("1"));
-    // The parser reads an identifier `not` as the operator.
+    // The parser reads `not` before a space as the operator.
     let keyword = Expr::And(
         Box::new(eq(id("a"), s("1"))),
         Box::new(eq(id("not"), s("x"))),

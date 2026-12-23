@@ -1161,6 +1161,53 @@ fn a_property_that_starts_with_not_is_not_a_negation() {
     );
 }
 
+/// The ABNF does not reserve `not`, so it is a name wherever it cannot be the operator.
+#[test]
+fn not_is_a_name_where_it_is_not_the_operator() {
+    let not = || Expr::Identifier("not".to_owned());
+    assert_eq!(
+        parse_str("x eq not").expect("right operand"),
+        Expr::Compare(Expr::Identifier("x".to_owned()).into(), Equal, not().into())
+    );
+    for path in ["x/not", "not/flag", "not/not"] {
+        assert_eq!(
+            parse_str(format!("{path} eq 'x'")).expect(path),
+            name_eq(path, "x")
+        );
+    }
+    assert_eq!(
+        parse_str("not not/flag eq 'x'").expect("operator, then path"),
+        Expr::Not(name_eq("not/flag", "x").into())
+    );
+    assert_eq!(parse_str("not").expect("alone"), not());
+    assert_eq!(
+        parse_str("f(not)").expect("argument"),
+        Expr::Function("f".to_owned(), vec![not()])
+    );
+}
+
+/// Whitespace or `(` after `not` makes it the operator, with no second attempt as a name.
+#[test]
+fn not_before_whitespace_or_a_parenthesis_is_the_operator() {
+    for raw in [
+        "not a eq 'x'",
+        "not\ta eq 'x'",
+        "not\na eq 'x'",
+        "not\ra eq 'x'",
+        "not(a eq 'x')",
+        "not (a eq 'x')",
+    ] {
+        assert_eq!(
+            parse_str(raw).expect(raw),
+            Expr::Not(name_eq("a", "x").into()),
+            "{raw:?}"
+        );
+    }
+    for raw in ["not eq 1", "not(a, b)", "not()", "not /flag eq 1"] {
+        parse_str(raw).expect_err(raw);
+    }
+}
+
 #[test]
 fn a_name_that_starts_with_a_literal_is_a_property() {
     for name in ["nullable", "null_reason", "true_flag", "falsey", "NULLABLE"] {

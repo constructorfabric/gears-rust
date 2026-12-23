@@ -39,8 +39,10 @@ pub fn parse_str(query: impl AsRef<str>) -> Result<Expr, ParseError> {
 
 /// Adds the operators of one chain to the operators of the whole filter.
 /// Called before the chain becomes a tree, so the depth of the AST is bounded. The
-/// code that reads the AST needs its own stack for each level. In a debug build,
-/// the conversion into a database condition can overflow the stack earlier.
+/// code that reads the AST needs its own stack for each level. The conversion into
+/// a database condition (`expr_to_condition` in `toolkit-db`) of a chain at the limit
+/// fits in 1 MiB of stack in a release build. In a debug build it needs more than
+/// 4 MiB, and overflows a 2 MiB stack after about 300 operators.
 fn count_operators(total: &Cell<usize>, chain: usize) -> Result<(), ParseError> {
     total.set(total.get().saturating_add(chain));
     if total.get() > MAX_LOGICAL_OPERATORS {
@@ -97,11 +99,16 @@ peg::parser! {
             = not_keyword() _ e:unary_expr(depth + 1) { Ok(Expr::Not(Box::new(e?))) }
             / !not_keyword() e:any_expr(depth) { e }
 
-        /// Matches the whole word `not`, so `notes` is a property. After it there is
-        /// no other way to read the text: if `not(...)` was tried again as a call of
-        /// a function, each level would double the time to refuse a wrong filter.
+        /// Matches `not` as the operator: only before whitespace or `(`. So `notes` and
+        /// `not/flag` are properties, and `not` alone is a name, as in `x eq not`.
+        ///
+        /// The OData ABNF does not reserve `not`. It is a decision of this parser that
+        /// `not (` and `not ` at the start of an expression are always the operator, so
+        /// a function `not(...)` or a property in `not eq 1` is refused there. There is
+        /// no second attempt: if `not(...)` was tried again as a call of a function,
+        /// each level would double the time to refuse a wrong filter.
         rule not_keyword()
-            = "not" word_end()
+            = "not" &[' '|'\t'|'\n'|'\r'|'(']
 
         /// The end of a keyword. Without it, the start of a longer name is taken for
         /// the keyword, for example `null` in `nullable`.
