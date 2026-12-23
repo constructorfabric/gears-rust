@@ -944,7 +944,10 @@ mod tests {
             .expect("admit must return once the old answers leave the window")
             .expect("admit");
 
-        assert!(parked, "85.5 s of answers in the window must park the request");
+        assert!(
+            parked,
+            "85.5 s of answers in the window must park the request"
+        );
         assert!(
             asked.elapsed() >= Duration::from_millis(100),
             "answers 59.8 s old leave the 60 s window after about 200 ms, got {:?}",

@@ -1723,13 +1723,13 @@ pub trait SyncSessionRepository: Send + Sync {
     ) -> Result<Option<SyncSessionRecord>, DomainError>;
 
     /// The newest accepted session of each repository the scope can see, in
-    /// slug order after `after`, at most `limit`. `completed` keeps only the
+    /// slug order after `start_after_repo`, at most `limit`. `completed` keeps only the
     /// repositories whose newest accepted session did (`Some(true)`) or did
     /// not (`Some(false)`) complete.
     async fn list_latest_accepted(
         &self,
         scope: &AccessScope,
-        after: Option<&str>,
+        start_after_repo: Option<&str>,
         completed: Option<bool>,
         limit: u64,
     ) -> Result<Vec<SyncSessionRecord>, DomainError>;

@@ -3065,7 +3065,10 @@ async fn a_comparison_ahead_of_the_base_lists_only_the_new_commits() {
 
     let shas: Vec<&str> = listing.commits.iter().map(|c| c.sha.as_str()).collect();
     assert_eq!(shas, ["c1"]);
-    assert!(listing.swept_to_end, "one page with no next link is the end");
+    assert!(
+        listing.swept_to_end,
+        "one page with no next link is the end"
+    );
 }
 
 #[tokio::test]

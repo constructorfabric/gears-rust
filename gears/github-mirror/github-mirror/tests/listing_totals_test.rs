@@ -88,7 +88,10 @@ async fn mirror(ctx: &SecurityContext) -> (Arc<ConcreteService>, SeaOrmSyncWrite
         .upsert_repo(ctx, repo_record())
         .await
         .expect("repo seed must succeed");
-    (service, SeaOrmSyncWriter::new(Arc::new(DBProvider::new(db))))
+    (
+        service,
+        SeaOrmSyncWriter::new(Arc::new(DBProvider::new(db))),
+    )
 }
 
 #[tokio::test]
@@ -178,7 +181,10 @@ async fn a_commit_listing_write_keeps_the_refined_line_totals() {
         .get_commit(&ctx, "acme", "widget", SHA)
         .await
         .expect("the commit must be stored");
-    assert_eq!(stored.message, "Add widgets, reworded", "the listing write landed");
+    assert_eq!(
+        stored.message, "Add widgets, reworded",
+        "the listing write landed"
+    );
     assert_eq!(
         (stored.additions, stored.deletions),
         (40, 8),

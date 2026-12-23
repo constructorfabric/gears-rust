@@ -6096,14 +6096,15 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
     async fn list_latest_accepted(
         &self,
         scope: &AccessScope,
-        after: Option<&str>,
+        start_after_repo: Option<&str>,
         completed: Option<bool>,
         limit: u64,
     ) -> Result<Vec<SyncSessionRecord>, DomainError> {
-        let mut outer = sea_orm::Condition::all();
-        if let Some(after) = after {
-            outer = outer.add(sync_sessions::Column::RepoFullName.gt(after));
+        let mut ranked = sea_orm::Condition::all().add(accepted_session());
+        if let Some(start_after_repo) = start_after_repo {
+            ranked = ranked.add(sync_sessions::Column::RepoFullName.gt(start_after_repo));
         }
+        let mut outer = sea_orm::Condition::all();
         if let Some(completed) = completed {
             let complete = SessionStatus::Complete.as_str();
             outer = outer.add(if completed {
@@ -6113,7 +6114,7 @@ impl SyncSessionRepository for SeaOrmSyncSessionRepository {
             });
         }
         let conn = self.db.conn()?;
-        newest_session_per_repo(&conn, scope, accepted_session(), outer, Some(limit)).await
+        newest_session_per_repo(&conn, scope, ranked, outer, Some(limit)).await
     }
 
     async fn find_latest_complete_of(

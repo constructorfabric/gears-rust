@@ -4056,12 +4056,13 @@ impl Service {
     ) -> Result<Page<RepoSyncStatusView>, DomainError> {
         let scope = self.repo_status_scope(ctx, actions::LIST).await?;
         let limit = list_limit(query)?;
-        let after = cursor_keys(query, REPO_STATUS_ORDER, 1)?.map(|keys| keys[0].clone());
+        let start_after_repo =
+            cursor_keys(query, REPO_STATUS_ORDER, 1)?.map(|keys| keys[0].clone());
         let latest = self
             .sync_sessions
             .list_latest_accepted(
                 &scope,
-                after.as_deref(),
+                start_after_repo.as_deref(),
                 status.map(|status| status == RepoRunStatus::Complete),
                 limit.saturating_add(1),
             )

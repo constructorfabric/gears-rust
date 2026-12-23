@@ -340,7 +340,7 @@ async fn the_credential_binding_migration_carries_on_after_a_partial_run() {
         .await
         .expect("the column must add");
 
-    Migrator::up(&conn, Some(1))
+    Migrator::up(&conn, None)
         .await
         .expect("the retry must carry on past the column it already added");
     let manager = SchemaManager::new(&conn);
@@ -351,6 +351,17 @@ async fn the_credential_binding_migration_carries_on_after_a_partial_run() {
         );
     }
 }
+
+/// `id`, `credential_key`, `credential_key_is_candidate`, `scope_json`,
+/// `created_at`, `started_at` of one session.
+type SessionTerms = (
+    String,
+    Option<String>,
+    bool,
+    Option<String>,
+    String,
+    Option<String>,
+);
 
 #[tokio::test]
 async fn m0006_puts_the_terms_on_the_newest_accepted_session_and_pads_whole_second_times() {
@@ -387,7 +398,7 @@ async fn m0006_puts_the_terms_on_the_newest_accepted_session_and_pads_whole_seco
         ))
         .await
         .expect("the sessions must read");
-    let sessions: Vec<(String, Option<String>, bool, Option<String>, String, Option<String>)> = rows
+    let sessions: Vec<SessionTerms> = rows
         .iter()
         .map(|row| {
             (
