@@ -95,7 +95,7 @@ The `p1` items of this document are implemented. DECOMPOSITION.md shows what is 
 | `cpt-cf-audit-fr-search-capabilities` | The plugin lists its capabilities. Query Service checks each query against the capability schema |
 | `cpt-cf-audit-fr-names` | Query Service asks Tenant Resolver for the names of tenants. Names of people come from the client or from an enricher (section 3.3) |
 | `cpt-cf-audit-fr-access-control` | Query Service gets an access filter from AuthZ Resolver, and checks the results again |
-| `cpt-cf-audit-fr-barriers` | Query Service asks AuthZ Resolver with `barrier_mode: respect`. Only an explicit request uses `ignore`, and a policy must allow it (section 3.3) |
+| `cpt-cf-audit-fr-barriers` | Query Service asks AuthZ Resolver with `barrier_mode: respect`. Only an explicit request uses `ignore`. It needs the separate permission `read_ignore_barrier` and the setting `allow_ignore_barriers` (section 3.3) |
 | `cpt-cf-audit-fr-moved-tenant` | AuthZ Resolver uses the tree of today. The stored path shows the tree at the time of the action (section 3.1). The setting `payload_before_move` can hide the payload from a new parent (`p2`, section 3.3) |
 | `cpt-cf-audit-fr-deleted-tenant` | The parameter `deleted_tenant` with the separate permission `read_deleted_tenant` and the setting `allow_deleted_tenants` (section 3.3) |
 | `cpt-cf-audit-fr-former-parent` | Needs a second kind of access filter (`p3`, section 3.3) |
@@ -417,6 +417,7 @@ Rules:
 - If a caller has no identity and nobody can know the affected tenant, for example after a sign-in with a wrong name, `subject_tenant` is the root tenant. For `anonymous`, the SDK sends `actor.id` and `actor.tenant_id` as `null`, not as the empty UUID from `SecurityContext`.
 - If an event shows a changed value, the payload contains the complete old and the complete new value, never only the difference.
 - An action about a person, for example a new role, has this person as `subject`, and `subject_label` is `null`. `subject_home_tenant_id` is the home tenant of this person. A client needs it to look up the name, because a user can be found only in a given tenant. Example: a user from tenant A gets a role in tenant B. `subject_tenant` is B, and `subject_home_tenant_id` is A. This field cannot be used in `$filter`.
+- Every ID in the audit fields is a UUID with hyphens. Event Broker does not check the keyword `format`, so the schema of the base type also has a `pattern`. Only an `anonymous` actor can have `null` in `actor.id` and `actor.tenant_id`.
 - `tags` is never `null`. An empty list already means "no tags", and two ways to say the same would make search harder.
 - The base type fixes the topic with `const` and `default` in its trait schema. A gear type with another topic is rejected at registration.
 - The partition key is `/id`. Events do not need an order, because search sorts them by time. This key also spreads the events of one large tenant over all partitions.
@@ -802,6 +803,7 @@ Rules for a direct POST request:
 - If there is no answer, or the answer is `503`, the sender repeats the request with the same `id`, `occurred_at`, and content. The Audit gear then stores the event only once. A new `id` would create a second event.
 - An answer `400`, `403`, `404`, `413`, or `422` means that the event is wrong or not allowed. Repeating the same request does not help.
 - It works only in an installation with Event Broker. The pluggable delivery client does not change it.
+- Event Broker cannot compare two fields of an event. It therefore accepts a path that does not end with the affected tenant, and `denied_by` with an outcome that is not `denied`. The Audit gear stores such an event without a change, but the wrong field counts as `null` in every search and answer. With a wrong path, `subject_self_managed_id` is ignored too. The SDK never builds such an event.
 
 Rules for all ways:
 
@@ -944,6 +946,7 @@ Both event lists use platform cursor pages. The default page has 50 items, and t
 |-----------|--------|------------|--------------|
 | Search and get events | Auditor | `read` on `gts.cf.core.audit.record.v1~` | Affected tenants that AuthZ Resolver allows |
 | See personal data: people in the common fields, and marked payload fields (`p2`) | Auditor | `read_personal_data` on `gts.cf.core.audit.record.v1~`, together with `read` | Affected tenants that AuthZ Resolver allows |
+| Read events behind the barrier of a self-managed tenant | Auditor | `read_ignore_barrier` on `gts.cf.core.audit.record.v1~`, together with `read`. The operator must also set `allow_ignore_barriers` | Affected tenants that AuthZ Resolver allows for both permissions |
 | Read events of a deleted tenant | Administrator of the root tenant | `read_deleted_tenant` on `gts.cf.core.audit.record.v1~`, together with `read`. The operator must also set `allow_deleted_tenants` | One tenant that no longer exists |
 | List capabilities | Auditor | `read` on `gts.cf.core.audit.record.v1~` | No tenant data in the answer |
 | Delete selected events (`p2`) | Platform operator | `delete` on `gts.cf.core.audit.record.v1~` | Tenants that AuthZ Resolver allows |
@@ -964,7 +967,8 @@ The access filter can use the affected tenant (`owner_tenant_id`), the actor ID 
 A self-managed tenant creates a barrier between itself and its parents. The [tenant model](../../../docs/arch/authorization/TENANT_MODEL.md) lets each gear decide if barriers apply to its data. For audit events, they apply by default:
 
 - Query Service sends `barrier_mode: respect` to AuthZ Resolver. The access filter then contains no tenant behind a barrier.
-- The parameter `barrier_mode=ignore` of both searches and of the read of one event asks for events behind barriers too. AuthZ Resolver must allow this with a policy. If it does not, the answer is `permission_denied`, and not a smaller result.
+- The parameter `barrier_mode=ignore` of both searches and of the read of one event asks for events behind barriers too. The operator must set `allow_ignore_barriers` to `true`, and AuthZ Resolver must allow both `read_ignore_barrier` and `read` with `barrier_mode: ignore`. If not, the answer is `permission_denied`, and not a smaller result.
+- `allow_ignore_barriers` is `false` by default, because not every plugin of AuthZ Resolver has a policy for each action. `tr-authz-plugin` allows every action, so every reader of a parent tenant could read the events of a self-managed tenant.
 - The barriers of today decide, not the barriers at the time of the action. If a tenant becomes self-managed, its parent loses the old events too. If the tenant becomes managed again, the parent can read all its events, also from the self-managed time.
 - Account Management audits this change, not the Audit gear. It should record one event for the tenant and one for its parent, because the parent can lose access to the first one.
 - The audit event about the read contains the used `barrier_mode`. The tenants behind the barrier get an event too (see Events about access to audit data).
@@ -977,6 +981,7 @@ Account Management removes a deleted tenant from the tree, by default after 90 d
 1. The operator has set `allow_deleted_tenants` to `true`, the home tenant of the caller is the root tenant, and AuthZ Resolver allows `read_deleted_tenant`. The request to AuthZ Resolver contains the ID of the removed tenant as `owner_tenant_id`, so a policy can depend on it. If not, the answer is `permission_denied`.
 2. Query Service asks Tenant Resolver for the tenant. If the tenant still exists, the answer is `invalid_argument`, because the normal rules apply to it. If Tenant Resolver is not available, the answer is `service_unavailable`.
 3. The access filter then contains exactly this one tenant.
+4. With `barrier_mode=ignore`, the conditions for self-managed tenants must be met too.
 
 - Before the removal, a soft-deleted tenant is still in the tree, and the normal rules apply.
 - The barrier of a self-managed tenant is gone together with the tenant. The operator must give this permission with care.
@@ -1572,12 +1577,15 @@ Main settings:
 | `outside_actor_visibility`: `full`, `organization`, or `hidden` (section 3.3) | `organization` |
 | `inside_scope`: `path` or `self_managed` (section 3.3) | `path` |
 | `outside_organization_name`: `true` or `false` (section 3.3) | `false` |
+| `allow_ignore_barriers`: `true` or `false` (section 3.3) | `false` |
 | `allow_deleted_tenants`: `true` or `false` (section 3.3) | `false` |
 | `payload_before_move` (`p2`): `visible` or `hidden` (section 3.3) | `visible` |
 | `person_deletion` (`p2`): `enabled` or `disabled` (section 3.3) | `disabled` |
 | Partitions for each topic (Event Broker setting) | 32 |
 
 The gear saves the last known values of the storage plugin and of all settings from the retention period to `person_deletion`, except for the time limit, in its own database. At startup, it compares them with the configuration. If a value is different, it records an audit event of the root tenant with the old and the new value, and only then uses the new value. The new value is saved in the same transaction as the event, so several instances record the change only once. The first start records the initial values. The actor is `system`, because the gear does not know who changed the configuration file.
+
+**The active storage plugin.** One vendor can have several plugins, and each has its own events. So the gear records the GTS ID of the plugin that it uses, not only the vendor. This is a separate audit event, and no search is possible before it is recorded. If the vendor has several plugins, the one with the lowest `priority` is used. If two plugins share the lowest `priority`, none is used, because two instances of the gear could choose different ones. The gear does not notice if the same plugin gets another database.
 
 **A shorter retention period.** The gear uses it only 7 days after it recorded the change, and raises an alert at once. Until then, the retention job uses the old period. If the operator sets the old value back in this time, nothing is deleted. A longer period works at once.
 
@@ -1625,10 +1633,12 @@ Until these tasks are done, an HTTP handler can give the SDK the data that it kn
 | An enricher sends wrong data | The original event is safe. A newer enrichment replaces the wrong one. The operator can remove the permission of the enricher | Number of enrichments for each enricher |
 | The storage is down, or does not save a batch within 1 minute | Storage Writer retries without a limit. The delay grows up to 1 minute. Events and enrichments wait in their topics for up to 30 days | Age of the oldest event and enrichment that are not stored |
 | The storage reports an internal error, for example a missing table | The same. A retry alone does not help, so an operator must look at it | An alert (`storage_internal_error`) |
+| The vendor has more than one storage plugin | The plugin with the lowest `priority` is used. If two plugins share it, none is used: events wait in their topics, and searches fail | An alert (`several_storage_plugins`), and the log names the plugins |
 | A topic cannot be read, for example because Event Broker is down or the permission is missing | The gear starts the reading again without a limit. The delay grows up to 1 minute, with a random part | Number of failures, and the time since the reading worked. An alert (`consumer_down`) after 15 minutes |
 | The plugin rejects an event or enrichment, for example because the ID is already used by an event with different content | Storage Writer skips it and continues. The error log has the reason, the audit event ID, and the topic, partition, and sequence. The event itself stays in its topic for up to 30 days, so its content can be examined there. An outage never causes a rejection | Number of rejected events. An alert is raised for each one |
 | AuthZ Resolver is down | Search requests are denied | Number of failed requests |
 | Types Registry is down | A running gear has already found its plugin and continues. After a start, Storage Writer and Query Service wait for it. With `p2`, Query Service uses the schemas that it already knows, and hides the whole payload of an unknown event type | Age of the oldest event that is not stored |
+| A sender without the SDK sends a wrong tenant path | The event is stored, but the path is not used and not shown. Readers then see fewer actors, never more | A warning in the log with the audit event ID and the sending gear |
 | Tenant Resolver is down | Events are recorded with the path `null`. Readers then see fewer actors, never more. Requests with `deleted_tenant` fail | Number of events without a path |
 
 The operator must get an alert when the oldest waiting event is older than 24 hours. This leaves enough time before the topic deletes it.

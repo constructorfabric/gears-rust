@@ -236,6 +236,8 @@ Every audit event **MUST** contain all fields from this table. A field marked "c
 
 The system **MUST** reject an event that breaks these rules and name the wrong field.
 
+There is one exception. Event Broker cannot find two mistakes in a direct POST request: "Denied by" with an outcome that is not `denied`, and a place in the tenant tree that does not belong to the affected tenant. The Audit gear **MUST** then store the event without a change, **MUST NOT** use or show the wrong field, and **MUST** write a warning to the log.
+
 An event contains only the IDs of people and tenants, not their names (see `cpt-cf-audit-fr-names`). The object name is different: a deleted object has no other place where its name can be found.
 
 - **Rationale**: Auditors can search all gears in the same way only if all gears use the same fields. "Denied by" separates a service with a wrong configuration from a person who tried something forbidden.
@@ -650,10 +652,11 @@ If an event exists but the caller cannot see it, the answer **MUST** be the same
 
 By default, a reader **MUST NOT** see events of a self-managed tenant below the own tenant, or of any tenant below that one. This is also true for events that were recorded before the tenant became self-managed.
 
-A reader **MUST** be able to see these events only if both conditions are met:
+A reader **MUST** be able to see these events only if all conditions are met:
 
 - The reader asks for them explicitly.
 - An authorization policy allows this reader to read audit events across the barrier. The permission to read audit events is not enough.
+- The operator has switched this on for the installation. It is off by default.
 
 The audit event about such a read (`cpt-cf-audit-fr-audit-access`) **MUST** say that the reader crossed a barrier.
 
@@ -738,6 +741,7 @@ The system **MUST** record an audit event with the old and the new value when on
 - the retention period, also the one of a single tenant (`p2`)
 - who is from outside, how much a reader sees about this actor, and if the name of the organization is shown
 - if the events of deleted tenants can be read
+- if readers can cross the barrier of a self-managed tenant
 - if a new parent sees the payload of events from before a move (`p2`)
 - if all events about one person can be deleted (`p2`)
 - the active storage plugin
@@ -931,7 +935,7 @@ A search for the actions of one user across many tenants **MUST** be fast.
 - [ ] Two different gears record actions of the same user, and one search returns both actions.
 - [ ] The same API tests pass with two different storage plugins. One of them can be a test plugin.
 - [ ] A user of tenant A cannot find, read, or detect events of tenant B through any API.
-- [ ] Tenant B is below tenant A and becomes self-managed. An administrator of tenant A can no longer find the events of tenant B, also not the old ones. With a policy that allows it and an explicit request, the administrator finds them, and an audit event shows that a barrier was crossed.
+- [ ] Tenant B is below tenant A and becomes self-managed. An administrator of tenant A can no longer find the events of tenant B, also not the old ones. With an explicit request, a policy that allows it, and the switch of the operator, the administrator finds them, and an audit event shows that a barrier was crossed. Without the policy or the switch, the request is refused.
 - [ ] Two events of the same type are sent, one with the Audit SDK and one with a POST request. One search returns both.
 - [ ] A user of tenant A changes tenant B, and tenant B then gets another parent. The old event still shows that tenant A was above tenant B.
 - [ ] With the default setting, a user of tenant B sees the organization of an actor from the parent tenant, but not the ID or the IP address, and cannot find them with a filter.
