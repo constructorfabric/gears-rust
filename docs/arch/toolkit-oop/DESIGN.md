@@ -88,6 +88,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-adr-edge-architecture`      | Two named edge modes (embedded api-gateway, external gateway) with a vendor-independent internal contract |
 | `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback. The static endpoint override already works; the `discovery: none` mode and optional registration are not implemented yet |
 | `cpt-cf-adr-directory-persistence-and-replication` | Instance leases and drain reporting (built); shared storage backends and replicated Flight Control (not built) |
+| `cpt-cf-adr-encryption-between-processes` | Inter-process channels are protected by native TLS/mTLS (named bundles, off by default) or a declared service mesh |
 
 ### 1.3 Architecture Layers
 
@@ -319,15 +320,31 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       return `200`. See [ADR-0005](ADR/0005-cpt-cf-adr-eventual-readiness.md#health-endpoint-responses).
     - `/health` → full per-component `HealthcheckReport` (`status` + `components`). `200` for `Healthy`/`Degraded`,
       `503` for `Unhealthy` — identical to the in-process `api-gateway` `/health` body.
-    - `probe_bind_addr` adds another listener for the same probes and OpenAPI paths on main.
-      The main listener retains those paths. Keep the probe port off the public Service.
-      ADR-0013 proposes a health-only plaintext probe port for TLS workers.
+    - `probe_bind_addr` adds a plaintext listener for the same probes; the main listener keeps them too. Without
+      `oop_http.tls` the probe listener also serves the OpenAPI documents. With it, the probe listener serves only the
+      probes (see the TLS listener below). Keep the probe port off the public Service.
     - **`advertise_uri` is fail-fast on loopback.** `oop_http.advertise_uri` is the REST endpoint registered with
       DirectoryService. When unset, the bootstrap derives it from `listen_addr` and rewrites an unspecified host
       (`0.0.0.0` / `[::]`) to loopback. `oop_http.allow_loopback_advertise` **defaults to `false`**: a loopback or
       unspecified advertise host (`127.0.0.1`, `::1`, `localhost`, `0.0.0.0` or `[::]`) fails validation by default.
       Set a routable `advertise_uri` for remote callers. For a local-only deployment, see
       [the hello worker configuration](../../../config/oop-hello.yaml) for the explicit loopback setting.
+- **Serve the main listener over TLS** when `oop_http.tls` is set (`bundle`, `client_auth: none | optional |
+  required`; cpt-cf-adr-encryption-between-processes). The listener runs tokio-rustls on the process rustls provider,
+  each handshake in its own task under a 10 s timeout (at most 1024 at once), with the server config of the bundle's current generation, so a
+  rotated certificate reaches new connections while open ones keep theirs. The verified client chain is kept as the
+  request extension `PeerCertificates` (not used for authorization). With TLS set:
+    - the plaintext `probe_bind_addr` sidecar serves only `/healthz`, `/readyz` and `/health`;
+      `/.well-known/openapi.json` and `/openapi.json` are served on the TLS listener only;
+    - the default `advertise_uri` is `https://…` and an explicit `http://` one is a start-up error (an `https`
+      advertise without listener TLS stays accepted, for an external terminator);
+    - handshake failures close the connection, are counted (`toolkit.tls.handshake.failures`, by `listener` and
+      `reason`) and emit a rate-limited audit event (ADR-0013 "Failure behaviour").
+  The listener-side mode checks (TLS present under `native` and absent under `mesh` on a listener not bound to
+  loopback; under `native` an `https` advertised URI unless it is a loopback IP literal, and an explicit advertised
+  host that matches a SAN of the leaf for a non-loopback bind) are implemented in
+  `libs/toolkit/src/bootstrap/tls.rs`; start-up refuses `native` and `mesh` until the remaining checks exist
+  (TLS-2b, TLS-3 of #6470).
 - **Custom readiness checks**: readiness reuses the framework's standard healthcheck mechanism, so a gear expresses
   readiness once and it is honored identically whether the gear is hosted in-process by `api-gateway` or run OoP. A
   gear returns **one composite healthcheck** from its REST capability:

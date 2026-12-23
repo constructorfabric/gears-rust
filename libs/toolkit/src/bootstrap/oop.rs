@@ -739,6 +739,7 @@ impl Connected {
             opts.version.clone(),
             Duration::from_secs(opts.heartbeat_interval_secs),
             self.directory,
+            self.run_options.client_tls.as_ref(),
         )
         .await?;
         Ok((self.run_options, serve))
@@ -923,6 +924,10 @@ fn report_runtime_result<E: std::fmt::Display>(result: &Result<(), E>) {
 /// the app/gear binary supplies that adapter when it needs the tenant-plane
 /// middleware installed. The platform-plane authenticator is constructed from
 /// `oop_http.internal_auth` when the `k8s-auth` feature is enabled.
+///
+/// `tls` is the process's TLS settings (ADR-0013): the bundles `oop_http.tls`
+/// names and the inter-process mode the listener and its advertised URI are
+/// checked against. `None` has no bundles and mode `none`.
 async fn build_oop_serve_options(
     cfg: &super::config::OopHttpConfig,
     gear_name: &str,
@@ -930,6 +935,7 @@ async fn build_oop_serve_options(
     version: Option<String>,
     heartbeat_interval: Duration,
     directory: Arc<dyn DirectoryClient>,
+    tls: Option<&toolkit_contract::runtime::tls::ClientTlsContext>,
 ) -> Result<OopServeOptions> {
     let listen_addr: std::net::SocketAddr = cfg
         .listen_addr
@@ -945,15 +951,31 @@ async fn build_oop_serve_options(
         })
         .transpose()?;
 
+    // The listener's TLS from its bundle, then the rules of the inter-process
+    // mode for the listener and its advertised URI (ADR-0013).
+    let mode = tls
+        .map(toolkit_contract::runtime::tls::ClientTlsContext::mode)
+        .unwrap_or_default();
+    let server_tls = super::tls::oop_listener_tls(cfg.tls.as_ref(), tls)?;
+    if let Some(warning) = super::tls::probe_warning(server_tls.as_deref(), probe_bind_addr) {
+        tracing::warn!("{warning}");
+    }
     let advertise_uri = cfg
         .advertise_uri
         .clone()
-        .unwrap_or_else(|| default_advertise_uri(listen_addr));
+        .unwrap_or_else(|| default_advertise_uri(listen_addr, server_tls.is_some()));
 
     // Fail fast on a malformed or unreachable advertise_uri rather than only
     // when the directory rejects the registration — the same late-failure the
     // label validation below avoids.
     validate_advertise_uri(&advertise_uri, cfg.allow_loopback_advertise)?;
+    super::tls::check_oop_listener(&super::tls::OopListenerCheck {
+        mode,
+        listen_addr,
+        advertise_uri: &advertise_uri,
+        advertise_explicit: cfg.advertise_uri.is_some(),
+        tls: server_tls.as_deref(),
+    })?;
     log_auth_disabled_when_routable(cfg.auth_disabled, &advertise_uri);
 
     // Fail fast on a mis-configured label (bad charset, over-long, too many)
@@ -986,6 +1008,8 @@ async fn build_oop_serve_options(
         internal_authenticator,
         auth_disabled: cfg.auth_disabled,
         labels: cfg.labels.clone(),
+        tls: server_tls,
+        handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
     })
 }
 
@@ -1069,18 +1093,19 @@ async fn build_directory_client(
     Ok((with_incarnation(client), Some(provider)))
 }
 
-/// Derive a default advertise URI from the bind address. Unspecified hosts
-/// (`0.0.0.0` / `[::]`) are rewritten to loopback, and every IPv6 host is
-/// enclosed in brackets so the resulting URI is valid when registered as a
-/// REST endpoint.
-fn default_advertise_uri(listen_addr: std::net::SocketAddr) -> String {
+/// Derive a default advertise URI from the bind address: `https` when the
+/// listener serves TLS, else `http`. Unspecified hosts (`0.0.0.0` / `[::]`)
+/// are rewritten to loopback, and every IPv6 host is enclosed in brackets so
+/// the resulting URI is valid when registered as a REST endpoint.
+fn default_advertise_uri(listen_addr: std::net::SocketAddr, tls: bool) -> String {
     let host = match listen_addr {
         std::net::SocketAddr::V4(addr) if addr.ip().is_unspecified() => "127.0.0.1".to_owned(),
         std::net::SocketAddr::V4(addr) => addr.ip().to_string(),
         std::net::SocketAddr::V6(addr) if addr.ip().is_unspecified() => "[::1]".to_owned(),
         std::net::SocketAddr::V6(addr) => format!("[{}]", addr.ip()),
     };
-    format!("http://{host}:{}", listen_addr.port())
+    let scheme = if tls { "https" } else { "http" };
+    format!("{scheme}://{host}:{}", listen_addr.port())
 }
 
 /// Reject a malformed or unreachable `advertise_uri` at start-up (fail fast).

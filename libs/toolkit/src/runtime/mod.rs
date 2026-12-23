@@ -11,6 +11,11 @@ mod presence_manager;
 mod readiness;
 mod runner;
 mod system_context;
+#[cfg(feature = "bootstrap")]
+mod tls_listener;
+#[cfg(test)]
+#[cfg(feature = "bootstrap")]
+pub(crate) mod tls_test_pki;
 
 /// Shutdown signal handling utilities
 pub mod shutdown;
@@ -58,3 +63,8 @@ pub use runner::{
     ClientRegistration, OopGearSpawnConfig, OopSpawnOptions, RunOptions, ShutdownOptions, run,
 };
 pub use system_context::SystemContext;
+#[cfg(feature = "bootstrap")]
+pub use tls_listener::{
+    DEFAULT_HANDSHAKE_TIMEOUT, HANDSHAKE_AUDIT_TARGET, HandshakeFailure, TlsConnection,
+    TlsListener, TlsListenerOptions, TlsMakeService,
+};

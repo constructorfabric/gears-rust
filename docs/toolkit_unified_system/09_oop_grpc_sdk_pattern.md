@@ -69,9 +69,12 @@ gears:
 The decision of record is
 [ADR-0013](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md)
 (`cpt-cf-adr-encryption-between-processes`). Implemented so far: TLS bundles, their reload,
-the REST client and the client-side checks of each mode (TLS-1 of #6470). Server listeners and
-gRPC follow, so start-up refuses `native` and `mesh` until those checks exist; use `none` with
-a bundle to give REST clients a private CA and a client certificate today.
+the REST client and the client-side checks of each mode (TLS-1 of #6470), and the TLS listener
+of `oop_http` with its listener-side checks (TLS-2a; see
+[TLS on the OoP listener](#tls-on-the-oop-listener-oop_httptls)). Flight Control's internal
+listener and gRPC follow, so start-up refuses `native` and `mesh` until those checks exist; use
+`none` with a bundle to serve `oop_http` over TLS and to give REST clients a private CA and a
+client certificate today.
 
 Each process reads its own `tls` section; an OoP child does not take it from the host.
 
@@ -129,6 +132,53 @@ Under `native`, a client still allows plaintext to a loopback IP literal (`127.0
 a UDS or a named pipe. A host name gets no exemption, `localhost` included. Outside `native`, an
 explicit `require_tls: true` refuses every plaintext endpoint, loopback included; under `native`
 it changes nothing.
+
+With `otel`, each bundle with an identity also exports the remaining validity of its leaf
+certificate as the gauge `toolkit.tls.bundle.leaf_remaining_validity` (seconds, negative once
+expired, attribute `bundle`), read from the material in use.
+
+### TLS on the OoP listener (`oop_http.tls`)
+
+```yaml
+oop_http:
+  listen_addr: "0.0.0.0:8443"
+  advertise_uri: "https://orders.gears.svc.cluster.local:8443"   # host must be a SAN of the leaf
+  probe_bind_addr: "0.0.0.0:8081"   # stays plaintext: /healthz, /readyz, /health only
+  tls:
+    bundle: internal                # needs certificate + private_key
+    client_auth: required           # none (default) | optional | required (need `ca`)
+```
+
+- The main listener serves TLS through tokio-rustls on the process rustls provider (HTTP/1.1;
+  ALPN offers `http/1.1`). Each handshake runs in its own task with a 10 s timeout, so a client
+  that never finishes its handshake does not hold up accepts; at most 1024 handshakes run at once,
+  and a connection beyond that is closed at once (`overloaded`). Each new handshake uses the
+  bundle's current material; open connections keep theirs.
+- `client_auth: optional` verifies a client certificate when one is presented (a foreign-CA one
+  is still refused); `required` refuses a connection without a certificate from the bundle's
+  `ca` during the handshake. The verified chain reaches handlers as the request extension
+  `toolkit_security::tls::PeerCertificates` (not used for authorization), next to
+  `ConnectInfo<SocketAddr>`.
+- The plaintext probe sidecar serves only `/healthz`, `/readyz` and `/health`;
+  `/.well-known/openapi.json` and `/openapi.json` are served on the TLS listener only. Point
+  kubelet probes at `probe_bind_addr`; with `client_auth: required` and no `probe_bind_addr`,
+  start-up logs a warning, since probes without a client certificate fail on the TLS listener.
+- The default `advertise_uri` is `https://…`; an explicit `http://` one is a start-up error. An
+  `https` advertise without `oop_http.tls` (an external TLS terminator) stays accepted.
+- Mode rules, checked at start-up (they take effect once `native` and `mesh` are accepted):
+  under `native`, a listener not bound to loopback needs `oop_http.tls`, any advertised URI that
+  is not `https` is refused unless its host is a loopback IP literal, and a listener bound to
+  `0.0.0.0`, `::` or another non-loopback IP needs an explicit `advertise_uri` whose host
+  matches a SAN of the leaf. Under `mesh`, `oop_http.tls` on a listener not bound to loopback is
+  refused. A listener bound to loopback is exempt.
+- Start-up also stops on an undefined bundle, a bundle without `certificate`/`private_key`, and
+  `client_auth: optional | required` with a bundle without `ca`. In a FIPS build the server config
+  requires the extended master secret and must report `fips()`; the start-up log line of the
+  listener says whether it does.
+- A failed handshake closes the connection, counts in `toolkit.tls.handshake.failures`
+  (attributes `listener`, `reason`, with `otel`) and emits an audit event on the tracing target
+  `toolkit::tls::audit`, rate-limited per listener and reason. The event fields and the reasons are listed in
+  ADR-0013 "Failure behaviour".
 
 ## OoP Bootstrap Library
 

@@ -7,10 +7,12 @@
 //! (`cpt-cf-adr-encryption-between-processes`): [`TlsBundle`] loads and
 //! validates a named set of PEM files and reloads them when they change, and
 //! [`is_local_endpoint`] decides which endpoints may stay plaintext when TLS is
-//! required between processes.
+//! required between processes. [`ServerTls`] serves a listener from a
+//! bundle, with the `client_auth` of its [`ListenerTlsConfig`].
 
 mod bundle;
 mod endpoint;
+mod server;
 mod x509;
 
 pub use bundle::{
@@ -19,6 +21,7 @@ pub use bundle::{
 };
 pub use endpoint::{is_local_endpoint, is_loopback_ip_literal};
 pub use rustls::crypto::CryptoProvider;
+pub use server::{ClientAuth, ListenerTlsConfig, PeerCertificates, ServerTls, ServerTlsError};
 
 /// Construct the provider selected by this build's platform/FIPS policy.
 ///
