@@ -202,15 +202,23 @@ impl Gear for BssPricingGear {
             .register::<dyn bss_pricing_sdk::read::PricingReadV1>(Arc::new(
                 crate::api::pricing_read::PricingReadProvider::new(state.clone(), enforcer.clone()),
             ));
-        let commercial = Arc::new(crate::infra::commercial_terms::CommercialTermsService::new(
-            state.clone(),
-            enforcer.clone(),
-            Arc::new(crate::infra::clock::WallClock),
-            config.seller_hold_policy,
-        ));
+        let commercial = Arc::new(
+            crate::infra::commercial_terms::CommercialTermsService::new(
+                state.clone(),
+                enforcer.clone(),
+                Arc::new(crate::infra::clock::WallClock),
+                config.seller_hold_policy,
+            )
+            .with_read_limits(config.commercial_reads),
+        );
         ctx.client_hub()
             .register::<dyn bss_pricing_sdk::acceptance::SellabilityV1>(Arc::new(
                 crate::api::sellability::SellabilityProvider::new(commercial.clone()),
+            ));
+        // D-568, D-569: the non-binding assessment shares the commercial service's rules.
+        ctx.client_hub()
+            .register::<dyn bss_pricing_sdk::assessment::PricingAssessmentV1>(Arc::new(
+                crate::api::pricing_assessment::PricingAssessmentProvider::new(commercial.clone()),
             ));
         ctx.client_hub()
             .register::<dyn bss_pricing_sdk::acceptance::PricingAcceptanceV1>(Arc::new(

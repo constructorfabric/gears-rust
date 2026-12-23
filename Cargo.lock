@@ -2052,6 +2052,7 @@ dependencies = [
  "cf-gears-toolkit-security",
  "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
+ "futures-util",
  "gts",
  "jsonschema 0.60.2",
  "parking_lot",
