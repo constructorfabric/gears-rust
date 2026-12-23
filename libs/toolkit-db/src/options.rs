@@ -133,7 +133,9 @@ impl DbConnectOptions {
             DbConnectOptions::Postgres(opts, settings) => {
                 let pool_opts = pool.apply_pg(sqlx::postgres::PgPoolOptions::new());
 
-                let sqlx_pool = settings.connect_pool(pool_opts, opts.clone()).await?;
+                let sqlx_pool = settings
+                    .connect_pool(pool_opts, opts.clone(), || {})
+                    .await?;
 
                 let host = opts.get_host();
                 let port = opts.get_port();
@@ -546,7 +548,22 @@ fn apply_pg_params<S: std::hash::BuildHasher>(
                         "Invalid extra_float_digits '{value}': expected integer between -15 and 3"
                     )));
                 }
-                opts = opts.extra_float_digits(val);
+                // `sqlx` sends this one at login too, where a pooler refuses or drops it.
+                opts = opts.extra_float_digits(None);
+                settings.push((key_lower, val.to_string()));
+            }
+            // `sqlx` sends its own values at login and reads the server's answers by them.
+            "client_encoding" | "datestyle" | "timezone" => {
+                tracing::warn!(
+                    param = %key,
+                    "ignoring a session parameter that the PostgreSQL driver sets itself"
+                );
+            }
+            // The server accepts these after the login too, but loads the libraries only at it.
+            "session_preload_libraries" | "local_preload_libraries" => {
+                return Err(DbError::InvalidParameter(format!(
+                    "'{key}' takes effect only at connection start: set it in the DSN's 'options'"
+                )));
             }
             _ => settings.push((key.clone(), value.clone())),
         }
@@ -1082,10 +1099,13 @@ mod tests {
     #[cfg(feature = "pg")]
     #[test]
     fn a_runtime_parameter_is_not_sent_as_a_postgres_startup_option() {
-        let params =
-            std::collections::HashMap::from([("lock_timeout".to_owned(), "7s".to_owned())]);
+        let params = std::collections::HashMap::from([
+            ("lock_timeout".to_owned(), "7s".to_owned()),
+            ("extra_float_digits".to_owned(), "0".to_owned()),
+        ]);
         let startup_options = |dsn: &str| {
             let (opts, _) = apply_pg_params(dsn.parse().unwrap(), &params).unwrap();
+            assert!(format!("{opts:?}").contains("extra_float_digits: None"));
             opts.get_options().map(str::to_owned)
         };
 
@@ -1094,6 +1114,19 @@ mod tests {
             startup_options("postgres://u@db/app?options=-c%20geqo%3Doff").as_deref(),
             Some("-c geqo=off")
         );
+    }
+
+    #[cfg(feature = "pg")]
+    #[test]
+    fn a_preload_library_is_refused_as_a_session_parameter() {
+        for name in ["session_preload_libraries", "local_preload_libraries"] {
+            let params =
+                std::collections::HashMap::from([(name.to_owned(), "auto_explain".to_owned())]);
+            let error = apply_pg_params("postgres://u@db/app".parse().unwrap(), &params)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name), "{error}");
+        }
     }
 
     /// `transaction_mode` is a toolkit-db parameter: validated with the pragmas, never handed to

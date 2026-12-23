@@ -597,38 +597,24 @@ trait NativeBackend: Sized + Send + Sync + 'static {
         key_fingerprint: String,
     ) -> GuardInner;
 
-    /// Set `settings` on a new lock session. The server has `limit` to answer.
-    fn apply_settings(
-        conn: &mut <Self::Db as sqlx::Database>::Connection,
-        settings: &Self::SessionSettings,
-        limit: Duration,
-    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send;
-
-    /// Dedicated single-connection lock pool: no reaping, generation-bumping `after_connect`, and a
-    /// liveness ping before hand-out so a dead session forces a reconnect. DB-agnostic, hence a
-    /// provided default both backends inherit unchanged.
-    fn pool_options(
-        generation: Arc<AtomicU64>,
-        settings: Self::SessionSettings,
-    ) -> sqlx::pool::PoolOptions<Self::Db> {
-        let options = sqlx::pool::PoolOptions::<Self::Db>::new()
+    /// Dedicated single-connection lock pool: no reaping, and a liveness ping before hand-out so a
+    /// dead session forces a reconnect. DB-agnostic, hence a provided default both backends
+    /// inherit unchanged.
+    fn pool_options() -> sqlx::pool::PoolOptions<Self::Db> {
+        sqlx::pool::PoolOptions::<Self::Db>::new()
             .max_connections(1)
             .min_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-            .test_before_acquire(true);
-        let limit = options.get_acquire_timeout();
-        options.after_connect(move |conn, _meta| {
-            let generation = Arc::clone(&generation);
-            let settings = settings.clone();
-            Box::pin(async move {
-                Self::apply_settings(conn, &settings, limit).await?;
-                // Release-ordered so a subsequent Acquire-load after `acquire()` observes the bump.
-                generation.fetch_add(1, Ordering::Release);
-                Ok(())
-            })
-        })
+            .test_before_acquire(true)
     }
+
+    /// Open the lock pool. Each new session gets `settings`, then `on_connected` runs.
+    fn connect_pool(
+        opts: Self::ConnectOptions,
+        settings: &Self::SessionSettings,
+        on_connected: impl Fn() + Send + Sync + 'static,
+    ) -> impl std::future::Future<Output = Result<sqlx::Pool<Self::Db>, sqlx::Error>> + Send;
 
     /// Classify an `sqlx` error as "the session is gone". Defaults to the shared classifier; a
     /// backend may override to recognize its own transport codes.
@@ -735,27 +721,21 @@ struct LockSource<B: NativeBackend> {
 }
 
 #[cfg(any(feature = "pg", feature = "mysql"))]
-impl<B: NativeBackend> LockSource<B>
-where
-    // Ties the associated options type to the one `PoolOptions::connect_with` expects.
-    <B::Db as sqlx::Database>::Connection: sqlx::Connection<Options = B::ConnectOptions>,
-{
+impl<B: NativeBackend> LockSource<B> {
     async fn session(&self) -> Result<&Arc<Session<B>>, DbLockError> {
         self.cell
             .get_or_try_init(|| async {
                 let generation = Arc::new(AtomicU64::new(0));
-                let pool = match &self.spec {
-                    ConnectSpec::Dsn(dsn) => {
-                        B::pool_options(Arc::clone(&generation), B::SessionSettings::default())
-                            .connect(dsn)
-                            .await?
-                    }
-                    ConnectSpec::Options(opts, settings) => {
-                        B::pool_options(Arc::clone(&generation), settings.clone())
-                            .connect_with((**opts).clone())
-                            .await?
-                    }
+                let (opts, settings) = match &self.spec {
+                    ConnectSpec::Dsn(dsn) => (dsn.parse()?, B::SessionSettings::default()),
+                    ConnectSpec::Options(opts, settings) => ((**opts).clone(), settings.clone()),
                 };
+                let connected = Arc::clone(&generation);
+                let pool = B::connect_pool(opts, &settings, move || {
+                    // Release-ordered so a subsequent Acquire-load after `acquire()` observes the bump.
+                    connected.fetch_add(1, Ordering::Release);
+                })
+                .await?;
                 Ok(Arc::new(build_session::<B>(
                     pool,
                     generation,
@@ -1074,12 +1054,14 @@ impl NativeBackend for PgBackend {
         stable_lock_key(canonical)
     }
 
-    async fn apply_settings(
-        conn: &mut sqlx::PgConnection,
+    async fn connect_pool(
+        opts: Self::ConnectOptions,
         settings: &Self::SessionSettings,
-        limit: Duration,
-    ) -> Result<(), sqlx::Error> {
-        settings.apply(conn, limit).await
+        on_connected: impl Fn() + Send + Sync + 'static,
+    ) -> Result<sqlx::PgPool, sqlx::Error> {
+        settings
+            .connect_pool(Self::pool_options(), opts, on_connected)
+            .await
     }
 
     fn build_guard_inner(
@@ -1178,12 +1160,18 @@ impl NativeBackend for MySqlBackend {
         mysql_lock_name(canonical)
     }
 
-    async fn apply_settings(
-        _conn: &mut sqlx::MySqlConnection,
+    async fn connect_pool(
+        opts: Self::ConnectOptions,
         _settings: &Self::SessionSettings,
-        _limit: Duration,
-    ) -> Result<(), sqlx::Error> {
-        Ok(())
+        on_connected: impl Fn() + Send + Sync + 'static,
+    ) -> Result<sqlx::MySqlPool, sqlx::Error> {
+        Self::pool_options()
+            .after_connect(move |_conn, _meta| {
+                on_connected();
+                Box::pin(async { Ok(()) })
+            })
+            .connect_with(opts)
+            .await
     }
 
     fn build_guard_inner(

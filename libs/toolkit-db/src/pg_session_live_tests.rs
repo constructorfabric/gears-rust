@@ -54,6 +54,7 @@ async fn every_pooled_session_has_the_runtime_parameters() {
             params: Some(params(&[
                 ("lock_timeout", "7s"),
                 ("search_path", "public, pg_catalog"),
+                ("extra_float_digits", "0"),
             ])),
             pool: Some(PoolCfg {
                 max_conns: Some(1),
@@ -74,7 +75,8 @@ async fn every_pooled_session_has_the_runtime_parameters() {
             .query_one_raw(Statement::from_string(
                 sea_orm::DbBackend::Postgres,
                 "SELECT pg_backend_pid() AS pid, current_setting('lock_timeout') AS lock_timeout, \
-                 current_setting('search_path') AS search_path",
+                 current_setting('search_path') AS search_path, \
+                 current_setting('extra_float_digits') AS extra_float_digits",
             ))
             .await
             .unwrap()
@@ -83,6 +85,10 @@ async fn every_pooled_session_has_the_runtime_parameters() {
         assert_eq!(
             row.try_get::<String>("", "search_path").unwrap(),
             "public, pg_catalog"
+        );
+        assert_eq!(
+            row.try_get::<String>("", "extra_float_digits").unwrap(),
+            "0"
         );
         sessions.push(row.try_get::<i32>("", "pid").unwrap());
     }
@@ -94,10 +100,16 @@ async fn every_pooled_session_has_the_runtime_parameters() {
 #[tokio::test]
 async fn a_refused_runtime_parameter_fails_the_connect_with_the_servers_reason() {
     let (_container, config) = start_postgres().await;
-    for (name, value) in [
-        ("lock_timeout", "ten"),
-        ("lock_timeoutt", "7s"),
-        ("log_disconnections", "on"),
+    for (name, value, reason) in [
+        ("lock_timeout", "ten", "invalid value"),
+        (
+            "lock_timeoutt",
+            "7s",
+            "unrecognized configuration parameter",
+        ),
+        ("log_disconnections", "on", "after connection start"),
+        ("transaction_isolation", "serializable", "before any query"),
+        ("default_with_oids", "on", "not supported"),
     ] {
         let error = build_db_handle(
             DbConnConfig {
@@ -109,6 +121,43 @@ async fn a_refused_runtime_parameter_fails_the_connect_with_the_servers_reason()
         .await
         .expect_err("the server refuses the parameter")
         .to_string();
-        assert!(error.contains(&format!("\"{name}\"")), "{error}");
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// The driver reads the server's answers by the values it sends at login, so `params` must not
+/// change them.
+#[tokio::test]
+async fn the_drivers_own_session_parameters_are_kept() {
+    let (_container, config) = start_postgres().await;
+    let handle = build_db_handle(
+        DbConnConfig {
+            params: Some(params(&[
+                ("client_encoding", "LATIN1"),
+                ("DateStyle", "German"),
+                ("TimeZone", "Europe/Berlin"),
+            ])),
+            ..config
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (name, value) in [
+        ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("TimeZone", "UTC"),
+    ] {
+        let row = handle
+            .sea
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                format!("SELECT current_setting('{name}') AS value"),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>("", "value").unwrap(), value, "{name}");
     }
 }
