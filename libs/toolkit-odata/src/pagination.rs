@@ -7,97 +7,101 @@ use chrono::SecondsFormat;
 /// Produces a stable string representation for deterministic hashing
 #[must_use]
 pub fn normalize_filter_for_hash(expr: &ast::Expr) -> String {
-    /// Writes a chain of `and`/`or` in a loop, because it is as deep as it is long:
-    /// `AND(OR(a,b),c)` is the operators, the first operand, and then the others.
-    fn normalize_expr(mut expr: &ast::Expr) -> String {
-        let mut out = String::new();
-        let mut operands = Vec::new();
-        loop {
-            match expr {
-                ast::Expr::And(left, right) => {
-                    out.push_str("AND(");
-                    operands.push(right);
-                    expr = left;
-                }
-                ast::Expr::Or(left, right) => {
-                    out.push_str("OR(");
-                    operands.push(right);
-                    expr = left;
-                }
-                _ => break,
-            }
+    /// `AND(OR(a,b),c)` is the operators from the last to the first, the first operand,
+    /// and then the others.
+    fn write_expr(out: &mut String, expr: &ast::Expr) {
+        let (first, rest) = expr.split_chain();
+        for (op, _) in rest.iter().rev() {
+            out.push_str(match op {
+                ast::LogicalOperator::And => "AND(",
+                ast::LogicalOperator::Or => "OR(",
+            });
         }
-        out.push_str(&normalize_operand(expr));
-        for operand in operands.into_iter().rev() {
+        write_operand(out, first);
+        for (_, operand) in rest {
             out.push(',');
-            out.push_str(&normalize_expr(operand));
+            write_expr(out, operand);
             out.push(')');
         }
-        out
     }
 
-    fn normalize_operand(expr: &ast::Expr) -> String {
-        match expr {
-            ast::Expr::And(..) | ast::Expr::Or(..) => normalize_expr(expr),
-            ast::Expr::Not(inner) => {
-                format!("NOT({})", normalize_expr(inner))
+    fn write_list(out: &mut String, list: &[ast::Expr]) {
+        for (i, item) in list.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-            ast::Expr::Compare(left, op, right) => {
-                let op_str = match op {
-                    ast::CompareOperator::Eq => "EQ",
-                    ast::CompareOperator::Ne => "NE",
-                    ast::CompareOperator::Gt => "GT",
-                    ast::CompareOperator::Ge => "GE",
-                    ast::CompareOperator::Lt => "LT",
-                    ast::CompareOperator::Le => "LE",
-                };
-                format!(
-                    "CMP({},{},{})",
-                    normalize_expr(left),
-                    op_str,
-                    normalize_expr(right)
-                )
-            }
-            ast::Expr::In(expr, list) => {
-                let list_str = list
-                    .iter()
-                    .map(normalize_expr)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("IN({},{})", normalize_expr(expr), list_str)
-            }
-            ast::Expr::Function(name, args) => {
-                let args_str = args
-                    .iter()
-                    .map(normalize_expr)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("FN({},{})", name.to_lowercase(), args_str)
-            }
-            ast::Expr::Identifier(name) => {
-                format!("ID({})", name.to_lowercase())
-            }
-            ast::Expr::Value(value) => match value {
-                ast::Value::Null => "NULL".to_owned(),
-                ast::Value::Bool(b) => format!("BOOL({b})"),
-                ast::Value::Number(n) => format!("NUM({})", n.normalized()),
-                ast::Value::Uuid(u) => {
-                    format!("UUID({})", u.as_hyphenated().to_string().to_lowercase())
-                }
-                ast::Value::DateTime(dt) => {
-                    format!(
-                        "DATETIME({})",
-                        dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
-                    )
-                }
-                ast::Value::Date(d) => format!("DATE({})", d.format("%Y-%m-%d")),
-                ast::Value::Time(t) => format!("TIME({})", t.format("%H:%M:%S%.f")),
-                ast::Value::String(s) => format!("STR({s})"),
-            },
+            write_expr(out, item);
         }
     }
 
-    normalize_expr(expr)
+    fn write_operand(out: &mut String, expr: &ast::Expr) {
+        match expr {
+            ast::Expr::And(..) | ast::Expr::Or(..) => write_expr(out, expr),
+            ast::Expr::Not(inner) => {
+                out.push_str("NOT(");
+                write_expr(out, inner);
+                out.push(')');
+            }
+            ast::Expr::Compare(left, op, right) => {
+                out.push_str("CMP(");
+                write_expr(out, left);
+                out.push_str(match op {
+                    ast::CompareOperator::Eq => ",EQ,",
+                    ast::CompareOperator::Ne => ",NE,",
+                    ast::CompareOperator::Gt => ",GT,",
+                    ast::CompareOperator::Ge => ",GE,",
+                    ast::CompareOperator::Lt => ",LT,",
+                    ast::CompareOperator::Le => ",LE,",
+                });
+                write_expr(out, right);
+                out.push(')');
+            }
+            ast::Expr::In(expr, list) => {
+                out.push_str("IN(");
+                write_expr(out, expr);
+                out.push(',');
+                write_list(out, list);
+                out.push(')');
+            }
+            ast::Expr::Function(name, args) => {
+                out.push_str("FN(");
+                out.push_str(&name.to_lowercase());
+                out.push(',');
+                write_list(out, args);
+                out.push(')');
+            }
+            ast::Expr::Identifier(name) => {
+                out.push_str("ID(");
+                out.push_str(&name.to_lowercase());
+                out.push(')');
+            }
+            ast::Expr::Value(value) => out.push_str(&normalize_value(value)),
+        }
+    }
+
+    fn normalize_value(value: &ast::Value) -> String {
+        match value {
+            ast::Value::Null => "NULL".to_owned(),
+            ast::Value::Bool(b) => format!("BOOL({b})"),
+            ast::Value::Number(n) => format!("NUM({})", n.normalized()),
+            ast::Value::Uuid(u) => {
+                format!("UUID({})", u.as_hyphenated().to_string().to_lowercase())
+            }
+            ast::Value::DateTime(dt) => {
+                format!(
+                    "DATETIME({})",
+                    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+                )
+            }
+            ast::Value::Date(d) => format!("DATE({})", d.format("%Y-%m-%d")),
+            ast::Value::Time(t) => format!("TIME({})", t.format("%H:%M:%S%.f")),
+            ast::Value::String(s) => format!("STR({s})"),
+        }
+    }
+
+    let mut out = String::new();
+    write_expr(&mut out, expr);
+    out
 }
 
 /// Generate a short hash from a filter expression for cursor consistency checks

@@ -24,7 +24,7 @@ use chrono::{Datelike as _, SecondsFormat};
 use serde::ser::{Error as _, SerializeMap as _};
 use serde::{Serialize, Serializer};
 
-use crate::ast::{CompareOperator, Expr, Value};
+use crate::ast::{CompareOperator, Expr, LogicalOperator, Value};
 use crate::{Error, ODataOrderBy, ODataQuery, SortDir};
 
 /// Encode a filter AST as `OData` `$filter` text.
@@ -113,36 +113,36 @@ fn unrepresentable(detail: String) -> Error {
 /// so an operand is parenthesized exactly when the parser would otherwise
 /// group it differently.
 ///
-/// A chain of `and`/`or` is as deep as it is long, so its left side is read in a
-/// loop: first the opening parentheses, then the operands from left to right.
+/// A chain is written from left to right, after the parentheses that open before it.
 fn write_expr(out: &mut String, expr: &Expr) -> Result<(), Error> {
-    let mut chain = Vec::new();
-    let mut first = expr;
-    loop {
-        match first {
-            Expr::Or(left, right) => {
-                let group_right = matches!(**right, Expr::Or(..));
-                chain.push((" or ", &**right, group_right));
-                first = left;
-            }
-            Expr::And(left, right) => {
-                let group_right = matches!(**right, Expr::Or(..) | Expr::And(..));
-                if matches!(**left, Expr::Or(..)) {
-                    out.push('(');
-                    chain.push((") and ", &**right, group_right));
-                } else {
-                    chain.push((" and ", &**right, group_right));
-                }
-                first = left;
-            }
-            _ => break,
-        }
-    }
+    use LogicalOperator::{And, Or};
+
+    let (first, rest) = expr.split_chain();
+    // The left side of an `and` is a group when it ends in an `or`.
+    let groups = rest
+        .windows(2)
+        .filter(|pair| matches!(pair, [(Or, _), (And, _)]))
+        .count();
+    out.extend(std::iter::repeat_n('(', groups));
 
     write_term(out, first)?;
-    for (operator, right, group_right) in chain.into_iter().rev() {
-        out.push_str(operator);
+    let mut previous = None;
+    for (op, right) in rest {
+        let group_right = match op {
+            Or => {
+                out.push_str(" or ");
+                matches!(right, Expr::Or(..))
+            }
+            And => {
+                if previous == Some(Or) {
+                    out.push(')');
+                }
+                out.push_str(" and ");
+                matches!(right, Expr::Or(..) | Expr::And(..))
+            }
+        };
         write_grouped_if(out, right, group_right)?;
+        previous = Some(op);
     }
     Ok(())
 }

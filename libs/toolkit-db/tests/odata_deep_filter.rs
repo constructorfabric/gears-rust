@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "helpers outside the test functions")]
 
 //! A `$filter` at the limits of the parser becomes SQL without a deep recursion, on the typed
 //! path (`filter_node_to_condition`) and on the legacy one (`expr_to_condition`).
@@ -10,8 +10,8 @@
 use sea_orm::entity::prelude::*;
 use sea_orm::{Condition, DbBackend, QueryFilter, QueryTrait};
 use toolkit_db::odata::{
-    FieldMap, FieldToColumn, expr_to_condition, filter_node_to_condition,
-    filter_node_to_condition_with,
+    FieldMap, FieldToColumn, FilterPredicate, expr_to_condition, filter_node_to_condition,
+    filter_node_to_condition_with, filter_predicate_to_condition,
 };
 use toolkit_odata::filter::{
     FieldKind, FilterField, FilterNode, FilterOp, ODataValue, parse_odata_filter,
@@ -228,25 +228,48 @@ fn the_error_names_the_first_wrong_operand() {
     assert!(legacy.contains("first"), "{legacy}");
 }
 
+/// An error of a caller that is not a string.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    Value(ODataValue),
+    List,
+    Shared(String),
+}
+impl From<String> for Refused {
+    fn from(detail: String) -> Self {
+        Self::Shared(detail)
+    }
+}
+
 /// The caller converts the predicates and only those, and this crate joins them.
 #[test]
 fn a_caller_can_convert_the_predicates_itself() {
     let node =
         parse_odata_filter::<Id>("not (id eq 1 or id in (2, 3)) and id eq 4 and id eq 5").unwrap();
-    let predicate = |node: &FilterNode<Id>| match node {
-        FilterNode::InList { .. } => Ok(Condition::all().add(ent::Column::Id.is_null())),
-        FilterNode::Binary { .. } => filter_node_to_condition::<Id, Mapper>(node),
-        other => panic!("not a predicate: {other:?}"),
+    let predicate = |predicate: FilterPredicate<'_, Id>| match predicate {
+        FilterPredicate::InList { .. } => Ok(Condition::all().add(ent::Column::Id.is_null())),
+        other @ FilterPredicate::Binary { .. } => {
+            filter_predicate_to_condition::<Id, Mapper>(other)
+        }
     };
     assert_eq!(
         render(filter_node_to_condition_with(&node, &predicate).unwrap()),
         "(NOT (id = 1 OR t.id IS NULL)) AND id = 4 AND id = 5"
     );
 
-    let error = filter_node_to_condition_with(&node, &|node: &FilterNode<Id>| match node {
-        FilterNode::Binary { value, .. } => Err(format!("{value:?}")),
-        _ => Err("a later operand".to_owned()),
-    })
-    .unwrap_err();
-    assert!(error.contains('1'), "the first error: {error}");
+    let refuse = |predicate: FilterPredicate<'_, Id>| {
+        Err::<Condition, _>(match predicate {
+            FilterPredicate::Binary { value, .. } => Refused::Value(value.clone()),
+            FilterPredicate::InList { .. } => Refused::List,
+        })
+    };
+    let error = filter_node_to_condition_with(&node, &refuse).unwrap_err();
+    assert_eq!(error, Refused::Value(ODataValue::Number(1.into())));
+
+    let bad = FilterNode::Composite {
+        op: FilterOp::Eq,
+        children: vec![],
+    };
+    let error = filter_node_to_condition_with(&bad, &refuse).unwrap_err();
+    assert!(matches!(error, Refused::Shared(_)), "{error:?}");
 }

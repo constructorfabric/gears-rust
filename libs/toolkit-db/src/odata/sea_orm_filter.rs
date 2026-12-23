@@ -222,20 +222,36 @@ where
     F: FilterField,
     M: FieldToColumn<F>,
 {
-    filter_node_to_condition_with(filter, &predicate_to_condition::<F, M>)
+    filter_node_to_condition_with(filter, &filter_predicate_to_condition::<F, M>)
 }
 
-/// Converts a predicate (`Binary` or `InList`) with the `FieldToColumn` mapping.
-fn predicate_to_condition<F, M>(filter: &FilterNode<F>) -> Result<Condition, String>
+/// A [`FilterNode`] without logical operators: a comparison of one field.
+#[derive(Debug, Clone, Copy)]
+pub enum FilterPredicate<'a, F> {
+    /// `field op value`, where `op` can be a string function such as `contains`.
+    Binary {
+        field: F,
+        op: FilterOp,
+        value: &'a ODataValue,
+    },
+    /// `field in (values)`.
+    InList { field: F, values: &'a [ODataValue] },
+}
+
+/// Converts a predicate with the `FieldToColumn` mapping, as [`filter_node_to_condition`]
+/// does.
+///
+/// # Errors
+/// Returns an error string if the operator or a value is not valid for the field.
+pub fn filter_predicate_to_condition<F, M>(
+    predicate: FilterPredicate<'_, F>,
+) -> Result<Condition, String>
 where
     F: FilterField,
     M: FieldToColumn<F>,
 {
-    match filter {
-        FilterNode::Composite { .. } | FilterNode::Not(_) => {
-            filter_node_to_condition::<F, M>(filter)
-        }
-        FilterNode::Binary { field, op, value } => {
+    match predicate {
+        FilterPredicate::Binary { field, op, value } => {
             // Map DTO field to database column. The `map_value` hook
             // runs per-field-instance and per-operator so a mapper can
             // translate wire-shape values (e.g. enum-as-string
@@ -245,20 +261,20 @@ where
             // differ between the two shapes (typically the ordered
             // comparisons). Default impl is identity and accepts every
             // operator, so existing call sites are unaffected.
-            let column = M::map_field(*field);
-            let mapped = M::map_value(*field, *op, value)?;
-            build_binary_condition(column, *op, &mapped)
+            let column = M::map_field(field);
+            let mapped = M::map_value(field, op, value)?;
+            build_binary_condition(column, op, &mapped)
         }
-        FilterNode::InList { field, values } => {
+        FilterPredicate::InList { field, values } => {
             if values.is_empty() {
                 return Err("IN list must not be empty".to_owned());
             }
-            let column = M::map_field(*field);
+            let column = M::map_field(field);
             let kind = field.kind();
             let sea_values: Vec<sea_orm::Value> = values
                 .iter()
                 .map(|v| {
-                    let mapped = M::map_value(*field, FilterOp::In, v)?;
+                    let mapped = M::map_value(field, FilterOp::In, v)?;
                     odata_value_to_sea_value_for_kind(&mapped, kind)
                 })
                 .collect::<Result<_, _>>()?;
@@ -272,28 +288,37 @@ where
 ///
 /// Use it when a field needs SQL that a `FieldToColumn` mapping cannot express, such as a
 /// subquery. This function joins the predicates, so a long filter needs little stack.
-/// `predicate` receives only `Binary` and `InList` nodes, in the order of the filter, and
-/// can pass the ones it does not handle to [`filter_node_to_condition`].
+/// `predicate` receives the predicates in the order of the filter, and can pass the ones it
+/// does not handle to [`filter_predicate_to_condition`]. Its error type is the caller's own.
 ///
 /// # Errors
-/// Returns the first error of `predicate`, or an error string if a composite node has an
-/// operator other than `and` and `or`.
-pub fn filter_node_to_condition_with<F, P>(
+/// Returns the first error of `predicate`, or an error made from a string if a composite
+/// node has an operator other than `and` and `or`.
+pub fn filter_node_to_condition_with<F, P, E>(
     filter: &FilterNode<F>,
     predicate: &P,
-) -> Result<Condition, String>
+) -> Result<Condition, E>
 where
     F: FilterField,
-    P: Fn(&FilterNode<F>) -> Result<Condition, String>,
+    P: Fn(FilterPredicate<'_, F>) -> Result<Condition, E>,
+    E: From<String>,
 {
     match filter {
-        FilterNode::Binary { .. } | FilterNode::InList { .. } => predicate(filter),
+        FilterNode::Binary { field, op, value } => predicate(FilterPredicate::Binary {
+            field: *field,
+            op: *op,
+            value,
+        }),
+        FilterNode::InList { field, values } => predicate(FilterPredicate::InList {
+            field: *field,
+            values,
+        }),
         FilterNode::Composite { op, children } => {
             // Combine child conditions with AND or OR
             let any = match op {
                 FilterOp::And => false,
                 FilterOp::Or => true,
-                _ => return Err(format!("Invalid composite operator: {op:?}")),
+                _ => return Err(format!("Invalid composite operator: {op:?}").into()),
             };
 
             // A chain of one operator is nested in the first child and is as deep as it
@@ -314,7 +339,7 @@ where
                 .into_iter()
                 .rev()
                 .map(|operand| filter_node_to_condition_with(operand, predicate))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, E>>()?;
             Ok(join_balanced(any, parts))
         }
         FilterNode::Not(inner) => {

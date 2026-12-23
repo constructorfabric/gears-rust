@@ -1,8 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! A chain of `and`/`or` is a tree that is as deep as the chain is long. The readers of the
 //! tree take its left side in a loop, and what they return does not change.
 
+use toolkit_odata::ast::{Expr, LogicalOperator};
 use toolkit_odata::filter::{FieldKind, FilterField, FilterNode, FilterOp, parse_odata_filter};
 use toolkit_odata::pagination::{normalize_filter_for_hash, short_filter_hash};
 use toolkit_odata::parse_filter_string;
@@ -56,6 +55,27 @@ fn the_longest_chain_needs_little_stack() {
             .join()
             .unwrap();
     }
+}
+
+#[test]
+fn a_chain_splits_into_operands_in_the_order_of_the_text() {
+    use LogicalOperator::{And, Or};
+    let id = |name: &str| Expr::Identifier(name.to_owned());
+
+    let single = id("a");
+    assert_eq!(single.split_chain(), (&id("a"), vec![]));
+    let negated = !id("a").or(id("b"));
+    assert_eq!(negated.split_chain(), (&negated, vec![]));
+
+    let group = id("c").or(id("d"));
+    let chain = id("a").or(id("b")).and(group.clone()).or(id("e"));
+    assert_eq!(
+        chain.split_chain(),
+        (
+            &id("a"),
+            vec![(Or, &id("b")), (And, &group), (Or, &id("e"))]
+        )
+    );
 }
 
 /// Gears match on the two children of each operator.

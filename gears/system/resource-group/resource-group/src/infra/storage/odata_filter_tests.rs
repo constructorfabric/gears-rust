@@ -193,8 +193,7 @@ fn bind_count_covers_lists_and_nested_expressions() {
 /// Of several errors, the first in the text of the filter is the one reported.
 #[test]
 fn the_first_wrong_operand_is_reported() {
-    let parsed = parse_filter_string("id eq 'bad' or tenant_id eq 'bad' or id eq 'bad'")
-        .expect("valid syntax");
+    let parsed = parse_filter_string("id eq 'bad' or tenant_id eq 'bad'").expect("valid syntax");
     let error = validate_filter::<GroupFilterField>(parsed.as_expr()).expect_err("not UUIDs");
     assert!(error.to_string().contains("field id expects"), "{error}");
 

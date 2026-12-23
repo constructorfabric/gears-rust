@@ -72,6 +72,41 @@ pub mod ast {
         pub fn not(self) -> Expr {
             !self
         }
+
+        /// Split a chain of `and`/`or` into its first operand and, in the order of the
+        /// text, each operator with the operand on its right.
+        ///
+        /// A chain is a tree that is as deep as the chain is long, so a reader that calls
+        /// itself for the left side needs stack for each operator, and a long filter can
+        /// overflow it. Read a chain with this method instead: it walks the left side in a
+        /// loop, and only groups in parentheses are left to nest.
+        ///
+        /// Operators apply from left to right: `(a or b) and c` gives `a` and
+        /// `[(Or, b), (And, c)]`. An operand on the right can be a chain itself. The first
+        /// one never is. An expression that is not a chain is its own first operand.
+        #[must_use]
+        pub fn split_chain(&self) -> (&Expr, Vec<(LogicalOperator, &Expr)>) {
+            let mut rest = Vec::new();
+            let mut first = self;
+            loop {
+                let (op, left, right) = match first {
+                    Expr::And(left, right) => (LogicalOperator::And, left, right),
+                    Expr::Or(left, right) => (LogicalOperator::Or, left, right),
+                    _ => break,
+                };
+                rest.push((op, &**right));
+                first = left;
+            }
+            rest.reverse();
+            (first, rest)
+        }
+    }
+
+    /// An operator that joins two expressions. See [`Expr::split_chain`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LogicalOperator {
+        And,
+        Or,
     }
 
     impl std::ops::Not for Expr {

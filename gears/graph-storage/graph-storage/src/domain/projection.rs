@@ -194,9 +194,11 @@ fn expr_mentions_payload(expr: &Expr) -> bool {
         Expr::Identifier(name) => is_payload_name(name),
         Expr::Value(_) => false,
         Expr::Not(inner) => expr_mentions_payload(inner),
-        Expr::And(a, b) | Expr::Or(a, b) | Expr::Compare(a, _, b) => {
-            expr_mentions_payload(a) || expr_mentions_payload(b)
+        Expr::And(..) | Expr::Or(..) => {
+            let (first, rest) = expr.split_chain();
+            expr_mentions_payload(first) || rest.iter().any(|(_, e)| expr_mentions_payload(e))
         }
+        Expr::Compare(a, _, b) => expr_mentions_payload(a) || expr_mentions_payload(b),
         Expr::In(a, list) => expr_mentions_payload(a) || list.iter().any(expr_mentions_payload),
         Expr::Function(_, args) => args.iter().any(expr_mentions_payload),
     }

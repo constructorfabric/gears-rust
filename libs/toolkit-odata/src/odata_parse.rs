@@ -39,8 +39,8 @@ pub fn parse_str(query: impl AsRef<str>) -> Result<Expr, ParseError> {
 
 /// Adds the operators of one chain to the operators of the whole filter.
 /// Called before the chain becomes a tree, so the depth of the AST is bounded. A
-/// chain is as deep as it is long, so code that reads the AST must read the left
-/// side of a chain in a loop, or it needs stack for each operator. The derived `Clone`,
+/// chain is as deep as it is long, so code that reads the AST uses
+/// `ast::Expr::split_chain`, or it needs stack for each operator. The derived `Clone`,
 /// `PartialEq` and `Debug`, and the drop of the tree, do need it: up to 1 MiB in a debug
 /// build for a chain at the limit.
 fn count_operators(total: &Cell<usize>, chain: usize) -> Result<(), ParseError> {

@@ -484,38 +484,26 @@ where
 {
     use core::Expr as X;
 
-    // A chain of one operator is as deep as it is long, so its left side is read in a loop.
-    let mut operands = Vec::new();
-    let mut first = expr;
-    let any = match expr {
-        X::And(..) => {
-            while let X::And(left, right) = first {
-                operands.push(&**right);
-                first = left;
-            }
-            false
-        }
-        X::Or(..) => {
-            while let X::Or(left, right) = first {
-                operands.push(&**right);
-                first = left;
-            }
-            true
-        }
+    let (first, rest) = expr.split_chain();
+    let mut condition = match first {
         X::Not(x) => {
             let inner = expr_to_condition::<E>(x, fmap)?;
-            return Ok(Condition::all().add(inner).not());
+            Condition::all().add(inner).not()
         }
-        predicate => return predicate_to_condition::<E>(predicate, fmap),
+        predicate => predicate_to_condition::<E>(predicate, fmap)?,
     };
-    operands.push(first);
 
-    let parts = operands
-        .into_iter()
-        .rev()
-        .map(|operand| expr_to_condition::<E>(operand, fmap))
-        .collect::<ODataBuildResult<Vec<_>>>()?;
-    Ok(join_balanced(any, parts))
+    // Operands joined by the same operator become one balanced condition, which is the
+    // first operand of the next operator.
+    for run in rest.chunk_by(|(a, _), (b, _)| a == b) {
+        let any = run[0].0 == core::LogicalOperator::Or;
+        let mut parts = vec![condition];
+        for (_, operand) in run {
+            parts.push(expr_to_condition::<E>(operand, fmap)?);
+        }
+        condition = join_balanced(any, parts);
+    }
+    Ok(condition)
 }
 
 /// Converts an expression without logical operators. It is a function of its own, so

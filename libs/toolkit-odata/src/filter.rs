@@ -327,29 +327,17 @@ pub fn convert_expr_to_filter_node<F: FilterField>(
 ) -> FilterResult<FilterNode<F>> {
     use odata_ast::Expr as E;
 
-    // A chain of `and`/`or` is as deep as it is long, so its left side is read in a
-    // loop. The result keeps the shape of the AST: two children for each operator.
-    let mut chain = Vec::new();
-    let mut first = expr;
-    loop {
-        match first {
-            E::And(left, right) => {
-                chain.push((FilterOp::And, &**right));
-                first = left;
-            }
-            E::Or(left, right) => {
-                chain.push((FilterOp::Or, &**right));
-                first = left;
-            }
-            _ => break,
-        }
-    }
-
+    // The result keeps the shape of the AST: two children for each operator.
+    let (first, rest) = expr.split_chain();
     let mut node = match first {
         E::Not(inner) => FilterNode::not(convert_expr_to_filter_node::<F>(inner)?),
         predicate => convert_predicate::<F>(predicate)?,
     };
-    for (op, right) in chain.into_iter().rev() {
+    for (op, right) in rest {
+        let op = match op {
+            odata_ast::LogicalOperator::And => FilterOp::And,
+            odata_ast::LogicalOperator::Or => FilterOp::Or,
+        };
         let children = vec![node, convert_expr_to_filter_node::<F>(right)?];
         node = FilterNode::Composite { op, children };
     }
