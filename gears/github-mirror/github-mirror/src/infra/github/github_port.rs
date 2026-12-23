@@ -28,9 +28,7 @@ use super::github_json::{
     release_record, repository_record, review_comment_record, review_record, review_thread_record,
     roles, tag_record, workflow_job_record, workflow_record, workflow_run_record,
 };
-use super::{
-    FIRST_PAGE_SIZE, FetchedPage, GithubClient, older_than, updated_after_param, within_since,
-};
+use super::{FIRST_PAGE_SIZE, FetchedPage, GithubClient, updated_after_param};
 
 /// The query text is fixed; `owner`, `name` and the pull number travel as
 /// GraphQL variables so no request value is ever spliced into the query
@@ -229,7 +227,6 @@ impl GithubPort for GithubClient {
         &self,
         repo: RepoRef<'_>,
         state: ListingState,
-        since: Option<DateTime<Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {
@@ -248,24 +245,18 @@ impl GithubPort for GithubClient {
         } else {
             None
         };
-        let records: Vec<PullRequestRecord> = fetched
-            .parsed
-            .into_iter()
-            .map(|p| pull_request_record(repo_id, p))
-            .collect();
-        let all_older =
-            !records.is_empty() && records.iter().all(|p| older_than(&p.updated_at, since));
-        let last_page = fetched.next_url.is_none() || all_older;
+        let last_page = fetched.next_url.is_none();
         let mut complete = ListingCompleteness::default();
         complete.set(
             Listing::PullRequests,
-            state == ListingState::All && since.is_none() && last_page,
+            state == ListingState::All && last_page,
         );
         Ok(PullListing {
             complete,
-            pull_requests: records
+            pull_requests: fetched
+                .parsed
                 .into_iter()
-                .filter(|p| within_since(&p.state, &p.updated_at, options.since))
+                .map(|p| pull_request_record(repo_id, p))
                 .collect(),
             contributors,
             stage_etag,

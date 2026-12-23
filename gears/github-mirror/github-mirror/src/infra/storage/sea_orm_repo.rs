@@ -22,7 +22,7 @@ use github_mirror_sdk::{
     ReviewComment, ReviewThread, Tag, Workflow, WorkflowJob, WorkflowRun,
 };
 use sea_orm::prelude::DateTimeUtc;
-use sea_orm::sea_query::{Alias, Expr, Func, LikeExpr};
+use sea_orm::sea_query::{Alias, Expr, Func, LikeExpr, WindowStatement};
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, Order, QuerySelect};
 use toolkit_db::odata::sea_orm_filter::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
@@ -6921,8 +6921,17 @@ async fn newest_session_per_repo<C: DBRunner>(
     outer: sea_orm::Condition,
     limit: Option<u64>,
 ) -> Result<Vec<SyncSessionRecord>, DomainError> {
+    use sea_orm::sea_query::{OverStatement as _, SelectExprTrait as _};
     use sea_orm::{ExprTrait as _, QueryFilter as _};
 
+    let newest_first_per_repo = WindowStatement::new()
+        .partition_by_columns([
+            sync_sessions::Column::TenantId,
+            sync_sessions::Column::RepoFullName,
+        ])
+        .order_by(sync_sessions::Column::CreatedAt, Order::Desc)
+        .order_by(sync_sessions::Column::Id, Order::Desc)
+        .take();
     let mut query = SyncSessionEntity::find()
         .secure()
         .scope_with(scope)
@@ -6930,12 +6939,10 @@ async fn newest_session_per_repo<C: DBRunner>(
         .cte::<SyncSessionEntity>(NEWEST, |body| {
             body.select_only()
                 .column(sync_sessions::Column::Id)
-                .expr_as(
-                    Expr::cust(
-                        "ROW_NUMBER() OVER (PARTITION BY tenant_id, repo_full_name \
-                         ORDER BY created_at DESC, id DESC)",
-                    ),
-                    NEWEST_RANK,
+                .expr(
+                    Func::cust(Alias::new("ROW_NUMBER"))
+                        .over(newest_first_per_repo)
+                        .alias(NEWEST_RANK),
                 )
                 .filter(ranked)
         })

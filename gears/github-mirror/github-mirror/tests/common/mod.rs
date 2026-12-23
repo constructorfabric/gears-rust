@@ -240,7 +240,6 @@ impl GithubPort for FakeGithub {
         &self,
         _repo: RepoRef<'_>,
         state: ListingState,
-        _since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         _options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {

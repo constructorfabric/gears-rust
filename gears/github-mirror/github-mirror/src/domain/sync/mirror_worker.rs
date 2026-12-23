@@ -160,7 +160,7 @@ impl RunState {
             .clone()
     }
 
-    fn mark_complete(&self, complete: &ListingCompleteness) {
+    fn record_completeness(&self, complete: &ListingCompleteness) {
         self.complete
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -593,7 +593,7 @@ impl MirrorWorker {
             if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
                 break;
             }
-            run.mark_complete(&listing.complete);
+            run.record_completeness(&listing.complete);
             listing.issues.retain(|i| swept.insert(i.number));
             let seen: Vec<&str> = listing
                 .issues
@@ -671,7 +671,7 @@ impl MirrorWorker {
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
                     break 'walk;
                 }
-                run.mark_complete(&listing.complete);
+                run.record_completeness(&listing.complete);
                 run.absorb_contributors(std::mem::take(&mut listing.contributors));
                 let comments = count(&listing.comments);
                 let last_page = listing.swept_to_end;
@@ -830,7 +830,7 @@ impl MirrorWorker {
         &self,
         ctx: &WorkerContext,
         state: ListingState,
-        since: Option<DateTime<Utc>>,
+        stop_before: Option<DateTime<Utc>>,
         start: &SweepStart,
         swept: &mut HashSet<i64>,
         stage_etags: &mut BTreeMap<String, String>,
@@ -846,14 +846,25 @@ impl MirrorWorker {
             let pages_at_once = pages_from(page);
             let end = page + pages_at_once;
             let requests =
-                (page..end).map(|p| github.get_pull_requests_page(repo, state, since, p, options));
+                (page..end).map(|p| github.get_pull_requests_page(repo, state, p, options));
             for listing in futures::future::join_all(requests).await {
                 let mut listing = listing?;
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
                     break 'walk;
                 }
-                run.mark_complete(&listing.complete);
-                listing.pull_requests.retain(|p| swept.insert(p.number));
+                if stop_before.is_none() {
+                    run.record_completeness(&listing.complete);
+                }
+                let all_older = !listing.pull_requests.is_empty()
+                    && listing
+                        .pull_requests
+                        .iter()
+                        .all(|p| is_stale(Some(&p.updated_at), stop_before));
+                let last_page = listing.swept_to_end || all_older;
+                listing.pull_requests.retain(|p| {
+                    let wanted = p.state == "open" || !is_stale(Some(&p.updated_at), options.since);
+                    wanted && swept.insert(p.number)
+                });
                 let seen: Vec<&str> = listing
                     .pull_requests
                     .iter()
@@ -864,7 +875,6 @@ impl MirrorWorker {
                 let candidates = pull_candidates(&listing.pull_requests, start.updated_after);
                 run.absorb_contributors(std::mem::take(&mut listing.contributors));
                 let pulls = count(&listing.pull_requests);
-                let last_page = listing.swept_to_end;
                 self.writer
                     .write_pull_listing(&run.scope, run.tenant_id, repo_id, listing)
                     .await?;
@@ -903,7 +913,7 @@ impl MirrorWorker {
                 if page_one_unchanged(start, listing.stage_etag.take(), stage_etags) {
                     break 'walk;
                 }
-                run.mark_complete(&listing.complete);
+                run.record_completeness(&listing.complete);
                 run.absorb_contributors(std::mem::take(&mut listing.contributors));
                 let comments = count(&listing.review_comments);
                 let last_page = listing.swept_to_end;
@@ -1180,7 +1190,7 @@ impl MirrorWorker {
         let run = &self.run;
         let repo_id = run.repo_id()?;
         let with_ci = run.options.scope.collection.actions == CollectionMode::All;
-        run.mark_complete(&listing.complete);
+        run.record_completeness(&listing.complete);
         listing
             .commits
             .retain(|commit| swept.insert(commit.sha.clone()));
@@ -1271,7 +1281,7 @@ impl MirrorWorker {
             listing.tags = github.get_tags(repo, options).await?;
             listing.complete.set(Listing::Tags, true);
         }
-        run.mark_complete(&listing.complete);
+        run.record_completeness(&listing.complete);
         let (labels, milestones, releases, branches, tags) = (
             count(&listing.labels),
             count(&listing.milestones),

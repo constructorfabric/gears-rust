@@ -65,7 +65,6 @@ impl GithubPort for NeverAnswers {
         &self,
         _repo: RepoRef<'_>,
         _state: ListingState,
-        _since: Option<chrono::DateTime<chrono::Utc>>,
         _page: u32,
         _options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {

@@ -73,12 +73,11 @@ impl GithubPort for StopsAfterDiscovery {
         &self,
         repo: RepoRef<'_>,
         state: ListingState,
-        since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {
         self.inner
-            .get_pull_requests_page(repo, state, since, page, options)
+            .get_pull_requests_page(repo, state, page, options)
             .await
     }
 
@@ -603,12 +602,11 @@ impl GithubPort for ListingWithEtag {
         &self,
         repo: RepoRef<'_>,
         state: ListingState,
-        since: Option<chrono::DateTime<chrono::Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError> {
         self.inner
-            .get_pull_requests_page(repo, state, since, page, options)
+            .get_pull_requests_page(repo, state, page, options)
             .await
     }
 

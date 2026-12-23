@@ -579,14 +579,13 @@ async fn walk_pull_pages(
     client: &GithubClient,
     repo: RepoRef<'_>,
     state: ListingState,
-    since: Option<chrono::DateTime<chrono::Utc>>,
     options: &FetchOptions,
     all: &mut PullListing,
 ) -> Result<(), DomainError> {
     let mut page_number = 1;
     loop {
         let page = client
-            .get_pull_requests_page(repo, state, since, page_number, options)
+            .get_pull_requests_page(repo, state, page_number, options)
             .await?;
         let last_page = page.swept_to_end;
         absorb_pull_page(all, page);
@@ -611,15 +610,7 @@ async fn walk_pulls(
         repo_id,
     };
     let mut all = PullListing::default();
-    walk_pull_pages(
-        client,
-        repo,
-        ListingState::All,
-        updated_after,
-        options,
-        &mut all,
-    )
-    .await?;
+    walk_pull_pages(client, repo, ListingState::All, options, &mut all).await?;
     let mut page_number = 1;
     loop {
         let page = client
@@ -2379,7 +2370,6 @@ async fn an_unchanged_first_page_stops_the_pull_and_commit_sweeps_too() {
                 repo_id: 42,
             },
             ListingState::All,
-            None,
             1,
             &options,
         )

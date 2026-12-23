@@ -464,9 +464,8 @@ pub trait GithubPort: Send + Sync {
     ) -> Result<IssueListing, DomainError>;
 
     /// Page `page` of `GET /repos/{owner}/{name}/pulls` for `state`, newest
-    /// update first. GitHub takes no `since` here: the page is marked
-    /// `swept_to_end` once it holds only pulls older than `since`, and closed
-    /// pulls older than `options.since` are left out.
+    /// update first. GitHub takes no `since` here, so the caller decides when
+    /// to stop and which closed pulls to leave out.
     ///
     /// # Errors
     /// As for every [`GithubPort`] read.
@@ -474,7 +473,6 @@ pub trait GithubPort: Send + Sync {
         &self,
         repo: RepoRef<'_>,
         state: ListingState,
-        since: Option<DateTime<Utc>>,
         page: u32,
         options: &FetchOptions,
     ) -> Result<PullListing, DomainError>;

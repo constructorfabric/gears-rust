@@ -26,24 +26,6 @@ use crate::redact::redacted_word;
 const FIRST_PAGE_SIZE: u32 = 100;
 const ACCEPT_JSON: &str = "application/vnd.github+json";
 
-fn within_since(state: &str, updated_at: &str, since: Option<DateTime<Utc>>) -> bool {
-    let Some(since) = since else {
-        return true;
-    };
-    if state == "open" {
-        return true;
-    }
-    DateTime::parse_from_rfc3339(updated_at).is_ok_and(|at| at.with_timezone(&Utc) >= since)
-}
-
-/// Whether `updated_at` is older than a bound this sweep was given. No
-/// bound means nothing is too old.
-fn older_than(updated_at: &str, bound: Option<DateTime<Utc>>) -> bool {
-    bound.is_some_and(|bound| {
-        DateTime::parse_from_rfc3339(updated_at).is_ok_and(|at| at.with_timezone(&Utc) < bound)
-    })
-}
-
 fn updated_after_param(updated_after: Option<DateTime<Utc>>) -> String {
     updated_after.map_or_else(String::new, |at| {
         format!(
