@@ -29,6 +29,8 @@ description: "Technical design of the gitlab-mirror gear: how it reads GitLab in
   - [Priority Tiers](#priority-tiers)
   - [Request Budget](#request-budget)
   - [Security](#security)
+  - [Deletion, Retention and Audit](#deletion-retention-and-audit)
+  - [CLI](#cli)
   - [Configuration](#configuration)
   - [Points to Check During Implementation](#points-to-check-during-implementation)
 - [5. Traceability](#5-traceability)
@@ -47,7 +49,7 @@ Three facts about GitLab shape the design:
 
 | GitLab fact | Consequence | Section |
 |---|---|---|
-| Comments can be listed only per item | Comments are read through GraphQL, many items per request | [3.8.1](#381-reading-comments-in-batches) |
+| There is no list of all comments, only a list per item | Comments are read through GraphQL, many items per request | [3.8.1](#381-reading-comments-in-batches) |
 | An unchanged page (`304`) still costs a request, and `updated_at` misses some changes | The gear asks only for changed items, and reads recently changed items once more | [3.8.2](#382-change-detection) |
 | Issues and merge requests are numbered separately | Every key and every reference to an item holds its type | [3.8.3](#383-item-identity) |
 
@@ -60,25 +62,25 @@ The numbers in this document were measured without a token on the public project
 | Requirement | Design Response |
 |---|---|
 | `cpt-cf-gitlab-mirror-fr-connection` | `glm_connections`; every table has `connection_id` in its key |
-| `cpt-cf-gitlab-mirror-fr-allowed-servers` | `allowed_servers` in the configuration, checked when a connection is saved and again before each sync; see [Security](#security) |
-| `cpt-cf-gitlab-mirror-fr-session-init` | A check before Discovery reads the token's scopes and the server's version |
+| `cpt-cf-gitlab-mirror-fr-allowed-servers` | `allowed_servers` in the configuration, host and port, checked when a connection is saved and again before each sync; see [Security](#security) |
+| `cpt-cf-gitlab-mirror-fr-session-init` | A check before Discovery reads the token's scopes and user and the server's version; `glm_active_syncs` holds the settings a second request is compared with |
 | `cpt-cf-gitlab-mirror-fr-session-resume` | `glm_project_sync_status` stays `in_progress` until a run completes; resume queues those projects again |
 | `cpt-cf-gitlab-mirror-fr-sync-deadline` | `sync_deadline_minutes` cancels the run in order |
 | `cpt-cf-gitlab-mirror-fr-idempotent` | Every write is an upsert on tenant, connection and GitLab id |
 | `cpt-cf-gitlab-mirror-fr-sync-scope` | `ScopeConfig`: object kinds, plus `jobs`, `reactions` and `activity` as `all`, `open` or `none` |
-| `cpt-cf-gitlab-mirror-fr-project-discovery` | Discovery reads `/projects/:id` by path and stores the numeric id; later syncs use the id |
+| `cpt-cf-gitlab-mirror-fr-project-discovery` | Discovery reads `/projects/:id` by path and stores the numeric id; later syncs use the id; one path leads to one project, see [3.8.3](#383-item-identity) |
 | `cpt-cf-gitlab-mirror-fr-issue-refinement` | Issue batches of 50 through GraphQL; see [3.8.1](#381-reading-comments-in-batches) |
-| `cpt-cf-gitlab-mirror-fr-mr-refinement` | Merge request batches of 20 through GraphQL, and one REST call per merge request for its diffs |
-| `cpt-cf-gitlab-mirror-fr-commit-ci-refinement` | Commits through GraphQL, diffs and statuses through REST; pipelines and jobs through REST |
+| `cpt-cf-gitlab-mirror-fr-mr-refinement` | Merge request batches of 20 through GraphQL, and REST for the diffs, 100 files per call |
+| `cpt-cf-gitlab-mirror-fr-commit-ci-refinement` | Commits through REST, their authors' accounts through GraphQL; see [3.8.2](#382-change-detection) |
 | `cpt-cf-gitlab-mirror-fr-contributor-derivation` | Built from stored rows at the end of a run |
 | `cpt-cf-gitlab-mirror-fr-sync-order` | Task priorities; `opened` and `locked` count as open, `merged` and `closed` as finished |
 | `cpt-cf-gitlab-mirror-fr-cost-efficiency` | Lists filtered by `updated_after`, batches, stored validators; see [Request Budget](#request-budget) |
 | `cpt-cf-gitlab-mirror-fr-change-detection` | The settle rule of [3.8.2](#382-change-detection) |
-| `cpt-cf-gitlab-mirror-fr-rate-limit` | One controller per server and token; see [3.8.5](#385-rate-limits) |
+| `cpt-cf-gitlab-mirror-fr-rate-limit` | One controller per server and GitLab user; see [3.8.5](#385-rate-limits) |
 | `cpt-cf-gitlab-mirror-fr-memory-efficiency` | Page-by-page writes; the queue stops taking list pages at 10,000 waiting tasks |
 | `cpt-cf-gitlab-mirror-fr-parallel-fetch` | `max_concurrent_syncs`, `max_concurrent_tasks`, `max_concurrent_requests` |
 | `cpt-cf-gitlab-mirror-fr-stale-refresh` | A refresh interval per kind and state; see [3.8.2](#382-change-detection) |
-| `cpt-cf-gitlab-mirror-fr-completeness-check` | `commitCount` and `fileCount` against stored rows; lists end at "no next page"; at most 3 repairs |
+| `cpt-cf-gitlab-mirror-fr-completeness-check` | Counts against stored rows, at most 3 repairs, a list of gaps in the summary; see [3.8.9](#389-verification) |
 | `cpt-cf-gitlab-mirror-fr-removed-items` | The full listing of [3.8.4](#384-full-listing-and-removed-items) |
 | `cpt-cf-gitlab-mirror-fr-raw-storage` | `ResponseStore`, always per tenant and connection |
 | `cpt-cf-gitlab-mirror-fr-normalized-storage` | One table per kind; see [3.8.3](#383-item-identity) |
@@ -88,16 +90,16 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-fr-extended-api` | Routes under `/gitlab-mirror/v1` |
 | `cpt-cf-gitlab-mirror-fr-multi-tenancy` | `tenant_id` in every table, added to every query by the secure ORM |
 | `cpt-cf-gitlab-mirror-fr-access-control` | Policy check per operation; `PRIVATE-TOKEN` from callers is dropped unread |
-| `cpt-cf-gitlab-mirror-fr-confidential-data` | Server-side filter plus `ContentFilter`; see [3.8.6](#386-confidential-data) |
+| `cpt-cf-gitlab-mirror-fr-confidential-data` | Server-side filter, `ContentFilter`, and a version check on every write; see [3.8.6](#386-confidential-data) |
 | `cpt-cf-gitlab-mirror-fr-public-api` | `Service` in Rust, and `GitlabMirrorClientV1` in the SDK |
 | `cpt-cf-gitlab-mirror-fr-env-independence` | Settings come only from the gear's config; only the CLI crate reads the environment |
 | `cpt-cf-gitlab-mirror-fr-logging` | `tracing` spans that carry the session id |
 | `cpt-cf-gitlab-mirror-fr-log-redaction` | One redaction function that every logged URL, header and error passes through |
 | `cpt-cf-gitlab-mirror-fr-sync-summary` | `SyncSummary`, stored as the session's `summary_json` |
 | `cpt-cf-gitlab-mirror-fr-progress` | Weighted phases, written with the heartbeat |
-| `cpt-cf-gitlab-mirror-fr-telemetry` | Totals per session, and one JSON line per request when a file is configured |
+| `cpt-cf-gitlab-mirror-fr-telemetry` | Totals in the session row, updated with the heartbeat; one JSON line per request when `telemetry_dir` is set |
 | `cpt-cf-gitlab-mirror-fr-cli-crate` | `gitlab-mirror-cli` starts the gear in its own process |
-| `cpt-cf-gitlab-mirror-fr-cli-sync` | Maps to the same `Service` call as the REST route |
+| `cpt-cf-gitlab-mirror-fr-cli-sync` | Maps to the same `Service` call as the REST route; see [CLI](#cli) |
 | `cpt-cf-gitlab-mirror-fr-cli-query` | Reads stored rows; `--type issue` or `--type mr` goes with `--number` |
 | `cpt-cf-gitlab-mirror-fr-cli-management` | `status`, `check-rate-limit`, `clear-cache` |
 | `cpt-cf-gitlab-mirror-fr-cli-config` | One TOML file over the built-in template |
@@ -111,11 +113,17 @@ The numbers in this document were measured without a token on the public project
 |---|---|---|---|
 | `cpt-cf-gitlab-mirror-nfr-reliability` | Sync engine, storage | One transaction per task; upserts; progress marks move only after a complete walk | Tests that stop a run at every phase and compare the final rows |
 | `cpt-cf-gitlab-mirror-nfr-rate-compliance` | `RateController` | A request starts only when its budget allows it; 10% of each limit is kept free | Sync against a fake server that counts `429` answers |
-| `cpt-cf-gitlab-mirror-nfr-memory-efficiency` | `GitlabClient`, queue | Page-by-page writes; 64 MiB cap per response; bounded queue | Memory measured on a generated project of 150,000 items |
+| `cpt-cf-gitlab-mirror-nfr-memory-efficiency` | `GitlabClient`, queue | Page-by-page writes; 64 MiB cap per response, and 128 MiB for all responses being read at one time; bounded queue | Memory measured on a generated project of 150,000 items |
 | `cpt-cf-gitlab-mirror-nfr-code-coverage` | CI | A coverage job with `--fail-under-lines 85`, copied from GitHub Mirror | The CI job itself |
 | `cpt-cf-gitlab-mirror-nfr-security` | Connections, `ContentFilter`, storage | Tokens only in the credential store; nothing shared between tenants | Tests that search all output for a known token, and tests with two tenants |
-| `cpt-cf-gitlab-mirror-nfr-parallel-sync` | `SyncPoolRunner` | One queue per tenant, served in turn | Timed run of 10 projects against a fake server |
-| `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | Deletion per project, connection and tenant; erasure of a person; maximum age of raw responses | Test that searches the database and raw responses after an erasure |
+| `cpt-cf-gitlab-mirror-nfr-parallel-sync` | `SyncPoolRunner` | One queue per tenant, served in turn | Timed run of 10 projects against a fake server, with `max_concurrent_syncs` set to 10 |
+| `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | See [Deletion, Retention and Audit](#deletion-retention-and-audit) and [3.8.7](#387-erasing-a-person) | Test that searches the database and raw responses after an erasure |
+
+#### Key ADRs
+
+| ADR ID | Decision Summary |
+|---|---|
+| `cpt-cf-gitlab-mirror-adr-gitlab-shaped-routes` | The GitLab-shaped routes keep GitLab's paths and error bodies, as an exception to two platform rules |
 
 ### 1.3 Architecture Layers
 
@@ -193,7 +201,7 @@ A query may have a complexity of at most 250 with a token (200 without), may run
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-constraint-rest-paging`
 
-Page numbers work only up to 50,000 rows on gitlab.com, and merge requests and pipelines have no other REST paging. A longer list is read in parts: when a walk reaches row 40,000, it starts again at page 1 with `updated_before` set to the oldest `updated_at` seen.
+Page numbers work only up to 50,000 rows on gitlab.com, and merge requests and pipelines have no other REST paging. A longer list is read in parts: when a walk reaches row 40,000, it starts again at page 1 with `updated_before` set to the oldest `updated_at` seen. That bound includes rows with the same time, so rows at the border are read twice and none is skipped. If all 40,000 rows of a part have the same time, the walk cannot go on: it ends as incomplete, and the gap is reported.
 
 #### Storage Engines
 
@@ -288,13 +296,13 @@ Groups items into GraphQL queries, continues inner lists that have more pages, a
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-gitlab-client`
 
-REST and GraphQL calls to one server with one token: paging, retries, validators and the response size cap. Follows links and redirects only on the connection's own host.
+REST and GraphQL calls to one server with one token: paging, retries, validators and the response size cap. Follows links and redirects only when scheme, host and port are those of the connection.
 
 #### RateController
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-rate-controller`
 
-Decides when a request may start. One controller exists for each pair of server and token, so two connections with the same token share it.
+Decides when a request may start. One controller exists for each pair of server and GitLab user, because GitLab counts per user. The user's id comes from the token check at the start of a sync, so two tokens of one user share a controller.
 
 #### ContentFilter
 
@@ -322,8 +330,22 @@ The endpoint families are listed in `cpt-cf-gitlab-mirror-fr-gitlab-api`. Rules 
 - Paging takes `page` and `per_page` (at most 100) and answers with `Link`, `x-page`, `x-per-page`, `x-next-page`, `x-prev-page`, `x-total` and `x-total-pages`.
 - Errors have GitLab's body, for example `{"message":"404 Project Not Found"}`.
 - An unknown or unsupported query parameter answers `400` with its name.
+- The paths and error bodies are an exception to platform rules, recorded in `cpt-cf-gitlab-mirror-adr-gitlab-shaped-routes`.
 
-Fields that GraphQL does not return are rebuilt from what it does return:
+Where each family gets its data:
+
+| Endpoints | Source |
+|---|---|
+| Projects, issues, commits, branches, tags, releases, milestones, labels, pipelines, jobs, deployments | The REST object, stored in `data_json` and served as it is |
+| Merge requests | The REST list object; `diff_refs`, `head_pipeline`, `changes_count` and `detailed_merge_status` come from the batch, because the list is older than the details |
+| `/notes`, `/discussions` | The batch, rebuilt as below |
+| `/approvals` | The batch: `approved`, `approvals_required`, `approvals_left`, `approved_by` |
+| `/merge_requests/:iid/commits`, `/merge_requests/:iid/pipelines` | The batch gives the list; commits and pipelines are taken from their own tables when they are there |
+| `/diffs`, `/diff`, `/statuses`, `/comments`, `/award_emoji`, `/resource_*_events` | The REST object of the same endpoint |
+
+The full table, field by field, is written together with these routes ([gears-rust#6765](https://github.com/constructorfabric/gears-rust/issues/6765)). Tests compare every route with recorded answers of GitLab 18.4 and of the current version, and a field that is missing fails the test unless the table names it as a gap.
+
+Fields of comments that GraphQL does not return are rebuilt from what it does return:
 
 | REST field of a comment | Where it comes from |
 |---|---|
@@ -344,12 +366,13 @@ Fields that GraphQL does not return are rebuilt from what it does return:
 | Method and path | What it does |
 |---|---|
 | `GET /connections`, `POST /connections` | List and create connections |
-| `GET`, `PATCH`, `DELETE /connections/{connection}` | Read, change or delete one, with all its data |
+| `GET`, `PATCH`, `DELETE /connections/{connection}` | Read, change or delete one, with all its data; deleting answers `409` while one of its syncs is queued or running |
 | `POST /connections/{connection}/projects/{id}/sync` | Queue a sync; `202` with the session id. The same request again joins the running sync; one with other settings gets `409` |
-| `DELETE /connections/{connection}/projects/{id}` | Delete everything stored for a project |
+| `DELETE /connections/{connection}/projects/{id}` | Delete everything stored for a project; `409` while a sync of it is queued or running |
+| `DELETE /data` | Delete everything the caller's tenant has in the gear |
 | `POST /sync/resume` | Queue every project that is still `in_progress` |
 | `GET /sync-status` | Per project: last run, result, time |
-| `GET /sessions`, `GET /sessions/{id}` | Sessions with progress, summary and telemetry |
+| `GET /sessions`, `GET /sessions/{id}` | Sessions with progress, summary and telemetry totals |
 | `POST /people/erase` | Erase one person by GitLab account or email |
 
 #### SDK
@@ -410,7 +433,7 @@ sequenceDiagram
         W->>G: GraphQL: discussions, approvals, commits, pipelines
         W->>W: filter, store
     end
-    W->>G: GET diffs, one call per merge request
+    W->>G: GET diffs, 100 files per call
     W->>W: verify counts, build contributors
     W->>S: session complete
 ```
@@ -475,6 +498,8 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 | `server_url` | Base URL; cannot change once a project was synced |
 | `credential_key` | Name of the secret in the credential store |
 | `include_confidential` | `false` by default |
+| `version` | Raised by every change that removes data; see [3.8.6](#386-confidential-data) |
+| `state` | `active` or `deleting`; no sync starts on a connection that is being deleted |
 
 #### Table: glm_projects
 
@@ -483,10 +508,9 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 | Column | Description |
 |---|---|
 | `tenant_id`, `connection_id`, `project_id` | Primary key |
-| `path_with_namespace` | Current full path; updated when the project moves |
+| `path_with_namespace` | Current full path; unique inside the connection; empty when another project took it and GitLab no longer shows this one |
 | `namespace_id`, `namespace_path` | For lists by group |
 | `visibility`, `default_branch`, `data_json` | From GitLab; `data_json` holds the REST object |
-| `last_full_listing_at` | When the last full listing completed |
 
 #### Table: glm_issues and glm_merge_requests
 
@@ -513,6 +537,7 @@ Two tables with the same base columns; merge requests also have branches, approv
 | `project_id`, `item_type`, `item_iid` | The item it belongs to; `item_type` is `issue`, `merge_request` or `commit`; for a commit, `item_sha` is set instead of `item_iid` |
 | `discussion_id`, `note_type`, `system`, `internal` | GitLab's grouping and marks |
 | `body`, `author_id`, `created_at`, `updated_at`, `position_json`, `resolved` | Content |
+| `extracted_at` | When the row was read |
 
 **Example**: the comments of issue 1330 and of merge request 1330 differ only in `item_type`:
 
@@ -531,6 +556,7 @@ Two tables with the same base columns; merge requests also have branches, approv
 | `updated_at` | The item's `updated_at` when it was last read |
 | `stated_notes_count` | `user_notes_count` at that time |
 | `read_at` | When its details were read, by GitLab's clock |
+| `parts` | Which parts were read: discussions, reactions, activity events |
 | `status` | `pending` until all details are stored, then `complete` |
 
 #### Table: glm_sync_marks
@@ -540,8 +566,10 @@ Two tables with the same base columns; merge requests also have branches, approv
 | Column | Description |
 |---|---|
 | `tenant_id`, `connection_id`, `project_id`, `family` | Primary key |
-| `newest_updated_at` | Newest `updated_at` of the last complete walk |
+| `newest_updated_at` | Newest `updated_at` on the first page of the last complete walk |
+| `scope_json` | The scope that walk was made with |
 | `page1_etag`, `last_head_sha` | For lists without a date filter, and for commits |
+| `last_full_listing_at` | When this family was last read to the end |
 
 #### Sync State Tables
 
@@ -549,7 +577,9 @@ Two tables with the same base columns; merge requests also have branches, approv
 
 #### Raw Responses
 
-`glm_responses` has the columns of GitHub Mirror's `gm_http_cache`, with `connection_id` in the key. The key is computed from method, URL and, for GraphQL, the query and its variables.
+`glm_responses` has the columns of GitHub Mirror's `gm_http_cache`, with `connection_id` in the key, and `project_id` and `family` next to it, so that all responses that can hold issues of one project can be deleted together. The key is computed from method, URL and, for GraphQL, the query and its variables.
+
+With `response_dir` set, the responses are files in `<response_dir>/<tenant_id>/<connection_id>/<version>/<project_id>/<family>/`, where `version` is the version of the connection.
 
 #### Table: glm_erased_people
 
@@ -557,7 +587,8 @@ Two tables with the same base columns; merge requests also have branches, approv
 
 | Column | Description |
 |---|---|
-| `tenant_id`, `person_hash` | Primary key; a keyed hash of the GitLab user id, account name or email |
+| `tenant_id`, `kind`, `connection_id`, `value_hash` | Primary key; `kind` is `user_id`, `account`, `email` or `name`. `connection_id` is set for `user_id` and `account`, because user 5 on another server is another person |
+| `word_count` | For `name`: how many words it has |
 | `erased_at` | When |
 
 #### Other Mirrored Tables
@@ -580,50 +611,69 @@ A batch names its items by number and asks for everything that hangs on them:
 query($path: ID!, $iids: [String!]) {
   queryComplexity { score limit }
   project(fullPath: $path) {
+    id
     mergeRequests(iids: $iids, first: 20) {
       nodes {
-        id iid
+        id iid commitCount diffHeadSha detailedMergeStatus
+        diffStatsSummary { fileCount }
+        approved approvalsRequired approvalsLeft
         discussions(first: 100) {
           pageInfo { hasNextPage endCursor }
           nodes {
             id replyId
             notes(first: 100) {
               pageInfo { hasNextPage endCursor }
-              nodes { id body system internal createdAt updatedAt author { id username name } }
+              nodes {
+                id body system internal createdAt updatedAt
+                author { ...person }
+                resolvable resolved resolvedAt resolvedBy { ...person }
+                position {
+                  positionType newPath newLine oldPath oldLine x y width height
+                  diffRefs { baseSha headSha startSha }
+                }
+              }
             }
           }
         }
-        approvedBy(first: 100) { nodes { id username } }
-        commits(first: 100) { pageInfo { hasNextPage endCursor } nodes { sha authorName authorEmail author { id username } } }
-        pipelines(first: 20) { nodes { id iid status ref sha } }
-        commitCount
-        diffHeadSha
-        diffStatsSummary { fileCount }
+        approvedBy(first: 100) { pageInfo { hasNextPage endCursor } nodes { ...person } }
+        commits(first: 100) { pageInfo { hasNextPage endCursor } nodes { sha author { id username } } }
+        pipelines(first: 20) { pageInfo { hasNextPage endCursor } nodes { id } }
+        awardEmoji(first: 100) { pageInfo { hasNextPage endCursor } nodes { name user { id } } }
       }
     }
   }
 }
+fragment person on User { id username name state avatarUrl webUrl }
 ```
+
+The batch for issues has `issues(iids: $iids, confidential: false)` with `discussions`. GraphQL has no reactions on `Issue`, so the same query also asks `workItems(iids: $iids)` for its award emoji widget. It must not filter by `types`: with `ISSUE`, 4 of 50 issues were missing.
 
 Measured, unauthenticated:
 
 | Batch | Complexity (limit 200, or 250 with a token) | Time |
 |---|---|---|
-| 100 issues with 1,467 comments | 98 | not measured |
-| 20 merge requests with discussions only | 61 | 10 s |
+| The query above | 215, so it needs a token | not measured |
+| The query above with only `id` for `resolvedBy` and `approvedBy`, 20 merge requests | 195 | 11 s |
+| The same, 10 merge requests | 195 | 9 s |
 | 50 merge requests with discussions only | 76 | 20 s |
-| 20 merge requests with discussions, approvals, commits and pipelines | 113 | 9 s |
+| 50 issues with discussions and reactions | 148 | 14 s |
+
+The complexity depends on the fields a query asks for, not on how many items it names. The time depends on both.
 
 Rules:
 
 1. **Batch size**: 50 issues or 20 merge requests. Time sets this size, not complexity: GitLab stops a query after 30 seconds.
-2. **Too slow or too complex**: a batch that times out or is refused for its complexity is cut in half and sent again, down to one item. The smaller size stays for the rest of the run.
-3. **Longer lists**: when an inner list has `hasNextPage`, a query for that one item continues from `endCursor`. In the measured data 1 of 100 issues and 2 of 20 merge requests needed it.
-4. **Fallback**: when one item alone still fails, its comments are read through REST, `/merge_requests/:iid/discussions`.
-5. **Completeness**: an item is `complete` only when every inner list was read to its end.
-6. **Diffs**: the changed files of a merge request are read through REST, one call each, and only when `diffHeadSha` differs from the stored one.
+2. **Too slow**: a batch that times out is cut in half and sent again, down to one item. The smaller size stays for the rest of the run.
+   **Too complex**: a query that is refused for its complexity is split by fields into two, discussions in one and everything else in the other. Fewer items would not help. The split stays for the rest of the run.
+3. **Longer lists**: every inner list asks for `pageInfo`. When one has more pages, a query for that one item continues it from `endCursor`; for replies inside a discussion, a query for that one discussion does. A merge request with 21 pipelines needs one more query.
+4. **Fallback**: when one item alone still fails, its comments are read through REST, `/merge_requests/:iid/discussions` or `/issues/:iid/discussions`.
+5. **Replace, do not only add**: when an inner list was read to its end, the stored rows of that item that were not in it are deleted in the same transaction. If comments 901 and 902 are stored and GitLab returns only 901, then 902 goes. A list that was not read to its end deletes nothing.
+6. **Completeness**: an item is `complete` only when every inner list was read to its end.
+7. **Right project**: GraphQL finds the project by its path, so the answer's project `id` is compared with the stored one. If it differs, the project has moved: the answer is dropped and Discovery runs again.
+8. **Diffs**: changed files are read through REST, `/merge_requests/:iid/diffs`, 100 files per page until there is no next page, and only when `diffHeadSha` differs from the stored one.
+9. **Reactions**: GraphQL gives the emoji and the user of a reaction but not its `id`, which the mirror has to serve. So the batch is compared with the stored reactions, and only an item where they differ is read through REST, `/award_emoji`. In the measured data 7 of 50 issues had reactions.
 
-Emoji reactions are read through REST for the items their scope covers, because GraphQL does not return a reaction's `id`. State, label and milestone events are also read through REST, only when the `activity` scope asks for them.
+State, label and milestone events are read through REST, only when the `activity` scope asks for them.
 
 #### 3.8.2 Change Detection
 
@@ -639,7 +689,13 @@ Emoji reactions are read through REST for the items their scope covers, because 
 
 **Example.** Issue 8900 changes at 11:47:19. A person comments at 11:47:50; `updated_at` stays 11:47:19. A sync at 11:47:40 has read the issue without the comment. The next sync sees `updated_at` 11:47:19, the same value as before, and a gate that only compares values would skip the issue for good.
 
-**The listing.** A sync asks for items with `updated_after` set to the newest `updated_at` of the last complete walk minus 5 minutes, newest first. The mark moves only when the walk and all its details are finished.
+**The listing.** A sync asks for items with `updated_after` set to the family's mark minus 5 minutes, newest first. The mark is the newest `updated_at` on the first page of the last complete walk, so it is never later than the start of that walk. It moves only when the walk and all its details are finished.
+
+**The mark and the scope.** The mark says "everything up to here was read", so it must be true:
+
+- A sync with `since` does not move the mark. After a sync with `--since 2026-12-01`, the next sync without it lists from the old mark, or from the start, and the gate skips what is already stored.
+- `scope_json` holds the scope the mark was made with. A sync that asks for more, for example activity events for the first time, does not use the mark and lists from the start.
+- A kind of data that a sync leaves out keeps its mark as it was.
 
 **The gate.** A listed item has its details read when one of these is true:
 
@@ -647,26 +703,47 @@ Emoji reactions are read through REST for the items their scope covers, because 
 2. **it is not settled**: it was last read less than 90 seconds after its `updated_at`. After 60 seconds every new comment moves `updated_at` again; 30 seconds more cover delays
 3. its last read did not complete
 4. its stated comment count differs from the one stored at the last read
-5. the run is forced
+5. the scope asks for a part that is not in its `parts`
+6. the run is forced
 
 Times are compared by GitLab's clock, taken from the `Date` header of its answers, so a wrong clock on the mirror's host does no harm.
 
 In the example, the issue was read 21 seconds after its `updated_at`, so it is not settled and the next sync reads it again.
 
-**Refresh.** Some changes leave no sign in any list. So each sync also reads the details of stored items whose last read is older than the refresh interval, found in `glm_item_marks` without a request:
+**Refresh.** Some changes leave no sign in any list. So a sync that does a full listing also reads the details of stored items whose last read is older than the refresh interval, found in `glm_item_marks` without a request:
 
 | Kind | Open or running | Finished |
 |---|---|---|
 | Issue, merge request | 24 hours | 30 days, spread by number so that about 1/30 is due each day |
 | Pipeline | every sync | never |
 
-The intervals are configurable. Reactions of an item are read whenever its details are.
+The intervals are configurable. How often labels, releases and the other lists are read to the end is set per kind by `full_listing_hours_by_kind`.
 
 **Pipelines of a merge request.** A pipeline that finishes changes the merge status of its merge request but not its `updated_at`. When a listed pipeline has the ref `refs/merge-requests/42/head` or `refs/merge-requests/42/merge`, merge request 42 is read again if it is open.
 
-**Lists without a date filter.** Labels, branches and tags have none. Their first page is read with its stored `ETag`; on `304` the rest is skipped until the next full listing. Branches and tags are asked newest first. Milestones, releases, pipelines and deployments have `updated_after` and are treated like issues.
+**How each list finds changes** (checked for GitLab 18.4):
+
+| List | Filter | Order | Between full listings |
+|---|---|---|---|
+| Issues, merge requests | `updated_after` | `updated_at`, newest first | changed items only |
+| Pipelines, deployments | `updated_after` | `updated_at`, newest first; GitLab refuses the filter on deployments with another order | changed items only |
+| Milestones | `updated_after`, with `include_ancestors=true` | any | changed items only |
+| Releases, tags | none | newest first | first page only |
+| Labels, branches | none | by name | first page only |
+
+A first page is read with its stored `ETag`. A change on a later page is seen with the next full listing.
 
 **Commits.** The sync compares the default branch's head with the stored one. When it moved, `GET /repository/compare?from=<old>&to=<new>` gives the commits in between, whatever their dates. When the old head is gone after a force push, the whole list is read again.
+
+| Data of a commit | Source |
+|---|---|
+| Message, author, committer, parents, dates | REST list `/repository/commits`, 100 per request |
+| The author's GitLab account | GraphQL `repository.commits`, 100 per request. This list is experimental: when it is missing or fails, the commits are stored with name and email only, and the session says so |
+| Changed files | REST `/repository/commits/:sha/diff`, once, because they never change |
+| Comments | REST `/repository/commits/:sha/comments`, once with the commit, and again when a new comment is found |
+| Statuses | REST `/repository/commits/:sha/statuses`: with `jobs` set to `open`, for the head commits of open merge requests; with `all`, for every commit; read again when a pipeline of the commit changes |
+
+A commit has no `updated_at`. New comments on commits are found through `GET /projects/:id/events?action=commented`, one request per sync, newest first, read back to the last sync. Only the commit's sha is taken from it, and the answer is not stored, because it can hold internal notes.
 
 #### 3.8.3 Item Identity
 
@@ -682,33 +759,52 @@ GitLab's own `id` is stored as well and served unchanged. It is not the key of i
 
 A caller who gives a path is answered through `glm_projects.path_with_namespace`. When a sync by path gets a project whose id is already stored under another path, the stored path is updated and the data stays.
 
+**A path that changed hands.** Project 7 moves from `a/b` to `c/b`, and a new project 8 is created at `a/b`. When a sync finds project 8 at a path that is stored for project 7, it first reads project 7 by its id:
+
+- GitLab returns it: project 7 gets its new path `c/b`, then project 8 gets `a/b`, in one transaction.
+- GitLab does not return it: the path of project 7 becomes empty. Its data can still be read by id.
+
+`path_with_namespace` is unique inside a connection, so two projects can never answer to one path.
+
 #### 3.8.4 Full Listing and Removed Items
 
-`updated_after` never shows what was deleted. When `last_full_listing_at` is older than `full_listing_hours` (default 24), the sync also reads the numbers of all issues and merge requests:
+`updated_after` never shows what was deleted. When a family's `last_full_listing_at` is older than `full_listing_hours` (default 24), the sync also reads that family to its end. For issues and merge requests it reads only the numbers:
 
 ```graphql
-issues(first: 100, sort: CREATED_ASC, after: $a) { pageInfo { hasNextPage endCursor } nodes { iid updatedAt userNotesCount } }
+issues(first: 100, sort: CREATED_ASC, after: $a, confidential: false) { pageInfo { hasNextPage endCursor } nodes { iid updatedAt userNotesCount } }
 mergeRequests(first: 100, sort: CREATED_ASC, after: $b) { pageInfo { hasNextPage endCursor } nodes { iid updatedAt userNotesCount } }
 ```
 
-Both lists fit in one request (complexity 44, 0.8 seconds), so a project with 10,000 issues and 5,000 merge requests needs 100 requests. The order is by creation date, which never changes, and paging is by cursor, so an item that changes during the walk is not skipped.
+Both lists fit in one request (complexity 44, 0.8 seconds), so a project with 10,000 issues and 5,000 merge requests needs 100 requests. The order is by creation date, which never changes, and paging is by cursor, so an item that changes during the walk does not move.
 
 1. A listed item goes through the change gate. This finds deleted comments, whose count changed without a new `updated_at`.
-2. A stored item that was not listed is asked for once more by number, in batches of 100. Only items GitLab still does not return are deleted, with everything that hangs on them.
+2. A stored item that was not listed is asked for once more by number, in batches of 100, with the same `confidential` filter. Only items GitLab still does not return are deleted.
 3. A walk that did not reach the end deletes nothing, and `last_full_listing_at` stays.
 
-The same run also reads labels, branches and tags to the end and removes what is gone. Commits that a force push removed stay stored.
+What else the full listing covers:
+
+| Family | How it is read | What is removed |
+|---|---|---|
+| Labels, milestones, releases, branches, tags, deployments | REST, to the last page | rows that were not listed |
+| Pipelines | REST, the newest 1,000 by `id` | rows with an `id` above the lowest one listed that were not listed, with their jobs |
+| Commits | not read | nothing; commits that a force push removed stay |
+
+Removing an item deletes in one transaction its row, its comments, reactions, events, approvals and marks. The raw responses of its family and project are deleted too, because GitLab may have hidden the item and not deleted it. This costs no requests later: a stored response saves only bandwidth.
 
 #### 3.8.5 Rate Limits
 
-`RateController` keeps one budget for each value of `RateLimit-Name`, because GitLab can apply several limits to one token, for example one per minute and one per hour. Nothing about plans or numbers is built in.
+`RateController` keeps one budget for each value of `RateLimit-Name`, because GitLab can apply several limits to one user, for example one per minute and one per hour. An answer names only the strictest one at that moment. Nothing about plans or numbers is built in.
 
 | Situation | Behaviour |
 |---|---|
-| Answer has `RateLimit-*` headers | The budget is updated. When less than 10% is left, new requests wait until `RateLimit-Reset` |
+| Answer has `RateLimit-*` headers | The budget is updated. Requests that are still on their way count as used. When less than 10% is left, new requests wait until `RateLimit-Reset` |
 | Answer has no such headers | No budget; only `max_concurrent_requests` applies |
-| `429` | All requests of that server and token wait for `Retry-After`, or 60 seconds when it is missing. The number of parallel requests is halved and grows back slowly |
-| `5xx`, timeout, broken connection | 3 retries, starting at 2 seconds |
+| `429` | All requests for that server and user wait for `Retry-After`, or 60 seconds when it is missing. The number of parallel requests is halved and grows back slowly |
+| `401` | The session stops at once as `failed` with the reason "GitLab refused the token". What was stored stays, the project stays `in_progress`, and the next sync reads the token again and continues |
+| `403` on one kind of data | That kind is skipped and named in the summary, because the plan or the token does not allow it |
+| `5xx`, timeout, broken connection | 3 retries, starting at 2 seconds; 10 seconds to connect, 60 seconds per request |
+
+GitLab also has limits that no header shows, for example for some project endpoints. They are noticed only by their `429`, and the sync waits and continues.
 
 `max_concurrent_requests` (default 8) counts across all syncs and servers and is always on.
 
@@ -717,19 +813,49 @@ The same run also reads labels, branches and tags to the end and removes what is
 With `include_confidential` off:
 
 1. REST lists of issues are asked with `confidential=false`, and GraphQL with `confidential: false`, so confidential issues do not reach the gear.
-2. One extra GraphQL request per sync asks for the numbers of issues with `confidential: true` that changed since the last sync. Mirrored issues with these numbers are deleted. The answer holds only numbers and is not stored.
-3. When the token cannot see the issue, step 2 does not list it. The next full listing no longer finds it and deletes it.
+2. Before the lists, each sync asks GraphQL for the numbers of issues with `confidential: true` that changed since the last sync, 100 per request, to the last page. The mark for this list moves only when the last page was read. Mirrored issues with these numbers are removed as in [3.8.4](#384-full-listing-and-removed-items), with their comments and all raw responses that can hold issues of the project. The answers hold only numbers and are not stored.
+3. When the token cannot see the issue, step 2 does not list it. The next full listing no longer finds it and removes it in the same way.
 4. GitLab has no filter for internal notes. `ContentFilter` drops notes with `internal: true` before the raw response and the rows are written.
 
-Turning the switch off deletes confidential issues, internal notes and the connection's raw responses at once, in the same transaction as the change.
+**Turning the switch off while a sync runs.** At 10:00:00 a sync has read an internal note and is about to store it. At 10:00:01 the switch is turned off and the stored notes are deleted. Without a check, the note would be written at 10:00:02 and stay.
+
+- The change raises `version` in `glm_connections` and deletes the confidential issues, the internal notes and all raw responses of the connection, in one transaction.
+- Every write of a sync reads `version` in its own transaction, with a lock that makes it wait for a change in progress. If it is not the version the sync started with, nothing is written and the sync ends as `interrupted`.
+- Raw responses in files are kept in a folder per version. After the change the old folder is deleted, and each start of the gear and of a sync deletes folders of old versions that are left. A late write can only land in an old folder.
+
+The change is reported as done after the old folder is deleted.
 
 #### 3.8.7 Erasing a Person
 
-`POST /people/erase` replaces the person's account, name and email in all item tables with a fixed placeholder, replaces `@account`, the name and the email inside texts, and deletes the raw responses that contain them. The keyed hash in `glm_erased_people` lets `ContentFilter` do the same with later answers from GitLab, so the person does not come back. The list holds no readable name or email.
+`POST /people/erase` takes a connection and a GitLab account or user id, and optionally an email and a full name. The gear adds the names and emails that it has stored for that account.
+
+1. In the same transaction it stores the hashes in `glm_erased_people` and raises `version` of every connection of the tenant, so that running syncs stop as in [3.8.6](#386-confidential-data).
+2. In fields, such as the author of a comment or a commit, the person is replaced with a fixed placeholder.
+3. In texts, `@account`, profile links, the email and the full name are replaced.
+4. All raw responses of the tenant are deleted. They are read again when needed.
+
+`ContentFilter` does steps 2 and 3 with every later answer. A hash cannot be searched for in a text, so it works the other way round: it takes each `@word`, each link to a profile, each email address and each group of words as long as an erased name, writes it in lower case with single spaces, hashes it and looks it up. For "Alice Example reviewed this" and an erased name of two words it looks up "alice example", "example reviewed" and "reviewed this".
+
+A name of one word is replaced only in fields, never in texts, because it could be an ordinary word. The table holds no readable name or email.
 
 #### 3.8.8 Scheduling, Deadline and Liveness
 
 As in GitHub Mirror: one task queue per run, priorities, three lanes, one running sync per project across all processes (`glm_active_syncs`), a heartbeat every 2 seconds, and a session without a heartbeat for 5 minutes set to `interrupted`.
+
+`glm_active_syncs` also protects deletions. Deleting a project takes the project's row in this table itself: it answers `409` when a sync holds it, and no sync can start until the deletion is done. Deleting a connection sets its `state` to `deleting` and does the same for each of its projects.
+
+#### 3.8.9 Verification
+
+After the details, the counts that GitLab states are compared with the stored rows:
+
+| Check | When it does not match |
+|---|---|
+| Commits of a merge request against `commitCount` | read again, at most 3 times |
+| Changed files against `fileCount` | read again, at most 3 times; when GitLab itself stops at its diff limit, not again |
+| Every list was read to "no next page" | the list is read again in the next sync |
+| Comments against `userNotesCount` | never read again; a higher count is written down, because the token may not see all comments |
+
+What still differs is stored as `gaps` in the session's summary: the item, the kind, GitLab's count, the stored count and the reason. The session ends as `complete`.
 
 ## 4. Additional context
 
@@ -755,25 +881,44 @@ As in GitHub Mirror: one task queue per run, priorities, three lanes, one runnin
 
 ### Request Budget
 
-Estimated requests for a project with 10,000 issues (1,500 open) and 5,000 merge requests (300 open), without commits, jobs and reactions:
+Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge requests (300 open) and at most 1,000 pipelines, with the default settings but without commits and jobs:
 
 | | First sync | Repeat sync, nothing changed | Daily sync with full listing and refresh |
 |---|---|---|---|
 | Token, version, project | 3 | 3 | 3 |
-| Issue and merge request lists | 150 | 3 | 103 |
+| Issue and merge request lists, confidential numbers | 151 | 3 | 103 |
 | Details in batches | 450 | 0 | about 60 |
 | Diffs of merge requests | 5,000 | 0 | 0 |
-| Other lists | about 20 | 8 | about 20 |
-| **Total** | **about 5,600** | **about 14** | **about 185** |
+| Reactions, for open items that have any | about 250 | 0 | 0 |
+| Other lists, default branch, comment events | about 35 | 9 | about 35 |
+| **Total** | **about 5,900** | **about 15** | **about 200** |
 
-Both repeat columns are under the 10% that `cpt-cf-gitlab-mirror-fr-cost-efficiency` allows. With REST only, the first sync would need about 35,000 requests: one per issue for its comments, and five per merge request.
+- The repeat sync meets the 90% of `cpt-cf-gitlab-mirror-fr-cost-efficiency` by far, also at 1,000 merge requests: 15 requests against more than 1,000.
+- The daily sync needs about 3% here. It is not part of that promise, because in a project with few merge requests and very many issues it can reach a third of the first sync.
+- With REST only, the first sync would need about 35,000 requests: one per issue for its comments, and five per merge request.
 
 ### Security
 
-- `allowed_servers` holds host names; the default is `gitlab.com` only. A connection to another host is refused. The host is checked again before each sync, so removing it from the list stops its syncs.
-- The token is sent only to the connection's host and only over HTTPS, or to a loopback address. Redirects to another host are not followed.
+- `allowed_servers` holds host names with an optional port, for example `gitlab.example.com:8443`; the default is `gitlab.com` only. Without a port, 443 is meant. A connection to another host or port is refused. Internal addresses are allowed when the administrator lists them, because many self-hosted servers have one. The host is checked again before each sync, so removing it from the list stops its syncs.
+- The token is sent only to the connection's host and port and only over HTTPS, or to a loopback address. A redirect to another scheme, host or port is not followed.
 - A read the caller is not allowed to make answers `404`, so it does not reveal that a project exists.
 - Error texts from GitLab pass the redaction function before they are stored in a session.
+
+### Deletion, Retention and Audit
+
+- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which stops running syncs, then deletes all rows and files of the tenant.
+- **Retention**: at the start of each sync, raw responses of the tenant older than `response_max_age_days` are deleted, in the database and in files.
+- **Audit**: every sync, read, deletion, erasure and change of a connection writes one log event with the target `gitlab_mirror::audit`: caller, tenant, connection, project, action and result, without content. A sync is also traceable through its session, which holds the caller. The log pipeline of the deployment keeps these events.
+
+### CLI
+
+The CLI starts the gear in its own process and calls the same `Service` as the REST API.
+
+- **Which server**: `--server-url` applies to every command. The CLI creates one connection per server, named after its host and port, so `query issues group/project` reads gitlab.com, and with `--server-url https://gitlab.example.com` it reads the other project with the same path.
+- **Settings**: an option wins over an environment variable, which wins over the TOML file, which wins over the built-in template.
+- **Token**: `--token-file` wins over `GITLAB_TOKEN`. The token goes into an in-memory credential store and is never written. `query`, `status` and `clear-cache` need no GitLab token.
+- **Tables**: `sync` and `status` print four tables: project and last run, items per kind, requests used, storage.
+- **Resume**: `resume` starts the sync with the settings that the stopped one had.
 
 ### Configuration
 
@@ -785,6 +930,7 @@ Both repeat columns are under the 10% that `cpt-cf-gitlab-mirror-fr-cost-efficie
 | `max_concurrent_syncs`, `max_concurrent_tasks`, `max_concurrent_requests` | 4, 4, 8 |
 | `issue_batch_size`, `merge_request_batch_size` | 50, 20 |
 | `full_listing_hours` | 24 |
+| `full_listing_hours_by_kind` | none; for example `{ releases = 12, labels = 168 }` |
 | `refresh_open_hours`, `refresh_finished_days` | 24, 30 |
 | `sync_deadline_minutes` | 360 |
 | `response_compression` | `gzip` |
@@ -794,10 +940,11 @@ Both repeat columns are under the 10% that `cpt-cf-gitlab-mirror-fr-cost-efficie
 
 - Batch time with a token, and on a self-hosted server
 - That deleting a comment and adding a reaction leave `updated_at` unchanged; both are read from GitLab's source, not measured
-- That lint DE0801, which wants the version at the start of a path, gets the same documented exception for the GitLab-shaped routes that GitHub Mirror has for its GitHub-shaped ones
+- The first version in which GitLab's REST list of branches can be sorted by date; 18.4 sorts by name only
 
 ## 5. Traceability
 
 - **PRD**: [PRD.md](./PRD.md)
+- **ADRs**: [ADR/](./ADR/)
 - **Reference gear**: [GitHub Mirror DESIGN](../../github-mirror/docs/DESIGN.md)
 - **Epic**: [gears-rust#6755](https://github.com/constructorfabric/gears-rust/issues/6755)
