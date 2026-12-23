@@ -10,18 +10,17 @@ import uuid
 
 from ...event_broker.topology import replace_once
 from .directory import gears_once_healthy
-from .stack import WORKER_REPLICA_ID, WORKER_SECRET, WRONG_PLATFORM_SECRET
+from .stack import WORKER_REPLICA_ID, WRONG_PLATFORM_SECRET
 
 BOOTSTRAP_STARTS = "OoP gear bootstrap starting"
 REGISTERED = "registered with DirectoryService"
 
 WRONG_SECRET = {"APP__OOP_HTTP__INTERNAL_AUTH__SECRET": WRONG_PLATFORM_SECRET}
-# What a worker with the committed tenants needs.
-WORKER_VARIABLES = {
-    "REPLICA_ID": "reports-worker-0",
-    "WORKER_A_CLIENT_SECRET": WORKER_SECRET,
-    "WORKER_B_CLIENT_SECRET": WORKER_SECRET,
-}
+
+
+def _worker_variables(stack) -> dict[str, str]:
+    """What a worker with the committed tenants needs."""
+    return {"REPLICA_ID": "reports-worker-0", **stack.committed_worker_secrets}
 
 
 def _report(log: str) -> list[str]:
@@ -118,7 +117,7 @@ async def test_a_replica_id_longer_than_64_bytes_or_empty_fails_start_up_naming_
         status, log = stack.run_service_to_exit(
             name,
             stack.service_config("service-worker.yaml"),
-            {**WORKER_VARIABLES, "REPLICA_ID": replica_id},
+            {**_worker_variables(stack), "REPLICA_ID": replica_id},
         )
 
         assert status == 1, log
@@ -172,7 +171,7 @@ async def test_a_nil_worker_tenant_fails_start_up_naming_the_key(stack):
         "tenant_id: a0000000-0000-4000-8000-000000000001,",
         "tenant_id: 00000000-0000-0000-0000-000000000000,",
     )
-    status, log = stack.run_service_to_exit(name, config, WORKER_VARIABLES)
+    status, log = stack.run_service_to_exit(name, config, _worker_variables(stack))
 
     assert status == 1, log
     assert _report(log) == [
@@ -197,7 +196,10 @@ async def test_an_unset_worker_client_secret_fails_start_up_naming_the_variable(
     status, log = stack.run_service_to_exit(
         name,
         stack.service_config("service-worker.yaml"),
-        {"REPLICA_ID": "reports-worker-0", "WORKER_B_CLIENT_SECRET": WORKER_SECRET},
+        {
+            "REPLICA_ID": "reports-worker-0",
+            "WORKER_B_CLIENT_SECRET": stack.committed_worker_secrets["WORKER_B_CLIENT_SECRET"],
+        },
     )
 
     assert status == 1, log

@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,14 +41,14 @@ class WorkerClient:
     tenant: str
     client_id: str
     subject: str
+    secret: str = field(repr=False)
 
 
 class IdentityProvider:
     """Signs tokens for tests, and answers discovery, JWKS and client-credentials requests."""
 
-    def __init__(self, folder: Path, workers: Iterable[WorkerClient], worker_secret: str):
+    def __init__(self, folder: Path, workers: Iterable[WorkerClient]):
         self._workers = {worker.client_id: worker for worker in workers}
-        self._worker_secret = worker_secret
         self._token_lifetimes: dict[str, int] = {}
         self._refused_clients: set[str] = set()
         self._held_clients: dict[str, threading.Event] = {}
@@ -144,7 +144,7 @@ class IdentityProvider:
             self._stopping.wait()
         if (
             worker is None
-            or secret != self._worker_secret
+            or secret != worker.secret
             or client_id in self._refused_clients
         ):
             return 401, {"error": "invalid_client"}

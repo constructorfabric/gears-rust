@@ -154,3 +154,49 @@ async def test_a_refused_worker_client_is_retried_and_the_worker_is_ready_once_a
     ]
     assert len(identity_provider.token_requests(refused_client)) == len(refusals) + 1
     assert len(identity_provider.token_requests(accepted_client)) == 1
+
+
+async def test_a_worker_with_the_secrets_of_two_tenants_swapped_is_refused_for_both(
+    pod_platform, tmp_path
+):
+    first, second = pod_platform.unused_tenant(), pod_platform.unused_tenant()
+    first_client = pod_platform.client_id(first)
+    second_client = pod_platform.client_id(second)
+    variables = pod_platform.worker_secrets([first, second])
+    swapped = dict(zip(variables, reversed(variables.values()), strict=True))
+
+    url = pod_platform.start_worker(
+        "worker-swapped-secrets",
+        tmp_path / "reports.db",
+        [first, second],
+        {"REPLICA_ID": "worker-swapped-secrets", **swapped},
+    )
+
+    failed = await pod_platform.log_lines("worker-swapped-secrets", START_FAILED, count=1)
+    async with httpx.AsyncClient(base_url=url, timeout=10, trust_env=False) as worker:
+        unready = await worker.get("/readyz")
+    assert failed[0]["fields"] == {
+        "message": START_FAILED,
+        "replica": "worker-swapped-secrets",
+        "attempt": 1,
+        "retry_in_ms": 1000,
+        "error": (
+            f"worker sign-in for tenant {first} as client {first_client} failed: "
+            "refused (HTTP 401); "
+            f"worker sign-in for tenant {second} as client {second_client} failed: "
+            "refused (HTTP 401)"
+        ),
+    }
+    refusals = await pod_platform.log_lines("worker-swapped-secrets", SIGN_IN_REFUSED, count=2)
+    # A second attempt can already have logged its own refusals.
+    assert [line["fields"] for line in refusals[:2]] == [
+        {
+            "message": SIGN_IN_REFUSED,
+            "tenant": tenant,
+            "client_id": client_id,
+            "kind": "refused (HTTP 401)",
+        }
+        for tenant, client_id in [(first, first_client), (second, second_client)]
+    ]
+    assert unready.status_code == 503, unready.text
+    assert unready.json() == {"state": "starting", "ready": False}
