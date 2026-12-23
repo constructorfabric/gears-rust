@@ -6,9 +6,11 @@
 # The Helm chart gears/system/cluster/deploy/helm/cluster mounts an equivalent ConfigMap over
 # /app/config/gear.yaml.
 #
-# The image is built with `--features "k8s-auth"` to validate platform-plane tokens with
-# TokenReview. No profile here binds `provider: k8s`, so the native Kubernetes providers
-# (feature `k8s`) are not linked; add that feature to the image to use them.
+# The image is built with `--features "k8s-auth k8s-openapi/latest"` to validate platform-plane
+# tokens with TokenReview; `k8s-openapi/latest` picks the Kubernetes API version, which the
+# gear, as a library, leaves to the binary. No profile here binds `provider: k8s`, so the
+# native Kubernetes providers (feature `k8s`) are not linked; add that feature to the image
+# to use them.
 #
 # Prerequisite: release/gear name `cluster` (the Directory's ServiceAccount-name rule,
 # gears/system/service-discovery/src/domain/authz.rs).

@@ -11,6 +11,8 @@ readme = "README.md"
 keywords = ["constructorfabric", "cf-gears"]
 categories = ["web-programming"]
 metadata.docs.rs.all-features = true
+# `k8s-auth` needs a Kubernetes API version; see the `k8s-openapi` entry below.
+metadata.docs.rs.features = ["k8s-openapi/latest"]
 
 [lib]
 name = "api_gateway"
@@ -25,6 +27,10 @@ toolkit-http-middleware = { workspace = true }
 toolkit-gateway = { workspace = true }
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
 toolkit-k8s-auth = { workspace = true, optional = true }
+# Never named in code. k8s-openapi allows one Kubernetes API version feature
+# per build and leaves it to the application, so this library enables none. The
+# entry only lets docs.rs pick one (`metadata.docs.rs.features`).
+k8s-openapi = { workspace = true, optional = true }
 toolkit-transport-grpc = { workspace = true }
 # Outbound platform-plane credential for DirectoryService polls.
 toolkit-contract = { workspace = true, features = ["platform-credential"] }
@@ -80,12 +86,15 @@ tracing-test = { workspace = true, features = ["no-env-filter"] }
 uuid = { workspace = true }
 serde-saphyr = { workspace = true }
 toolkit = { workspace = true, features = ["test-support"] }
+# The Kubernetes API version for this crate's tests and lints with `k8s-auth`.
+k8s-openapi = { workspace = true, features = ["latest"] }
 
 [features]
 grpc = []
 embed_elements = []
 otel = []
-k8s-auth = ["dep:toolkit-k8s-auth"]
+# The application that turns it on also picks the `k8s-openapi` version feature.
+k8s-auth = ["dep:toolkit-k8s-auth", "dep:k8s-openapi"]
 
 [build-dependencies]
 ureq = { workspace = true }

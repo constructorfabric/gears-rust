@@ -26,7 +26,7 @@ default = []
 # Build the standalone OoP binary (adds the async runtime, CLI, and allocator).
 oop_module = ["dep:tokio", "dep:clap", "dep:mimalloc", "toolkit/bootstrap"]
 # Kubernetes TokenReview platform-plane auth.
-k8s-auth = ["toolkit/k8s-auth"]
+k8s-auth = ["toolkit/k8s-auth", "dep:k8s-openapi"]
 # OpenTelemetry runtime tracing and metrics.
 otel = ["toolkit/otel"]
 
@@ -55,3 +55,12 @@ inventory = { workspace = true }
 # OoP-only, gated behind `oop_module`.
 clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
+
+# Never named in code. k8s-openapi allows one Kubernetes API version feature per
+# build and leaves it to the application, so this library enables none. The OoP
+# image picks it on the command line (`k8s-openapi/latest`, deploy/components.yaml).
+k8s-openapi = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The Kubernetes API version for this crate's tests and lints with `k8s-auth`.
+k8s-openapi = { workspace = true, features = ["latest"] }

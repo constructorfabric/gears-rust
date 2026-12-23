@@ -42,7 +42,7 @@ oop_module = [
     "dep:static-authn-plugin",
 ]
 # Kubernetes TokenReview platform-plane auth.
-k8s-auth = ["toolkit/k8s-auth", "grpc_hub?/k8s-auth"]
+k8s-auth = ["toolkit/k8s-auth", "grpc_hub?/k8s-auth", "dep:k8s-openapi"]
 
 [lints]
 workspace = true
@@ -84,6 +84,10 @@ clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 authn-resolver = { package = "cf-gears-authn-resolver", path = "../../../../gears/system/authn-resolver/authn-resolver", optional = true }
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
+# Never named in code. k8s-openapi allows one Kubernetes API version feature per
+# build and leaves it to the application, so this library enables none. The OoP
+# image picks it on the command line (`k8s-openapi/latest`, deploy/components.yaml).
+k8s-openapi = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
@@ -101,3 +105,5 @@ toolkit = { workspace = true, features = ["test-support"] }
 # With `grpc-server`, the tests that boot `HostRuntime` put a local AuthN resolver in
 # the hub (see `tests/runtime_eventual_readiness.rs`).
 authn-resolver-sdk = { workspace = true, features = ["test-util"] }
+# The Kubernetes API version for this crate's tests and lints with `k8s-auth`.
+k8s-openapi = { workspace = true, features = ["latest"] }

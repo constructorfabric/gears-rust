@@ -11,6 +11,8 @@ readme = "README.md"
 keywords = ["constructorfabric", "cf-gears"]
 categories = ["network-programming"]
 metadata.docs.rs.all-features = true
+# `k8s-auth` needs a Kubernetes API version; see the `k8s-openapi` entry below.
+metadata.docs.rs.features = ["k8s-openapi/latest"]
 
 [lib]
 name = "grpc_hub"
@@ -19,7 +21,8 @@ name = "grpc_hub"
 default = []
 # Enable the Kubernetes TokenReview validator for `internal_auth: { provider:
 # kube }` on the inbound gRPC platform-plane middleware (Profile 3 flight control).
-k8s-auth = ["dep:toolkit-k8s-auth"]
+# The application that turns it on also picks the `k8s-openapi` version feature.
+k8s-auth = ["dep:toolkit-k8s-auth", "dep:k8s-openapi"]
 
 [lints]
 workspace = true
@@ -29,6 +32,10 @@ toolkit = { workspace = true }
 toolkit-transport-grpc = { workspace = true }
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
 toolkit-k8s-auth = { workspace = true, optional = true }
+# Never named in code. k8s-openapi allows one Kubernetes API version feature
+# per build and leaves it to the application, so this library enables none. The
+# entry only lets docs.rs pick one (`metadata.docs.rs.features`).
+k8s-openapi = { workspace = true, optional = true }
 cf-gears-system-sdks = { workspace = true }
 inventory = { workspace = true }
 anyhow = { workspace = true }
@@ -56,3 +63,5 @@ uuid = { workspace = true }
 bytes = { workspace = true }
 secrecy = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
+# The Kubernetes API version for this crate's tests and lints with `k8s-auth`.
+k8s-openapi = { workspace = true, features = ["latest"] }

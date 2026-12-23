@@ -42,7 +42,7 @@ fips = ["toolkit/fips"]
 # serves the DirectoryService whose RPCs are enforced on the platform plane),
 # and the api-gateway inbound TokenReview validator (it is the REST host for
 # co-hosted platform-plane routes and the edge).
-k8s = ["toolkit/k8s-auth", "grpc_hub/k8s-auth", "api_gateway/k8s-auth"]
+k8s = ["toolkit/k8s-auth", "grpc_hub/k8s-auth", "api_gateway/k8s-auth", "dep:k8s-openapi"]
 # OpenTelemetry tracing/metrics export.
 otel = ["toolkit/otel"]
 
@@ -70,6 +70,10 @@ oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../gear
 anyhow = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
+
+# The Kubernetes API version (one per build) that `k8s` needs. The libraries
+# leave it to the binary; never named in code.
+k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

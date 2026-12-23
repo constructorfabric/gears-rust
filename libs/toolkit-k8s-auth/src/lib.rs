@@ -128,7 +128,7 @@ impl K8sTokenReviewAuthenticator {
     async fn review(&self, token: &str) -> Result<PlatformIdentity, InternalAuthNError> {
         let review = TokenReview {
             spec: TokenReviewSpec {
-                token: token.to_owned(),
+                token: spec_token(token),
                 audiences: Some(self.audiences().cloned().collect()),
             },
             ..Default::default()
@@ -272,6 +272,22 @@ fn parse_sa_username(username: &str) -> Option<(String, String)> {
         return None;
     }
     Some((namespace.to_owned(), name.to_owned()))
+}
+
+// `TokenReviewSpec::token` is a `String` from Kubernetes 1.36 and an
+// `Option<String>` before. The application picks the version (see the README),
+// so the spec is built for whichever one this build has.
+k8s_openapi::k8s_if_ge_1_36! {
+    /// The `TokenReviewSpec::token` value for `token`.
+    fn spec_token(token: &str) -> String {
+        token.to_owned()
+    }
+}
+k8s_openapi::k8s_if_le_1_35! {
+    /// The `TokenReviewSpec::token` value for `token`.
+    fn spec_token(token: &str) -> Option<String> {
+        Some(token.to_owned())
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ readme = "README.md"
 keywords = ["constructorfabric", "cf-gears", "cf-gears-toolkit"]
 categories = ["authentication"]
 metadata.docs.rs.all-features = true
+# docs.rs builds the library alone, so it needs a Kubernetes API version too.
+metadata.docs.rs.features = ["k8s-openapi/latest"]
 
 [lib]
 name = "toolkit_k8s_auth"
@@ -22,7 +24,9 @@ workspace = true
 toolkit-security = { workspace = true, features = ["internal-auth-cache"] }
 
 kube = { workspace = true, features = ["client", "rustls-tls", "aws-lc-rs"] }
-k8s-openapi = { workspace = true, features = ["latest"] }
+# No version feature (`v1_*`, `latest`): k8s-openapi allows exactly one per
+# build, so the application that links this crate picks it.
+k8s-openapi = { workspace = true }
 
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -30,3 +34,5 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# The version for this crate's own tests.
+k8s-openapi = { workspace = true, features = ["latest"] }

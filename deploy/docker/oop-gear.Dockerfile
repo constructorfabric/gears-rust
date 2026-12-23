@@ -12,7 +12,7 @@
 #   docker build -f deploy/docker/oop-gear.Dockerfile \
 #     --build-arg GEAR_PACKAGE=hello \
 #     --build-arg GEAR_BIN=hello-oop \
-#     --build-arg GEAR_FEATURES="oop_module k8s-auth otel" \
+#     --build-arg GEAR_FEATURES="oop_module k8s-auth otel k8s-openapi/latest" \
 #     --build-arg GEAR_CONFIG=config/oop-hello.yaml \
 #     -t ghcr.io/constructorfabric/hello:1.0.0 .
 
@@ -26,7 +26,7 @@ ARG GEAR_PACKAGE
 # Binary target name within the package, e.g. "hello-oop".
 ARG GEAR_BIN
 # Space-separated features for the Profile 3 OoP chart configuration.
-ARG GEAR_FEATURES="oop_module k8s-auth otel"
+ARG GEAR_FEATURES="oop_module k8s-auth otel k8s-openapi/latest"
 # BUILD_PROFILE: "release" (default) or "dev" (fast compile).
 ARG BUILD_PROFILE=release
 
