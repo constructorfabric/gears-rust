@@ -1095,6 +1095,105 @@ async fn the_subjects_read_fails_on_a_fact_it_cannot_read_instead_of_leaving_it_
     );
 }
 
+/// A fact stored before the linked schema: one of the four fixed person types, on the root's has-fact edge.
+async fn given_a_legacy_fact(profiles: &Profiles, kind: &str) -> String {
+    let key = format!("construct:{}:legacy-{kind}", profiles.subject);
+    // The type id a current kind has, with the old `person.<kind>` in place of the person's prefix and kind.
+    let current = Category::PROJECT.type_id(&construct_sdk::linked_schema::SchemaPrefix::of(
+        profiles.subject,
+    ));
+    let (base, _) = current.split_once("cf.construct.").unwrap();
+    let type_id = format!("{base}cf.construct.person.{kind}.v1~");
+    assert!(construct_sdk::linked_schema::Schema::is_legacy_node_type(
+        &type_id
+    ));
+    // The store holds the type, as it did when the fact was written: a project's schema under the old id.
+    let project = current_types(profiles.subject)
+        .into_iter()
+        .find(|registration| registration.type_id == current)
+        .unwrap();
+    let schema =
+        serde_json::from_str(&project.schema.to_string().replace(&current, &type_id)).unwrap();
+    profiles
+        .client
+        .register_types(
+            &profiles.ctx,
+            vec![TypeRegistration {
+                type_id: type_id.clone(),
+                schema,
+            }],
+        )
+        .await
+        .unwrap();
+    // What a writer stored then: the payload of a current fact node.
+    let plan = profiles.plan(None, vec![add_skill("Rust")]);
+    let legacy_payload = super::fact::fact_node(
+        &plan,
+        &plan.steps[0],
+        time::OffsetDateTime::now_utc(),
+        crate::domain::profile::profile_schema(),
+        &construct_sdk::linked_schema::SchemaPrefix::of(plan.subject_id),
+        None,
+    )
+    .unwrap()
+    .unwrap()
+    .payload;
+    profiles
+        .ingest_directly(IngestRequest {
+            nodes: vec![NodeSpec {
+                node_key: key.clone(),
+                type_id,
+                name: None,
+                payload: legacy_payload,
+                expected_version: None,
+            }],
+            edges: vec![EdgeSpec {
+                type_id: construct_sdk::gts::HAS_FACT_TYPE.to_owned(),
+                src_node_key: root_key(&profiles.subject_key()).0,
+                dst_node_key: key.clone(),
+                discriminator: None,
+                payload: None,
+            }],
+            ..IngestRequest::default()
+        })
+        .await;
+    key
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_fact_stored_before_the_linked_schema_is_no_defect_and_new_facts_are_still_stored() {
+    use crate::domain::profile_writes::SubjectProfiles as _;
+
+    let profiles = Profiles::new();
+    profiles.given(None, vec![add_skill("Go")]).await;
+    let mut legacy = Vec::new();
+    for kind in ["identity", "role", "skill", "preference"] {
+        legacy.push(given_a_legacy_fact(&profiles, kind).await);
+    }
+
+    // The planner's read does not fail on them, so a write lands.
+    let version = profiles.read().await.version;
+    profiles.given(version, vec![add_skill("Rust")]).await;
+
+    // The application read serves the live facts and logs no defect per legacy fact.
+    let stored = profiles.stored().await;
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(!logs_contain("cannot be read"));
+
+    // The subject sees the legacy nodes as orphans, so it can export and forget them.
+    let read = profiles
+        .reader()
+        .facts(&profiles.ctx, profiles.subject_key())
+        .await
+        .unwrap();
+    assert_eq!(read.facts.len(), 2);
+    let mut orphans: Vec<_> = read.orphans.iter().map(|o| o.node_key.0.clone()).collect();
+    orphans.sort();
+    legacy.sort();
+    assert_eq!(orphans, legacy);
+}
+
 #[tokio::test]
 async fn the_subjects_read_serves_the_live_facts_with_the_version() {
     use crate::domain::profile_writes::SubjectProfiles as _;
