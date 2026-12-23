@@ -124,7 +124,7 @@ gears:
       # (/cf) before matching, so the runtime path is "/mini-chat/v1/chats"
       # (the public URL is "/cf/mini-chat/v1/chats").
       #
-      # NOTE on enforcement (see middleware/throttling.rs): enforcement is driven
+      # NOTE on enforcement (see libs/toolkit-http-middleware/src/throttling.rs): enforcement is driven
       # by the `ThrottlingSpec` attached to the operation IN CODE, which references
       # these zone names. That binding is already wired in the mini-chat gear at
       # gears/mini-chat/.../api/rest/routes/chats.rs (create_chat):

@@ -72,6 +72,9 @@ const CARA: &str = "11000000-0000-4000-8000-000000000003";
 /// The nil UUID: a tenant or subject that names no one.
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
+/// The one challenge sent with a bearer authentication rejects (RFC 6750 §3.1).
+const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\"";
+
 /// An amount above the bound that appears nowhere else, so a body that
 /// echoed it would show it.
 const PLANTED_AMOUNT: i64 = 7_314_159;
@@ -679,7 +682,7 @@ async fn a_refused_submission_gets_403_and_a_caller_without_identity_401() {
                 caller,
                 (
                     StatusCode::UNAUTHORIZED,
-                    Vec::new(),
+                    vec![INVALID_TOKEN_CHALLENGE.to_owned()],
                     Vec::new(),
                     Some(json!({
                         "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",

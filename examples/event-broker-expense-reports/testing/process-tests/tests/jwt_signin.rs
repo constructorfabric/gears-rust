@@ -6,10 +6,12 @@
 //! `GET /app.js`, answer the same with no bearer, a good one and a bent one.
 //!
 //! The api role authenticates each token in its own process, through the
-//! authn-resolver and the OIDC plugin it links. Its listener sends no
-//! `WWW-Authenticate` challenge with a 401, as a note there says
-//! (`libs/toolkit-http-middleware/src/auth.rs:575-580`), and no
-//! `Cache-Control`, so every answer asserts an empty list of each.
+//! authn-resolver and the OIDC plugin it links. Its listener answers a
+//! refused bearer with the same RFC 6750 challenge the gateway sends
+//! (`authenticate_tenant_bearer` in `libs/toolkit-http-middleware/src/auth.rs`):
+//! no bearer gets exactly `Bearer realm="api"`, a token the plugin rejects
+//! exactly `Bearer error="invalid_token"`, and an accepted call none. No answer
+//! carries `Cache-Control`, so every answer asserts an empty list of it.
 //!
 //! A test goes to the target of the process it asserts; past about 25 tests, split by subject.
 
@@ -62,6 +64,12 @@ const TENANT_ACTIVITY_ROUTE: &str = "/reports/v1/tenant-activity";
 /// Sent on every request, so the `trace_id` of an error body is this trace's.
 const TRACE_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+/// The one challenge sent with no bearer (RFC 6750 §3).
+const MISSING_BEARER_CHALLENGE: &str = "Bearer realm=\"api\"";
+
+/// The one challenge sent with a bearer the plugin rejects (RFC 6750 §3.1).
+const INVALID_TOKEN_CHALLENGE: &str = "Bearer error=\"invalid_token\"";
 
 /// One answer of the api: its status, every `WWW-Authenticate` value, every
 /// `Cache-Control` value, and its JSON body.
@@ -173,8 +181,9 @@ fn unauthenticated(reason: &str) -> Value {
 /// A request with no `Authorization` gets a 401, and so does each token the
 /// OIDC plugin refuses: expired 600 s ago (past the 60 s leeway), issued by an
 /// identity provider the api does not trust, another audience, no tenant, a
-/// subject that is not a UUID, and a key the JWKS does not hold. None carries a
-/// challenge or a `Cache-Control`. Alice's own token is accepted first.
+/// subject that is not a UUID, and a key the JWKS does not hold. The first
+/// carries the `realm` challenge, each refused token the `invalid_token` one,
+/// and none a `Cache-Control`. Alice's own token is accepted first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_or_bent_token_is_refused_with_401_at_the_api() {
     let binaries = Binaries::from_env();
@@ -212,7 +221,7 @@ async fn a_missing_or_bent_token_is_refused_with_401_at_the_api() {
         no_bearer,
         (
             StatusCode::UNAUTHORIZED,
-            Vec::new(),
+            vec![MISSING_BEARER_CHALLENGE.to_owned()],
             Vec::new(),
             Some(unauthenticated("MISSING_BEARER"))
         )
@@ -252,7 +261,7 @@ async fn a_missing_or_bent_token_is_refused_with_401_at_the_api() {
                 case,
                 (
                     StatusCode::UNAUTHORIZED,
-                    Vec::new(),
+                    vec![INVALID_TOKEN_CHALLENGE.to_owned()],
                     Vec::new(),
                     Some(unauthenticated("AUTHN_FAILED"))
                 )
@@ -372,7 +381,7 @@ async fn the_page_files_are_served_without_a_token() {
         send(request, Bearer::None).await,
         (
             StatusCode::UNAUTHORIZED,
-            Vec::new(),
+            vec![MISSING_BEARER_CHALLENGE.to_owned()],
             Vec::new(),
             Some(json!({
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.unauthenticated.v1~",

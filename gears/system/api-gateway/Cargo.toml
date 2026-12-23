@@ -31,6 +31,8 @@ toolkit-contract = { workspace = true, features = ["platform-credential"] }
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
 cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }
 authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
+# The presented bearer handed to the `AuthN` SDK's `authenticate_bearer`.
+secrecy = { workspace = true }
 toolkit-gts = { workspace = true }
 grpc_hub = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -67,7 +69,6 @@ futures-util = { workspace = true }
 rust-embed = { workspace = true }
 
 [dev-dependencies]
-secrecy = { workspace = true }
 # The SDK mock replaces the hand-written resolver doubles in the tests.
 authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 futures-core = { workspace = true }

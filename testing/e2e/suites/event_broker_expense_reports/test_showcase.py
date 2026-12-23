@@ -197,7 +197,8 @@ def test_the_sign_in_route_tells_the_page_where_to_sign_in(ebxr):
 
 def test_a_token_of_a_foreign_realm_is_refused_at_the_api_and_at_the_broker(ebxr):
     """Alice's token from the second realm names another issuer; both doors
-    refuse it with the unauthenticated problem and no challenge header."""
+    refuse it with the unauthenticated problem and the same `invalid_token`
+    challenge the gateway sends."""
     import httpx  # imported here so a session that never opts in needs no httpx
 
     stack: Stack = ebxr
@@ -213,7 +214,9 @@ def test_a_token_of_a_foreign_realm_is_refused_at_the_api_and_at_the_broker(ebxr
             timeout=30,
         )
         assert response.status_code == 401
-        assert response.headers.get("WWW-Authenticate") is None
+        assert response.headers.get_list("www-authenticate") == [
+            'Bearer error="invalid_token"'
+        ]
         assert _stable_body(response) == _unauthenticated_problem(instance)
 
 

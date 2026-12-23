@@ -1,8 +1,11 @@
-//! Canonical resource scopes for api-gateway middleware.
+//! Canonical resource scopes for the request-pipeline middleware in this crate.
+//!
+//! The GTS ids are the HTTP edge's established wire identity: they appeared in
+//! `resource_type` of api-gateway problems before the middleware moved here, so
+//! they keep their `api_gateway` names. Changing them is a wire change.
 use toolkit_canonical_errors::resource_error;
 
-/// Errors attributable to a registered API gateway route
-/// (scope / license / RBAC).
+/// Errors attributable to a registered route (scope / license / RBAC).
 #[resource_error(gts_id!("cf.core.api_gateway.route.v1~"))]
 pub struct ApiGatewayRouteError;
 

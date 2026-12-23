@@ -95,6 +95,10 @@ SetRequestId → PropagateRequestId → Trace → push_req_id_to_extensions
   → Auth → PlatformGate → ScopeEnforcement → PostAuthThrottling → License → Router
 ```
 
+Request id, access log, HTTP metrics, MIME validation, throttling, scope enforcement and
+license validation live in `libs/toolkit-http-middleware`; the gateway keeps CORS, its route
+policy and the projection of its config and operation specs into those layers.
+
 - **PreAuthThrottling** — IP-keyed throttling zones; runs before authentication.
 - **ErrorMapping** — `error_mapping_middleware` (`libs/toolkit/src/api/error_layer.rs`)
   is a passthrough kept so the layer stack stays unchanged. Errors are rendered by
@@ -103,8 +107,11 @@ SetRequestId → PropagateRequestId → Trace → push_req_id_to_extensions
   metrics (not shown in the list above), fills `instance` / `trace_id` and logs.
 - **Auth (AuthN middleware)** — `authn_middleware` (`gears/system/api-gateway/src/middleware/auth.rs`)
   resolves the route's auth requirement (`OperationBuilder::authenticated()`
-  registers the route as authenticated), extracts the bearer token, calls the
-  AuthN Resolver, and injects `SecurityContext` as a request `Extension`.
+  registers the route as authenticated), then runs the shared
+  `authenticate_tenant_bearer` (`libs/toolkit-http-middleware/src/auth.rs`), which
+  extracts the bearer token, calls the AuthN Resolver, and injects `SecurityContext` as a
+  request `Extension`. OoP listeners run the same check, so a refused bearer gets the same
+  status, reason and `WWW-Authenticate` challenge at both hops.
 - **PlatformGate** — platform-plane admission, always applied after auth and before
   tenant scope checks.
 - **ScopeEnforcement** — optional coarse-grained `token_scopes` gate configured with
