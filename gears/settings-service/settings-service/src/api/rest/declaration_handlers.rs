@@ -169,6 +169,7 @@ pub async fn create_declaration(
     let request = crate::domain::declaration::CreateDeclaration::try_from(body)?;
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-1
     let request_id = actor.request_id.clone();
+    let actor_subject = actor.subject();
     let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
@@ -187,7 +188,9 @@ pub async fn create_declaration(
     // Retained values re-enter resolution on a revive; on an evolution the old
     // key leaves it and the new one enters. Nothing cached may keep answering
     // for either; then the request's end, one broadcast naming what changed.
-    admin.after_create(&created, &request_id).await;
+    admin
+        .after_create(&created, &request_id, &actor_subject)
+        .await;
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-7
     let location = format!(
         "/settings-service/v1/declarations/{}",
@@ -335,6 +338,7 @@ pub async fn retire_declaration(
     let if_match = crate::api::rest::if_match(&headers).map(str::to_owned);
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-1
     let request_id = actor.request_id.clone();
+    let actor_subject = actor.subject();
     let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
@@ -357,7 +361,9 @@ pub async fn retire_declaration(
     };
     // Evicted again now the status is durable: a reader between the in-transaction
     // eviction and the commit could have re-populated the entry.
-    admin.after_retire(&retired.key, changed, &request_id).await;
+    admin
+        .after_retire(&retired.key, changed, &request_id, &actor_subject)
+        .await;
     let dto = DeclarationDto::from(svc.render_one(retired).await);
     let etag = dto.etag.clone();
     Ok((

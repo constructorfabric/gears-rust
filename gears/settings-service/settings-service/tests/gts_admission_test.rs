@@ -240,11 +240,12 @@ async fn the_real_registry_admits_the_whole_manifest_and_a_repeat_is_a_no_op() {
             .await
             .expect("every document is admitted");
     // The two setting bases, the resource-type stubs, the activation subject
-    // type, the value-type catalogue, one permission per enforced pair, and the
-    // two broker topics with their two event types.
+    // type, the value-type catalogue, one permission per enforced pair, the
+    // two signal topics with their two event types, and the events topic with
+    // its seven domain event types.
     assert_eq!(
         published,
-        2 + 3 + 1 + settings_service_sdk::catalogue::CATALOGUE.len() + 12 + 4
+        2 + 3 + 1 + settings_service_sdk::catalogue::CATALOGUE.len() + 12 + 4 + 8
     );
 }
 
@@ -368,6 +369,53 @@ async fn the_broker_finds_both_topics_and_both_event_types_once_the_manifest_is_
             traits["allowed_subject_types"],
             json!([ACTIVATION_SUBJECT_TYPE]),
             "`{event_type}` allows the activation subject type"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_broker_finds_the_events_topic_and_the_seven_domain_event_types() {
+    use settings_service_sdk::gts::{
+        DECLARATION_REACTIVATED_EVENT_TYPE, DECLARATION_REGISTERED_EVENT_TYPE,
+        DECLARATION_RETIRED_EVENT_TYPE, DECLARATION_SCHEMA, DECLARATION_UPDATED_EVENT_TYPE,
+        EVENTS_TOPIC_ID, SECRET_USED_EVENT_TYPE, VALUE_CHANGE_FAILED_EVENT_TYPE,
+        VALUE_CHANGED_EVENT_TYPE,
+    };
+
+    let view = under_the_real_registry(|reports| Arc::new(BrokerListing(reports)) as Arc<dyn Gear>)
+        .await
+        .expect("the manifest is admitted and the registry lists");
+    let description = view
+        .topics
+        .iter()
+        .find(|(id, _)| id == EVENTS_TOPIC_ID)
+        .unwrap_or_else(|| panic!("`{EVENTS_TOPIC_ID}` is listed under the topic base"))
+        .1
+        .as_deref();
+    assert!(description.is_some_and(|d| !d.is_empty()));
+    for event_type in [
+        VALUE_CHANGED_EVENT_TYPE,
+        VALUE_CHANGE_FAILED_EVENT_TYPE,
+        DECLARATION_REGISTERED_EVENT_TYPE,
+        DECLARATION_UPDATED_EVENT_TYPE,
+        DECLARATION_RETIRED_EVENT_TYPE,
+        DECLARATION_REACTIVATED_EVENT_TYPE,
+        SECRET_USED_EVENT_TYPE,
+    ] {
+        let traits = &view
+            .event_types
+            .iter()
+            .find(|(id, _)| id == event_type)
+            .unwrap_or_else(|| panic!("`{event_type}` is listed under the event base"))
+            .1;
+        assert_eq!(
+            traits["topic"], EVENTS_TOPIC_ID,
+            "`{event_type}` names its topic"
+        );
+        assert_eq!(
+            traits["allowed_subject_types"],
+            json!([DECLARATION_SCHEMA]),
+            "`{event_type}` allows the declaration type as its subject"
         );
     }
 }

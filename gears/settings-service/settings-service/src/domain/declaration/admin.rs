@@ -32,7 +32,9 @@ use crate::domain::declaration::{
 };
 use crate::domain::error::DomainError;
 use crate::domain::metric_labels::StepUpResult;
-use crate::domain::ports::{SecretManager, StepUpOperation, WriteMetrics};
+use crate::domain::ports::{
+    ChangePublisher, SecretManager, StepUpOperation, ValueEvent, WriteMetrics,
+};
 use crate::domain::precondition::{self, ETag};
 use crate::domain::resolution::EffectiveCache;
 use crate::domain::secrets::pending::PendingSecretRepository;
@@ -676,6 +678,7 @@ pub struct DeclarationAdmin<R, Cat, Val, S, P, Act> {
     secrets: Arc<dyn SecretManager>,
     metrics: Arc<dyn WriteMetrics>,
     coherence: Option<Arc<CoherencePublisher>>,
+    publisher: Option<Arc<dyn ChangePublisher>>,
     activation: Act,
 }
 
@@ -717,6 +720,7 @@ where
             secrets,
             metrics,
             coherence: None,
+            publisher: None,
             activation,
         }
     }
@@ -729,10 +733,28 @@ where
         self
     }
 
+    /// Announce a retire and a revive as the `declaration_retired` and
+    /// `declaration_reactivated` domain events through `publisher`, once
+    /// committed. Without one they are announced to the peers only.
+    #[must_use]
+    pub fn with_publisher(mut self, publisher: Arc<dyn ChangePublisher>) -> Self {
+        self.publisher = Some(publisher);
+        self
+    }
+
+    /// Publish one domain event, when a publisher is bound. Never fails.
+    async fn announce(&self, event: ValueEvent) {
+        if let Some(publisher) = &self.publisher {
+            publisher.publish(event).await;
+        }
+    }
+
     /// What follows a durable create: a revived or evolved setting's keys are
     /// evicted here, then announced to the peers; a brand-new setting has
-    /// nothing cached and announces nothing.
-    pub async fn after_create(&self, created: &Created, request_id: &str) {
+    /// nothing cached and announces nothing. A revive is announced as
+    /// reactivated, and the predecessor an evolution retired as retired, both
+    /// in `actor`'s name.
+    pub async fn after_create(&self, created: &Created, request_id: &str, actor: &str) {
         // Retained values re-enter resolution on a revive; on an evolution the
         // old key leaves it and the new one enters. Nothing cached may keep
         // answering for either.
@@ -744,6 +766,20 @@ where
         }
         self.publish_changes(created.changed_keys(), request_id)
             .await;
+        if created.reactivated {
+            self.announce(ValueEvent::DeclarationReactivated {
+                key: created.declaration.key.clone(),
+                actor: actor.to_owned(),
+            })
+            .await;
+        }
+        if let Some(retired) = &created.retired {
+            self.announce(ValueEvent::DeclarationRetired {
+                key: retired.clone(),
+                actor: actor.to_owned(),
+            })
+            .await;
+        }
     }
 
     /// What follows a durable `PATCH`: the key is evicted again — a reader
@@ -758,12 +794,18 @@ where
         }
     }
 
-    /// What follows a durable retire: evicted again, and announced when this
+    /// What follows a durable retire: evicted again, and announced — to the
+    /// peers and as `declaration_retired` in `actor`'s name — when this
     /// call retired it (a declaration already retired changed nothing).
-    pub async fn after_retire(&self, key: &str, changed: bool, request_id: &str) {
+    pub async fn after_retire(&self, key: &str, changed: bool, request_id: &str, actor: &str) {
         self.evict(key);
         if changed {
             self.publish_changes(vec![key.to_owned()], request_id).await;
+            self.announce(ValueEvent::DeclarationRetired {
+                key: key.to_owned(),
+                actor: actor.to_owned(),
+            })
+            .await;
         }
     }
 
