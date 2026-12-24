@@ -15,9 +15,10 @@ pub struct CreateUserRequest {
 impl CreateUserRequest {
     /// Names the field and the rule in the error, never the value
     fn validate(&self) -> Result<(), CanonicalError> {
+        // Only a rough check. A message to the address shows if it is correct
         if !self.email.expose().contains('@') {
             return Err(UserResourceError::invalid_argument()
-                .with_field_violation("email", "is not an email address", "INVALID_FORMAT")
+                .with_field_violation("email", "must contain an @", "INVALID_FORMAT")
                 .create());
         }
         if self.password.expose().chars().count() < 8 {

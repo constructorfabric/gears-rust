@@ -285,7 +285,8 @@ The SDK enforces secure handling of secret material at the type level:
 | Secret, such as a password or a token | `SecretString` | `Secret<T>` |
 | Personal data, such as an email address or a name | `PiiString` | `Pii<T>` |
 
-- **Hidden by default** — `Debug` and `Serialize` write `[REDACTED]`, and there is no `Display`. A log, an error, or an API answer cannot contain the value by accident.
+- **Hidden by default** — `Debug` and `Serialize` write `[REDACTED]`, and there is no `Display`. The error of a type that cannot read its value does not contain the value either.
+- **Not covered: errors of the parser around the field** — if a client sends a text for a `Vec<PiiString>`, the list reports the error, and it can quote the text. Do not forward the text of a parser error, and add `RedactJsonErrors` to routes that receive secrets or personal data ([`json.rs`](../../libs/toolkit/src/api/rest/extract/json.rs)).
 - **Shown only on purpose** — code reads the value with `.expose()`. A field that must be serialized with its value has the type `Exposed<..>`, so a reviewer can search for it.
 - **Classified in the schema** — the JSON Schema of the field has the keyword `x-cf-data-classification`, also in GTS types. A gear such as Audit can use it to hide personal data from a reader without the permission.
 

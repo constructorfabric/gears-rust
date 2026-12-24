@@ -22,6 +22,7 @@ Some fields contain personal data or secrets, such as an email address or a pass
 - [API answers](#api-answers)
 - [Databases, events, and requests to other services](#databases-events-and-requests-to-other-services)
 - [GTS types](#gts-types)
+  - [Types Registry and Event Broker](#types-registry-and-event-broker)
 - [A schema that is written by hand](#a-schema-that-is-written-by-hand)
 - [Did I forget a field?](#did-i-forget-a-field)
 - [Good to know](#good-to-know)
@@ -324,7 +325,7 @@ assert_eq!(format!("{error:?}"), "EmailAlreadyExists { email: [REDACTED] }");
 ```
 
 - Name the field and the rule, not the value: `with_field_violation("email", "is not an email address", "INVALID_FORMAT")`.
-- Do not forward the text of a JSON Schema validation error or of a parser. It can contain the rejected value.
+- Do not forward the text of a JSON Schema validation error or of a parser. It can contain the rejected value. The JSON extractor of ToolKit adds the parser text to its error. For a route that receives personal data or secrets, turn this off with `.layer(axum::Extension(RedactJsonErrors))` (`toolkit::api::rest::extract::RedactJsonErrors`).
 - To add a struct to an error, use `Redacted::new(&value)`. It can be serialized too.
 
 See [05_errors_rfc9457.md](05_errors_rfc9457.md).
@@ -585,7 +586,29 @@ Both parts of the `allOf` describe `subject_label`. The strictest class wins, so
 
 ⚠️ GTS ignores `#[serde(serialize_with = "...")]` in a derived type, without a warning. Use `Exposed` instead.
 
-If the whole value has one class, a type can use a GTS trait instead, as Settings Service does. See [GTS Traits](../../guidelines/GTS.md#10-gts-traits).
+If the whole value has one class, a type can use a GTS trait instead, as Settings Service does. See [GTS Traits](../../guidelines/GTS.md#10-gts-traits). ⚠️ The library reads only the keyword, never a trait. If `SchemaClassification` or `Redacted` must hide the value, it also needs the class in the schema.
+
+### Types Registry and Event Broker
+
+Both work with classified types without a change. They store and transport the keyword, but they do not know what it means:
+
+- **Ask for the resolved schema.** A read from Types Registry returns no documents by default. Select `EntityField::ResolvedSchema`:
+
+  ```rust,ignore
+  let options = ReadOptions {
+      projection: Projection::Select(FieldSelection::with(&[EntityField::ResolvedSchema])),
+      ..ReadOptions::default()
+  };
+  let schema = registry.get_type_schema(&ctx, &type_id, options).await?;
+  let resolved_schema = schema.resolved_schema.ok_or("resolved_schema was not selected")?;
+  let classification = SchemaClassification::new(resolved_schema);
+  ```
+
+- **`EventType::data_schema` of Event Broker also works**, but it describes only `data`: use the root `""`. A class on the whole event type or on another field of the event is not in it. Use the resolved schema if a type has one.
+- **Do not use `effective_properties()` of the old `TypesRegistryClient`.** There the field of the derived type replaces the one of the base type, with its class.
+- **You can add a class later.** Publish the type again with the same identifier. Types Registry also resolves the derived types again, so data that is already stored is hidden there too. Read the schema again, because a `SchemaClassification` that you keep does not change.
+- ⚠️ **Types Registry also accepts a new revision without the class, and a class with a misprint.** The first one makes the field visible, so a review must find it. The second one hides the field. `lint_schema` finds it before you publish.
+- ⚠️ **Do not forget `Exposed` in an event.** Without it, the event contains `[REDACTED]`. If the field is a number or a list, the event is refused, because this text does not fit the schema. If the field is a text, the event is accepted, but the value is lost, and a consumer with the same Rust type cannot read the event.
 
 ## A schema that is written by hand
 
@@ -654,7 +677,7 @@ This test only knows the fields that are in the schema. A field with `#[schemars
 - **Do not put one hiding type into another**, such as `Pii<Email>` with `struct Email(PiiString)`. Its value is always written as `[REDACTED]` and cannot be read. Nothing becomes visible.
 - **Do not mark a field with `#[serde(flatten)]`.** The mark gets lost, and the data is visible. Use the types for the fields of the inner struct. If the flattened type has a class itself, such as `Exposed<Pii<Contact>>`, `Redacted` hides the whole outer struct. A flattened `Pii<Contact>` cannot be serialized at all.
 - **A value of another type than the schema says is hidden if a part of it has a class.** For example, `user` is an object with a `pii` field `email`, but the value is the text `"maria@example.com"`. This can happen with old data. If the schema also allows a text, the text is visible.
-- **`Redacted` hides a value that does not fit its schema, even without a class.** Then the type keeps something out of the schema, for example a skipped variant of an enum, and nobody could classify it. It cannot find this in an enum that also has a variant with a `serde_json::Value`, because this variant allows everything. The `tag` of a struct (`#[serde(tag = "...")]` on a struct, not on an enum) is hidden, because `schemars` does not describe it.
+- **`Redacted` hides a value whose structure does not fit its schema, even without a class.** It compares the JSON type, the values of an `enum`, and the elements of a tuple. It is no validator: it does not check a `minimum`, a `pattern`, or a `format`. If the structure is different, the type keeps something out of the schema, for example a skipped variant of an enum, and nobody could classify it. It cannot find this in an enum that also has a variant with a `serde_json::Value`, because this variant allows everything. The `tag` of a struct (`#[serde(tag = "...")]` on a struct, not on an enum) is hidden, because `schemars` does not describe it.
 - **A part that the schema forbids is hidden**, such as a third element in a list of two (`"items": false`). If the schema has alternatives (`anyOf`, `oneOf`), an undeclared property is hidden only if all of them forbid it.
 - **`redact` hides the whole document and returns an error in two cases.** `RedactError::RootNotFound` means that the schema does not declare the root, for example `/dat` instead of `/data`: the call is wrong. `RedactError::TooManyPaths` means that the paths that it returns need more than 64 MiB. Only a document with extremely long keys reaches this limit. The document is safe to show in both cases, but do not ignore the error: it is not what the reader should get.
 - **Only values are hidden, not the names of fields.** In a schema that is written by hand, a class in `propertyNames` hides the whole object, and one in `contentSchema` the whole text. If the keys of a map are personal, put the whole map into `Pii`. `redact` returns the paths of the hidden values, and these paths contain the keys. Do not log them if the keys can be personal.

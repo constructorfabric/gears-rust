@@ -1104,7 +1104,7 @@ The GTS Registry resolves both the effective trait values and the effective trai
 - Using traits for core domain fields that belong in the main schema
 - Treating `x-gts-traits` as an untyped list of markers when the value really has structure and defaults
 - Proliferating traits without clear semantics
-- Using a trait to list personal or secret fields by path. Type or mark each field instead, see [Data Classification](../docs/toolkit_unified_system/17_data_classification.md#gts-types). A trait is right when the whole value has one class.
+- Using a trait to list personal or secret fields by path. Type or mark each field instead, see [Data Classification](../docs/toolkit_unified_system/17_data_classification.md#gts-types). A trait is right when the whole value has one class and the gear that reads it knows the trait, as Settings Service does. `toolkit-data-classification` reads only the keyword in the schema, never a trait.
 
 ---
 

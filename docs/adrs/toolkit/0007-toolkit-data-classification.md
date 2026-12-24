@@ -109,8 +109,9 @@ Where the library lives:
 
 ### The Keyword
 
-`x-cf-data-classification` stands in the schema of a field. It cannot start with `x-gts-`, because GTS
-reserves this prefix and rejects names that it does not know.
+`x-cf-data-classification` stands in the JSON Schema of a field. Extensions of JSON Schema and OpenAPI
+start with `x-`, and `x-cf-` marks the extensions of this platform. A tool that does not know the keyword
+ignores it.
 
 | Value | Meaning |
 |-------|---------|
@@ -314,9 +315,12 @@ No gear must change anything now. Types without classes work as before.
 * Good, because a gear learns one way to classify data, and it works in every gear.
 * Good, because only personal and secret fields need a class. Existing types work as before.
 * Good, because a misspelled class hides the field and does not show it.
-* Good, because old data follows a corrected schema: the class is read when the data is read.
+* Good, because old data follows a corrected schema: the class is read when the data is read. Types Registry
+  resolves the derived types again when the base type gets a new revision.
 * Bad, because **a forgotten class shows the data, and nobody warns about it**. The owner of the type
   needs a review or a test that lists the fields without a class.
+* Bad, because Types Registry does not know the keyword. It accepts a new revision of a type without the
+  class, and the field is then visible. A review must find this.
 * Bad, because a mark alone does not hide anything. A gear that does not call the library shows
   the value. Only the types of [ADR 0008](0008-toolkit-secret-and-pii-strings.md) protect it everywhere.
 * Bad, because `overrides(...)` changes only the schema. The Rust field keeps the type of the base type,
@@ -359,7 +363,12 @@ No gear must change anything now. Types without classes work as before.
     make a hidden field visible;
   * the examples of the README and of the guide. The guide's GTS example is `tests/guide_gts.rs`, and the two
     that need ToolKit are in `libs/toolkit-macros-tests/tests/data_classification.rs`. CI runs all of them.
-* Not tested: a running Types Registry, Event Broker, or Settings Service.
+* `cargo test -p cf-gears-types-registry --test it data_classification`: the real registry over REST, in the
+  same process, and for a tenant. It stores and resolves a chain of three types and an instance. A class that
+  is added to the base type later reaches the derived type.
+* `cargo test -p cf-gears-event-broker --test data_classification_test`: an event from the producer to a
+  consumer that hides personal data, with the real registry and the real services of the broker.
+* Not tested: Settings Service, because the comparison with its trait does not exist yet.
 
 ## Pros and Cons of the Options
 
